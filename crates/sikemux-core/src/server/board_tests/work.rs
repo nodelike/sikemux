@@ -2896,3 +2896,153 @@ fn teammate_task_surfaces_rich_holder_facts_details_result_and_proof() {
         .one_line_summary
         .contains("Needs decision (2 options)"));
 }
+
+#[test]
+fn working_state_auto_watermarks_fire_on_ask_landed_commit_and_barrier() {
+    use crate::server::board::{self, ask_links};
+    use sikemux_board::server::board_state::BoardParts;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    core.names()
+        .pin(HashSet::from(["worker-watermark".to_owned()]));
+
+    let (card_id, _) = add_card(
+        &core,
+        PROJECT,
+        &By::Person,
+        Adding {
+            title: "Ship auto-watermarks".to_owned(),
+            ..Adding::default()
+        },
+        Some("worker-watermark"),
+    )
+    .unwrap();
+
+    // 1. Ask answered auto-records ask watermark.
+    assert!(ask_links::link_ask(&core, PROJECT, card_id, "ask-wm-1"));
+    assert!(ask_links::on_ask_answered(
+        &core,
+        PROJECT,
+        Some(card_id),
+        "ask-wm-1"
+    ));
+    let after_answered = core
+        .boards()
+        .working_state
+        .get(PROJECT, card_id)
+        .expect("working state after ask answered");
+    assert_eq!(
+        after_answered
+            .watermarks
+            .get("last_ask_id")
+            .map(String::as_str),
+        Some("ask-wm-1")
+    );
+    assert_eq!(
+        after_answered
+            .watermarks
+            .get("last_ask_outcome")
+            .map(String::as_str),
+        Some("answered")
+    );
+
+    // 2. Ask withdrawn updates the ask watermark outcome to withdrawn.
+    assert!(ask_links::link_ask(&core, PROJECT, card_id, "ask-wm-2"));
+    assert!(ask_links::on_ask_withdrawn(
+        &core,
+        PROJECT,
+        Some(card_id),
+        "ask-wm-2"
+    ));
+    let after_withdrawn = core
+        .boards()
+        .working_state
+        .get(PROJECT, card_id)
+        .expect("working state after ask withdrawn");
+    assert_eq!(
+        after_withdrawn
+            .watermarks
+            .get("last_ask_id")
+            .map(String::as_str),
+        Some("ask-wm-2")
+    );
+    assert_eq!(
+        after_withdrawn
+            .watermarks
+            .get("last_ask_outcome")
+            .map(String::as_str),
+        Some("withdrawn")
+    );
+
+    // 3. Unlanded commit does NOT set last_landed_commit; landed commit DOES.
+    board::committed(
+        &core,
+        PROJECT,
+        "worker-watermark",
+        &[(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            "WIP branch commit".to_owned(),
+        )],
+        false,
+    );
+    let after_unlanded = core
+        .boards()
+        .working_state
+        .get(PROJECT, card_id)
+        .expect("working state after unlanded commit");
+    assert!(!after_unlanded.watermarks.contains_key("last_landed_commit"));
+
+    board::committed(
+        &core,
+        PROJECT,
+        "worker-watermark",
+        &[(
+            "1234567890abcdef1234567890abcdef12345678".to_owned(),
+            "Landed auto-watermarks".to_owned(),
+        )],
+        true,
+    );
+    let after_landed = core
+        .boards()
+        .working_state
+        .get(PROJECT, card_id)
+        .expect("working state after landed commit");
+    assert_eq!(
+        after_landed
+            .watermarks
+            .get("last_landed_commit")
+            .map(String::as_str),
+        Some("1234567890ab")
+    );
+
+    // 4. Barrier settlement helper updates barrier watermark cleanly.
+    assert!(board::record_barrier_watermark(
+        &core,
+        PROJECT,
+        card_id,
+        "grp-pr31",
+        "completed",
+        2,
+        2,
+        Some("2/2 workers finished"),
+    ));
+    let after_barrier = core
+        .boards()
+        .working_state
+        .get(PROJECT, card_id)
+        .expect("working state after barrier watermark");
+    assert_eq!(
+        after_barrier
+            .watermarks
+            .get("last_barrier_group")
+            .map(String::as_str),
+        Some("grp-pr31")
+    );
+    assert_eq!(
+        after_barrier
+            .watermarks
+            .get("last_barrier_outcome")
+            .map(String::as_str),
+        Some("completed")
+    );
+}

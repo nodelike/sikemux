@@ -373,6 +373,8 @@ fn calibration_daily_migration_upserts_and_computes_all_seven_kpis() {
         tool_retries_after_error: 2,
         guard_blocks: 5,
         guard_false_blocks: 1,
+        chief_wakes: 6,
+        workers_done: 4,
         ..CalibrationDelta::default()
     };
     // Turn 1 (>10K, 0 cache_read): excluded from cache_eligible_turns.
@@ -409,6 +411,8 @@ fn calibration_daily_migration_upserts_and_computes_all_seven_kpis() {
     assert_eq!(row.fresh_input_tokens, 123_000);
     assert_eq!(row.cache_read_tokens, 42_000);
     assert_eq!(row.output_tokens, 2_700);
+    assert_eq!(row.chief_wakes, 6);
+    assert_eq!(row.workers_done, 4);
 
     let kpis = row.kpis();
     assert!((kpis.ask_interruption_rate.unwrap() - 1.0).abs() < 1e-9);
@@ -419,6 +423,9 @@ fn calibration_daily_migration_upserts_and_computes_all_seven_kpis() {
     assert!((kpis.rework_rate.unwrap() - 0.50).abs() < 1e-9);
     assert!((kpis.cache_cliff_rate.unwrap() - 0.50).abs() < 1e-9);
     assert!((kpis.guard_false_block_rate.unwrap() - 0.20).abs() < 1e-9);
+    assert!((kpis.chief_wakes_per_worker_done.unwrap() - 1.5).abs() < 1e-9);
+    let expected_cache_hit = 42_000.0 / (123_000.0 + 42_000.0);
+    assert!((kpis.cache_hit_ratio.unwrap() - expected_cache_hit).abs() < 1e-9);
     let expected_effective = (123_000.0 + 0.1 * 42_000.0 + 5.0 * 2_700.0) / 4.0;
     assert!((kpis.effective_tokens_per_work.unwrap() - expected_effective).abs() < 1e-6);
 
@@ -426,6 +433,8 @@ fn calibration_daily_migration_upserts_and_computes_all_seven_kpis() {
     assert_eq!(empty_kpis.ask_interruption_rate, None);
     assert_eq!(empty_kpis.cache_cliff_rate, None);
     assert_eq!(empty_kpis.guard_false_block_rate, None);
+    assert_eq!(empty_kpis.chief_wakes_per_worker_done, None);
+    assert_eq!(empty_kpis.cache_hit_ratio, None);
 
     let mut tracker = calibration::ToolCallTracker::default();
     assert!(!tracker.observe("agent-1", "git.commit", false));
@@ -633,4 +642,92 @@ fn rotation_migration_upgrades_v10_session_days_without_breaking_existing_rows()
             rotated_other: 0,
         }
     );
+}
+
+#[test]
+fn calibration_v12_migration_upgrades_v11_table_and_is_idempotent_on_rewind() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join(DATABASE);
+    let db = open(&db_path).unwrap();
+    let day = 20_510i64;
+    db.execute_batch(&format!(
+        "DROP TABLE harness_calibration_daily;
+         CREATE TABLE harness_calibration_daily (
+             day INTEGER NOT NULL,
+             harness TEXT NOT NULL,
+             asks_opened INTEGER NOT NULL DEFAULT 0,
+             asks_withdrawn INTEGER NOT NULL DEFAULT 0,
+             asks_taste_answered INTEGER NOT NULL DEFAULT 0,
+             asks_taste_picked_first INTEGER NOT NULL DEFAULT 0,
+             completed_works INTEGER NOT NULL DEFAULT 0,
+             work_reopened INTEGER NOT NULL DEFAULT 0,
+             grader_revisions INTEGER NOT NULL DEFAULT 0,
+             tool_calls INTEGER NOT NULL DEFAULT 0,
+             tool_failures INTEGER NOT NULL DEFAULT 0,
+             tool_retries_after_error INTEGER NOT NULL DEFAULT 0,
+             fresh_input_tokens INTEGER NOT NULL DEFAULT 0,
+             cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+             output_tokens INTEGER NOT NULL DEFAULT 0,
+             cache_eligible_turns INTEGER NOT NULL DEFAULT 0,
+             cache_cliff_turns INTEGER NOT NULL DEFAULT 0,
+             cold_rewrites INTEGER NOT NULL DEFAULT 0,
+             guard_blocks INTEGER NOT NULL DEFAULT 0,
+             guard_false_blocks INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (day, harness)
+         );
+         INSERT INTO harness_calibration_daily
+             (day, harness, fresh_input_tokens, cache_read_tokens, completed_works)
+         VALUES ({day}, 'claude', 20000, 80000, 3);
+         PRAGMA user_version = 11;"
+    ))
+    .unwrap();
+    drop(db);
+
+    // Reopen triggers v12 migration without losing legacy rows.
+    let db = open(&db_path).unwrap();
+    calibration::upsert(
+        &db,
+        day,
+        "claude",
+        &CalibrationDelta {
+            chief_wakes: 5,
+            workers_done: 2,
+            ..CalibrationDelta::default()
+        },
+    )
+    .unwrap();
+
+    // Rewinding user_version and reopening must be idempotent (PRAGMA table_info guard).
+    db.execute_batch("PRAGMA user_version = 6;").unwrap();
+    drop(db);
+
+    let log = ActivityLog::new(Some(dir.path()));
+    let days = log.reported_days(day, day + 1);
+    assert_eq!(days.len(), 1);
+    let row = days[0]
+        .calibration
+        .get("claude")
+        .expect("upgraded claude calibration row");
+    assert_eq!(row.completed_works, 3);
+    assert_eq!(row.fresh_input_tokens, 20_000);
+    assert_eq!(row.cache_read_tokens, 80_000);
+    assert_eq!(row.chief_wakes, 5);
+    assert_eq!(row.workers_done, 2);
+    let kpis = row.kpis();
+    assert!((kpis.chief_wakes_per_worker_done.unwrap() - 2.5).abs() < 1e-9);
+    assert!((kpis.cache_hit_ratio.unwrap() - 0.8).abs() < 1e-9);
+
+    // Merging calibration rows sums chief_wakes & workers_done and recomputes ratios.
+    let mut merged = row.clone();
+    merged.merge(&ReportedCalibration {
+        fresh_input_tokens: 10_000,
+        cache_read_tokens: 90_000,
+        chief_wakes: 1,
+        workers_done: 2,
+        ..ReportedCalibration::default()
+    });
+    assert_eq!(merged.chief_wakes, 6);
+    assert_eq!(merged.workers_done, 4);
+    assert!((merged.kpis().chief_wakes_per_worker_done.unwrap() - 1.5).abs() < 1e-9);
+    assert!((merged.kpis().cache_hit_ratio.unwrap() - 0.85).abs() < 1e-9);
 }

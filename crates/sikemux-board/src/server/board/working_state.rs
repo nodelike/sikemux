@@ -22,6 +22,9 @@ const WORKING_FOLDER: &str = "working";
 const MAX_FOCUS_CHARS: usize = 240;
 const MAX_COMMITMENT_CHARS: usize = 180;
 const MAX_SUPPRESSED_REASON_CHARS: usize = 120;
+const MAX_WATERMARK_ID_CHARS: usize = 80;
+const MAX_WATERMARK_OUTCOME_CHARS: usize = 40;
+const SHORT_SHA_CHARS: usize = 12;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -327,6 +330,145 @@ impl WorkingStateStore {
         }
 
         self.persist_locked(&mut cache, key, state, now)
+    }
+
+    /// Records a bounded auto-watermark when an ask linked to `work_id` resolves (`answered` or `withdrawn`).
+    pub fn record_ask_watermark(
+        &self,
+        key: &str,
+        work_id: u64,
+        ask_id: &str,
+        outcome: &str,
+        summary: Option<&str>,
+        now: u64,
+    ) -> Result<WorkWorkingState, String> {
+        let ask_id = crate::text::clipped(&crate::text::one_line(ask_id), MAX_WATERMARK_ID_CHARS);
+        let outcome =
+            crate::text::clipped(&crate::text::one_line(outcome), MAX_WATERMARK_OUTCOME_CHARS);
+        let detail = summary
+            .map(crate::text::one_line)
+            .filter(|text| !text.is_empty());
+        let belief_summary = match detail {
+            Some(detail) => format!("Ask {ask_id} {outcome}: {detail}"),
+            None => format!("Ask {ask_id} {outcome}"),
+        };
+
+        let mut patch = WorkingStatePatch::default();
+        if !ask_id.is_empty() {
+            patch
+                .set_watermarks
+                .insert("last_ask_id".to_owned(), ask_id.clone());
+            patch.resolve_commitment_ids.push(ask_id.clone());
+            patch.resolve_commitment_ids.push(format!("ask:{ask_id}"));
+        }
+        if !outcome.is_empty() {
+            patch
+                .set_watermarks
+                .insert("last_ask_outcome".to_owned(), outcome);
+        }
+        patch
+            .set_watermarks
+            .insert("last_ask_at".to_owned(), now.to_string());
+        patch.upsert_beliefs.push(sikemux_view::work::StateItem {
+            key: "last_ask".to_owned(),
+            summary: belief_summary,
+            updated_at: now,
+        });
+        self.apply_patch(key, work_id, 0, patch, now)
+    }
+
+    /// Records a bounded auto-watermark when worker commits land onto the project branch for `work_id`.
+    pub fn record_landed_commit_watermark(
+        &self,
+        key: &str,
+        work_id: u64,
+        commits: &[(String, String)],
+        agent: Option<&str>,
+        now: u64,
+    ) -> Result<Option<WorkWorkingState>, String> {
+        let Some((sha, subject)) = commits.last() else {
+            return Ok(None);
+        };
+        let short_sha: String = sha.trim().chars().take(SHORT_SHA_CHARS).collect();
+        let subject = crate::text::one_line(subject);
+        let by = agent
+            .map(crate::text::one_line)
+            .filter(|name| !name.is_empty())
+            .map(|name| format!(" ({name})"))
+            .unwrap_or_default();
+        let belief_summary = if commits.len() == 1 {
+            format!("Landed {short_sha}{by}: {subject}")
+        } else {
+            format!(
+                "Landed {} commits (tip {short_sha}){by}: {subject}",
+                commits.len()
+            )
+        };
+
+        let mut patch = WorkingStatePatch::default();
+        if !short_sha.is_empty() {
+            patch
+                .set_watermarks
+                .insert("last_landed_commit".to_owned(), short_sha);
+        }
+        patch
+            .set_watermarks
+            .insert("last_landed_at".to_owned(), now.to_string());
+        patch.upsert_beliefs.push(sikemux_view::work::StateItem {
+            key: "last_landed_commit".to_owned(),
+            summary: belief_summary,
+            updated_at: now,
+        });
+        self.apply_patch(key, work_id, 0, patch, now).map(Some)
+    }
+
+    /// Records a bounded auto-watermark when a worker group completion barrier settles for `work_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_barrier_watermark(
+        &self,
+        key: &str,
+        work_id: u64,
+        group_id: &str,
+        outcome: &str,
+        settled_count: usize,
+        total_count: usize,
+        summary: Option<&str>,
+        now: u64,
+    ) -> Result<WorkWorkingState, String> {
+        let group_id =
+            crate::text::clipped(&crate::text::one_line(group_id), MAX_WATERMARK_ID_CHARS);
+        let outcome =
+            crate::text::clipped(&crate::text::one_line(outcome), MAX_WATERMARK_OUTCOME_CHARS);
+        let detail = summary
+            .map(crate::text::one_line)
+            .filter(|text| !text.is_empty());
+        let belief_summary = match detail {
+            Some(detail) => {
+                format!("Group {group_id} {outcome} ({settled_count}/{total_count}): {detail}")
+            }
+            None => format!("Group {group_id} {outcome} ({settled_count}/{total_count})"),
+        };
+
+        let mut patch = WorkingStatePatch::default();
+        if !group_id.is_empty() {
+            patch
+                .set_watermarks
+                .insert("last_barrier_group".to_owned(), group_id);
+        }
+        if !outcome.is_empty() {
+            patch
+                .set_watermarks
+                .insert("last_barrier_outcome".to_owned(), outcome);
+        }
+        patch
+            .set_watermarks
+            .insert("last_barrier_at".to_owned(), now.to_string());
+        patch.upsert_beliefs.push(sikemux_view::work::StateItem {
+            key: "last_barrier".to_owned(),
+            summary: belief_summary,
+            updated_at: now,
+        });
+        self.apply_patch(key, work_id, 0, patch, now)
     }
 
     /// Renders a compact structured prompt block injected when waking a standing or persistent Work.
@@ -746,5 +888,122 @@ mod tests {
                 Some(format!("v-{i}").as_str())
             );
         }
+    }
+
+    #[test]
+    fn auto_watermarks_record_ask_landed_commit_and_barrier_bounded() {
+        let dir = TestDir::new("working-state-auto-watermarks");
+        let store = WorkingStateStore::new(Some(&dir.0));
+        let now = 100_000u64;
+
+        // Seed existing lease_epoch and an open ask commitment.
+        let mut seed = WorkingStatePatch::default();
+        seed.upsert_commitments.push(CommitmentItem {
+            id: "ask:ask-42".to_owned(),
+            summary: "Wait for person approval on deploy".to_owned(),
+            owner: Some("Chief".to_owned()),
+            due_at: None,
+        });
+        let seeded = store.apply_patch("org/ops", 9, 4, seed, now).unwrap();
+        assert_eq!(seeded.lease_epoch, 4);
+
+        // 1. Ask resolution updates watermarks + belief, resolves matching commitment, and preserves lease_epoch.
+        let after_ask = store
+            .record_ask_watermark(
+                "org/ops",
+                9,
+                "ask-42",
+                "answered",
+                Some("Approved deploy window"),
+                now + 10,
+            )
+            .expect("ask watermark saved");
+        assert_eq!(after_ask.lease_epoch, 4);
+        assert_eq!(
+            after_ask.watermarks.get("last_ask_id").map(String::as_str),
+            Some("ask-42")
+        );
+        assert_eq!(
+            after_ask
+                .watermarks
+                .get("last_ask_outcome")
+                .map(String::as_str),
+            Some("answered")
+        );
+        assert!(after_ask.open_commitments.is_empty());
+
+        // 2. Empty commit list is a no-op; multi-commit batch records newest commit short SHA.
+        assert!(store
+            .record_landed_commit_watermark("org/ops", 9, &[], Some("worker-a"), now + 20)
+            .expect("empty landed commits succeeds")
+            .is_none());
+        let after_land = store
+            .record_landed_commit_watermark(
+                "org/ops",
+                9,
+                &[
+                    (
+                        "1111111111111111111111111111111111111111".to_owned(),
+                        "First commit".to_owned(),
+                    ),
+                    (
+                        "abcdef0123456789deadbeef0000000000000000".to_owned(),
+                        "Tip commit".to_owned(),
+                    ),
+                ],
+                Some("worker-a"),
+                now + 30,
+            )
+            .expect("landed commit watermark succeeds")
+            .expect("landed commit watermark saved");
+        assert_eq!(after_land.lease_epoch, 4);
+        assert_eq!(
+            after_land
+                .watermarks
+                .get("last_landed_commit")
+                .map(String::as_str),
+            Some("abcdef012345")
+        );
+
+        // 3. Barrier watermark records group + outcome + bounded belief.
+        let oversized_summary = "z".repeat(4_000);
+        let after_barrier = store
+            .record_barrier_watermark(
+                "org/ops",
+                9,
+                "grp-review",
+                "completed",
+                3,
+                3,
+                Some(&oversized_summary),
+                now + 40,
+            )
+            .expect("barrier watermark saved");
+        assert_eq!(after_barrier.lease_epoch, 4);
+        assert_eq!(
+            after_barrier
+                .watermarks
+                .get("last_barrier_group")
+                .map(String::as_str),
+            Some("grp-review")
+        );
+        assert_eq!(
+            after_barrier
+                .watermarks
+                .get("last_barrier_outcome")
+                .map(String::as_str),
+            Some("completed")
+        );
+        assert!(serialized_len(&after_barrier) <= MAX_WORKING_STATE_BYTES);
+
+        // Persists across flush + reload and renders into prompt context.
+        store.flush();
+        let reloaded = WorkingStateStore::new(Some(&dir.0));
+        let rendered = reloaded
+            .render_prompt_context("org/ops", 9, now + 50)
+            .expect("rendered working state");
+        assert!(rendered.contains("last_ask_id=ask-42"));
+        assert!(rendered.contains("last_landed_commit=abcdef012345"));
+        assert!(rendered.contains("last_barrier_group=grp-review"));
     }
 }

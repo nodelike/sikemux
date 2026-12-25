@@ -473,6 +473,7 @@ pub fn committed(
         return;
     }
     let mut state = core.boards().state.locked();
+    let key = state.key(project);
     let Some(board) = state.of_mut(project) else {
         return;
     };
@@ -501,6 +502,16 @@ pub fn committed(
     let over = card.commits.len().saturating_sub(MAX_COMMITS);
     card.commits.drain(..over);
     core.boards().save(&mut state, project);
+    drop(state);
+    if landed && !commits.is_empty() {
+        let _ = core.boards().working_state.record_landed_commit_watermark(
+            &key,
+            id,
+            commits,
+            Some(agent),
+            at,
+        );
+    }
 }
 
 /// What the code host says of `pull`, which card `id`'s commits went up in.

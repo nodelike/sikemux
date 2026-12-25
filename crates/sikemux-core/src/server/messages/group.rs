@@ -13,6 +13,7 @@ use crate::server::caller::text_param;
 use crate::server::connection::blocking;
 use crate::server::parts::Parts;
 use crate::server::roster::{self, listed};
+use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 
 pub(crate) const MAX_GROUP_ID_CHARS: usize = 128;
@@ -730,6 +731,7 @@ pub(super) async fn deliver_group_digest(
     kind: DigestKind,
     trigger_worker: Option<&str>,
 ) {
+    record_barrier_watermarks(core, barrier, &kind);
     let text = format_digest(barrier, &kind);
     let note = match kind {
         DigestKind::Settled => format!(
@@ -762,6 +764,67 @@ pub(super) async fn deliver_group_digest(
         note,
     )
     .await;
+}
+
+fn record_barrier_watermarks(core: &Core, barrier: &GroupBarrier, kind: &DigestKind) {
+    let project = core
+        .workspaces()
+        .agent(&barrier.lead_id)
+        .or_else(|| {
+            barrier
+                .members
+                .iter()
+                .find_map(|member| core.workspaces().agent(&member.agent_id))
+        })
+        .map(|agent| agent.project);
+    let Some(project) = project.filter(|project| !project.is_empty()) else {
+        return;
+    };
+    let mut work_ids = std::collections::BTreeSet::new();
+    for agent_id in std::iter::once(barrier.lead_id.as_str()).chain(
+        barrier
+            .members
+            .iter()
+            .map(|member| member.agent_id.as_str()),
+    ) {
+        if let Some(work_id) = crate::server::board::working_card_id(core, &project, agent_id) {
+            work_ids.insert(work_id);
+        }
+    }
+    if work_ids.is_empty() {
+        return;
+    }
+    let counts = barrier.counts();
+    let settled = counts.total.saturating_sub(counts.running);
+    let (outcome, summary) = match kind {
+        DigestKind::Settled => (
+            "settled",
+            format!(
+                "{} done, {} failed, {} awaiting ask",
+                counts.done, counts.failed, counts.awaiting_person_ask
+            ),
+        ),
+        DigestKind::FirstFail {
+            trigger_name,
+            reason,
+        } => ("first_fail", format!("@{trigger_name}: {reason}")),
+        DigestKind::TimedOut => (
+            "timed_out",
+            format!("{} done, {} running", counts.done, counts.running),
+        ),
+    };
+    for work_id in work_ids {
+        crate::server::board::record_barrier_watermark(
+            core,
+            &project,
+            work_id,
+            &barrier.group_id,
+            outcome,
+            settled,
+            counts.total,
+            Some(&summary),
+        );
+    }
 }
 
 async fn deliver_group_message(
