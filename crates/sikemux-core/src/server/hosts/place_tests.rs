@@ -1447,3 +1447,141 @@ fn zero_repo_managed_project_routes_to_warm_peer_when_local_lacks_repo() {
         selected.placed_because
     );
 }
+
+#[test]
+fn headless_browser_placement_and_selector_rules() {
+    // 1. `browser-headless` is a recognized capability selector.
+    let Some(Selector::Match(headless_req)) = Selector::parse("browser-headless") else {
+        panic!("browser-headless selector should parse");
+    };
+    assert_eq!(headless_req.capabilities, vec!["browser-headless"]);
+
+    let mut temple = host_status("linux", 16, 32, 0, &[("claude", 100)], &["cargo"]);
+    temple.capabilities = vec!["browser-headless".to_owned()];
+    temple.browser_headless = true;
+
+    let plan = role_plan("research", false, &[("claude", None, Some("medium"))]);
+
+    // 2. Standalone headless host satisfies inferred `needs_any_browser` when no desktop home exists.
+    let any_browser_req = Requirements {
+        needs_any_browser: true,
+        ..Requirements::default()
+    };
+    let standalone = select_host(
+        vec![HostInput {
+            key: LOCAL_KEY.to_owned(),
+            name: "temple".to_owned(),
+            link: None,
+            status: temple.clone(),
+            warm_repo: true,
+            active_load: 0,
+            pending: 0,
+        }],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "auto",
+            mode: AutoMode::Omitted,
+            plan: &plan,
+            req: &any_browser_req,
+            inferred_caps: &["browser"],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "linux",
+            local_active_load: 0,
+        },
+    )
+    .expect("standalone headless host should satisfy inferred browser need");
+    assert_eq!(standalone.key, LOCAL_KEY);
+
+    // 3. Explicit desktop `browser-home` selector still rejects headless-only host.
+    let Some(Selector::Match(desktop_only_req)) = Selector::parse("browser-home") else {
+        panic!("browser-home selector should parse");
+    };
+    let rejected = select_host(
+        vec![HostInput {
+            key: LOCAL_KEY.to_owned(),
+            name: "temple".to_owned(),
+            link: None,
+            status: temple.clone(),
+            warm_repo: true,
+            active_load: 0,
+            pending: 0,
+        }],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "browser-home",
+            mode: AutoMode::Explicit,
+            plan: &plan,
+            req: &desktop_only_req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "linux",
+            local_active_load: 0,
+        },
+    );
+    assert!(
+        rejected.is_err(),
+        "explicit browser-home must reject headless-only host"
+    );
+
+    // 4. Desktop browser_home (+25) still outscores headless-only (+10) when both are idle peers.
+    let mut throne = host_status("macos", 16, 32, 0, &[("claude", 100)], &["cargo"]);
+    throne.capabilities = vec!["desk".to_owned(), "browser".to_owned()];
+    throne.browser_home = true;
+    let empty_local = host_status("linux", 4, 8, 2, &[("claude", 100)], &["cargo"]);
+    let preferred = select_host(
+        vec![
+            HostInput {
+                key: LOCAL_KEY.to_owned(),
+                name: "shed-worker".to_owned(),
+                link: None,
+                status: empty_local,
+                warm_repo: false,
+                active_load: 2,
+                pending: 0,
+            },
+            HostInput {
+                key: "temple".to_owned(),
+                name: "temple".to_owned(),
+                link: Some(link("temple", "temple")),
+                status: temple,
+                warm_repo: false,
+                active_load: 0,
+                pending: 0,
+            },
+            HostInput {
+                key: "throne".to_owned(),
+                name: "throne".to_owned(),
+                link: Some(link("throne", "throne")),
+                status: throne,
+                warm_repo: false,
+                active_load: 0,
+                pending: 0,
+            },
+        ],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "auto",
+            mode: AutoMode::Omitted,
+            plan: &plan,
+            req: &any_browser_req,
+            inferred_caps: &["browser"],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "linux",
+            local_active_load: 2,
+        },
+    )
+    .expect("peer selection with both desktop and headless hosts");
+    assert_eq!(
+        preferred.key, "throne",
+        "awake desktop Browser Home should outscore headless-only peer"
+    );
+}

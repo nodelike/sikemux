@@ -6,7 +6,7 @@
 //! Any loopback URL (`localhost:<port>` / `127.0.0.1:<port>` / `[::1]:<port>`) opens a
 //! reverse loopback listener on the Browser Home that tunnels TCP back over the same link.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,11 +44,271 @@ const MAX_SCRIPT_URLS: usize = 8;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BrowserHome {
     Local,
+    LocalHeadless,
     Remote {
         host_id: String,
         host_name: String,
         os: String,
     },
+    RemoteHeadless {
+        host_id: String,
+        host_name: String,
+        os: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BrowserTarget {
+    LocalWindow,
+    LocalHeadless,
+    RemoteMesh {
+        host_id: String,
+        host_name: String,
+        os: String,
+    },
+}
+
+#[derive(Default)]
+struct BrowserRoutesInner {
+    tab_targets: HashMap<String, BrowserTarget>,
+    agent_targets: HashMap<String, BrowserTarget>,
+    agent_tabs: HashMap<String, HashSet<String>>,
+}
+
+/// Sticky tab and agent browser target pins.
+///
+/// Prevents mid-task split-brain when a desktop Browser Home wakes up or sleeps while an
+/// agent already has open tabs on `sikemux-browserd` (or vice versa).
+#[derive(Default)]
+pub(crate) struct BrowserRoutes {
+    inner: Mutex<BrowserRoutesInner>,
+}
+
+impl BrowserRoutes {
+    pub(crate) fn pinned_for(
+        &self,
+        agent_id: Option<&str>,
+        tab_id: Option<&str>,
+    ) -> Option<BrowserTarget> {
+        let inner = self.inner.locked();
+        if let Some(tab) = tab_id.filter(|id| !id.is_empty()) {
+            if let Some(target) = inner.tab_targets.get(tab) {
+                return Some(target.clone());
+            }
+        }
+        if let Some(agent) = agent_id.filter(|id| !id.is_empty()) {
+            if let Some(target) = inner.agent_targets.get(agent) {
+                return Some(target.clone());
+            }
+        }
+        None
+    }
+
+    pub(crate) fn target_for_tab(&self, tab_id: &str) -> Option<BrowserTarget> {
+        if tab_id.is_empty() {
+            return None;
+        }
+        self.inner.locked().tab_targets.get(tab_id).cloned()
+    }
+
+    pub(crate) fn record_tab(&self, tab_id: &str, agent_id: Option<&str>, target: &BrowserTarget) {
+        if tab_id.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.locked();
+        inner.tab_targets.insert(tab_id.to_owned(), target.clone());
+        if let Some(agent) = agent_id.filter(|id| !id.is_empty()) {
+            inner
+                .agent_tabs
+                .entry(agent.to_owned())
+                .or_default()
+                .insert(tab_id.to_owned());
+            inner.agent_targets.insert(agent.to_owned(), target.clone());
+        }
+    }
+
+    pub(crate) fn record_call(
+        &self,
+        method: &str,
+        agent_id: Option<&str>,
+        req_tab_id: Option<&str>,
+        response: &Value,
+        target: &BrowserTarget,
+    ) {
+        if method == "browser.page" {
+            return;
+        }
+        let mut inner = self.inner.locked();
+        let agent = agent_id.filter(|id| !id.is_empty());
+
+        if method == "browser.tab.close" {
+            if let Some(closed) = req_tab_id.filter(|id| !id.is_empty()) {
+                inner.tab_targets.remove(closed);
+                if let Some(agent_id) = agent {
+                    if let Some(tabs) = inner.agent_tabs.get_mut(agent_id) {
+                        tabs.remove(closed);
+                    }
+                } else {
+                    for tabs in inner.agent_tabs.values_mut() {
+                        tabs.remove(closed);
+                    }
+                }
+            }
+            if let Some(remaining) = extract_tabs_array(response) {
+                if let Some(agent_id) = agent {
+                    let prev = inner.agent_tabs.remove(agent_id).unwrap_or_default();
+                    for old in &prev {
+                        if !remaining.contains(old) {
+                            inner.tab_targets.remove(old);
+                        }
+                    }
+                    if remaining.is_empty() {
+                        inner.agent_targets.remove(agent_id);
+                    } else {
+                        for tab in &remaining {
+                            inner.tab_targets.insert(tab.clone(), target.clone());
+                        }
+                        inner.agent_tabs.insert(agent_id.to_owned(), remaining);
+                        inner
+                            .agent_targets
+                            .insert(agent_id.to_owned(), target.clone());
+                    }
+                }
+            } else if let Some(agent_id) = agent {
+                let empty = inner.agent_tabs.get(agent_id).is_none_or(HashSet::is_empty);
+                if empty {
+                    inner.agent_tabs.remove(agent_id);
+                    inner.agent_targets.remove(agent_id);
+                }
+            }
+            return;
+        }
+
+        let mut seen_tabs = HashSet::new();
+        if let Some(tab) = response
+            .get("tabId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            seen_tabs.insert(tab.to_owned());
+        }
+        let listed_tabs = extract_tabs_array(response);
+        if let Some(ref tabs) = listed_tabs {
+            seen_tabs.extend(tabs.iter().cloned());
+        }
+        if let Some(tab) = req_tab_id.filter(|id| !id.is_empty()) {
+            seen_tabs.insert(tab.to_owned());
+        }
+
+        for tab in &seen_tabs {
+            inner.tab_targets.insert(tab.clone(), target.clone());
+        }
+        if let Some(agent_id) = agent {
+            if !seen_tabs.is_empty() {
+                inner
+                    .agent_tabs
+                    .entry(agent_id.to_owned())
+                    .or_default()
+                    .extend(seen_tabs);
+                inner
+                    .agent_targets
+                    .insert(agent_id.to_owned(), target.clone());
+            } else if method == "browser.drive"
+                && !matches!(listed_tabs.as_ref(), Some(tabs) if tabs.is_empty())
+            {
+                inner
+                    .agent_targets
+                    .insert(agent_id.to_owned(), target.clone());
+            }
+        }
+    }
+
+    pub(crate) fn forget_tab(&self, tab_id: &str) {
+        let mut inner = self.inner.locked();
+        inner.tab_targets.remove(tab_id);
+        let mut emptied = Vec::new();
+        for (agent, tabs) in &mut inner.agent_tabs {
+            if tabs.remove(tab_id) && tabs.is_empty() {
+                emptied.push(agent.clone());
+            }
+        }
+        for agent in emptied {
+            inner.agent_tabs.remove(&agent);
+            inner.agent_targets.remove(&agent);
+        }
+    }
+
+    pub(crate) fn forget_agent(&self, agent_id: &str) {
+        let mut inner = self.inner.locked();
+        inner.agent_targets.remove(agent_id);
+        if let Some(tabs) = inner.agent_tabs.remove(agent_id) {
+            for tab in tabs {
+                inner.tab_targets.remove(&tab);
+            }
+        }
+    }
+
+    pub(crate) fn forget_host(&self, host_id: &str) {
+        self.forget_matching(
+            |target| matches!(target, BrowserTarget::RemoteMesh { host_id: id, .. } if id == host_id),
+        );
+    }
+
+    pub(crate) fn forget_headless(&self) {
+        self.forget_matching(|target| matches!(target, BrowserTarget::LocalHeadless));
+    }
+
+    pub(crate) fn forget_window(&self) {
+        self.forget_matching(|target| matches!(target, BrowserTarget::LocalWindow));
+    }
+
+    pub(crate) fn forget_remote(&self) {
+        self.forget_matching(|target| matches!(target, BrowserTarget::RemoteMesh { .. }));
+    }
+
+    fn forget_matching(&self, predicate: impl Fn(&BrowserTarget) -> bool) {
+        let mut inner = self.inner.locked();
+        let BrowserRoutesInner {
+            tab_targets,
+            agent_targets,
+            agent_tabs,
+        } = &mut *inner;
+        let mut dropped_tabs = HashSet::new();
+        tab_targets.retain(|tab, target| {
+            let drop = predicate(target);
+            if drop {
+                dropped_tabs.insert(tab.clone());
+            }
+            !drop
+        });
+        agent_targets.retain(|_, target| !predicate(target));
+        let mut emptied = Vec::new();
+        for (agent, tabs) in agent_tabs.iter_mut() {
+            tabs.retain(|tab| !dropped_tabs.contains(tab));
+            if tabs.is_empty() && !agent_targets.contains_key(agent) {
+                emptied.push(agent.clone());
+            }
+        }
+        for agent in emptied {
+            agent_tabs.remove(&agent);
+        }
+    }
+}
+
+fn extract_tabs_array(response: &Value) -> Option<HashSet<String>> {
+    let arr = response.get("tabs")?.as_array()?;
+    let mut ids = HashSet::new();
+    for item in arr {
+        if let Some(id) = item
+            .get("tabId")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            ids.insert(id.to_owned());
+        }
+    }
+    Some(ids)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -125,13 +385,30 @@ impl BrowserTunnels {
     }
 }
 
-/// Resolves the active Browser Home for this host: local when its desk window is open,
-/// else the highest-ranked connected linked host advertising `browser_home`.
+/// Resolves the active Browser Home for this host: local desktop window, else desktop
+/// Browser Mesh peer, else local headless `sikemux-browserd`, else headless Linux mesh peer.
+/// Under `HostMode::OrgShed`, remote mesh peers are never selected.
 pub(crate) fn active(core: &Core) -> Option<BrowserHome> {
     if core.window().is_open() {
         return Some(BrowserHome::Local);
     }
-    remote_home(core).map(|(host_id, host_name, os)| BrowserHome::Remote {
+    if core.host_mode().is_org_shed() {
+        return core
+            .headless_browser()
+            .is_available_for(core)
+            .then_some(BrowserHome::LocalHeadless);
+    }
+    if let Some((host_id, host_name, os)) = remote_desktop_home(core) {
+        return Some(BrowserHome::Remote {
+            host_id,
+            host_name,
+            os,
+        });
+    }
+    if core.headless_browser().is_available_for(core) {
+        return Some(BrowserHome::LocalHeadless);
+    }
+    remote_headless_home(core).map(|(host_id, host_name, os)| BrowserHome::RemoteHeadless {
         host_id,
         host_name,
         os,
@@ -146,10 +423,19 @@ pub(crate) fn status_json(core: &Core) -> Value {
         .iter()
         .filter(|link| core.hosts().is_connected(&link.id))
         .count();
+    let headless_available = core.headless_browser().is_available_for(core);
     match active(core) {
         Some(BrowserHome::Local) => json!({
             "available": true,
             "mode": "local",
+            "headlessAvailable": headless_available,
+            "linkedHosts": linked_hosts,
+            "connectedHosts": connected_hosts,
+        }),
+        Some(BrowserHome::LocalHeadless) => json!({
+            "available": true,
+            "mode": "local-headless",
+            "headlessAvailable": true,
             "linkedHosts": linked_hosts,
             "connectedHosts": connected_hosts,
         }),
@@ -158,15 +444,133 @@ pub(crate) fn status_json(core: &Core) -> Value {
             "mode": "remote",
             "hostName": host_name,
             "os": os,
+            "headlessAvailable": headless_available,
+            "linkedHosts": linked_hosts,
+            "connectedHosts": connected_hosts,
+        }),
+        Some(BrowserHome::RemoteHeadless { host_name, os, .. }) => json!({
+            "available": true,
+            "mode": "remote-headless",
+            "hostName": host_name,
+            "os": os,
+            "headlessAvailable": headless_available,
             "linkedHosts": linked_hosts,
             "connectedHosts": connected_hosts,
         }),
         None => json!({
             "available": false,
             "mode": "none",
+            "headlessAvailable": headless_available,
             "linkedHosts": linked_hosts,
             "connectedHosts": connected_hosts,
         }),
+    }
+}
+
+/// Evaluates the 7-rule browser routing policy for a `browser.*` or `vault.fill` request:
+/// 1. Local desktop window open -> `LocalWindow`
+/// 2. Sticky existing `tabId` (or agent active pin unless explicit `local: true` without `tabId`)
+/// 3. `HostMode::OrgShed` / explicit `local: true` / `SIKEMUX_BROWSER_PREFER_LOCAL` -> `LocalHeadless`
+/// 4. Connected awake Desktop Browser Home on Mesh -> `RemoteMesh`
+/// 5. Local `sikemux-browserd` available -> `LocalHeadless`
+/// 6. Connected peer with `browser_headless == true` -> `RemoteMesh`
+/// 7. Actionable error
+pub(crate) fn resolve_target(
+    core: &Core,
+    request: &HarnessRequest,
+) -> Result<BrowserTarget, String> {
+    if core.window().is_open() {
+        return Ok(BrowserTarget::LocalWindow);
+    }
+
+    let agent_id = request.agent_id.as_deref();
+    let tab_id = request
+        .params
+        .get("tabId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    let explicit_local = request.params.get("local").and_then(Value::as_bool) == Some(true);
+    let org_shed = core.host_mode().is_org_shed();
+    let local_headless_ready = core.headless_browser().is_available_for(core);
+
+    // Rule 2: Sticky tab/agent pin prevents mid-task split-brain when a Mac wakes or sleeps.
+    // Explicit `local: true` without a pinned `tabId` starts on local headless intentionally.
+    let pin_lookup = if explicit_local && tab_id.is_none() {
+        None
+    } else {
+        core.hosts().browser_routes.pinned_for(agent_id, tab_id)
+    };
+    if let Some(pinned) = pin_lookup {
+        if is_target_live(core, &pinned) {
+            return Ok(pinned);
+        }
+        if let Some(tab) = tab_id {
+            core.hosts().browser_routes.forget_tab(tab);
+        } else if let Some(agent) = agent_id {
+            core.hosts().browser_routes.forget_agent(agent);
+        }
+    }
+
+    // Rule 3: OrgShed hard isolation, explicit `local: true`, or `SIKEMUX_BROWSER_PREFER_LOCAL`.
+    if org_shed {
+        if local_headless_ready {
+            return Ok(BrowserTarget::LocalHeadless);
+        }
+        return Err(
+            "org shed hosts never route browser calls over personal Browser Mesh; install headless Linux browser support (sikemux-browserd + Xvfb) on this host"
+                .into(),
+        );
+    }
+    if explicit_local {
+        if local_headless_ready {
+            return Ok(BrowserTarget::LocalHeadless);
+        }
+        return Err(
+            "local headless browser was requested, but sikemux-browserd + Xvfb are not installed on this host"
+                .into(),
+        );
+    }
+    if core.headless_browser().prefer_local() && local_headless_ready {
+        return Ok(BrowserTarget::LocalHeadless);
+    }
+
+    // Rule 4: Connected awake Desktop Browser Home on Mesh.
+    if let Some((host_id, host_name, os)) = remote_desktop_home_for(core, agent_id) {
+        return Ok(BrowserTarget::RemoteMesh {
+            host_id,
+            host_name,
+            os,
+        });
+    }
+
+    // Rule 5: Local `sikemux-browserd` fallback.
+    if local_headless_ready {
+        return Ok(BrowserTarget::LocalHeadless);
+    }
+
+    // Rule 6: Connected peer advertising `browser_headless`.
+    if let Some((host_id, host_name, os)) = remote_headless_home_for(core, agent_id) {
+        return Ok(BrowserTarget::RemoteMesh {
+            host_id,
+            host_name,
+            os,
+        });
+    }
+
+    // Rule 7: Actionable error.
+    Err(
+        "no browser is available on this host or linked peers: open Sikemux on a desktop host, or install headless Linux browser support (sikemux-browserd + Xvfb)"
+            .into(),
+    )
+}
+
+pub(crate) fn is_target_live(core: &Core, target: &BrowserTarget) -> bool {
+    match target {
+        BrowserTarget::LocalWindow => core.window().is_open(),
+        BrowserTarget::LocalHeadless => core.headless_browser().is_available_for(core),
+        BrowserTarget::RemoteMesh { host_id, .. } => {
+            !core.host_mode().is_org_shed() && core.hosts().is_connected(host_id)
+        }
     }
 }
 
@@ -185,13 +589,16 @@ pub(crate) fn unwrap_remote_agent_id(agent_id: &str) -> &str {
         .unwrap_or(agent_id)
 }
 
-/// Best connected linked host currently serving as a Browser Home for `agent_id`.
+/// Best connected linked host currently serving as a Desktop Browser Home for `agent_id`.
 /// Prefers the spawning lead's host when it can serve browser calls so remote workers
 /// always land on the person's active desk browser instead of an unrelated idle peer.
-pub(crate) fn remote_home_for(
+pub(crate) fn remote_desktop_home_for(
     core: &Core,
     agent_id: Option<&str>,
 ) -> Option<(String, String, String)> {
+    if core.host_mode().is_org_shed() {
+        return None;
+    }
     if let Some(id) = agent_id {
         if let Some(lead_host) = route::lead_host(core, id) {
             if core.hosts().is_connected(&lead_host) {
@@ -206,11 +613,14 @@ pub(crate) fn remote_home_for(
             }
         }
     }
-    remote_home(core)
+    remote_desktop_home(core)
 }
 
-/// Best connected linked host currently serving as a Browser Home, if any.
-pub(crate) fn remote_home(core: &Core) -> Option<(String, String, String)> {
+/// Best connected linked host currently serving as a Desktop Browser Home, if any.
+pub(crate) fn remote_desktop_home(core: &Core) -> Option<(String, String, String)> {
+    if core.host_mode().is_org_shed() {
+        return None;
+    }
     type HomeRank = (u8, u8, u8, u8, u8, u32, String);
     type HomeInfo = (String, String, String);
     let mut best: Option<(HomeRank, HomeInfo)> = None;
@@ -262,20 +672,96 @@ pub(crate) fn remote_home(core: &Core) -> Option<(String, String, String)> {
     best.map(|(_, value)| value)
 }
 
-/// Forwards a `browser.*` tool request from this headless host to the active remote Browser Home,
-/// tunneling any loopback dev-server ports automatically and transferring local `browser.page`
-/// previews as self-contained HTML over the link body channel.
-pub(crate) async fn forward_browser(
+/// Best connected linked host currently advertising `browser_headless` for `agent_id`.
+pub(crate) fn remote_headless_home_for(
+    core: &Core,
+    agent_id: Option<&str>,
+) -> Option<(String, String, String)> {
+    if core.host_mode().is_org_shed() {
+        return None;
+    }
+    if let Some(id) = agent_id {
+        if let Some(lead_host) = route::lead_host(core, id) {
+            if core.hosts().is_connected(&lead_host) {
+                if let (Some(link), Some(status)) = (
+                    core.remote().link(&lead_host),
+                    core.hosts().machines.get(&lead_host),
+                ) {
+                    if status.browser_headless || status.has_capability("browser-headless") {
+                        return Some((link.id, link.name, status.os));
+                    }
+                }
+            }
+        }
+    }
+    remote_headless_home(core)
+}
+
+/// Best connected linked host currently advertising `browser_headless`, if any.
+pub(crate) fn remote_headless_home(core: &Core) -> Option<(String, String, String)> {
+    if core.host_mode().is_org_shed() {
+        return None;
+    }
+    type HomeRank = (u8, u8, u32, String);
+    type HomeInfo = (String, String, String);
+    let mut best: Option<(HomeRank, HomeInfo)> = None;
+    for link in core.remote().links() {
+        if !core.hosts().is_connected(&link.id) {
+            continue;
+        }
+        let Some(status) = core.hosts().machines.get(&link.id) else {
+            continue;
+        };
+        if !(status.browser_headless || status.has_capability("browser-headless")) {
+            continue;
+        }
+        let lead_rank = if core
+            .hosts()
+            .team
+            .on(&link.id)
+            .iter()
+            .any(|foreign| foreign.role == ForeignRole::Lead)
+        {
+            0
+        } else {
+            1
+        };
+        let pressure_rank = status.pressure.max_level() as u8;
+        let key = (
+            lead_rank,
+            pressure_rank,
+            status.active_agents,
+            link.id.clone(),
+        );
+        if best.as_ref().is_none_or(|(best_key, _)| key < *best_key) {
+            best = Some((key, (link.id, link.name, status.os)));
+        }
+    }
+    best.map(|(_, value)| value)
+}
+
+#[cfg(test)]
+pub(crate) fn remote_home_for(
+    core: &Core,
+    agent_id: Option<&str>,
+) -> Option<(String, String, String)> {
+    remote_desktop_home_for(core, agent_id)
+}
+
+#[cfg(test)]
+pub(crate) fn remote_home(core: &Core) -> Option<(String, String, String)> {
+    remote_desktop_home(core)
+}
+
+/// Forwards a `browser.*` tool request to a specific linked peer (`home_id`), tunneling any
+/// loopback dev-server ports automatically and transferring local `browser.page` previews
+/// as self-contained HTML over the link body channel.
+pub(crate) async fn forward_browser_to(
     core: &Arc<Core>,
+    home_id: &str,
+    home_name: &str,
     mut request: HarnessRequest,
 ) -> Result<Value, String> {
-    let Some((home_id, home_name, _)) = remote_home_for(core, request.agent_id.as_deref()) else {
-        return Err(
-            "no browser home is reachable: open Sikemux on this computer or connect a linked host with an open desk window"
-                .into(),
-        );
-    };
-
     let is_page_preview = request.method == "browser.page";
     let staged_preview = if is_page_preview {
         Some(prepare_remote_page_preview(core, &request).await?)
@@ -283,7 +769,7 @@ pub(crate) async fn forward_browser(
         None
     };
 
-    rewrite_request_loopback(core, &home_id, &mut request).await?;
+    rewrite_request_loopback(core, home_id, &mut request).await?;
 
     let params = params_of::<asks::BrowserCall>(&BrowserCallParams {
         method: request.method,
@@ -293,7 +779,7 @@ pub(crate) async fn forward_browser(
     });
     let mut answer = ask(
         core,
-        &home_id,
+        home_id,
         asks::BrowserCall::METHOD,
         params,
         staged_preview.as_ref().map(|file| file.path()),
@@ -592,7 +1078,8 @@ async fn ensure_outbound_tunnel(
     Ok(remote_local_port)
 }
 
-/// Runs a `browser.*` tool call sent by linked host `from_host` on this Browser Home's desk.
+/// Runs a `browser.*` tool call sent by linked host `from_host` on this Browser Home's desk
+/// window, or on its standalone headless browser daemon when serving as a Rule 6 headless peer.
 pub(super) async fn call_here(
     core: &Arc<Core>,
     from_host: &str,
@@ -602,13 +1089,29 @@ pub(super) async fn call_here(
     if !params.method.starts_with("browser.") {
         return Err("only browser.* calls may route to a browser home".into());
     }
-    if !core.window().is_open() {
-        return Err("this host's desk window is closed, so it cannot serve as browser home".into());
+    if core.host_mode().is_org_shed() {
+        return Err("org shed hosts do not serve remote Browser Mesh calls".into());
+    }
+    let use_window = core.window().is_open();
+    if !use_window && !core.headless_browser().is_available_for(core) {
+        return Err(
+            "this host has no open desk window or headless browser available to serve browser calls"
+                .into(),
+        );
     }
     if let Value::Object(map) = &mut params.params {
         map.remove("_prebuilt");
         if matches!(params.method.as_str(), "browser.drive" | "browser.upload") {
             map.insert("uploadFrom".to_owned(), json!([]));
+        }
+        if params.method == "browser.takeover.pin" {
+            if let Some(allowed) = map.get_mut("allowedAgents").and_then(Value::as_array_mut) {
+                for entry in allowed.iter_mut() {
+                    if let Some(id) = entry.as_str() {
+                        *entry = Value::String(remote_browser_agent_id(from_host, id));
+                    }
+                }
+            }
         }
     }
     let is_page_preview = params.method == "browser.page";
@@ -643,28 +1146,56 @@ pub(super) async fn call_here(
         method: params.method.clone(),
         params: params.params,
     };
-    let call = core
-        .window()
-        .call(
-            WindowCall::Harness {
-                request: serde_json::to_value(&request).map_err(|error| error.to_string())?,
-            },
-            "use the browser",
-            false,
-            pinned,
-        )
-        .map_err(|error| error.to_string())?;
-    let outcome = match tokio::time::timeout(BROWSER_CALL_WAIT, call.answer).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => Err("Sikemux's window closed before answering the browser call".into()),
-        Err(_) => {
-            core.window().forget(call.id);
-            Err(format!(
-                "browser home timed out answering {}",
-                params.method
-            ))
+    let encoded = serde_json::to_value(&request).map_err(|error| error.to_string())?;
+    let mut outcome = if use_window {
+        let call = core
+            .window()
+            .call(
+                WindowCall::Harness { request: encoded },
+                "use the browser",
+                false,
+                pinned,
+            )
+            .map_err(|error| error.to_string())?;
+        match tokio::time::timeout(BROWSER_CALL_WAIT, call.answer).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("Sikemux's window closed before answering the browser call".into()),
+            Err(_) => {
+                core.window().forget(call.id);
+                Err(format!(
+                    "browser home timed out answering {}",
+                    params.method
+                ))
+            }
         }
+    } else {
+        core.headless_browser()
+            .call(
+                core,
+                WindowCall::Harness { request: encoded },
+                "use the browser",
+                BROWSER_CALL_WAIT,
+                format!(
+                    "headless browser peer timed out answering {}",
+                    params.method
+                ),
+            )
+            .await
     };
+    if params.method == "browser.takeover.pin" {
+        if let Ok(ref mut value) = outcome {
+            if let Some(agent_val) = value
+                .get_mut("tab")
+                .and_then(Value::as_object_mut)
+                .and_then(|tab| tab.get_mut("agentId"))
+            {
+                if let Some(scoped) = agent_val.as_str() {
+                    let unwrapped = unwrap_remote_agent_id(scoped).to_owned();
+                    *agent_val = Value::String(unwrapped);
+                }
+            }
+        }
+    }
     if is_page_preview {
         if let Ok(ref value) = outcome {
             cleanup_remote_preview_saved(value);

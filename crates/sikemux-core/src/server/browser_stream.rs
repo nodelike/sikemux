@@ -33,7 +33,7 @@ async fn forward<P: Serialize, R: DeserializeOwned>(
         "params": params,
     });
     if !core.window().is_open() {
-        if core.headless_browser().is_available() {
+        if core.headless_browser().is_available_for(core) {
             let value = core
                 .headless_browser()
                 .call(

@@ -34,7 +34,6 @@ use sikemux_wire::protocol::WindowCall;
 
 use crate::server::connection::ClientId;
 use crate::server::part::Part;
-#[cfg(target_os = "linux")]
 use crate::server::parts::Parts;
 use crate::server::serving::ServeParts;
 use crate::server::Core;
@@ -62,6 +61,7 @@ pub(crate) struct BrowserdConfig {
     pub idle_timeout_secs: u64,
     pub max_memory_mb: Option<u64>,
     pub allow_container_no_userns: bool,
+    pub prefer_local: bool,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -78,6 +78,9 @@ impl BrowserdConfig {
             std::env::var("SIKEMUX_BROWSER_ALLOW_CONTAINER_NO_USERNS")
                 .ok()
                 .as_deref(),
+            std::env::var("SIKEMUX_BROWSER_PREFER_LOCAL")
+                .ok()
+                .as_deref(),
         )
     }
 
@@ -85,6 +88,7 @@ impl BrowserdConfig {
         idle_secs: Option<&str>,
         max_memory_mb: Option<&str>,
         allow_no_userns: Option<&str>,
+        prefer_local: Option<&str>,
     ) -> Self {
         let idle_timeout_secs = idle_secs
             .and_then(|raw| raw.trim().parse::<u64>().ok())
@@ -94,15 +98,16 @@ impl BrowserdConfig {
             .and_then(|raw| raw.trim().parse::<u64>().ok())
             .filter(|mb| *mb > 0);
         let allow_container_no_userns = allow_no_userns.is_some_and(parse_truthy);
+        let prefer_local = prefer_local.is_some_and(parse_truthy);
         Self {
             idle_timeout_secs,
             max_memory_mb,
             allow_container_no_userns,
+            prefer_local,
         }
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn parse_truthy(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
@@ -141,6 +146,20 @@ impl HeadlessBrowser {
         {
             false
         }
+    }
+
+    /// True when a headless browser daemon is already registered or can be lazily started here.
+    pub(crate) fn is_available_for(&self, core: &Core) -> bool {
+        core.window().has_headless_browser() || self.is_available()
+    }
+
+    /// True when `SIKEMUX_BROWSER_PREFER_LOCAL` asks this host to prefer local headless fallback
+    /// over a remote desktop Browser Home when local headless is available.
+    pub(crate) fn prefer_local(&self) -> bool {
+        std::env::var("SIKEMUX_BROWSER_PREFER_LOCAL")
+            .ok()
+            .as_deref()
+            .is_some_and(parse_truthy)
     }
 
     /// Ensures `sikemux-browserd` is running and registered with `core.window()`.
@@ -341,9 +360,15 @@ impl HeadlessBrowser {
 }
 
 impl Part for HeadlessBrowser {
-    fn client_gone(&self, _core: &Arc<Core>, _client: ClientId) {
+    fn client_gone(&self, core: &Arc<Core>, _client: ClientId) {
         #[cfg(target_os = "linux")]
         self.reap_if_exited();
+        if !core.window().has_headless_browser() {
+            core.hosts().browser_routes.forget_headless();
+        }
+        if !core.window().is_open() {
+            core.hosts().browser_routes.forget_window();
+        }
     }
 }
 
@@ -437,20 +462,23 @@ mod tests {
 
     #[test]
     fn config_parses_defaults_clamps_and_flags() {
-        let default_cfg = BrowserdConfig::parse(None, None, None);
+        let default_cfg = BrowserdConfig::parse(None, None, None, None);
         assert_eq!(default_cfg.idle_timeout_secs, 900);
         assert_eq!(default_cfg.max_memory_mb, None);
         assert!(!default_cfg.allow_container_no_userns);
+        assert!(!default_cfg.prefer_local);
 
-        let clamped_low = BrowserdConfig::parse(Some("5"), Some("0"), Some("true"));
+        let clamped_low = BrowserdConfig::parse(Some("5"), Some("0"), Some("true"), Some("yes"));
         assert_eq!(clamped_low.idle_timeout_secs, 30);
         assert_eq!(clamped_low.max_memory_mb, None);
         assert!(clamped_low.allow_container_no_userns);
+        assert!(clamped_low.prefer_local);
 
-        let custom = BrowserdConfig::parse(Some("600"), Some("2048"), Some("1"));
+        let custom = BrowserdConfig::parse(Some("600"), Some("2048"), Some("1"), Some("0"));
         assert_eq!(custom.idle_timeout_secs, 600);
         assert_eq!(custom.max_memory_mb, Some(2048));
         assert!(custom.allow_container_no_userns);
+        assert!(!custom.prefer_local);
     }
 
     #[cfg(unix)]

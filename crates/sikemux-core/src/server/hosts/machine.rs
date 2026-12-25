@@ -545,7 +545,7 @@ fn cached_capabilities(core: &Core) -> Vec<String> {
                 changed = true;
             }
         }
-    } else if core.headless_browser().is_available()
+    } else if core.headless_browser().is_available_for(core)
         && !caps.iter().any(|seen| seen == "browser-headless")
     {
         caps.push("browser-headless".to_owned());
@@ -945,7 +945,8 @@ pub(crate) fn status_here(core: &Core) -> HostStatus {
         tools: cached_tools(),
         clis: signed_in_clis_here(core, epoch_ms()),
         browser_home: core.window().is_open(),
-        browser_headless: !core.window().is_open() && core.headless_browser().is_available(),
+        browser_headless: !core.window().is_open()
+            && core.headless_browser().is_available_for(core),
         tailnet_id: core.tailscale().own_node_id(),
         addresses: super::own_addresses(core),
     }
