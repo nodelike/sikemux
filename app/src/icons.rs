@@ -16,7 +16,11 @@ macro_rules! icons {
         impl Icon {
             /// The icon drawn from `assets/icons/{file}.svg`, as the core names our tools' icons.
             pub fn named(file: &str) -> Option<Icon> {
-                match file { $($file => Some(Icon::$icon),)* _ => None }
+                match file {
+                    $($file => Some(Icon::$icon),)*
+                    "agents" => Some(Icon::Agent),
+                    _ => None,
+                }
             }
 
             pub fn path(self) -> &'static str {
@@ -43,7 +47,6 @@ icons!(
     Actions => "actions",
     Activity => "activity",
     Agent => "agent",
-    Agents => "agents",
     ArrowDown => "arrow-down",
     ArrowLeft => "arrow-left",
     ArrowRight => "arrow-right",

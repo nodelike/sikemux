@@ -260,16 +260,13 @@ export const IconTimer = makeSvgIcon(
     </>,
 );
 export const IconAgent = makeSvgIcon(
-    <path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z" />,
-);
-export const IconAgents = makeSvgIcon(
     <>
-        <path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z" />
-        <path d="M20 2v4" />
-        <path d="M22 4h-4" />
-        <circle cx="4" cy="20" r="2" />
+        <rect x="2" y="4.5" width="20" height="15" rx="6" />
+        <rect x="7" y="9.5" width="3" height="5" rx="1.5" fill="currentColor" stroke="none" />
+        <rect x="14" y="9.5" width="3" height="5" rx="1.5" fill="currentColor" stroke="none" />
     </>,
 );
+export const IconAgents = IconAgent;
 export const IconWindow = makeSvgIcon(
     <>
         <rect x="2" y="4" width="20" height="16" rx="2" />

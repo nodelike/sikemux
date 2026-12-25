@@ -151,7 +151,7 @@ pub(super) fn face(holder: &Holder, size: f32, me: &Me, cx: &App) -> Div {
         Holder::Person(name) => ui::initials(name, name, size, cx),
         Holder::Agents => disc(size, t)
             .bg(t.accent.opacity(0.16))
-            .child(ui::icon(Icon::Agents, size * 0.6).text_color(t.accent)),
+            .child(ui::icon(Icon::Agent, size * 0.6).text_color(t.accent)),
     }
 }
 
