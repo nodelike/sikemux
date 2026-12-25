@@ -298,14 +298,33 @@ impl Director {
         let logos = &self.logos;
         self.cx.update(|cx| {
             bench.update(cx, |bench, cx| {
-                bench.take_servers(servers.clone(), cx);
+                let on_account =
+                    |org: &sikemux_view::device::ServerOrgView| sikemux_view::device::AccountOrg {
+                        id: org.id.clone(),
+                        name: org.name.clone(),
+                        role: org.role,
+                        active: org.active,
+                        preview: org.preview,
+                        hidden: org.hidden,
+                        logo: org.logo.clone(),
+                    };
+                // Held before the servers show, so the window never asks the core for them.
                 #[cfg(feature = "drive")]
-                for (logo, png) in logos {
+                {
+                    let all: Vec<_> = (servers.iter().flat_map(|server| &server.orgs))
+                        .map(on_account)
+                        .collect();
                     let held = cx.default_global::<sikemux_gpui::drive::OrgLogos>();
-                    if held.stage(logo, png) {
+                    held.follow(&all);
+                    let mut staged = false;
+                    for (logo, png) in logos {
+                        staged |= held.stage(logo, png);
+                    }
+                    if staged {
                         bench.redraw_all(cx);
                     }
                 }
+                bench.take_servers(servers.clone(), cx);
                 let Some(view) = bench.feeds.this.view.as_mut() else {
                     return;
                 };
@@ -315,15 +334,7 @@ impl Director {
                 if let Some(account) = view.account.as_deref_mut() {
                     let theirs = (servers.iter().filter(|server| server.primary))
                         .flat_map(|server| &server.orgs)
-                        .map(|org| sikemux_view::device::AccountOrg {
-                            id: org.id.clone(),
-                            name: org.name.clone(),
-                            role: org.role,
-                            active: org.active,
-                            preview: org.preview,
-                            hidden: org.hidden,
-                            logo: org.logo.clone(),
-                        })
+                        .map(on_account)
                         .collect();
                     moved = account.orgs != theirs;
                     account.orgs = theirs;
