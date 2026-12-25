@@ -11,7 +11,7 @@ use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FontWeight,
+    div, px, AnyElement, App, AsyncApp, ClickEvent, Context, Entity, EventEmitter, FontWeight,
     HighlightStyle, Hsla, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, StyledText, Subscription, WeakEntity, Window,
 };
@@ -96,6 +96,7 @@ impl SpeechPlayer {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn rate_for_tone(tone: VoiceTone) -> &'static str {
         match tone {
             VoiceTone::Calm => "175",
@@ -109,63 +110,94 @@ impl SpeechPlayer {
         text: String,
         tone: VoiceTone,
         cx: &mut Context<LiveCall>,
-        on_done: impl FnOnce(&mut LiveCall, &mut Context<LiveCall>) + 'static,
+        on_done: impl FnOnce(Option<VoiceDuetUpdateParams>, &mut AsyncApp) + 'static,
+    ) {
+        self.speak_with(
+            move |generation, active_pid, epoch| {
+                #[cfg(target_os = "macos")]
+                run_macos_say(
+                    text,
+                    Self::rate_for_tone(tone),
+                    generation,
+                    active_pid,
+                    epoch,
+                );
+                #[cfg(not(target_os = "macos"))]
+                let _ = (text, tone, generation, active_pid, epoch);
+            },
+            cx,
+            on_done,
+        );
+    }
+
+    fn speak_with(
+        &self,
+        play: impl FnOnce(Arc<AtomicU64>, Arc<AtomicU32>, u64) + Send + 'static,
+        cx: &mut Context<LiveCall>,
+        on_done: impl FnOnce(Option<VoiceDuetUpdateParams>, &mut AsyncApp) + 'static,
     ) {
         self.stop();
         let epoch = self.generation.load(Ordering::SeqCst);
         let active_pid = Arc::clone(&self.active_pid);
         let generation = Arc::clone(&self.generation);
-        let rate = Self::rate_for_tone(tone);
         cx.spawn(async move |this, cx| {
-            #[cfg(target_os = "macos")]
-            {
-                let active_pid = Arc::clone(&active_pid);
-                let generation = Arc::clone(&generation);
-                cx.background_executor()
-                    .spawn(async move {
-                        use std::io::Write as _;
-
-                        if generation.load(Ordering::SeqCst) != epoch {
-                            return;
-                        }
-                        let spawned = sikemux_process::user_environment::command("/usr/bin/say")
-                            .args(["-r", rate, "-f", "-"])
-                            .stdin(sikemux_process::command::Stdio::piped())
-                            .stdout(sikemux_process::command::Stdio::null())
-                            .stderr(sikemux_process::command::Stdio::null())
-                            .spawn();
-                        let Ok(mut child) = spawned else {
-                            return;
-                        };
-                        let pid = child.id();
-                        active_pid.store(pid, Ordering::SeqCst);
-                        if generation.load(Ordering::SeqCst) != epoch {
-                            active_pid
-                                .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst)
-                                .ok();
-                            sikemux_process::terminate_tree(pid, true);
-                            let _ = child.wait();
-                            return;
-                        }
-                        if let Some(mut stdin) = child.stdin.take() {
-                            let _ = stdin.write_all(text.as_bytes());
-                        }
-                        let _ = child.wait();
-                        active_pid
-                            .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst)
-                            .ok();
-                    })
-                    .await;
-            }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (text, rate, active_pid);
+            let play_generation = Arc::clone(&generation);
+            cx.background_executor()
+                .spawn(async move {
+                    play(play_generation, active_pid, epoch);
+                })
+                .await;
 
             if generation.load(Ordering::SeqCst) == epoch {
-                let _ = this.update(cx, |call, cx| on_done(call, cx));
+                // Release the LiveCall borrow before invoking on_done so callers can read/update it.
+                if let Ok(params) = this.update(cx, |call, cx| call.return_to_listening(cx)) {
+                    on_done(params, cx);
+                }
             }
         })
         .detach();
     }
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_say(
+    text: String,
+    rate: &'static str,
+    generation: Arc<AtomicU64>,
+    active_pid: Arc<AtomicU32>,
+    epoch: u64,
+) {
+    use std::io::Write as _;
+
+    if generation.load(Ordering::SeqCst) != epoch {
+        return;
+    }
+    let spawned = sikemux_process::user_environment::command("/usr/bin/say")
+        .args(["-r", rate, "-f", "-"])
+        .stdin(sikemux_process::command::Stdio::piped())
+        .stdout(sikemux_process::command::Stdio::null())
+        .stderr(sikemux_process::command::Stdio::null())
+        .spawn();
+    let Ok(mut child) = spawned else {
+        return;
+    };
+    let pid = child.id();
+    active_pid.store(pid, Ordering::SeqCst);
+    if generation.load(Ordering::SeqCst) != epoch {
+        active_pid
+            .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .ok();
+        sikemux_process::terminate_tree(pid, true);
+        let _ = child.wait();
+        return;
+    }
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let _ = child.wait();
+    active_pid
+        .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .ok();
 }
 
 impl Drop for SpeechPlayer {
@@ -656,7 +688,7 @@ impl LiveCall {
         text: String,
         tone: VoiceTone,
         cx: &mut Context<Self>,
-        on_done: impl FnOnce(&mut LiveCall, &mut Context<Self>) + 'static,
+        on_done: impl FnOnce(Option<VoiceDuetUpdateParams>, &mut AsyncApp) + 'static,
     ) {
         self.player.speak(text, tone, cx, on_done);
     }
@@ -1817,8 +1849,7 @@ impl Workbench {
                 .map_or(VoiceTone::Calm, |cfg| cfg.speaking_voice);
             let bench_weak = cx.weak_entity();
             self.live_call.update(cx, |call, cx| {
-                call.speak_reply(spoken_text, tone, cx, move |call, cx| {
-                    let params = call.return_to_listening(cx);
+                call.speak_reply(spoken_text, tone, cx, move |params, cx| {
                     let _ = bench_weak.update(cx, |bench, cx| {
                         if let Some(params) = params {
                             if !params.session_id.starts_with("pending-") {
@@ -2150,5 +2181,112 @@ mod tests {
             assert!(spoken.is_none());
             assert!(resume);
         });
+    }
+
+    #[gpui::test]
+    fn speech_completion_releases_live_call_borrow_before_on_done(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+
+        let call = cx.new(|_| LiveCall::default());
+        let call_handle = call.clone();
+        let finished = Rc::new(Cell::new(false));
+        let finished_cb = Rc::clone(&finished);
+
+        call.update(cx, |live, cx| {
+            live.start_local(
+                "vduet-3".into(),
+                Some("chief-1".into()),
+                "@Chief".into(),
+                None,
+                true,
+                true,
+                None,
+                90,
+                cx,
+            );
+            live.record_user_turn("status?".into(), None, true, cx);
+            let (_, spoken, _) = live.record_agent_state(
+                "chief-1",
+                false,
+                None,
+                Some("status?".into()),
+                Some(("reply-1".into(), "All good.".into())),
+                cx,
+            );
+            assert_eq!(spoken.as_deref(), Some("All good."));
+            assert_eq!(live.active().unwrap().phase, VoiceCallPhase::Speaking);
+
+            live.player.speak_with(
+                |_, _, _| {},
+                cx,
+                move |params, cx| {
+                    assert_eq!(
+                        params.as_ref().and_then(|p| p.phase),
+                        Some(VoiceCallPhase::Listening)
+                    );
+                    // Reading and updating LiveCall here panicked with re-entrant borrow in SIKEMUX-DESKTOP-1C.
+                    let phase = call_handle.read_with(cx, |live, _| live.active().map(|c| c.phase));
+                    assert_eq!(phase, Some(VoiceCallPhase::Listening));
+                    call_handle.update(cx, |_, cx| {
+                        cx.emit(CallEvent::Notice("resumed".into()));
+                    });
+                    finished_cb.set(true);
+                },
+            );
+        });
+
+        cx.run_until_parked();
+        assert!(finished.get());
+        assert_eq!(
+            call.read_with(cx, |live, _| live.active().map(|c| c.phase)),
+            Some(VoiceCallPhase::Listening)
+        );
+    }
+
+    #[gpui::test]
+    fn speech_stopped_before_completion_skips_on_done(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+
+        let call = cx.new(|_| LiveCall::default());
+        let called = Rc::new(Cell::new(false));
+        let called_cb = Rc::clone(&called);
+
+        call.update(cx, |live, cx| {
+            live.start_local(
+                "vduet-4".into(),
+                Some("chief-1".into()),
+                "@Chief".into(),
+                None,
+                true,
+                true,
+                None,
+                90,
+                cx,
+            );
+            live.record_user_turn("status?".into(), None, true, cx);
+            live.record_agent_state(
+                "chief-1",
+                false,
+                None,
+                Some("status?".into()),
+                Some(("reply-2".into(), "All good.".into())),
+                cx,
+            );
+            live.player.speak_with(
+                |_, _, _| {},
+                cx,
+                move |_, _| {
+                    called_cb.set(true);
+                },
+            );
+            live.barge_in(cx);
+        });
+
+        cx.run_until_parked();
+        assert!(!called.get());
+        assert_eq!(
+            call.read_with(cx, |live, _| live.active().map(|c| c.phase)),
+            Some(VoiceCallPhase::BargeIn)
+        );
     }
 }
