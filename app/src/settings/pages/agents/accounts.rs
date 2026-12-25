@@ -456,7 +456,7 @@ pub fn dialog(
     Some(dialog::floating(px(440.), body, go, close).into_any_element())
 }
 
-/// Answers the add-account dialog as its main button does: adds the named account, hands on the
+/// Answers the add-account dialog as its main button does: adds the account, hands on the
 /// code typed, or closes the dialog once the account has signed in.
 fn submit(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
     let Some(open) = &bench.accounts.dialog else {
@@ -487,8 +487,8 @@ fn brand(bench: &Workbench, provider: &str) -> String {
         .to_owned()
 }
 
-/// What the add-account dialog shows: a name, then the agent's own login
-/// in the browser, then who it signed in as.
+/// What the add-account dialog shows: the agent's own login in the browser, then who it
+/// signed in as.
 fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_in::Screen> {
     let open = bench.accounts.dialog.as_ref()?;
     let place = &open.place;
@@ -530,7 +530,6 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
         }
         (None, _) => {
             let brand = brand.clone();
-            let empty = open.name.read(cx).value().trim().is_empty();
             let signed_out: Vec<&Profile> = bench
                 .accounts
                 .of_on(place, &open.provider)
@@ -544,6 +543,9 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
             let again = (!signed_out.is_empty()).then(|| {
                 sign_in::choices().children(signed_out.into_iter().map(|profile| {
                     let id = profile.id.clone();
+                    let known = accounts::status_on(bench, place, profile)
+                        .and_then(|status| status.as_ref().ok());
+                    let name = profile.shown_name(known);
                     let again = {
                         let id = id.clone();
                         on(this, move |bench, window, cx| {
@@ -558,7 +560,7 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
                             sign_in::choice(
                                 SharedString::from(format!("sign-in-again-{id}")),
                                 accounts::avatar(bench.accounts.avatar_on(place, profile), 18.),
-                                profile.name.clone(),
+                                name.clone(),
                                 t!("Signed out"),
                                 cx,
                             )
@@ -575,7 +577,7 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
                                 sign_in::choice_beside(
                                     SharedString::from(format!("sign-in-remove-{id}")),
                                     Icon::Trash,
-                                    t!("Remove {name}", name = profile.name),
+                                    t!("Remove {name}", name = name),
                                     cx,
                                 )
                                 .clicks(remove),
@@ -596,7 +598,6 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
                     "Sign in with {label}'s own login in your browser.",
                     label = label
                 ))
-                .child(sign_in::Field::new(t!("Name"), &open.name))
                 .children((open.failed.clone()).map(|why| sign_in::error(why, cx)))
                 .child(
                     ui::Button::new(
@@ -609,7 +610,7 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
                         ui::Variant::Primary,
                     )
                     .wide()
-                    .disabled(open.busy || empty)
+                    .disabled(open.busy)
                     .on_click(on(this, move |bench, window, cx| {
                         accounts::add(bench, brand.clone(), window, cx)
                     })),
@@ -717,12 +718,8 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
                     }),
             });
             let title = match &host_suffix {
-                Some(host) => t!(
-                    "Sign in to {name} on {host}",
-                    name = profile.name,
-                    host = host
-                ),
-                None => t!("Sign in to {name}", name = profile.name),
+                Some(host) => t!("Sign in to {name} on {host}", name = label, host = host),
+                None => t!("Sign in to {name}", name = label),
             };
             let lede = match (user_code.is_some(), *relay_fallback) {
                 (true, _) => t!(
@@ -757,12 +754,8 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
         (Some(profile), Some(SignIn::Failed(message))) => {
             let id = profile.id.clone();
             let title = match &host_suffix {
-                Some(host) => t!(
-                    "Sign in to {name} on {host}",
-                    name = profile.name,
-                    host = host
-                ),
-                None => t!("Sign in to {name}", name = profile.name),
+                Some(host) => t!("Sign in to {name} on {host}", name = label, host = host),
+                None => t!("Sign in to {name}", name = label),
             };
             sign_in::Screen::new("account-dialog", mark, title)
                 .lede(t!(
@@ -859,12 +852,8 @@ fn pasted_sign_in(
         })),
     };
     let title = match host_name {
-        Some(host) => t!(
-            "Sign in to {name} on {host}",
-            name = profile.name,
-            host = host
-        ),
-        None => t!("Sign in to {name}", name = profile.name),
+        Some(host) => t!("Sign in to {name} on {host}", name = label, host = host),
+        None => t!("Sign in to {name}", name = label),
     };
     sign_in::Screen::new("account-dialog", mark, title)
         .lede(t!(

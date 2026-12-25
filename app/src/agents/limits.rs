@@ -180,7 +180,7 @@ impl<'a> Shown<'a> {
         found
     }
 
-    /// Whether the person gave it a name of its own, which tells two alike sign-ins apart.
+    /// Whether its sign-in carries the person's own name, which tells two alike sign-ins apart.
     fn is_named(&self, agent: &Agent) -> bool {
         !self.name.contains('@') && self.name != agent.name
     }
@@ -705,7 +705,7 @@ fn who(agent: &Agent, shown: &Shown, cx: &App) -> Div {
         })
 }
 
-/// The account's sign-in with most of it hidden, or the name the person gave it.
+/// The account's sign-in with most of it hidden, or the person's own name on it.
 fn signed_in_as(agent: &Agent, shown: &Shown, size: f32, cx: &App) -> Option<Div> {
     let part = |text: String| ui::text(text, size, FontWeight::NORMAL);
     let line = div().min_w_0().flex().items_baseline().overflow_hidden();

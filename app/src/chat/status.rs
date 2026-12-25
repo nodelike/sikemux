@@ -1175,7 +1175,7 @@ fn account_ways(
     }
     let on = chat_account(bench, agent, failure).cloned();
     let name = match &on {
-        Some(profile) => profile.name.clone(),
+        Some(profile) => profile.canonical_name(),
         None => bench
             .launchers()
             .iter()
