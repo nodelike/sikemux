@@ -323,7 +323,8 @@ impl Cards {
             let ratio = cx
                 .background_executor()
                 .spawn(async move {
-                    let (width, height) = image::image_dimensions(&reading).ok()?;
+                    let (width, height) =
+                        crate::picture::file_dimensions(std::path::Path::new(&reading))?;
                     (height > 0).then(|| width as f32 / height as f32)
                 })
                 .await;
