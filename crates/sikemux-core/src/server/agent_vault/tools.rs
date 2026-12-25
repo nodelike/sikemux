@@ -15,6 +15,7 @@ use crate::cli::protocol::HarnessRequest;
 use crate::server::activity::{Activity, ActivityCore};
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::parts::Parts;
+use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 
@@ -112,10 +113,42 @@ pub(crate) fn tool_list(core: &Core, request: &HarnessRequest) -> Result<Value, 
     }))
 }
 
+/// Lists vault metadata locally, or forwards to the connected lead host when invoked by a
+/// headless remote worker so the worker sees the Vault entries that blind-fill will resolve.
+pub(crate) async fn tool_list_dispatch(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+) -> Result<Value, String> {
+    if !core.window().is_open()
+        && crate::server::hosts::vault_mesh::remote_home_for(core, request.agent_id.as_deref())
+            .is_some()
+    {
+        match crate::server::hosts::vault_mesh::forward_vault(core, request.clone()).await {
+            Ok(value) => return Ok(value),
+            Err(error) if crate::server::hosts::vault_mesh::is_unsupported_vault_call(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    tool_list(core, request)
+}
+
 /// Emits a structured host-rendered first-entry card request and waits for the person to fill & save
 /// directly into Vault (or decline). Returns only the newly created `vault:<id>` reference + available
 /// field keys — NEVER any entered values.
 pub(crate) async fn tool_request(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+) -> Result<Value, String> {
+    if !core.window().is_open()
+        && crate::server::hosts::vault_mesh::remote_home_for(core, request.agent_id.as_deref())
+            .is_some()
+    {
+        return crate::server::hosts::vault_mesh::forward_vault(core, request.clone()).await;
+    }
+    tool_request_local(core, request).await
+}
+
+pub(crate) async fn tool_request_local(
     core: &Arc<Core>,
     request: &HarnessRequest,
 ) -> Result<Value, String> {
@@ -368,6 +401,19 @@ pub(crate) fn resolve_secrets_page_field(
 /// Blind-fills a Vault reference (`vault:<id>.<field>` for text inputs or `vault:<id>` for file uploads)
 /// into the active/target browser tab strictly inside the host without exposing plaintext to the agent.
 pub(crate) async fn tool_fill(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, String> {
+    if !core.window().is_open()
+        && crate::server::hosts::vault_mesh::remote_home_for(core, request.agent_id.as_deref())
+            .is_some()
+    {
+        return crate::server::hosts::vault_mesh::forward_vault(core, request).await;
+    }
+    tool_fill_local(core, request).await
+}
+
+pub(crate) async fn tool_fill_local(
+    core: &Arc<Core>,
+    request: HarnessRequest,
+) -> Result<Value, String> {
     let params = &request.params;
     let mut reference = if let Some(r) = params
         .get("ref")

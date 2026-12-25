@@ -32,7 +32,8 @@ use sikemux_wire::protocol::WindowCall;
 
 use super::calls::{self as asks, params_of, HostAsk};
 use super::link::{self, Answer, Incoming, Received, Refusal};
-use super::{ask, name_of, ASK_WAIT};
+use super::team::Role as ForeignRole;
+use super::{ask, name_of, route, ASK_WAIT};
 
 const BROWSER_CALL_WAIT: Duration = Duration::from_secs(75);
 const PORT_CONNECT_WAIT: Duration = Duration::from_secs(5);
@@ -137,9 +138,48 @@ pub(crate) fn active(core: &Core) -> Option<BrowserHome> {
     })
 }
 
+/// Scopes a remote worker's agent id for Browser Home tab ownership without colliding across hosts.
+pub(crate) fn remote_browser_agent_id(from_host: &str, agent_id: &str) -> String {
+    let host_tag = from_host.get(..12).unwrap_or(from_host);
+    format!("remote:{host_tag}:{agent_id}")
+}
+
+/// Extracts the underlying worker agent id from a Browser Home remote tab scope.
+pub(crate) fn unwrap_remote_agent_id(agent_id: &str) -> &str {
+    agent_id
+        .strip_prefix("remote:")
+        .and_then(|rest| rest.split_once(':').map(|(_, id)| id))
+        .filter(|id| !id.is_empty())
+        .unwrap_or(agent_id)
+}
+
+/// Best connected linked host currently serving as a Browser Home for `agent_id`.
+/// Prefers the spawning lead's host when it can serve browser calls so remote workers
+/// always land on the person's active desk browser instead of an unrelated idle peer.
+pub(crate) fn remote_home_for(
+    core: &Core,
+    agent_id: Option<&str>,
+) -> Option<(String, String, String)> {
+    if let Some(id) = agent_id {
+        if let Some(lead_host) = route::lead_host(core, id) {
+            if core.hosts().is_connected(&lead_host) {
+                if let (Some(link), Some(status)) = (
+                    core.remote().link(&lead_host),
+                    core.hosts().machines.get(&lead_host),
+                ) {
+                    if status.browser_home || status.has_capability("browser") {
+                        return Some((link.id, link.name, status.os));
+                    }
+                }
+            }
+        }
+    }
+    remote_home(core)
+}
+
 /// Best connected linked host currently serving as a Browser Home, if any.
 pub(crate) fn remote_home(core: &Core) -> Option<(String, String, String)> {
-    type HomeRank = (u8, u8, u8, u32, String);
+    type HomeRank = (u8, u8, u8, u8, u8, u32, String);
     type HomeInfo = (String, String, String);
     let mut best: Option<(HomeRank, HomeInfo)> = None;
     for link in core.remote().links() {
@@ -152,6 +192,18 @@ pub(crate) fn remote_home(core: &Core) -> Option<(String, String, String)> {
         if !(status.browser_home || status.has_capability("browser")) {
             continue;
         }
+        let open_rank = if status.browser_home { 0 } else { 1 };
+        let lead_rank = if core
+            .hosts()
+            .team
+            .on(&link.id)
+            .iter()
+            .any(|foreign| foreign.role == ForeignRole::Lead)
+        {
+            0
+        } else {
+            1
+        };
         let kind_rank = match status.kind.or(link.kind).unwrap_or_default() {
             HostKind::Laptop => 0,
             HostKind::Server => 1,
@@ -163,6 +215,8 @@ pub(crate) fn remote_home(core: &Core) -> Option<(String, String, String)> {
         };
         let pressure_rank = status.pressure.max_level() as u8;
         let key = (
+            open_rank,
+            lead_rank,
             kind_rank,
             os_rank,
             pressure_rank,
@@ -183,7 +237,7 @@ pub(crate) async fn forward_browser(
     core: &Arc<Core>,
     mut request: HarnessRequest,
 ) -> Result<Value, String> {
-    let Some((home_id, home_name, _)) = remote_home(core) else {
+    let Some((home_id, home_name, _)) = remote_home_for(core, request.agent_id.as_deref()) else {
         return Err(
             "no browser home is reachable: open Sikemux on this computer or connect a linked host with an open desk window"
                 .into(),
@@ -545,11 +599,10 @@ pub(super) async fn call_here(
         drop(body);
         None
     };
-    let host_tag = from_host.get(..12).unwrap_or(from_host);
     let scoped_agent = params
         .agent_id
         .as_deref()
-        .map(|id| format!("remote:{host_tag}:{id}"));
+        .map(|id| remote_browser_agent_id(from_host, id));
     let pinned = scoped_agent.as_deref();
     let request = HarnessRequest {
         id: super::call_id(),

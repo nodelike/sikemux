@@ -16,7 +16,7 @@ use super::receipts::Stands;
 use super::{
     admitted, answered, browser_mesh, chat_move, chief_copy, code, copies, introduction, machine,
     not_linked, open, pages, peers, record, rehome, reopen, route, search, space_blobs, spawn,
-    transfer, workspace_sync,
+    transfer, vault_mesh, workspace_sync,
 };
 
 /// One ask between hosts: what it is called and what it carries, shared by the host asking
@@ -83,6 +83,7 @@ host_asks! {
     BrowserCall "browserCall" browser_mesh::BrowserCallParams;
     BrowserTunnel "browserTunnel" browser_mesh::BrowserTunnelParams;
     PortForward "portForward" browser_mesh::PortForwardParams;
+    VaultCall "vaultCall" vault_mesh::VaultCallParams;
     TakeBaton "takeBaton" super::super::batons::TakeBatonParams;
     KeepPage "keepPage" pages::KeepPageParams;
     ListPages "listPages" pages::ListPagesParams;
@@ -313,6 +314,10 @@ async fn dispatch(
         BrowserTunnel::METHOD => {
             let params = read::<BrowserTunnel>(params)?;
             Box::pin(browser_mesh::open_tunnel_here(core, host, params))
+        }
+        VaultCall::METHOD => {
+            let params = read::<VaultCall>(params)?;
+            Box::pin(vault_mesh::call_here(core, host, params))
         }
         HandOffChief::METHOD => return rehome::hand_off_here(core, read::<HandOffChief>(params)?),
         TakeBaton::METHOD => {

@@ -1210,3 +1210,180 @@ fn small_ram_host_enforces_single_worker_concurrency_cap_for_builds_and_engineer
     .expect("light role still allowed on <=8 GiB host");
     assert_eq!(light.key, "temple");
 }
+
+#[test]
+fn browser_and_vault_work_stays_on_local_desk_host_under_elevated_pressure() {
+    let mut throne = host_status(
+        "macos",
+        10,
+        32,
+        2,
+        &[("antigravity", 90), ("claude", 90)],
+        &["cargo", "node"],
+    );
+    throne.browser_home = true;
+    throne.capabilities = vec!["browser".to_owned(), "desk".to_owned()];
+    throne.pressure.memory = PressureLevel::Elevated;
+    throne.pressure.disk = PressureLevel::Elevated;
+
+    let mut temple = host_status(
+        "linux",
+        16,
+        32,
+        0,
+        &[("antigravity", 100), ("claude", 100)],
+        &["cargo", "node"],
+    );
+    temple.capabilities.clear();
+    temple.browser_home = false;
+
+    let mut sanctum = host_status(
+        "macos",
+        10,
+        32,
+        0,
+        &[("antigravity", 100), ("claude", 100)],
+        &["cargo", "node"],
+    );
+    sanctum.browser_home = true;
+    sanctum.capabilities = vec!["browser".to_owned(), "desk".to_owned()];
+
+    let plan = role_plan(
+        "ops",
+        false,
+        &[("antigravity", Some("gemini-4-neon"), Some("high"))],
+    );
+
+    let make_hosts = || {
+        vec![
+            HostInput {
+                key: LOCAL_KEY.to_owned(),
+                name: "this".to_owned(),
+                link: None,
+                status: throne.clone(),
+                warm_repo: true,
+                active_load: 1,
+                pending: 0,
+            },
+            HostInput {
+                key: "temple".to_owned(),
+                name: "temple".to_owned(),
+                link: Some(link("temple", "temple")),
+                status: temple.clone(),
+                warm_repo: true,
+                active_load: 0,
+                pending: 0,
+            },
+            HostInput {
+                key: "sanctum".to_owned(),
+                name: "sanctum".to_owned(),
+                link: Some(link("sanctum", "sanctum")),
+                status: sanctum.clone(),
+                warm_repo: true,
+                active_load: 0,
+                pending: 0,
+            },
+        ]
+    };
+
+    // Exact #3580 scenario: Gmail + browser + Vault inspection under elevated local pressure
+    // must stay on the local desk host instead of bursting to headless temple or idle sanctum.
+    let kyc_caps = infer_interactive_caps(
+        "Inspect Gmail and complete OVH KYC using the signed-in browser and Vault (vault_list / vault_fill).",
+        Some("OVH KYC check"),
+    );
+    assert!(kyc_caps.contains(&"browser"), "got {kyc_caps:?}");
+    assert!(kyc_caps.contains(&"vault"), "got {kyc_caps:?}");
+
+    for mode in [AutoMode::Omitted, AutoMode::Explicit] {
+        let selected = select_host(
+            make_hosts(),
+            Vec::new(),
+            &SelectParams {
+                selector_label: "auto",
+                mode,
+                plan: &plan,
+                req: &Requirements::default(),
+                inferred_caps: &kyc_caps,
+                inferred_os: None,
+                heavy_build: false,
+                local_pressure: PressureLevel::Elevated,
+                local_builds: 0,
+                local_os: "macos",
+                local_active_load: 1,
+            },
+        )
+        .expect("browser/vault task should stay local");
+        assert_eq!(
+            selected.key, LOCAL_KEY,
+            "mode={mode:?} burst to {} ({})",
+            selected.key, selected.placed_because
+        );
+        assert!(
+            selected.placed_because.contains("kept on local desk host"),
+            "unexpected reason: {}",
+            selected.placed_because
+        );
+    }
+
+    // Plain Gmail-only or Vault-only prompts are also caught and kept on local desk.
+    let gmail_caps = infer_interactive_caps("Check Gmail for the verification email", None);
+    assert_eq!(gmail_caps, vec!["browser"]);
+    let vault_caps = infer_interactive_caps(
+        "Look up the registration details in Vault (vault:vlt_123)",
+        None,
+    );
+    assert_eq!(vault_caps, vec!["vault"]);
+
+    // Non-browser/non-vault work still auto-bursts off elevated local pressure onto idle peers.
+    let plain_caps =
+        infer_interactive_caps("Refactor the SQLite query planner in crates/core", None);
+    assert!(plain_caps.is_empty(), "unexpected caps: {plain_caps:?}");
+    let burst = select_host(
+        make_hosts(),
+        Vec::new(),
+        &SelectParams {
+            selector_label: "auto",
+            mode: AutoMode::Omitted,
+            plan: &plan,
+            req: &Requirements::default(),
+            inferred_caps: &plain_caps,
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::Elevated,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 1,
+        },
+    )
+    .expect("plain coding task should still burst");
+    assert_ne!(
+        burst.key, LOCAL_KEY,
+        "plain task should burst off elevated local"
+    );
+
+    // Explicit OS selector (`linux`) still lands on temple even when the prompt uses browser/vault.
+    let linux_req = Requirements {
+        os: Some("linux"),
+        ..Requirements::default()
+    };
+    let explicit_linux = select_host(
+        make_hosts(),
+        Vec::new(),
+        &SelectParams {
+            selector_label: "linux",
+            mode: AutoMode::Explicit,
+            plan: &plan,
+            req: &linux_req,
+            inferred_caps: &kyc_caps,
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::Elevated,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 1,
+        },
+    )
+    .expect("explicit linux selector should still route to temple");
+    assert_eq!(explicit_linux.key, "temple");
+}

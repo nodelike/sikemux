@@ -506,3 +506,505 @@ async fn remote_page_preview_enforces_containment_and_rejects_bodyless_calls() {
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test]
+async fn remote_browser_prefers_spawning_lead_host_over_idle_secondary_mac() {
+    use crate::server::hosts::machine::PressureLevel;
+    use crate::server::hosts::team::{Foreign, Role as ForeignRole};
+    use sikemux_wire::protocol::AgentStatus;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (
+        temple,
+        sanctum,
+        ep_temple,
+        _ep_s,
+        id_temple,
+        id_sanctum,
+        _sanctum_win,
+        mut sanctum_frames,
+    ) = link_headless_and_browser_home(&dir.path().join("temple"), &dir.path().join("sanctum"))
+        .await;
+
+    // Link a second Browser Home (`throne`, the spawning lead's host) with elevated pressure
+    // and more active agents than idle `sanctum`.
+    let ep_throne = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .alpns(vec![LINK_ALPN.to_vec()])
+        .bind()
+        .await
+        .expect("throne endpoint");
+    let throne = remote_core(&dir.path().join("throne"), ep_throne.secret_key());
+    let id_throne = ep_throne.id().to_string();
+
+    temple
+        .remote()
+        .add_link(
+            StoredLink {
+                id: id_throne.clone(),
+                name: "throne".into(),
+                platform: "macos".into(),
+                kind: Some(HostKind::Laptop),
+                addresses: Vec::new(),
+                linked_at: 0,
+                last_seen: None,
+            },
+            AdmittedBy::Ticket,
+        )
+        .expect("link throne on temple");
+    throne
+        .remote()
+        .add_link(
+            StoredLink {
+                id: id_temple.clone(),
+                name: "temple".into(),
+                platform: "linux".into(),
+                kind: Some(HostKind::Server),
+                addresses: Vec::new(),
+                linked_at: 0,
+                last_seen: None,
+            },
+            AdmittedBy::Ticket,
+        )
+        .expect("link temple on throne");
+
+    let addr_temple = ep_temple.addr();
+    let accept = tokio::spawn({
+        let ep_temple = ep_temple.clone();
+        async move {
+            ep_temple
+                .accept()
+                .await
+                .expect("incoming throne")
+                .await
+                .expect("conn temple<-throne")
+        }
+    });
+    let conn_throne = ep_throne
+        .connect(addr_temple, LINK_ALPN)
+        .await
+        .expect("conn throne->temple");
+    let conn_temple = accept.await.expect("join accept throne");
+    adopt(&temple, &id_throne, conn_temple);
+    adopt(&throne, &id_temple, conn_throne);
+
+    let (throne_window, mut throne_frames) = ClientConn::inside(&throne, Peer::App);
+    let throne_win_id = throne_window.id;
+    throne.window().register(throne_window);
+
+    let mut sanctum_status = machine::status_here(&sanctum);
+    sanctum_status.os = "macos".into();
+    sanctum_status.active_agents = 0;
+    sanctum_status.pressure.memory = PressureLevel::None;
+    temple
+        .hosts()
+        .machines
+        .record_status_at(id_sanctum.clone(), sanctum_status, epoch_ms());
+
+    let mut throne_status = machine::status_here(&throne);
+    throne_status.os = "macos".into();
+    throne_status.active_agents = 5;
+    throne_status.pressure.memory = PressureLevel::Elevated;
+    throne_status.pressure.disk = PressureLevel::Elevated;
+    temple
+        .hosts()
+        .machines
+        .record_status_at(id_throne.clone(), throne_status, epoch_ms());
+
+    // Register @Chief on throne as the foreign lead of @Kakyuu on temple.
+    let project_path = dir.path().join("proj");
+    std::fs::create_dir_all(&project_path).expect("proj dir");
+    let project = project_path.display().to_string();
+    temple.hosts().team.add(Foreign {
+        agent_id: "agent-chief".into(),
+        host: id_throne.clone(),
+        name: "Chief".into(),
+        cli: "antigravity".into(),
+        project: project.clone(),
+        parent: None,
+        role: ForeignRole::Lead,
+        status: AgentStatus::Working,
+        said: None,
+        active_at: Some(epoch_ms()),
+        last_heard: Some(epoch_ms()),
+        repo: None,
+        landed: None,
+        landed_head: None,
+        branch: None,
+        pending: Some("test-lead".into()),
+    });
+    temple.names().adopt(
+        crate::server::names::Adopted {
+            agent_id: "agent-kakyuu",
+            name: "Kakyuu",
+            project: project.clone(),
+            parent: Some("agent-chief"),
+            provider: "antigravity",
+            reports: true,
+            task: None,
+        },
+        Default::default(),
+    );
+
+    let chosen = remote_home_for(&temple, Some("agent-kakyuu")).expect("remote browser home");
+    assert_eq!(
+        chosen.0, id_throne,
+        "must route to spawning lead host throne, not idle sanctum ({id_sanctum})"
+    );
+
+    let throne_task = tokio::spawn({
+        let throne = throne.clone();
+        async move {
+            while let Some(frame) = throne_frames.recv().await {
+                if let Some((call_id, WindowCall::Harness { request })) = decode_window_call(&frame)
+                {
+                    let req: HarnessRequest =
+                        serde_json::from_value(request).expect("harness request");
+                    assert_eq!(req.method, "browser.navigate");
+                    assert_eq!(
+                        req.agent_id.as_deref(),
+                        Some(remote_browser_agent_id(&id_temple, "agent-kakyuu").as_str())
+                    );
+                    throne.window().answer(
+                        throne_win_id,
+                        call_id,
+                        WindowAnswer::Value {
+                            value: json!({ "url": "https://mail.google.com/", "host": "throne" }),
+                        },
+                    );
+                    return;
+                }
+            }
+            panic!("throne never received browser.navigate");
+        }
+    });
+
+    let answer = dispatch_preview(
+        &temple,
+        HarnessRequest {
+            id: "nav-1".into(),
+            project,
+            agent_id: Some("agent-kakyuu".into()),
+            method: "browser.navigate".into(),
+            params: json!({ "url": "https://mail.google.com/" }),
+        },
+    )
+    .await
+    .expect("remote browser.navigate should succeed on throne");
+    assert_eq!(answer.get("host").and_then(Value::as_str), Some("throne"));
+    throne_task.await.expect("throne answered");
+
+    // Idle secondary Mac sanctum must never receive a WindowCall for @Kakyuu.
+    assert!(
+        sanctum_frames.try_recv().is_err(),
+        "sanctum must not receive browser calls for a worker whose lead lives on throne"
+    );
+}
+
+#[tokio::test]
+async fn remote_vault_routes_list_fill_and_request_to_lead_host_without_exposing_secrets() {
+    use crate::server::agent_vault;
+    use crate::server::hosts::team::{Foreign, Role as ForeignRole};
+    use crate::server::hosts::vault_mesh;
+    use sikemux_calls::vault::{
+        VaultCategory, VaultFieldInput, VaultFieldKind, VaultRequestsParams,
+        VaultResolveBrowserParams, VaultResolvedBrowser, VaultScope, VaultSource,
+        VaultUpsertParams,
+    };
+    use sikemux_wire::protocol::AgentStatus;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Reuse the two-host link helper: `temple` is headless Linux, `throne` is the lead Mac.
+    let (temple, throne, _ep_t, _ep_h, id_temple, id_throne, throne_win_id, mut throne_frames) =
+        link_headless_and_browser_home(&dir.path().join("temple"), &dir.path().join("throne"))
+            .await;
+
+    temple
+        .agent_vault()
+        .use_test_key(Some(&dir.path().join("temple")));
+    throne
+        .agent_vault()
+        .use_test_key(Some(&dir.path().join("throne")));
+
+    let throne_project_path = dir.path().join("throne-proj");
+    let temple_project_path = dir.path().join("temple-proj");
+    std::fs::create_dir_all(&throne_project_path).expect("throne proj dir");
+    std::fs::create_dir_all(&temple_project_path).expect("temple proj dir");
+    let throne_project = throne_project_path.display().to_string();
+    let temple_project = temple_project_path.display().to_string();
+
+    // Seed a real secret entry on `throne` ONLY (`temple` has 0 local entries).
+    let secret_value = "SuperSecretOvhPass#98765!";
+    let saved = agent_vault::upsert(
+        &throne,
+        VaultUpsertParams {
+            id: None,
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            title: "OVHcloud Account".into(),
+            subtitle: None,
+            domains: vec!["ovhcloud.com".into()],
+            fields: vec![
+                VaultFieldInput {
+                    key: "email".into(),
+                    label: "Email".into(),
+                    kind: VaultFieldKind::Email,
+                    sensitive: false,
+                    value: Some("owner@example.com".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "password".into(),
+                    label: "Password".into(),
+                    kind: VaultFieldKind::Password,
+                    sensitive: true,
+                    value: Some(secret_value.into()),
+                    op_ref: None,
+                },
+            ],
+            document: None,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+        },
+    )
+    .expect("seed vault entry on throne");
+
+    // Register bidirectional team membership: @Chief (throne) <-> @Kakyuu (temple).
+    temple.hosts().team.add(Foreign {
+        agent_id: "agent-chief".into(),
+        host: id_throne.clone(),
+        name: "Chief".into(),
+        cli: "antigravity".into(),
+        project: temple_project.clone(),
+        parent: None,
+        role: ForeignRole::Lead,
+        status: AgentStatus::Working,
+        said: None,
+        active_at: Some(epoch_ms()),
+        last_heard: Some(epoch_ms()),
+        repo: None,
+        landed: None,
+        landed_head: None,
+        branch: None,
+        pending: Some("test-lead".into()),
+    });
+    temple.names().adopt(
+        crate::server::names::Adopted {
+            agent_id: "agent-kakyuu",
+            name: "Kakyuu",
+            project: temple_project.clone(),
+            parent: Some("agent-chief"),
+            provider: "antigravity",
+            reports: true,
+            task: None,
+        },
+        Default::default(),
+    );
+
+    throne.names().name_chief("agent-chief", &throne_project);
+    throne.hosts().team.add(Foreign {
+        agent_id: "agent-kakyuu".into(),
+        host: id_temple.clone(),
+        name: "Kakyuu".into(),
+        cli: "antigravity".into(),
+        project: throne_project.clone(),
+        parent: Some("agent-chief".into()),
+        role: ForeignRole::Worker,
+        status: AgentStatus::Working,
+        said: None,
+        active_at: Some(epoch_ms()),
+        last_heard: Some(epoch_ms()),
+        repo: None,
+        landed: None,
+        landed_head: None,
+        branch: None,
+        // Keep `pending` set so the link-startup `Team { agents: [] }` resync does not prune
+        // this synthetic worker before the test exercises `vault.*`.
+        pending: Some("test-spawn".into()),
+    });
+    throne.names().adopt(
+        crate::server::names::Adopted {
+            agent_id: "agent-kakyuu",
+            name: "Kakyuu",
+            project: throne_project.clone(),
+            parent: Some("agent-chief"),
+            provider: "antigravity",
+            reports: true,
+            task: None,
+        },
+        Default::default(),
+    );
+
+    // 1. `vault.list` on temple forwards to throne and returns metadata with ZERO plaintext secrets.
+    let listed = dispatch_preview(
+        &temple,
+        HarnessRequest {
+            id: "vlist-1".into(),
+            project: temple_project.clone(),
+            agent_id: Some("agent-kakyuu".into()),
+            method: "vault.list".into(),
+            params: json!({}),
+        },
+    )
+    .await
+    .expect("remote vault.list should return throne's vault entries");
+    assert_eq!(listed.get("count").and_then(Value::as_u64), Some(1));
+    let listed_json = listed.to_string();
+    assert!(
+        listed_json.contains(&saved.id),
+        "missing entry id: {listed_json}"
+    );
+    assert!(
+        !listed_json.contains(secret_value),
+        "plaintext secret leaked over vault.list!"
+    );
+
+    // 2. Unauthorized non-team agent on linked host is rejected on throne's vaultCall handler.
+    let rogue_err = vault_mesh::call_here(
+        &throne,
+        &id_temple,
+        vault_mesh::VaultCallParams {
+            method: "vault.list".into(),
+            params: json!({}),
+            agent_id: Some("agent-rogue".into()),
+            lead_id: None,
+            project: temple_project.clone(),
+        },
+    )
+    .await
+    .expect_err("non-team agent must be denied vault access");
+    assert!(
+        rogue_err.to_string().contains("not a team worker"),
+        "unexpected error: {rogue_err}"
+    );
+
+    // 3. `vault.fill` on temple executes on throne against throne's Browser Home with the
+    //    remote worker's scoped browser agent_id, never sending plaintext across the wire.
+    let expected_ref = format!("vault:{}.password", saved.id);
+    let expected_scoped = remote_browser_agent_id(&id_temple, "agent-kakyuu");
+    let fill_window_task = tokio::spawn({
+        let throne = throne.clone();
+        let expected_ref = expected_ref.clone();
+        let expected_scoped = expected_scoped.clone();
+        async move {
+            while let Some(frame) = throne_frames.recv().await {
+                if let Some((call_id, WindowCall::Harness { request })) = decode_window_call(&frame)
+                {
+                    let req: HarnessRequest =
+                        serde_json::from_value(request).expect("harness request");
+                    assert_eq!(req.method, "browser.type");
+                    assert_eq!(req.agent_id.as_deref(), Some(expected_scoped.as_str()));
+                    assert_eq!(
+                        req.params.get("text").and_then(Value::as_str),
+                        Some(expected_ref.as_str())
+                    );
+                    // Simulate WebKit on throne calling vaultResolveBrowser locally.
+                    let resolved = agent_vault::resolve_for_browser(
+                        &throne,
+                        VaultResolveBrowserParams {
+                            reference: expected_ref.clone(),
+                            agent_id: expected_scoped.clone(),
+                            domain: "ovhcloud.com".into(),
+                            tool: "browser.type".into(),
+                            for_upload: false,
+                        },
+                    )
+                    .await
+                    .expect("local blind-fill resolution on throne");
+                    assert!(matches!(resolved, VaultResolvedBrowser::Text { .. }));
+                    throne.window().answer(
+                        throne_win_id,
+                        call_id,
+                        WindowAnswer::Value {
+                            value: json!({ "filled": true, "masked": "••••••••" }),
+                        },
+                    );
+                    return;
+                }
+            }
+            panic!("throne never received browser.type from remote vault.fill");
+        }
+    });
+
+    let filled = dispatch_preview(
+        &temple,
+        HarnessRequest {
+            id: "vfill-1".into(),
+            project: temple_project.clone(),
+            agent_id: Some("agent-kakyuu".into()),
+            method: "vault.fill".into(),
+            params: json!({
+                "ref": expected_ref,
+                "field": "Password",
+            }),
+        },
+    )
+    .await
+    .expect("remote vault.fill should succeed via throne");
+    assert_eq!(filled.get("filled").and_then(Value::as_bool), Some(true));
+    assert!(!filled.to_string().contains(secret_value));
+    fill_window_task.await.expect("fill window task");
+
+    // Verify audit log recorded `@Kakyuu` (unwrapped from `remote:<tag>:agent-kakyuu`).
+    let audit = agent_vault::audit_log(&throne, Default::default()).expect("audit log");
+    assert!(
+        audit.iter().any(|row| row.actor == "@Kakyuu"),
+        "expected @Kakyuu in throne audit log, got: {audit:?}"
+    );
+
+    // 4. `vault.request` rejects remote local `filePath`, and opens native card on throne.
+    let file_err = dispatch_preview(
+        &temple,
+        HarnessRequest {
+            id: "vreq-file".into(),
+            project: temple_project.clone(),
+            agent_id: Some("agent-kakyuu".into()),
+            method: "vault.request".into(),
+            params: json!({
+                "category": "documents",
+                "title": "KYC PDF",
+                "filePath": "/etc/passwd",
+                "waitMs": 0,
+            }),
+        },
+    )
+    .await
+    .expect_err("remote vault.request must reject filePath");
+    assert!(
+        file_err.contains("filePath cannot be uploaded from a remote host"),
+        "unexpected error: {file_err}"
+    );
+
+    let req_answer = dispatch_preview(
+        &temple,
+        HarnessRequest {
+            id: "vreq-1".into(),
+            project: temple_project,
+            agent_id: Some("agent-kakyuu".into()),
+            method: "vault.request".into(),
+            params: json!({
+                "category": "details",
+                "title": "OVH KYC ID",
+                "fields": ["idNumber"],
+                "waitMs": 0,
+            }),
+        },
+    )
+    .await
+    .expect("remote vault.request should open pending card on throne");
+    assert_eq!(
+        req_answer.get("status").and_then(Value::as_str),
+        Some("pending")
+    );
+
+    let throne_requests = agent_vault::requests(&throne, VaultRequestsParams::default());
+    assert_eq!(throne_requests.len(), 1);
+    assert_eq!(throne_requests[0].agent_id, "agent-kakyuu");
+    assert_eq!(throne_requests[0].agent_name, "Kakyuu");
+    assert_eq!(throne_requests[0].project, throne_project);
+
+    let temple_requests = agent_vault::requests(&temple, VaultRequestsParams::default());
+    assert!(
+        temple_requests.is_empty(),
+        "temple must not hold local vault card"
+    );
+}

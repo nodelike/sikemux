@@ -39,6 +39,7 @@ pub(crate) mod space_blobs;
 pub(crate) mod spawn;
 pub(crate) mod team;
 pub mod transfer;
+pub(crate) mod vault_mesh;
 pub(crate) mod workspace_sync;
 
 use crate::server::board_state::BoardParts;
