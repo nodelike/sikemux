@@ -53,6 +53,8 @@ pub struct OrgAutonomyPolicyRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_egress_domains: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insight_sharing_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_version: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
@@ -149,6 +151,8 @@ struct CanonicalPolicyPayload<'a> {
     egress_mode: Option<&'a str>,
     enforce_fail_closed: bool,
     expires_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    insight_sharing_level: Option<&'a str>,
     issued_at: Option<i64>,
     key_id: Option<&'a str>,
     max_autonomous_shell_risk: Option<&'a str>,
@@ -173,6 +177,7 @@ pub fn canonical_policy_payload(record: &OrgAutonomyPolicyRecord) -> Vec<u8> {
         egress_mode: record.egress_mode.as_deref(),
         enforce_fail_closed: record.enforce_fail_closed,
         expires_at: record.expires_at,
+        insight_sharing_level: record.insight_sharing_level.as_deref(),
         issued_at: record.issued_at,
         key_id: record.policy_key_id.as_deref(),
         max_autonomous_shell_risk: record.max_autonomous_shell_risk.as_deref(),
@@ -694,6 +699,8 @@ fn extract_autonomy_policies(
             true,
         )
         .unwrap_or_default();
+        let insight_sharing_level =
+            extract_str(policy, org, "insightSharingLevel", "insight_sharing_level");
         let policy_version = extract_u64(policy, org, "policyVersion", "policy_version");
         let updated_at = extract_str(policy, org, "updatedAt", "updated_at");
         let issued_at = extract_i64(policy, org, "issuedAt", "issued_at");
@@ -711,6 +718,7 @@ fn extract_autonomy_policies(
             || auto_mode_policy.is_some()
             || egress_mode.is_some()
             || !allowed_egress_domains.is_empty()
+            || insight_sharing_level.is_some()
             || policy_version.is_some()
             || policy_signature.is_some();
 
@@ -725,6 +733,7 @@ fn extract_autonomy_policies(
                 auto_mode_policy,
                 egress_mode,
                 allowed_egress_domains,
+                insight_sharing_level,
                 policy_version,
                 updated_at,
                 issued_at,
