@@ -1,6 +1,6 @@
 # @Chief's chat in a narrow split: its role leaves the header whole before the project's name is cut.
 stage 1440 900
-window 1180 760
+window 1340 760
 prefer themeId aura-noir
 project storefront shop
 servers chief-header-servers.json
