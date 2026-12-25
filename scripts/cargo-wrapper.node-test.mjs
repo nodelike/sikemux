@@ -31,8 +31,19 @@ assert mod.compute_runs_allowed(0, int(7.34 * gib), 5 * gib, 8, False, None) == 
 assert mod.compute_runs_allowed(1, int(7.34 * gib), 5 * gib, 8, False, None) == 1
 assert mod.compute_runs_allowed(0, 8 * gib, 6 * gib, 8, False, None) == 1
 assert mod.compute_runs_allowed(0, 16 * gib, 9 * gib, 8, False, None) == 3
+assert mod.compute_runs_allowed(0, 32 * gib, 24 * gib, 10, False, None) == 5
 assert mod.compute_runs_allowed(1, 16 * gib, 9 * gib, 8, True, None) == 1
 assert mod.compute_runs_allowed(0, int(7.34 * gib), 5 * gib, 8, False, 3) == 3
+
+assert mod.admit_gap("check", True) == 5
+assert mod.admit_gap("clippy", True) == 5
+assert mod.admit_gap("test", True) == 10
+assert mod.admit_gap("check", False) == 20
+assert mod.admit_gap("test", False) == 20
+
+assert not mod.has_shared_jobserver({})
+assert not mod.has_shared_jobserver({"CARGO_MAKEFLAGS": "--jobserver-auth=fifo:/nonexistent-sikemux-fifo"})
+assert mod.has_shared_jobserver({"CARGO_MAKEFLAGS": "--jobserver-auth=3,4"})
 
 assert mod.default_build_jobs(8, 1, int(7.34 * gib)) == 1
 assert mod.default_build_jobs(8, 1, 8 * gib) == 1

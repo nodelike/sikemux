@@ -3,10 +3,11 @@
 Cargo wrapper (put scripts/bin first on PATH; Makefile does this automatically):
 - Runs rustup's cargo so rust-toolchain.toml matches CI (Homebrew's Rust ignores it).
 - Shares compiled crates across checkouts via kache or sccache when installed.
-- Paces concurrent builds by free memory (20s admission gap, paused under macOS/Linux
+- Paces concurrent builds by free memory (5-20s admission gap, paused under macOS/Linux
   memory pressure, capped to 1 concurrent run on <=8 GiB hosts); queued runs start on
   their own, so never wait with sleep or pgrep.
-- Agent runs execute at utility priority (taskpolicy -c utility) to keep the app smooth.
+- Agent runs drop dev debuginfo (CARGO_PROFILE_DEV_DEBUG=0, matching CI) and execute at
+  utility priority (taskpolicy -c utility) to cut per-worktree disk and keep the app smooth.
 - Env: SIKEMUX_CARGO_RUNS overrides concurrency; SIKEMUX_CARGO_PRIORITY=final|normal
   controls queue priority (clippy/test/nextest default to final, jumping up to 15m ahead).
 """
@@ -15,6 +16,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -31,8 +33,11 @@ LINUX_TMPDIR_MAX_BYTES = 64
 LIMIT_VARIABLE = "SIKEMUX_CARGO_RUNS"
 PRIORITY_VARIABLE = "SIKEMUX_CARGO_PRIORITY"
 FINAL_CHECKS = {"clippy", "nextest", "t", "test"}
+METADATA_CHECKS = {"c", "check", "clippy"}
 FINAL_HEAD_START = 15 * 60
 ADMIT_GAP = 20
+CACHE_CHECK_ADMIT_GAP = 5
+CACHE_BUILD_ADMIT_GAP = 10
 SLOTS = os.path.expanduser("~/.cache/sikemux-cargo")
 COMPILING = {"b", "build", "c", "check", "clippy", "d", "doc", "fix", "ndk", "rustc", "rustdoc"}
 COMPILING_THEN_RUNNING = {"bench", "nextest", "r", "run", "t", "test"}
@@ -204,7 +209,9 @@ def compute_runs_allowed(running, total_bytes, available_bytes, cores, under_pre
         return max(1, running)
     if available_bytes is None:
         return max(1, round(cores / JOBS_PER_RUN))
-    return max(1, min(cores, running + available_bytes // BYTES_PER_RUN))
+    # Cap concurrent cargo processes below core count so implicit jobserver slots stay bounded.
+    cap = max(1, min(cores, max(2, cores // 2)))
+    return max(1, min(cap, running + available_bytes // BYTES_PER_RUN))
 
 
 def runs_allowed(running):
@@ -246,9 +253,31 @@ def short_linux_tmpdir(platform, tmpdir, var_tmp_ok):
     return "/var/tmp" if var_tmp_ok else "/tmp"
 
 
-def admitted_lately():
+def admit_gap(name, has_cache):
+    if not has_cache:
+        return ADMIT_GAP
+    return CACHE_CHECK_ADMIT_GAP if name in METADATA_CHECKS else CACHE_BUILD_ADMIT_GAP
+
+
+def has_shared_jobserver(env):
+    for var in ("CARGO_MAKEFLAGS", "MAKEFLAGS"):
+        flags = env.get(var, "")
+        if "--jobserver" not in flags:
+            continue
+        match = re.search(r"--jobserver-auth=fifo:(\S+)", flags)
+        if not match:
+            return True
+        try:
+            if stat.S_ISFIFO(os.stat(match.group(1)).st_mode):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def admitted_lately(gap=ADMIT_GAP):
     try:
-        return time.time() - os.path.getmtime(os.path.join(SLOTS, "admitted")) < ADMIT_GAP
+        return time.time() - os.path.getmtime(os.path.join(SLOTS, "admitted")) < gap
     except OSError:
         return False
 
@@ -281,7 +310,7 @@ def live_tickets_ahead(waiting, mine):
     return ahead
 
 
-def free_slot():
+def free_slot(gap=ADMIT_GAP):
     free, running = [], 0
     for index in range(max(os.cpu_count() or 1, limit_override() or 0)):
         slot = open(os.path.join(SLOTS, f"slot-{index}"), "a")
@@ -292,7 +321,7 @@ def free_slot():
             slot.close()
             running += 1
     allowed = runs_allowed(running)
-    paced = running > 0 and admitted_lately() and not limit_override()
+    paced = running > 0 and admitted_lately(gap) and not limit_override()
     mine = free.pop(0) if running < allowed and free and not paced else None
     if mine:
         open(os.path.join(SLOTS, "admitted"), "w").close()
@@ -301,7 +330,7 @@ def free_slot():
     return mine, running, allowed
 
 
-def take_slot(final):
+def take_slot(final, gap=ADMIT_GAP):
     waiting = os.path.join(SLOTS, "waiting")
     os.makedirs(waiting, exist_ok=True)
     since = time.monotonic()
@@ -316,7 +345,7 @@ def take_slot(final):
             with open(os.path.join(SLOTS, "turns.lock"), "a") as turns:
                 fcntl.flock(turns, fcntl.LOCK_EX)
                 ahead = live_tickets_ahead(waiting, mine)
-                slot, running, allowed = free_slot() if ahead == 0 else (None, None, None)
+                slot, running, allowed = free_slot(gap) if ahead == 0 else (None, None, None)
             if slot:
                 if told:
                     print(f"cargo: started after {time.monotonic() - since:.0f}s in the queue.", file=sys.stderr)
@@ -325,7 +354,7 @@ def take_slot(final):
                 print(f"cargo: queued behind {ahead} waiting cargo runs; it starts by itself when its turn comes.", file=sys.stderr)
             elif not told:
                 print(
-                    f"cargo: queued: {running} cargo runs are building and free memory takes {allowed} at once, started 20s apart."
+                    f"cargo: queued: {running} cargo runs are building and free memory takes {allowed} at once, started {gap}s apart."
                     f" It starts by itself when one finishes; {LIMIT_VARIABLE} sets the limit.",
                     file=sys.stderr,
                 )
@@ -407,38 +436,51 @@ def main():
     cache = next(filter(None, (shutil.which(name, path=path) for name in COMPILER_CACHES)), None)
     if cache and "RUSTC_WRAPPER" not in env:
         env["RUSTC_WRAPPER"] = cache
-    if os.path.basename(env.get("RUSTC_WRAPPER", "")) == "kache":
+    wrapper_name = os.path.basename(env.get("RUSTC_WRAPPER", ""))
+    if wrapper_name == "kache":
         # kache's own copies of each crate's incremental state in target/*/incremental.kache-auto
         # go only after 30 days unused, and reached 86 GB in the main checkout.
         env.setdefault("KACHE_ADAPTIVE_INCREMENTAL", "0")
         # Final binaries and test executables are 450-880 MB each with near-zero reuse across
         # branches, pushing kache past its 20 GiB cap and into 2-hour GC backoff.
         env.setdefault("KACHE_CACHE_EXECUTABLES", "0")
-    elif (
-        sys.platform.startswith("linux")
-        and os.path.basename(env.get("RUSTC_WRAPPER", "")) == "sccache"
-        and "SCCACHE_SERVER_UDS" not in env
-    ):
-        # Agent TMPDIRs on Linux live under ~/.local/share/.../temp/agent-<hex> (~96 bytes),
-        # which exceeds Linux's 108-byte Unix socket sun_path limit when sccache puts its UDS there.
-        xdg_runtime = env.get("XDG_RUNTIME_DIR")
-        if xdg_runtime and not os.path.isdir(xdg_runtime):
-            xdg_runtime = None
-        uds = default_sccache_uds(sys.platform, os.getuid(), xdg_runtime)
-        if uds:
-            env["SCCACHE_SERVER_UDS"] = uds
+    elif wrapper_name == "sccache":
+        # sccache cannot cache incremental builds, which also bloat target/debug/incremental.
+        env.setdefault("CARGO_INCREMENTAL", "0")
+        if sys.platform.startswith("linux") and "SCCACHE_SERVER_UDS" not in env:
+            # Agent TMPDIRs on Linux live under ~/.local/share/.../temp/agent-<hex> (~96 bytes),
+            # which exceeds Linux's 108-byte Unix socket sun_path limit when sccache puts its UDS there.
+            xdg_runtime = env.get("XDG_RUNTIME_DIR")
+            if xdg_runtime and not os.path.isdir(xdg_runtime):
+                xdg_runtime = None
+            uds = default_sccache_uds(sys.platform, os.getuid(), xdg_runtime)
+            if uds:
+                env["SCCACHE_SERVER_UDS"] = uds
+    if "SIKEMUX_AGENT_ID" in env:
+        # Match CI (CARGO_PROFILE_DEV_DEBUG=0): eliminates macOS .rcgu.o split-debuginfo bloat
+        # and cuts workspace .rlib size while keeping third-party kache keys shared with make dev.
+        env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
     policy = shutil.which("taskpolicy") if sys.platform == "darwin" and "SIKEMUX_AGENT_ID" in env else None
     if policy:
         command = [policy, "-c", "utility", *command]
     name = subcommand(args)
     if {"-h", "--help", "-V", "--version"} & set(args) or name not in COMPILING | COMPILING_THEN_RUNNING:
         os.execve(command[0], command, env)
+    gap = admit_gap(name, wrapper_name in COMPILER_CACHES)
     try:
-        slot, active = take_slot(run_is_final(name))
+        slot, active = take_slot(run_is_final(name), gap)
     except KeyboardInterrupt:
         return 130
+    total_mem = total_memory()
     if "CARGO_BUILD_JOBS" not in env and not has_jobs_flag(args):
-        env["CARGO_BUILD_JOBS"] = str(default_build_jobs(os.cpu_count() or 1, active, total_memory()))
+        if total_mem is not None and 0 < total_mem <= LOW_RAM_BYTES:
+            # Cargo gives CARGO_MAKEFLAGS / MAKEFLAGS precedence over CARGO_BUILD_JOBS.
+            env["CARGO_BUILD_JOBS"] = "1"
+            for var in ("CARGO_MAKEFLAGS", "MAKEFLAGS"):
+                if "--jobserver" in env.get(var, ""):
+                    env.pop(var, None)
+        elif not has_shared_jobserver(env):
+            env["CARGO_BUILD_JOBS"] = str(default_build_jobs(os.cpu_count() or 1, active, total_mem))
     # Sikemux's own cargo, which this one stands in front of, marks its runs the same way, so
     # the git a build or its tests start is the build's own and not the agent's to guard.
     env["SIKEMUX_BUILD_TURN"] = "1"

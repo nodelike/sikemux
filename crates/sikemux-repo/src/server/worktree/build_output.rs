@@ -370,7 +370,7 @@ pub fn sweep_landed(core: &Core) {
         return;
     };
     in_background(core, move |core| {
-        trim_internal_checkouts(core);
+        trim_checkouts(core);
         reclaim_orphan_worktrees(core);
         sweep_orphaned_derived_data(core);
         reclaim_idle_outputs(core);
@@ -386,20 +386,32 @@ pub fn sweep_landed(core: &Core) {
     });
 }
 
-fn trim_internal_checkouts(core: &Core) {
+fn trim_checkouts(core: &Core) -> bool {
     let Some(places) = procs::places() else {
-        return;
+        return false;
     };
     let projects = core.workspaces().project_paths();
-    for checkout in internal_worktrees_of(&projects) {
-        let busy_here = sikemux_process::files::real_path(&checkout).map_or(true, |real| {
-            running_in(&places, &[&checkout, &real]).is_some()
-        });
+    let mut trimmed_any = false;
+    let checkouts = internal_worktrees_of(&projects)
+        .into_iter()
+        .chain(worktrees_of(&projects));
+    for checkout in checkouts {
+        let real = resolve_path(&checkout);
+        if projects
+            .iter()
+            .any(|project| path_within(project, &checkout, real.as_deref()))
+        {
+            continue;
+        }
+        let busy_here = real
+            .as_deref()
+            .is_none_or(|real| running_in(&places, &[&checkout, real]).is_some());
         if busy_here {
             continue;
         }
         let freed = super::stale_builds::trim_hourly(&checkout);
         if freed > 0 {
+            trimmed_any = true;
             eprintln!(
                 "sikemux core: freed {:.1} GB of old builds from {}",
                 freed as f64 / 1e9,
@@ -407,6 +419,7 @@ fn trim_internal_checkouts(core: &Core) {
             );
         }
     }
+    trimmed_any
 }
 
 pub fn reclaim_idle_outputs(core: &Core) {
@@ -598,6 +611,7 @@ fn pass_at_making_room(core: &Core) {
     };
     let mut removed_any = reclaim_orphan_worktrees(core);
     removed_any |= sweep_orphaned_derived_data(core);
+    removed_any |= trim_checkouts(core);
     let projects = core.workspaces().project_paths();
     let candidates: Vec<PathBuf> = worktrees_of(&projects)
         .into_iter()

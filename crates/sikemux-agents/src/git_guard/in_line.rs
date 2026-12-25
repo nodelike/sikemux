@@ -122,7 +122,13 @@ pub(super) fn run(
     if program == "cargo" {
         command.envs(rustc_cache()).env("PATH", path_with(real));
         if low_ram_single_job(words) {
-            command.env("CARGO_BUILD_JOBS", "1");
+            // Cargo gives CARGO_MAKEFLAGS / MAKEFLAGS precedence over CARGO_BUILD_JOBS.
+            command
+                .env("CARGO_BUILD_JOBS", "1")
+                .env_remove("CARGO_MAKEFLAGS");
+            if std::env::var("MAKEFLAGS").is_ok_and(|flags| flags.contains("--jobserver")) {
+                command.env_remove("MAKEFLAGS");
+            }
         }
     }
     if log.is_some() {
