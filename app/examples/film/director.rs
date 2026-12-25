@@ -100,6 +100,8 @@ pub(super) struct Director {
     /// whatever the core says.
     pub(super) calls: Vec<sikemux_view::calls::PersonCall>,
     pub(super) servers: Vec<sikemux_view::device::ServerAccountView>,
+    /// The pictures of the scene's orgs, by the name each org's logo goes by.
+    pub(super) logos: Vec<(String, Vec<u8>)>,
     /// The accounts and plan limits a scene shows over whatever the core says.
     #[cfg(feature = "drive")]
     pub(super) limits: Option<sikemux_gpui::drive::StagedAccounts>,
@@ -289,9 +291,18 @@ impl Director {
             return;
         };
         let servers = &self.servers;
+        #[cfg(feature = "drive")]
+        let logos = &self.logos;
         self.cx.update(|cx| {
             bench.update(cx, |bench, cx| {
                 bench.take_servers(servers.clone(), cx);
+                #[cfg(feature = "drive")]
+                for (logo, png) in logos {
+                    let held = cx.default_global::<sikemux_gpui::drive::OrgLogos>();
+                    if held.stage(logo, png) {
+                        bench.redraw_all(cx);
+                    }
+                }
                 let Some(view) = bench.feeds.this.view.as_mut() else {
                     return;
                 };
@@ -1234,7 +1245,18 @@ impl Director {
                 self.calls = calls;
             }
             "servers" => {
-                self.servers = serde_json::from_slice(&read_beside(&self.scenes, step, 0)?)?
+                self.servers = serde_json::from_slice(&read_beside(&self.scenes, step, 0)?)?;
+                let (scenes, shared) = &self.scenes;
+                self.logos = (self.servers.iter())
+                    .flat_map(|server| &server.orgs)
+                    .filter_map(|org| org.logo.clone())
+                    .map(|logo| {
+                        let path = resolve_scene_path(scenes, shared.as_deref(), &logo);
+                        let png = std::fs::read(&path)
+                            .with_context(|| format!("line {}: {}", step.line, path.display()))?;
+                        Ok((logo, png))
+                    })
+                    .collect::<anyhow::Result<_>>()?;
             }
             #[cfg(feature = "drive")]
             "limits" => {
