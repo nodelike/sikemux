@@ -118,6 +118,7 @@ crate::calls! {
     "sleepAgent" SleepAgent (crate::params::AgentParams) -> ();
     "sleepIdleChats" SleepIdleChats (crate::params::NoParams) -> serde_json::Value;
     "commandUsed" CommandUsed (crate::activity_log::CommandUsed) -> ();
+    "registerHeadlessBrowser" RegisterHeadlessBrowser (crate::params::NoParams) -> ();
     "composing" Composing (crate::params::AgentParams) -> ();
     "readModels" ReadModels (crate::params::AgentParams) -> ();
     "startChat" StartChat (crate::launching::StartParams) -> ();

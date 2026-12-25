@@ -142,6 +142,8 @@ pub(crate) struct HostStatus {
     pub clis: Vec<CliRoom>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub browser_home: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser_headless: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailnet_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -535,12 +537,21 @@ fn cached_tools() -> Vec<String> {
 
 fn cached_capabilities(core: &Core) -> Vec<String> {
     let mut caps = BOOT_CAPS.get_or_init(probe_boot_capabilities).clone();
+    let mut changed = false;
     if core.window().is_open() {
         for cap in ["browser", "desk"] {
             if !caps.iter().any(|seen| seen == cap) {
                 caps.push(cap.to_owned());
+                changed = true;
             }
         }
+    } else if core.headless_browser().is_available()
+        && !caps.iter().any(|seen| seen == "browser-headless")
+    {
+        caps.push("browser-headless".to_owned());
+        changed = true;
+    }
+    if changed {
         caps.sort();
     }
     caps
@@ -934,6 +945,7 @@ pub(crate) fn status_here(core: &Core) -> HostStatus {
         tools: cached_tools(),
         clis: signed_in_clis_here(core, epoch_ms()),
         browser_home: core.window().is_open(),
+        browser_headless: !core.window().is_open() && core.headless_browser().is_available(),
         tailnet_id: core.tailscale().own_node_id(),
         addresses: super::own_addresses(core),
     }

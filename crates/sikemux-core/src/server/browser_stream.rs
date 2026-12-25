@@ -11,6 +11,7 @@ use sikemux_calls::browser_stream::{
 };
 use sikemux_wire::protocol::WindowCall;
 
+use crate::server::parts::Parts;
 use crate::server::serving::ServeParts;
 use crate::server::{Core, CoreError, CoreResult};
 
@@ -22,11 +23,6 @@ async fn forward<P: Serialize, R: DeserializeOwned>(
     params: P,
     agent_id: Option<&str>,
 ) -> CoreResult<R> {
-    if !core.window().is_open() {
-        return Err(CoreError::from(
-            "the desktop window is not open, so live browser streaming is unavailable",
-        ));
-    }
     let params = serde_json::to_value(params)
         .map_err(|error| CoreError::from(format!("could not encode stream request: {error}")))?;
     let request = json!({
@@ -36,6 +32,27 @@ async fn forward<P: Serialize, R: DeserializeOwned>(
         "method": method,
         "params": params,
     });
+    if !core.window().is_open() {
+        if core.headless_browser().is_available() {
+            let value = core
+                .headless_browser()
+                .call(
+                    core,
+                    WindowCall::Harness { request },
+                    "stream browser tab",
+                    STREAM_WINDOW_WAIT,
+                    "browser stream timed out waiting on the headless browser".into(),
+                )
+                .await
+                .map_err(CoreError::from)?;
+            return serde_json::from_value(value).map_err(|error| {
+                CoreError::from(format!("invalid browser stream answer: {error}"))
+            });
+        }
+        return Err(CoreError::from(
+            "the desktop window is not open, so live browser streaming is unavailable",
+        ));
+    }
     let call = core
         .window()
         .call(
@@ -88,7 +105,7 @@ pub async fn input(
 }
 
 pub async fn stop(core: &Arc<Core>, params: BrowserStreamStopParams) -> CoreResult<()> {
-    if !core.window().is_open() {
+    if !core.window().is_open() && !core.window().has_headless_browser() {
         return Ok(());
     }
     let _: serde_json::Value = forward(core, "browser.stream.stop", params, None).await?;
@@ -96,7 +113,7 @@ pub async fn stop(core: &Arc<Core>, params: BrowserStreamStopParams) -> CoreResu
 }
 
 pub async fn tabs(core: &Arc<Core>, params: BrowserTabsParams) -> CoreResult<BrowserTabList> {
-    if !core.window().is_open() {
+    if !core.window().is_open() && !core.window().has_headless_browser() {
         return Ok(BrowserTabList::default());
     }
     let agent_id = params.agent_id.clone();

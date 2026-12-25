@@ -335,6 +335,17 @@ impl BrowserManager {
         self.me.upgrade()
     }
 
+    /// True when no tabs are open, no takeover pins are held, and no stream sessions are active,
+    /// so a standalone headless browser daemon can exit cleanly after its idle timeout.
+    pub fn is_idle_for_reap(&self) -> bool {
+        let no_tabs = self
+            .agents
+            .locked()
+            .values()
+            .all(|agent| agent.strip.pages.is_empty());
+        no_tabs && self.takeover_pins.locked().is_empty() && !self.streams.has_active()
+    }
+
     pub(crate) fn record_blind_secrets(&self, tab_id: &str, tokens: &[String]) {
         if tokens.is_empty() {
             return;

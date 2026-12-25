@@ -21,6 +21,8 @@ pub const CURRENT_CORE: &str = "/usr/local/lib/sikemux/current/sikemux-host";
 pub const CURRENT_APP: &str = "/usr/local/lib/sikemux/current/sikemux";
 /// Active unpacked AppImage folder through [`CURRENT_LINK`].
 pub const CURRENT_APP_DIR: &str = "/usr/local/lib/sikemux/current/app";
+/// Active headless browser companion binary through [`CURRENT_LINK`].
+pub const CURRENT_BROWSERD: &str = "/usr/local/lib/sikemux/current/sikemux-browserd";
 /// System package root written by `.deb` and Arch packages.
 pub const SYSTEM_ROOT: &str = "/usr/lib/sikemux";
 /// System package core written by `.deb` and Arch packages.
@@ -29,6 +31,8 @@ pub const SYSTEM_CORE: &str = "/usr/lib/sikemux/sikemux-host";
 pub const SYSTEM_APP: &str = "/usr/lib/sikemux/sikemux";
 /// System package terminal client written by `.deb` and Arch packages.
 pub const SYSTEM_TUI: &str = "/usr/lib/sikemux/sikemux-tui";
+/// System package headless browser companion written by `.deb` and Arch packages.
+pub const SYSTEM_BROWSERD: &str = "/usr/lib/sikemux/sikemux-browserd";
 /// Thin overlay launcher entrypoints installed by `.deb` and Arch packages.
 pub const LAUNCHER_APP: &str = "/usr/bin/sikemux";
 pub const LAUNCHER_CORE: &str = "/usr/bin/sikemux-host";
@@ -150,6 +154,19 @@ pub fn is_overlay_tui_under(versions_dir: &Path, path: &Path) -> bool {
         (components.next(), components.next(), components.next()),
         (Some(Component::Normal(_)), Some(Component::Normal(file)), None)
             if file == sikemux_process::names::TUI_PROGRAM
+    )
+}
+
+/// Whether `path` is `<versions_dir>/<ver>/sikemux-browserd` for a single version segment.
+pub fn is_overlay_browserd_under(versions_dir: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(versions_dir) else {
+        return false;
+    };
+    let mut components = relative.components();
+    matches!(
+        (components.next(), components.next(), components.next()),
+        (Some(Component::Normal(_)), Some(Component::Normal(file)), None)
+            if file == sikemux_process::names::BROWSERD_PROGRAM
     )
 }
 

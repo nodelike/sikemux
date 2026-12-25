@@ -10525,6 +10525,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sikemux-browserd"
+version = "0.6.2"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sikemux-base",
+ "sikemux-browser",
+ "sikemux-calls",
+ "sikemux-client",
+ "sikemux-pages",
+ "sikemux-process",
+ "sikemux-view",
+ "sikemux-wire",
+ "tokio",
+]
+
+[[package]]
 name = "sikemux-buildinfo"
 version = "0.6.2"
 dependencies = [

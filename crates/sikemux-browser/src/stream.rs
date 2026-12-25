@@ -227,6 +227,10 @@ impl StreamRegistry {
             .remove(&oldest)
             .map(|session| (session.agent_id, session.tab_id, session.wake))
     }
+
+    pub(crate) fn has_active(&self) -> bool {
+        !self.sessions.locked().is_empty()
+    }
 }
 
 fn clamp_width(max_width: Option<u32>) -> f64 {

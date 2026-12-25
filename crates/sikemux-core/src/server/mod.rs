@@ -86,6 +86,7 @@ mod goals;
 #[cfg(unix)]
 mod handover;
 pub mod harness;
+pub(crate) mod headless_browser;
 mod hooks;
 mod org_spaces;
 pub(crate) mod peer_a2a;
@@ -614,6 +615,7 @@ impl ServerCore for Core {
                     streams: streams::Streams::default(),
                     look: themes::Look::default(),
                     harness,
+                    headless_browser: headless_browser::HeadlessBrowser::default(),
                     tools: Mutex::new(None),
                     outside: outside::Outside::new(data_dir),
                     hooks: hooks::Hooks::default(),
@@ -1190,6 +1192,7 @@ pub(crate) async fn run_core(
     )
     .await;
     flush_parts_within(&core, FLUSH_STOP_LIMIT).await;
+    core.headless_browser().shutdown();
     remote::stop_network(&core);
     within_limit("remote access", REMOTE_STOP_LIMIT, remote::stop(&core)).await;
     remote::stop_live(&core);

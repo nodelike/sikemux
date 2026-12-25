@@ -548,6 +548,20 @@ pub(crate) async fn forward(core: &Core, request: HarnessRequest) -> Result<Valu
                 return super::hosts::browser_mesh::forward_browser(&arc, request).await;
             }
         }
+        if core.headless_browser().is_available() {
+            let method = methods::of(&request.method);
+            let encoded = serde_json::to_value(&request).map_err(|error| error.to_string())?;
+            return core
+                .headless_browser()
+                .call(
+                    core,
+                    WindowCall::Harness { request: encoded },
+                    method.purpose,
+                    CORE_REPLY_TIMEOUT,
+                    no_answer(&request.method),
+                )
+                .await;
+        }
     }
     let method = methods::of(&request.method);
     let pinned = request.agent_id.as_deref().filter(|_| method.pinned);

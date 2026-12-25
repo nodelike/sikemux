@@ -6,6 +6,7 @@ use crate::server::changed::{ChangedCore, What};
 use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
+use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::ServerCore;
 pub use sikemux_calls::params::{AgentParams, GoFirstParams, NoParams, StopBuildParams};
@@ -137,7 +138,7 @@ macro_rules! calls {
 
         pub(crate) async fn call(
             $core: Arc<Core>,
-            $client: &ClientConn,
+            $client: &Arc<ClientConn>,
             $method: &str,
             $params: Value,
         ) -> CoreResult<Value> {
@@ -207,6 +208,9 @@ calls! { core, client, method, params;
     "goFirst" = GoFirst: Owner => core.line().go_first(&core, params.id).map_err(CoreError::from)?,
     "askSaid" = AskSaid: Watch => super::now::asks::said(&core, &params.project, params.id),
     "stopChatIfIdle": NoDevice => answer(json!({ "stopped": super::lifecycle::sleep(&core, &parse::<AgentParams>(params)?.agent_id) })),
+    "registerHeadlessBrowser" = RegisterHeadlessBrowser: NoDevice => {
+        core.window().register_headless_browser(client.clone());
+    },
     "switchAgentView" = SwitchAgentView: Owner => super::agent_view::switch(&core, params).await?,
     "sleepAgent" = SleepAgent: Owner, counted => super::lifecycle::sleep_agent(&core, &params.agent_id)?,
     "sleepIdleChats" = SleepIdleChats: NoDevice => json!({ "slept": super::lifecycle::sleep_idle(&core) }),

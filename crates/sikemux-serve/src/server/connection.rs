@@ -83,6 +83,26 @@ impl ClientConn {
         self.foreground.store(foreground, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        id: ClientId,
+        peer: Peer,
+        frames: mpsc::UnboundedSender<Arc<[u8]>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            peer,
+            pid: None,
+            frames,
+            queued: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            kick: Notify::new(),
+            streams: Mutex::new(HashMap::new()),
+            watches_view: AtomicBool::new(false),
+            foreground: AtomicBool::new(true),
+        })
+    }
+
     /// A client inside the core, such as a shared chat's link, that reads the
     /// frames sent to it from `frames` itself. The core does not list it, so
     /// it hears only what it attaches to.
