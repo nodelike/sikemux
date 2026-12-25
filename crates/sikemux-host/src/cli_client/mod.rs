@@ -157,8 +157,8 @@ fn overview() -> String {
 fn command_help(command: &str) -> Option<&'static str> {
     Some(match command {
         "status" => "Usage: sikemux status [--json]\n\nShows whether the core is running, whether it starts at boot, the account this\nhost is signed in to and its devices. Exits with 3 while the core is not running.\n--json prints the same as one JSON object.\n",
-        "login" => "Usage: sikemux login\n\nSigns this host in to your Sikemux account without a browser: it prints a code to\nenter at app.sikemux.com or in Sikemux on your phone. Then your devices and hosts\non the account reach it with nothing more to set up.\n",
-        "logout" => "Usage: sikemux logout\n\nTakes this host off your account. Devices already paired stay paired.\n",
+        "login" => "Usage: sikemux login\n\nSigns this host in to your Sikemux account without a browser: it prints a code to\nenter at app.sikemux.com or in Sikemux on your phone. Then your devices and hosts\non the account reach it with nothing more to set up. On a signed Mac, sign in from\nSikemux's window or run `sudo sikemux login` so agents cannot change the account.\n",
+        "logout" => "Usage: sikemux logout\n\nTakes this host off your account. Devices already paired stay paired. On a signed\nMac, sign out from Sikemux's window or run `sudo sikemux logout`.\n",
         "plugins" => "Usage: sikemux plugins login PLUGIN\n\nSigns this host in to a plugin's service, such as linear, jira, bitbucket or vercel,\nso its agents can use it. It prints a link to open in a browser on any machine. A\nbrowser on another machine then lands on a page that does not load; paste that\npage's address back here to finish.\n",
         "start" => "Usage: sikemux start\n\nStarts the core, through the service that starts it at boot when there is one.\n",
         "stop" => "Usage: sikemux stop\n\nStops the core and the terminals and agents it runs. Its chats stay open asleep,\nto start again on their saved conversations when you open or write to one. A\ncore set to start at boot stays stopped until `sikemux start` or the next boot.\n",

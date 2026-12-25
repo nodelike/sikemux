@@ -170,7 +170,7 @@ export function defaultClerkDiscoveryConfig(
       macClientId,
       authorizeUrl,
       macAuthorizeUrl: authorizeUrl,
-      scopes: ["openid", "profile", "email"],
+      scopes: ["profile", "email"],
     },
     ...(options.network ? { network: options.network } : {}),
     push: options.push ?? DEFAULT_CLOUD_PUSH,
