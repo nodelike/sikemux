@@ -81,6 +81,8 @@ impl Part for SwarmSafety {}
 struct State {
     admitted_opening: u32,
     queued: VecDeque<QueuedSpawnEntry>,
+    #[cfg(test)]
+    spawn_wait_override: Option<Duration>,
     frozen: bool,
     frozen_at: Option<u64>,
     freeze_reason: Option<FreezeReason>,
@@ -490,6 +492,11 @@ impl SwarmSafety {
     pub(crate) fn is_frozen(&self) -> bool {
         self.state.locked().frozen
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_spawn_queue_wait_for_test(&self, wait: Duration) {
+        self.state.locked().spawn_wait_override = Some(wait);
+    }
 }
 
 pub(crate) fn is_frozen(core: &Core) -> bool {
@@ -512,7 +519,16 @@ pub(crate) async fn admit_spawn(
     core: &Arc<Core>,
     request: SpawnTicketRequest,
 ) -> Result<SpawnPermitGuard, String> {
-    admit_spawn_within(core, request, SPAWN_QUEUE_WAIT).await
+    #[cfg(test)]
+    let wait = core
+        .swarm_safety()
+        .state
+        .locked()
+        .spawn_wait_override
+        .unwrap_or(SPAWN_QUEUE_WAIT);
+    #[cfg(not(test))]
+    let wait = SPAWN_QUEUE_WAIT;
+    admit_spawn_within(core, request, wait).await
 }
 
 async fn admit_spawn_within(
@@ -599,14 +615,15 @@ async fn admit_spawn_within(
 pub(crate) fn recheck(core: &Core) {
     let mut released = Vec::new();
     let mut dropped_closed = false;
-    {
+    let retry_throttled_wakes = core.harness().mailbox.has_throttled_wake_failed();
+    let has_capacity = {
         let mut state = core.swarm_safety().state.locked();
         if !state.queued.is_empty() {
             let before = state.queued.len();
             state.queued.retain(|entry| !entry.release.is_closed());
             dropped_closed = state.queued.len() != before;
         }
-        if !state.frozen && !state.queued.is_empty() {
+        if !state.frozen && (!state.queued.is_empty() || retry_throttled_wakes) {
             let eval = evaluate(core, &state);
             let mut active = eval.active_workers;
             while active < eval.effective_cap {
@@ -622,11 +639,17 @@ pub(crate) fn recheck(core: &Core) {
                 let permit = SpawnPermitGuard::new(&entry.core);
                 released.push((entry.release, permit));
             }
+            retry_throttled_wakes && eval.effective_cap > 0 && active < eval.effective_cap
+        } else {
+            false
         }
-    }
+    };
     let released_any = !released.is_empty();
     for (tx, permit) in released {
         let _ = tx.send(QueueOutcome::Admitted(permit));
+    }
+    if has_capacity {
+        super::messages::capacity_available(core);
     }
     publish(core, released_any || dropped_closed);
 }

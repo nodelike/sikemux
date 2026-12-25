@@ -655,6 +655,9 @@ fn group_barrier_and_origin_group_persist_across_mailbox_reload() {
             }),
             mark: None,
             paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
             after_turn: false,
         },
     );

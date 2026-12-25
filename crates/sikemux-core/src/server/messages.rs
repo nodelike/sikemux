@@ -24,7 +24,7 @@ use self::log::{MessageEntry, MessageOutcome};
 use super::chat::{self, Delivery};
 use super::connection::blocking;
 use super::roster::{listed, resolve_for, AccessMode, Listed, Reach};
-use super::{launching, Core, CoreResult};
+use super::{Core, CoreResult};
 
 mod delivery;
 mod format;
@@ -52,6 +52,7 @@ pub(crate) use reports::{
     report_left, reported_at, siblings_busy,
 };
 
+pub(crate) use delivery::capacity_available;
 use delivery::{deliver, deliver_as};
 use format::{letter_from, note_open_calls, wrapped, Letter};
 #[cfg(test)]
@@ -135,6 +136,9 @@ pub(crate) async fn hand_task(
         }),
         mark: None,
         paths: Vec::new(),
+        coalesce: None,
+        delayed_since: None,
+        coalesced: 0,
         after_turn: false,
     };
     if mailbox.has_waiting(agent_id) {
@@ -749,6 +753,9 @@ async fn carry(
         }),
         mark: None,
         paths: Vec::new(),
+        coalesce: None,
+        delayed_since: None,
+        coalesced: 0,
         after_turn: false,
     };
     let sent = super::hosts::route::deliver(
@@ -881,6 +888,7 @@ pub(crate) async fn from_host(
         calm: None,
         consult_hop: None,
         group: None,
+        coalesce: None,
     };
     if let Some((branch, count)) = landed {
         letter.text.push_str(&format!(
@@ -1029,6 +1037,7 @@ pub(crate) async fn answer(
             calm: None,
             consult_hop: None,
             group: None,
+            coalesce: None,
         }
     });
     let mut letter = letters.next().ok_or("there is no answer to send")?;
@@ -1105,22 +1114,30 @@ pub(crate) async fn from_board(
 }
 
 /// Hands an agent the prompt of a trigger it set, waking it first when it sleeps, unless it
-/// sleeps since the person stopped everything. Fails when the agent has stopped or is gone.
+/// sleeps since the person stopped everything. If waking fails (for example under critical memory
+/// pressure), the trigger stays in the agent's mailbox and retries automatically.
 pub(crate) async fn from_trigger(
     core: &Arc<Core>,
     to: String,
     text: String,
     note: String,
 ) -> Result<Value, String> {
-    let mut target = running(core, to.clone()).await?;
-    if target.reach == Reach::Asleep && !core.workspaces().held(&to) {
-        launching::wake(core, to.clone())
-            .await
-            .map_err(|error| format!("it is asleep and did not wake: {error}"))?;
-        target = running(core, to).await?;
-    }
+    from_trigger_coalescing(core, to, text, note, None).await
+}
+
+/// Like [`from_trigger`], with an optional `coalesce` key so repeated firings of a recurring
+/// interval trigger replace an already-waiting copy instead of flooding the mailbox.
+pub(crate) async fn from_trigger_coalescing(
+    core: &Arc<Core>,
+    to: String,
+    text: String,
+    note: String,
+    coalesce: Option<String>,
+) -> Result<Value, String> {
+    let target = running(core, to).await?;
     super::mail::taint_for_untrusted_envelope(core, &target.agent_id, &text);
-    let letter = Letter::from_sender(Sender::Trigger, MessageKind::Message, text, Some(note));
+    let mut letter = Letter::from_sender(Sender::Trigger, MessageKind::Message, text, Some(note));
+    letter.coalesce = coalesce;
     deliver(core, &target, letter).await
 }
 
