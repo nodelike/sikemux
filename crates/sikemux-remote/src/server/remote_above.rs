@@ -22,6 +22,8 @@ use crate::accounts::protocol::{AccountEvent, DeviceList, ShareRegistry};
 
 /// A link being served until it ends.
 type Serving = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// Outcome of checking an incoming Tailscale peer via LocalAPI `whois`.
+type PeerCheck = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 /// A plugin's name, the folder it keeps its sign-ins in, and how it reads them.
 type VaultBook = (String, PathBuf, &'static dyn Book);
 
@@ -105,6 +107,5 @@ pub struct RemoteAbove {
     /// Tailnet IPs this host may bind when `Tailnet only` is on.
     pub tailscale_bind_ips: fn(&Core) -> Vec<IpAddr>,
     /// Verifies an incoming connection belongs to the same Tailscale user via LocalAPI `whois`.
-    pub tailscale_check_peer:
-        fn(Arc<Core>, Connection) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
+    pub tailscale_check_peer: fn(Arc<Core>, Connection) -> PeerCheck,
 }
