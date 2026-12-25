@@ -16,6 +16,16 @@ pub(crate) struct StatusSnapshot {
     pub(crate) own_ips: Vec<IpAddr>,
     /// Internal Tailscale numeric user ID for same-user `whois` verification. Never exposed in views or logs.
     pub(crate) own_user_id: Option<i64>,
+    /// This host's MagicDNS name without trailing dot (e.g. `studio.tail1234.ts.net`).
+    pub(crate) self_dns_name: Option<String>,
+    /// Short host name for this host (e.g. `studio`).
+    pub(crate) self_host_name: Option<String>,
+    /// Normalized OS for this host (`"linux"` or `"macos"`).
+    pub(crate) self_os: Option<String>,
+    /// True when `CertDomains` in `/localapi/v0/status` contains at least one DNS domain.
+    pub(crate) https_enabled: bool,
+    /// True when `Self.Capabilities` or `Self.CapMap` includes Tailscale's Funnel capability.
+    pub(crate) funnel_capable: bool,
     pub(crate) peers: Vec<TailnetPeer>,
     /// Tailscale node ID -> parsed tailnet IPs for all peers (including mobile devices).
     pub(crate) peer_ips: HashMap<String, Vec<IpAddr>>,
@@ -48,6 +58,8 @@ struct RawStatus {
     backend_state: Option<String>,
     #[serde(default)]
     current_tailnet: Option<RawTailnet>,
+    #[serde(default)]
+    cert_domains: Option<Vec<String>>,
     #[serde(default, rename = "Self")]
     self_node: Option<RawPeer>,
     #[serde(default)]
@@ -78,6 +90,10 @@ struct RawPeer {
     os: Option<String>,
     #[serde(default)]
     online: Option<bool>,
+    #[serde(default)]
+    capabilities: Option<Vec<String>>,
+    #[serde(default)]
+    cap_map: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
@@ -132,12 +148,7 @@ pub(crate) fn parse_status(bytes: &[u8]) -> Result<StatusSnapshot, serde_json::E
     if state != TailscaleState::Connected {
         return Ok(StatusSnapshot {
             state,
-            tailnet: None,
-            own_node_id: None,
-            own_ips: Vec::new(),
-            own_user_id: None,
-            peers: Vec::new(),
-            peer_ips: HashMap::new(),
+            ..StatusSnapshot::default()
         });
     }
 
@@ -155,15 +166,36 @@ pub(crate) fn parse_status(bytes: &[u8]) -> Result<StatusSnapshot, serde_json::E
         .as_ref()
         .and_then(|node| node.user_id)
         .filter(|id| *id > 0);
-    let self_dns = raw
+    let self_dns_raw = raw
         .self_node
         .as_ref()
         .and_then(|node| node.dns_name.as_deref());
+    let self_dns_name = self_dns_raw.and_then(clean_dns_domain);
+    let self_host_name = raw.self_node.as_ref().and_then(|node| {
+        self_dns_name
+            .as_deref()
+            .and_then(|dns| dns.split('.').next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| non_empty(node.host_name.as_deref()))
+    });
+    let self_os = raw
+        .self_node
+        .as_ref()
+        .and_then(|node| normalize_os(node.os.as_deref()))
+        .map(str::to_owned);
+    let https_enabled = raw
+        .cert_domains
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|domain| clean_dns_domain(domain).is_some());
+    let funnel_capable = raw.self_node.as_ref().is_some_and(has_funnel_capability);
     let tailnet = extract_tailnet_name(
         raw.current_tailnet
             .as_ref()
             .and_then(|tailnet| tailnet.magic_dns_suffix.as_deref()),
-        self_dns,
+        self_dns_raw,
     );
 
     let mut seen_ids = HashSet::new();
@@ -234,6 +266,11 @@ pub(crate) fn parse_status(bytes: &[u8]) -> Result<StatusSnapshot, serde_json::E
         own_node_id,
         own_ips,
         own_user_id,
+        self_dns_name,
+        self_host_name,
+        self_os,
+        https_enabled,
+        funnel_capable,
         peers,
         peer_ips,
     })
@@ -255,6 +292,27 @@ fn parse_tailnet_ips(raw: Option<&[String]>) -> Vec<IpAddr> {
         IpAddr::V6(_) => 1u8,
     });
     out
+}
+
+fn has_funnel_capability(node: &RawPeer) -> bool {
+    let matches_cap = |cap: &str| {
+        let lower = cap.trim().to_ascii_lowercase();
+        lower == "funnel"
+            || lower == "https://tailscale.com/cap/funnel"
+            || lower.ends_with("/cap/funnel")
+    };
+    if node
+        .capabilities
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|cap| matches_cap(cap))
+    {
+        return true;
+    }
+    node.cap_map
+        .as_ref()
+        .is_some_and(|map| map.keys().any(|cap| matches_cap(cap)))
 }
 
 fn non_empty(value: Option<&str>) -> Option<String> {

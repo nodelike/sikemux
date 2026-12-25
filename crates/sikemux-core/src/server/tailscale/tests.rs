@@ -764,3 +764,715 @@ async fn verify_same_user_with_admits_same_user_and_rejects_others_without_pii()
 
     server.abort();
 }
+
+#[test]
+fn serve_config_merge_and_remove_preserves_external_entries_and_unknown_fields() {
+    use std::collections::BTreeSet;
+
+    use sikemux_view::tailscale::ShareBlockerKind;
+
+    use super::serve_config::{
+        allocate_funnel_port, apply_funnel_entry, apply_serve_entry, parse_serve_config,
+        remove_all_owned, OwnedBinding,
+    };
+
+    let initial_json = json!({
+        "TCP": {
+            "443": { "HTTPS": true },
+            "8080": { "HTTPS": true },
+            "9000": { "TCPForward": "127.0.0.1:9000", "CustomTcpField": 42 }
+        },
+        "Web": {
+            "my-mac.tail1234.ts.net:443": {
+                "Handlers": {
+                    "/": { "Proxy": "http://127.0.0.1:7777" }
+                }
+            },
+            "my-mac.tail1234.ts.net:8080": {
+                "Handlers": {
+                    "/": { "Proxy": "http://127.0.0.1:8080", "CustomHandler": "keep" }
+                },
+                "CustomWebField": true
+            }
+        },
+        "AllowFunnel": {
+            "my-mac.tail1234.ts.net:443": true
+        },
+        "Foreground": {
+            "session-external": { "TCP": { "9999": { "HTTP": true } } }
+        }
+    });
+    let original = parse_serve_config(&serde_json::to_vec(&initial_json).unwrap()).unwrap();
+    let mut cfg = original.clone();
+
+    // Must never overwrite an external entry on port 8080.
+    let conflict = apply_serve_entry(&mut cfg, "my-mac.tail1234.ts.net", 8080, 8080, false)
+        .expect_err("port conflict");
+    assert_eq!(conflict.kind, ShareBlockerKind::PortConflict);
+    assert_eq!(cfg, original);
+
+    // Add Sikemux private Serve on :3000.
+    apply_serve_entry(&mut cfg, "my-mac.tail1234.ts.net", 3000, 3000, false).expect("serve 3000");
+    assert_eq!(
+        cfg.web
+            .get("my-mac.tail1234.ts.net:3000")
+            .and_then(|w| w.handlers.get("/"))
+            .and_then(|h| h.proxy.as_deref()),
+        Some("http://127.0.0.1:3000")
+    );
+
+    // Allocate Funnel port: 443 is externally occupied so Sikemux must pick 8443.
+    let funnel_port = allocate_funnel_port(&cfg, &BTreeSet::new(), Some(3000)).expect("funnel");
+    assert_eq!(funnel_port, 8443);
+    apply_funnel_entry(&mut cfg, "my-mac.tail1234.ts.net", funnel_port, 3000, false)
+        .expect("apply funnel");
+    assert_eq!(
+        cfg.allow_funnel.get("my-mac.tail1234.ts.net:8443"),
+        Some(&true)
+    );
+    // External 443 entry remains untouched.
+    assert_eq!(
+        cfg.allow_funnel.get("my-mac.tail1234.ts.net:443"),
+        Some(&true)
+    );
+
+    // Removing ONLY Sikemux-owned bindings restores external entries + unknown fields verbatim.
+    let owned = vec![
+        OwnedBinding {
+            dns_name: "my-mac.tail1234.ts.net".into(),
+            port: 3000,
+        },
+        OwnedBinding {
+            dns_name: "my-mac.tail1234.ts.net".into(),
+            port: 8443,
+        },
+    ];
+    assert!(remove_all_owned(&mut cfg, &owned));
+    assert_eq!(cfg, original);
+}
+
+#[test]
+fn funnel_port_allocation_strictly_uses_443_8443_10000_and_reports_exhaustion() {
+    use std::collections::BTreeSet;
+
+    use sikemux_view::tailscale::ShareBlockerKind;
+
+    use super::serve_config::{
+        allocate_funnel_port, apply_funnel_entry, ServeConfig, FUNNEL_PORTS,
+    };
+
+    assert_eq!(FUNNEL_PORTS, [443, 8443, 10000]);
+
+    let mut cfg = ServeConfig::default();
+    // Never attempt :3000 for Funnel.
+    let bad = apply_funnel_entry(&mut cfg, "studio.tail1234.ts.net", 3000, 3000, false)
+        .expect_err("must reject 3000");
+    assert_eq!(bad.kind, ShareBlockerKind::FunnelPortsExhausted);
+
+    let mut reserved = BTreeSet::new();
+    let p1 = allocate_funnel_port(&cfg, &reserved, Some(3000)).expect("first");
+    assert_eq!(p1, 443);
+    apply_funnel_entry(&mut cfg, "studio.tail1234.ts.net", p1, 3000, false).unwrap();
+    reserved.insert(p1);
+
+    let p2 = allocate_funnel_port(&cfg, &reserved, Some(5173)).expect("second");
+    assert_eq!(p2, 8443);
+    apply_funnel_entry(&mut cfg, "studio.tail1234.ts.net", p2, 5173, false).unwrap();
+    reserved.insert(p2);
+
+    let p3 = allocate_funnel_port(&cfg, &reserved, Some(8080)).expect("third");
+    assert_eq!(p3, 10000);
+    apply_funnel_entry(&mut cfg, "studio.tail1234.ts.net", p3, 8080, false).unwrap();
+    reserved.insert(p3);
+
+    // 4th concurrent Funnel must fail cleanly with FunnelPortsExhausted.
+    let exhausted = allocate_funnel_port(&cfg, &reserved, Some(9000)).expect_err("exhausted");
+    assert_eq!(exhausted.kind, ShareBlockerKind::FunnelPortsExhausted);
+}
+
+#[test]
+fn status_parses_https_and_funnel_capabilities() {
+    let capable = json!({
+        "BackendState": "Running",
+        "CertDomains": ["studio.tail1234.ts.net"],
+        "CurrentTailnet": { "MagicDNSSuffix": "tail1234.ts.net" },
+        "Self": {
+            "ID": "nSelf001",
+            "HostName": "studio",
+            "DNSName": "studio.tail1234.ts.net.",
+            "OS": "macOS",
+            "Capabilities": ["https://tailscale.com/cap/funnel"]
+        }
+    });
+    let snap = parse_status(&serde_json::to_vec(&capable).unwrap()).unwrap();
+    assert!(snap.https_enabled);
+    assert!(snap.funnel_capable);
+    assert_eq!(
+        snap.self_dns_name.as_deref(),
+        Some("studio.tail1234.ts.net")
+    );
+    assert_eq!(snap.self_host_name.as_deref(), Some("studio"));
+    assert_eq!(snap.self_os.as_deref(), Some("macos"));
+
+    // CapMap variant + missing CertDomains -> https_enabled = false, funnel_capable = true.
+    let no_https = json!({
+        "BackendState": "Running",
+        "CertDomains": [],
+        "CurrentTailnet": { "MagicDNSSuffix": "tail1234.ts.net" },
+        "Self": {
+            "ID": "nSelf001",
+            "HostName": "linux-box",
+            "DNSName": "linux-box.tail1234.ts.net.",
+            "OS": "linux",
+            "CapMap": { "https://tailscale.com/cap/funnel": [] }
+        }
+    });
+    let snap2 = parse_status(&serde_json::to_vec(&no_https).unwrap()).unwrap();
+    assert!(!snap2.https_enabled);
+    assert!(snap2.funnel_capable);
+    assert_eq!(snap2.self_os.as_deref(), Some("linux"));
+}
+
+#[tokio::test]
+async fn vite_403_probe_detects_allowed_hosts_and_ignores_ok_or_other_403() {
+    use super::probe::probe_host_blocked;
+
+    // 1. Vite 403 allowedHosts response -> returns structured HostBlockedHint.
+    let vite_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let vite_port = vite_listener.local_addr().unwrap().port();
+    let seen_host = Arc::new(Mutex::new(String::new()));
+    let seen_host_srv = seen_host.clone();
+    let vite_srv = tokio::spawn(async move {
+        let (mut stream, _) = vite_listener.accept().await.unwrap();
+        let (read_half, mut write_half) = stream.split();
+        let mut reader = BufReader::new(read_half);
+        let (_req_line, headers) = read_http_request_head(&mut reader).await;
+        for line in headers {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("host") {
+                    *seen_host_srv.lock().unwrap() = v.trim().to_owned();
+                }
+            }
+        }
+        let body = "Blocked request. This host (\"studio.tail1234.ts.net\") is not allowed.\nTo allow this host, add \"studio.tail1234.ts.net\" to `server.allowedHosts` in vite.config.js.";
+        let resp = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        write_half.write_all(resp.as_bytes()).await.unwrap();
+        write_half.shutdown().await.unwrap();
+    });
+
+    let hint = probe_host_blocked(vite_port, "studio.tail1234.ts.net")
+        .await
+        .expect("vite hint expected");
+    vite_srv.await.unwrap();
+    assert_eq!(*seen_host.lock().unwrap(), "studio.tail1234.ts.net");
+    assert_eq!(hint.status_code, 403);
+    assert_eq!(hint.framework, "vite");
+    assert_eq!(hint.host, "studio.tail1234.ts.net");
+    assert!(hint.fix_snippet.contains("allowedHosts"));
+
+    // 2. 200 OK -> None.
+    let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ok_port = ok_listener.local_addr().unwrap().port();
+    let ok_srv = tokio::spawn(async move {
+        let (mut stream, _) = ok_listener.accept().await.unwrap();
+        let (read_half, mut write_half) = stream.split();
+        let mut reader = BufReader::new(read_half);
+        let _ = read_http_request_head(&mut reader).await;
+        write_half
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+        write_half.shutdown().await.unwrap();
+    });
+    assert!(probe_host_blocked(ok_port, "studio.tail1234.ts.net")
+        .await
+        .is_none());
+    ok_srv.await.unwrap();
+
+    // 3. Non-Vite 403 -> None.
+    let auth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let auth_port = auth_listener.local_addr().unwrap().port();
+    let auth_srv = tokio::spawn(async move {
+        let (mut stream, _) = auth_listener.accept().await.unwrap();
+        let (read_half, mut write_half) = stream.split();
+        let mut reader = BufReader::new(read_half);
+        let _ = read_http_request_head(&mut reader).await;
+        write_half
+            .write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 17\r\nConnection: close\r\n\r\nLogin required.\r\n",
+            )
+            .await
+            .unwrap();
+        write_half.shutdown().await.unwrap();
+    });
+    assert!(probe_host_blocked(auth_port, "studio.tail1234.ts.net")
+        .await
+        .is_none());
+    auth_srv.await.unwrap();
+}
+
+async fn read_http_request_with_body<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+) -> (String, Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+
+    let (request_line, headers) = read_http_request_head(reader).await;
+    let mut content_length = 0usize;
+    for line in headers {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        let _ = reader.read_exact(&mut body).await;
+    }
+    (request_line, body)
+}
+
+fn spawn_mock_serve_localapi(
+    initial_config: serde_json::Value,
+    post_error: Option<(u16, String)>,
+) -> (
+    Endpoint,
+    Arc<Mutex<serde_json::Value>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    let listener = TcpListener::from_std(std_listener).unwrap();
+    let store = Arc::new(Mutex::new(initial_config));
+    let store_srv = store.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let store_conn = store_srv.clone();
+            let post_err = post_error.clone();
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.split();
+                let mut reader = BufReader::new(read_half);
+                let (head, body) = read_http_request_with_body(&mut reader).await;
+                let first_line = head.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /localapi/v0/serve-config ") {
+                    let payload = serde_json::to_vec(&*store_conn.lock().unwrap()).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = write_half.write_all(resp.as_bytes()).await;
+                    let _ = write_half.write_all(&payload).await;
+                } else if first_line.starts_with("POST /localapi/v0/serve-config ") {
+                    if let Some((status, msg)) = post_err {
+                        let resp = format!(
+                            "HTTP/1.1 {status} Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                            msg.len()
+                        );
+                        let _ = write_half.write_all(resp.as_bytes()).await;
+                    } else if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body) {
+                        *store_conn.lock().unwrap() = parsed;
+                        let _ = write_half
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = write_half
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                } else {
+                    let _ = write_half
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+                let _ = write_half.shutdown().await;
+            });
+        }
+    });
+    (
+        Endpoint::Tcp {
+            addr,
+            password: "secret".into(),
+        },
+        store,
+        handle,
+    )
+}
+
+fn make_running_run(
+    execution_id: &str,
+    label: &str,
+    preview_port: u16,
+) -> crate::harness::runs::Run {
+    use sikemux_view::runs::{Launch, Run, RunStatus};
+    Run {
+        execution_id: execution_id.into(),
+        task_id: "web".into(),
+        project: "/tmp/proj".into(),
+        agent_id: None,
+        pty_id: None,
+        status: RunStatus::Running,
+        launch: Launch::Done,
+        exit_code: None,
+        signal: None,
+        label: Some(label.into()),
+        command: Some("pnpm dev".into()),
+        cwd: Some("/tmp/proj".into()),
+        preview_url: Some(format!("http://localhost:{preview_port}")),
+        started_at: Some(1_700_000_000_000),
+        ready_when: None,
+        launch_spec: None,
+        error: None,
+    }
+}
+
+#[tokio::test]
+async fn end_to_end_share_lifecycle_restart_stop_and_shutdown_cleanup() {
+    use sikemux_calls::tailscale::{
+        TailscaleFunnelStartParams, TailscaleShareStartParams, TailscaleSharesParams,
+    };
+    use sikemux_view::tailscale::ShareBlockerKind;
+
+    let external_seed = json!({
+        "TCP": { "9000": { "TCPForward": "127.0.0.1:9000" } },
+        "ExtraTop": "preserve-me"
+    });
+    let (endpoint, store, srv) = spawn_mock_serve_localapi(external_seed.clone(), None);
+
+    let core = Core::new(BuildIdentity::default(), None).expect("core");
+    let snap = parse_status(
+        &serde_json::to_vec(&json!({
+            "BackendState": "Running",
+            "CertDomains": ["studio.tail1234.ts.net"],
+            "CurrentTailnet": { "MagicDNSSuffix": "tail1234.ts.net" },
+            "Self": {
+                "ID": "nSelf001",
+                "HostName": "studio",
+                "DNSName": "studio.tail1234.ts.net.",
+                "OS": "macOS",
+                "Capabilities": ["https://tailscale.com/cap/funnel"]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    core.tailscale().set_endpoint(Some(endpoint));
+    core.tailscale().apply_snapshot(&core, snap);
+
+    let run1 = make_running_run("exec-1", "Web", 3000);
+    core.harness().insert_test_run(run1.clone());
+
+    // First-use must return cert_log_notice blocker when not yet acknowledged.
+    let first = super::start_private(
+        &core,
+        TailscaleShareStartParams {
+            execution_id: "exec-1".into(),
+            port: None,
+            acknowledge_cert_log: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(first.share.is_none());
+    assert_eq!(
+        first.blocker.as_ref().map(|b| b.kind),
+        Some(ShareBlockerKind::CertLogNotice)
+    );
+    assert!(first.capabilities.cert_log_notice);
+
+    // Acknowledge and start private Serve on :3000.
+    let started = super::start_private(
+        &core,
+        TailscaleShareStartParams {
+            execution_id: "exec-1".into(),
+            port: None,
+            acknowledge_cert_log: true,
+        },
+    )
+    .await
+    .unwrap();
+    let share = started.share.expect("private share");
+    assert_eq!(
+        share.private_url.as_deref(),
+        Some("https://studio.tail1234.ts.net:3000")
+    );
+    assert!(share.public_url.is_none());
+
+    // Start public Funnel (allocates :443).
+    let funneled = super::start_funnel(
+        &core,
+        TailscaleFunnelStartParams {
+            execution_id: "exec-1".into(),
+            port: None,
+            acknowledge_cert_log: true,
+        },
+    )
+    .await
+    .unwrap();
+    let fshare = funneled.share.expect("funnel share");
+    assert_eq!(
+        fshare.public_url.as_deref(),
+        Some("https://studio.tail1234.ts.net")
+    );
+    assert_eq!(fshare.public_port, Some(443));
+    assert!(fshare.public_started_at.is_some());
+
+    // Verify read-only share metadata appears in both RunView and agent harness output.
+    let run_views = crate::server::tasks::runs(&core);
+    let rv = run_views
+        .iter()
+        .find(|r| r.run.execution_id == "exec-1")
+        .expect("run view");
+    assert_eq!(
+        rv.share.as_ref().and_then(|s| s.private_url.as_deref()),
+        Some("https://studio.tail1234.ts.net:3000")
+    );
+    assert_eq!(
+        rv.share.as_ref().and_then(|s| s.public_url.as_deref()),
+        Some("https://studio.tail1234.ts.net")
+    );
+    let agent_json = crate::server::harness::for_agent(&core, &run1);
+    assert_eq!(
+        agent_json["share"]["privateUrl"].as_str(),
+        Some("https://studio.tail1234.ts.net:3000")
+    );
+    assert_eq!(
+        agent_json["share"]["publicUrl"].as_str(),
+        Some("https://studio.tail1234.ts.net")
+    );
+
+    // Restart process: MUST close public Funnel immediately and NEVER reopen it,
+    // while automatically re-attaching private Serve to exec-2.
+    let run2 = make_running_run("exec-2", "Web", 3000);
+    core.harness().insert_test_run(run2);
+    core.tailscale()
+        .prepare_restart(&core, "exec-1", "exec-2")
+        .await;
+    // Public Funnel must already be gone from serve-config!
+    {
+        let cfg = store.lock().unwrap().clone();
+        assert!(cfg.get("AllowFunnel").is_none());
+        assert!(cfg["TCP"].get("443").is_none());
+    }
+    // Stopping exec-1 during restart must NOT emit a "sharing stopped" notice.
+    core.tailscale()
+        .on_process_ended(&core, "exec-1", Some("Web"))
+        .await;
+    assert!(super::shares_view(&core, TailscaleSharesParams::default())
+        .stopped_shares
+        .is_empty());
+
+    core.tailscale()
+        .finish_restart(&core, "exec-2", Some("http://localhost:3000"))
+        .await;
+    let after_restart = super::shares_view(&core, TailscaleSharesParams::default());
+    assert_eq!(after_restart.shares.len(), 1);
+    assert_eq!(after_restart.shares[0].execution_id, "exec-2");
+    assert_eq!(
+        after_restart.shares[0].private_url.as_deref(),
+        Some("https://studio.tail1234.ts.net:3000")
+    );
+    assert!(
+        after_restart.shares[0].public_url.is_none(),
+        "public Funnel must NEVER auto-reopen on restart"
+    );
+
+    // Stop exec-2: must remove :3000 from serve-config, preserve external :9000 + ExtraTop,
+    // and emit the "sharing stopped" toast notice.
+    core.tailscale()
+        .on_process_ended(&core, "exec-2", Some("Web"))
+        .await;
+    let after_stop = super::shares_view(&core, TailscaleSharesParams::default());
+    assert!(after_stop.shares.is_empty());
+    assert_eq!(after_stop.stopped_shares.len(), 1);
+    assert_eq!(
+        after_stop.stopped_shares[0].message,
+        "Web stopped. Its links are closed."
+    );
+    {
+        let cfg = store.lock().unwrap().clone();
+        assert_eq!(cfg["ExtraTop"], json!("preserve-me"));
+        assert_eq!(cfg["TCP"]["9000"]["TCPForward"], json!("127.0.0.1:9000"));
+        assert!(cfg["TCP"].get("3000").is_none());
+    }
+
+    // Core shutdown cleanup: start share + Funnel on exec-3, then shut down cleanly.
+    let run3 = make_running_run("exec-3", "API", 4000);
+    core.harness().insert_test_run(run3);
+    super::start_private(
+        &core,
+        TailscaleShareStartParams {
+            execution_id: "exec-3".into(),
+            port: None,
+            acknowledge_cert_log: true,
+        },
+    )
+    .await
+    .unwrap();
+    super::start_funnel(
+        &core,
+        TailscaleFunnelStartParams {
+            execution_id: "exec-3".into(),
+            port: None,
+            acknowledge_cert_log: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    core.tailscale().shutdown_cleanup().await;
+    {
+        let cfg = store.lock().unwrap().clone();
+        assert_eq!(cfg["ExtraTop"], json!("preserve-me"));
+        assert_eq!(cfg["TCP"]["9000"]["TCPForward"], json!("127.0.0.1:9000"));
+        assert!(cfg["TCP"].get("4000").is_none());
+        assert!(cfg["TCP"].get("443").is_none());
+        assert!(cfg.get("AllowFunnel").is_none());
+    }
+    srv.abort();
+}
+
+#[tokio::test]
+async fn blocker_states_https_disabled_funnel_not_approved_and_linux_operator() {
+    use sikemux_calls::tailscale::{TailscaleFunnelStartParams, TailscaleShareStartParams};
+    use sikemux_view::tailscale::{ShareBlockerKind, LINUX_OPERATOR_COMMAND};
+
+    let core = Core::new(BuildIdentity::default(), None).expect("core");
+    core.harness()
+        .insert_test_run(make_running_run("exec-b", "Web", 3000));
+
+    let (endpoint_ok, _store, srv_ok) = spawn_mock_serve_localapi(json!({}), None);
+    core.tailscale().set_endpoint(Some(endpoint_ok));
+
+    // 1. HTTPS disabled blocker.
+    let snap_no_https = parse_status(
+        &serde_json::to_vec(&json!({
+            "BackendState": "Running",
+            "CertDomains": [],
+            "CurrentTailnet": { "MagicDNSSuffix": "tail1234.ts.net" },
+            "Self": {
+                "ID": "nSelf001",
+                "HostName": "studio",
+                "DNSName": "studio.tail1234.ts.net.",
+                "OS": "macOS"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    core.tailscale().apply_snapshot(&core, snap_no_https);
+    let out = super::start_private(
+        &core,
+        TailscaleShareStartParams {
+            execution_id: "exec-b".into(),
+            port: Some(3000),
+            acknowledge_cert_log: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        out.blocker.as_ref().map(|b| b.kind),
+        Some(ShareBlockerKind::HttpsDisabled)
+    );
+    assert!(out.capabilities.https_disabled);
+    assert_eq!(
+        out.blocker.as_ref().and_then(|b| b.action_url.as_deref()),
+        Some("https://login.tailscale.com/admin/dns")
+    );
+
+    // 2. Funnel not approved blocker.
+    let snap_no_funnel = parse_status(
+        &serde_json::to_vec(&json!({
+            "BackendState": "Running",
+            "CertDomains": ["studio.tail1234.ts.net"],
+            "CurrentTailnet": { "MagicDNSSuffix": "tail1234.ts.net" },
+            "Self": {
+                "ID": "nSelf001",
+                "HostName": "studio",
+                "DNSName": "studio.tail1234.ts.net.",
+                "OS": "macOS",
+                "Capabilities": []
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    core.tailscale().apply_snapshot(&core, snap_no_funnel);
+    let out2 = super::start_funnel(
+        &core,
+        TailscaleFunnelStartParams {
+            execution_id: "exec-b".into(),
+            port: Some(3000),
+            acknowledge_cert_log: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        out2.blocker.as_ref().map(|b| b.kind),
+        Some(ShareBlockerKind::FunnelNotApproved)
+    );
+    assert!(out2.capabilities.funnel_not_approved);
+    assert_eq!(
+        out2.blocker.as_ref().and_then(|b| b.action_url.as_deref()),
+        Some("https://login.tailscale.com/admin/acls")
+    );
+
+    // 3. Linux operator needed blocker when LocalAPI denies serve-config write.
+    let (endpoint_denied, _store2, srv_denied) = spawn_mock_serve_localapi(
+        json!({}),
+        Some((403, "Access denied: serve config denied".into())),
+    );
+    core.tailscale().set_endpoint(Some(endpoint_denied));
+    let snap_linux = parse_status(
+        &serde_json::to_vec(&json!({
+            "BackendState": "Running",
+            "CertDomains": ["build-box.tail1234.ts.net"],
+            "CurrentTailnet": { "MagicDNSSuffix": "tail1234.ts.net" },
+            "Self": {
+                "ID": "nSelf001",
+                "HostName": "build-box",
+                "DNSName": "build-box.tail1234.ts.net.",
+                "OS": "linux",
+                "Capabilities": ["https://tailscale.com/cap/funnel"]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    core.tailscale().apply_snapshot(&core, snap_linux);
+    let out3 = super::start_private(
+        &core,
+        TailscaleShareStartParams {
+            execution_id: "exec-b".into(),
+            port: Some(3000),
+            acknowledge_cert_log: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        out3.blocker.as_ref().map(|b| b.kind),
+        Some(ShareBlockerKind::LinuxOperatorNeeded)
+    );
+    assert_eq!(
+        out3.blocker.as_ref().and_then(|b| b.command.as_deref()),
+        Some(LINUX_OPERATOR_COMMAND)
+    );
+    assert!(out3.capabilities.linux_operator_needed);
+    assert_eq!(
+        out3.capabilities.linux_operator_command.as_deref(),
+        Some(LINUX_OPERATOR_COMMAND)
+    );
+
+    srv_ok.abort();
+    srv_denied.abort();
+}

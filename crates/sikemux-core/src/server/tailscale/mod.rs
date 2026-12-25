@@ -2,6 +2,9 @@
 //! Without Tailscale installed or running, everything stays silent and returns `NotFound`.
 
 pub(crate) mod localapi;
+pub(crate) mod probe;
+pub(crate) mod serve_config;
+pub(crate) mod share;
 pub(crate) mod status;
 
 #[cfg(test)]
@@ -13,9 +16,17 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sikemux_calls::tailscale::{
+    TailscaleFunnelStartParams, TailscaleFunnelStopParams, TailscaleShareOutcome,
+    TailscaleShareStartParams, TailscaleShareStopParams, TailscaleShareStopResult,
+    TailscaleSharesParams, TailscaleSharesView,
+};
 use sikemux_process::sync::Locked;
 use sikemux_view::changed::Topic;
-use sikemux_view::tailscale::{LinkedTailnetPeer, TailnetPeer, TailscaleState, TailscaleView};
+use sikemux_view::tailscale::{
+    HostBlockedHint, LinkedTailnetPeer, ProcessShareSummary, TailnetPeer, TailscaleCapabilities,
+    TailscaleState, TailscaleView,
+};
 use tokio::sync::Notify;
 
 use crate::server::changed::{ChangedCore, What};
@@ -23,9 +34,10 @@ use crate::server::kept::Kept;
 use crate::server::part::Part;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
-use crate::server::Core;
+use crate::server::{Core, CoreResult};
 
 use localapi::{DiscoveryPaths, Endpoint};
+use share::ShareManager;
 use status::StatusSnapshot;
 
 const HOST_TAILNET_IDS_FILE: &str = "host-tailnet-ids.json";
@@ -57,6 +69,7 @@ pub(crate) struct Tailscale {
     /// Linked Sikemux host key -> stable Tailscale node ID exchanged over the host link.
     host_tailnet_ids: Mutex<BTreeMap<String, String>>,
     host_tailnet_ids_kept: Kept,
+    shares: ShareManager,
     wake: Notify,
 }
 
@@ -68,8 +81,21 @@ impl Tailscale {
             endpoint: Mutex::new(None),
             host_tailnet_ids: Mutex::new(host_tailnet_ids_kept.load()),
             host_tailnet_ids_kept,
+            shares: ShareManager::new(data_dir),
             wake: Notify::new(),
         }
+    }
+
+    pub(crate) fn set_endpoint(&self, endpoint: Option<Endpoint>) {
+        *self.endpoint.locked() = endpoint;
+    }
+
+    fn current_endpoint(&self) -> Option<Endpoint> {
+        self.endpoint.locked().clone()
+    }
+
+    fn current_snapshot(&self) -> StatusSnapshot {
+        self.snapshot.locked().clone()
     }
 
     /// Stable Tailscale node ID of this host when connected, exchanged only over host links.
@@ -286,12 +312,185 @@ impl Tailscale {
             .into_iter()
             .map(|link| link.id)
             .collect();
-        build_view(&snapshot, &linked_ids, &host_tailnet_ids)
+        let mut view = build_view(&snapshot, &linked_ids, &host_tailnet_ids);
+        view.capabilities = Some(self.shares.capabilities(&snapshot));
+        view.shares = self.shares.active_shares(None);
+        view.stopped_shares = self.shares.stopped_notices(None);
+        view
+    }
+
+    pub(crate) fn shares_view(&self, params: TailscaleSharesParams) -> TailscaleSharesView {
+        let snapshot = self.current_snapshot();
+        self.shares.shares_view(&snapshot, params)
+    }
+
+    pub(crate) fn share_summary_for(&self, execution_id: &str) -> Option<ProcessShareSummary> {
+        self.shares.share_summary_for(execution_id)
+    }
+
+    pub(crate) fn acknowledge_cert_log(&self, core: &Core) -> TailscaleCapabilities {
+        let snapshot = self.current_snapshot();
+        self.shares.acknowledge_cert_log(core, &snapshot)
+    }
+
+    pub(crate) async fn start_private(
+        &self,
+        core: &Core,
+        params: TailscaleShareStartParams,
+    ) -> CoreResult<TailscaleShareOutcome> {
+        let endpoint = self.current_endpoint();
+        let snapshot = self.current_snapshot();
+        self.shares
+            .start_private(core, endpoint, snapshot, params)
+            .await
+    }
+
+    pub(crate) async fn stop_share(
+        &self,
+        core: &Core,
+        params: TailscaleShareStopParams,
+    ) -> CoreResult<TailscaleShareStopResult> {
+        let endpoint = self.current_endpoint();
+        let snapshot = self.current_snapshot();
+        self.shares
+            .stop_share(core, endpoint, snapshot, params)
+            .await
+    }
+
+    pub(crate) async fn start_funnel(
+        &self,
+        core: &Core,
+        params: TailscaleFunnelStartParams,
+    ) -> CoreResult<TailscaleShareOutcome> {
+        let endpoint = self.current_endpoint();
+        let snapshot = self.current_snapshot();
+        self.shares
+            .start_funnel(core, endpoint, snapshot, params)
+            .await
+    }
+
+    pub(crate) async fn stop_funnel(
+        &self,
+        core: &Core,
+        params: TailscaleFunnelStopParams,
+    ) -> CoreResult<TailscaleShareOutcome> {
+        let endpoint = self.current_endpoint();
+        let snapshot = self.current_snapshot();
+        self.shares
+            .stop_funnel(core, endpoint, snapshot, params)
+            .await
+    }
+
+    pub(crate) async fn prepare_restart(
+        &self,
+        core: &Core,
+        previous_execution_id: &str,
+        new_execution_id: &str,
+    ) {
+        let endpoint = self.current_endpoint();
+        let snapshot = self.current_snapshot();
+        self.shares
+            .prepare_restart(
+                core,
+                endpoint,
+                snapshot,
+                previous_execution_id,
+                new_execution_id,
+            )
+            .await;
+    }
+
+    pub(crate) async fn finish_restart(
+        &self,
+        core: &Core,
+        new_execution_id: &str,
+        preview_url: Option<&str>,
+    ) {
+        let endpoint = self.current_endpoint();
+        let snapshot = self.current_snapshot();
+        self.shares
+            .finish_restart(core, endpoint, snapshot, new_execution_id, preview_url)
+            .await;
+    }
+
+    pub(crate) async fn cancel_restart(&self, core: &Core, new_execution_id: &str) {
+        let endpoint = self.current_endpoint();
+        let snapshot = self.current_snapshot();
+        self.shares
+            .cancel_restart(core, endpoint, snapshot, new_execution_id)
+            .await;
+    }
+
+    pub(crate) async fn on_process_ended(
+        &self,
+        core: &Core,
+        execution_id: &str,
+        label: Option<&str>,
+    ) {
+        let endpoint = self.current_endpoint();
+        let snapshot = self.current_snapshot();
+        self.shares
+            .on_process_ended(core, endpoint, snapshot, execution_id, label)
+            .await;
+    }
+
+    pub(crate) async fn shutdown_cleanup(&self) {
+        let endpoint = self.current_endpoint();
+        let snapshot = self.current_snapshot();
+        self.shares.shutdown_cleanup(endpoint, snapshot).await;
+    }
+
+    pub(crate) fn record_host_blocked_hint(
+        &self,
+        core: &Core,
+        execution_id: &str,
+        local_port: u16,
+        dns_name: &str,
+        hint: Option<HostBlockedHint>,
+    ) {
+        self.shares
+            .record_host_blocked_hint(core, execution_id, local_port, dns_name, hint);
     }
 }
 
 pub(crate) fn view(core: &Core) -> TailscaleView {
     core.tailscale().view(core)
+}
+
+pub(crate) fn shares_view(core: &Core, params: TailscaleSharesParams) -> TailscaleSharesView {
+    core.tailscale().shares_view(params)
+}
+
+pub(crate) fn acknowledge_cert_log(core: &Core) -> TailscaleCapabilities {
+    core.tailscale().acknowledge_cert_log(core)
+}
+
+pub(crate) async fn start_private(
+    core: &Core,
+    params: TailscaleShareStartParams,
+) -> CoreResult<TailscaleShareOutcome> {
+    core.tailscale().start_private(core, params).await
+}
+
+pub(crate) async fn stop_share(
+    core: &Core,
+    params: TailscaleShareStopParams,
+) -> CoreResult<TailscaleShareStopResult> {
+    core.tailscale().stop_share(core, params).await
+}
+
+pub(crate) async fn start_funnel(
+    core: &Core,
+    params: TailscaleFunnelStartParams,
+) -> CoreResult<TailscaleShareOutcome> {
+    core.tailscale().start_funnel(core, params).await
+}
+
+pub(crate) async fn stop_funnel(
+    core: &Core,
+    params: TailscaleFunnelStopParams,
+) -> CoreResult<TailscaleShareOutcome> {
+    core.tailscale().stop_funnel(core, params).await
 }
 
 /// Partitions discovered tailnet peers into unlinked peers and matched linked Sikemux hosts.
@@ -306,6 +505,9 @@ pub(crate) fn build_view(
             tailnet: None,
             peers: Vec::new(),
             linked: Vec::new(),
+            capabilities: None,
+            shares: Vec::new(),
+            stopped_shares: Vec::new(),
         };
     }
 
@@ -343,6 +545,9 @@ pub(crate) fn build_view(
         tailnet: snapshot.tailnet.clone(),
         peers,
         linked,
+        capabilities: None,
+        shares: Vec::new(),
+        stopped_shares: Vec::new(),
     }
 }
 
@@ -388,6 +593,10 @@ pub(crate) async fn watch_loop_with(core: Arc<Core>, paths: DiscoveryPaths, timi
         retry_index = 0;
         core.tailscale().set_endpoint(Some(endpoint.clone()));
         core.tailscale().apply_snapshot(&core, snapshot);
+        core.tailscale()
+            .shares
+            .sync_external_funnel_ports(&endpoint)
+            .await;
 
         let Ok(mut bus) = localapi::open_watch_bus(&endpoint).await else {
             let delay = timings.retry_steps[0];
@@ -458,9 +667,12 @@ impl Part for Tailscale {
 
     fn flush(&self) {
         self.host_tailnet_ids_kept.flush();
+        self.shares.flush();
     }
 
     fn flush_until(&self, deadline: Instant) -> bool {
-        self.host_tailnet_ids_kept.flush_until(deadline)
+        let a = self.host_tailnet_ids_kept.flush_until(deadline);
+        let b = self.shares.flush_until(deadline);
+        a && b
     }
 }

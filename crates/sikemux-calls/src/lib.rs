@@ -88,6 +88,7 @@ pub mod ssh;
 pub mod stash;
 pub mod streams;
 pub mod swarm_safety;
+pub mod tailscale;
 pub mod tasks;
 pub mod themes;
 pub mod triage;

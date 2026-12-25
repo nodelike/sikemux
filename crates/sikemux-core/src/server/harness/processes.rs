@@ -46,13 +46,18 @@ pub(crate) async fn stop_run(core: &Arc<Core>, execution_id: &str) -> Result<Run
             }
         });
     }
-    core.harness().read(|state| {
+    let run = core.harness().read(|state| {
         state
             .runs
             .by_execution(execution_id)
             .cloned()
-            .ok_or_else(|| crate::harness::runs::NOT_IN_PROJECT.into())
-    })
+            .ok_or_else(|| String::from(crate::harness::runs::NOT_IN_PROJECT))
+    })?;
+    let label = run.label.as_deref().unwrap_or(&run.task_id);
+    core.tailscale()
+        .on_process_ended(core, execution_id, Some(label))
+        .await;
+    Ok(run)
 }
 
 /// Stops the active runs that match, such as the ones a closed project or
@@ -388,7 +393,18 @@ pub(super) fn launch(
     let core = core.clone();
     tokio::spawn(async move {
         let result = super::super::tasks::launch(&core, &execution_id, previous, checked).await;
+        let succeeded_preview = result.as_ref().ok().cloned();
         launch_finished(&core, &execution_id, result);
+        match succeeded_preview {
+            Some(preview_url) => {
+                core.tailscale()
+                    .finish_restart(&core, &execution_id, preview_url.as_deref())
+                    .await;
+            }
+            None => {
+                core.tailscale().cancel_restart(&core, &execution_id).await;
+            }
+        }
     });
 }
 
@@ -582,19 +598,23 @@ pub(super) async fn answer_start(
     };
     if let Some(note) = note {
         return Ok(match ready_when {
-            Some(_) => with_fields(&run, json!({ "ready": false, "note": note })),
-            None => with_fields(&run, json!({ "note": note })),
+            Some(_) => with_fields(core, &run, json!({ "ready": false, "note": note })),
+            None => with_fields(core, &run, json!({ "note": note })),
         });
     }
     let Some(pattern) = ready_when else {
-        return Ok(with_fields(&run, json!({})));
+        return Ok(with_fields(core, &run, json!({})));
     };
     let ready = output_appears(core, project, execution_id, &pattern, until).await?;
     let latest = harness.read(|state| state.run(project, execution_id))?;
     Ok(if ready || latest.status != RunStatus::Running {
-        with_fields(&latest, json!({ "ready": ready }))
+        with_fields(core, &latest, json!({ "ready": ready }))
     } else {
-        with_fields(&latest, json!({ "ready": false, "note": NOT_READY_NOTE }))
+        with_fields(
+            core,
+            &latest,
+            json!({ "ready": false, "note": NOT_READY_NOTE }),
+        )
     })
 }
 

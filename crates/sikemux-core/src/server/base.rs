@@ -786,6 +786,16 @@ fn task_ended(core: &Core, id: SessionId, code: Option<u32>, signal: Option<Stri
     tasks::ended(core, id);
     if let Some(run) = run {
         core.line().run_ended(core, &run.execution_id);
+        if let Some(core_arc) = core.arc() {
+            let execution_id = run.execution_id.clone();
+            let label = run.label.clone().unwrap_or_else(|| run.task_id.clone());
+            tokio::spawn(async move {
+                core_arc
+                    .tailscale()
+                    .on_process_ended(&core_arc, &execution_id, Some(&label))
+                    .await;
+            });
+        }
         if was_active {
             record_process_verification_receipt(core, &run, code, signal.as_deref());
         }
