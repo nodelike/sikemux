@@ -10,6 +10,8 @@ struct ChatDelivery: Sendable {
     let agentId: String
     let seq: UInt64
     let changesJson: String
+    var changes: [ChatChange]? = nil
+    var decodeFailed: Bool = false
 }
 
 /// Which side needs a newer Sikemux before the two can talk.
@@ -752,10 +754,11 @@ final class ListenerBox: CoreListener {
     func events(events: [CoreEvent]) throws {
         var chats: [ChatDelivery] = []
         var viewJson: String?
+        let decoder = JSONDecoder()
         for event in events {
             switch event {
             case .chat(let agentId, let seq, let changesJson):
-                chats.append(ChatDelivery(agentId: agentId, seq: seq, changesJson: changesJson))
+                chats.append(.decoded(agentId: agentId, seq: seq, json: changesJson, with: decoder))
             case .view(let json):
                 viewJson = json
             }
@@ -764,7 +767,7 @@ final class ListenerBox: CoreListener {
         var viewFailed = false
         if let viewJson {
             do {
-                view = try JSONDecoder().decode(DeviceView.self, from: Data(viewJson.utf8))
+                view = try decoder.decode(DeviceView.self, from: Data(viewJson.utf8))
             } catch {
                 viewFailed = true
                 print("sikemux: could not read the host's view: \(error)")

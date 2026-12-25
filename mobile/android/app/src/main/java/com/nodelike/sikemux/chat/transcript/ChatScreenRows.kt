@@ -82,7 +82,9 @@ internal fun buildRowContext(
     detail: ChatDetail,
 ): TranscriptRowContext {
     val subagentLookup: (String) -> SubagentCard? =
-        remember(state.rows) { { sessionId -> findSubagentCard(state.rows, sessionId) } }
+        remember(session, state.rows.head.runningSubagents, state.rows.subagentRows) {
+            { sessionId -> findSubagentCard(session.state.value.rows, sessionId) }
+        }
     return remember(
         session,
         header.provider,

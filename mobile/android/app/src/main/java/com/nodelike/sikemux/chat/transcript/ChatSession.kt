@@ -220,6 +220,7 @@ class ChatSession(
                 restoringJob?.join()
                 if (token != runToken) return@launch
                 val mark = feed.mark
+                val baseChat = feed.chat
                 try {
                     val decoded =
                         withContext(defaultDispatcher) {
@@ -228,7 +229,7 @@ class ChatSession(
                                 conn.wakeChat(agentId = agentId)
                                 attachment = conn.attachChat(agentId = agentId, since = mark)
                             }
-                            decodeAttachment(attachment)
+                            decodeAttachment(attachment, baseChat)
                         }
                     if (token != runToken) return@launch
                     holding = false
@@ -310,22 +311,38 @@ class ChatSession(
     }
 
     private sealed interface Opened {
-        data class Live(val view: ChatView, val mark: ChatMark) : Opened
+        data class Live(val rows: ChatRows, val mark: ChatMark) : Opened
 
-        data class Resumed(val changes: List<ChatChange>, val mark: ChatMark) : Opened
+        data class Resumed(
+            val baseChat: ChatRows,
+            val changes: List<ChatChange>,
+            val nextRows: ChatRows,
+            val touched: Touched,
+            val mark: ChatMark,
+        ) : Opened
 
         data object Missing : Opened
     }
 
-    private fun decodeAttachment(attachment: ChatAttachment): Opened =
+    private fun decodeAttachment(
+        attachment: ChatAttachment,
+        baseChat: ChatRows,
+    ): Opened =
         when (attachment) {
-            is ChatAttachment.Live ->
-                Opened.Live(WireJson.decodeFromString<ChatView>(attachment.viewJson), attachment.mark)
-            is ChatAttachment.Resumed ->
-                Opened.Resumed(
-                    WireJson.decodeFromString(ListSerializer(ChatChange.serializer()), attachment.changesJson),
-                    attachment.mark,
-                )
+            is ChatAttachment.Live -> {
+                val rows = ChatRows.fromView(WireJson.decodeFromString<ChatView>(attachment.viewJson))
+                rows.stretchIds
+                rows.subagentCards
+                Opened.Live(rows, attachment.mark)
+            }
+            is ChatAttachment.Resumed -> {
+                val changes =
+                    WireJson.decodeFromString(ListSerializer(ChatChange.serializer()), attachment.changesJson)
+                val (nextRows, touched) = baseChat.apply(changes)
+                nextRows.stretchIds
+                nextRows.subagentCards
+                Opened.Resumed(baseChat, changes, nextRows, touched, attachment.mark)
+            }
             ChatAttachment.Missing -> Opened.Missing
         }
 
@@ -334,8 +351,13 @@ class ChatSession(
         held: List<ChatDelivery>,
     ) {
         when (opened) {
-            is Opened.Live -> feed.open(opened.view, opened.mark)
-            is Opened.Resumed -> feed.resume(opened.changes, opened.mark)
+            is Opened.Live -> feed.open(opened.rows, opened.mark)
+            is Opened.Resumed ->
+                if (feed.chat === opened.baseChat) {
+                    feed.applyResumed(opened.nextRows, opened.touched, opened.mark)
+                } else {
+                    feed.resume(opened.changes, opened.mark)
+                }
             Opened.Missing -> {
                 feed.apply { rows -> rows.withHead { it.copy(permissions = emptyList()) } to Touched(head = true) }
                 updateState { it.copy(attached = ChatAttached.Missing) }

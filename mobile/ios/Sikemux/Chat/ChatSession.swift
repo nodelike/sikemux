@@ -391,7 +391,7 @@ final class ChatSession {
             await restoring?.value
             guard let current = self, run == current.run else { return }
             let began = Date()
-            let mark = current.feed.mark
+            let (mark, baseChat, baseRev) = (current.feed.mark, current.feed.chat, current.feed.revision)
             var woke = false
             do {
                 var attachment = try await connection.attachChat(agentId: agentId, since: mark)
@@ -401,7 +401,7 @@ final class ChatSession {
                     attachment = try await connection.attachChat(agentId: agentId, since: mark)
                 }
                 let answered = Date().timeIntervalSince(began)
-                let decoded = try await Self.read(attachment)
+                let decoded = try await Feed.decode(attachment, onto: baseChat, revision: baseRev)
                 guard let self, run == self.run else { return }
                 attachedWith(decoded, held: held ?? [])
                 held = nil
@@ -425,33 +425,16 @@ final class ChatSession {
         }
     }
 
-    private enum Opened {
-        case live(ChatView, ChatMark, Int)
-        case resumed([ChatChange], ChatMark, Int)
-        case missing
-    }
-
-    /// Reads what the attach answered off the main thread; a long chat's view is megabytes of JSON.
-    private nonisolated static func read(_ attachment: ChatAttachment) async throws -> Opened {
-        try await Task.detached(priority: .userInitiated) {
-            switch attachment {
-            case .live(let json, let mark):
-                return .live(try JSONDecoder().decode(ChatView.self, from: Data(json.utf8)), mark, json.utf8.count)
-            case .resumed(let json, let mark):
-                return .resumed(
-                    try JSONDecoder().decode([ChatChange].self, from: Data(json.utf8)), mark, json.utf8.count)
-            case .missing:
-                return .missing
-            }
-        }.value
-    }
-
-    private func attachedWith(_ opened: Opened, held: [ChatDelivery]) {
+    private func attachedWith(_ opened: Feed.Opened, held: [ChatDelivery]) {
         switch opened {
-        case .live(let view, let mark, _):
-            feed.open(at: view, mark)
-        case .resumed(let changes, let mark, _):
-            feed.resume(at: changes, mark)
+        case .live(let rows, let mark, _):
+            feed.open(rows: rows, mark)
+        case .resumed(let baseRev, let changes, let next, let delta, let mark, _):
+            if feed.revision == baseRev {
+                feed.applyResumed(rows: next, touched: delta, mark)
+            } else {
+                feed.resume(at: changes, mark)
+            }
         case .missing:
             attached = .missing
             // The chat kept on this phone may hold requests nothing on the host waits on any more.
@@ -474,13 +457,14 @@ final class ChatSession {
         emit()
     }
 
-    private static func logOpen(_ agentId: String, woke: Bool, answered: TimeInterval, _ opened: Opened, _ began: Date)
-    {
+    private static func logOpen(
+        _ agentId: String, woke: Bool, answered: TimeInterval, _ opened: Feed.Opened, _ began: Date
+    ) {
         #if DEBUG
             let (answer, bytes): (String, Int) =
                 switch opened {
                 case .live(_, _, let bytes): ("live", bytes)
-                case .resumed(_, _, let bytes): ("resumed", bytes)
+                case .resumed(_, _, _, _, _, let bytes): ("resumed", bytes)
                 case .missing: ("missing", 0)
                 }
             let ms = { (seconds: TimeInterval) in "\(Int(seconds * 1000))ms" }

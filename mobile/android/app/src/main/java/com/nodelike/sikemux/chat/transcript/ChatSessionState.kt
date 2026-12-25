@@ -134,6 +134,11 @@ fun ChatSession.closePicture() = updateState { it.copy(viewerPicture = null) }
 
 fun ChatSession.dismissNotice() = updateState { it.copy(notice = null) }
 
+fun ChatSession.hasRecentPrompts(): Boolean =
+    state.value.rows.messages.any { msg ->
+        msg.plainlySent && msg.parts.any { part -> part is ChatPart.Text && part.text.isNotBlank() }
+    }
+
 fun ChatSession.recentPrompts(): List<String> =
     state.value.rows.messages
         .filter { it.plainlySent }

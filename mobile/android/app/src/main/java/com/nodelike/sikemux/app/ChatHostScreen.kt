@@ -33,7 +33,7 @@ import com.nodelike.sikemux.chat.transcript.ChatSession
 import com.nodelike.sikemux.chat.transcript.DiskKeptChat
 import com.nodelike.sikemux.chat.transcript.NoOpKeptChat
 import com.nodelike.sikemux.chat.transcript.UnsentStatus
-import com.nodelike.sikemux.chat.transcript.recentPrompts
+import com.nodelike.sikemux.chat.transcript.hasRecentPrompts
 import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.HostLive
@@ -157,7 +157,7 @@ internal fun ChatHostScreen(
     val device = container.hub.device(core)
     val provider = info?.provider ?: shownAgent?.cli ?: "agent"
     val composerChat =
-        remember(provider, hostSnap, device, chatState.rows.head.capabilities) {
+        remember(provider, view, hostSnap.catalog, hostSnap.isOpen, device, chatState.rows.head.capabilities) {
             val launcher = view?.workspace?.launchers?.firstOrNull { it.provider == provider }
             ComposerChat(
                 provider = provider,
@@ -189,6 +189,7 @@ internal fun ChatHostScreen(
         remember(route.pendingFind) {
             route.pendingFind?.runs?.filter { it.found == true }?.joinToString("") { it.text }?.ifBlank { null }
         }
+    val hasRecent = remember(chatState.rows.messages) { chatSession.hasRecentPrompts() }
     ChatScreen(
         hub = container.hub,
         session = chatSession,
@@ -200,7 +201,6 @@ internal fun ChatHostScreen(
         openRecentTick = openRecentTick,
         detail = chatDetail,
         composerSlot = { _, _, liveStrip ->
-            val hasRecent = chatSession.recentPrompts().isNotEmpty()
             ChatComposerArea(
                 core = core,
                 container = container,

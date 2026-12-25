@@ -294,10 +294,7 @@ class HostLive internal constructor(
             drop("Update this app to connect.", MobileException.Outdated(macIsOlder = false))
             return
         }
-        if (view == null) {
-            emit { it.copy(lastActivityMs = now) }
-            return
-        }
+        if (view == null) return
         val fresh = awaitingView
         awaitingView = false
         val rawChanged = rawView != view

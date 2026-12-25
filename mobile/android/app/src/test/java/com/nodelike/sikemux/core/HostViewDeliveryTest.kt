@@ -1,16 +1,22 @@
 package com.nodelike.sikemux.core
 
 import com.nodelike.sikemux.asks.chatOpenCalls
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.builtins.ListSerializer
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import uniffi.sikemux_mobile.CoreEvent
+import java.util.UUID
 
 class HostViewDeliveryTest {
     private val world = ShowcaseWorld.defaultMultiHost()
@@ -135,6 +141,116 @@ class HostViewDeliveryTest {
                 assertNull(live.currentSnapshot.view)
                 assertEquals(HostBlocked.Outdated(OutdatedSide.Phone), live.currentSnapshot.blocked)
                 live.close()
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `chat-only delivery does not re-emit HostSnapshot`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+            try {
+                val live =
+                    HostLive(
+                        core = core,
+                        scope = scope,
+                        coordinator = null,
+                        mainDispatcher = Dispatchers.Unconfined,
+                        defaultDispatcher = Dispatchers.Unconfined,
+                        clockMs = { 2_000_000L },
+                        initialPhase = HostPhase.Online,
+                        initialQuiet = false,
+                    )
+                val listener =
+                    HostEventListener(
+                        scope = scope,
+                        mainDispatcher = Dispatchers.Unconfined,
+                        defaultDispatcher = Dispatchers.Unconfined,
+                        onDeliver = live::deliver,
+                        onClosed = {},
+                    )
+                live.currentListener = listener
+                live.hydrateCachedView(baseView())
+
+                val before = live.currentSnapshot
+                val delivered = mutableListOf<ChatDelivery>()
+                val listenerId = UUID.randomUUID()
+                live.chatListeners[listenerId] = { delivered.addAll(it) }
+
+                val chatJson =
+                    WireJson.encodeToString(
+                        ListSerializer(ChatChange.serializer()),
+                        listOf(ChatChange.Text(row = "r1", part = "p1", text = "hi")),
+                    )
+                listener.events(
+                    listOf(
+                        CoreEvent.Chat(
+                            agentId = "agent-chief",
+                            seq = 1uL,
+                            changesJson = chatJson,
+                        ),
+                    ),
+                )
+
+                assertEquals(1, delivered.size)
+                assertNotNull(delivered.single().decodedChanges)
+                assertFalse(delivered.single().decodeFailed)
+                assertTrue(live.currentSnapshot === before, "Chat-only batch must not emit a new HostSnapshot")
+                live.chatListeners.remove(listenerId)
+                live.close()
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `HostEventListener preserves FIFO chat order across slow view batches`() =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val seqs = mutableListOf<ULong>()
+                val done = CompletableDeferred<Unit>()
+                val listener =
+                    HostEventListener(
+                        scope = scope,
+                        mainDispatcher = Dispatchers.Default,
+                        defaultDispatcher = Dispatchers.Default,
+                        onDeliver = { _, chats, _, _, _ ->
+                            synchronized(seqs) {
+                                chats.forEach { delivery ->
+                                    assertNotNull(delivery.decodedChanges)
+                                    seqs.add(delivery.seq)
+                                }
+                                if (seqs.size == 4) done.complete(Unit)
+                            }
+                        },
+                        onClosed = {},
+                    )
+                val viewJson = WireJson.encodeToString(DeviceView.serializer(), baseView())
+                val chatJson =
+                    WireJson.encodeToString(
+                        ListSerializer(ChatChange.serializer()),
+                        listOf(ChatChange.Text(row = "r1", part = "p1", text = "x")),
+                    )
+
+                listener.events(
+                    listOf(
+                        CoreEvent.Chat("agent-chief", 1uL, chatJson),
+                        CoreEvent.View(viewJson),
+                    ),
+                )
+                listener.events(listOf(CoreEvent.Chat("agent-chief", 2uL, chatJson)))
+                listener.events(
+                    listOf(
+                        CoreEvent.Chat("agent-chief", 3uL, chatJson),
+                        CoreEvent.View(viewJson),
+                    ),
+                )
+                listener.events(listOf(CoreEvent.Chat("agent-chief", 4uL, chatJson)))
+
+                withTimeout(5_000L) { done.await() }
+                assertEquals(listOf(1uL, 2uL, 3uL, 4uL), synchronized(seqs) { seqs.toList() })
             } finally {
                 scope.cancel()
             }
