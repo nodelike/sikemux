@@ -303,7 +303,7 @@ fn with_core(work: Work) -> Result<(), String> {
                 }
                 core.set_owner(None)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| app_only_hint("logout", error.to_string()))?;
                 style::done("Signed out", "devices already paired stay paired");
                 Ok(())
             }
@@ -352,6 +352,20 @@ fn socket_owner(_socket: &Path) -> Option<u32> {
     None
 }
 
+fn app_only_hint(command: &str, error: String) -> String {
+    if error.contains(sikemux_core::server::APP_ONLY) {
+        let action = if command == "logout" {
+            "sign out"
+        } else {
+            "sign in"
+        };
+        return format!(
+            "{error} — {action} from Sikemux's window, or run `sudo sikemux {command}` here"
+        );
+    }
+    error
+}
+
 async fn login(core: &CoreClient) -> Result<(), String> {
     let owner = core
         .remote_status()
@@ -371,7 +385,8 @@ async fn login(core: &CoreClient) -> Result<(), String> {
         );
         style::note("Waiting for approval…");
     })
-    .await?;
+    .await
+    .map_err(|error| app_only_hint("login", error))?;
     style::done("Signed in", &account);
     style::note(
         "Your devices and hosts on this account reach it now: it shows in Sikemux on each of them.",
@@ -392,7 +407,8 @@ async fn login_json(core: &CoreClient) -> Result<(), String> {
         crate::account::sign_in_by_code(core, |signing| {
             println!("{}", json!({ "code": signing.code, "url": signing.url }));
         })
-        .await?;
+        .await
+        .map_err(|error| app_only_hint("login", error))?;
     }
     let account = core
         .remote_status()
@@ -791,5 +807,26 @@ async fn about(
             Ok((remote, name, updates, trust))
         }
         _ => Err("the core answered with something else".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::app_only_hint;
+
+    #[test]
+    fn app_only_hint_explains_window_and_sudo_fallback() {
+        let login = app_only_hint("login", sikemux_core::server::APP_ONLY.into());
+        assert!(login.contains(sikemux_core::server::APP_ONLY));
+        assert!(login.contains("sudo sikemux login"));
+
+        let logout = app_only_hint("logout", sikemux_core::server::APP_ONLY.into());
+        assert!(logout.contains(sikemux_core::server::APP_ONLY));
+        assert!(logout.contains("sudo sikemux logout"));
+
+        assert_eq!(
+            app_only_hint("login", "network error".into()),
+            "network error"
+        );
     }
 }
