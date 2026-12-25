@@ -799,8 +799,8 @@ struct End {
 }
 
 impl End {
-    /// Where a line leaving for `to` starts.
-    fn edge(self, to: Pair) -> Pair {
+    /// Where a line leaving for `to` starts, at most `most` away.
+    fn edge(self, to: Pair, most: f32) -> Pair {
         let (dx, dy) = (to.0 - self.centre.0, to.1 - self.centre.1);
         let far = dx.hypot(dy).max(0.01);
         let (ux, uy) = (dx / far, dy / far);
@@ -812,7 +812,7 @@ impl End {
             let through = ((leaves - enters) / 12.).clamp(0., 1.);
             out += (leaves - self.radius).max(0.) * through;
         }
-        let out = out.min(far);
+        let out = out.min(most.max(0.));
         (self.centre.0 + ux * out, self.centre.1 + uy * out)
     }
 }
@@ -828,14 +828,24 @@ impl Curve {
         let ((ax, ay), (bx, by)) = (a.centre, b.centre);
         let far = (bx - ax).hypot(by - ay).max(0.01);
         let (ux, uy) = ((bx - ax) / far, (by - ay) / far);
-        let bend = |along: f32| {
+        let bend = |(ax, ay): Pair, (bx, by): Pair, along: f32, bow: f32| {
             (
                 ax + (bx - ax) * along + uy * bow,
                 ay + (by - ay) * along - ux * bow,
             )
         };
-        let (one, two) = (bend(1. / 3.), bend(2. / 3.));
-        Curve([a.edge(one), one, two, b.edge(two)])
+        let one = bend(a.centre, b.centre, 1. / 3., bow);
+        let two = bend(a.centre, b.centre, 2. / 3., bow);
+        let start = a.edge(one, far - b.radius - 8.);
+        let stop = b.edge(two, far - a.radius - 8.);
+        // What is left between the words bends in its own thirds, and less the shorter it is.
+        let bow = bow * ((stop.0 - start.0).hypot(stop.1 - start.1) / far).min(1.);
+        Curve([
+            start,
+            bend(start, stop, 1. / 3., bow),
+            bend(start, stop, 2. / 3., bow),
+            stop,
+        ])
     }
 
     fn at(self, t: f32) -> (f32, f32) {
