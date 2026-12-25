@@ -15,6 +15,10 @@ pub enum ProofKind {
     RubricGrade,
     PolicyCheck,
     HumanSignoff,
+    ArtifactReview,
+    EvidenceCheck,
+    ChecklistCheck,
+    DataCheck,
     #[serde(other)]
     Unknown,
 }
@@ -33,7 +37,32 @@ impl ProofKind {
             Self::RubricGrade => "rubric_grade",
             Self::PolicyCheck => "policy_check",
             Self::HumanSignoff => "human_signoff",
+            Self::ArtifactReview => "artifact_review",
+            Self::EvidenceCheck => "evidence_check",
+            Self::ChecklistCheck => "checklist_check",
+            Self::DataCheck => "data_check",
             Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LandCheck => "land check",
+            Self::RustCheck => "cargo check",
+            Self::ProjectCheck => "project check",
+            Self::Ci => "CI",
+            Self::ProcessCheck => "check",
+            Self::VisualCheck => "visual check",
+            Self::FastPath => "fast-path",
+            Self::DeterministicCheck => "check",
+            Self::RubricGrade => "rubric grade",
+            Self::PolicyCheck => "policy check",
+            Self::HumanSignoff => "sign-off",
+            Self::ArtifactReview => "artifact review",
+            Self::EvidenceCheck => "evidence check",
+            Self::ChecklistCheck => "checklist check",
+            Self::DataCheck => "data check",
+            Self::Unknown => "check",
         }
     }
 
@@ -49,6 +78,17 @@ impl ProofKind {
                 | Self::RubricGrade
                 | Self::PolicyCheck
                 | Self::HumanSignoff
+                | Self::ArtifactReview
+                | Self::EvidenceCheck
+                | Self::ChecklistCheck
+                | Self::DataCheck
+        )
+    }
+
+    pub fn is_code_only(self) -> bool {
+        matches!(
+            self,
+            Self::LandCheck | Self::RustCheck | Self::Ci | Self::FastPath
         )
     }
 }
@@ -423,5 +463,93 @@ mod tests {
             ),
             RiskTier::Low
         );
+    }
+
+    #[test]
+    fn domain_agnostic_proof_kinds_and_legacy_badge_roundtrip() {
+        for (kind, wire, snake, label) in [
+            (
+                ProofKind::ArtifactReview,
+                "\"artifactReview\"",
+                "artifact_review",
+                "artifact review",
+            ),
+            (
+                ProofKind::EvidenceCheck,
+                "\"evidenceCheck\"",
+                "evidence_check",
+                "evidence check",
+            ),
+            (
+                ProofKind::ChecklistCheck,
+                "\"checklistCheck\"",
+                "checklist_check",
+                "checklist check",
+            ),
+            (
+                ProofKind::DataCheck,
+                "\"dataCheck\"",
+                "data_check",
+                "data check",
+            ),
+            (
+                ProofKind::RubricGrade,
+                "\"rubricGrade\"",
+                "rubric_grade",
+                "rubric grade",
+            ),
+            (
+                ProofKind::PolicyCheck,
+                "\"policyCheck\"",
+                "policy_check",
+                "policy check",
+            ),
+            (
+                ProofKind::HumanSignoff,
+                "\"humanSignoff\"",
+                "human_signoff",
+                "sign-off",
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<ProofKind>(wire).unwrap(), kind);
+            assert_eq!(kind.as_str(), snake);
+            assert_eq!(kind.label(), label);
+            assert!(kind.is_strong(), "{kind:?} should count as a strong proof");
+            assert!(
+                !kind.is_code_only(),
+                "{kind:?} must not be classified as code-only"
+            );
+        }
+
+        for code_kind in [
+            ProofKind::LandCheck,
+            ProofKind::RustCheck,
+            ProofKind::Ci,
+            ProofKind::FastPath,
+        ] {
+            assert!(code_kind.is_code_only());
+        }
+
+        // Unknown future wire variants fall back safely instead of failing deserialization.
+        let future: ProofKind = serde_json::from_str("\"externalAttestation\"").unwrap();
+        assert_eq!(future, ProofKind::Unknown);
+
+        // Legacy ProofBadge JSON without newer optional fields still decodes cleanly.
+        let legacy_badge = r#"{
+            "state": "verified",
+            "tier": "standard",
+            "kind": "rustCheck",
+            "label": "cargo check",
+            "passed": 1,
+            "failed": 0,
+            "ranAt": 1700000000000,
+            "commit": "abcdef1"
+        }"#;
+        let decoded: ProofBadge = serde_json::from_str(legacy_badge).unwrap();
+        assert_eq!(decoded.state, ProofState::Verified);
+        assert_eq!(decoded.kind, ProofKind::RustCheck);
+        assert_eq!(decoded.commit.as_deref(), Some("abcdef1"));
+        assert_eq!(decoded.receipt_id, None);
     }
 }

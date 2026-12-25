@@ -1513,6 +1513,18 @@ pub async fn grade_work_with_providers(
             .map(str::to_owned)
             .collect()
     };
+    let mut built_in_checks = vec![
+        DeterministicCheckKind::PolicyAndTaint,
+        DeterministicCheckKind::ArtifactLinks {
+            require_local_files_exist: false,
+        },
+        DeterministicCheckKind::SecretAndPiiScan {
+            check_emails: false,
+        },
+    ];
+    if is_git_repo {
+        built_in_checks.push(DeterministicCheckKind::RepoChecks);
+    }
     let request = GradeRequest {
         work_id: snap.card_id,
         work_title: snap.title,
@@ -1522,16 +1534,7 @@ pub async fn grade_work_with_providers(
         executor_model,
         available_models,
         deterministic: det_ctx,
-        built_in_checks: vec![
-            DeterministicCheckKind::PolicyAndTaint,
-            DeterministicCheckKind::ArtifactLinks {
-                require_local_files_exist: false,
-            },
-            DeterministicCheckKind::SecretAndPiiScan {
-                check_emails: false,
-            },
-            DeterministicCheckKind::RepoChecks,
-        ],
+        built_in_checks,
         prior_receipts: snap.prior_receipts,
     };
     let outcome = WorkGrader::grade(

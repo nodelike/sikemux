@@ -194,6 +194,7 @@ async fn proof_badge_is_not_attached_to_asks() {
             host_key: None,
             duration_ms: 10,
             output_excerpt: None,
+            ..NewReceipt::default()
         },
     );
     verifier::record(
@@ -211,6 +212,7 @@ async fn proof_badge_is_not_attached_to_asks() {
             host_key: None,
             duration_ms: 10,
             output_excerpt: None,
+            ..NewReceipt::default()
         },
     );
 

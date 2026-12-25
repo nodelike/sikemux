@@ -26,7 +26,7 @@ use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 use crate::text::{clipped, one_line};
 
-use super::verifier::VerifierReceipt;
+use super::verifier::{digest_content, EvidenceReceipt, VerifierReceipt};
 use super::{Board, Card};
 
 pub const MAX_GRADE_REVISIONS: u32 = 2;
@@ -211,25 +211,50 @@ pub fn run_layer1_checks(
     let mut passed = true;
     let mut next_id = 1u64;
 
+    let evidence_refs: Vec<String> = ctx
+        .deliverables
+        .iter()
+        .map(|art| {
+            art.path
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| art.label.clone())
+        })
+        .collect();
+    let content_hash = if ctx.deliverables.is_empty() {
+        None
+    } else {
+        let mut owned_parts: Vec<String> = Vec::with_capacity(ctx.deliverables.len() * 2);
+        for art in &ctx.deliverables {
+            owned_parts.push(art.label.clone());
+            if let Some(text) = artifact_text(art) {
+                owned_parts.push(text.into_owned());
+            }
+        }
+        Some(digest_content(owned_parts.iter().map(String::as_str)))
+    };
+
     let mut record_outcome = |outcome: DeterministicOutcome| {
         if !outcome.passed {
             passed = false;
         }
-        let exit_code = if outcome.passed { 0 } else { 1 };
-        let receipt = VerifierReceipt::signed_typed(
+        let receipt = VerifierReceipt::signed_evidence(
             next_id,
-            outcome.kind,
-            ctx.risk_tier,
-            format!("layer1:{}", outcome.name),
-            exit_code,
-            format!("work:{}", ctx.work_id),
-            None,
-            None,
-            Some(ctx.work_id),
-            ctx.host_key.clone(),
+            EvidenceReceipt {
+                kind: outcome.kind,
+                tier: ctx.risk_tier,
+                passed: outcome.passed,
+                subject: outcome.name.clone(),
+                content_hash: content_hash.clone(),
+                evidence_refs: evidence_refs.clone(),
+                verifier_id: Some("work-grader:layer1".to_owned()),
+                agents: Vec::new(),
+                card_id: Some(ctx.work_id),
+                host_key: ctx.host_key.clone(),
+                duration_ms: outcome.duration_ms,
+                summary: Some(outcome.evidence.clone()),
+            },
             now,
-            outcome.duration_ms,
-            Some(outcome.evidence.clone()),
         );
         next_id = next_id.saturating_add(1);
         receipts.push(receipt);
@@ -328,7 +353,7 @@ fn check_json_schema(
     let Some(artifact) = targets.first().copied() else {
         return DeterministicOutcome {
             name: "JSON schema check".to_owned(),
-            kind: ProofKind::DeterministicCheck,
+            kind: ProofKind::DataCheck,
             passed: false,
             evidence: "No matching JSON deliverable provided".to_owned(),
             duration_ms: 0,
@@ -337,7 +362,7 @@ fn check_json_schema(
     let Some(raw) = artifact_text(artifact) else {
         return DeterministicOutcome {
             name: "JSON schema check".to_owned(),
-            kind: ProofKind::DeterministicCheck,
+            kind: ProofKind::DataCheck,
             passed: false,
             evidence: format!("Deliverable '{}' could not be read", artifact.label),
             duration_ms: 0,
@@ -348,7 +373,7 @@ fn check_json_schema(
         Err(err) => {
             return DeterministicOutcome {
                 name: "JSON schema check".to_owned(),
-                kind: ProofKind::DeterministicCheck,
+                kind: ProofKind::DataCheck,
                 passed: false,
                 evidence: format!("Invalid JSON in '{}': {err}", artifact.label),
                 duration_ms: 0,
@@ -368,7 +393,7 @@ fn check_json_schema(
     if !missing.is_empty() {
         return DeterministicOutcome {
             name: "JSON schema check".to_owned(),
-            kind: ProofKind::DeterministicCheck,
+            kind: ProofKind::DataCheck,
             passed: false,
             evidence: format!(
                 "Missing required keys in '{}': {}",
@@ -380,7 +405,7 @@ fn check_json_schema(
     }
     DeterministicOutcome {
         name: "JSON schema check".to_owned(),
-        kind: ProofKind::DeterministicCheck,
+        kind: ProofKind::DataCheck,
         passed: true,
         evidence: format!("Valid JSON with {} required keys", required_keys.len()),
         duration_ms: 0,
@@ -440,7 +465,7 @@ fn check_csv_balance(ctx: &DeterministicContext, rule: &CsvBalanceRule) -> Deter
     let Some(artifact) = targets.first().copied() else {
         return DeterministicOutcome {
             name: "Tabular balance check".to_owned(),
-            kind: ProofKind::DeterministicCheck,
+            kind: ProofKind::DataCheck,
             passed: false,
             evidence: "No matching CSV deliverable provided".to_owned(),
             duration_ms: 0,
@@ -449,7 +474,7 @@ fn check_csv_balance(ctx: &DeterministicContext, rule: &CsvBalanceRule) -> Deter
     let Some(raw) = artifact_text(artifact) else {
         return DeterministicOutcome {
             name: "Tabular balance check".to_owned(),
-            kind: ProofKind::DeterministicCheck,
+            kind: ProofKind::DataCheck,
             passed: false,
             evidence: format!("Deliverable '{}' could not be read", artifact.label),
             duration_ms: 0,
@@ -459,7 +484,7 @@ fn check_csv_balance(ctx: &DeterministicContext, rule: &CsvBalanceRule) -> Deter
     let Some(header_line) = lines.next() else {
         return DeterministicOutcome {
             name: "Tabular balance check".to_owned(),
-            kind: ProofKind::DeterministicCheck,
+            kind: ProofKind::DataCheck,
             passed: false,
             evidence: format!("CSV '{}' is empty", artifact.label),
             duration_ms: 0,
@@ -474,7 +499,7 @@ fn check_csv_balance(ctx: &DeterministicContext, rule: &CsvBalanceRule) -> Deter
     let Some(total_idx) = col_idx(&rule.total_column) else {
         return DeterministicOutcome {
             name: "Tabular balance check".to_owned(),
-            kind: ProofKind::DeterministicCheck,
+            kind: ProofKind::DataCheck,
             passed: false,
             evidence: format!(
                 "Column '{}' not found in '{}'",
@@ -490,7 +515,7 @@ fn check_csv_balance(ctx: &DeterministicContext, rule: &CsvBalanceRule) -> Deter
             None => {
                 return DeterministicOutcome {
                     name: "Tabular balance check".to_owned(),
-                    kind: ProofKind::DeterministicCheck,
+                    kind: ProofKind::DataCheck,
                     passed: false,
                     evidence: format!("Column '{name}' not found in '{}'", artifact.label),
                     duration_ms: 0,
@@ -507,7 +532,7 @@ fn check_csv_balance(ctx: &DeterministicContext, rule: &CsvBalanceRule) -> Deter
         if cells.len() != headers.len() {
             return DeterministicOutcome {
                 name: "Tabular balance check".to_owned(),
-                kind: ProofKind::DeterministicCheck,
+                kind: ProofKind::DataCheck,
                 passed: false,
                 evidence: format!(
                     "Row {row_num} in '{}' has {} columns, expected {}",
@@ -526,7 +551,7 @@ fn check_csv_balance(ctx: &DeterministicContext, rule: &CsvBalanceRule) -> Deter
             let Some(val) = parse_numeric_cell(cell) else {
                 return DeterministicOutcome {
                     name: "Tabular balance check".to_owned(),
-                    kind: ProofKind::DeterministicCheck,
+                    kind: ProofKind::DataCheck,
                     passed: false,
                     evidence: format!(
                         "Row {row_num} has non-numeric cell '{cell}' in '{}'",
@@ -543,7 +568,7 @@ fn check_csv_balance(ctx: &DeterministicContext, rule: &CsvBalanceRule) -> Deter
         let Some(actual_total) = parse_numeric_cell(total_cell) else {
             return DeterministicOutcome {
                 name: "Tabular balance check".to_owned(),
-                kind: ProofKind::DeterministicCheck,
+                kind: ProofKind::DataCheck,
                 passed: false,
                 evidence: format!(
                     "Row {row_num} has non-numeric total '{total_cell}' in '{}'",
@@ -555,7 +580,7 @@ fn check_csv_balance(ctx: &DeterministicContext, rule: &CsvBalanceRule) -> Deter
         if (expected_total - actual_total).abs() > tolerance {
             return DeterministicOutcome {
                 name: "Tabular balance check".to_owned(),
-                kind: ProofKind::DeterministicCheck,
+                kind: ProofKind::DataCheck,
                 passed: false,
                 evidence: format!(
                     "Row {row_num} in '{}' does not balance: sum={expected_total:.2} vs {}={actual_total:.2}",
@@ -569,7 +594,7 @@ fn check_csv_balance(ctx: &DeterministicContext, rule: &CsvBalanceRule) -> Deter
 
     DeterministicOutcome {
         name: "Tabular balance check".to_owned(),
-        kind: ProofKind::DeterministicCheck,
+        kind: ProofKind::DataCheck,
         passed: true,
         evidence: format!("Verified {checked_rows} rows reconcile within {tolerance}"),
         duration_ms: 0,
@@ -620,7 +645,7 @@ fn check_artifact_links(
     if !broken.is_empty() {
         return DeterministicOutcome {
             name: "Artifact and link check".to_owned(),
-            kind: ProofKind::DeterministicCheck,
+            kind: ProofKind::EvidenceCheck,
             passed: false,
             evidence: broken.join("; "),
             duration_ms: 0,
@@ -628,7 +653,7 @@ fn check_artifact_links(
     }
     DeterministicOutcome {
         name: "Artifact and link check".to_owned(),
-        kind: ProofKind::DeterministicCheck,
+        kind: ProofKind::EvidenceCheck,
         passed: true,
         evidence: format!(
             "Checked {} deliverable(s) with no broken links",
@@ -697,7 +722,7 @@ fn check_required_clauses(
     if !missing.is_empty() {
         return DeterministicOutcome {
             name: "Required clauses check".to_owned(),
-            kind: ProofKind::DeterministicCheck,
+            kind: ProofKind::ChecklistCheck,
             passed: false,
             evidence: format!("Missing required clause(s): {}", missing.join(", ")),
             duration_ms: 0,
@@ -705,7 +730,7 @@ fn check_required_clauses(
     }
     DeterministicOutcome {
         name: "Required clauses check".to_owned(),
-        kind: ProofKind::DeterministicCheck,
+        kind: ProofKind::ChecklistCheck,
         passed: true,
         evidence: format!("All {} required clause(s) present", clauses.len()),
         duration_ms: 0,
@@ -927,6 +952,7 @@ pub struct RubricInput {
     pub active_rules: Vec<String>,
     pub trust_tier: WorkTrustTier,
     pub risk_tier: RiskTier,
+    pub workspace_is_git_repo: bool,
 }
 
 impl RubricInput {
@@ -956,12 +982,19 @@ impl RubricInput {
             one_line(&self.work_title)
         ));
         out.push_str(&format!(
-            "Trust tier: {}\n\n",
+            "Trust tier: {}\n",
             match self.trust_tier {
                 WorkTrustTier::Internal => "internal",
                 WorkTrustTier::Production => "production",
             }
         ));
+        if self.workspace_is_git_repo {
+            out.push_str("Workspace context: Git repository workspace.\n\n");
+        } else {
+            out.push_str(
+                "Workspace context: Non-repository workspace (0 git repositories). Do NOT expect or penalize missing git commits, diffs, pull requests, or build/test commands; evaluate strictly from the provided deliverables, evidence references, and Layer 1 receipts.\n\n",
+            );
+        }
         if !self.work_prompt.trim().is_empty() {
             out.push_str("Work goal:\n");
             out.push_str(&clipped(self.work_prompt.trim(), 2_000));
@@ -982,11 +1015,18 @@ impl RubricInput {
             for receipt in &self.layer1_receipts {
                 let status = if receipt.passed { "PASS" } else { "FAIL" };
                 let excerpt = receipt.output_excerpt.as_deref().unwrap_or("");
+                let refs = if receipt.evidence_refs.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [refs: {}]", receipt.evidence_refs.join(", "))
+                };
                 out.push_str(&format!(
-                    "- #{} [{}] {}: {}\n",
+                    "- #{} [{} | {}] {}{}: {}\n",
                     receipt.id,
                     status,
-                    receipt.command,
+                    receipt.kind.label(),
+                    receipt.display_subject(),
+                    refs,
                     clipped(&one_line(excerpt), 240)
                 ));
             }
@@ -1572,6 +1612,7 @@ impl WorkGrader {
             active_rules: request.active_rules.clone(),
             trust_tier: request.deterministic.trust_tier,
             risk_tier: request.deterministic.risk_tier,
+            workspace_is_git_repo: request.deterministic.workspace_is_git_repo,
         };
 
         let raw_judge = judge.evaluate(&grader_model, &rubric_input).await?;
@@ -1682,13 +1723,72 @@ pub fn record_grade_receipt(
         let board = state
             .of_mut(project)
             .ok_or_else(|| format!("There is no board for project '{project}'"))?;
-        let root_id = {
+        let (root_id, card_title, card_trust_tier, card_owner, card_has_commits) = {
             let card = board.card(card_id)?;
-            board.goal_above(card).id
+            (
+                board.goal_above(card).id,
+                card.title.clone(),
+                card.trust_tier,
+                card.owner_id().map(str::to_owned),
+                !card.commits.is_empty()
+                    || card
+                        .asked
+                        .as_ref()
+                        .and_then(|asked| asked.commit.as_deref())
+                        .is_some(),
+            )
         };
-        let root = board.card_mut(root_id)?;
-        let stored = root.goal.ledger_mut().push_grade_receipt(receipt);
-        root.updated_at = now;
+        let stored = {
+            let root = board.card_mut(root_id)?;
+            let stored = root.goal.ledger_mut().push_grade_receipt(receipt);
+            root.updated_at = now;
+            stored
+        };
+
+        // Bridge non-escalation grades into a signed VerifierReceipt so non-code org Works
+        // (0 git repos) get native ProofBadges, while avoiding falsely verifying unverified git
+        // commits via a Layer-1-only link/PII scan.
+        let is_llm_grade = stored.grader_model != "deterministic";
+        if matches!(stored.verdict, GradeVerdict::Pass | GradeVerdict::Revise)
+            && (is_llm_grade || !card_has_commits)
+        {
+            let proof_kind = if is_llm_grade {
+                ProofKind::RubricGrade
+            } else {
+                ProofKind::ArtifactReview
+            };
+            let tier = if card_trust_tier == WorkTrustTier::Production {
+                RiskTier::High
+            } else {
+                RiskTier::Standard
+            };
+            let summary = stored.summary().format_summary();
+            let evidence_receipt = VerifierReceipt::signed_evidence(
+                0,
+                EvidenceReceipt {
+                    kind: proof_kind,
+                    tier,
+                    passed: stored.verdict == GradeVerdict::Pass,
+                    subject: card_title,
+                    content_hash: Some(stored.signature.clone()),
+                    evidence_refs: Vec::new(),
+                    verifier_id: Some(stored.grader_model.clone()),
+                    agents: card_owner.into_iter().collect(),
+                    card_id: Some(card_id),
+                    host_key: None,
+                    duration_ms: 0,
+                    summary: Some(summary),
+                },
+                now,
+            );
+            board.receipts.push(evidence_receipt.clone());
+            if let Ok(root) = board.card_mut(root_id) {
+                root.goal
+                    .ledger_mut()
+                    .push_verifier_receipt(evidence_receipt);
+            }
+        }
+
         if root_id != card_id {
             if let Ok(card) = board.card_mut(card_id) {
                 card.updated_at = now;
@@ -2351,5 +2451,124 @@ mod tests {
         assert_eq!(clean_out.receipt.verdict, GradeVerdict::Pass);
         assert_eq!(clean_out.receipt.grader_model, "claude-opus-4-6");
         assert!(clean_out.escalation_ask.is_none());
+    }
+
+    #[tokio::test]
+    async fn non_code_zero_git_repo_grader_emits_typed_evidence_receipts_and_clean_prompt() {
+        let brief = DeliverableArtifact {
+            label: "partner-dpa.md".to_owned(),
+            path: None,
+            content: Some(
+                "# Data Processing Addendum\n\
+                 Includes Data Breach Notification within 72 hours and Subprocessor List.\n\
+                 Reference: [Security Policy](https://example.com/security)\n"
+                    .to_owned(),
+            ),
+            media_type: Some("text/markdown".to_owned()),
+        };
+        let schedule = DeliverableArtifact {
+            label: "fee-schedule.csv".to_owned(),
+            path: None,
+            content: Some("tier,base,support,total\nEnterprise,12000,3000,15000\n".to_owned()),
+            media_type: Some("text/csv".to_owned()),
+        };
+
+        let ctx = base_context(201, vec![brief, schedule]);
+        assert!(!ctx.workspace_is_git_repo);
+
+        let judge = ScriptedJudge::new(RawJudgeResponse {
+            verdict: GradeVerdict::Pass,
+            confidence: 0.95,
+            criteria: vec![CriterionResult {
+                name: "All clauses and totals verified".to_owned(),
+                passed: true,
+                severity: CriterionSeverity::Nit,
+                evidence: "DPA clauses and Enterprise fee total match requirements".to_owned(),
+            }],
+        });
+
+        let req = GradeRequest {
+            work_id: 201,
+            work_title: "Partner DPA & Fee Schedule".to_owned(),
+            work_prompt: "Prepare final partner DPA and reconcile Enterprise fees.".to_owned(),
+            acceptance_rubric: vec![], // exercise default domain-agnostic rubric generation
+            active_rules: vec!["No customer PII in drafts.".to_owned()],
+            executor_model: "gemini-2.5-flash".to_owned(),
+            available_models: vec!["claude-opus-4-6".to_owned()],
+            deterministic: ctx,
+            built_in_checks: vec![
+                DeterministicCheckKind::CsvBalance(CsvBalanceRule {
+                    artifact_label: Some("fee-schedule.csv".to_owned()),
+                    sum_columns: vec!["base".to_owned(), "support".to_owned()],
+                    total_column: "total".to_owned(),
+                    tolerance: 0.01,
+                }),
+                DeterministicCheckKind::RequiredClauses {
+                    clauses: vec![
+                        "Data Breach Notification".to_owned(),
+                        "Subprocessor List".to_owned(),
+                    ],
+                    case_sensitive: false,
+                },
+                DeterministicCheckKind::ArtifactLinks {
+                    require_local_files_exist: false,
+                },
+                DeterministicCheckKind::PolicyAndTaint,
+                DeterministicCheckKind::RepoChecks, // skipped cleanly with 0 git repos
+            ],
+            prior_receipts: vec![],
+        };
+
+        let out = WorkGrader::grade(&req, &[], Some(&judge)).await.unwrap();
+        assert_eq!(out.receipt.verdict, GradeVerdict::Pass);
+        assert_eq!(out.layer1_receipts.len(), 4);
+
+        // Verify domain-agnostic ProofKinds, content digests, evidence refs, and v2 signatures.
+        let kinds: Vec<ProofKind> = out.layer1_receipts.iter().map(|r| r.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ProofKind::DataCheck,
+                ProofKind::ChecklistCheck,
+                ProofKind::EvidenceCheck,
+                ProofKind::PolicyCheck,
+            ]
+        );
+        for receipt in &out.layer1_receipts {
+            assert!(receipt.verify_signature());
+            assert!(receipt.has_domain_evidence());
+            assert!(receipt.content_hash.is_some());
+            assert_eq!(receipt.verifier_id.as_deref(), Some("work-grader:layer1"));
+            assert_eq!(
+                receipt.evidence_refs,
+                vec!["partner-dpa.md".to_owned(), "fee-schedule.csv".to_owned()]
+            );
+            assert_eq!(receipt.commit, None);
+        }
+
+        // Verify the rendered Layer 2 prompt adapts to 0 git repos and contains zero
+        // Sikemux-repo-specific hardcoding.
+        let prompts = judge.seen_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        let (_, rendered) = &prompts[0];
+        assert!(rendered.contains("Non-repository workspace (0 git repositories)"));
+        assert!(rendered.contains("data check"));
+        assert!(rendered.contains("checklist check"));
+        assert!(rendered.contains("evidence check"));
+        assert!(rendered.contains("Tabular balance check"));
+        assert!(rendered.contains("partner-dpa.md"));
+        for forbidden in [
+            "crates/sikemux",
+            "sikemux-wire",
+            "sikemux-mobile",
+            "cargo check",
+            "cargo test",
+            "pnpm",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "generic 0-repo verifier prompt must not contain '{forbidden}'"
+            );
+        }
     }
 }

@@ -1318,6 +1318,7 @@ fn record_visual_verification_receipt(
             host_key,
             duration_ms,
             output_excerpt: None,
+            ..board::verifier::NewReceipt::default()
         },
     );
 }

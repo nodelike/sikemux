@@ -19,6 +19,9 @@ const MAX_GRADE_RECEIPTS: usize = 32;
 const MAX_PROJECT_RECEIPTS: usize = 256;
 const MAX_STEPPING_STONES: usize = 64;
 const MAX_EXCERPT_CHARS: usize = 800;
+const MAX_SUBJECT_CHARS: usize = 200;
+const MAX_EVIDENCE_REFS: usize = 16;
+const MAX_EVIDENCE_REF_CHARS: usize = 240;
 
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
@@ -85,8 +88,9 @@ impl GoalBudget {
     }
 }
 
-/// Core-executed, unspoofable verification receipt bound to a command, exit code, tree hash,
-/// and host key.
+/// Core-recorded, unspoofable verification receipt covering either a code/command check
+/// (command + exit code + git tree/commit) or a domain-agnostic org verification (deliverable
+/// subject, content digest, evidence refs, and independent verifier/grader identity).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifierReceipt {
@@ -95,12 +99,23 @@ pub struct VerifierReceipt {
     pub kind: ProofKind,
     #[serde(default)]
     pub tier: RiskTier,
+    #[serde(default)]
     pub command: String,
+    #[serde(default)]
     pub exit_code: i32,
     pub passed: bool,
+    #[serde(default)]
     pub tree_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,6 +128,25 @@ pub struct VerifierReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_excerpt: Option<String>,
     pub signature: String,
+}
+
+/// Input for recording a domain-agnostic verification receipt without requiring a shell command
+/// or Git repository (e.g., document review, external URL/screenshot check, checklist/policy
+/// verification, data/reconciliation check, rubric grade, or human sign-off).
+#[derive(Clone, Debug)]
+pub struct EvidenceReceipt {
+    pub kind: ProofKind,
+    pub tier: RiskTier,
+    pub passed: bool,
+    pub subject: String,
+    pub content_hash: Option<String>,
+    pub evidence_refs: Vec<String>,
+    pub verifier_id: Option<String>,
+    pub agents: Vec<String>,
+    pub card_id: Option<u64>,
+    pub host_key: Option<String>,
+    pub duration_ms: u64,
+    pub summary: Option<String>,
 }
 
 impl VerifierReceipt {
@@ -160,18 +194,78 @@ impl VerifierReceipt {
         duration_ms: u64,
         output_excerpt: Option<String>,
     ) -> Self {
-        let passed = exit_code == 0;
-        let signature = receipt_signature(
+        Self::signed_full(
             id,
             kind,
             tier,
-            &command,
+            command,
             exit_code,
-            &tree_hash,
-            host_key.as_deref(),
+            exit_code == 0,
+            tree_hash,
+            commit,
+            None,
+            None,
+            Vec::new(),
+            None,
+            agent_id,
+            card_id,
+            host_key,
             ran_at,
-        );
-        Self {
+            duration_ms,
+            output_excerpt,
+        )
+    }
+
+    /// Constructs a signed domain-agnostic verification receipt for non-code or multi-domain work
+    /// (artifact review, external evidence, checklist/policy check, data reconciliation, rubric
+    /// grade, or human sign-off) without requiring a shell command or git tree hash.
+    pub fn signed_evidence(id: u64, input: EvidenceReceipt, ran_at: u64) -> Self {
+        let primary_agent = input.agents.first().cloned();
+        let exit_code = if input.passed { 0 } else { 1 };
+        Self::signed_full(
+            id,
+            input.kind,
+            input.tier,
+            String::new(),
+            exit_code,
+            input.passed,
+            String::new(),
+            None,
+            normalize_opt(&input.subject, MAX_SUBJECT_CHARS),
+            normalize_opt(input.content_hash.as_deref().unwrap_or(""), 128),
+            normalize_refs(input.evidence_refs),
+            normalize_opt(input.verifier_id.as_deref().unwrap_or(""), 128),
+            primary_agent,
+            input.card_id,
+            input.host_key,
+            ran_at,
+            input.duration_ms,
+            input.summary,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn signed_full(
+        id: u64,
+        kind: ProofKind,
+        tier: RiskTier,
+        command: String,
+        exit_code: i32,
+        passed: bool,
+        tree_hash: String,
+        commit: Option<String>,
+        subject: Option<String>,
+        content_hash: Option<String>,
+        evidence_refs: Vec<String>,
+        verifier_id: Option<String>,
+        agent_id: Option<String>,
+        card_id: Option<u64>,
+        host_key: Option<String>,
+        ran_at: u64,
+        duration_ms: u64,
+        output_excerpt: Option<String>,
+    ) -> Self {
+        let mut receipt = Self {
             id,
             kind,
             tier,
@@ -180,43 +274,128 @@ impl VerifierReceipt {
             passed,
             tree_hash,
             commit,
+            subject,
+            content_hash,
+            evidence_refs,
+            verifier_id,
             agent_id,
             card_id,
             host_key,
             ran_at,
             duration_ms,
             output_excerpt: output_excerpt.map(|text| clipped(text.trim(), MAX_EXCERPT_CHARS)),
-            signature,
+            signature: String::new(),
+        };
+        receipt.signature = receipt.compute_signature();
+        receipt
+    }
+
+    pub fn has_domain_evidence(&self) -> bool {
+        self.subject.is_some()
+            || self.content_hash.is_some()
+            || !self.evidence_refs.is_empty()
+            || self.verifier_id.is_some()
+    }
+
+    /// Human-readable label for what this receipt verified (works identically for non-code
+    /// subjects and shell/repo commands).
+    pub fn display_subject(&self) -> String {
+        if let Some(subject) = self
+            .subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return subject.to_owned();
+        }
+        let cmd = self.command.trim();
+        if !cmd.is_empty() {
+            return cmd.to_owned();
+        }
+        self.kind.label().to_owned()
+    }
+
+    fn compute_signature(&self) -> String {
+        if self.has_domain_evidence() {
+            receipt_signature_v2(self)
+        } else {
+            receipt_signature(
+                self.id,
+                self.kind,
+                self.tier,
+                &self.command,
+                self.exit_code,
+                &self.tree_hash,
+                self.host_key.as_deref(),
+                self.ran_at,
+            )
         }
     }
 
     pub fn verify_signature(&self) -> bool {
-        let expected = receipt_signature(
-            self.id,
-            self.kind,
-            self.tier,
-            &self.command,
-            self.exit_code,
-            &self.tree_hash,
-            self.host_key.as_deref(),
-            self.ran_at,
-        );
-        self.signature == expected && self.passed == (self.exit_code == 0)
+        let expected = self.compute_signature();
+        let exit_consistent = self.has_domain_evidence() || self.passed == (self.exit_code == 0);
+        self.signature == expected && exit_consistent
     }
 
     pub fn matches_commit(&self, sha: &str) -> bool {
-        if sha.is_empty() {
+        if !looks_like_git_sha(sha) {
             return false;
         }
-        self.commit.as_deref().is_some_and(|c| commit_eq(c, sha)) || commit_eq(&self.tree_hash, sha)
+        self.commit.as_deref().is_some_and(|c| commit_eq(c, sha))
+            || (looks_like_git_sha(&self.tree_hash) && commit_eq(&self.tree_hash, sha))
     }
+}
+
+/// Canonical SHA-256 hex digest over one or more content slices, used to bind non-git
+/// deliverables and evidence snapshots to a [`VerifierReceipt`].
+pub fn digest_content<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"verifier-content-v1\0");
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+        hasher.update(b"\0");
+    }
+    hex_digest(&hasher.finalize())
+}
+
+pub fn looks_like_git_sha(value: &str) -> bool {
+    (7..=40).contains(&value.len()) && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn normalize_opt(raw: &str, max_chars: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(clipped(trimmed, max_chars))
+    }
+}
+
+fn normalize_refs(refs: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in refs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cleaned = clipped(trimmed, MAX_EVIDENCE_REF_CHARS);
+        if !out.contains(&cleaned) {
+            out.push(cleaned);
+            if out.len() >= MAX_EVIDENCE_REFS {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn commit_eq(a: &str, b: &str) -> bool {
     a == b || (a.len() >= 7 && b.len() >= 7 && (a.starts_with(b) || b.starts_with(a)))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct NewReceipt {
     pub kind: ProofKind,
     pub tier: RiskTier,
@@ -224,11 +403,37 @@ pub struct NewReceipt {
     pub exit_code: i32,
     pub tree_hash: String,
     pub commit: Option<String>,
+    pub subject: Option<String>,
+    pub content_hash: Option<String>,
+    pub evidence_refs: Vec<String>,
+    pub verifier_id: Option<String>,
     pub agents: Vec<String>,
     pub card_id: Option<u64>,
     pub host_key: Option<String>,
     pub duration_ms: u64,
     pub output_excerpt: Option<String>,
+}
+
+impl NewReceipt {
+    pub fn from_evidence(input: EvidenceReceipt) -> Self {
+        Self {
+            kind: input.kind,
+            tier: input.tier,
+            command: String::new(),
+            exit_code: if input.passed { 0 } else { 1 },
+            tree_hash: String::new(),
+            commit: None,
+            subject: normalize_opt(&input.subject, MAX_SUBJECT_CHARS),
+            content_hash: normalize_opt(input.content_hash.as_deref().unwrap_or(""), 128),
+            evidence_refs: normalize_refs(input.evidence_refs),
+            verifier_id: normalize_opt(input.verifier_id.as_deref().unwrap_or(""), 128),
+            agents: input.agents,
+            card_id: input.card_id,
+            host_key: input.host_key,
+            duration_ms: input.duration_ms,
+            output_excerpt: input.summary,
+        }
+    }
 }
 
 /// Project-wide bounded receipt ledger kept on the project's board so every check is
@@ -250,16 +455,7 @@ impl ProjectReceipts {
     pub fn push(&mut self, mut receipt: VerifierReceipt) -> VerifierReceipt {
         self.next_receipt += 1;
         receipt.id = self.next_receipt;
-        receipt.signature = receipt_signature(
-            receipt.id,
-            receipt.kind,
-            receipt.tier,
-            &receipt.command,
-            receipt.exit_code,
-            &receipt.tree_hash,
-            receipt.host_key.as_deref(),
-            receipt.ran_at,
-        );
+        receipt.signature = receipt.compute_signature();
         self.receipts.push(receipt.clone());
         let over = self.receipts.len().saturating_sub(MAX_PROJECT_RECEIPTS);
         if over > 0 {
@@ -369,6 +565,17 @@ impl GoalLedger {
         )
     }
 
+    pub fn push_verifier_receipt(&mut self, mut receipt: VerifierReceipt) -> VerifierReceipt {
+        self.next_receipt += 1;
+        receipt.id = self.next_receipt;
+        receipt.signature = receipt.compute_signature();
+        self.receipts.push(receipt.clone());
+        while self.receipts.len() > MAX_RECEIPTS {
+            self.receipts.remove(0);
+        }
+        receipt
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn push_typed_receipt(
         &mut self,
@@ -384,9 +591,8 @@ impl GoalLedger {
         duration_ms: u64,
         output_excerpt: Option<String>,
     ) -> VerifierReceipt {
-        self.next_receipt += 1;
-        let receipt = VerifierReceipt::signed_typed(
-            self.next_receipt,
+        let draft = VerifierReceipt::signed_typed(
+            0,
             kind,
             tier,
             command,
@@ -400,11 +606,7 @@ impl GoalLedger {
             duration_ms,
             output_excerpt,
         );
-        self.receipts.push(receipt.clone());
-        while self.receipts.len() > MAX_RECEIPTS {
-            self.receipts.remove(0);
-        }
-        receipt
+        self.push_verifier_receipt(draft)
     }
 
     pub fn push_stepping_stone(
@@ -628,22 +830,40 @@ pub fn record(core: &Core, project: &str, new: NewReceipt) -> VerifierReceipt {
     }
     let primary_card = matched_cards.first().copied();
     let primary_agent = new.agents.first().cloned();
-    let draft = VerifierReceipt::signed_typed(
+    let subject = new
+        .subject
+        .as_deref()
+        .and_then(|s| normalize_opt(s, MAX_SUBJECT_CHARS));
+    let content_hash = new
+        .content_hash
+        .as_deref()
+        .and_then(|s| normalize_opt(s, 128));
+    let evidence_refs = normalize_refs(new.evidence_refs);
+    let verifier_id = new
+        .verifier_id
+        .as_deref()
+        .and_then(|s| normalize_opt(s, 128));
+    let draft = VerifierReceipt::signed_full(
         0,
         new.kind,
         new.tier,
         new.command.clone(),
         new.exit_code,
+        new.exit_code == 0,
         new.tree_hash.clone(),
         new.commit.clone(),
-        primary_agent.clone(),
+        subject,
+        content_hash,
+        evidence_refs,
+        verifier_id,
+        primary_agent,
         primary_card,
         new.host_key.clone(),
         now,
         new.duration_ms,
         new.output_excerpt.clone(),
     );
-    let stored = board.receipts.push(draft);
+    let stored = board.receipts.push(draft.clone());
 
     let mut goal_roots: Vec<u64> = Vec::new();
     for id in &matched_cards {
@@ -656,19 +876,7 @@ pub fn record(core: &Core, project: &str, new: NewReceipt) -> VerifierReceipt {
     }
     for root_id in goal_roots {
         if let Ok(card) = board.card_mut(root_id) {
-            card.goal.ledger_mut().push_typed_receipt(
-                new.kind,
-                new.tier,
-                new.command.clone(),
-                new.exit_code,
-                new.tree_hash.clone(),
-                new.commit.clone(),
-                primary_agent.clone(),
-                primary_card,
-                new.host_key.clone(),
-                new.duration_ms,
-                new.output_excerpt.clone(),
-            );
+            card.goal.ledger_mut().push_verifier_receipt(draft.clone());
             card.updated_at = now;
         }
     }
@@ -676,6 +884,13 @@ pub fn record(core: &Core, project: &str, new: NewReceipt) -> VerifierReceipt {
     drop(state);
     core.changed(What::View);
     stored
+}
+
+/// Core-only entry point for recording a domain-agnostic verification receipt (document review,
+/// external evidence/URL/screenshot check, checklist/policy check, data reconciliation, rubric
+/// grade, or human sign-off) without requiring a shell command or git repository.
+pub fn record_evidence(core: &Core, project: &str, input: EvidenceReceipt) -> VerifierReceipt {
+    record(core, project, NewReceipt::from_evidence(input))
 }
 
 /// Core-only entry point for recording an unspoofable verifier receipt on a goal card.
@@ -698,6 +913,7 @@ pub fn record_receipt(
             .ok_or_else(|| "Project has no board".to_owned())?;
         let _ = board.card(goal_card)?;
     }
+    let commit = looks_like_git_sha(&tree_hash).then(|| tree_hash.clone());
     Ok(record(
         core,
         project,
@@ -706,13 +922,13 @@ pub fn record_receipt(
             tier: RiskTier::Standard,
             command,
             exit_code,
-            tree_hash: tree_hash.clone(),
-            commit: (!tree_hash.is_empty()).then_some(tree_hash),
-            agents: Vec::new(),
+            tree_hash,
+            commit,
             card_id: Some(goal_card),
             host_key,
             duration_ms,
             output_excerpt,
+            ..NewReceipt::default()
         },
     ))
 }
@@ -1017,20 +1233,7 @@ fn badge_label(receipt: &VerifierReceipt, state: ProofState, highest_tier: RiskT
     if state == ProofState::Unverified && highest_tier == RiskTier::High {
         return "high-risk unverified".to_owned();
     }
-    let short = match receipt.kind {
-        ProofKind::LandCheck => "land check",
-        ProofKind::RustCheck => "cargo check",
-        ProofKind::ProjectCheck => "project check",
-        ProofKind::Ci => "CI",
-        ProofKind::ProcessCheck => "check",
-        ProofKind::VisualCheck => "visual check",
-        ProofKind::FastPath => "fast-path",
-        ProofKind::DeterministicCheck => "check",
-        ProofKind::RubricGrade => "rubric grade",
-        ProofKind::PolicyCheck => "policy check",
-        ProofKind::HumanSignoff => "sign-off",
-        ProofKind::Unknown => "check",
-    };
+    let short = receipt.kind.label();
     match state {
         ProofState::Verified => short.to_owned(),
         ProofState::Failed => format!("{short} failed"),
@@ -1138,11 +1341,262 @@ fn receipt_signature(
         tier.as_str(),
         host_key.unwrap_or("local")
     );
-    let digest = Sha256::digest(material.as_bytes());
+    hex_digest(&Sha256::digest(material.as_bytes()))
+}
+
+fn receipt_signature_v2(receipt: &VerifierReceipt) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"verifier-v2\0");
+    hasher.update(receipt.id.to_le_bytes());
+    hasher.update(receipt.kind.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(receipt.tier.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update([u8::from(receipt.passed)]);
+    hasher.update(receipt.command.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(receipt.exit_code.to_le_bytes());
+    hasher.update(receipt.tree_hash.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(receipt.subject.as_deref().unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(receipt.content_hash.as_deref().unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(receipt.verifier_id.as_deref().unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update((receipt.evidence_refs.len() as u64).to_le_bytes());
+    for item in &receipt.evidence_refs {
+        hasher.update(item.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.update(receipt.host_key.as_deref().unwrap_or("local").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(receipt.ran_at.to_le_bytes());
+    hex_digest(&hasher.finalize())
+}
+
+fn hex_digest(digest: &[u8]) -> String {
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
         use std::fmt::Write as _;
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evidence_receipt_signing_tamper_detection_and_roundtrip() {
+        let digest = digest_content(["vendor-msa.md", "Mutual liability cap: 12 months."]);
+        let receipt = VerifierReceipt::signed_evidence(
+            7,
+            EvidenceReceipt {
+                kind: ProofKind::ChecklistCheck,
+                tier: RiskTier::High,
+                passed: true,
+                subject: "Acme Vendor MSA clause review".to_owned(),
+                content_hash: Some(digest.clone()),
+                evidence_refs: vec![
+                    "artifact:msa-redline.md".to_owned(),
+                    "https://docs.example.com/policy/msa".to_owned(),
+                    "artifact:msa-redline.md".to_owned(), // deduped
+                ],
+                verifier_id: Some("claude-opus-4-6".to_owned()),
+                agents: vec!["agent-legal-1".to_owned()],
+                card_id: Some(42),
+                host_key: Some("host-a".to_owned()),
+                duration_ms: 850,
+                summary: Some(
+                    "All mandatory indemnity and confidentiality clauses verified".into(),
+                ),
+            },
+            1_700_000_000_000,
+        );
+
+        assert!(receipt.has_domain_evidence());
+        assert!(receipt.verify_signature());
+        assert_eq!(receipt.command, "");
+        assert_eq!(receipt.tree_hash, "");
+        assert_eq!(receipt.commit, None);
+        assert_eq!(receipt.display_subject(), "Acme Vendor MSA clause review");
+        assert_eq!(receipt.evidence_refs.len(), 2);
+        assert_eq!(receipt.content_hash.as_deref(), Some(digest.as_str()));
+
+        // Serde round-trip preserves exact signature validity.
+        let encoded = serde_json::to_string(&receipt).unwrap();
+        let decoded: VerifierReceipt = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, receipt);
+        assert!(decoded.verify_signature());
+
+        // Tampering with any domain-agnostic field invalidates the v2 signature.
+        let mut tampered_subject = decoded.clone();
+        tampered_subject.subject = Some("Different contract".to_owned());
+        assert!(!tampered_subject.verify_signature());
+
+        let mut tampered_hash = decoded.clone();
+        tampered_hash.content_hash = Some("0000".to_owned());
+        assert!(!tampered_hash.verify_signature());
+
+        let mut tampered_refs = decoded.clone();
+        tampered_refs
+            .evidence_refs
+            .push("https://evil.invalid".to_owned());
+        assert!(!tampered_refs.verify_signature());
+
+        let mut tampered_verifier = decoded.clone();
+        tampered_verifier.verifier_id = Some("spoofed-verifier".to_owned());
+        assert!(!tampered_verifier.verify_signature());
+
+        let mut tampered_passed = decoded;
+        tampered_passed.passed = false;
+        assert!(!tampered_passed.verify_signature());
+    }
+
+    #[test]
+    fn legacy_v1_persisted_verifier_receipt_deserializes_and_verifies() {
+        let ran_at = 1_700_000_000_500u64;
+        let v1 = VerifierReceipt::signed_typed(
+            3,
+            ProofKind::RustCheck,
+            RiskTier::Standard,
+            "cargo check".to_owned(),
+            0,
+            "abcdef1234567".to_owned(),
+            Some("abcdef1234567".to_owned()),
+            Some("agent-1".to_owned()),
+            Some(9),
+            Some("host-1".to_owned()),
+            ran_at,
+            420,
+            Some("Finished dev".to_owned()),
+        );
+        assert!(!v1.has_domain_evidence());
+        assert!(v1.verify_signature());
+
+        // Simulate a legacy on-disk JSON record written before PR 3.2 (no subject/contentHash/
+        // evidenceRefs/verifierId keys at all).
+        let legacy_json = serde_json::json!({
+            "id": 3,
+            "kind": "rustCheck",
+            "tier": "standard",
+            "command": "cargo check",
+            "exitCode": 0,
+            "passed": true,
+            "treeHash": "abcdef1234567",
+            "commit": "abcdef1234567",
+            "agentId": "agent-1",
+            "cardId": 9,
+            "hostKey": "host-1",
+            "ranAt": ran_at,
+            "durationMs": 420,
+            "outputExcerpt": "Finished dev",
+            "signature": v1.signature,
+        })
+        .to_string();
+
+        let decoded: VerifierReceipt = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(decoded, v1);
+        assert!(decoded.verify_signature());
+        assert_eq!(decoded.display_subject(), "cargo check");
+        assert!(decoded.matches_commit("abcdef1"));
+        assert!(!decoded.matches_commit("not-a-sha"));
+    }
+
+    #[test]
+    fn non_code_org_badge_for_card_without_git_commits_and_high_risk_gating() {
+        let mut board = Board::default();
+        let card: Card = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "title": "Q4 Board Deck & Financial Reconciliation",
+            "details": "Reconcile Q4 ARR and cash flow schedules.",
+            "status": "progress",
+            "at": 1_700_000_000_000u64,
+            "updatedAt": 1_700_000_000_000u64,
+        }))
+        .unwrap();
+        let card_id = card.id;
+        board.cards.push(card);
+
+        // High-risk visual-only check (weak proof) leaves the card high-risk unverified.
+        let visual = VerifierReceipt::signed_evidence(
+            0,
+            EvidenceReceipt {
+                kind: ProofKind::VisualCheck,
+                tier: RiskTier::High,
+                passed: true,
+                subject: "Deck slide layout screenshot".to_owned(),
+                content_hash: None,
+                evidence_refs: vec!["screenshot:slide-1.png".to_owned()],
+                verifier_id: Some("preview".to_owned()),
+                agents: vec!["agent-fin".to_owned()],
+                card_id: Some(card_id),
+                host_key: None,
+                duration_ms: 50,
+                summary: None,
+            },
+            1_700_000_001_000,
+        );
+        board.receipts.push(visual);
+        let badge_weak = badge_for_card(&board, board.card(card_id).unwrap()).unwrap();
+        assert_eq!(badge_weak.state, ProofState::Unverified);
+        assert_eq!(badge_weak.label, "high-risk unverified");
+        assert_eq!(badge_weak.commit, None);
+
+        // Adding a strong domain-agnostic DataCheck receipt promotes the 0-git card to Verified.
+        let data_check = VerifierReceipt::signed_evidence(
+            0,
+            EvidenceReceipt {
+                kind: ProofKind::DataCheck,
+                tier: RiskTier::High,
+                passed: true,
+                subject: "Q4 revenue schedule reconciliation".to_owned(),
+                content_hash: Some(digest_content(["q4-schedule.csv", "100,200,300"])),
+                evidence_refs: vec!["q4-schedule.csv".to_owned()],
+                verifier_id: Some("work-grader:layer1".to_owned()),
+                agents: vec!["agent-fin".to_owned()],
+                card_id: Some(card_id),
+                host_key: None,
+                duration_ms: 12,
+                summary: Some("Verified 24 rows reconcile within 0.01".to_owned()),
+            },
+            1_700_000_002_000,
+        );
+        board.receipts.push(data_check);
+        let badge_verified = badge_for_card(&board, board.card(card_id).unwrap()).unwrap();
+        assert_eq!(badge_verified.state, ProofState::Verified);
+        assert_eq!(badge_verified.kind, ProofKind::DataCheck);
+        assert_eq!(badge_verified.label, "data check");
+        assert_eq!(badge_verified.passed, 2);
+        assert_eq!(badge_verified.failed, 0);
+        assert_eq!(badge_verified.commit, None);
+
+        // A failing ChecklistCheck flips the badge cleanly to Failed.
+        let failed_checklist = VerifierReceipt::signed_evidence(
+            0,
+            EvidenceReceipt {
+                kind: ProofKind::ChecklistCheck,
+                tier: RiskTier::High,
+                passed: false,
+                subject: "Required disclosures checklist".to_owned(),
+                content_hash: None,
+                evidence_refs: vec!["board-deck.md".to_owned()],
+                verifier_id: Some("work-grader:layer1".to_owned()),
+                agents: vec!["agent-fin".to_owned()],
+                card_id: Some(card_id),
+                host_key: None,
+                duration_ms: 5,
+                summary: Some("Missing footnote on FX hedge exposure".to_owned()),
+            },
+            1_700_000_003_000,
+        );
+        board.receipts.push(failed_checklist);
+        let badge_failed = badge_for_card(&board, board.card(card_id).unwrap()).unwrap();
+        assert_eq!(badge_failed.state, ProofState::Failed);
+        assert_eq!(badge_failed.kind, ProofKind::ChecklistCheck);
+        assert_eq!(badge_failed.label, "checklist check failed");
+        assert_eq!(badge_failed.failed, 1);
+    }
 }

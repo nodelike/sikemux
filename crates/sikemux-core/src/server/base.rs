@@ -590,6 +590,7 @@ pub(super) fn repo_above() -> RepoAbove {
                     host_key,
                     duration_ms: input.duration_ms,
                     output_excerpt: input.output_excerpt,
+                    ..board::verifier::NewReceipt::default()
                 },
             );
         },
@@ -886,6 +887,7 @@ fn record_process_verification_receipt(
                 host_key,
                 duration_ms,
                 output_excerpt: excerpt,
+                ..board::verifier::NewReceipt::default()
             },
         );
     });
