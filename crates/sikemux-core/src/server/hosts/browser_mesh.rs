@@ -138,6 +138,38 @@ pub(crate) fn active(core: &Core) -> Option<BrowserHome> {
     })
 }
 
+/// Read-only Browser Mesh summary for `sikemux host doctor` and post-install smoke checks.
+pub(crate) fn status_json(core: &Core) -> Value {
+    let links = core.remote().links();
+    let linked_hosts = links.len();
+    let connected_hosts = links
+        .iter()
+        .filter(|link| core.hosts().is_connected(&link.id))
+        .count();
+    match active(core) {
+        Some(BrowserHome::Local) => json!({
+            "available": true,
+            "mode": "local",
+            "linkedHosts": linked_hosts,
+            "connectedHosts": connected_hosts,
+        }),
+        Some(BrowserHome::Remote { host_name, os, .. }) => json!({
+            "available": true,
+            "mode": "remote",
+            "hostName": host_name,
+            "os": os,
+            "linkedHosts": linked_hosts,
+            "connectedHosts": connected_hosts,
+        }),
+        None => json!({
+            "available": false,
+            "mode": "none",
+            "linkedHosts": linked_hosts,
+            "connectedHosts": connected_hosts,
+        }),
+    }
+}
+
 /// Scopes a remote worker's agent id for Browser Home tab ownership without colliding across hosts.
 pub(crate) fn remote_browser_agent_id(from_host: &str, agent_id: &str) -> String {
     let host_tag = from_host.get(..12).unwrap_or(from_host);

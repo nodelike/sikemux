@@ -40,6 +40,10 @@ pub fn red(text: &str) -> String {
     paint("31", text)
 }
 
+pub fn yellow(text: &str) -> String {
+    paint("33", text)
+}
+
 pub fn done(what: &str, detail: &str) {
     if detail.is_empty() {
         sikemux_hostkit::outln!("  {} {what}", accent("✓"));
