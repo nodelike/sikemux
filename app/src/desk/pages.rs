@@ -333,13 +333,18 @@ impl Workbench {
     /// Closes what the desk holding the keys shows, its page or its simulator, and says whether
     /// it had one to close; elsewhere, ⌘W closes the tab as it would anywhere else.
     pub fn close_shown_page(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        let file_desk = self.front_agent().and_then(|(tab, _, agent)| {
+        let item_desk = self.front_agent().and_then(|(tab, _, agent)| {
             let desk = self.desk_of(&tab, &agent)?;
-            let keys_in_file = matches!(self.desks.read(cx).front.get(&agent),
-                Some(DeskItem::File(path)) if self.editors.read(cx).has_keys(path, window, cx));
-            (keys_in_file || self.panes.focused.as_deref() == Some(desk.as_str())).then_some(agent)
+            let keys_in_item = match self.desks.read(cx).front.get(&agent) {
+                Some(DeskItem::File(path)) => self.editors.read(cx).has_keys(path, window, cx),
+                Some(DeskItem::Terminal { place, session, .. }) => {
+                    crate::terminal::focused(self) == Some(self.terminals.key(place, *session))
+                }
+                _ => false,
+            };
+            (keys_in_item || self.panes.focused.as_deref() == Some(desk.as_str())).then_some(agent)
         });
-        if let Some(agent) = file_desk {
+        if let Some(agent) = item_desk {
             if let Some(item) = self.desks.read(cx).front.get(&agent).cloned() {
                 self.close_desk_item(&agent, item, cx);
                 return true;

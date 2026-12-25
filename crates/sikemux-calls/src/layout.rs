@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use sikemux_corekit::cli::protocol::CliOpenTarget;
 use sikemux_view::layout::At;
 use sikemux_view::layout::PaneKind;
+use sikemux_wire::protocol::SessionId;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -100,6 +101,19 @@ pub struct MovePane {
 pub struct DeskModParams {
     pub agent: String,
     pub id: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenDeskTerminalParams {
+    pub agent: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeskTerminalParams {
+    pub agent: String,
+    pub session: SessionId,
 }
 
 #[derive(Deserialize, Serialize)]

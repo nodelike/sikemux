@@ -3,11 +3,14 @@
 //! opens on a prompt instead of waiting on the person's rc files. At most one
 //! runs, and one nobody takes is stopped after a while.
 
+use crate::server::chat_state::ChatParts;
 use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
 use crate::server::serving::ServeCore;
+use crate::server::workspace_state::WorkspaceParts;
 use crate::server::ServerCore;
 pub use sikemux_calls::spare::{NewTerminal, RunCommandParams, SshParams};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use sikemux_process::clock::epoch_ms;
@@ -446,6 +449,154 @@ pub(crate) async fn strip_shell(core: &Arc<Core>, at: At) -> CoreResult<SessionI
     } else {
         project_shell(core, &at.project).await
     }
+}
+
+fn existing_dir(path: PathBuf) -> Option<PathBuf> {
+    path.is_dir().then_some(path)
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!(
+        (
+            sikemux_process::files::real_path(a),
+            sikemux_process::files::real_path(b),
+        ),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+fn agent_checkout_dir(
+    core: &Core,
+    agent_id: &str,
+    ws_agent: Option<&sikemux_view::workspace::WorkspaceAgent>,
+) -> Option<PathBuf> {
+    if let Some(path) = ws_agent
+        .and_then(|agent| agent.worktree.as_ref())
+        .map(|wt| wt.path.clone())
+        .and_then(existing_dir)
+    {
+        return Some(path);
+    }
+    if let Some(path) = core
+        .hosts()
+        .team
+        .tree(agent_id)
+        .map(|tree| tree.path)
+        .and_then(existing_dir)
+    {
+        return Some(path);
+    }
+    if let Some(path) = core
+        .chats()
+        .get(agent_id)
+        .map(|chat| chat.current_launch().cwd)
+        .and_then(existing_dir)
+    {
+        return Some(path);
+    }
+    if let Some(path) = core
+        .chats()
+        .resting
+        .locked()
+        .iter()
+        .find(|resting| resting.agent_id == agent_id)
+        .and_then(|resting| resting.launch.as_ref())
+        .map(|launch| launch.cwd.clone())
+        .and_then(existing_dir)
+    {
+        return Some(path);
+    }
+    if let Some(path) = core
+        .all_sessions()
+        .into_iter()
+        .find(|session| {
+            !session.is_task()
+                && session
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.agent_id() == agent_id)
+        })
+        .and_then(|session| session.cwd())
+        .and_then(existing_dir)
+    {
+        return Some(path);
+    }
+    ws_agent
+        .map(|agent| agent.cwd.clone())
+        .and_then(existing_dir)
+}
+
+/// A shell in `agent_id`'s checkout or worktree folder for its desk. Reuses the project's
+/// warm spare shell only when the agent runs in the project's main folder.
+pub(crate) async fn agent_desk_shell(core: &Arc<Core>, agent_id: &str) -> CoreResult<SessionId> {
+    let ws_agent = core.workspaces().agent(agent_id);
+    let checkout = agent_checkout_dir(core, agent_id, ws_agent.as_ref());
+    let project = ws_agent
+        .as_ref()
+        .and_then(|agent| {
+            project_folder(core, &agent.project)
+                .map(|(path, name)| (agent.project.clone(), path, name))
+        })
+        .or_else(|| {
+            let tree = core.hosts().team.tree(agent_id)?;
+            core.workspace_view()
+                .projects
+                .into_iter()
+                .find(|project| same_dir(&project.path, &tree.repo))
+                .map(|project| {
+                    (
+                        project.id,
+                        project.path.to_string_lossy().into_owned(),
+                        project.name,
+                    )
+                })
+        });
+
+    if let Some((project_id, project_path, project_name)) = project {
+        let cwd = checkout.unwrap_or_else(|| PathBuf::from(&project_path));
+        if same_dir(&cwd, Path::new(&project_path)) {
+            if let Some(id) = take(core, &project_id) {
+                return Ok(id);
+            }
+        }
+        let window_id = super::layout::window_id();
+        let pane_id = super::layout::view_id();
+        let context = in_project(
+            &project_id,
+            project_path,
+            project_name,
+            (&window_id, &pane_id),
+        );
+        return terminal(
+            core,
+            opening_size(core),
+            Some(cwd.to_string_lossy().into_owned()),
+            context,
+            None,
+        )
+        .await;
+    }
+
+    if let Some(cwd) = checkout {
+        let name = cwd
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let context = at_home(format!("desk:{agent_id}"), name);
+        return terminal(
+            core,
+            opening_size(core),
+            Some(cwd.to_string_lossy().into_owned()),
+            context,
+            None,
+        )
+        .await;
+    }
+
+    Err("that agent is not on this host".into())
 }
 
 /// A shell in the home folder for the strip `at` names, running `startup`, which sets `host` up

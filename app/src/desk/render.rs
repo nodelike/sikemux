@@ -168,7 +168,10 @@ pub fn pane(
 ) -> AnyElement {
     if let crate::hosts::Place::Account(host) = drawn.place {
         let desks = bench.desks.read(cx);
-        if desks.mods_on(agent).next().is_none() && !desks.has_tabs(agent) {
+        if desks.mods_on(agent).next().is_none()
+            && desks.terminals_on(agent).next().is_none()
+            && !desks.has_tabs(agent)
+        {
             return elsewhere(bench, host, cx);
         }
     }
@@ -520,13 +523,20 @@ fn head(
                 );
                 (crate::files::file_glyph(&name, cx), name)
             }
-            DeskItem::Terminal { session, title } => {
-                let id = session.to_string();
+            DeskItem::Terminal {
+                place,
+                session,
+                title,
+            } => {
                 let (icon, tint) =
-                    crate::tabs::view_mark(bench, PaneKind::Terminal, &id, Tokens::get(cx));
-                let shell = (bench.desks.read(cx).shells.contains(session))
-                    .then(|| bench.session(&id))
-                    .flatten();
+                    crate::tabs::terminal_mark(bench, place, *session, Tokens::get(cx));
+                let shell = (bench
+                    .desks
+                    .read(cx)
+                    .shells
+                    .contains(&(place.clone(), *session)))
+                .then(|| bench.session_at(place, *session))
+                .flatten();
                 (
                     ui::picture(icon, 13., tint),
                     shell.map_or_else(|| title.clone(), crate::terminal::name_of),
@@ -730,7 +740,8 @@ fn add_menu(agent: &str, cx: &Context<Workbench>) -> impl IntoElement {
             };
             let here = workbench.read(cx).place() == crate::hosts::Place::This;
             let mods = mods_for(workbench.read(cx));
-            let openings = Opening::all().filter(|opening| here || *opening == Opening::Browser);
+            let openings = Opening::all()
+                .filter(|opening| here || matches!(opening, Opening::Browser | Opening::Terminal));
             let popup = openings.fold(popup, |popup, opening| {
                 let (bench, agent) = (bench.clone(), agent.clone());
                 popup.item(
@@ -989,10 +1000,10 @@ fn pages_desk(
                 window,
                 cx,
             ),
-            DeskItem::Terminal { session, .. } => crate::terminal::pane_for_desk(
+            DeskItem::Terminal { place, session, .. } => crate::terminal::pane_for_desk(
                 bench,
                 &cx.entity(),
-                &crate::hosts::Place::This,
+                &place,
                 &session.to_string(),
                 cx,
             ),

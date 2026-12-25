@@ -888,11 +888,11 @@ impl Workbench {
                     return;
                 };
                 let changed = keep(&mut self.feeds.at_mut(&place).runs, runs);
-                let first = place == self.place() && !self.desks.read(cx).runs_read;
+                let first = !self.desks.read(cx).runs_read_at.contains(&place);
                 if !changed && !first {
                     return;
                 }
-                self.place_agent_runs(cx);
+                self.place_agent_runs(&place, cx);
                 if changed {
                     self.show_started_runs();
                 }

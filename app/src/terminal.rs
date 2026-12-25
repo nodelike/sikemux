@@ -2315,6 +2315,13 @@ impl Workbench {
             .find(|session| session.id.to_string() == id)
     }
 
+    pub fn session_at(&self, place: &Place, id: SessionId) -> Option<&SessionInfo> {
+        self.view_at(place)?
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+    }
+
     /// Terminals started outside every project, which the core numbers.
     pub fn loose_terminals(&self) -> Vec<&SessionInfo> {
         self.shown().map_or(Vec::new(), |view| {

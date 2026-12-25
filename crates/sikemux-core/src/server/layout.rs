@@ -9,10 +9,11 @@ use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeCore;
 use crate::server::workspace::AddProjectParamsExt;
-use crate::server::workspace_state::WorkspaceParts;
+use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
 pub use sikemux_calls::layout::{
-    ActivateProjectParams, DeskModParams, HostParams, MovePane, OpenPaths, PaneParams, PathOpened,
-    ResizeSplit, SeparatePane, TabParams, TabsParams,
+    ActivateProjectParams, DeskModParams, DeskTerminalParams, HostParams, MovePane,
+    OpenDeskTerminalParams, OpenPaths, PaneParams, PathOpened, ResizeSplit, SeparatePane,
+    TabParams, TabsParams,
 };
 pub use sikemux_calls::layout::{Side, SplitPane};
 use sikemux_view::layout::At;
@@ -358,7 +359,25 @@ pub(crate) fn view(
         front.lay_over(&mut layout);
     }
     let remote_workers = remote_worker_projects(core, workspace);
-    on_linked_host(core, fitted(layout, workspace, sessions, &remote_workers))
+    let desk_agents = desk_terminal_agents(core);
+    on_linked_host(
+        core,
+        fitted(layout, workspace, sessions, &remote_workers, &desk_agents),
+    )
+}
+
+fn desk_terminal_agents(core: &Core) -> HashSet<String> {
+    let mut open = core.open_agents();
+    for tree in core.hosts().team.trees() {
+        open.insert(tree.agent_id);
+    }
+    open
+}
+
+fn agent_on_host(core: &Core, agent_id: &str) -> bool {
+    core.workspaces().agent(agent_id).is_some()
+        || core.open_agents().contains(agent_id)
+        || core.hosts().team.tree(agent_id).is_some()
 }
 
 fn remote_worker_projects(core: &Core, workspace: &Workspace) -> HashMap<String, String> {
@@ -394,12 +413,14 @@ fn fitted(
     workspace: &Workspace,
     sessions: &[SessionInfo],
     remote_workers: &HashMap<String, String>,
+    desk_agents: &HashSet<String>,
 ) -> Layout {
     let agents: HashMap<&str, &str> = workspace
         .agents
         .iter()
         .map(|agent| (agent.id.as_str(), agent.project.as_str()))
         .collect();
+    let live_sessions: HashSet<SessionId> = sessions.iter().map(|session| session.id).collect();
     let terminals: HashSet<String> = sessions
         .iter()
         .map(|session| session.id.to_string())
@@ -423,6 +444,16 @@ fn fitted(
     layout.mods.retain(|agent, mods| {
         (agents.contains_key(agent.as_str()) || remote_workers.contains_key(agent.as_str()))
             && !mods.is_empty()
+    });
+    layout.desk_terminals.retain(|agent, ids| {
+        if !agents.contains_key(agent.as_str())
+            && !remote_workers.contains_key(agent.as_str())
+            && !desk_agents.contains(agent.as_str())
+        {
+            return false;
+        }
+        ids.retain(|id| live_sessions.contains(id));
+        !ids.is_empty()
     });
     layout
         .projects
@@ -692,24 +723,88 @@ fn targets_in(pane: &Pane, kind: PaneKind, found: &mut Vec<String>) {
 }
 
 fn terminal_shown(layout: &Layout, target: &str) -> bool {
-    layout
+    let in_tabs = layout
         .projects
         .values()
         .chain(std::iter::once(&layout.terminals))
         .flat_map(|strip| &strip.tabs)
-        .any(|tab| holds(&tab.pane, PaneKind::Terminal, target))
+        .any(|tab| holds(&tab.pane, PaneKind::Terminal, target));
+    if in_tabs {
+        return true;
+    }
+    target.parse::<SessionId>().ok().is_some_and(|id| {
+        layout
+            .desk_terminals
+            .values()
+            .any(|sessions| sessions.contains(&id))
+    })
 }
 
 /// Ends the shells of terminals whose last view closed. A process's output and an agent's
 /// terminal keep running without a view.
 fn stop_shells(core: &Arc<Core>, terminals: &[String]) {
-    for id in terminals.iter().filter_map(|target| target.parse().ok()) {
-        let plain = core
-            .session(id)
-            .is_some_and(|session| !session.is_task() && session.agent.is_none());
-        if plain {
-            super::spare::stop(core, id);
+    let ids: Vec<SessionId> = terminals
+        .iter()
+        .filter_map(|target| target.parse().ok())
+        .collect();
+    stop_plain_shells(core, &ids);
+}
+
+fn stop_plain_shells(core: &Core, ids: &[SessionId]) {
+    let targets: Vec<_> = ids
+        .iter()
+        .filter_map(|&id| {
+            let session = core.session(id)?;
+            (!session.is_task() && session.agent.is_none()).then_some(id)
+        })
+        .filter_map(|id| core.take_session_for_kill(id))
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    if let (Some(killing), Ok(runtime)) = (core.arc(), tokio::runtime::Handle::try_current()) {
+        runtime.spawn_blocking(move || {
+            for target in targets {
+                super::session::kill(&killing, &target);
+            }
+        });
+    } else {
+        for target in targets {
+            super::session::kill(core, &target);
         }
+    }
+}
+
+/// Drops desk state for closed agents and stops any plain desk shells not shown elsewhere.
+pub(crate) fn agents_gone(core: &Core, gone: &[&String]) {
+    if gone.is_empty() {
+        return;
+    }
+    let gone_set: HashSet<&str> = gone.iter().map(|id| id.as_str()).collect();
+    let (changed, orphaned) = {
+        let mut kept = core.layouts().layout.locked();
+        let mut changed = false;
+        let mut orphaned = Vec::new();
+        for id in &gone_set {
+            if kept.mods.remove(*id).is_some() {
+                changed = true;
+            }
+            if let Some(sessions) = kept.desk_terminals.remove(*id) {
+                changed = true;
+                orphaned.extend(sessions);
+            }
+        }
+        if changed {
+            orphaned.retain(|session| !terminal_shown(&kept, &session.to_string()));
+            core.layouts().kept.save_soon(&*kept);
+        }
+        (changed, orphaned)
+    };
+    if !orphaned.is_empty() {
+        stop_plain_shells(core, &orphaned);
+    }
+    if changed {
+        notify_changed(core);
     }
 }
 
@@ -803,9 +898,16 @@ fn edit_silent<T>(core: &Core, change: impl FnOnce(&mut Layout) -> CoreResult<T>
         let mut kept = core.layouts().layout.locked();
         let mut fronts = core.layouts().fronts.locked();
         let remote_workers = remote_worker_projects(core, &workspace);
+        let desk_agents = desk_terminal_agents(core);
         let shared = on_linked_host(
             core,
-            fitted(kept.clone(), &workspace, &sessions, &remote_workers),
+            fitted(
+                kept.clone(),
+                &workspace,
+                &sessions,
+                &remote_workers,
+                &desk_agents,
+            ),
         );
         let mut layout = shared.clone();
         if let Some(front) = device.as_ref().and_then(|device| fronts.get(device)) {
@@ -937,6 +1039,58 @@ pub(crate) fn close_desk_mod(core: &Core, params: DeskModParams) -> CoreResult<(
         layout.mods.retain(|_, mods| !mods.is_empty());
         Ok(())
     })
+}
+
+/// Starts a shell in the agent's checkout/worktree folder and records it on the agent's desk
+/// so clients re-attach it across app restarts.
+pub(crate) async fn open_desk_terminal(
+    core: &Arc<Core>,
+    params: OpenDeskTerminalParams,
+) -> CoreResult<SessionId> {
+    if !agent_on_host(core, &params.agent) {
+        return Err("that agent is not on this host".into());
+    }
+    let id = super::spare::agent_desk_shell(core, &params.agent).await?;
+    let recorded = edit(core, |layout| {
+        let sessions = layout
+            .desk_terminals
+            .entry(params.agent.clone())
+            .or_default();
+        if !sessions.contains(&id) {
+            sessions.push(id);
+        }
+        Ok(())
+    });
+    if let Err(err) = recorded {
+        super::spare::stop(core, id);
+        return Err(err);
+    }
+    Ok(id)
+}
+
+/// Removes a terminal from an agent's desk and stops its plain shell if no other view shows it.
+pub(crate) fn close_desk_terminal(core: &Arc<Core>, params: DeskTerminalParams) -> CoreResult<()> {
+    let (changed, stop) = edit_silent(core, |layout| {
+        let mut removed = false;
+        if let Some(sessions) = layout.desk_terminals.get_mut(&params.agent) {
+            let before = sessions.len();
+            sessions.retain(|&id| id != params.session);
+            removed = sessions.len() != before;
+        }
+        layout
+            .desk_terminals
+            .retain(|_, sessions| !sessions.is_empty());
+        let stop = (removed && !terminal_shown(layout, &params.session.to_string()))
+            .then_some(params.session);
+        Ok((removed, stop))
+    })?;
+    if let Some(id) = stop {
+        stop_plain_shells(core, &[id]);
+    }
+    if changed {
+        notify_changed(core);
+    }
+    Ok(())
 }
 
 fn strip_at<'a>(

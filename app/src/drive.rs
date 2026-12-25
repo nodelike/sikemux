@@ -446,7 +446,7 @@ impl Workbench {
             .collect();
         let item = |item: &DeskItem| match item {
             DeskItem::File(path) => json!({ "file": path }),
-            DeskItem::Terminal { session, title } => {
+            DeskItem::Terminal { session, title, .. } => {
                 json!({ "terminal": title, "session": session })
             }
             DeskItem::Mod(id) => json!({ "mod": id }),

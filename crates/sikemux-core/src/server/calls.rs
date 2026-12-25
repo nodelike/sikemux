@@ -398,6 +398,8 @@ calls! { core, client, method, params;
     "movePane" = MovePane: Full, counted => super::layout::move_pane(&core, params)?,
     "openDeskMod" = OpenDeskMod: Full, counted => super::layout::open_desk_mod(&core, params)?,
     "closeDeskMod" = CloseDeskMod: Full => super::layout::close_desk_mod(&core, params)?,
+    "openDeskTerminal" = OpenDeskTerminal: Full, counted => super::layout::open_desk_terminal(&core, params).await?,
+    "closeDeskTerminal" = CloseDeskTerminal: Full => super::layout::close_desk_terminal(&core, params)?,
     "resizeSplit" = ResizeSplit: Full => super::layout::resize_split(&core, params)?,
     "account": Watch => answer(core.account().shown()),
     "remoteImage" = RemoteImage: Watch => super::remote_image::fetch(core.remote_images(), params).await?,

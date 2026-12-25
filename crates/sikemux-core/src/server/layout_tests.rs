@@ -280,3 +280,264 @@ fn saved_swarm_and_devices_tabs_are_dropped_now_that_they_open_without_tabs() {
         }
     ));
 }
+
+#[tokio::test]
+async fn desk_terminal_opens_in_agent_worktree_and_falls_back_to_project_dir() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let project_dir = dir.path().join("sikemux");
+    let worktree_dir = dir.path().join("sikemux-wt");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    std::fs::create_dir_all(&worktree_dir).expect("worktree dir");
+
+    let core = Core::new(BuildIdentity::default(), Some(dir.path())).expect("core");
+    let project = crate::server::workspace::add_project(
+        &core,
+        crate::server::workspace::AddProjectParams::at(project_dir.clone()),
+    )
+    .await
+    .expect("project");
+
+    let mut wt_agent = new_agent(
+        "agent-wt".to_owned(),
+        "claude".to_owned(),
+        project.id.clone(),
+        project_dir.clone(),
+        PermissionMode::WorkspaceWrite,
+    );
+    wt_agent.worktree = Some(sikemux_view::workspace::AgentWorktree {
+        repo: project_dir.clone(),
+        path: worktree_dir.clone(),
+        branch: "feat/wt".to_owned(),
+        base: Some("main".to_owned()),
+        start_sha: "abc1234".to_owned(),
+        name: "wt".to_owned(),
+        first_port: None,
+    });
+    core.workspaces().put_agent(wt_agent).expect("wt agent");
+
+    let main_agent = new_agent(
+        "agent-main".to_owned(),
+        "claude".to_owned(),
+        project.id.clone(),
+        project_dir.clone(),
+        PermissionMode::WorkspaceWrite,
+    );
+    core.workspaces().put_agent(main_agent).expect("main agent");
+
+    let wt_session = open_desk_terminal(
+        &core,
+        OpenDeskTerminalParams {
+            agent: "agent-wt".to_owned(),
+        },
+    )
+    .await
+    .expect("open wt desk terminal");
+    let main_session = open_desk_terminal(
+        &core,
+        OpenDeskTerminalParams {
+            agent: "agent-main".to_owned(),
+        },
+    )
+    .await
+    .expect("open main desk terminal");
+
+    let wt_cwd = core
+        .session(wt_session)
+        .expect("wt session")
+        .info()
+        .folder
+        .expect("wt process folder");
+    let main_cwd = core
+        .session(main_session)
+        .expect("main session")
+        .info()
+        .folder
+        .expect("main process folder");
+
+    assert_eq!(
+        sikemux_process::files::real_path(&wt_cwd).unwrap(),
+        sikemux_process::files::real_path(&worktree_dir).unwrap(),
+        "worktree agent desk terminal must open in its worktree directory"
+    );
+    assert_eq!(
+        sikemux_process::files::real_path(&main_cwd).unwrap(),
+        sikemux_process::files::real_path(&project_dir).unwrap(),
+        "non-worktree agent desk terminal must fall back to the project directory"
+    );
+
+    let after = view(&core, &core.workspace_view(), &core.session_infos(), None);
+    assert_eq!(
+        after.desk_terminals.get("agent-wt"),
+        Some(&vec![wt_session])
+    );
+    assert_eq!(
+        after.desk_terminals.get("agent-main"),
+        Some(&vec![main_session])
+    );
+
+    stop_plain_shells(&core, &[wt_session, main_session]);
+}
+
+#[tokio::test]
+async fn desk_terminal_opens_for_remote_worker_tree_and_persists_across_reload() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo_dir = dir.path().join("repo");
+    let worker_dir = dir.path().join("worker-checkout");
+    std::fs::create_dir_all(&repo_dir).expect("repo dir");
+    std::fs::create_dir_all(&worker_dir).expect("worker dir");
+
+    let core = Core::new(BuildIdentity::default(), Some(dir.path())).expect("core");
+    core.hosts()
+        .team
+        .add_tree(crate::server::hosts::team::Tree {
+            agent_id: "agent-remote-worker".to_owned(),
+            repo: repo_dir,
+            path: worker_dir.clone(),
+            branch: "worker/remote".to_owned(),
+            base: "abc1234".to_owned(),
+            lead_changes: None,
+            sent: None,
+            workspace_sync: false,
+            zero_commit_git: false,
+            base_manifest: None,
+        });
+
+    let session = open_desk_terminal(
+        &core,
+        OpenDeskTerminalParams {
+            agent: "agent-remote-worker".to_owned(),
+        },
+    )
+    .await
+    .expect("open remote worker desk terminal");
+
+    let worker_cwd = core
+        .session(session)
+        .expect("worker session")
+        .info()
+        .folder
+        .expect("worker process folder");
+    assert_eq!(
+        sikemux_process::files::real_path(&worker_cwd).unwrap(),
+        sikemux_process::files::real_path(&worker_dir).unwrap(),
+        "remote worker desk terminal must open in its tree checkout"
+    );
+
+    let shown = view(&core, &core.workspace_view(), &core.session_infos(), None);
+    assert_eq!(
+        shown.desk_terminals.get("agent-remote-worker"),
+        Some(&vec![session]),
+        "layout view must retain desk terminals for remote workers on this host"
+    );
+
+    // Simulate app/core reload reading persisted layout.json from disk.
+    core.layouts().kept.flush();
+    let reloaded = Layouts::new(Some(dir.path()));
+    let reloaded_layout = reloaded.layout.locked().clone();
+    assert_eq!(
+        reloaded_layout.desk_terminals.get("agent-remote-worker"),
+        Some(&vec![session]),
+        "persisted desk_terminals must survive reload"
+    );
+
+    // Dead sessions are pruned when fitting layout against live sessions.
+    let desk_agents = desk_terminal_agents(&core);
+    let live_none = fitted(
+        reloaded_layout,
+        &core.workspace_view(),
+        &[],
+        &HashMap::new(),
+        &desk_agents,
+    );
+    assert!(
+        live_none.desk_terminals.is_empty(),
+        "dead desk terminal sessions must be pruned on view"
+    );
+
+    stop_plain_shells(&core, &[session]);
+}
+
+#[tokio::test]
+async fn closing_desk_terminal_or_agent_stops_plain_shell_without_killing_regular_tab() {
+    let (_dir, core, project_id, agent_id, _tab_id) = core_with_empty_chat().await;
+
+    let solo = open_desk_terminal(
+        &core,
+        OpenDeskTerminalParams {
+            agent: agent_id.clone(),
+        },
+    )
+    .await
+    .expect("open solo desk terminal");
+    let shared = open_desk_terminal(
+        &core,
+        OpenDeskTerminalParams {
+            agent: agent_id.clone(),
+        },
+    )
+    .await
+    .expect("open shared desk terminal");
+    open_tab(
+        &core,
+        OpenTab::new(
+            At::project(&project_id),
+            PaneKind::Terminal,
+            shared.to_string(),
+        ),
+    )
+    .expect("open shared session in regular tab");
+
+    close_desk_terminal(
+        &core,
+        DeskTerminalParams {
+            agent: agent_id.clone(),
+            session: solo,
+        },
+    )
+    .expect("close solo desk terminal");
+    assert!(
+        core.session_infos().iter().all(|s| s.id != solo),
+        "closing a solo desk terminal must stop its plain shell"
+    );
+
+    close_desk_terminal(
+        &core,
+        DeskTerminalParams {
+            agent: agent_id.clone(),
+            session: shared,
+        },
+    )
+    .expect("close shared desk terminal");
+    assert!(
+        core.session_infos().iter().any(|s| s.id == shared),
+        "closing a desk terminal that is also open in a regular tab must not kill the shell"
+    );
+
+    let orphan = open_desk_terminal(
+        &core,
+        OpenDeskTerminalParams {
+            agent: agent_id.clone(),
+        },
+    )
+    .await
+    .expect("open orphan desk terminal");
+    crate::server::workspace::close_agents(
+        &core,
+        sikemux_calls::workspace::CloseAgentsParams {
+            agent_ids: vec![agent_id.clone()],
+        },
+    )
+    .expect("close agent");
+
+    assert!(
+        core.session_infos().iter().all(|s| s.id != orphan),
+        "closing an agent must stop its orphaned desk shell"
+    );
+    let after = view(&core, &core.workspace_view(), &core.session_infos(), None);
+    assert!(
+        !after.desk_terminals.contains_key(&agent_id),
+        "closing an agent must remove its desk_terminals entry"
+    );
+
+    stop_plain_shells(&core, &[shared]);
+}

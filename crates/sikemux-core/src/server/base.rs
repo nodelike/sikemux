@@ -260,6 +260,7 @@ pub(crate) fn agents_gone(core: &Core, gone: &[&String]) {
         session.mark_killed();
         core.remove_session(session);
     }
+    super::layout::agents_gone(core, gone);
     hosts::route::closed(core, gone);
     pins::agents_closed(core, gone);
     if !sessions.is_empty() {
