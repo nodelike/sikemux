@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::usage::{peak_resident_mb, thread_cpu_ms};
+use common::{abba_interleave, Digest};
 use gpui::{
     point, px, size, AnyWindowHandle, AppContext, Entity, HeadlessAppContext, Modifiers,
     PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase,
@@ -351,6 +352,23 @@ impl Folded {
         self.flushes.push(self.fold.flush());
     }
 
+    /// Deterministic FNV-1a digest of the folded rows and streamed flushes so
+    /// perf runs can verify output parity across builds.
+    fn digest(&self) -> u64 {
+        let mut digest = Digest::new();
+        digest.usize(self.rows.len());
+        for row in &self.rows {
+            digest.str(&row.id);
+            digest.usize(row.parts.len());
+        }
+        digest.usize(self.flushes.len());
+        for flush in &self.flushes {
+            digest.usize(flush.len());
+        }
+        digest.usize(self.chars);
+        digest.finish()
+    }
+
     /// The view a client opens on: the rows from `start`, with earlier ones paged in.
     #[expect(clippy::expect_used, reason = "a ChatView always serializes")]
     fn view(&self, start: usize) -> Value {
@@ -650,13 +668,32 @@ fn main() -> anyhow::Result<()> {
     let view = layout()?;
     let made = Instant::now();
     let folded = Folded::new();
+    let digest = folded.digest();
     println!(
-        "Folded {} rows and an answer of {} characters in {} flushes, in {:.1}s",
+        "Folded {} rows and an answer of {} characters in {} flushes, in {:.1}s (digest {:016x})",
         folded.rows.len(),
         folded.chars,
         folded.flushes.len(),
-        made.elapsed().as_secs_f64()
+        made.elapsed().as_secs_f64(),
+        digest,
     );
+    if let Some(pairs) = std::env::var("CHAT_BENCH_ABBA_PAIRS")
+        .ok()
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .filter(|&pairs| pairs > 0)
+    {
+        let summary = abba_interleave(pairs, || Folded::new().digest(), || Folded::new().digest());
+        assert!(
+            summary.parity && summary.digest_a == digest,
+            "ABBA output-digest mismatch: {:016x} vs {:016x}",
+            summary.digest_a,
+            summary.digest_b,
+        );
+        println!(
+            "ABBA fold parity ({} pairs): A p50 {:.1} ms, B p50 {:.1} ms, digest {:016x}",
+            summary.pairs, summary.a_p50_ms, summary.b_p50_ms, summary.digest_a,
+        );
+    }
     let mut cx = HeadlessAppContext::with_platform(
         gpui_platform::bench_text_system(),
         Arc::new(icons::Icons),

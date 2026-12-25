@@ -1902,16 +1902,15 @@ async fn sakon_work_false_finish_wakes_idle_chief_despite_working_siblings_and_o
             .unwrap()
             .unwrap();
         if let Ok(ServerMessage::Response {
-            response:
-                Response::ChatAttached {
-                    attachment: ChatAttachment::Live { view, .. },
-                },
+            response: Response::ChatAttached { attachment },
             ..
         }) = serde_json::from_slice(&frame.payload)
         {
-            let view: ChatView = serde_json::from_value(view).unwrap();
-            rows = view.rows;
-            break;
+            if let ChatAttachment::Live { view, .. } = *attachment {
+                let view: ChatView = serde_json::from_value(view).unwrap();
+                rows = view.rows;
+                break;
+            }
         }
     }
     let letter_pos = rows
@@ -2701,15 +2700,14 @@ async fn waiting_background_triggers_do_not_hijack_or_steer_into_person_prompt()
             .unwrap()
             .unwrap();
         if let Ok(ServerMessage::Response {
-            response:
-                Response::ChatAttached {
-                    attachment: ChatAttachment::Live { view, .. },
-                },
+            response: Response::ChatAttached { attachment },
             ..
         }) = serde_json::from_slice(&frame.payload)
         {
-            let view: ChatView = serde_json::from_value(view).unwrap();
-            feed_mail = view.head.mail;
+            if let ChatAttachment::Live { view, .. } = *attachment {
+                let view: ChatView = serde_json::from_value(view).unwrap();
+                feed_mail = view.head.mail;
+            }
         }
     }
     assert_eq!(

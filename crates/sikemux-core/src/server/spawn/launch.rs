@@ -316,7 +316,9 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         chat.feed.set_title(&title);
         super::super::workspace::retitle(core, &plan.agent_id, Some(title), false);
     }
-    core.changed(What::Event(&Event::ChatBegun { chat: chat.info() }));
+    core.changed(What::Event(&Event::ChatBegun {
+        chat: Box::new(chat.info()),
+    }));
     core.changed(What::View);
     let answer = json!({
         "agentId": plan.agent_id,
@@ -593,7 +595,9 @@ pub(super) fn start(
         launching::put_back(core, was);
     }
     super::super::workspace::retitle(core, &agent_id, Some(task), false);
-    core.changed(What::Event(&Event::ChatBegun { chat: chat.info() }));
+    core.changed(What::Event(&Event::ChatBegun {
+        chat: Box::new(chat.info()),
+    }));
     core.changed(What::View);
     let lead_name = core
         .names()

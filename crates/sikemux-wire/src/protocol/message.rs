@@ -204,7 +204,7 @@ pub enum ServerMessage {
         protocol: String,
         version: u32,
         pid: u32,
-        build: BuildIdentity,
+        build: Box<BuildIdentity>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         compress: Option<String>,
     },
@@ -242,24 +242,59 @@ pub enum ServerMessage {
     rename_all_fields = "camelCase"
 )]
 pub enum Response {
-    Spawned { id: SessionId },
+    Spawned {
+        id: SessionId,
+    },
     Done,
-    TerminalText { text: String },
-    Found { result: FindResult },
-    Sessions { sessions: Vec<SessionInfo> },
-    ChatStarted { start: ChatStart },
-    ChatAttached { attachment: ChatAttachment },
-    ChatHistory { page: Value },
-    Chats { chats: Vec<ChatInfo> },
-    Steered { outcome: String },
-    ChatConfig { value: Value },
-    Remote { status: Box<RemoteStatus> },
-    ChatBegun { agent_id: String, start: ChatStart },
-    Host { host: Value },
-    BackdropImage { data_url: Option<String> },
-    Registration { registration: HostRegistration },
-    Attached { path: PathBuf },
-    Called { result: Value },
+    TerminalText {
+        text: String,
+    },
+    Found {
+        result: FindResult,
+    },
+    Sessions {
+        sessions: Vec<SessionInfo>,
+    },
+    ChatStarted {
+        start: Box<ChatStart>,
+    },
+    ChatAttached {
+        attachment: Box<ChatAttachment>,
+    },
+    ChatHistory {
+        page: Value,
+    },
+    Chats {
+        chats: Vec<ChatInfo>,
+    },
+    Steered {
+        outcome: String,
+    },
+    ChatConfig {
+        value: Value,
+    },
+    Remote {
+        status: Box<RemoteStatus>,
+    },
+    ChatBegun {
+        agent_id: String,
+        start: Box<ChatStart>,
+    },
+    Host {
+        host: Value,
+    },
+    BackdropImage {
+        data_url: Option<String>,
+    },
+    Registration {
+        registration: Box<HostRegistration>,
+    },
+    Attached {
+        path: PathBuf,
+    },
+    Called {
+        result: Value,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,3 +305,12 @@ pub struct HostRegistration {
     pub channel: BuildChannel,
     pub signature: String,
 }
+
+// Compile-time hot-path wire envelope pins: cold large payloads stay boxed.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Response>() <= 80);
+    assert!(std::mem::size_of::<ServerMessage>() <= 128);
+    assert!(std::mem::size_of::<Request>() <= 128);
+    assert!(std::mem::size_of::<ClientMessage>() <= 136);
+};

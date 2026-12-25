@@ -269,7 +269,7 @@ async fn handshake(
                     protocol: PROTOCOL.into(),
                     version: agreed,
                     pid,
-                    build: core.build().clone(),
+                    build: Box::new(core.build().clone()),
                     compress: compression.as_str().map(str::to_owned),
                 },
                 None => ServerMessage::HelloRejected {

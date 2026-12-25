@@ -230,7 +230,9 @@ async fn start(core: &Arc<Core>, project: &str) -> Result<(), String> {
                     core.boards().save(&mut state, &project);
                 }
             }
-            core.changed(What::Event(&Event::ChatBegun { chat: chat.info() }));
+            core.changed(What::Event(&Event::ChatBegun {
+                chat: Box::new(chat.info()),
+            }));
             core.changed(What::View);
             Ok((card, head, since, commits, recent_done))
         })

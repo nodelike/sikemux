@@ -309,7 +309,7 @@ async fn run(
                                     remote_on = Some(status.enabled);
                                     start_at_login(&home, remote_on);
                                 }
-                                let _ = updates.send(Update::Remote(Box::new(status)));
+                                let _ = updates.send(Update::Remote(status));
                             }
                             Some(ClientEvent::Event(Event::Chat { agent_id, seq, changes })) => {
                                 let changes = crate::chat::changes::read(changes);

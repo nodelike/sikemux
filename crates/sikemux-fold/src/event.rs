@@ -34,3 +34,8 @@ pub struct ChatEvent {
     pub kind: ChatEventKind,
     pub payload: Value,
 }
+
+const _: () = assert!(std::mem::size_of::<ChatEventKind>() <= 1);
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ChatEvent>() <= 80);

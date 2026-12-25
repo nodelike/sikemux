@@ -85,6 +85,9 @@ pub struct Processed {
     pub title: Option<String>,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Processed>() <= 48);
+
 pub struct Terminal {
     term: Term<Events>,
     events: Events,

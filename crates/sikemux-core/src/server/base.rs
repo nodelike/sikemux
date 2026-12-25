@@ -1078,7 +1078,7 @@ fn view_moved(core: &Core) {
 
 fn signal_of(event: &Event) -> Option<Signal> {
     match event {
-        Event::Attention { attention } => Some(Signal::Attention(Box::new(attention.clone()))),
+        Event::Attention { attention } => Some(Signal::Attention(attention.clone())),
         Event::AttentionCleared { id, agent_id } => Some(Signal::Cleared {
             id: id.clone(),
             agent_id: agent_id.clone(),

@@ -39,6 +39,12 @@ pub(crate) struct Stream {
     pub(crate) active: Option<Burst>,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Burst>() <= 40);
+    assert!(std::mem::size_of::<Stream>() <= 56);
+};
+
 impl Stream {
     pub(crate) fn push(&mut self, kind: &'static str, at: u64, until: u64, chars: u64) {
         let until = until.max(at);
