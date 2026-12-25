@@ -1,0 +1,24 @@
+# An Antigravity chat Google stopped until the person verifies the account, with a second account
+# signed in to carry on with.
+stage 1440 900
+window 1440 900
+prefer starAsked true
+replies antigravity-verify.json
+project storefront line-shop
+core setFaceStyle {"on":false,"pack":"glow","shape":"mixed","motion":false}
+settle 6
+# The app opens an empty chat of its own at start: close it.
+key cmd-w
+wait 1
+chat Vega antigravity gemini-4-neon-high
+title "Move checkout onto payment intents"
+antigravity-account Studio
+settle 4
+say "Move checkout and refunds onto the new payment intents API. Old receipts must still print."
+settle 15
+prefer themeId aura-noir
+settle 2
+snap antigravity-verify-dark
+prefer themeId aura-day
+settle 2
+snap antigravity-verify-light

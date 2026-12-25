@@ -24,6 +24,7 @@
 //!                               scene with a host step and none of these signs in first
 //!   signed-out                  signs Antigravity out; its sign-in in a terminal asks for a
 //!                               code: 4821 signs it in, 0000 ends well but leaves it signed out
+//!   antigravity-account "NAME"  signs in one more Antigravity account called NAME
 //!   slow S                      has Antigravity take S seconds to start from here on
 //!   claude-version V            has the stand-in Claude say it is release V, as an old one
 //!   tailnet [signed-out]        has Tailscale run beside the film's core, on the tailnet the

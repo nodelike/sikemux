@@ -28,7 +28,9 @@
 //! `when` words the prompt holds plays its `think`, `say`, `say_file` and `tool`
 //! steps, a tool step's `kind` being its ACP kind (`other`) and its `content`,
 //! when given, standing in for its `result`, and a `plan` step setting out its
-//! ACP plan entries.
+//! ACP plan entries. An `agy_error` step ends the turn the way Antigravity does
+//! when Google refuses it: the error goes in the conversation's own database
+//! under `HOME`, with the page in `verify_at` for the person to open.
 //!
 //! `FAKE_ACP_MODELS`, a JSON list of `{ "value", "name" }`, are the models it
 //! offers in place of `fast` and `slow`.
@@ -220,6 +222,12 @@ fn play(agent: &Agent, session_id: &str, text: &str, steps: &[Value]) -> &'stati
             );
             continue;
         }
+        if let Some(said) = step["agy_error"].as_str() {
+            if let Err(error) = record_agy_error(session_id, said, step["verify_at"].as_str()) {
+                eprintln!("could not record the Antigravity error: {error}");
+            }
+            break;
+        }
         let (kind, words) = match (step["think"].as_str(), step["say"].as_str()) {
             (Some(thought), _) => ("agent_thought_chunk", thought.to_owned()),
             (_, Some(words)) => ("agent_message_chunk", words.to_owned()),
@@ -242,6 +250,49 @@ fn play(agent: &Agent, session_id: &str, text: &str, steps: &[Value]) -> &'stati
     record(session_id, "user", text);
     record(session_id, "agent", &said);
     reason
+}
+
+/// One length-delimited protobuf field.
+fn proto_field(field: u64, bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for mut number in [field << 3 | 2, bytes.len() as u64] {
+        while number >= 0x80 {
+            out.push((number & 0x7f) as u8 | 0x80);
+            number >>= 7;
+        }
+        out.push(number as u8);
+    }
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Adds the error step agy leaves as the last of a turn Google refused.
+fn record_agy_error(
+    session_id: &str,
+    said: &str,
+    verify_at: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const ERROR_STEP: i64 = 17;
+    let mut detail = proto_field(9, said.as_bytes());
+    if let Some(url) = verify_at {
+        let info =
+            json!({ "reason": "VALIDATION_REQUIRED", "metadata": { "validation_url": url } });
+        detail.extend(proto_field(10, info.to_string().as_bytes()));
+    }
+    let payload = proto_field(24, &proto_field(3, &detail));
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    let folder = PathBuf::from(home).join(".gemini/antigravity-cli/conversations");
+    std::fs::create_dir_all(&folder)?;
+    let steps = rusqlite::Connection::open(folder.join(format!("{session_id}.db")))?;
+    steps.execute_batch(
+        "CREATE TABLE IF NOT EXISTS steps \
+         (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB)",
+    )?;
+    steps.execute(
+        "INSERT INTO steps (step_type, step_payload) VALUES (?1, ?2)",
+        rusqlite::params![ERROR_STEP, payload],
+    )?;
+    Ok(())
 }
 
 /// A file named beside `FAKE_ACP_SCRIPT`.
