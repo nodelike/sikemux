@@ -279,6 +279,8 @@ calls! { core, client, method, params;
     },
     "trustReport": NoDevice, any_program => answer(super::trust::report()?),
     "browserMeshStatus": NoDevice, any_program => answer(super::hosts::browser_mesh::status_json(&core)),
+    "headlessBrowserStatus": NoDevice, any_program => answer(core.headless_browser().status_json(&core)),
+    "headlessBrowserRestart": NoDevice, any_program => answer(core.headless_browser().restart(&core).await?),
     "updateStatus" = UpdateStatus: Watch, any_program => core.updates().status(),
     "updateCheck" = UpdateCheck: Owner => super::updates::check(&core).await?,
     "updateInstall" = UpdateInstall: Owner, counted => super::updates::install(&core, params)?,

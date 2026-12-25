@@ -17,7 +17,7 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 #[cfg(any(target_os = "linux", test))]
 use sikemux_corekit::host_update;
 #[cfg(target_os = "linux")]
@@ -145,6 +145,73 @@ impl HeadlessBrowser {
         #[cfg(not(target_os = "linux"))]
         {
             false
+        }
+    }
+
+    /// JSON diagnostics for `headlessBrowserStatus` RPC and `sikemux host browser status`.
+    pub(crate) fn status_json(&self, core: &Core) -> Value {
+        let mut status = local_status_json();
+        let registered = core.window().has_headless_browser();
+        let pid = self.tracked_pid();
+        let running = registered || pid.is_some();
+        if let Some(obj) = status.as_object_mut() {
+            obj.insert("coreRunning".into(), Value::Bool(true));
+            obj.insert("registered".into(), Value::Bool(registered));
+            obj.insert("running".into(), Value::Bool(running));
+            obj.insert("pid".into(), pid.map(Value::from).unwrap_or(Value::Null));
+        }
+        status
+    }
+
+    /// Stops any running `sikemux-browserd` child, clears stale routes, and starts a fresh
+    /// instance so `sikemux host browser restart` surfaces startup errors immediately.
+    pub(crate) async fn restart(&self, core: &Core) -> Result<Value, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = core;
+            return Err(
+                "standalone headless browser fallback is only supported on Linux hosts".into(),
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let was_running = core.window().has_headless_browser() || self.tracked_pid().is_some();
+            self.shutdown();
+            core.hosts().browser_routes.forget_headless();
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while core.window().has_headless_browser() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+
+            self.ensure_running(core).await?;
+            let pid = self.tracked_pid();
+            let binary_path = resolve_browserd_binary().map(|p| p.display().to_string());
+            Ok(json!({
+                "restarted": true,
+                "wasRunning": was_running,
+                "running": core.window().has_headless_browser() || pid.is_some(),
+                "registered": core.window().has_headless_browser(),
+                "pid": pid,
+                "binaryPath": binary_path,
+            }))
+        }
+    }
+
+    fn tracked_pid(&self) -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        {
+            self.reap_if_exited();
+            self.state
+                .locked()
+                .child
+                .as_ref()
+                .map(|tracked| tracked.pid)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
         }
     }
 
@@ -424,17 +491,149 @@ fn resolve_browserd_binary_from(
         .find(|candidate| is_executable_file(candidate))
 }
 
+/// Resolves the installed `sikemux-browserd` binary path on Linux.
+pub fn resolve_binary_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        resolve_browserd_binary()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Resolves the `Xvfb` binary path on Linux.
+pub fn resolve_xvfb_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect())
+            .unwrap_or_default();
+        for standard in [PathBuf::from("/usr/bin"), PathBuf::from("/usr/local/bin")] {
+            if !dirs.contains(&standard) {
+                dirs.push(standard);
+            }
+        }
+        dirs.into_iter()
+            .map(|dir| dir.join("Xvfb"))
+            .find(|candidate| is_executable_file(candidate))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Offline environment status for `sikemux host browser status` (when core is stopped or as the
+/// base payload for `headlessBrowserStatus`).
+pub fn local_status_json() -> Value {
+    let binary = resolve_binary_path();
+    let xvfb = resolve_xvfb_path();
+    let available = binary.is_some() && xvfb.is_some();
+    #[cfg(target_os = "linux")]
+    let cfg = BrowserdConfig::from_env();
+    #[cfg(not(target_os = "linux"))]
+    let (idle_timeout_secs, max_memory_mb, allow_container_no_userns, prefer_local) =
+        (900_u64, Option::<u64>::None, false, false);
+    #[cfg(target_os = "linux")]
+    let (idle_timeout_secs, max_memory_mb, allow_container_no_userns, prefer_local) = (
+        cfg.idle_timeout_secs,
+        cfg.max_memory_mb,
+        cfg.allow_container_no_userns,
+        cfg.prefer_local,
+    );
+
+    json!({
+        "supported": cfg!(target_os = "linux"),
+        "available": available,
+        "coreRunning": false,
+        "running": false,
+        "registered": false,
+        "pid": Value::Null,
+        "binaryPath": binary.map(|p| p.display().to_string()),
+        "xvfbPath": xvfb.map(|p| p.display().to_string()),
+        "idleTimeoutSecs": idle_timeout_secs,
+        "maxMemoryMb": max_memory_mb,
+        "allowContainerNoUserns": allow_container_no_userns,
+        "preferLocal": prefer_local,
+    })
+}
+
+/// Runs `sikemux-browserd --self-test` in an isolated child process and verifies offline
+/// WebKitGTK navigation, JS evaluation, and non-empty PNG screenshot capture.
+pub async fn run_self_test() -> Result<Value, String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("standalone headless browser is only supported on Linux hosts".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let binary = resolve_browserd_binary()
+            .ok_or_else(|| "sikemux-browserd is not installed".to_owned())?;
+        if resolve_xvfb_path().is_none() {
+            return Err("Xvfb is not installed".to_owned());
+        }
+
+        let cfg = BrowserdConfig::from_env();
+        let started = Instant::now();
+        let mut cmd = user_environment::command(&binary).into_async();
+        cmd.arg("--self-test")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if cfg.allow_container_no_userns {
+            cmd.arg("--allow-container-no-userns");
+        }
+
+        let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+            .await
+            .map_err(|_| "sikemux-browserd --self-test timed out after 30s".to_owned())?
+            .map_err(|error| format!("failed to run {}: {error}", binary.display()))?;
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            return Err(if detail.is_empty() {
+                format!("sikemux-browserd --self-test failed ({})", output.status)
+            } else {
+                format!(
+                    "sikemux-browserd --self-test failed ({}): {detail}",
+                    output.status
+                )
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut parsed: Value = serde_json::from_str(stdout.trim())
+            .map_err(|error| format!("invalid JSON from sikemux-browserd --self-test: {error}"))?;
+        let ok = parsed.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let shot_bytes = parsed
+            .get("screenshotBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if !ok || shot_bytes == 0 {
+            return Err(format!(
+                "sikemux-browserd --self-test did not produce a valid screenshot ({stdout})"
+            ));
+        }
+        if let Some(obj) = parsed.as_object_mut() {
+            obj.insert("elapsedMs".into(), Value::from(elapsed_ms));
+            obj.insert(
+                "binaryPath".into(),
+                Value::from(binary.display().to_string()),
+            );
+        }
+        Ok(parsed)
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn has_xvfb() -> bool {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
-    for standard in [PathBuf::from("/usr/bin"), PathBuf::from("/usr/local/bin")] {
-        if !dirs.contains(&standard) {
-            dirs.push(standard);
-        }
-    }
-    dirs.iter().any(|dir| is_executable_file(&dir.join("Xvfb")))
+    resolve_xvfb_path().is_some()
 }
 
 #[cfg(any(target_os = "linux", test))]

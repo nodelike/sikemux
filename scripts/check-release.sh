@@ -142,6 +142,9 @@ if (/TAURI_SIGNING|signer sign/.test(linuxBuild)) fail("Linux builds must not re
 if (!releaseWorkflow.includes("run: pnpm build:linux")) fail("the Release workflow does not build the Linux packages");
 if (!publish.includes('"${DEBS[@]}" "${APPIMAGES[@]}"')) fail("releases do not publish the Linux packages");
 if (!releaseWorkflow.includes("scripts/package-host.sh")) fail("the Release workflow does not build the Linux host core");
+if (!releaseWorkflow.includes("scripts/package-browserd.sh")) fail("the Release workflow does not build the Linux headless browser companion");
+if (!publish.includes('RELEASE_CMD+=("${BROWSERD[@]}" "${BROWSERD_SHA[@]}")')) fail("releases do not publish the Linux headless browser companion and its sha256");
+if (!installer.includes("--browser")) fail("the installer does not offer --browser for the Linux headless browser companion");
 if (!publish.includes('"${APPIMAGES[@]}" "${HOSTS[@]}" "${HOST_SIGS[@]}"')) fail("releases do not publish the Linux host core and its signatures");
 if (!publish.includes('"${HOST_SIGS[@]}" "$INSTALLER"')) fail("releases do not publish the installer made for their files");
 if (!releaseWorkflow.includes("scripts/sign-host.sh")) fail("the Release workflow does not sign the Linux host core");
@@ -158,7 +161,7 @@ if (!signHost.includes('"${HOSTS[@]}" "${APPIMAGES[@]}" "${TARBALLS[@]}"')) fail
 if (!publish.includes('"$INSTALLER" "${APPIMAGE_SIGS[@]}"')) fail("releases do not publish the AppImage's update signature");
 if (!publish.includes('"${APPIMAGE_SIGS[@]}" "${SYMBOLS[@]}"')) fail("releases do not publish the Mac dSYMs that name a crash's frames");
 if (!releaseWorkflow.includes('run: scripts/sentry-release.sh "$VERSION" target/symbols')) fail("the Release workflow does not send Sentry the symbols that name a crash's frames");
-if ((releaseWorkflow.match(/scripts\/keep-linux-symbols\.sh/g) ?? []).length !== 3) fail("the Release workflow does not keep the symbols of each Linux binary it builds");
+if ((releaseWorkflow.match(/scripts\/keep-linux-symbols\.sh/g) ?? []).length !== 4) fail("the Release workflow does not keep the symbols of each Linux binary it builds");
 if (!publish.includes('manifest["platforms"][f"linux-{arch}"]')) fail("the update feed does not offer the AppImages");
 if (!publish.includes('manifest["platforms"][f"linux-tar-{arch}"]')) fail("the update feed does not offer the Linux tarballs");
 if (!publish.includes('manifest["platforms"][f"host-linux-{arch}"]')) fail("the update feed does not offer the host cores");
