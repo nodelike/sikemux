@@ -287,7 +287,7 @@ fn test_driver() -> (Driver, Arc<StubSink>, super::process::TestInput) {
         compact: COMPACT,
         free_models: false,
         antigravity: true,
-        account_config: None,
+        account_config: Some("/nonexistent-sikemux-test-antigravity-config".to_owned()),
         subagents: Default::default(),
         gateway_calls: Arc::default(),
         asked_questions: Arc::default(),
@@ -939,12 +939,110 @@ async fn antigravity_surfaces_verify_banner_after_second_403_validation_required
     assert_eq!(turn, 8);
     match end {
         TurnEnd::Failed { failure, .. } => {
+            assert_eq!(failure.kind, crate::acp::failure::FailureKind::Payment);
             assert_eq!(
                 failure.title,
                 "Google wants to confirm this account is yours"
             );
             assert_eq!(failure.verify_at.as_deref(), Some(second_url));
             assert_eq!(failure.details.as_deref(), Some(said));
+        }
+        _ => panic!("expected TurnEnd::Failed"),
+    }
+}
+
+#[tokio::test]
+async fn antigravity_suppresses_duplicate_verification_required_chunks_and_enriches_verify_url() {
+    let (mut driver, sink, mut rx) = test_driver();
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("antigravity-cli")).expect("mkdir");
+    std::fs::write(
+        dir.path().join("antigravity-cli/antigravity-oauth-token"),
+        r#"{"token":{"access_token":"ya29.tok"},"id_token_email":"king.ruby1423@gmail.com"}"#,
+    )
+    .expect("write token");
+    driver.account_config = Some(dir.path().to_string_lossy().into_owned());
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 9;
+        turns.session_id = "ses-verify-dup".to_owned();
+    }
+
+    let raw_url = "https://accounts.google.com/v3/signin/continue?plt=TOKEN123&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser";
+    let said = "PERMISSION_DENIED (code 403): Verify your account to continue.";
+
+    driver.deliver_update(
+        "ses-verify-dup",
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "\n⚠ Verification Required\n" }
+        }),
+    );
+    driver
+        .finish_antigravity_turn(
+            9,
+            json!({ "stopReason": "end_turn" }),
+            Some((
+                sessions::antigravity::TurnError {
+                    said: said.to_owned(),
+                    verify_at: Some(raw_url.to_owned()),
+                    after_answer: false,
+                    had_response_id: false,
+                    ran_tools: false,
+                },
+                ("ses-verify-dup".to_owned(), 301),
+            )),
+        )
+        .await;
+    let _retry = rx.recv().await.expect("first 403 triggers 1x silent retry");
+
+    driver.deliver_update(
+        "ses-verify-dup",
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "\n⚠ Verification Required\n" }
+        }),
+    );
+    driver
+        .finish_antigravity_turn(
+            9,
+            json!({ "stopReason": "end_turn" }),
+            Some((
+                sessions::antigravity::TurnError {
+                    said: said.to_owned(),
+                    verify_at: Some(raw_url.to_owned()),
+                    after_answer: false,
+                    had_response_id: false,
+                    ran_tools: false,
+                },
+                ("ses-verify-dup".to_owned(), 303),
+            )),
+        )
+        .await;
+
+    assert!(
+        sink.updates.locked().is_empty(),
+        "canned ⚠ Verification Required chunks must be suppressed on both attempts"
+    );
+
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("second 403 surfaces failure");
+    assert_eq!(turn, 9);
+    match end {
+        TurnEnd::Failed { failure, .. } => {
+            assert_eq!(failure.kind, crate::acp::failure::FailureKind::Payment);
+            let verify_at = failure.verify_at.expect("enriched verify_at");
+            assert!(
+                verify_at.starts_with(
+                    "https://accounts.google.com/AccountChooser?Email=king.ruby1423%40gmail.com&continue="
+                ),
+                "unexpected verify_at: {verify_at}"
+            );
+            assert!(
+                verify_at.contains("authuser%3Dking.ruby1423%2540gmail.com"),
+                "inner continue URL must replace bare authuser with account email: {verify_at}"
+            );
         }
         _ => panic!("expected TurnEnd::Failed"),
     }

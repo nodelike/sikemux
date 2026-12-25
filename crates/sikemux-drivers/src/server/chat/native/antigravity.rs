@@ -805,26 +805,33 @@ fn trim_head(text: &mut Value) {
     *text = json!(printed.replace("\r\n", "\n"));
 }
 
+/// The title shown when Google requires browser verification before accepting further requests.
+pub(super) const VERIFICATION_REQUIRED_TITLE: &str =
+    "Google wants to confirm this account is yours";
+
 /// The failure an error step ends a turn with. Google sometimes stops an account's requests until
 /// the person confirms in a browser that it is theirs; the step then carries that page.
 pub(super) fn step_failure(error: TurnError) -> Failure {
-    match error.verify_at {
-        Some(url) => Failure {
+    if error.verify_at.is_some() || is_validation_required(&error) {
+        return Failure {
+            kind: FailureKind::Payment,
+            title: VERIFICATION_REQUIRED_TITLE.to_owned(),
             details: Some(error.said),
-            verify_at: Some(url),
-            ..Failure::other("Google wants to confirm this account is yours")
-        },
-        None if error.after_answer => {
-            if sounds_offline(&error.said) {
-                Failure::lost_connection(error.said)
-            } else {
-                Failure {
-                    details: Some(error.said),
-                    ..Failure::other(DROPPED_ANSWER)
-                }
+            resets_at: None,
+            verify_at: error.verify_at,
+        };
+    }
+    if error.after_answer {
+        if sounds_offline(&error.said) {
+            Failure::lost_connection(error.said)
+        } else {
+            Failure {
+                details: Some(error.said),
+                ..Failure::other(DROPPED_ANSWER)
             }
         }
-        None => turn_failure(error.said),
+    } else {
+        turn_failure(error.said)
     }
 }
 
@@ -847,6 +854,30 @@ pub(super) fn is_network_issue_notice(update: &Value) -> bool {
     text == NETWORK_ISSUE_NOTICE
         || (text.starts_with("⚠ There was a network issue connecting to the server")
             && text.len() <= 120)
+}
+
+/// Canned error warnings Antigravity streams into `agent_message_chunk` right before an
+/// `ERROR_STEP` (`VALIDATION_REQUIRED` or `#3501` `SUBSCRIPTION_REQUIRED`). Suppressing them
+/// prevents failed turns and auto-retries from printing duplicate warning lines in the transcript.
+pub(super) fn is_suppressed_error_notice(update: &Value) -> bool {
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
+        return false;
+    }
+    let Some(text) = update
+        .pointer("/content/text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    else {
+        return false;
+    };
+    if text == "⚠ Verification Required"
+        || (text.starts_with("⚠ Verification Required") && text.len() <= 120)
+    {
+        return true;
+    }
+    text.starts_with("⚠")
+        && text.len() <= 400
+        && (text.contains("do not have a valid license") || text.contains("(#3501)"))
 }
 
 /// What the person reads when Google's server cut off an answer it had already given in full.
@@ -975,6 +1006,13 @@ pub(super) fn is_poisoned_session(error: &TurnError) -> bool {
     is_400_invalid && !lower.contains("api key")
 }
 
+pub(super) fn is_license_required(said: &str) -> bool {
+    let lower = said.to_lowercase();
+    lower.contains("subscription_required")
+        || lower.contains("do not have a valid license")
+        || lower.contains("(#3501)")
+}
+
 /// The failure an error step names, such as `RESOURCE_EXHAUSTED (code 429): …` or
 /// `Error 502, Message: …, Status: …`, titled by its message and kept whole in the details.
 pub(super) fn turn_failure(line: String) -> Failure {
@@ -983,6 +1021,7 @@ pub(super) fn turn_failure(line: String) -> Failure {
     }
     let lower = line.to_lowercase();
     let sign_in = sounds_auth_required(&line);
+    let license_required = is_license_required(&line);
     let limited = [
         "(code 429)",
         "error 429",
@@ -1012,6 +1051,8 @@ pub(super) fn turn_failure(line: String) -> Failure {
     Failure {
         kind: if sign_in {
             FailureKind::SignIn
+        } else if license_required {
+            FailureKind::Payment
         } else if limited {
             FailureKind::Limit
         } else {

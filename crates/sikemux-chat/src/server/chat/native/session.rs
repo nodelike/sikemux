@@ -1562,7 +1562,7 @@ impl<B: Backend> Running<'_, B> {
                 &core,
                 self.provider,
                 current.as_deref(),
-                Some(FailureKind::Network),
+                Some(&failure),
             );
         }
         if self.state.failed_prompt.is_some() {
@@ -1869,7 +1869,7 @@ impl<B: Backend> Running<'_, B> {
                 &core,
                 self.provider,
                 current.as_deref(),
-                Some(failed.failure.kind),
+                Some(&failed.failure),
             );
         }
         if failed.failure.kind == FailureKind::Network && state.failed_prompt.is_some() {

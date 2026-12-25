@@ -939,13 +939,24 @@ fn account_here(core: &Core, cli: &str, model: Option<&str>) -> Result<Option<St
         })
         .collect();
     if startable.is_empty() {
-        let any_unpaid = of_cli.iter().any(is_unpaid);
+        let block_reason = of_cli.iter().find_map(|launcher| {
+            let config_path = launcher.agent.config_path.as_deref();
+            crate::agent_accounts::unpaid::reason(cli, config_path).or_else(|| {
+                usage::last_reading(cli, config_path)
+                    .filter(|reading| reading.usage.is_subscription_inactive())
+                    .and_then(|reading| reading.usage.unavailable_reason)
+            })
+        });
         let signed_out = (of_cli.iter())
             .any(|launcher| matches!(launcher.status, Some(AccountStatus::SignedOut { .. })));
-        return Err(match (any_unpaid, signed_out) {
-            (true, _) => format!("{cli}'s plan is unpaid there"),
-            (false, true) => format!("{cli} is signed out there"),
-            (false, false) => format!("{cli} does not start there"),
+        return Err(match (block_reason.as_deref(), signed_out) {
+            (Some(usage::ACCOUNT_NEEDS_VERIFICATION), _) => {
+                format!("{cli} needs Google verification there")
+            }
+            (Some(usage::LICENSE_REQUIRED), _) => format!("{cli} has no valid license there"),
+            (Some(_), _) => format!("{cli}'s plan is unpaid there"),
+            (None, true) => format!("{cli} is signed out there"),
+            (None, false) => format!("{cli} does not start there"),
         });
     }
     let book = core.workspaces().accounts().unwrap_or_default();

@@ -716,6 +716,14 @@ impl Driver {
                         )
                         .await;
                     }
+                    if let Some(raw_url) = error.verify_at.as_deref() {
+                        let email = sessions::antigravity::oauth_account_email(
+                            self.account_config.as_deref(),
+                        )
+                        .await;
+                        error.verify_at =
+                            sessions::antigravity::enrich_verify_url(raw_url, email.as_deref());
+                    }
                     let failure = antigravity::step_failure(error);
                     if missing_sikemux_tools {
                         TurnEnd::FailedAndRebind {

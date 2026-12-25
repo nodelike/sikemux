@@ -150,6 +150,9 @@ impl Driver {
 
     pub(super) fn deliver_update(&self, session_id: &str, mut update: Value) {
         if self.antigravity {
+            if antigravity::is_suppressed_error_notice(&update) {
+                return;
+            }
             if !self.sink.reloading() {
                 if antigravity::is_network_issue_notice(&update) {
                     self.turns.locked().saw_network_notice = true;

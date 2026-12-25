@@ -340,6 +340,10 @@ fn antigravity_account_blocked(said: &str) -> bool {
         "workspace admin",
         "disabled for your organization",
         "verify your account",
+        "validation_required",
+        "do not have a valid license",
+        "subscription_required",
+        "#3501",
         "onboarding",
     ]
     .iter()
