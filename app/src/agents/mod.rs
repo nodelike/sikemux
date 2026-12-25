@@ -50,7 +50,7 @@ pub(crate) mod tree;
 
 pub(crate) use agent_row::project_agents_list;
 pub(crate) use chrome::{faded, page_header, page_header_with, rail_empty, EDGE_FADE};
-pub(crate) use derive::{project_agents, DerivedAgents, ProjectAgents};
+pub(crate) use derive::{chief_id, project_agents, DerivedAgents, ProjectAgents};
 
 use agent_row::{agent_row, team_rows, RowDraw, RowSurface};
 use chrome::{files_header, header, other_host, out_of_sight, pages, scope_switch};

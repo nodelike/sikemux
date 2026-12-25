@@ -746,7 +746,7 @@ pub(crate) fn takes_files(
     .into_any_element()
 }
 
-fn reply_hint(call: &PersonCall, chosen: &[String]) -> SharedString {
+pub(crate) fn reply_hint(call: &PersonCall, chosen: &[String]) -> SharedString {
     if let (true, Some(person)) = (call.is_work_request(), &call.from_person) {
         let who = person.name.split_whitespace().next().unwrap_or_default();
         return t!("Add a note for {who} (optional)…", who = who).into();

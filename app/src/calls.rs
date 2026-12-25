@@ -38,7 +38,8 @@ pub(crate) mod reply;
 pub(crate) use actions::AskWanted;
 use card::*;
 pub(crate) use page::{
-    composer_column, next_deck_until, project_of, takes_files, waiting_on_desk, Foot, Page,
+    composer_column, next_deck_until, project_of, reply_hint, takes_files, waiting_on_desk, Foot,
+    Page,
 };
 pub(crate) use popover::chip;
 pub use popover::InChat;

@@ -96,6 +96,8 @@ pub struct Composing {
     /// Where the composer is drawn, apart from the chat around it.
     pub view: Entity<ComposerView>,
     pub hint: SharedString,
+    /// Whether the Work page drew it last, where an ask's composer says whom it answers.
+    pub on_work: bool,
     /// What the agent predicts the person sends next, while the empty draft offers it.
     pub suggested: Option<SharedString>,
     /// The suggestion the person turned away with Escape, which is not offered again.
@@ -1480,6 +1482,7 @@ impl Workbench {
             view,
             mic,
             hint: SharedString::default(),
+            on_work: false,
             suggested: None,
             dismissed: None,
             attachments: super::pills::Files::default(),

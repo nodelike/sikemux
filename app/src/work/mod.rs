@@ -617,15 +617,35 @@ impl Page {
         });
     }
 
-    /// The composer that steers `item`, named for what it writes about.
-    fn steer_owner(&self, item: &WorkItem) -> Option<String> {
-        if let Some(id) = &item.call {
-            return Some(reply::owner(id));
+    /// The composer that writes about `item`, and what its empty draft says: its open ask's,
+    /// else one to whoever holds or finished it, else one to the chief. None while a teammate
+    /// has it, so words meant for them never land in an agent's chat.
+    fn writes_to(&self, bench: &Workbench, item: &WorkItem) -> Option<(String, String)> {
+        if item.state == WorkState::WithOthers {
+            return None;
         }
-        let task = item.task?;
-        (item.agent.as_deref())
-            .filter(|_| item.state != WorkState::WithOthers && item.dropped.is_none())
-            .map(|agent| reply::work_owner(task, agent))
+        if let Some(id) = &item.call {
+            let (_, call) = bench.call_at(id)?;
+            let hint = match call.is_work_request() {
+                true => crate::calls::reply_hint(call, &[]).into(),
+                false => t!("Answer @{name}…", name = call.asker.name),
+            };
+            return Some((reply::owner(id), hint));
+        }
+        let task = item.task.filter(|_| item.dropped.is_none())?;
+        let held = (item.agent.as_deref()).and_then(|agent| bench.agent_by_id(agent));
+        let unheld = held.is_none() && item.state != WorkState::Done;
+        let to = held.or_else(|| {
+            let project = bench.agent_by_id(&self.agent)?.project;
+            let project = bench.projects().iter().find(|it| it.id == project)?;
+            bench.agent_by_id(crate::agents::chief_id(project)?)
+        })?;
+        let name = to.name.unwrap_or_default();
+        let hint = match unheld {
+            true => t!("Ask @{name} to take this work", name = name),
+            false => t!("Message @{name} about this work", name = name),
+        };
+        Some((reply::work_owner(task, &to.id), hint))
     }
 }
 

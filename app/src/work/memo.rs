@@ -1,6 +1,6 @@
 //! One Work read top to bottom in one column: where it stands and who has it, what it needs
-//! now, what it made, and one Activity line of everything that happened, then a bar to steer
-//! it. No tabs; a block with nothing to say takes no room.
+//! now, what it made, and one Activity line of everything that happened, then the composer
+//! writing about it. No tabs; a block with nothing to say takes no room.
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
@@ -43,7 +43,7 @@ pub(super) fn memo(
         true => SIDE_NARROW,
         false => SIDE_WIDE,
     };
-    let composer = steer(page, item, window, cx);
+    let composer = writing(page, item, window, cx);
     let runs = page.runs_of(item, cx);
     let watch = watch_band(item, narrow, side, &this, cx);
     let surface = Tokens::get(cx).surface;
@@ -1580,26 +1580,19 @@ fn event_row(event: &Event, first: bool, faces: &Faces, cx: &App) -> Div {
         )
 }
 
-/// The shared composer, writing to whoever holds the Work; none once it is with others.
-fn steer(
+/// The shared composer, writing about the Work to whom [`Page::writes_to`] picks.
+fn writing(
     page: &Page,
     item: &WorkItem,
     window: &mut Window,
     cx: &mut Context<Page>,
 ) -> Option<(String, gpui_kit::Entity<crate::chat::ComposerView>)> {
-    let owner = page.steer_owner(item)?;
-    let hint = match (item.lifecycle, item.state) {
-        (Lifecycle::Standing, WorkState::Paused) => {
-            t!("Leave a note for when it resumes, or steer this standing work…")
-        }
-        (Lifecycle::Standing, _) => t!("Add a note, @teammate, or steer this standing work…"),
-        (Lifecycle::Finite, _) => t!("Add a note, @teammate, or steer this work…"),
-    };
-    let view = (page.bench)
+    (page.bench)
         .update(cx, |bench, cx| {
-            bench.reply_view(&owner, hint.into(), window, cx)
+            let (owner, hint) = page.writes_to(bench, item)?;
+            let view = bench.work_view(&owner, hint.into(), window, cx)?;
+            Some((owner, view))
         })
         .ok()
-        .flatten()?;
-    Some((owner, view))
+        .flatten()
 }

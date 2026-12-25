@@ -37,7 +37,7 @@ pub(crate) enum About<'a> {
         id: &'a str,
         agent: &'a str,
     },
-    /// Task `task` on the Work page, held by `agent`.
+    /// Task `task` on the Work page, written to `agent`: its holder, else the chief.
     Work {
         task: &'a str,
         agent: &'a str,
@@ -74,7 +74,7 @@ pub(crate) fn page_owner(id: &str, agent: &str) -> String {
     format!("{PAGE}{id}:{agent}")
 }
 
-/// What names the composer that steers task `task` through `agent`, the agent holding it.
+/// What names the composer that writes to `agent` about task `task`.
 pub(crate) fn work_owner(task: u64, agent: &str) -> String {
     format!("{WORK}{task}:{agent}")
 }
@@ -121,6 +121,10 @@ pub(crate) fn composer(
         composer = composer.leading(note);
     }
     Some(crate::chat::mounted(owner, composer, offering, cx).into_any_element())
+}
+
+fn on_work_chip(t: &Tokens) -> AnyElement {
+    chip_row(context_chip(Icon::ListTodo, t!("On this work"), t))
 }
 
 fn chip_row(chip: AnyElement) -> AnyElement {
@@ -261,9 +265,10 @@ fn composer_binding(
     };
     match about {
         About::Thoughts => (None, None, false),
-        About::Work { .. } => {
-            let chip = chip_row(context_chip(Icon::ListTodo, t!("On this work"), t));
-            (Some(chip), Some(t!("Steers this work").into()), false)
+        About::Work { agent, .. } => {
+            let name = (bench.agent_by_id(agent).and_then(|row| row.name)).unwrap_or_default();
+            let sum = t!("Note to @{name}", name = name);
+            (Some(on_work_chip(t)), Some(sum.into()), false)
         }
         About::Page { id, agent } => {
             let older = (bench.pages.standing(id)).filter(|standing| standing.older);
@@ -287,6 +292,7 @@ fn composer_binding(
             let Some((_, call)) = bench.call_at(id) else {
                 return (None, None, false);
             };
+            let on_work = (bench.composing(owner)).is_some_and(|composing| composing.on_work);
             let cards = bench.calls.clone();
             let explicit = cards
                 .read(cx)
@@ -339,13 +345,14 @@ fn composer_binding(
                         cards,
                         t,
                     ))
-                });
+                })
+                .or_else(|| on_work.then(|| on_work_chip(t)));
             let sum = if has_text {
                 Some(t!("Your words only, no pick").into())
             } else if file_count > 0 {
                 Some(t!("Add a line or a pick").into())
             } else {
-                None
+                on_work.then(|| t!("Answer @{name}", name = call.asker.name).into())
             };
             (chip, sum, false)
         }
@@ -404,6 +411,7 @@ impl Workbench {
             }
         }
         let composing = self.chats.replies.get_mut(owner)?;
+        composing.on_work = false;
         if composing.hint != hint {
             composing.hint = hint.clone();
             composing
@@ -411,6 +419,19 @@ impl Workbench {
                 .update(cx, |draft, cx| draft.set_placeholder(hint, window, cx));
         }
         Some(composing.view.clone())
+    }
+
+    /// [`Self::reply_view`] as the Work page draws it.
+    pub(crate) fn work_view(
+        &mut self,
+        owner: &str,
+        hint: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ComposerView>> {
+        let view = self.reply_view(owner, hint, window, cx)?;
+        self.chats.replies.get_mut(owner)?.on_work = true;
+        Some(view)
     }
 
     /// The agent the composer named `owner` writes to: a chat's own, a call's asker, or the one
@@ -659,8 +680,7 @@ impl Workbench {
         self.send_aside(owner, params, at, name, window, cx);
     }
 
-    /// Sends what the composer named `owner` holds to the agent holding its task, the task
-    /// named as context.
+    /// Sends what the composer named `owner` holds to the agent it names, its task as context.
     pub(crate) fn write_about_work(
         &mut self,
         owner: &str,
@@ -678,7 +698,8 @@ impl Workbench {
         if words.is_empty() && paths.is_empty() {
             return;
         }
-        let title = (crate::task_list::of_desk(self, agent))
+        let title = (self.feeds.at(&self.place()))
+            .and_then(|feed| feed.task_list.as_ref())
             .and_then(|list| {
                 (list.rows.iter())
                     .find(|row| matches!(row.of, TaskOf::Task { id } if id.to_string() == task))
