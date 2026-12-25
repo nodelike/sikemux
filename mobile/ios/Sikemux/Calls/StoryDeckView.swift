@@ -65,6 +65,7 @@ struct StoryDeckView: View {
                 .padding(.bottom, 4)
 
                 cardBody(core: core, call: call, draft: draft, canAnswer: canAnswer)
+                    .opensCallLinks(core: core) { failure = $0 }
                     .simultaneousGesture(edgeSwipeBack)
                     .task(id: "\(item.id)|\(Hub.shared.live(core).isOpen)") {
                         await calls.see(call)
@@ -146,6 +147,7 @@ struct StoryDeckView: View {
         .sheet(shown: $whyOpen) {
             if let item = currentItem {
                 StoryWhySheet(core: item.core, call: item.call) { whyOpen = false }
+                    .opensCallLinks(core: item.core, leaving: { whyOpen = false }, failed: { failure = $0 })
             }
         }
         .sheet(shown: $snoozeOpen) {

@@ -305,7 +305,7 @@ private fun DeckCardHost(
             onOpenChat = { onOpenChat(core, CallWords.desk(call)) },
             onOpenAgent = { agentId -> onOpenChat(core, agentId) },
             onOpenArtifact = { pageId, title -> onOpenArtifact(core, pageId, title) },
-            onOpenLink = { url -> runCatching { uriHandler.openUri(url) } },
+            onOpenLink = { url -> openAskLink(url, uriHandler) { onOpenArtifact(core, it, "") } },
             onTakeOverTab = onOpenTakeover,
             onOpenFrontTab = onOpenFrontTab,
         )

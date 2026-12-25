@@ -1,14 +1,9 @@
 package com.nodelike.sikemux.chat.transcript
 
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.Placeholder
@@ -33,6 +28,7 @@ import com.nodelike.sikemux.design.JetBrainsMonoFamily
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.appendInline
+import com.nodelike.sikemux.design.inlineLinkMark
 import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.Haptics
 
@@ -87,16 +83,11 @@ internal class InlineMarkdownBuilder(
     private fun registerIcon(
         vector: ImageVector,
         tint: Color,
-    ): String =
-        registerInline(pillSizer.iconPlaceholder()) {
-            val iconSize = with(LocalDensity.current) { (fontSizeSp * 0.83f).sp.toDp() }
-            Box(
-                contentAlignment = Alignment.BottomStart,
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                BrandMark(vector = vector, size = iconSize, tint = tint)
-            }
-        }
+    ): String {
+        val id = "inl_${inlineSeq++}"
+        inlines[id] = inlineLinkMark(pillSizer, vector, tint, fontSizeSp)
+        return id
+    }
 
     private fun AnnotatedString.Builder.appendPlain(
         text: String,
