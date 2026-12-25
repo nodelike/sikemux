@@ -645,6 +645,7 @@ fn ask_outcomes(
 fn calibration(rows: &BTreeMap<String, ReportedCalibration>) -> serde_json::Map<String, Value> {
     rows.iter()
         .map(|(harness, counts)| {
+            let kpis = counts.kpis();
             (
                 harness.clone(),
                 json!({
@@ -666,6 +667,10 @@ fn calibration(rows: &BTreeMap<String, ReportedCalibration>) -> serde_json::Map<
                     "cold_rewrites": counts.cold_rewrites,
                     "guard_blocks": counts.guard_blocks,
                     "guard_false_blocks": counts.guard_false_blocks,
+                    "chief_wakes": counts.chief_wakes,
+                    "workers_done": counts.workers_done,
+                    "chief_wakes_per_worker_done": kpis.chief_wakes_per_worker_done,
+                    "cache_hit_ratio": kpis.cache_hit_ratio,
                 }),
             )
         })
@@ -832,5 +837,51 @@ mod tests {
             props["rotations"],
             json!({ "expired": 3, "full": 4, "other": 1 })
         );
+    }
+
+    #[test]
+    fn activity_day_reports_chief_wakes_per_worker_done_and_cache_hit_ratio() {
+        let platform = Platform {
+            os: "macos",
+            os_version: Some("15.0".into()),
+            distro: None,
+            arch: "aarch64",
+        };
+        let active = Active {
+            install: Install::App,
+            version: "0.6.8",
+            channel: BuildChannel::Nightly,
+            account: None,
+            staff: false,
+        };
+        let mut day = ReportedDay {
+            day: 20_402,
+            ..ReportedDay::default()
+        };
+        day.calibration.insert(
+            "antigravity".to_owned(),
+            ReportedCalibration {
+                fresh_input_tokens: 25_000,
+                cache_read_tokens: 75_000,
+                chief_wakes: 3,
+                workers_done: 2,
+                ..ReportedCalibration::default()
+            },
+        );
+        day.calibration
+            .insert("codex".to_owned(), ReportedCalibration::default());
+
+        let events = activity_events("install-1", &active, &platform, &day);
+        let ag = &events[0]["properties"]["calibration"]["antigravity"];
+        assert_eq!(ag["chief_wakes"], 3);
+        assert_eq!(ag["workers_done"], 2);
+        assert!((ag["chief_wakes_per_worker_done"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+        assert!((ag["cache_hit_ratio"].as_f64().unwrap() - 0.75).abs() < 1e-9);
+
+        let codex = &events[0]["properties"]["calibration"]["codex"];
+        assert_eq!(codex["chief_wakes"], 0);
+        assert_eq!(codex["workers_done"], 0);
+        assert!(codex["chief_wakes_per_worker_done"].is_null());
+        assert!(codex["cache_hit_ratio"].is_null());
     }
 }

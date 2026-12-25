@@ -90,6 +90,34 @@ pub use ask_links::{
     card_exists, link_ask, on_ask_answered, on_ask_snooze_changed, on_ask_withdrawn,
     working_card_id,
 };
+
+/// Records a bounded `WorkingStateStore` auto-watermark for a settled worker group barrier.
+#[allow(clippy::too_many_arguments)]
+pub fn record_barrier_watermark(
+    core: &Core,
+    project: &str,
+    work_id: u64,
+    group_id: &str,
+    outcome: &str,
+    settled_count: usize,
+    total_count: usize,
+    summary: Option<&str>,
+) -> bool {
+    let key = core.boards().state.locked().key(project);
+    core.boards()
+        .working_state
+        .record_barrier_watermark(
+            &key,
+            work_id,
+            group_id,
+            outcome,
+            settled_count,
+            total_count,
+            summary,
+            epoch_ms(),
+        )
+        .is_ok()
+}
 pub use handlers::*;
 pub use mutations::{
     add_card, add_for_trigger, change_card, check_passed, ci_card, claim_card, committed,

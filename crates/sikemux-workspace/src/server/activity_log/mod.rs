@@ -673,6 +673,26 @@ fn migrate(connection: &Connection) -> rusqlite::Result<()> {
         ));
         connection.execute_batch(&sql)?;
     }
+    let coordination_version = (MIGRATIONS.len() + 2) as i64;
+    if done < coordination_version {
+        let mut stmt = connection.prepare("PRAGMA table_info(harness_calibration_daily)")?;
+        let existing: std::collections::HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        let mut sql = String::from("BEGIN; ");
+        for (column, def) in calibration::COORDINATION_COLUMNS {
+            if !existing.contains(*column) {
+                sql.push_str(&format!(
+                    "ALTER TABLE harness_calibration_daily ADD COLUMN {column} {def}; "
+                ));
+            }
+        }
+        sql.push_str(&format!(
+            "PRAGMA user_version = {coordination_version}; COMMIT;"
+        ));
+        connection.execute_batch(&sql)?;
+    }
     Ok(())
 }
 

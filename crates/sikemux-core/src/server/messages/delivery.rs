@@ -373,6 +373,18 @@ fn rested(core: &Core, agent_id: &str, settle_ms: u64) -> bool {
     rests_until(core, agent_id, settle_ms).is_none()
 }
 
+fn record_chief_wake(core: &Core, agent_id: &str) {
+    if !core.workspaces().is_chief(agent_id) {
+        return;
+    }
+    let harness = core
+        .workspaces()
+        .agent(agent_id)
+        .map(|agent| agent.provider)
+        .unwrap_or_else(|| "all".to_owned());
+    core.activity_log().record_chief_wake(&harness);
+}
+
 /// Hands `queued` to the chat as one message, or says why it cannot take it
 /// now.
 async fn hand(core: &Core, agent_id: &str, queued: &[Queued]) -> Result<Delivery, &'static str> {
@@ -394,8 +406,14 @@ async fn hand(core: &Core, agent_id: &str, queued: &[Queued]) -> Result<Delivery
         .iter()
         .flat_map(|queued| queued.paths.clone())
         .collect();
-    match chat::letter(core, agent_id, joined(queued), paths, by_person(queued)).await {
-        Ok(Delivery::NewTurn) => Ok(Delivery::NewTurn),
+    let person = by_person(queued);
+    match chat::letter(core, agent_id, joined(queued), paths, person).await {
+        Ok(Delivery::NewTurn) => {
+            if !person {
+                record_chief_wake(core, agent_id);
+            }
+            Ok(Delivery::NewTurn)
+        }
         Ok(Delivery::Steered) => Ok(Delivery::Steered),
         Ok(Delivery::TurnEnded) => Err("has just finished a turn"),
         Ok(Delivery::Refused) | Err(_) => Err("is working and cannot read messages mid-turn"),
@@ -632,6 +650,12 @@ pub(crate) fn prompt_taken(core: &Core, agent_id: &str) {
         taken
     };
     mailbox.wake.now();
+    if taken
+        .as_ref()
+        .is_some_and(|pasted| !by_person(&pasted.texts))
+    {
+        record_chief_wake(core, agent_id);
+    }
     log(
         core,
         agent_id,

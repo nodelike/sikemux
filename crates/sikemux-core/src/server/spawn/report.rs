@@ -20,6 +20,18 @@ use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
 const MAX_REPORT_BYTES: usize = 6 * 1024;
 const CALM_QUOTE_CHARS: usize = 200;
 
+fn record_worker_done_for_chief(core: &Core, lead: &str) {
+    if !core.workspaces().is_chief(lead) {
+        return;
+    }
+    let harness = core
+        .workspaces()
+        .agent(lead)
+        .map(|agent| agent.provider)
+        .unwrap_or_else(|| "all".to_owned());
+    core.activity_log().record_worker_done(&harness);
+}
+
 /// Reports a worker's turn ending to its lead unless it finished quietly (woken later,
 /// background work running, or no alphanumeric output) and asks nothing.
 pub(in crate::server) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending: Ending) {
@@ -79,6 +91,7 @@ pub(in crate::server) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending
             let waiting_on_wake =
                 comes_back || super::super::turn_state::set_a_wake(&core, &worker);
             if in_group && matches!(ending, Ending::Finished) && !waiting_on_wake {
+                record_worker_done_for_chief(&core, &lead);
                 let _ = messages::group::complete_member(
                     &core,
                     &worker,
@@ -119,6 +132,25 @@ pub(in crate::server) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending
             )
             .await;
             return;
+        }
+        let clean_done = matches!(ending, Ending::Finished)
+            && !has_open_ask
+            && !unwoken
+            && core
+                .inbox()
+                .ending(&worker)
+                .and_then(|ended| ended.problem)
+                .is_none()
+            && !matches!(
+                answer.as_ref(),
+                Some(TerminalAnswer::Said(said))
+                    if out_of_usage(said)
+                        || sounds_auth_required(said)
+                        || reports_problem(said)
+                        || super::super::questions::asks_in(said)
+            );
+        if clean_done {
+            record_worker_done_for_chief(&core, &lead);
         }
         let calm =
             !has_open_ask && is_calm(&ending, answer.as_ref(), settled, siblings_busy, unwoken);
@@ -206,12 +238,14 @@ async fn handle_grouped_ending(
                     super::super::harness::pages::sanitize_report_artifact_links(core, said);
                 let ref_text = group_member_ref(core, &worker, artifacts);
                 elsewhere::send_commits(core, &worker).await;
+                record_worker_done_for_chief(core, &lead);
                 let _ = messages::group::complete_member(core, &worker, clean_said, ref_text).await;
                 return;
             }
             Some(TerminalAnswer::Screen(screen)) => {
                 let ref_text = group_member_ref(core, &worker, artifacts);
                 elsewhere::send_commits(core, &worker).await;
+                record_worker_done_for_chief(core, &lead);
                 let _ =
                     messages::group::complete_member(core, &worker, screen.clone(), ref_text).await;
                 return;

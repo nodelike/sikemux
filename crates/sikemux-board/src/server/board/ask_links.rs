@@ -90,6 +90,7 @@ pub fn on_ask_answered(core: &Core, project: &str, card_id: Option<u64>, ask_id:
         return false;
     };
     let mut changed = false;
+    let mut matched_cards = Vec::new();
     let now = epoch_ms();
     for card in &mut board.cards {
         let targeted = card_id == Some(card.id);
@@ -97,6 +98,7 @@ pub fn on_ask_answered(core: &Core, project: &str, card_id: Option<u64>, ask_id:
         if !targeted && !had_ask {
             continue;
         }
+        matched_cards.push(card.id);
         if had_ask {
             card.active_asks.retain(|existing| existing != ask_id);
             changed = true;
@@ -133,6 +135,13 @@ pub fn on_ask_answered(core: &Core, project: &str, card_id: Option<u64>, ask_id:
     if changed {
         core.boards().save(&mut state, project);
     }
+    drop(state);
+    for work_id in matched_cards {
+        let _ = core
+            .boards()
+            .working_state
+            .record_ask_watermark(&key, work_id, ask_id, "answered", None, now);
+    }
     changed
 }
 
@@ -148,6 +157,7 @@ pub fn on_ask_withdrawn(core: &Core, project: &str, card_id: Option<u64>, ask_id
         return false;
     };
     let mut changed = false;
+    let mut matched_cards = Vec::new();
     let now = epoch_ms();
     for card in &mut board.cards {
         let targeted = card_id == Some(card.id);
@@ -155,6 +165,7 @@ pub fn on_ask_withdrawn(core: &Core, project: &str, card_id: Option<u64>, ask_id
         if !targeted && !had_ask {
             continue;
         }
+        matched_cards.push(card.id);
         if had_ask {
             card.active_asks.retain(|existing| existing != ask_id);
             changed = true;
@@ -183,6 +194,17 @@ pub fn on_ask_withdrawn(core: &Core, project: &str, card_id: Option<u64>, ask_id
     }
     if changed {
         core.boards().save(&mut state, project);
+    }
+    drop(state);
+    for work_id in matched_cards {
+        let _ = core.boards().working_state.record_ask_watermark(
+            &key,
+            work_id,
+            ask_id,
+            "withdrawn",
+            None,
+            now,
+        );
     }
     changed
 }
