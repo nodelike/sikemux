@@ -30,8 +30,8 @@ use super::shares;
 
 pub(crate) use ask::{ask, ask_board, with_teammates};
 pub(crate) use directory::{
-    resolve_teammate, teammate_hint, teammates_of, teammates_summary, TeammateLookup,
-    TeammateStatus,
+    federated_peers_summary, resolve_teammate, teammate_hint, teammates_of, teammates_summary,
+    TeammateLookup, TeammateStatus,
 };
 pub(crate) use read::{
     batons, connected_org, heed_asking, hosts_for_member, local_folder_for_key, member_teammate,
@@ -150,6 +150,7 @@ impl super::part::Part for Peer {
     fn start(&self, core: &Arc<Core>) -> Vec<JoinHandle<()>> {
         let core_read = core.clone();
         let core_outbox = core.clone();
+        let core_a2a = core.clone();
         vec![
             tokio::spawn(async move {
                 read::read_teammates(&core_read).await;
@@ -160,6 +161,17 @@ impl super::part::Part for Peer {
                 loop {
                     ticker.tick().await;
                     super::peer_send::flush_outbox(&core_outbox, None, None).await;
+                }
+            }),
+            tokio::spawn(async move {
+                let cached = crate::server::account::federations::read_all(&core_a2a).await;
+                super::peer_a2a::federations_heard(&core_a2a, cached);
+                let mut ticker = tokio::time::interval(Duration::from_secs(300));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    super::peer_a2a::pull_dead_drops_all(&core_a2a).await;
                 }
             }),
         ]

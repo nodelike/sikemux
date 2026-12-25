@@ -123,6 +123,8 @@ export const schema = {
         "orgs.changed",
         "shares.changed",
         "catalog.changed",
+        "federation.changed",
+        "dead_drop.ready",
       ],
     },
     AccountProfile: {

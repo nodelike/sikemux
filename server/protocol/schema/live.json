@@ -28,7 +28,9 @@
         "plan.changed",
         "orgs.changed",
         "shares.changed",
-        "catalog.changed"
+        "catalog.changed",
+        "federation.changed",
+        "dead_drop.ready"
       ]
     },
     "RevokeReason": {

@@ -1706,6 +1706,12 @@ pub(crate) fn trust_call_answered(core: &Arc<Core>, call: &PersonCall, key: &str
         );
         super::peer::changed(core);
         core.changed(What::Read(Topic::Boards));
+        if matches!(next_state, A2ATrustState::Allowed { .. }) {
+            let core_pull = core.clone();
+            tokio::spawn(async move {
+                super::peer_a2a::pull_dead_drops_all(&core_pull).await;
+            });
+        }
         return;
     }
     let Some((org, member)) = parse_trust_call_key(key) else {

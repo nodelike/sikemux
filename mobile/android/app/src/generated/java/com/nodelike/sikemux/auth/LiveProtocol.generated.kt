@@ -67,6 +67,8 @@ enum class AccountEventType(
     OrgsChanged("orgs.changed"),
     SharesChanged("shares.changed"),
     CatalogChanged("catalog.changed"),
+    FederationChanged("federation.changed"),
+    DeadDropReady("dead_drop.ready"),
 
     /** A value added after this build, which it cannot act on. */
     Unknown("unknown"),

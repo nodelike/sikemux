@@ -293,6 +293,8 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         let space_summary = space_chief_summary(&core, &caller);
         let teammates =
             super::peer::teammates_summary(&core, (!all).then_some(project.as_str()), full);
+        let federated_peers =
+            super::peer::federated_peers_summary(&core, (!all).then_some(project.as_str()), full);
         if !full {
             let lines: Vec<String> = rows.iter().map(line).collect();
             let mut out = json!({ "project": project, "now": now, "agents": lines });
@@ -306,6 +308,10 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 if let Some((teammates, hint)) = teammates {
                     fields.insert("teammates".into(), teammates);
                     fields.insert("teammatesHint".into(), hint.into());
+                }
+                if let Some((peers, hint)) = federated_peers {
+                    fields.insert("federatedPeers".into(), peers);
+                    fields.insert("federatedPeersHint".into(), hint.into());
                 }
                 if let Some(hosts) = hosts {
                     fields.insert("hosts".into(), hosts);
@@ -347,6 +353,10 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             if let Some((teammates, hint)) = teammates {
                 fields.insert("teammates".into(), teammates);
                 fields.insert("teammatesHint".into(), hint.into());
+            }
+            if let Some((peers, hint)) = federated_peers {
+                fields.insert("federatedPeers".into(), peers);
+                fields.insert("federatedPeersHint".into(), hint.into());
             }
             if let Some(hosts) = hosts {
                 fields.insert("hosts".into(), hosts);

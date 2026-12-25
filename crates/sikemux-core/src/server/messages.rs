@@ -371,6 +371,19 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             .collect();
         return Ok(send_each(core, request, named).await);
     }
+    if let Some(result) = try_send_peer_a2a(
+        core,
+        request,
+        &from,
+        &to,
+        text.clone(),
+        answers.as_ref(),
+        switching,
+    )
+    .await
+    {
+        return result;
+    }
     super::hosts::peers::find(core, &to).await;
     let found = {
         let (core, request, answers) = (core.clone(), request.clone(), answers.clone());
@@ -567,6 +580,344 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         }
     }
     Ok(sent)
+}
+
+fn peer_first_word(name: &str) -> &str {
+    name.split_whitespace()
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(name)
+}
+
+fn matches_federated_person(peer: &super::peer_a2a::FederatedPeer, wanted: &str) -> bool {
+    peer.host.member_id.eq_ignore_ascii_case(wanted)
+        || peer.person_handle.eq_ignore_ascii_case(wanted)
+        || peer.host.member_name.eq_ignore_ascii_case(wanted)
+        || peer_first_word(&peer.host.member_name).eq_ignore_ascii_case(wanted)
+}
+
+fn matches_federated_org(peer: &super::peer_a2a::FederatedPeer, wanted: &str) -> bool {
+    peer.org_slug.eq_ignore_ascii_case(wanted)
+        || peer.federation.peer_org_id.eq_ignore_ascii_case(wanted)
+        || peer.federation.peer_org_name.eq_ignore_ascii_case(wanted)
+}
+
+struct ResolvedPeerA2A {
+    target: super::peer_send::A2ATarget,
+    scope_id: String,
+    is_cross_org: bool,
+    bound_folder: String,
+    project_binding: sikemux_accounts::peer::ProjectBinding,
+    to_agent: String,
+    peer_handle: String,
+    peer_label: String,
+}
+
+fn resolve_peer_a2a_target(
+    core: &Core,
+    project: &str,
+    from: &str,
+    to: &str,
+) -> Option<Result<ResolvedPeerA2A, String>> {
+    let trimmed = to.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Cross-org federated handle: `<org_slug>/<person>#@Chief` (or `#Chief`) or bare `<org_slug>/<person>`.
+    if let Some((org_raw, rest)) = trimmed.split_once('/') {
+        let org_part = org_raw.trim().trim_start_matches('@');
+        if org_part.is_empty() || org_part.contains(' ') {
+            return None;
+        }
+        let (person_raw, agent_opt) = match rest.split_once('#') {
+            Some((person, agent)) => (person.trim().trim_start_matches('@'), Some(agent.trim())),
+            None => (rest.trim().trim_start_matches('@'), None),
+        };
+        if person_raw.is_empty() {
+            return None;
+        }
+        let peers = super::peer_a2a::federated_peers_for_folder(core, Some(project));
+        let org_matches: Vec<&super::peer_a2a::FederatedPeer> = peers
+            .iter()
+            .filter(|peer| matches_federated_org(peer, org_part))
+            .collect();
+        if org_matches.is_empty() {
+            // Check whether the org exists on another project only when caller is not tainted.
+            if core.space().taint().external_chat(from).is_none() {
+                let elsewhere = super::peer_a2a::federated_peers_for_folder(core, None);
+                if elsewhere
+                    .iter()
+                    .any(|peer| matches_federated_org(peer, org_part))
+                {
+                    return Some(Err(format!(
+                        "Organization `{org_part}` is not federated with this project."
+                    )));
+                }
+            }
+            return None;
+        }
+        let matched: Vec<&super::peer_a2a::FederatedPeer> = org_matches
+            .iter()
+            .copied()
+            .filter(|peer| matches_federated_person(peer, person_raw))
+            .collect();
+        if matched.is_empty() {
+            let available: Vec<&str> = org_matches.iter().map(|p| p.handle.as_str()).collect();
+            return Some(Err(format!(
+                "No federated peer `{person_raw}` found in `{org_part}`. Available: {}",
+                available.join(", ")
+            )));
+        }
+        if matched.len() > 1 {
+            let choices: Vec<&str> = matched.iter().map(|p| p.handle.as_str()).collect();
+            return Some(Err(format!(
+                "More than one federated peer matches `{org_part}/{person_raw}`: {}",
+                choices.join(", ")
+            )));
+        }
+        let &peer = matched.first()?;
+        let Some(agent_raw) = agent_opt else {
+            return Some(Err(format!(
+                "Cross-org A2A requires an explicit target agent, e.g. `{}`",
+                peer.handle
+            )));
+        };
+        let to_agent = agent_raw.trim_start_matches('@').trim();
+        let to_agent = if to_agent.is_empty() {
+            "Chief".to_owned()
+        } else {
+            to_agent.to_owned()
+        };
+        let peer_handle = format!("{}/{}#@{}", peer.org_slug, peer.person_handle, to_agent);
+        let peer_label = format!(
+            "@{} ({}, {})",
+            to_agent,
+            if peer.host.member_name.trim().is_empty() {
+                peer.person_handle.as_str()
+            } else {
+                peer.host.member_name.trim()
+            },
+            if peer.federation.peer_org_name.trim().is_empty() {
+                peer.org_slug.as_str()
+            } else {
+                peer.federation.peer_org_name.trim()
+            }
+        );
+        return Some(Ok(ResolvedPeerA2A {
+            target: super::peer_send::A2ATarget {
+                from_org: peer.federation.local_org_id.clone(),
+                to_org: peer.federation.peer_org_id.clone(),
+                federation_id: Some(peer.federation.federation_id.clone()),
+                local_project_id: peer.federation.local_project_id.clone(),
+                member: peer.host.member_id.clone(),
+                hosts: peer.hosts.clone(),
+                server_id: peer.federation.server_id.clone(),
+            },
+            scope_id: peer.federation.federation_id.clone(),
+            is_cross_org: true,
+            bound_folder: peer.bound_folder.clone(),
+            project_binding: peer.project_binding.clone(),
+            to_agent,
+            peer_handle,
+            peer_label,
+        }));
+    }
+
+    // 2. Same-org A2A handle: `<person>#@<agent>` (distinct from read-only `agent_read`).
+    if let Some((person_raw, agent_raw)) = trimmed.split_once("#@") {
+        let person_part = person_raw.trim().trim_start_matches('@').trim();
+        if person_part.is_empty() {
+            return None;
+        }
+        let teammates = super::peer::teammates_of(core, project);
+        let matched: Vec<_> = teammates
+            .iter()
+            .filter(|tm| {
+                tm.person.member.eq_ignore_ascii_case(person_part)
+                    || tm.ask_target.eq_ignore_ascii_case(person_part)
+                    || tm.person.name.eq_ignore_ascii_case(person_part)
+                    || peer_first_word(&tm.person.name).eq_ignore_ascii_case(person_part)
+            })
+            .collect();
+        if matched.is_empty() {
+            return None;
+        }
+        if matched.len() > 1 {
+            let choices: Vec<String> = matched
+                .iter()
+                .map(|tm| format!("{} (\"{}#@Chief\")", tm.person.name, tm.ask_target))
+                .collect();
+            return Some(Err(format!(
+                "More than one teammate matches `{person_part}`: {}",
+                choices.join(", ")
+            )));
+        }
+        let &tm = matched.first()?;
+        let to_agent = agent_raw.trim().trim_start_matches('@');
+        let to_agent = if to_agent.is_empty() {
+            "Chief".to_owned()
+        } else {
+            to_agent.to_owned()
+        };
+        let hosts = super::peer::hosts_for_member(core, &tm.org_id, &tm.person.member);
+        let project_binding = tm
+            .shared_keys
+            .first()
+            .cloned()
+            .or_else(|| {
+                super::shares::share_keys(core, Path::new(project))
+                    .into_iter()
+                    .next()
+            })
+            .map(sikemux_accounts::peer::ProjectBinding::RepoHash)
+            .unwrap_or_else(|| {
+                sikemux_accounts::peer::ProjectBinding::ProjectUid(project.to_owned())
+            });
+        let peer_handle = format!("{}#@{}", tm.ask_target, to_agent);
+        let peer_label = format!("@{} ({})", to_agent, tm.person.name);
+        return Some(Ok(ResolvedPeerA2A {
+            target: super::peer_send::A2ATarget {
+                from_org: tm.org_id.clone(),
+                to_org: tm.org_id.clone(),
+                federation_id: None,
+                local_project_id: None,
+                member: tm.person.member.clone(),
+                hosts,
+                server_id: None,
+            },
+            scope_id: tm.org_id.clone(),
+            is_cross_org: false,
+            bound_folder: project.to_owned(),
+            project_binding,
+            to_agent,
+            peer_handle,
+            peer_label,
+        }));
+    }
+
+    None
+}
+
+async fn try_send_peer_a2a(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    from: &str,
+    to: &str,
+    text: String,
+    answers: Option<&Answering>,
+    switching: bool,
+) -> Option<Result<Value, String>> {
+    let project = super::caller::project_of(core, request);
+    let resolved = match resolve_peer_a2a_target(core, &project, from, to)? {
+        Ok(resolved) => resolved,
+        Err(err) => return Some(Err(err)),
+    };
+    if answers.is_some() {
+        return Some(Err(
+            "answers is only supported for local or linked-host agents, not peer A2A messages"
+                .into(),
+        ));
+    }
+    if switching {
+        return Some(Err("runOn cannot be used with peer A2A targets".into()));
+    }
+    if let Err(err) = core.peer().outbox.check_agent_rate_limit(from) {
+        return Some(Err(err));
+    }
+    let requested_thread_id = match super::caller::text_param(&request.params, "threadId", 128) {
+        Ok(id) => id.map(str::to_owned),
+        Err(err) => return Some(Err(err)),
+    };
+    let ctx = match super::peer_a2a::prepare_outbound_thread(
+        core,
+        from,
+        &resolved.scope_id,
+        &resolved.target.member,
+        resolved.is_cross_org,
+        requested_thread_id.as_deref(),
+    ) {
+        Ok(ctx) => ctx,
+        Err(err) => return Some(Err(err)),
+    };
+    let from_agent_name = core.names().name(from);
+    let from_agent = from_agent_name
+        .as_deref()
+        .map(|name| name.trim_start_matches('@').to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Chief".to_owned());
+    let from_agent_cli = core.workspaces().agent(from).map(|agent| agent.provider);
+    let from_org_slug = super::shares::org_name(core, &resolved.target.from_org)
+        .map(|name| super::peer_a2a::org_slug(&name));
+    let project_name = Path::new(&resolved.bound_folder)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
+    let message = sikemux_accounts::peer::PeerAgentMessage {
+        message_id: format!("a2a-msg-{}", uuid::Uuid::now_v7()),
+        thread_id: ctx.thread_id.clone(),
+        from_org: resolved.target.from_org.clone(),
+        from_org_slug,
+        federation_id: resolved.target.federation_id.clone(),
+        from_member: String::new(),
+        from_member_name: String::new(),
+        from_agent,
+        from_agent_cli,
+        to_agent: Some(resolved.to_agent.clone()),
+        project: resolved.project_binding.clone(),
+        project_name,
+        body: text,
+        reply_to: None,
+        hop: ctx.hop,
+        max_hops: Some(ctx.max_hops),
+        turn: ctx.turn,
+        max_turns: Some(ctx.max_turns),
+        created_at_ms: epoch_ms(),
+    };
+    let res = match super::peer_send::send_a2a_message(
+        core,
+        &resolved.target,
+        message.clone(),
+        Some(Path::new(&resolved.bound_folder)),
+        true,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => return Some(Err(err)),
+    };
+    let outcome = match res.delivery {
+        super::peer_send::A2ADeliveryMethod::Direct => MessageOutcome::Delivered,
+        super::peer_send::A2ADeliveryMethod::QueuedPullOnly
+        | super::peer_send::A2ADeliveryMethod::DeadDrop
+        | super::peer_send::A2ADeliveryMethod::PendingTrust
+        | super::peer_send::A2ADeliveryMethod::Outbox => MessageOutcome::Waiting,
+    };
+    super::peer_a2a::record_outbound_sent(
+        core,
+        &resolved.bound_folder,
+        &resolved.scope_id,
+        &resolved.target.to_org,
+        resolved.target.federation_id.as_deref(),
+        &resolved.target.member,
+        &resolved.peer_label,
+        &message,
+        from,
+        from_agent_name,
+        outcome,
+    );
+    let mut out = json!({
+        "to": resolved.peer_handle,
+        "delivery": res.delivery.as_str(),
+        "threadId": ctx.thread_id,
+        "messageId": message.message_id,
+        "hop": ctx.hop,
+        "turn": ctx.turn,
+    });
+    if let (Some(note), Some(fields)) = (res.note, out.as_object_mut()) {
+        fields.insert("note".into(), note.into());
+    }
+    Some(Ok(out))
 }
 
 /// What `author` decided in the last day by answering `target`'s questions that still stands, and how to

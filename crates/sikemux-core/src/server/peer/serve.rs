@@ -61,8 +61,14 @@ pub(crate) async fn serve(
                     if !ticket.is_cross_org() {
                         ticket.from_org = server.canonical_org_id(&ticket.from_org);
                     }
-                    let mut said = frames::<PeerSay>(reader);
-                    answer_v2(&core, &server, &from, ticket, &mut said, &mut writer).await
+                    if let Err(reason) =
+                        super::super::peer_a2a::verify_ticket_federation(&core, &ticket)
+                    {
+                        Some(refused(reason))
+                    } else {
+                        let mut said = frames::<PeerSay>(reader);
+                        answer_v2(&core, &server, &from, ticket, &mut said, &mut writer).await
+                    }
                 }
                 Err(refusal) => Some(refused(refusal.reason())),
             }
@@ -277,6 +283,9 @@ async fn answer_v2(
         if ticket.revocation_epoch < min_epoch {
             return Some(refused("the federation or peer ticket has been revoked"));
         }
+        if let Err(reason) = super::super::peer_a2a::verify_ticket_federation(core, &ticket) {
+            return Some(refused(reason));
+        }
         let left = u64::try_from(until - now()).unwrap_or(0);
         tokio::select! {
             next = said.recv() => match next? {
@@ -287,6 +296,11 @@ async fn answer_v2(
                             next.to_org = server.canonical_org_id(&next.to_org);
                             if !next.is_cross_org() {
                                 next.from_org = server.canonical_org_id(&next.from_org);
+                            }
+                            if let Err(reason) =
+                                super::super::peer_a2a::verify_ticket_federation(core, &next)
+                            {
+                                return Some(refused(reason));
                             }
                             let same = next.scope_id() == ticket.scope_id()
                                 && next.from_org == ticket.from_org

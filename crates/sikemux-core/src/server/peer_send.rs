@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use sikemux_accounts::peer::{
     AgentDeliveryStatus, ForwardedAskAction, ForwardedAskPayload, ForwardedAskReplyPayload,
     ForwardedPageBlob, ForwardedPictureBlob, GiveItemKind, GiveItemPayload, PeerAgentMessage,
-    PeerHear, PeerSay, WorkRequestMode, WorkRequestPayload, WorkStatusPayload, PEER_ALPN,
+    PeerHear, PeerSay, PeerTicketV2, WorkRequestMode, WorkRequestPayload, WorkStatusPayload,
+    CAP_A2A, MAX_DEAD_DROP_TTL_SECS, PEER_ALPN,
 };
 use sikemux_calls::baton::{BatonResumed, ResumeBatonParams};
 use sikemux_calls::harness::{PageSender, ReceivedKind};
@@ -29,7 +30,11 @@ use sikemux_view::calls::{CallForwarded, CallResult, PersonCall};
 use sikemux_view::teammates::Teammate;
 
 use crate::accounts::protocol::{PeerTicket, PeerTicketRequest};
+use crate::accounts::ServerId;
 use crate::server::access::Peer as AccessPeer;
+use crate::server::account::federations::{
+    self, DeadDropPostOutcome, DeadDropPostRequest, PeerTicketV2Request,
+};
 use crate::server::account::shares as registry;
 use crate::server::batons;
 use crate::server::changed::{ChangedCore, Topic, What};
@@ -388,6 +393,313 @@ pub(crate) enum SendOutcome {
     Unreachable,
 }
 
+pub(crate) enum V2SendOutcome {
+    Delivered,
+    QueuedPullOnly,
+    PendingTrust(String),
+    BusyOrRateLimited,
+    Refused(String),
+    Unreachable,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct A2ATarget {
+    pub(crate) from_org: String,
+    pub(crate) to_org: String,
+    pub(crate) federation_id: Option<String>,
+    pub(crate) local_project_id: Option<String>,
+    pub(crate) member: String,
+    pub(crate) hosts: Vec<String>,
+    pub(crate) server_id: Option<ServerId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum A2ADeliveryMethod {
+    Direct,
+    QueuedPullOnly,
+    DeadDrop,
+    PendingTrust,
+    Outbox,
+}
+
+impl A2ADeliveryMethod {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::QueuedPullOnly => "queued_pull_only",
+            Self::DeadDrop => "dead_drop",
+            Self::PendingTrust => "pending_trust",
+            Self::Outbox => "outbox",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct A2ASendResult {
+    pub(crate) delivery: A2ADeliveryMethod,
+    pub(crate) note: Option<String>,
+}
+
+pub(crate) async fn send_v2_frame_to_host(
+    server: &crate::server::registry::ServerContext,
+    ticket: &PeerTicketV2,
+    host: &str,
+    frame: &PeerSay,
+) -> V2SendOutcome {
+    let Some(endpoint) = server.remote.endpoint() else {
+        return V2SendOutcome::Unreachable;
+    };
+    let Ok(addr) = crate::server::hosts::addr_of_on(&server.remote, host, &[]) else {
+        return V2SendOutcome::Unreachable;
+    };
+    let Ok(Ok(connection)) =
+        tokio::time::timeout(SEND_TIMEOUT, endpoint.connect(addr, PEER_ALPN)).await
+    else {
+        return V2SendOutcome::Unreachable;
+    };
+    let Ok((mut writer, mut reader)) = connection.open_bi().await else {
+        return V2SendOutcome::Unreachable;
+    };
+    let opening = PeerSay::TicketV2 {
+        ticket: ticket.clone(),
+    };
+    if sikemux_client::join::send(&mut writer, &opening)
+        .await
+        .is_err()
+        || sikemux_client::join::send(&mut writer, frame)
+            .await
+            .is_err()
+    {
+        return V2SendOutcome::Unreachable;
+    }
+    let _ = writer.finish();
+    match sikemux_client::join::receive::<PeerHear>(&mut reader, SEND_TIMEOUT).await {
+        Ok(PeerHear::AgentMessageAck {
+            status: AgentDeliveryStatus::Delivered,
+            ..
+        })
+        | Ok(PeerHear::Ack { ok: true, .. }) => V2SendOutcome::Delivered,
+        Ok(PeerHear::AgentMessageAck {
+            status: AgentDeliveryStatus::QueuedPullOnly,
+            ..
+        }) => V2SendOutcome::QueuedPullOnly,
+        Ok(PeerHear::AgentMessageAck {
+            status: AgentDeliveryStatus::PendingTrust,
+            reason,
+            ..
+        }) => V2SendOutcome::PendingTrust(
+            reason.unwrap_or_else(|| "waiting for host owner to approve A2A trust".into()),
+        ),
+        Ok(PeerHear::AgentMessageAck {
+            status: AgentDeliveryStatus::HostBusy | AgentDeliveryStatus::RateLimited,
+            ..
+        }) => V2SendOutcome::BusyOrRateLimited,
+        Ok(PeerHear::AgentMessageAck {
+            status:
+                AgentDeliveryStatus::CapReached
+                | AgentDeliveryStatus::Revoked
+                | AgentDeliveryStatus::Rejected,
+            reason,
+            ..
+        }) => V2SendOutcome::Refused(reason.unwrap_or_else(|| "A2A message refused".into())),
+        Ok(PeerHear::Ack {
+            ok: false, reason, ..
+        }) => V2SendOutcome::Refused(reason.unwrap_or_else(|| "refused by peer host".into())),
+        Ok(PeerHear::Refused { reason }) => V2SendOutcome::Refused(reason),
+        Ok(PeerHear::Gone) => {
+            V2SendOutcome::Refused("peer is no longer sharing this project".into())
+        }
+        Ok(_) => V2SendOutcome::Refused("peer host needs an update for A2A v2 frames".into()),
+        Err(_) => V2SendOutcome::Unreachable,
+    }
+}
+
+/// Sends an A2A message over direct iroh `PEER_ALPN` first using `PeerTicketV2`, falling back
+/// automatically to an E2EE 72h dead-drop on `sikemux-ee` when the peer host is offline/busy.
+pub(crate) async fn send_a2a_message(
+    core: &Arc<Core>,
+    target: &A2ATarget,
+    mut message: PeerAgentMessage,
+    project_root: Option<&Path>,
+    enqueue_on_offline: bool,
+) -> Result<A2ASendResult, String> {
+    message.body = crate::server::peer_a2a::scrub_outbound_a2a_body(&message.body, project_root)?;
+
+    let (server, raw_from_org) = match (
+        target
+            .server_id
+            .as_ref()
+            .and_then(|id| core.servers().get(id)),
+        core.servers().for_org_str(&target.from_org),
+    ) {
+        (Some(server), Some((_, raw))) => (server, raw),
+        (Some(server), None) => (server, target.from_org.clone()),
+        (None, Some((server, raw))) => (server, raw),
+        (None, None) => {
+            return Err("no connected server owns the local organization for this A2A send".into());
+        }
+    };
+    let raw_to_org = if target.to_org == target.from_org {
+        raw_from_org.clone()
+    } else {
+        core.servers()
+            .for_org_str(&target.to_org)
+            .map(|(_, raw)| raw)
+            .unwrap_or_else(|| target.to_org.clone())
+    };
+
+    let mut hosts = target.hosts.clone();
+    if target.federation_id.is_none() {
+        for host in peer::hosts_for_member(core, &target.to_org, &target.member) {
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+    }
+    if hosts.is_empty() {
+        return Err("peer has no connected host registered for this project".into());
+    }
+
+    let mut first_ticket: Option<(String, PeerTicketV2)> = None;
+    let mut last_refused: Option<String> = None;
+    let mut last_ticket_err: Option<String> = None;
+    let mut saw_unreachable_or_busy = false;
+
+    for host in &hosts {
+        let ticket_req = PeerTicketV2Request {
+            from_org: raw_from_org.clone(),
+            to_org: Some(raw_to_org.clone()),
+            to: host.clone(),
+            federation_id: target.federation_id.clone(),
+            project_scope: Some(message.project.scope_key().to_owned()),
+            project_id: target.local_project_id.clone(),
+            caps: vec![CAP_A2A.to_owned()],
+            ttl_secs: Some(300),
+        };
+        let ticket = match federations::ticket_v2_on(core, &server, &ticket_req).await {
+            Ok(ticket) => ticket,
+            Err(err) => {
+                last_ticket_err = Some(err.to_string());
+                saw_unreachable_or_busy = true;
+                continue;
+            }
+        };
+        message.from_org = ticket.from_org.clone();
+        message.from_member = ticket.member.clone();
+        if message.from_member_name.is_empty() {
+            message.from_member_name = ticket.member_name.clone();
+        }
+        if first_ticket.is_none() {
+            first_ticket = Some((host.clone(), ticket.clone()));
+        }
+        let frame = PeerSay::AgentMessage {
+            id: 1,
+            message: Box::new(message.clone()),
+        };
+        match send_v2_frame_to_host(&server, &ticket, host, &frame).await {
+            V2SendOutcome::Delivered => {
+                return Ok(A2ASendResult {
+                    delivery: A2ADeliveryMethod::Direct,
+                    note: None,
+                });
+            }
+            V2SendOutcome::QueuedPullOnly => {
+                return Ok(A2ASendResult {
+                    delivery: A2ADeliveryMethod::QueuedPullOnly,
+                    note: Some(
+                        "Peer is configured as pull-only; message was queued for their @Chief's next local turn."
+                            .into(),
+                    ),
+                });
+            }
+            V2SendOutcome::PendingTrust(reason) => {
+                return Ok(A2ASendResult {
+                    delivery: A2ADeliveryMethod::PendingTrust,
+                    note: Some(reason),
+                });
+            }
+            V2SendOutcome::Refused(reason) => {
+                last_refused = Some(reason);
+            }
+            V2SendOutcome::BusyOrRateLimited | V2SendOutcome::Unreachable => {
+                saw_unreachable_or_busy = true;
+            }
+        }
+    }
+
+    if !saw_unreachable_or_busy {
+        if let Some(reason) = last_refused {
+            return Err(reason);
+        }
+    }
+
+    // Peer host(s) unreachable or busy -> seal an E2EE 72h dead-drop on the account server.
+    if let (Some((fallback_host, fallback_ticket)), Some(host_key)) =
+        (first_ticket, server.remote.host_key())
+    {
+        let ttl_secs = u64::try_from(MAX_DEAD_DROP_TTL_SECS).unwrap_or(72 * 3600);
+        let envelope = sikemux_remote::server::dead_drop::seal_dead_drop(
+            &host_key,
+            &fallback_host,
+            &fallback_ticket,
+            &message,
+            epoch_ms(),
+            ttl_secs,
+        )?;
+        let post_req = DeadDropPostRequest {
+            envelope,
+            ticket: Some(fallback_ticket),
+            from_org: Some(raw_from_org),
+            to_org: Some(raw_to_org),
+            federation_id: target.federation_id.clone(),
+            project_scope: Some(message.project.scope_key().to_owned()),
+            project_id: target.local_project_id.clone(),
+        };
+        match federations::post_dead_drop_on(&server, &post_req).await {
+            Ok(DeadDropPostOutcome::Queued(_)) => {
+                return Ok(A2ASendResult {
+                    delivery: A2ADeliveryMethod::DeadDrop,
+                    note: Some(
+                        "Peer host is offline or busy; sealed into an E2EE 72h dead-drop for delivery when they reconnect."
+                            .into(),
+                    ),
+                });
+            }
+            Ok(DeadDropPostOutcome::Conflict(reason))
+            | Ok(DeadDropPostOutcome::QuotaExceeded(reason)) => {
+                return Err(reason);
+            }
+            Err(err) => {
+                last_ticket_err = Some(err.to_string());
+            }
+        }
+    }
+
+    if enqueue_on_offline {
+        core.peer().outbox.enqueue(OutboxEntry {
+            id: message.message_id.clone(),
+            org: target.from_org.clone(),
+            member: target.member.clone(),
+            hosts,
+            created_at: epoch_ms(),
+            payload: QueuedKind::AgentMessage {
+                message: Box::new(message),
+            },
+        });
+        return Ok(A2ASendResult {
+            delivery: A2ADeliveryMethod::Outbox,
+            note: Some(
+                "Accounts server or peer host is currently unreachable; queued in local outbox for automatic retry."
+                    .into(),
+            ),
+        });
+    }
+
+    Err(last_refused
+        .or(last_ticket_err)
+        .unwrap_or_else(|| "peer host and dead-drop relay are unreachable".into()))
+}
+
 pub(crate) async fn send_frame_to_host(
     core: &Core,
     org: &str,
@@ -539,22 +851,64 @@ pub(crate) async fn flush_outbox(core: &Arc<Core>, org: Option<&str>, member: Op
                 PeerSay::WorkStatus { id: seq, status }
             }
             QueuedKind::AgentMessage { message } => {
-                let mut scrubbed = message.clone();
-                match crate::server::peer_a2a::scrub_outbound_a2a_body(&scrubbed.body, None) {
-                    Ok(body) => scrubbed.body = body,
-                    Err(reason) => {
-                        eprintln!(
-                            "sikemux core: blocked outbound A2A message {} via DLP: {reason}",
-                            scrubbed.message_id
-                        );
+                let target = if let Some(fed_id) = message.federation_id.as_deref() {
+                    let Some(fed) = core.peer().a2a.federation(fed_id) else {
+                        continue;
+                    };
+                    if !fed.is_active() || !fed.allows_cap(CAP_A2A) {
                         core.peer().outbox.remove_by_id(&entry.id);
                         continue;
                     }
+                    let mut hosts: Vec<String> = fed
+                        .peer_hosts
+                        .iter()
+                        .filter(|h| h.member_id == entry.member)
+                        .map(|h| h.host_key.clone())
+                        .collect();
+                    for h in &entry.hosts {
+                        if !hosts.contains(h) {
+                            hosts.push(h.clone());
+                        }
+                    }
+                    A2ATarget {
+                        from_org: fed.local_org_id,
+                        to_org: fed.peer_org_id,
+                        federation_id: Some(fed.federation_id),
+                        local_project_id: fed.local_project_id,
+                        member: entry.member.clone(),
+                        hosts,
+                        server_id: fed.server_id,
+                    }
+                } else {
+                    A2ATarget {
+                        from_org: entry.org.clone(),
+                        to_org: entry.org.clone(),
+                        federation_id: None,
+                        local_project_id: None,
+                        member: entry.member.clone(),
+                        hosts: entry.hosts.clone(),
+                        server_id: None,
+                    }
+                };
+                match send_a2a_message(core, &target, (**message).clone(), None, false).await {
+                    Ok(res) if res.delivery != A2ADeliveryMethod::PendingTrust => {
+                        core.peer().outbox.remove_by_id(&entry.id);
+                    }
+                    Ok(_) => {}
+                    Err(reason) => {
+                        let transient = reason.contains("unreachable")
+                            || reason.contains("timed out")
+                            || reason.contains("busy");
+                        if !transient {
+                            eprintln!(
+                                "sikemux core: dropped outbound A2A outbox message {}: {reason}",
+                                message.message_id
+                            );
+                            core.peer().outbox.remove_by_id(&entry.id);
+                        }
+                    }
                 }
-                PeerSay::AgentMessage {
-                    id: seq,
-                    message: scrubbed,
-                }
+                continue;
             }
         };
         match try_deliver_to_member(core, &entry.org, &entry.member, &entry.hosts, &frame).await {

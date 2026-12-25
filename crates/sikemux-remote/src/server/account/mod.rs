@@ -12,6 +12,7 @@ mod allowance;
 pub mod api;
 mod code;
 pub mod devices;
+pub mod federations;
 mod flags;
 mod kept;
 mod orgs;

@@ -397,7 +397,7 @@ pub(crate) fn teammates_summary(
         .map(|t| t.ask_target.as_str());
     let hint = match example {
         Some(target) => format!(
-            "Read-only ask: agent_read(agent: \"{target}\", question: \"...\") (or \"{target}#<agent>\" / \"{target}#<task>\")"
+            "Read-only ask: agent_read(agent: \"{target}\", question: \"...\") (or \"{target}#<agent>\" / \"{target}#<task>\"); A2A message: agent_send(to: \"{target}#@Chief\", text: \"...\")"
         ),
         None => "Teammates in your org become askable once they share an overlapping repository."
             .to_owned(),
@@ -469,6 +469,80 @@ pub(crate) fn teammates_summary(
                 }
             }
             obj
+        })
+        .collect();
+    Some((Value::Array(rows), hint))
+}
+
+/// Lists active cross-org federated peers bound to `project` (or all projects when `None`) for
+/// `agent_list`, without exposing raw emails (Rule #15).
+pub(crate) fn federated_peers_summary(
+    core: &Core,
+    project: Option<&str>,
+    full: bool,
+) -> Option<(Value, String)> {
+    let peers = crate::server::peer_a2a::federated_peers_for_folder(core, project);
+    if peers.is_empty() {
+        return None;
+    }
+    let example = peers
+        .first()
+        .map(|peer| peer.handle.as_str())
+        .unwrap_or("<org>/<person>#@Chief");
+    let hint = format!(
+        "Cross-org A2A: agent_send(to: \"{example}\", text: \"...\") (bounded internal-only sandbox; offline peers fall back to E2EE 72h dead-drop)"
+    );
+    if !full {
+        let lines: Vec<Value> = peers
+            .iter()
+            .map(|peer| {
+                let name = if peer.host.member_name.trim().is_empty() {
+                    peer.person_handle.as_str()
+                } else {
+                    peer.host.member_name.trim()
+                };
+                let org = if peer.federation.peer_org_name.trim().is_empty() {
+                    peer.org_slug.as_str()
+                } else {
+                    peer.federation.peer_org_name.trim()
+                };
+                let status = if peer.host.online {
+                    "online"
+                } else {
+                    "offline (dead-drop)"
+                };
+                Value::String(format!(
+                    "{name} ({org}) — {status} — send: \"{}\"",
+                    peer.handle
+                ))
+            })
+            .collect();
+        return Some((Value::Array(lines), hint));
+    }
+    let rows: Vec<Value> = peers
+        .iter()
+        .map(|peer| {
+            let name = if peer.host.member_name.trim().is_empty() {
+                peer.person_handle.as_str()
+            } else {
+                peer.host.member_name.trim()
+            };
+            let org = if peer.federation.peer_org_name.trim().is_empty() {
+                peer.org_slug.as_str()
+            } else {
+                peer.federation.peer_org_name.trim()
+            };
+            json!({
+                "name": name,
+                "member": peer.host.member_id,
+                "org": org,
+                "orgId": peer.federation.peer_org_id,
+                "orgSlug": peer.org_slug,
+                "federationId": peer.federation.federation_id,
+                "handle": peer.handle,
+                "status": if peer.host.online { "online" } else { "offline" },
+                "hosts": peer.hosts.len(),
+            })
         })
         .collect();
     Some((Value::Array(rows), hint))
