@@ -792,21 +792,38 @@ fn natural_size(thumb: &Thumb, cx: &mut App) -> Option<Size<Pixels>> {
     Some(natural)
 }
 
+fn dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
+/// Reads an image's pixel dimensions via `Cursor<&[u8]>` so callers share `render_raster_at`'s
+/// image codec instantiations instead of pulling in `BufReader<File>` decoders.
+pub(crate) fn file_dimensions(path: &Path) -> Option<(u32, u32)> {
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.by_ref().take(65_536).read_to_end(&mut bytes).ok()?;
+    if let Some(dims) = dimensions_from_bytes(&bytes) {
+        return Some(dims);
+    }
+    if bytes.len() < 65_536 {
+        return None;
+    }
+    file.read_to_end(&mut bytes).ok()?;
+    dimensions_from_bytes(&bytes)
+}
+
 impl Shrunk {
     /// The picture's size as its header gives it, read without decoding the picture.
     fn header_size(&self) -> Option<Size<Pixels>> {
         let (width, height) = match self {
-            Shrunk::File(path) => image::ImageReader::open(path)
-                .ok()?
-                .with_guessed_format()
-                .ok()?
-                .into_dimensions()
-                .ok()?,
-            Shrunk::Sent(image) => image::ImageReader::new(std::io::Cursor::new(&image.bytes))
-                .with_guessed_format()
-                .ok()?
-                .into_dimensions()
-                .ok()?,
+            Shrunk::File(path) => file_dimensions(path)?,
+            Shrunk::Sent(image) => dimensions_from_bytes(&image.bytes)?,
             Shrunk::Remote(_) => return None,
         };
         Some(size(px(width as f32), px(height as f32)))

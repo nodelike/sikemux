@@ -35,6 +35,10 @@ macro_rules! host_work {
     };
 }
 
+fn finish<'a, T: serde::Serialize + 'a>(work: PluginFuture<'a, T>) -> PluginFuture<'a, Value> {
+    Box::pin(async move { reply(work.await?) })
+}
+
 macro_rules! code_host {
     ($($(#[$doc:meta])* $method:ident $name:literal $($read:ident)? ($ask:ty) -> $answer:ty;)*) => {
         /// A code host as Sikemux reads it. Each method takes the folder only
@@ -65,11 +69,12 @@ macro_rules! code_host {
             method: &str,
             input: Value,
         ) -> PluginResult<Value> {
-            match method {
-                "jobLogExcerpt" => reply(host.job_log_excerpt(dir, params(input)?).await?),
-                $($name => reply(host.$method(dir, params(input)?).await?),)*
-                _ => Err(PluginError::unknown_method(method)),
-            }
+            let work: PluginFuture<'_, Value> = match method {
+                "jobLogExcerpt" => finish(host.job_log_excerpt(dir, params(input)?)),
+                $($name => finish(host.$method(dir, params(input)?)),)*
+                _ => return Err(PluginError::unknown_method(method)),
+            };
+            work.await
         }
 
         pub fn reads(method: &str) -> bool {

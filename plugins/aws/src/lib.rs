@@ -69,8 +69,8 @@ impl Plugin for Aws {
                     let Account { profile } = params(input)?;
                     reply(agent_profile::pick(ctx, None, profile)?)
                 }
-                _ => match agent::call(ctx, method, input).await {
-                    Some(answer) => answer,
+                _ => match agent::call(ctx, method, input) {
+                    Some(work) => work.await,
                     None => Err(PluginError::unknown_method(method)),
                 },
             }

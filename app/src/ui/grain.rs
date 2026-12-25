@@ -662,7 +662,10 @@ fn read(wanted: Baked, cx: &mut App) {
 fn bake(path: &Path, glow_size: f32) -> Option<Arc<RenderImage>> {
     use image::imageops::{self, FilterType};
 
-    let decoded = image::open(path)
+    let bytes = std::fs::read(path)
+        .inspect_err(|error| eprintln!("sikemux: the pane picture does not open: {error}"))
+        .ok()?;
+    let decoded = image::load_from_memory(&bytes)
         .inspect_err(|error| eprintln!("sikemux: the pane picture does not open: {error}"))
         .ok()?;
     let fitted = match decoded.width().max(decoded.height()) > PICTURE_LONGEST {
