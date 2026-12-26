@@ -313,10 +313,24 @@ impl Workbench {
         true
     }
 
+    /// Whether the project in front has files on its host, or is getting them.
+    pub(crate) fn has_files_here(&self) -> bool {
+        self.project()
+            .is_none_or(|project| !project.local_roots().is_empty() || project.cloning.is_some())
+    }
+
+    /// The tab rail's pages for the project in front, and the one shown whatever it is.
+    pub(crate) fn rail_pages(&self) -> Vec<TabRailPage> {
+        let files = self.has_files_here() || self.rails.page == TabRailPage::Files;
+        (crate::pane_kind::PAGES.into_iter())
+            .filter(|page| files || *page != TabRailPage::Files)
+            .collect()
+    }
+
     /// Follows a scroll over the tab rail; true when it took it as a swipe between pages.
     fn swipe_rail(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) -> bool {
         let front = self.rails.page;
-        let around = Around::in_order(&crate::pane_kind::PAGES, &front);
+        let around = Around::in_order(&self.rail_pages(), &front);
         match self.rails.slide.scroll(event, &front, &around) {
             Scrolled::Ignored => return false,
             Scrolled::Glided => return true,
@@ -346,6 +360,7 @@ impl Workbench {
     /// Shows another of the tab rail's pages, springing over to it.
     pub fn show_rail_page(&mut self, page: TabRailPage, cx: &mut Context<Self>) {
         let was = std::mem::replace(&mut self.rails.page, page);
+        let pages = self.rail_pages();
         if was != page {
             self.pages.leave();
             if page == TabRailPage::Pages {
@@ -356,7 +371,7 @@ impl Workbench {
             }
             self.keep_rails(cx);
         }
-        if let Some(moved) = self.rails.slide.turn(was, page, &crate::pane_kind::PAGES) {
+        if let Some(moved) = self.rails.slide.turn(was, page, &pages) {
             settle_part(
                 self,
                 moved,
@@ -554,7 +569,7 @@ pub fn rail(
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let front = bench.rails.page;
-    let around = Around::in_order(&crate::pane_kind::PAGES, &front);
+    let around = Around::in_order(&bench.rail_pages(), &front);
     let (shown, start, motion) = bench.rails.slide.shown(front, || around);
     let cards = shown
         .into_iter()

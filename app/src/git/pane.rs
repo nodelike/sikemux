@@ -247,11 +247,10 @@ impl GitPane {
         repo: String,
         name: SharedString,
         mode: DiffMode,
-        eager: bool,
         bench: WeakEntity<Workbench>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut pane = Self {
+        Self {
             core,
             out_of_reach: None,
             project_repo: repo.clone(),
@@ -274,23 +273,23 @@ impl GitPane {
             section: Some(name),
             trouble: None,
             outcome: None,
-            loaded: eager,
+            loaded: false,
             reading: false,
             read_again: false,
             ask: None,
             asked: Vec::new(),
             flash_card: None,
             focus: cx.focus_handle(),
-        };
-        if eager {
-            pane.read_worktrees(cx);
-            pane.refresh_status(cx);
         }
-        pane
     }
 
     pub(super) fn is_loaded(&self) -> bool {
         self.loaded
+    }
+
+    /// Whether its status was asked for and has never come.
+    pub(super) fn is_first_read(&self) -> bool {
+        self.reading && self.status.is_none()
     }
 
     pub(super) fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
@@ -1380,6 +1379,8 @@ impl Render for GitPane {
         let bar: AnyElement = self.top_bar(cx);
         let away = (self.out_of_reach.clone()).map(|host| away_strip(host, cx));
         let stream = review(self, window, cx);
+        let place = self.place().clone();
+        let elsewhere = super::elsewhere_under(&self.bench, &place, &[&self.project_repo], cx);
         ui::pane(cx)
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|pane, event: &gpui_kit::KeyDownEvent, _, cx| {
@@ -1395,7 +1396,8 @@ impl Render for GitPane {
                     .flex_col()
                     .child(bar)
                     .children(away)
-                    .child(div().flex_1().min_h_0().child(stream)),
+                    .child(div().flex_1().min_h_0().child(stream))
+                    .children(elsewhere),
             )
     }
 }

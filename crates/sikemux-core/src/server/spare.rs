@@ -366,7 +366,10 @@ pub(crate) async fn new_terminal(core: &Arc<Core>, params: NewTerminal) -> CoreR
         let id = home_shell(core).await?;
         return super::layout::show_terminal(core, At::terminals(), id, None);
     }
-    let id = project_shell(core, &params.project).await?;
+    let id = match params.folder {
+        Some(folder) => shell_in(core, folder_target(core, &params.project, folder)?).await?,
+        None => project_shell(core, &params.project).await?,
+    };
     super::layout::show_terminal(core, At::project(&params.project), id, None)
 }
 
@@ -417,7 +420,27 @@ fn at_home(session_id: String, session_name: String) -> PtyContext {
 pub(crate) async fn project_shell(core: &Arc<Core>, project: &str) -> CoreResult<SessionId> {
     let target = project_target(core, project)
         .ok_or_else(|| CoreError::from("that project is not on this host"))?;
-    if let Some(id) = take(core, project, &target.cwd) {
+    shell_in(core, target).await
+}
+
+/// `project` with its shell in `folder`, which has to be in one of the project's own folders.
+fn folder_target(core: &Core, project: &str, folder: PathBuf) -> CoreResult<ShellTarget> {
+    let target = project_target(core, project)
+        .ok_or_else(|| CoreError::from("that project is not on this host"))?;
+    let held = (core.workspace_view().projects.iter())
+        .find(|held| held.id == project)
+        .is_some_and(|held| (held.local_roots().iter()).any(|root| folder.starts_with(&root.path)));
+    if !held || !folder.is_dir() {
+        return Err("that folder is not in this project".into());
+    }
+    Ok(ShellTarget {
+        cwd: folder.to_string_lossy().into_owned(),
+        ..target
+    })
+}
+
+async fn shell_in(core: &Arc<Core>, target: ShellTarget) -> CoreResult<SessionId> {
+    if let Some(id) = take(core, &target.id, &target.cwd) {
         return Ok(id);
     }
     let size = opening_size(core);

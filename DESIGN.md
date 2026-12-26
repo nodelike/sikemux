@@ -162,9 +162,19 @@ made for other apps.
   one calm line with a way to attach one, never a warning. With one, git reads as it always has.
   With several, Changes is one scroll of them: a 40px row names each repository with its branch,
   commits to move and its own Pull, Push and pull request, over its files. Those with changes come
-  first, files start shut so a large diff never buries the next repository, and the names stay
-  pinned while their files pass. The bar pulls, pushes and fetches them all at once; one that is
+  first, a clean one is its row alone, files start shut so a large diff never buries the next
+  repository, and the names stay pinned while their files pass. Rows come from what the project
+  already knows; a repository is read only once it is in view. The bar pulls, pushes and fetches them all at once; one that is
   refused says why under its own name, with **Pull and retry**, and the others still finish.
+- Files shows a project's only folder as a flat tree, under one line with its branch and how
+  much changed. Several repositories and folders are bold rows of one tree, the main one open,
+  each with its branch and a dot when it changed; hover opens a terminal there. The rail drops
+  Files and Changes while a project has nothing here for them.
+- Repositories this host has no copy of fold to one muted **Not on this host (N)** line under
+  Files and Changes, each offering **Clone** and **Link folder…** on hover.
+- Finder and `+` rows name the repository only when there are several to tell apart. A few
+  artifacts join the files of such a project; one with no folder searches its Library alone.
+- Home's branch chip counts instead with several repositories: `3/13 repos · 2 changed`.
 - New project asks for a name and offers no repository, a new one or existing ones, on one
   small sheet. Settings keeps a project's repositories as rows under General. Main is a star,
   as in Changes; detaching leaves the folder alone, so it asks nothing and offers Undo.

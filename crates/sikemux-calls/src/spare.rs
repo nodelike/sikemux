@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use sikemux_view::layout::At;
 
@@ -7,6 +9,9 @@ pub struct NewTerminal {
     pub project: String,
     #[serde(default)]
     pub terminals: bool,
+    /// The folder of the project to start in, where the core would choose another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
 }
 
 impl NewTerminal {
@@ -14,6 +19,7 @@ impl NewTerminal {
         Self {
             project: String::new(),
             terminals: true,
+            folder: None,
         }
     }
 }

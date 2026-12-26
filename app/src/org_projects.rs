@@ -164,6 +164,11 @@ impl Workbench {
         (self.repos_arriving.iter()).any(|(held, id)| held == project && id == repo)
     }
 
+    fn repos_arriving_moved(&self, cx: &mut Context<Self>) {
+        self.parts.redraw_stage(cx);
+        self.parts.redraw(&self.parts.agents, cx);
+    }
+
     /// Clones or links `repos` of an organization's project one after another.
     pub(crate) fn get_repos(
         &mut self,
@@ -181,7 +186,7 @@ impl Workbench {
             .into_iter()
             .filter(|repo| (self.repos_arriving).insert((project.clone(), repo.id.clone())))
             .collect();
-        self.parts.redraw_stage(cx);
+        self.repos_arriving_moved(cx);
         cx.spawn(async move |bench, cx| {
             let mut here = Vec::new();
             let mut refused = Vec::new();
@@ -216,7 +221,7 @@ impl Workbench {
                 let key = (project.clone(), repo.id.clone());
                 let _ = bench.update(cx, |bench, cx| {
                     bench.repos_arriving.remove(&key);
-                    bench.parts.redraw_stage(cx);
+                    bench.repos_arriving_moved(cx);
                 });
             }
             let _ = bench.update(cx, |bench, cx| {

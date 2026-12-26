@@ -133,13 +133,15 @@ pub(super) fn pages(bench: &Workbench, cx: &mut Context<Workbench>) -> impl Into
                     page.child(ui::corner_dot(Tokens::get(cx).danger, cx))
                 }),
         )
-        .child(page(
-            "page-files",
-            Icon::File,
-            t!("Files").into(),
-            TabRailPage::Files,
-            cx,
-        ))
+        .children(bench.rail_pages().contains(&TabRailPage::Files).then(|| {
+            page(
+                "page-files",
+                Icon::File,
+                t!("Files").into(),
+                TabRailPage::Files,
+                cx,
+            )
+        }))
         .child(page(
             "page-pages",
             Icon::Library,

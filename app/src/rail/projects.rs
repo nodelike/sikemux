@@ -468,6 +468,16 @@ fn project_menu(
                         }))),
                 );
             }
+            if let Some(id) = attaches.clone() {
+                popup = popup.item(
+                    ui::MenuRow::new(t!("Attach folder…"))
+                        .icon(Icon::FolderPlus)
+                        .item(cx)
+                        .on_click(act(Rc::new(move |bench, _, cx| {
+                            bench.choose_folders(&id, cx)
+                        }))),
+                );
+            }
             if let Some(id) = relocates.clone().filter(|_| !path.is_dir()) {
                 popup = popup.item(
                     ui::MenuRow::new(t!("Relocate folder…"))
@@ -936,7 +946,12 @@ fn surfaces(
         .is_none_or(|project| project.has_local_repos() || project.cloning.is_some());
     for (index, surface) in crate::pane_kind::SURFACES.into_iter().enumerate() {
         let (kind, command) = (surface.kind, surface.command);
-        if kind == PaneKind::Git && !has_repos && front != Some(kind) {
+        let nothing_here = match kind {
+            PaneKind::Git => !has_repos,
+            PaneKind::Files => !workbench.has_files_here(),
+            _ => false,
+        };
+        if nothing_here && front != Some(kind) {
             continue;
         }
         let bench = bench.clone();

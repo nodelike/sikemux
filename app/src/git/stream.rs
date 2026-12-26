@@ -27,6 +27,8 @@ use crate::workbench::Workbench;
 use crate::{see_through, toast};
 
 const HEAD_HEIGHT: f32 = 40.;
+/// How much of the list is taken to be in view before it is first drawn.
+const FIRST_HEIGHT: f32 = 800.;
 /// How far a file's name is from the edge, which its repository's name shares.
 const NAME_INSET: f32 = 28.;
 /// Files past the first one showing whose diffs are read ahead of being scrolled to, and the
@@ -35,9 +37,8 @@ const READ_AHEAD: usize = 24;
 const READ_AHEAD_ROWS: usize = 400;
 /// Rows below the top one that can reach what is pinned over them.
 const PINNED_OVER: usize = 12;
-/// How many dirty repository sections expand and fetch full status eagerly on mount;
-/// clean repositories and additional dirty sections seed collapsed from cached chips.
-const MAX_EAGER_SECTIONS: usize = 3;
+/// Repositories whose changes are read at a time, from the top of what is in view down.
+const FIRST_READS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
@@ -164,16 +165,6 @@ impl RepoStream {
             return;
         }
         let mut kept = std::mem::take(&mut self.sections);
-        let multi = repos.len() > 1;
-        let mut eager_dirty = kept
-            .iter()
-            .filter(|held| {
-                !held.shut
-                    && repos
-                        .iter()
-                        .any(|r| r.path == held.listed.path && r.name == held.listed.name)
-            })
-            .count();
         for (place, repo) in repos.iter().enumerate() {
             let main = main == Some(repo.path.as_str());
             let at = (kept.iter())
@@ -186,20 +177,11 @@ impl RepoStream {
                 self.sections.push(section);
                 continue;
             }
-            let (shut, eager) = if !multi {
-                (false, true)
-            } else if repo.changes > 0 && eager_dirty < MAX_EAGER_SECTIONS {
-                eager_dirty += 1;
-                (false, true)
-            } else {
-                (true, false)
-            };
             let (core, bench) = (self.core.clone(), self.bench.clone());
             let (path, name) = (repo.path.clone(), repo.name.clone());
             let (mode, away, width) = (self.mode, self.out_of_reach.clone(), self.width);
             let pane = cx.new(|cx| {
-                let mut pane =
-                    GitPane::section_deferred(core, path, name.into(), mode, eager, bench, cx);
+                let mut pane = GitPane::section_deferred(core, path, name.into(), mode, bench, cx);
                 pane.set_out_of_reach(away, cx);
                 pane.set_width(width);
                 pane
@@ -212,7 +194,7 @@ impl RepoStream {
                 listed: repo.clone(),
                 _redraw: cx.observe(&pane, |_, _, cx| cx.notify()),
                 pane,
-                shut,
+                shut: false,
                 agent: SharedString::default(),
             });
         }
@@ -235,14 +217,13 @@ impl RepoStream {
         cx: &mut Context<Self>,
     ) {
         for section in &self.sections {
-            let loaded = section.pane.read(cx).is_loaded();
-            if loaded || !section.shut {
+            if section.pane.read(cx).is_loaded() {
                 section
                     .pane
                     .update(cx, |pane, cx| pane.git_moved(project, paths, cx));
                 continue;
             }
-            // Collapsed unloaded sections only hydrate when a specific watched change hits their repo.
+            // A repository not read yet is only read when a specific watched change hits their repo.
             if let Some(project) = project {
                 let repo = section.pane.read(cx).repo.clone();
                 let touched = match paths {
@@ -355,9 +336,6 @@ impl RepoStream {
         if !folded {
             for section in &mut self.sections {
                 section.shut = false;
-                if section.listed.changes > 0 {
-                    section.pane.update(cx, |pane, cx| pane.ensure_loaded(cx));
-                }
             }
         }
         cx.notify();
@@ -421,6 +399,35 @@ impl RepoStream {
         }
         self.rows = rows;
         self.laid = laid;
+    }
+
+    /// Reads the repositories in view that the project listed with changes, a few at a time.
+    fn read_repos(&self, cx: &mut Context<Self>) {
+        let mut reading = (self.sections.iter())
+            .filter(|section| section.pane.read(cx).is_first_read())
+            .count();
+        let height = match self.list.viewport_bounds().size.height {
+            height if height > px(0.) => height,
+            _ => px(FIRST_HEIGHT),
+        };
+        let mut below = px(0.);
+        for index in self.list.logical_scroll_top().item_ix..self.rows.len() {
+            if below > height || reading >= FIRST_READS {
+                return;
+            }
+            below += (self.list.bounds_for_item(index))
+                .map_or(px(HEAD_HEIGHT), |bounds| bounds.size.height);
+            let Some(Row::Head(id)) = self.rows.get(index) else {
+                continue;
+            };
+            let unread = self.section(*id).filter(|section| {
+                !section.shut && section.listed.changes > 0 && !section.pane.read(cx).is_loaded()
+            });
+            if let Some(section) = unread {
+                section.pane.update(cx, |pane, cx| pane.ensure_loaded(cx));
+                reading += 1;
+            }
+        }
     }
 
     /// Reads the diffs of the files in view and those soon to be, and colours the open ones.
@@ -746,7 +753,11 @@ impl RepoStream {
                 };
                 let repos: Vec<_> = (stream.read(cx).sections.iter())
                     .map(|section| {
-                        let files = section.pane.read(cx).changed_files().len();
+                        let pane = section.pane.read(cx);
+                        let files = match pane.status_ok() {
+                            Some(_) => pane.changed_files().len(),
+                            None => section.listed.changes,
+                        };
                         (section.id, section.listed.name.clone(), files)
                     })
                     .collect();
@@ -1430,6 +1441,7 @@ impl Render for RepoStream {
         ui::forget_spots(|| "git-".into());
         self.lay_out(cx);
         self.reveal(cx);
+        self.read_repos(cx);
         self.read(cx);
         for section in &mut self.sections {
             section.agent = section.pane.read(cx).ask_agent_label(cx);
@@ -1437,6 +1449,11 @@ impl Render for RepoStream {
         let away = (self.out_of_reach.clone()).map(|host| away_strip(host, cx));
         let bar = self.top_bar(cx);
         let body = self.body(window, cx);
+        let place = self.core.place().clone();
+        let repos: Vec<_> = (self.sections.iter())
+            .map(|section| section.listed.path.as_str())
+            .collect();
+        let elsewhere = super::elsewhere_under(&self.bench, &place, &repos, cx);
         ui::pane(cx)
             .track_focus(&self.focus)
             .capture_key_down(
@@ -1456,7 +1473,8 @@ impl Render for RepoStream {
                     .flex_col()
                     .child(bar)
                     .children(away)
-                    .child(div().flex_1().min_h_0().child(body)),
+                    .child(div().flex_1().min_h_0().child(body))
+                    .children(elsewhere),
             )
     }
 }

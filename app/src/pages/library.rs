@@ -56,7 +56,7 @@ impl Scope {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Kind {
+pub(super) enum Kind {
     Docs,
     Visuals,
     Interactive,
@@ -66,7 +66,7 @@ enum Kind {
 impl Kind {
     const ALL: [Kind; 4] = [Kind::Docs, Kind::Visuals, Kind::Interactive, Kind::Slides];
 
-    fn of(page: &ListedPage) -> Self {
+    pub(super) fn of(page: &ListedPage) -> Self {
         match page.kind.as_str() {
             "markdown" | "document" | "pdf" => Kind::Docs,
             "image" | "screenshot" | "video" | "recording" => Kind::Visuals,
@@ -75,7 +75,7 @@ impl Kind {
         }
     }
 
-    fn icon(self) -> Icon {
+    pub(super) fn icon(self) -> Icon {
         match self {
             Kind::Docs => Icon::FileText,
             Kind::Visuals => Icon::Image,
@@ -191,7 +191,12 @@ impl Workbench {
         Some(found.collect())
     }
 
-    fn read_in_library(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn read_in_library(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.library.reading = Some(id.to_owned());
         self.library.failed = None;
         if self.library.foot.is_none() {

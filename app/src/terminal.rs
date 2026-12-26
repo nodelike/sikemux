@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Copy, InputEvent, InputState, Paste, SelectAll};
@@ -2287,10 +2288,23 @@ impl Workbench {
 
     /// Opens a terminal in the project `project` of the host at `place`.
     pub fn new_terminal_in(&self, place: Place, project: String, cx: &mut App) {
+        self.terminal_in(place, project, None, cx);
+    }
+
+    /// Opens a terminal in `folder`, one of those of the project in front.
+    pub(crate) fn new_terminal_at(&self, folder: &Path, cx: &mut App) {
+        if let Some(project) = self.project() {
+            let folder = Some(folder.to_owned());
+            self.terminal_in(self.place(), project.id.clone(), folder, cx);
+        }
+    }
+
+    fn terminal_in(&self, place: Place, project: String, folder: Option<PathBuf>, cx: &mut App) {
         self.take_keys_when_shown(TakesKeys::Terminal, cx);
         Target::new(&self.asks, place).call_typed::<call::NewTerminal>(NewTerminal {
             project,
             terminals: false,
+            folder,
         })
     }
 

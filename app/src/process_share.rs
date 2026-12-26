@@ -463,6 +463,7 @@ impl Workbench {
             .map(|project| NewTerminal {
                 project: project.id.clone(),
                 terminals: false,
+                folder: None,
             })
             .unwrap_or_else(NewTerminal::loose);
         let target = Target::new(&self.asks, place.clone());

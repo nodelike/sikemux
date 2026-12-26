@@ -303,8 +303,21 @@ pub fn tree_row(
     let Some(into) = into else {
         return draggable.into_any_element();
     };
+    lit_drops(draggable, into, this, cx)
+}
+
+/// The row of one of the project's own folders, which stays where it is and takes what is
+/// dropped on it.
+pub fn root_row(row: AnyElement, path: &Path, this: &Entity<Workbench>, cx: &App) -> AnyElement {
+    let row = div()
+        .id(SharedString::from(format!("root-{}", path.display())))
+        .child(row);
+    lit_drops(row, path, this, cx)
+}
+
+fn lit_drops(row: Stateful<Div>, into: &Path, this: &Entity<Workbench>, cx: &App) -> AnyElement {
     let hover = Tokens::get(cx).surface_hover;
-    takes_drops(draggable, into.to_owned(), this.downgrade())
+    takes_drops(row, into.to_owned(), this.downgrade())
         .drag_over::<DraggedPath>(move |style, _, _, _| style.bg(hover))
         .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(hover))
         .into_any_element()
