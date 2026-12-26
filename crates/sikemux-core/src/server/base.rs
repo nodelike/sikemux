@@ -419,6 +419,10 @@ pub(super) fn remote_above() -> RemoteAbove {
         },
         hosts_device_connected: hosts::device_connected,
         page_shares_retry_now: harness::pages::network_back,
+        triggers_wake: |core| {
+            core.triggers().wake.now();
+            core.triggers().mail_wake.notify_waiters();
+        },
         page_shares_signed_in: harness::pages::signed_in,
         hosts_wake: |core| {
             core.hosts().wake.now();

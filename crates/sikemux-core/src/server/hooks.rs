@@ -183,6 +183,11 @@ fn delivery(received: Received) -> Result<HookDelivery, String> {
     })
 }
 
+#[cfg(test)]
+pub(crate) fn handle_for_test(core: &Arc<Core>, received: Received) -> bool {
+    handle(core, received)
+}
+
 /// Whether the request is done with: taken by the triggers, or one that never could be.
 fn handle(core: &Arc<Core>, received: Received) -> bool {
     let id = received.id.clone();

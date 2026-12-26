@@ -70,12 +70,59 @@ fn a_closed_chat_keeps_only_its_timed_triggers() {
 
     let due = triggers.take_due(None, now);
     let fired: Vec<u64> = due.firing.iter().map(|firing| firing.trigger.id).collect();
-    assert_eq!(fired, [3]);
+    assert_eq!(fired, [3, 5]);
     assert!(due.firing[0].trigger.paused.is_some());
+    assert_eq!(due.firing[0].late, None);
+    assert!(due.firing[1].trigger.paused.is_some());
+    assert_eq!(due.firing[1].late, Some(Late::HostOff(1_000)));
     let left: Vec<u64> = (triggers.state.locked().triggers.iter())
         .map(|trigger| trigger.id)
         .collect();
     assert_eq!(left, [4]);
+}
+
+#[test]
+fn paused_one_shot_trigger_fires_late_instead_of_dropping_while_stopped_stays_kept() {
+    let triggers = Triggers::new(None);
+    let now = 2 * LATE_GRACE_MS;
+    triggers.state.locked().triggers = vec![
+        // Closed-chat one-shot trigger >15m late must fire with HostOff instead of dropping.
+        trigger(
+            1,
+            json!({ "kind": "once", "at": 1_000 }),
+            json!({ "paused": chat() }),
+        ),
+        // Manually stopped one-shot trigger must neither fire nor be dropped.
+        trigger(
+            2,
+            json!({ "kind": "once", "at": 1_000 }),
+            json!({ "stopped": 500 }),
+        ),
+        // Manually stopped + closed-chat one-shot trigger must also remain untouched.
+        trigger(
+            3,
+            json!({ "kind": "once", "at": 1_000 }),
+            json!({ "paused": chat(), "stopped": 500 }),
+        ),
+        // Closed-chat repeating daily schedule >15m late still skips ahead rather than firing late.
+        trigger(
+            4,
+            json!({ "kind": "daily", "minute": 600, "weekdays": [] }),
+            json!({ "paused": chat() }),
+        ),
+    ];
+
+    let due = triggers.take_due(None, now);
+    assert_eq!(due.firing.len(), 1);
+    assert_eq!(due.firing[0].trigger.id, 1);
+    assert_eq!(due.firing[0].late, Some(Late::HostOff(1_000)));
+    assert!(due.firing[0].last);
+
+    let state = triggers.state.locked();
+    let left: Vec<u64> = state.triggers.iter().map(|t| t.id).collect();
+    assert_eq!(left, [2, 3, 4]);
+    let daily = state.triggers.iter().find(|t| t.id == 4).unwrap();
+    assert!(daily.next_at.is_some_and(|next| next > now));
 }
 
 #[test]
@@ -423,4 +470,388 @@ async fn external_waits_excludes_standing_webhooks_schedules_board_and_work_trig
     assert!(waits
         .iter()
         .all(|w| w.agent_id.as_deref() == Some("agent-worker")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn network_back_wakes_triggers_and_mail_watchers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::server::ServerCore;
+
+    static WAKE_HITS: AtomicUsize = AtomicUsize::new(0);
+    fn record_wake(_core: &Arc<Core>) {
+        WAKE_HITS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    WAKE_HITS.store(0, Ordering::SeqCst);
+    let core = Core::new(Default::default(), None).unwrap();
+    let runner = tokio::spawn(crate::server::wake::serve(
+        core.clone(),
+        |c| &c.triggers().wake,
+        record_wake,
+    ));
+
+    // Wait for the startup pass, then arm a far-future deadline so `serve` enters `woken()`.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while WAKE_HITS.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("startup wake pass");
+
+    let far_future = sikemux_process::clock::epoch_ms() + 3_600_000;
+    core.triggers().wake.at(far_future);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while WAKE_HITS.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("deadline arm pass");
+
+    let mail_waiter = tokio::spawn({
+        let core = core.clone();
+        async move {
+            core.triggers().mail_wake.notified().await;
+        }
+    });
+    tokio::task::yield_now().await;
+
+    let before = WAKE_HITS.load(Ordering::SeqCst);
+    crate::server::remote::network_back(&core).await;
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while WAKE_HITS.load(Ordering::SeqCst) <= before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("network_back must poke core.triggers().wake");
+    tokio::time::timeout(Duration::from_secs(1), mail_waiter)
+        .await
+        .expect("network_back must notify mail_wake")
+        .expect("mail waiter task ok");
+
+    runner.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mirrored_webhook_delivery_returns_unhandled_without_deleting_remote_hook() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use iroh::SecretKey;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::accounts::hooks::{HookDelivery as Received, HookMethod};
+    use crate::server::remote_state::RemoteParts;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::ServerCore;
+
+    let deletes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let spy = tokio::spawn({
+        let deletes = deletes.clone();
+        async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if let Some(first_line) = req.lines().next() {
+                    let parts: Vec<&str> = first_line.split_whitespace().collect();
+                    if parts.len() >= 2 && parts[0] == "DELETE" {
+                        deletes.locked().push(parts[1].to_owned());
+                    }
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    core.remote()
+        .stand_in(SecretKey::generate(), Some("user_2abc"), Vec::new());
+    core.remote().set_accounts_api(&base);
+
+    let project_dir = dir.path().join("repo-takeover");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let identity = project.identity.unwrap_or_else(|| "repo-takeover".into());
+
+    let mirrored_hook = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let orphan_hook = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    core.triggers().change(|state| {
+        state.next_id = 1;
+        state.triggers.push(Trigger {
+            id: 1,
+            agent_id: "agent-chief".into(),
+            board: Some(folder.clone()),
+            work_project: None,
+            work_id: None,
+            title: "Shared webhook".into(),
+            prompt: "Handle event".into(),
+            when: TriggerWhen::Webhook {
+                url: "https://hooks.example/shared".into(),
+            },
+            next_at: None,
+            hook_id: Some(mirrored_hook.into()),
+            paused: None,
+            ci: None,
+            park: None,
+            rundeck: None,
+            check: None,
+            watch: None,
+            mail: None,
+            webhook_filter: None,
+            stopped: None,
+            set: None,
+            held: Vec::new(),
+            dropped: 0,
+            from_github: false,
+        });
+    });
+
+    // Stand down this host: active trigger moves into `mirrored`.
+    dispatch::stood_down(&core, Some(&identity), &folder, "agent-chief");
+    assert!(core.triggers().state.locked().triggers.is_empty());
+    assert!(core.triggers().has_mirrored_hook(mirrored_hook));
+
+    let make_received = |id: &str, hook_id: &str| Received {
+        id: id.into(),
+        hook: hook_id.into(),
+        received_at: "2026-12-26T10:00:00Z".into(),
+        method: HookMethod::Post,
+        headers: Vec::new(),
+        query: String::new(),
+        body: STANDARD.encode(br#"{"ok":true}"#),
+    };
+
+    // Delivery for a mirrored/stood-down hook must return handled=false and NEVER DELETE remotely.
+    let handled_mirrored = crate::server::hooks::handle_for_test(
+        &core,
+        make_received("deliv-mirrored", mirrored_hook),
+    );
+    assert!(
+        !handled_mirrored,
+        "mirrored webhook delivery must return handled=false so Postgres retries instead of dropping"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        deletes.locked().is_empty(),
+        "stood-down host must not DELETE mirrored webhook: {:?}",
+        *deletes.locked()
+    );
+
+    // Genuinely orphaned hook (in neither active nor mirrored triggers) still cleans up remotely.
+    let handled_orphan =
+        crate::server::hooks::handle_for_test(&core, make_received("deliv-orphan", orphan_hook));
+    assert!(handled_orphan);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while deletes.locked().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("orphan webhook should trigger DELETE /v1/hooks/{id}");
+    assert_eq!(*deletes.locked(), vec![format!("/v1/hooks/{orphan_hook}")]);
+
+    spy.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn standby_or_unleased_webhook_delivery_defers_for_retry_while_filtered_and_duplicate_ack() {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use sikemux_view::device::ShedDrainState;
+    use sikemux_view::workspace::HomePolicy;
+
+    use crate::accounts::hooks::{HookDelivery as Received, HookMethod};
+    use crate::server::host_mode::HostMode;
+    use crate::server::remote_state::RemoteParts;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{ServerConfig, ServerCore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = ServerConfig {
+        data_dir: Some(dir.path().to_owned()),
+        host_mode: HostMode::OrgShed,
+        shed_org_id: Some("org_test".into()),
+        ..ServerConfig::new(PathBuf::new())
+    };
+    let core = Core::built(config, crate::server::socket::not_listening(), 0).unwrap();
+
+    let project_dir = dir.path().join("org-repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let identity = "org-repo-identity".to_owned();
+    core.workspaces()
+        .set_identities(vec![(project.path.clone(), Some(identity.clone()))]);
+
+    let filter = webhook_filter::WebhookFilter::parse(&json!({
+        "action": "labeled"
+    }))
+    .unwrap();
+    let hook_id = "cccccccccccccccccccccccccccccccc";
+    core.triggers().change(|state| {
+        state.next_id = 10;
+        state.triggers.push(Trigger {
+            id: 10,
+            agent_id: "agent-chief".into(),
+            board: Some(folder.clone()),
+            work_project: None,
+            work_id: None,
+            title: "Ops hook".into(),
+            prompt: "Handle labeled event".into(),
+            when: TriggerWhen::Webhook {
+                url: "https://hooks.example/ops".into(),
+            },
+            next_at: None,
+            hook_id: Some(hook_id.into()),
+            paused: None,
+            ci: None,
+            park: None,
+            rundeck: None,
+            check: None,
+            watch: None,
+            mail: None,
+            webhook_filter: filter,
+            stopped: None,
+            set: None,
+            held: Vec::new(),
+            dropped: 0,
+            from_github: false,
+        });
+    });
+
+    let make_received = |id: &str, body: serde_json::Value| Received {
+        id: id.into(),
+        hook: hook_id.into(),
+        received_at: "2026-12-26T10:00:00Z".into(),
+        method: HookMethod::Post,
+        headers: Vec::new(),
+        query: String::new(),
+        body: STANDARD.encode(serde_json::to_vec(&body).unwrap()),
+    };
+
+    // 1. Standby host must return handled=false without polluting DedupeStore.
+    core.host_mode().set_drain_state(ShedDrainState::Standby);
+    assert!(
+        !crate::server::hooks::handle_for_test(
+            &core,
+            make_received("deliv-retry", json!({ "action": "labeled" }))
+        ),
+        "standby host must defer webhook delivery for retry"
+    );
+
+    // 2. Draining host must also return handled=false.
+    core.host_mode().set_drain_state(ShedDrainState::Draining);
+    assert!(
+        !crate::server::hooks::handle_for_test(
+            &core,
+            make_received("deliv-retry", json!({ "action": "labeled" }))
+        ),
+        "draining host must defer webhook delivery for retry"
+    );
+
+    // 3. Active host without the project's execution lease must return handled=false.
+    core.host_mode().set_drain_state(ShedDrainState::Active);
+    let now = sikemux_process::clock::epoch_ms();
+    core.leases()
+        .acquire(
+            &identity,
+            HomePolicy::ShedPinned,
+            "host-other",
+            "other",
+            true,
+            now,
+        )
+        .unwrap();
+    assert!(
+        !crate::server::hooks::handle_for_test(
+            &core,
+            make_received("deliv-retry", json!({ "action": "labeled" }))
+        ),
+        "unleased host must defer webhook delivery for retry"
+    );
+
+    // 4. Once this host acquires the lease, retrying the SAME delivery ID succeeds and creates a card.
+    assert!(core.leases().release(&identity, "host-other", now));
+    let this_host = core.remote().core_id().unwrap_or_default();
+    core.leases()
+        .acquire(
+            &identity,
+            HomePolicy::ShedPinned,
+            &this_host,
+            "this-shed",
+            true,
+            now,
+        )
+        .unwrap();
+    assert!(
+        crate::server::hooks::handle_for_test(
+            &core,
+            make_received("deliv-retry", json!({ "action": "labeled" }))
+        ),
+        "leased active host must accept retried delivery"
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !crate::server::board::project_view(&core, &folder)
+                .cards
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("retried delivery must not have been dropped by DedupeStore while standby/unleased");
+    let count_after_first = crate::server::board::project_view(&core, &folder)
+        .cards
+        .len();
+
+    // 5. Duplicate delivery ID still returns handled=true (no retry spin) and creates no extra card.
+    assert!(crate::server::hooks::handle_for_test(
+        &core,
+        make_received("deliv-retry", json!({ "action": "labeled" }))
+    ));
+    // 6. Delivery filtered out by `where` still returns handled=true (no retry spin) and creates no card.
+    assert!(crate::server::hooks::handle_for_test(
+        &core,
+        make_received("deliv-filtered", json!({ "action": "opened" }))
+    ));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        crate::server::board::project_view(&core, &folder)
+            .cards
+            .len(),
+        count_after_first
+    );
 }

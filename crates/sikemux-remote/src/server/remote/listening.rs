@@ -270,6 +270,7 @@ pub async fn network_back(core: &Arc<Core>) {
     }
     (core.remote_above().hosts_retry_now)(core);
     (core.remote_above().page_shares_retry_now)(core);
+    (core.remote_above().triggers_wake)(core);
     crate::server::share::network_back(core);
 }
 
