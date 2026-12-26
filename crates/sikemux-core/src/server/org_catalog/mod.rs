@@ -391,7 +391,21 @@ pub async fn sync_catalog(
     core: &Arc<Core>,
     params: OrgCatalogSyncParams,
 ) -> CoreResult<OrgCatalogSyncResult> {
-    sync::sync_all(core, params.org_id.as_deref(), false).await
+    if params.org_id.is_some() {
+        return sync::sync_all(core, params.org_id.as_deref(), false).await;
+    }
+    // A server that never said which organizations there are has none to sync, so it is asked first.
+    let mut unread = 0;
+    for server in core.servers().list() {
+        let none = (server.account.shown()).is_some_and(|account| account.orgs.is_empty());
+        if none || (server.account.shown().is_some() && !server.account.orgs_policy_reachable()) {
+            super::account::refresh_orgs_on(core, &server).await;
+            unread += usize::from(!server.account.orgs_policy_reachable());
+        }
+    }
+    let mut synced = sync::sync_all(core, None, false).await?;
+    synced.unread += unread;
+    Ok(synced)
 }
 
 /// Mints a short-lived repo-scoped Git credential via `POST /ee/v1/orgs/:orgId/projects/:projectId/git-token`.

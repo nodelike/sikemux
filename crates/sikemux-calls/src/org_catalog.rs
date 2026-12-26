@@ -342,6 +342,9 @@ pub struct OrgCatalogSyncParams {
 #[serde(rename_all = "camelCase")]
 pub struct OrgCatalogSyncResult {
     pub synced_orgs: usize,
+    /// Organizations, and servers, whose answer could not be read.
+    #[serde(default)]
+    pub unread: usize,
     pub projects_materialized: usize,
     pub projects_updated: usize,
     pub projects_revoked: usize,

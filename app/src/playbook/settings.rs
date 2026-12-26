@@ -43,13 +43,13 @@ pub(super) fn filter_count(
         "space".to_owned(),
         "browser profile".to_owned(),
         "who lands agents you".to_owned(),
-        "when a turn ends".to_owned(),
-        format!("check command {check_text}"),
         "same for every project notifications limits quiet hours outbound host-wide".to_owned(),
         "trust graduate decide without asking".to_owned(),
         "remove from sikemux".to_owned(),
     ];
+    let check_row = format!("check command {check_text}");
     let code_rows = [
+        "when a turn ends done checks pass",
         "branch git",
         "new checkouts setup verify fresh checkout sikemux.json",
         "ports heavy commands one at a time",
@@ -60,8 +60,10 @@ pub(super) fn filter_count(
     ];
     if without_code(bench, folder) {
         hits += usize::from("repositories git attach".contains(query));
+        hits += usize::from(!check_text.is_empty() && check_row.contains(query));
     } else {
         hits += code_rows.iter().filter(|hay| hay.contains(query)).count();
+        hits += usize::from(check_row.contains(query));
     }
     for hay in &static_rows {
         if hay.contains(query) {

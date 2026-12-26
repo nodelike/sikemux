@@ -358,6 +358,9 @@ pub(super) fn team_poster(
             t!("Check your connection and try again, or start with your own folders.")
         }
         (true, false) => t!("Ask your team to add you to one, or start with your own folders."),
+        (false, false) if welcome.join_failed => {
+            t!("Some of your team's projects couldn't be read. Choose one of these, or check again.")
+        }
         (false, _) => t!("Choose where to begin. The others stay in your project list."),
     };
     let label = match (empty, agent_first) {

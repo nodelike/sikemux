@@ -2314,6 +2314,7 @@ pub(crate) async fn sync_all(
                     if only_org.is_some() {
                         return Err(error);
                     }
+                    summary.unread += 1;
                     continue;
                 }
             };
@@ -2329,6 +2330,7 @@ pub(crate) async fn sync_all(
             only_org.is_some(),
         )?
         else {
+            summary.unread += 1;
             continue;
         };
 

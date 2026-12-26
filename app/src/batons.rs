@@ -123,6 +123,9 @@ pub(crate) fn resume_targets(bench: &Workbench, skip_profile: Option<&str>) -> V
             host: Some(host_id.clone()),
         });
     }
+    if let Some(project) = bench.project() {
+        targets.retain(|target| bench.may_run_on(&project.id, target.host.as_deref()));
+    }
     targets
 }
 
