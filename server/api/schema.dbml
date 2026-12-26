@@ -1342,6 +1342,22 @@ Table trigger_deliveries {
   }
 }
 
+Table scope_poller_leases {
+  scope_id text [not null, note: 'scope_id ~ \'^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$\'']
+  poller_key text [not null, note: '((length(poller_key) >= 1) AND (length(poller_key) <= 256)) AND (poller_key ~ \'^[A-Za-z0-9_.:/@-]+$\')']
+  holder_host_key text
+  lease_until timestamptz [not null]
+  fencing_epoch bigint [not null, default: 1, note: 'fencing_epoch >= 1']
+  required_capabilities text[] [not null, default: `'{}'::text[]`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (scope_id, poller_key) [pk]
+    lease_until [name: 'scope_poller_leases_expiry_idx']
+    holder_host_key [name: 'scope_poller_leases_holder_idx', note: 'where (holder_host_key IS NOT NULL)']
+  }
+}
+
 Ref: devices.user_id > users.id [delete: cascade]
 Ref: update_channels.update_id > updates.id [delete: cascade]
 Ref: events.user_id > users.id [delete: cascade]
@@ -1432,3 +1448,4 @@ Ref: scope_triggers.user_id > users.id [delete: cascade]
 Ref: trigger_deliveries.lease_holder_host_key > devices.key [delete: set null]
 Ref: trigger_deliveries.preferred_host_key > devices.key [delete: set null]
 Ref: trigger_deliveries.trigger_id > scope_triggers.trigger_id [delete: cascade]
+Ref: scope_poller_leases.holder_host_key > devices.key [delete: set null]

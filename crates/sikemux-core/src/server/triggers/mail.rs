@@ -8,7 +8,7 @@
 //!
 //! Quiet inboxes burn 0 LLM tokens and 0 browser tabs until a genuine matching human email arrives.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +20,7 @@ use sikemux_process::sync::Locked;
 use sikemux_view::chat::{FiredRequest, RequestHeader};
 
 use crate::server::chat::reset::when;
+use crate::server::hosts::lease::{PollerLeaseClaim, LEASE_RENEW_INTERVAL_MS, LEASE_TTL_MS};
 use crate::server::kept::Kept;
 use crate::server::mail::auth::{
     force_refresh_gmail_token, is_gmail_unauthorized, resolve_account, resolve_auth,
@@ -34,6 +35,7 @@ use crate::server::mail::sanitize::{wrap_untrusted_mail, EnvelopeMeta};
 use crate::server::parts::Parts;
 use crate::server::Core;
 
+use super::cloud::{poller_host_capabilities, poller_scope_id};
 use super::dispatch::{fire, on_board, on_work};
 use super::{Firing, Trigger, MAX_HELD_REQUESTS};
 
@@ -43,6 +45,8 @@ const MIN_POLL_SECS: u64 = 60;
 const MAX_POLL_SECS: u64 = 300;
 const IMAP_IDLE_REFRESH: Duration = Duration::from_secs(15 * 60);
 const MAX_SEEN_KEYS: usize = 10_000;
+/// Bounded maximum number of recent mail dedupe keys exported into Tier-1 E2EE sync.
+pub(crate) const MAX_SYNC_MAIL_SEEN_KEYS: usize = 500;
 const MAX_BACKOFF_SECS: u64 = 60;
 const INITIAL_BACKOFF_SECS: u64 = 2;
 
@@ -436,15 +440,105 @@ pub(crate) fn matches_spec(
     true
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct AccountCursor {
+pub struct AccountCursor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) gmail_history_id: Option<String>,
+    pub gmail_history_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) imap_uidvalidity: Option<u32>,
+    pub imap_uidvalidity: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) imap_last_uid: Option<u32>,
+    pub imap_last_uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub updated_at_ms: u64,
+}
+
+/// Bounded E2EE sync payload for mail poller cursors and recent dedupe keys (zero email bodies/PII).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailTriggerSyncSnapshot {
+    #[serde(default)]
+    pub accounts: BTreeMap<String, AccountCursor>,
+    #[serde(default)]
+    pub seen_keys: Vec<String>,
+}
+
+fn merge_account_cursor(local: &mut AccountCursor, incoming: &AccountCursor) -> bool {
+    let mut changed = false;
+
+    if let Some(inc_hist) = incoming.gmail_history_id.as_deref() {
+        let take_incoming = match local.gmail_history_id.as_deref() {
+            None => true,
+            Some(loc_hist) => match (loc_hist.parse::<u64>(), inc_hist.parse::<u64>()) {
+                (Ok(l), Ok(r)) => r > l,
+                _ => loc_hist != inc_hist && incoming.updated_at_ms > local.updated_at_ms,
+            },
+        };
+        if take_incoming {
+            local.gmail_history_id = Some(inc_hist.to_owned());
+            changed = true;
+        }
+    }
+
+    if let Some(inc_uv) = incoming.imap_uidvalidity {
+        match local.imap_uidvalidity {
+            None => {
+                local.imap_uidvalidity = Some(inc_uv);
+                local.imap_last_uid = incoming.imap_last_uid;
+                changed = true;
+            }
+            Some(loc_uv) if loc_uv == inc_uv => {
+                if let Some(inc_uid) = incoming.imap_last_uid {
+                    if local.imap_last_uid.is_none_or(|loc_uid| inc_uid > loc_uid) {
+                        local.imap_last_uid = Some(inc_uid);
+                        changed = true;
+                    }
+                }
+            }
+            Some(_) => {
+                if incoming.updated_at_ms > local.updated_at_ms {
+                    local.imap_uidvalidity = Some(inc_uv);
+                    local.imap_last_uid = incoming.imap_last_uid;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if incoming.updated_at_ms > local.updated_at_ms {
+        local.updated_at_ms = incoming.updated_at_ms;
+        changed = true;
+    }
+
+    changed
+}
+
+/// Captures mail poller cursors and bounded recent dedupe keys from `data_dir/mail-trigger-state.json`
+/// for Tier-1 E2EE cloud state snapshots. Returns `None` if no state exists yet.
+pub(crate) fn capture_mail_trigger_state(data_dir: &Path) -> Option<MailTriggerSyncSnapshot> {
+    if !data_dir.join(STATE_FILE).is_file() {
+        return None;
+    }
+    let store = MailTriggerStore::new(Some(data_dir));
+    let snap = store.export_sync_snapshot();
+    (!snap.accounts.is_empty() || !snap.seen_keys.is_empty()).then_some(snap)
+}
+
+/// Monotonically merges a decrypted Tier-1 E2EE mail cursor & dedupe snapshot into
+/// `data_dir/mail-trigger-state.json` without ever regressing newer local cursors.
+pub(crate) fn hydrate_mail_trigger_state(
+    data_dir: &Path,
+    snapshot: &MailTriggerSyncSnapshot,
+) -> usize {
+    if snapshot.accounts.is_empty() && snapshot.seen_keys.is_empty() {
+        return 0;
+    }
+    let store = MailTriggerStore::new(Some(data_dir));
+    store.merge_sync_snapshot(snapshot)
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -511,6 +605,7 @@ impl MailTriggerStore {
             return;
         }
         entry.gmail_history_id = Some(history_id);
+        entry.updated_at_ms = epoch_ms();
         self.kept.save(&*state);
     }
 
@@ -522,7 +617,57 @@ impl MailTriggerStore {
         }
         entry.imap_uidvalidity = Some(uidvalidity);
         entry.imap_last_uid = Some(last_uid);
+        entry.updated_at_ms = epoch_ms();
         self.kept.save(&*state);
+    }
+
+    /// Exports all mail account cursors and the newest `MAX_SYNC_MAIL_SEEN_KEYS` dedupe keys for
+    /// Tier-1 E2EE cloud sync across failover hosts.
+    pub(crate) fn export_sync_snapshot(&self) -> MailTriggerSyncSnapshot {
+        let state = self.state.locked();
+        let accounts = state
+            .accounts
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let skip = state
+            .seen_order
+            .len()
+            .saturating_sub(MAX_SYNC_MAIL_SEEN_KEYS);
+        let seen_keys = state.seen_order.iter().skip(skip).cloned().collect();
+        MailTriggerSyncSnapshot {
+            accounts,
+            seen_keys,
+        }
+    }
+
+    /// Monotonically merges an incoming E2EE cursor & dedupe snapshot into this host's mail store.
+    /// Returns the number of account cursors present in the incoming snapshot that were processed.
+    pub(crate) fn merge_sync_snapshot(&self, incoming: &MailTriggerSyncSnapshot) -> usize {
+        let mut state = self.state.locked();
+        let mut changed = false;
+        let mut merged_accounts = 0usize;
+        for (account_id, cursor) in &incoming.accounts {
+            let local = state.accounts.entry(account_id.clone()).or_default();
+            if merge_account_cursor(local, cursor) {
+                changed = true;
+            }
+            merged_accounts += 1;
+        }
+        let skip = incoming
+            .seen_keys
+            .len()
+            .saturating_sub(MAX_SYNC_MAIL_SEEN_KEYS);
+        for key in incoming.seen_keys.iter().skip(skip) {
+            if !key.is_empty() && !state.seen_set.contains(key) {
+                state.insert_seen(key.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.kept.save(&*state);
+        }
+        merged_accounts
     }
 
     /// Two-level dedupe across restarts: checks both normalized RFC `Message-ID` and
@@ -625,14 +770,44 @@ fn min_poll_interval(triggers: &[Trigger]) -> Duration {
         .unwrap_or_else(|| Duration::from_secs(DEFAULT_POLL_SECS))
 }
 
+async fn release_mail_lease(core: &Core, active_lease: &mut Option<PollerLeaseClaim>) {
+    if let Some(claim) = active_lease.take() {
+        core.leases()
+            .release_poller(
+                core,
+                &claim.scope_id,
+                &claim.poller_key,
+                claim.fencing_epoch,
+            )
+            .await;
+    }
+}
+
+fn mail_lease_valid(core: &Core, claim: &PollerLeaseClaim) -> bool {
+    core.leases()
+        .can_emit_poller(
+            &claim.scope_id,
+            &claim.poller_key,
+            &claim.holder_host,
+            claim.fencing_epoch,
+            epoch_ms(),
+        )
+        .is_ok()
+}
+
 async fn run_account_worker(core: Arc<Core>, account_id: String) {
     let mut backoff_secs = INITIAL_BACKOFF_SECS;
+    let mut active_lease: Option<PollerLeaseClaim> = None;
+    let poller_key = format!("mail:{account_id}");
     loop {
         let triggers = active_mail_triggers_for(&core, &account_id);
         if triggers.is_empty() {
+            release_mail_lease(&core, &mut active_lease).await;
             return;
         }
-        if super::super::swarm_safety::is_frozen(&core) {
+        if super::super::swarm_safety::is_frozen(&core) || core.host_mode().is_draining_or_standby()
+        {
+            release_mail_lease(&core, &mut active_lease).await;
             tokio::time::sleep(Duration::from_secs(15)).await;
             continue;
         }
@@ -642,13 +817,71 @@ async fn run_account_worker(core: Arc<Core>, account_id: String) {
             .into_iter()
             .find(|a| a.id == account_id)
         else {
+            release_mail_lease(&core, &mut active_lease).await;
             tokio::time::sleep(Duration::from_secs(30)).await;
             continue;
         };
 
+        let scope_id = poller_scope_id(&core, triggers.first());
+        let lease_still_good = active_lease
+            .as_ref()
+            .is_some_and(|claim| claim.scope_id == scope_id && mail_lease_valid(&core, claim));
+        if !lease_still_good {
+            if active_lease
+                .as_ref()
+                .is_some_and(|claim| claim.scope_id != scope_id)
+            {
+                release_mail_lease(&core, &mut active_lease).await;
+            } else {
+                active_lease = None;
+            }
+            let req_caps = vec!["mail".to_owned()];
+            let host_caps = poller_host_capabilities(&core, &["mail"]);
+            match core
+                .leases()
+                .acquire_poller(
+                    &core,
+                    &scope_id,
+                    &poller_key,
+                    &req_caps,
+                    &host_caps,
+                    LEASE_TTL_MS,
+                )
+                .await
+            {
+                Ok(Some(claim)) => {
+                    active_lease = Some(claim);
+                }
+                Ok(None) => {
+                    let wake = core.triggers().mail_wake.clone();
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(LEASE_RENEW_INTERVAL_MS),
+                        wake.notified(),
+                    )
+                    .await;
+                    continue;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "sikemux core: mail trigger worker for `{}` lease error ({backoff_secs}s): {error}",
+                        account.alias
+                    );
+                    let wake = core.triggers().mail_wake.clone();
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(backoff_secs), wake.notified())
+                            .await;
+                    backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
+                    continue;
+                }
+            }
+        }
+        let Some(claim) = active_lease.clone() else {
+            continue;
+        };
+
         let result = match &account.backend {
-            MailBackend::Gmail { .. } => poll_gmail_once(&core, &account, &triggers).await,
-            MailBackend::ImapSmtp { .. } => run_imap_idle_session(&core, &account).await,
+            MailBackend::Gmail { .. } => poll_gmail_once(&core, &account, &triggers, &claim).await,
+            MailBackend::ImapSmtp { .. } => run_imap_idle_session(&core, &account, &claim).await,
         };
 
         match result {
@@ -678,7 +911,11 @@ async fn poll_gmail_once(
     core: &Arc<Core>,
     account: &MailAccount,
     triggers: &[Trigger],
+    claim: &PollerLeaseClaim,
 ) -> Result<Duration, String> {
+    if !mail_lease_valid(core, claim) {
+        return Ok(Duration::ZERO);
+    }
     let ResolvedAuth::GmailBearer { mut access_token } = resolve_auth(core, account).await? else {
         return Err("Gmail backend requires an OAuth bearer token".to_owned());
     };
@@ -703,6 +940,9 @@ async fn poll_gmail_once(
             }
             Err(err) => return Err(err),
         };
+        if !mail_lease_valid(core, claim) {
+            return Ok(Duration::ZERO);
+        }
         store.set_gmail_history_id(&account.id, profile.history_id);
         return Ok(min_poll_interval(triggers));
     };
@@ -732,8 +972,14 @@ async fn poll_gmail_once(
                     }
                 }
                 for msg_id in &delta.added_message_ids {
+                    if !mail_lease_valid(core, claim) {
+                        return Ok(Duration::ZERO);
+                    }
                     match gmail::get_message(http, &access_token, msg_id, "full").await {
                         Ok(msg) => {
+                            if !mail_lease_valid(core, claim) {
+                                return Ok(Duration::ZERO);
+                            }
                             let event = InboundMailEvent {
                                 provider_msg_id: msg.id,
                                 thread_id: msg.thread_id,
@@ -756,12 +1002,18 @@ async fn poll_gmail_once(
                     }
                 }
             }
+            if !mail_lease_valid(core, claim) {
+                return Ok(Duration::ZERO);
+            }
             store.set_gmail_history_id(&account.id, delta.history_id);
             Ok(min_poll_interval(triggers))
         }
         Err(HistoryError::Expired) => {
             // Cursor expired (HTTP 404): cleanly re-anchor to current profile historyId.
             let profile = gmail::get_profile(http, &access_token).await?;
+            if !mail_lease_valid(core, claim) {
+                return Ok(Duration::ZERO);
+            }
             store.set_gmail_history_id(&account.id, profile.history_id);
             Ok(min_poll_interval(triggers))
         }
@@ -773,7 +1025,11 @@ async fn poll_gmail_once(
 async fn run_imap_idle_session(
     core: &Arc<Core>,
     account: &MailAccount,
+    claim: &PollerLeaseClaim,
 ) -> Result<Duration, String> {
+    if !mail_lease_valid(core, claim) {
+        return Ok(Duration::ZERO);
+    }
     let MailBackend::ImapSmtp {
         imap_host,
         imap_port,
@@ -819,6 +1075,10 @@ async fn run_imap_idle_session(
     let mut last_uid = match (cursor.imap_uidvalidity, cursor.imap_last_uid) {
         (Some(uv), Some(uid)) if uv == selected.uidvalidity => uid,
         _ => {
+            if !mail_lease_valid(core, claim) {
+                session.logout().await;
+                return Ok(Duration::ZERO);
+            }
             // First run or UIDVALIDITY changed: anchor at current UID tip without replaying history.
             let tip = selected.uidnext.saturating_sub(1);
             store.set_imap_cursor(&account.id, selected.uidvalidity, tip);
@@ -827,7 +1087,8 @@ async fn run_imap_idle_session(
     };
 
     loop {
-        if active_mail_triggers_for(core, &account.id).is_empty() {
+        if active_mail_triggers_for(core, &account.id).is_empty() || !mail_lease_valid(core, claim)
+        {
             session.logout().await;
             return Ok(Duration::ZERO);
         }
@@ -840,7 +1101,15 @@ async fn run_imap_idle_session(
         uids.dedup();
 
         for uid in uids {
+            if !mail_lease_valid(core, claim) {
+                session.logout().await;
+                return Ok(Duration::ZERO);
+            }
             if let Some(fetched) = session.uid_fetch_raw(uid).await? {
+                if !mail_lease_valid(core, claim) {
+                    session.logout().await;
+                    return Ok(Duration::ZERO);
+                }
                 let parsed = parse_raw_message(&fetched.raw);
                 let thread_id = parsed
                     .headers

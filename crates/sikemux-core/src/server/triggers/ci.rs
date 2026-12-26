@@ -19,6 +19,7 @@ use crate::git::Git;
 use crate::server::codehost::ci::Shown;
 use crate::server::codehost::repo::{self as codehost, Checks, Conclusion, CI_START_WAIT_MS};
 use crate::server::connection::blocking;
+use crate::server::hosts::lease::LEASE_TTL_MS;
 use crate::server::notify::{CiEnded, Signal};
 use crate::server::Core;
 
@@ -90,12 +91,16 @@ impl CiWatch {
     }
 
     /// The run or commit it waits on, which every agent waiting on it shares.
-    fn run(&self) -> String {
+    pub(super) fn run(&self) -> String {
         let on = match &self.on {
             CiOn::Commit(sha) => sha.clone(),
             CiOn::Run(id) => id_text(id),
         };
         format!("{} {on}", self.repo.id)
+    }
+
+    pub(super) fn poller_key(&self) -> String {
+        format!("ci:{}", self.run().replace(' ', ":"))
     }
 
     pub(super) fn after_push(&self) -> bool {
@@ -178,7 +183,7 @@ async fn watch_run_url(core: &Arc<Core>, dir: &str, on: &str) -> Result<(CiWatch
     let id = repo.id();
     let shown = format!("run {}", id_text(&parsed.run_id));
     let watch = CiWatch {
-        dir: dir.to_owned(),
+        dir: super::repo_path::encode_for_core(core, dir),
         fed: crate::server::codehost::ci::is_fed(core, &id),
         repo: repo.watched(),
         on: CiOn::Run(parsed.run_id),
@@ -234,7 +239,7 @@ async fn watch_in(core: &Arc<Core>, dir: &str, on: &str) -> Result<(CiWatch, Str
         }
     };
     let watch = CiWatch {
-        dir: dir.to_owned(),
+        dir: super::repo_path::encode_for_core(core, dir),
         fed: crate::server::codehost::ci::is_fed(core, &id),
         repo: repo.watched(),
         on,
@@ -258,8 +263,9 @@ pub(super) async fn after_push(
         return None;
     }
     let repo = codehost::of_project(core, &dir).await.ok()?;
+    let encoded_dir = super::repo_path::encode_for_core(core, &dir);
     Some(CiWatch {
-        dir,
+        dir: encoded_dir,
         fed: crate::server::codehost::ci::is_fed(core, &repo.id()),
         repo: repo.watched(),
         on: CiOn::Commit(sha),
@@ -490,12 +496,37 @@ pub(super) async fn look(core: Arc<Core>, id: u64, fresh: bool) {
 }
 
 async fn look_once(core: &Arc<Core>, id: u64, fresh: bool) {
-    let watch = {
+    let (watch, scope_id) = {
         let state = core.triggers().state.locked();
         let trigger = state.triggers.iter().find(|trigger| trigger.id == id);
-        trigger.and_then(|trigger| trigger.ci.clone())
+        (
+            trigger.and_then(|trigger| trigger.ci.clone()),
+            super::cloud::poller_scope_id(core, trigger),
+        )
     };
     let Some(watch) = watch else { return };
+    let poller_key = watch.poller_key();
+    let req_caps = vec!["ci".to_owned()];
+    let host_caps = super::cloud::poller_host_capabilities(core, &["ci"]);
+    let claim = match core
+        .leases()
+        .acquire_poller(
+            core,
+            &scope_id,
+            &poller_key,
+            &req_caps,
+            &host_caps,
+            LEASE_TTL_MS,
+        )
+        .await
+    {
+        Ok(Some(claim)) => claim,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("sikemux core: CI trigger {id} could not acquire poller lease: {error}");
+            return;
+        }
+    };
     crate::server::codehost::ci::start(core);
     let (said, how) = match ended(core, &watch, fresh).await {
         Ok(Ci::Ended(said, how)) => (said, how),
@@ -530,7 +561,12 @@ async fn look_once(core: &Arc<Core>, id: u64, fresh: bool) {
                 Some(watch.unread >= MAX_UNREAD)
             });
             match exceeded {
-                None => return,
+                None => {
+                    core.leases()
+                        .release_poller(core, &claim.scope_id, &claim.poller_key, claim.fencing_epoch)
+                        .await;
+                    return;
+                }
                 Some(false) => {
                     eprintln!("sikemux core: CI trigger {id} could not read its CI: {error}");
                     return;
@@ -544,11 +580,40 @@ async fn look_once(core: &Arc<Core>, id: u64, fresh: bool) {
             }
         }
     };
+    if core
+        .leases()
+        .can_emit_poller(
+            &claim.scope_id,
+            &claim.poller_key,
+            &claim.holder_host,
+            claim.fencing_epoch,
+            epoch_ms(),
+        )
+        .is_err()
+    {
+        return;
+    }
     let Some((mut trigger, in_flight)) =
         take_for_firing(core, |trigger: &Trigger| trigger.id == id)
     else {
+        core.leases()
+            .release_poller(
+                core,
+                &claim.scope_id,
+                &claim.poller_key,
+                claim.fencing_epoch,
+            )
+            .await;
         return;
     };
+    core.leases()
+        .release_poller(
+            core,
+            &claim.scope_id,
+            &claim.poller_key,
+            claim.fencing_epoch,
+        )
+        .await;
     if let (Some(since), CiEnded::Passed | CiEnded::Failed) = (watch.running_since, how) {
         core.waits()
             .took(&watch.waits_on(), epoch_ms().saturating_sub(since));

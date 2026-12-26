@@ -19,6 +19,7 @@ import {
   isScheduledKind,
   validateScheduleSpec,
 } from "./schedule.ts";
+import { pollerLeaseRoutes } from "./leases.ts";
 import { TRIGGER_OPTIONS } from "./ticker.ts";
 
 const TRIGGER_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -94,6 +95,8 @@ export function triggerRoutes({
     accept: ["host", "device", "session"],
   });
   const app = new Hono<AuthEnv>();
+
+  app.route("/leases", pollerLeaseRoutes({ db, verifier, limiter }));
 
   app.use(authed, perUser(limiter, "triggers", 240));
 

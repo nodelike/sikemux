@@ -82,6 +82,20 @@ pub(crate) fn set_capabilities(core: &Core, capabilities: Vec<String>) {
     *core.hooks().capabilities.locked() = capabilities;
 }
 
+pub(crate) fn host_capabilities(core: &Core) -> Vec<String> {
+    let mut caps = core.hooks().capabilities.locked().clone();
+    for repo_cap in super::triggers::repo_path::local_repo_capabilities(core) {
+        if caps.len() >= 128 {
+            break;
+        }
+        if !caps.iter().any(|existing| existing == &repo_cap) {
+            caps.push(repo_cap);
+        }
+    }
+    caps.truncate(128);
+    caps
+}
+
 #[allow(dead_code)]
 pub(crate) fn set_priority(core: &Core, priority: Option<i64>) {
     *core.hooks().priority.locked() = priority;
@@ -426,7 +440,7 @@ async fn session(core: &Arc<Core>, server: &ServerContext, url: &str) -> Ended {
         (!scopes.is_empty()).then_some(scopes)
     };
     let capabilities = {
-        let caps = core.hooks().capabilities.locked().clone();
+        let caps = host_capabilities(core);
         (!caps.is_empty()).then_some(caps)
     };
     let priority = *core.hooks().priority.locked();

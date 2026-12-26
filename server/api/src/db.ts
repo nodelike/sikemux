@@ -1012,6 +1012,19 @@ export interface Tables {
     created_at: CreatedAt;
     acked_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
   };
+  scope_poller_leases: {
+    scope_id: string;
+    poller_key: string;
+    holder_host_key: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    lease_until: Date;
+    fencing_epoch: ColumnType<string, number | undefined, number>;
+    required_capabilities: ColumnType<string[], string[] | undefined, string[]>;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
+  };
 }
 
 export interface Database {

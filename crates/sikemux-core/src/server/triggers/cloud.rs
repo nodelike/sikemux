@@ -63,6 +63,9 @@ pub(crate) struct SealedTriggerSpec {
     pub local_trigger_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_host_key: Option<String>,
+    /// Logical host-independent repository directory (`repo:<identity>[#<subpath>]`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_dir: Option<String>,
 }
 
 /// Target descriptor stored inside the E2EE `sealed_spec` for cross-host failover dispatch.
@@ -250,6 +253,47 @@ pub(crate) fn open_spec(
     serde_json::from_slice(&plain).map_err(|err| format!("parse unsealed trigger spec: {err}"))
 }
 
+/// AAD binding Tier-1 trigger cursor/dedupe state ciphertext to its `(scope_id, epoch)` tuple.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn trigger_state_aad(scope_id: &str, epoch: i64) -> String {
+    format!("sikemux:trigger-state:v1|{scope_id}|{epoch}")
+}
+
+/// Encrypts a bounded [`TriggerSyncState`] under the Scope Epoch Key (`AES-256-GCM`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn seal_trigger_sync_state(
+    scope_id: &str,
+    epoch: i64,
+    key: &[u8; 32],
+    state: &crate::cloud_state::TriggerSyncState,
+) -> Result<String, String> {
+    let plain =
+        serde_json::to_vec(state).map_err(|err| format!("serialize trigger sync state: {err}"))?;
+    let aad = trigger_state_aad(scope_id, epoch);
+    let sealed = seal_bytes(key, &aad, &plain)
+        .ok_or_else(|| "encrypt trigger sync state failed".to_owned())?;
+    Ok(STANDARD.encode(sealed))
+}
+
+/// Decrypts a base64 [`TriggerSyncState`] ciphertext under the Scope Epoch Key (`AES-256-GCM`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn open_trigger_sync_state(
+    scope_id: &str,
+    epoch: i64,
+    key: &[u8; 32],
+    sealed_b64: &str,
+) -> Result<crate::cloud_state::TriggerSyncState, String> {
+    let ciphertext = STANDARD
+        .decode(sealed_b64)
+        .map_err(|err| format!("decode trigger sync state base64: {err}"))?;
+    let aad = trigger_state_aad(scope_id, epoch);
+    let plain = open_bytes(key, &aad, &ciphertext).ok_or_else(|| {
+        "decrypt trigger sync state failed (wrong key or tampered AAD)".to_owned()
+    })?;
+    serde_json::from_slice(&plain)
+        .map_err(|err| format!("parse unsealed trigger sync state: {err}"))
+}
+
 /// Registers an active Scope Epoch Key on this host for sealing/unsealing Class B triggers.
 #[allow(dead_code)]
 pub(crate) fn register_scope_trigger_key(
@@ -297,6 +341,36 @@ pub(super) fn default_scope_id(core: &Core) -> Option<String> {
         .flatten()
 }
 
+/// Resolves the org-agnostic scope id used for poller leases (`mail`, `ci`, `rundeck`).
+pub(super) fn poller_scope_id(core: &Core, trigger: Option<&Trigger>) -> String {
+    trigger
+        .and_then(|t| t.scope_id.clone())
+        .or_else(|| default_scope_id(core))
+        .unwrap_or_else(|| "personal:local".to_owned())
+}
+
+/// Merges poller-specific capabilities (prioritized first) with this host's advertised
+/// capabilities, deduped and capped to the protocol `PollerLeaseAcquire` limit (32 items).
+pub(super) fn poller_host_capabilities(core: &Core, extra: &[&str]) -> Vec<String> {
+    let mut caps: Vec<String> = Vec::new();
+    for cap in extra {
+        let trimmed = cap.trim();
+        if !trimmed.is_empty() && !caps.iter().any(|existing| existing == trimmed) {
+            caps.push(trimmed.to_owned());
+        }
+    }
+    for cap in super::super::hooks::host_capabilities(core) {
+        if caps.len() >= 32 {
+            break;
+        }
+        if !caps.iter().any(|existing| existing == &cap) {
+            caps.push(cap);
+        }
+    }
+    caps.truncate(32);
+    caps
+}
+
 /// Records a cloud/offline schedule deduplication key under `(scope_id, 0, idempotency_key)`.
 /// Returns `true` if this is the first time seeing this slot, `false` if already fired.
 pub(crate) fn record_cloud_dedupe(
@@ -333,12 +407,27 @@ pub(super) fn build_put_payload(
         .map(str::to_owned)
         .unwrap_or_else(detect_local_iana_timezone);
     let (target_kind, target) = build_target_spec(core, trigger);
+    let repo_dir = trigger
+        .ci
+        .as_ref()
+        .map(|ci| super::repo_path::encode_for_core(core, &ci.dir))
+        .or_else(|| {
+            trigger
+                .check
+                .as_ref()
+                .map(|check| super::repo_path::encode_for_core(core, &check.dir))
+        });
+    let required_capabilities = repo_dir
+        .as_deref()
+        .and_then(super::repo_path::repo_capability_for)
+        .map(|cap| vec![cap]);
     let spec = SealedTriggerSpec {
         title: trigger.title.clone(),
         prompt: trigger.prompt.clone(),
         target,
         local_trigger_id: Some(trigger.id),
         created_by_host_key: core.remote().core_id(),
+        repo_dir,
     };
     let sealed_spec = seal_spec(&scope_id, &cloud_id, epoch, &key, &spec).ok()?;
     let preferred_host_key = core.remote().core_id();
@@ -349,7 +438,7 @@ pub(super) fn build_put_payload(
         schedule_spec,
         timezone,
         misfire_policy: Some(TriggerMisfirePolicy::FireOnce),
-        required_capabilities: None,
+        required_capabilities,
         preferred_host_key,
         target_kind,
         epoch,
@@ -573,6 +662,17 @@ pub(crate) async fn handle_trigger_delivery(core: &Arc<Core>, delivery: TriggerD
             return true;
         }
     };
+    if let Some(repo_dir) = spec.repo_dir.as_deref() {
+        if let super::repo_path::RepoPathResolution::MissingRepo { identity, .. } =
+            super::repo_path::resolve_for_core(core, repo_dir)
+        {
+            eprintln!(
+                "sikemux core: cloud trigger delivery {} deferred: repo {identity} not checked out on this host",
+                delivery.id
+            );
+            return false;
+        }
+    }
     let seen_at = parse_rfc3339(&delivery.due_at).unwrap_or_else(epoch_ms);
     let synthetic = synthetic_trigger(&delivery, &spec);
 

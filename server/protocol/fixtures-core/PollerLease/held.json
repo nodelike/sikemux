@@ -1,0 +1,9 @@
+{
+  "scopeId": "personal:user_2abc",
+  "pollerKey": "mail:acct_gmail_01",
+  "holderHostKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "leaseUntil": "2026-12-28T03:30:30.000Z",
+  "fencingEpoch": 2,
+  "requiredCapabilities": ["mail"],
+  "updatedAt": "2026-12-28T03:30:00.000Z"
+}

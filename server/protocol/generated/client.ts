@@ -129,6 +129,12 @@ import type {
   PeerTicket,
   PeerTicketRequest,
   PendingHost,
+  PollerLeaseAcquire,
+  PollerLeaseAcquireResult,
+  PollerLeaseRelease,
+  PollerLeaseReleaseResult,
+  PollerLeaseRenew,
+  PollerLeaseRenewResult,
   PushTokenRegistration,
   PushTokenState,
   ReviewAccount,
@@ -1083,6 +1089,23 @@ export function apiClient(send: Send) {
     /** Soft-delete a cloud-synced trigger and cancel its queued or waiting deliveries. */
     deleteScopeTrigger: (triggerId: string) =>
       send<void>("DELETE", `/v1/triggers/${encodeURIComponent(triggerId)}`),
+    /** Atomically acquire or fail over a cloud-backed single-poller lease with monotonic epoch fencing. */
+    acquirePollerLease: (body: PollerLeaseAcquire) =>
+      send<PollerLeaseAcquireResult>(
+        "POST",
+        `/v1/triggers/leases/acquire`,
+        body,
+      ),
+    /** Renew an active poller lease if this host still holds the expected fencingEpoch. */
+    renewPollerLease: (body: PollerLeaseRenew) =>
+      send<PollerLeaseRenewResult>("POST", `/v1/triggers/leases/renew`, body),
+    /** Voluntarily release a held poller lease while preserving monotonic fencingEpoch. */
+    releasePollerLease: (body: PollerLeaseRelease) =>
+      send<PollerLeaseReleaseResult>(
+        "POST",
+        `/v1/triggers/leases/release`,
+        body,
+      ),
   };
 }
 

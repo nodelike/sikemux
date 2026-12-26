@@ -6,6 +6,82 @@ use serde::{Deserialize, Serialize};
 use super::hooks::*;
 use sikemux_wire::accounts::protocol::*;
 
+/// Unique key identifying one poller (mail account, CI run/commit, or Rundeck execution) within a scope.
+pub type PollerKey = String;
+
+/// Cloud-backed single-poller lease with monotonic epoch fencing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PollerLease {
+    pub scope_id: HookScopeId,
+    pub poller_key: PollerKey,
+    pub holder_host_key: Option<String>,
+    pub lease_until: String,
+    pub fencing_epoch: i64,
+    pub required_capabilities: Vec<HookCapability>,
+    pub updated_at: String,
+}
+
+/// Request by an authenticated host to acquire or take over a single-poller lease.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PollerLeaseAcquire {
+    pub scope_id: HookScopeId,
+    pub poller_key: PollerKey,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_capabilities: Option<Vec<HookCapability>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_capabilities: Option<Vec<HookCapability>>,
+}
+
+/// Outcome of a poller lease acquire attempt, always returning the authoritative lease state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PollerLeaseAcquireResult {
+    pub acquired: bool,
+    pub lease: PollerLease,
+}
+
+/// Request to voluntarily release a held poller lease while preserving monotonic fencingEpoch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PollerLeaseRelease {
+    pub scope_id: HookScopeId,
+    pub poller_key: PollerKey,
+    pub fencing_epoch: i64,
+}
+
+/// Outcome of a poller lease release.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PollerLeaseReleaseResult {
+    pub released: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fencing_epoch: Option<i64>,
+}
+
+/// Request to renew an active poller lease, fenced by expected fencingEpoch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PollerLeaseRenew {
+    pub scope_id: HookScopeId,
+    pub poller_key: PollerKey,
+    pub fencing_epoch: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<i64>,
+}
+
+/// Outcome of a poller lease renewal. When fenced out, lease carries the newer authoritative state if present.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PollerLeaseRenewResult {
+    pub renewed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease: Option<PollerLease>,
+}
+
 /// A stored Class B cloud-synced trigger.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -171,6 +247,14 @@ pub enum TriggerTargetKind {
 pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
     use super::through;
     Some(match name {
+        "PollerKey" => through::<PollerKey>(json),
+        "PollerLease" => through::<PollerLease>(json),
+        "PollerLeaseAcquire" => through::<PollerLeaseAcquire>(json),
+        "PollerLeaseAcquireResult" => through::<PollerLeaseAcquireResult>(json),
+        "PollerLeaseRelease" => through::<PollerLeaseRelease>(json),
+        "PollerLeaseReleaseResult" => through::<PollerLeaseReleaseResult>(json),
+        "PollerLeaseRenew" => through::<PollerLeaseRenew>(json),
+        "PollerLeaseRenewResult" => through::<PollerLeaseRenewResult>(json),
         "ScopeTrigger" => through::<ScopeTrigger>(json),
         "ScopeTriggerList" => through::<ScopeTriggerList>(json),
         "ScopeTriggerPatch" => through::<ScopeTriggerPatch>(json),

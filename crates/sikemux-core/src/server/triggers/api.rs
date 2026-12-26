@@ -139,7 +139,9 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             if !command_allowed(core, &agent_id, &request.project, &dir, command).await {
                 return Err("The person did not approve the check's command".into());
             }
-            Some(check::Check::first(command.to_owned(), dir).await?)
+            let mut check = check::Check::first(command.to_owned(), dir).await?;
+            check.dir = super::repo_path::encode_for_core(core, &check.dir);
+            Some(check)
         }
         Some(_) => return Err("check must be a shell command".into()),
     };
@@ -727,6 +729,29 @@ fn text(params: &Value, key: &str, max: usize) -> Result<String, String> {
 
 pub(super) fn unhook(core: &Core, trigger: &Trigger) {
     cloud::sync_delete_async(core, trigger);
+    if let Some(arc) = core.arc() {
+        let poller_key = trigger
+            .ci
+            .as_ref()
+            .map(ci::CiWatch::poller_key)
+            .or_else(|| {
+                trigger
+                    .rundeck
+                    .as_ref()
+                    .map(rundeck::RundeckRun::poller_key)
+            });
+        if let Some(poller_key) = poller_key {
+            let scope_id = cloud::poller_scope_id(core, Some(trigger));
+            if let Some(record) = core.leases().get_poller(&scope_id, &poller_key) {
+                let epoch = record.fencing_epoch;
+                tokio::spawn(async move {
+                    arc.leases()
+                        .release_poller(&arc, &scope_id, &poller_key, epoch)
+                        .await;
+                });
+            }
+        }
+    }
     if let (Some(hook_id), Some(core)) = (trigger.hook_id.clone(), core.arc()) {
         tokio::spawn(async move {
             if let Err(error) = super::super::hooks::remove_hook(&core, &hook_id).await {
