@@ -30,8 +30,8 @@ use super::shares;
 
 pub(crate) use ask::{ask, ask_board, with_teammates};
 pub(crate) use directory::{
-    federated_peers_summary, resolve_teammate, teammate_hint, teammates_of, teammates_summary,
-    TeammateLookup, TeammateStatus,
+    resolve_teammate, teammate_hint, teammates_of, teammates_summary, TeammateLookup,
+    TeammateStatus,
 };
 pub(crate) use read::{
     batons, connected_org, heed_asking, hosts_for_member, local_folder_for_key, member_teammate,
@@ -164,8 +164,6 @@ impl super::part::Part for Peer {
                 }
             }),
             tokio::spawn(async move {
-                let cached = crate::server::account::federations::read_all(&core_a2a).await;
-                super::peer_a2a::federations_heard(&core_a2a, cached);
                 let mut ticker = tokio::time::interval(Duration::from_secs(300));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ticker.tick().await;

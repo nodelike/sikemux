@@ -8,11 +8,11 @@
 //! picture, and the core's remote access which account owns the host. A host
 //! with no browser signs in by a code approved elsewhere, and keeps no record.
 
+pub mod a2a;
 mod allowance;
 pub mod api;
 mod code;
 pub mod devices;
-pub mod federations;
 mod flags;
 mod kept;
 mod orgs;

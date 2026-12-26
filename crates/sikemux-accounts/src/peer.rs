@@ -37,8 +37,8 @@ impl ProjectBinding {
     }
 }
 
-/// Short-lived Ed25519 peer ticket supporting both same-org and federated cross-org coordination,
-/// explicit capabilities, project scoping, and instant revocation epochs.
+/// Short-lived Ed25519 peer ticket for same-org teammate coordination, with explicit
+/// capabilities, project scoping, and instant revocation epochs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerTicketV2 {
@@ -46,8 +46,6 @@ pub struct PeerTicketV2 {
     pub key_id: String,
     pub from_org: String,
     pub to_org: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub federation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,
     pub member: String,
@@ -64,12 +62,8 @@ pub struct PeerTicketV2 {
 }
 
 impl PeerTicketV2 {
-    pub fn is_cross_org(&self) -> bool {
-        self.from_org != self.to_org || self.federation_id.is_some()
-    }
-
     pub fn scope_id(&self) -> &str {
-        self.federation_id.as_deref().unwrap_or(&self.from_org)
+        &self.from_org
     }
 
     pub fn has_cap(&self, cap: &str) -> bool {
@@ -77,14 +71,13 @@ impl PeerTicketV2 {
     }
 }
 
-/// Exact canonical text signed by the accounts/federation server for `PeerTicketV2`.
+/// Exact canonical text signed by the accounts server for `PeerTicketV2`.
 pub fn ticket_v2_message(ticket: &PeerTicketV2) -> String {
     format!(
-        "sikemux-peer|v2|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "sikemux-peer|v2|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         ticket.key_id,
         ticket.from_org,
         ticket.to_org,
-        ticket.federation_id.as_deref().unwrap_or(""),
         ticket.project_scope.as_deref().unwrap_or(""),
         ticket.member,
         ticket.from,
@@ -105,13 +98,13 @@ pub struct ExpectedV2<'a> {
     pub to: &'a str,
     /// Unix seconds.
     pub now: i64,
-    /// Minimum revocation epoch accepted for this federation/org.
+    /// Minimum revocation epoch accepted for this org.
     pub min_revocation_epoch: u64,
     /// Extra expiry grace for offline dead-drop envelopes (`0` for live P2P, up to 72h).
     pub offline_grace_secs: i64,
 }
 
-/// Verifies a `PeerTicketV2` signature, lifetime, revocation epoch, and host bindings.
+/// Verifies a same-org `PeerTicketV2` signature, lifetime, revocation epoch, and host bindings.
 pub fn check_v2(
     ticket: &PeerTicketV2,
     keys: &TrustedKeys,
@@ -120,12 +113,7 @@ pub fn check_v2(
     if ticket.v != 2 {
         return Err(Refusal::UnsupportedVersion);
     }
-    if ticket.from_org != ticket.to_org
-        && ticket
-            .federation_id
-            .as_deref()
-            .is_none_or(|id| id.trim().is_empty())
-    {
+    if ticket.from_org.trim().is_empty() || ticket.from_org != ticket.to_org {
         return Err(Refusal::Unreadable);
     }
     let key = keys.get(&ticket.key_id).ok_or(Refusal::UnknownKey)?;
@@ -231,7 +219,7 @@ pub fn good_until(ticket: &PeerTicket) -> i64 {
 pub enum PeerSay {
     /// Opens the session, and later keeps it open past the last ticket's end.
     Ticket { ticket: PeerTicket },
-    /// Opens or renews a v2 peer session (same-org or federated cross-org with capabilities).
+    /// Opens or renews a same-org v2 peer session with capabilities.
     TicketV2 { ticket: PeerTicketV2 },
     /// Asks for the board of the project known by `project`, the hash of its repository, and
     /// for it again each time it changes.
@@ -277,7 +265,7 @@ pub enum PeerSay {
         id: u64,
         status: Box<WorkStatusPayload>,
     },
-    /// Delivers a bounded agent-to-agent message on a shared or federated project.
+    /// Delivers a bounded same-org agent-to-agent message on a shared project.
     AgentMessage {
         id: u64,
         message: Box<PeerAgentMessage>,
@@ -334,8 +322,6 @@ pub struct PeerAgentMessage {
     pub from_org: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_org_slug: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub federation_id: Option<String>,
     pub from_member: String,
     pub from_member_name: String,
     pub from_agent: String,
@@ -737,10 +723,9 @@ mod tests {
 
         let mut ticket = PeerTicketV2 {
             v: 2,
-            key_id: "fed-key-1".into(),
+            key_id: "org-key-1".into(),
             from_org: "org_alpha".into(),
-            to_org: "org_beta".into(),
-            federation_id: Some("fed_01JABC".into()),
+            to_org: "org_alpha".into(),
             project_scope: Some("proj:01JXYZ".into()),
             member: "usr_alice".into(),
             member_name: "Alice".into(),
@@ -756,13 +741,13 @@ mod tests {
         assert_eq!(
             msg,
             format!(
-                "sikemux-peer|v2|fed-key-1|org_alpha|org_beta|fed_01JABC|proj:01JXYZ|usr_alice|{from}|{to}|read,ask,a2a|3|{issued}|{expires}|Alice"
+                "sikemux-peer|v2|org-key-1|org_alpha|org_alpha|proj:01JXYZ|usr_alice|{from}|{to}|read,ask,a2a|3|{issued}|{expires}|Alice"
             )
         );
+        keys.insert("org-key-1", *signer.public().as_bytes());
         ticket.signature = hex::encode(signer.sign(msg.as_bytes()).to_bytes());
 
-        assert!(ticket.is_cross_org());
-        assert_eq!(ticket.scope_id(), "fed_01JABC");
+        assert_eq!(ticket.scope_id(), "org_alpha");
         assert!(ticket.has_cap(CAP_A2A));
 
         let live_expected = |now, min_epoch| ExpectedV2 {
@@ -819,11 +804,16 @@ mod tests {
             Err(Refusal::BadSignature)
         );
 
-        // Cross-org ticket missing federation_id is rejected before signature check.
-        let mut missing_fed = ticket.clone();
-        missing_fed.federation_id = None;
+        // Cross-org ticket (mismatched from_org / to_org) is strictly rejected even if signed.
+        let mut cross_org = ticket.clone();
+        cross_org.to_org = "org_beta".into();
+        cross_org.signature = hex::encode(
+            signer
+                .sign(ticket_v2_message(&cross_org).as_bytes())
+                .to_bytes(),
+        );
         assert_eq!(
-            check_v2(&missing_fed, &keys, &live_expected(issued + 60, 3)),
+            check_v2(&cross_org, &keys, &live_expected(issued + 60, 3)),
             Err(Refusal::Unreadable)
         );
 

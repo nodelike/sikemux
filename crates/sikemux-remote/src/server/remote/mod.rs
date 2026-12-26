@@ -1189,8 +1189,8 @@ impl Remote {
         )
     }
 
-    /// Checks a `PeerTicketV2` (same-org or federated cross-org) against trusted server keys,
-    /// host bindings, and the minimum accepted revocation epoch.
+    /// Checks a same-org `PeerTicketV2` against trusted server keys, host bindings, and the
+    /// minimum accepted revocation epoch.
     pub fn check_peer_v2(
         &self,
         ticket: &sikemux_accounts::peer::PeerTicketV2,

@@ -105,8 +105,6 @@ pub(crate) struct A2ATrustRecord {
     pub(crate) org: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) org_slug: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) federation_id: Option<String>,
     pub(crate) member: String,
     pub(crate) name: String,
     #[serde(default)]
@@ -126,8 +124,8 @@ struct Kept {
     /// Global per-teammate read-only trust keyed by `"{org}|{member}"`.
     #[serde(default)]
     trust: BTreeMap<String, TrustRecord>,
-    /// Separate per-teammate A2A trust keyed by `"{scope_id}|{member}"` (`org_id` for same-org,
-    /// `federation_id` for cross-org). Never inherited from read-only `trust`.
+    /// Separate per-teammate A2A trust keyed by `"{org_id}|{member}"`.
+    /// Never inherited from read-only `trust`.
     #[serde(default)]
     a2a_trust: BTreeMap<String, A2ATrustRecord>,
 }
@@ -270,7 +268,6 @@ impl Teammates {
         scope_id: &str,
         org: &str,
         org_slug: Option<&str>,
-        federation_id: Option<&str>,
         member: &str,
         name: &str,
         preview: &str,
@@ -300,7 +297,6 @@ impl Teammates {
                         scope_id: scope_id.to_owned(),
                         org: org.to_owned(),
                         org_slug: org_slug.map(str::to_owned),
-                        federation_id: federation_id.map(str::to_owned),
                         member: member.to_owned(),
                         name: if name.is_empty() {
                             "Teammate".to_owned()
@@ -343,14 +339,12 @@ impl Teammates {
                     record.first_message_preview = None;
                 }
             } else {
-                let federation_id = org.filter(|o| *o != scope_id).map(|_| scope_id.to_owned());
                 kept.a2a_trust.insert(
                     key,
                     A2ATrustRecord {
                         scope_id: scope_id.to_owned(),
                         org: org.unwrap_or(scope_id).to_owned(),
                         org_slug: None,
-                        federation_id,
                         member: member.to_owned(),
                         name: name.unwrap_or("Teammate").to_owned(),
                         state,
@@ -1591,14 +1585,13 @@ pub(crate) fn sync_all_chat_asks(core: &Core) {
     }
 }
 
-/// Raises a dedicated Story Deck trust card for first-contact agent-to-agent coordination.
+/// Raises a dedicated Story Deck trust card for first-contact same-org agent-to-agent coordination.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_a2a_trust_call(
     core: &Core,
     project: &str,
     scope_id: &str,
     org_label: &str,
-    is_cross_org: bool,
     member: &str,
     member_name: &str,
     from_agent: &str,
@@ -1609,11 +1602,6 @@ pub(crate) fn ensure_a2a_trust_call(
         return;
     }
     let first = first_name(member_name);
-    let scope_text = if is_cross_org {
-        format!("partner org {org_label}")
-    } else {
-        org_label.to_owned()
-    };
     let excerpt = sikemux_fold::first_words(preview);
     let preview_line = if excerpt.is_empty() {
         String::new()
@@ -1630,7 +1618,7 @@ pub(crate) fn ensure_a2a_trust_call(
         },
         question: format!("Allow {member_name}'s agents to message @Chief?"),
         context: Some(format!(
-            "@{from_agent} ({member_name}, {scope_text}) wants to coordinate with your @Chief on this project. Replies run inside the Internal-only sandbox (no Vault, personal memory, cross-project reads, or Production actions).{preview_line}"
+            "@{from_agent} ({member_name}, {org_label}) wants to coordinate with your @Chief on this project. Replies run inside the Internal-only sandbox (no Vault, personal memory, cross-project reads, or Production actions).{preview_line}"
         )),
         options: vec![
             CallOption {

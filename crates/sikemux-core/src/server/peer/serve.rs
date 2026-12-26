@@ -58,11 +58,9 @@ pub(crate) async fn serve(
             match server.remote.check_peer_v2(&ticket, &from, min_epoch, 0) {
                 Ok(()) => {
                     ticket.to_org = server.canonical_org_id(&ticket.to_org);
-                    if !ticket.is_cross_org() {
-                        ticket.from_org = server.canonical_org_id(&ticket.from_org);
-                    }
+                    ticket.from_org = server.canonical_org_id(&ticket.from_org);
                     if let Err(reason) =
-                        super::super::peer_a2a::verify_ticket_federation(&core, &ticket)
+                        super::super::peer_a2a::verify_same_org_ticket(&core, &ticket)
                     {
                         Some(refused(reason))
                     } else {
@@ -276,14 +274,14 @@ async fn answer_v2(
         if !shares::active(core, &ticket.to_org) {
             return Some(refused("the org's Team plan is unpaid"));
         }
-        if !ticket.is_cross_org() && has_left(core, &ticket.to_org, &ticket.member) {
+        if has_left(core, &ticket.to_org, &ticket.member) {
             return Some(refused("they are no longer in the org"));
         }
         let min_epoch = core.peer().a2a.min_revocation_epoch(ticket.scope_id());
         if ticket.revocation_epoch < min_epoch {
-            return Some(refused("the federation or peer ticket has been revoked"));
+            return Some(refused("the peer ticket has been revoked"));
         }
-        if let Err(reason) = super::super::peer_a2a::verify_ticket_federation(core, &ticket) {
+        if let Err(reason) = super::super::peer_a2a::verify_same_org_ticket(core, &ticket) {
             return Some(refused(reason));
         }
         let left = u64::try_from(until - now()).unwrap_or(0);
@@ -294,11 +292,9 @@ async fn answer_v2(
                     match server.remote.check_peer_v2(&next, from, next_epoch, 0) {
                         Ok(()) => {
                             next.to_org = server.canonical_org_id(&next.to_org);
-                            if !next.is_cross_org() {
-                                next.from_org = server.canonical_org_id(&next.from_org);
-                            }
+                            next.from_org = server.canonical_org_id(&next.from_org);
                             if let Err(reason) =
-                                super::super::peer_a2a::verify_ticket_federation(core, &next)
+                                super::super::peer_a2a::verify_same_org_ticket(core, &next)
                             {
                                 return Some(refused(reason));
                             }

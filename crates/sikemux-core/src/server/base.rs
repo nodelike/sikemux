@@ -482,7 +482,6 @@ pub(super) fn remote_above() -> RemoteAbove {
         },
         vault_left: super::agent_vault::personal::left,
         shares_heard: shares::heard,
-        federations_heard: super::peer_a2a::federations_heard,
         dead_drop_ready: super::peer_a2a::dead_drop_ready,
         presence_heard: super::peer::note_member_online,
         account_catch_up: |core| {
