@@ -13,6 +13,12 @@ pub struct Hook {
     /// The address senders post to, with the token at its end.
     pub url: String,
     pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<HookScopeId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seal_pubkey_id: Option<String>,
 }
 
 /// The request is held for the host, which hears of it now or when it next connects, until a day has passed.
@@ -27,6 +33,19 @@ pub struct HookAccepted {
 #[serde(rename_all = "camelCase")]
 pub struct HookAdd {
     pub token: HookToken,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<HookScopeId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seal_pubkey_id: Option<String>,
+    /// Scope public seal key (`<x25519_b64url>` or `<x25519_b64url>.<mlkem768_b64url>`) for edge sealed-box encryption at ingress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seal_pubkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_capabilities: Option<Vec<HookCapability>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<i64>,
 }
 
 /// The server is restarting and closes with HookCloseCode restarting after it. Reconnect no sooner than reconnectAfterMs.
@@ -35,6 +54,9 @@ pub struct HookAdd {
 pub struct HookBye {
     pub reconnect_after_ms: i64,
 }
+
+/// An opaque capability tag required by a webhook or advertised by a host.
+pub type HookCapability = String;
 
 /// The server's first message on a webhook connection: a one-time value the host's hello signs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +169,19 @@ pub struct HookDelivery {
     pub query: String,
     /// The body's bytes in standard base64, at most 1 MiB of them.
     pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<HookScopeId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fencing_epoch: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seal_pubkey_id: Option<String>,
+    /// Opaque edge-sealed webhook payload encrypted at cloud ingress under the scope's seal public key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sealed_payload: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_capabilities: Option<Vec<HookCapability>>,
 }
 
 /// One request a webhook received. Later requests to the same host have larger ids.
@@ -158,6 +193,8 @@ pub type HookDeliveryId = String;
 pub struct HookDone {
     pub id: HookDeliveryId,
     pub handled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fencing_epoch: Option<i64>,
 }
 
 /// A request header, its name in lowercase.
@@ -175,6 +212,12 @@ pub struct HookHello {
     pub role: HookRole,
     pub key: DeviceKey,
     pub signature: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_ids: Option<Vec<HookScopeId>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<HookCapability>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i64>,
 }
 
 /// A webhook's id: 16 random bytes in lowercase hex.
@@ -221,6 +264,9 @@ pub enum HookRole {
     Unknown,
 }
 
+/// Scope that owns a webhook (`personal:*`, `org:*`, `space:*`, `project:*`).
+pub type HookScopeId = String;
+
 /// What the server sends on a webhook connection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -252,6 +298,7 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "HookAccepted" => through::<HookAccepted>(json),
         "HookAdd" => through::<HookAdd>(json),
         "HookBye" => through::<HookServerMessage>(json),
+        "HookCapability" => through::<HookCapability>(json),
         "HookChallenge" => through::<HookServerMessage>(json),
         "HookClientMessage" => through::<HookClientMessage>(json),
         "HookCloseCode" => through::<HookCloseCode>(json),
@@ -267,6 +314,7 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "HookPong" => through::<HookClientMessage>(json),
         "HookReady" => through::<HookServerMessage>(json),
         "HookRole" => through::<HookRole>(json),
+        "HookScopeId" => through::<HookScopeId>(json),
         "HookServerMessage" => through::<HookServerMessage>(json),
         "HookToken" => through::<HookToken>(json),
         _ => return None,

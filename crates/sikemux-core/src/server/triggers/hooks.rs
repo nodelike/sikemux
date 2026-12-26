@@ -278,6 +278,7 @@ pub(crate) struct HookDelivery {
     pub headers: Vec<(String, String)>,
     pub query: String,
     pub body: Vec<u8>,
+    pub scope_id: Option<String>,
 }
 
 /// Deduplicates and dispatches an incoming webhook delivery to its trigger or board.
@@ -307,6 +308,14 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
             match find_active() {
                 Some(trigger) => trigger,
                 None => {
+                    // Scope-owned webhooks outlive any single host: never delete the remote URL
+                    // just because this host does not have the local trigger loaded.
+                    if delivery.scope_id.is_some() {
+                        return Err(format!(
+                            "scope webhook {} has no local trigger on this host",
+                            delivery.hook_id
+                        ));
+                    }
                     let core = core.clone();
                     tokio::spawn(async move {
                         drop(super::super::hooks::remove_hook(&core, &delivery.hook_id).await)

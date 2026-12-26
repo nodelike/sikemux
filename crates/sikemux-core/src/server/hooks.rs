@@ -13,7 +13,9 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use reqwest::Method;
+use serde::Deserialize;
 use sikemux_accounts::ServerId;
+use sikemux_crypto::hook_seal::{open_hook_payload, HookSealContext, HookSealKeyPair};
 use sikemux_process::sync::Locked;
 use tokio::task::JoinHandle;
 
@@ -21,8 +23,8 @@ use super::account::api::{as_host, host_request};
 use super::triggers::{self, HookDelivery};
 use super::{Core, CoreError, CoreResult};
 use crate::accounts::hooks::{
-    Hook, HookAdd, HookClientMessage, HookCloseCode, HookDelivery as Received, HookDone, HookHello,
-    HookMethod, HookPong, HookRole, HookServerMessage,
+    Hook, HookAdd, HookClientMessage, HookCloseCode, HookDelivery as Received, HookDone,
+    HookHeader, HookHello, HookMethod, HookPong, HookRole, HookServerMessage,
 };
 use crate::accounts::live::{parse_rfc3339, socket_url};
 use crate::accounts::socket::{self, Closed, Failures, Frame, Socket};
@@ -33,9 +35,24 @@ pub(crate) struct AddedHook {
     pub url: String,
 }
 
+/// Parameters for registering a scope-owned, edge-sealed webhook.
+#[allow(dead_code)]
+pub(crate) struct ScopeHookRegistration {
+    pub scope_id: String,
+    pub trigger_id: Option<String>,
+    pub seal_pubkey_id: Option<String>,
+    pub seal_pubkey: Option<String>,
+    pub required_capabilities: Vec<String>,
+    pub ttl_seconds: Option<i64>,
+}
+
 #[derive(Default)]
 pub(crate) struct Hooks {
     links: Mutex<HashMap<ServerId, LinkState>>,
+    scope_ids: Mutex<Vec<String>>,
+    capabilities: Mutex<Vec<String>>,
+    priority: Mutex<Option<i64>>,
+    seal_keys: Mutex<HashMap<(String, String), Arc<HookSealKeyPair>>>,
 }
 
 #[derive(Default)]
@@ -46,13 +63,79 @@ struct LinkState {
     task: Option<JoinHandle<()>>,
 }
 
+#[allow(dead_code)]
+pub(crate) fn set_scope_subscriptions(core: &Core, scopes: Vec<String>) {
+    *core.hooks().scope_ids.locked() = scopes;
+}
+
+#[allow(dead_code)]
+pub(crate) fn add_scope_subscription(core: &Core, scope_id: impl Into<String>) {
+    let scope_id = scope_id.into();
+    let mut scopes = core.hooks().scope_ids.locked();
+    if !scopes.contains(&scope_id) {
+        scopes.push(scope_id);
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn set_capabilities(core: &Core, capabilities: Vec<String>) {
+    *core.hooks().capabilities.locked() = capabilities;
+}
+
+#[allow(dead_code)]
+pub(crate) fn set_priority(core: &Core, priority: Option<i64>) {
+    *core.hooks().priority.locked() = priority;
+}
+
+#[allow(dead_code)]
+pub(crate) fn register_scope_seal_key(
+    core: &Core,
+    scope_id: impl Into<String>,
+    seal_pubkey_id: impl Into<String>,
+    keypair: Arc<HookSealKeyPair>,
+) {
+    core.hooks()
+        .seal_keys
+        .locked()
+        .insert((scope_id.into(), seal_pubkey_id.into()), keypair);
+}
+
+fn find_scope_seal_key(
+    core: &Core,
+    scope_id: &str,
+    seal_pubkey_id: &str,
+) -> Option<Arc<HookSealKeyPair>> {
+    let keys = core.hooks().seal_keys.locked();
+    if let Some(kp) = keys.get(&(scope_id.to_owned(), seal_pubkey_id.to_owned())) {
+        return Some(kp.clone());
+    }
+    // Single-key fallback when a scope has one loaded seal keypair.
+    let mut matches = keys
+        .iter()
+        .filter(|((scope, _), _)| scope == scope_id)
+        .map(|(_, kp)| kp);
+    let first = matches.next()?;
+    if matches.next().is_none() {
+        return Some(first.clone());
+    }
+    None
+}
+
 pub(crate) async fn register_hook(core: &Arc<Core>) -> CoreResult<AddedHook> {
     let mut secret = [0u8; 32];
     SystemRandom::new()
         .fill(&mut secret)
         .map_err(|_| CoreError::from("could not make a webhook's secret"))?;
     let token = hex::encode(secret);
-    let add = HookAdd { token };
+    let add = HookAdd {
+        token,
+        scope_id: None,
+        trigger_id: None,
+        seal_pubkey_id: None,
+        seal_pubkey: None,
+        required_capabilities: None,
+        ttl_seconds: None,
+    };
     let hook: Hook = as_host(
         core,
         Method::POST,
@@ -60,6 +143,42 @@ pub(crate) async fn register_hook(core: &Arc<Core>) -> CoreResult<AddedHook> {
         Some(serde_json::to_value(add)?),
     )
     .await?;
+    connect(core);
+    Ok(AddedHook {
+        hook_id: hook.id,
+        url: hook.url,
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) async fn register_scope_hook(
+    core: &Arc<Core>,
+    reg: ScopeHookRegistration,
+) -> CoreResult<AddedHook> {
+    let mut secret = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut secret)
+        .map_err(|_| CoreError::from("could not make a webhook's secret"))?;
+    let token = hex::encode(secret);
+    let scope_id = reg.scope_id;
+    let add = HookAdd {
+        token,
+        scope_id: Some(scope_id.clone()),
+        trigger_id: reg.trigger_id,
+        seal_pubkey_id: reg.seal_pubkey_id,
+        seal_pubkey: reg.seal_pubkey,
+        required_capabilities: (!reg.required_capabilities.is_empty())
+            .then_some(reg.required_capabilities),
+        ttl_seconds: reg.ttl_seconds,
+    };
+    let hook: Hook = as_host(
+        core,
+        Method::POST,
+        "/v1/hooks",
+        Some(serde_json::to_value(add)?),
+    )
+    .await?;
+    add_scope_subscription(core, scope_id);
     connect(core);
     Ok(AddedHook {
         hook_id: hook.id,
@@ -157,29 +276,90 @@ async fn send(socket: &mut Socket, message: &HookClientMessage) -> bool {
     socket::send(socket, message).await
 }
 
-/// The request as the triggers take it.
-fn delivery(received: Received) -> Result<HookDelivery, String> {
+#[derive(Deserialize)]
+struct SealedHookPayload {
+    method: HookMethod,
+    #[serde(default)]
+    headers: Vec<HookHeader>,
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    body: String,
+}
+
+enum DeliveryError {
+    /// Permanent payload error: drop and ACK so it does not spin forever.
+    Drop(String),
+    /// Transient host-local condition (e.g. scope seal key not loaded on this host): NACK so
+    /// another capable host in the scope can claim the lease.
+    Retry(String),
+}
+
+fn hook_method_name(method: HookMethod) -> Result<&'static str, DeliveryError> {
+    match method {
+        HookMethod::Post => Ok("POST"),
+        HookMethod::Put => Ok("PUT"),
+        HookMethod::Patch => Ok("PATCH"),
+        HookMethod::Unknown => Err(DeliveryError::Drop(
+            "its method is not one this build knows".into(),
+        )),
+    }
+}
+
+/// The request as the triggers take it. Unseals `sealed_payload` locally when present.
+fn delivery(core: &Core, received: Received) -> Result<HookDelivery, DeliveryError> {
+    let received_at = parse_rfc3339(&received.received_at)
+        .ok_or_else(|| DeliveryError::Drop("its time is not readable".into()))?;
+    let scope_id = received.scope_id;
+
+    let (method, headers, query, body_b64) = if let Some(sealed) = received.sealed_payload {
+        let scope = scope_id.as_deref().unwrap_or("legacy");
+        let pubkey_id = received.seal_pubkey_id.as_deref().unwrap_or("v1");
+        let Some(keypair) = find_scope_seal_key(core, scope, pubkey_id) else {
+            return Err(DeliveryError::Retry(format!(
+                "scope seal key ({scope}, {pubkey_id}) is not loaded on this host"
+            )));
+        };
+        let ctx = HookSealContext {
+            hook_id: &received.hook,
+            scope_id: scope,
+            seal_pubkey_id: pubkey_id,
+        };
+        let plain = open_hook_payload(&sealed, &keypair, &ctx).ok_or_else(|| {
+            DeliveryError::Drop("failed to unseal its edge-encrypted payload".into())
+        })?;
+        let parsed: SealedHookPayload = serde_json::from_slice(&plain)
+            .map_err(|_| DeliveryError::Drop("its unsealed payload is not valid JSON".into()))?;
+        (
+            hook_method_name(parsed.method)?,
+            parsed.headers,
+            parsed.query,
+            parsed.body,
+        )
+    } else {
+        (
+            hook_method_name(received.method)?,
+            received.headers,
+            received.query,
+            received.body,
+        )
+    };
+
     let body = STANDARD
-        .decode(&received.body)
-        .map_err(|_| "its body is not base64")?;
+        .decode(&body_b64)
+        .map_err(|_| DeliveryError::Drop("its body is not base64".into()))?;
     Ok(HookDelivery {
         hook_id: received.hook,
         delivery_id: received.id,
-        received_at: parse_rfc3339(&received.received_at).ok_or("its time is not readable")?,
-        method: match received.method {
-            HookMethod::Post => "POST",
-            HookMethod::Put => "PUT",
-            HookMethod::Patch => "PATCH",
-            HookMethod::Unknown => return Err("its method is not one this build knows".into()),
-        }
-        .to_owned(),
-        headers: received
-            .headers
+        received_at,
+        method: method.to_owned(),
+        headers: headers
             .into_iter()
             .map(|header| (header.name, header.value))
             .collect(),
-        query: received.query,
+        query,
         body,
+        scope_id,
     })
 }
 
@@ -191,11 +371,15 @@ pub(crate) fn handle_for_test(core: &Arc<Core>, received: Received) -> bool {
 /// Whether the request is done with: taken by the triggers, or one that never could be.
 fn handle(core: &Arc<Core>, received: Received) -> bool {
     let id = received.id.clone();
-    let delivery = match delivery(received) {
+    let delivery = match delivery(core, received) {
         Ok(delivery) => delivery,
-        Err(error) => {
+        Err(DeliveryError::Drop(error)) => {
             eprintln!("sikemux core: dropped a webhook's request {id}, as {error}");
             return true;
+        }
+        Err(DeliveryError::Retry(error)) => {
+            eprintln!("sikemux core: a webhook's request {id} waits for another host: {error}");
+            return false;
         }
     };
     if super::codehost::ci::feeds_hook(core, &delivery.hook_id) {
@@ -237,10 +421,22 @@ async fn session(core: &Arc<Core>, server: &ServerContext, url: &str) -> Ended {
     let Some((key, signature)) = server.remote.sign_hooks(&nonce) else {
         return Ended::Done;
     };
+    let scope_ids = {
+        let scopes = core.hooks().scope_ids.locked().clone();
+        (!scopes.is_empty()).then_some(scopes)
+    };
+    let capabilities = {
+        let caps = core.hooks().capabilities.locked().clone();
+        (!caps.is_empty()).then_some(caps)
+    };
+    let priority = *core.hooks().priority.locked();
     let hello = HookClientMessage::Hello(HookHello {
         role: HookRole::Host,
         key,
         signature,
+        scope_ids,
+        capabilities,
+        priority,
     });
     if !send(&mut socket, &hello).await {
         return retry(None, false);
@@ -277,10 +473,15 @@ async fn session(core: &Arc<Core>, server: &ServerContext, url: &str) -> Ended {
             }
             HookServerMessage::Delivery(delivered) => {
                 let id = delivered.delivery.id.clone();
+                let fencing_epoch = delivered.delivery.fencing_epoch;
                 let handled = handle(core, delivered.delivery);
                 send(
                     &mut socket,
-                    &HookClientMessage::Done(HookDone { id, handled }),
+                    &HookClientMessage::Done(HookDone {
+                        id,
+                        handled,
+                        fencing_epoch,
+                    }),
                 )
                 .await
             }
