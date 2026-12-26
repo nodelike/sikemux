@@ -16,7 +16,6 @@ use super::mark_box;
 use crate::icons::Icon;
 use crate::motion::{self, Curve};
 use crate::theme::Tokens;
-use crate::theme::TEXT_2XS;
 use crate::turn_line::{self, Mark};
 
 /// Each cell's own beat and where in it the cell starts, in seconds, as the Mac staggers them.
@@ -76,19 +75,6 @@ pub fn turn_mark(agent: &str, turn: Option<&TurnState>) -> Option<AnyElement> {
     )
 }
 
-/// The time a row shows before its mark while one runs: the minutes a wait has left, or how
-/// long it has waited on the person. It draws itself again each second on its own.
-pub fn turn_time(agent: &str, turn: Option<&TurnState>) -> Option<AnyElement> {
-    let turn = turn.filter(|turn| turn_line::short(turn, super::time::now_ms()).is_some())?;
-    Some(
-        Slot::new(
-            SharedString::from(format!("turn-time:{agent}")),
-            TurnTime { turn: turn.clone() },
-        )
-        .into_any_element(),
-    )
-}
-
 struct TurnMark {
     agent: String,
     turn: TurnState,
@@ -103,28 +89,6 @@ impl Render for TurnMark {
             Some(mark) => mark_of(&self.agent, mark, cx),
             None => div().into_any_element(),
         }
-    }
-}
-
-struct TurnTime {
-    turn: TurnState,
-}
-
-impl Render for TurnTime {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        clock::second(window, cx);
-        let t = Tokens::get(cx);
-        let ink = match turn_line::mark(&self.turn, 0) {
-            Some(Mark::NeedsYou) => t.warn,
-            Some(Mark::Timer) => t.cmd,
-            _ => t.text_tertiary,
-        };
-        div()
-            .flex_none()
-            .text_size(crate::theme::ui_text(TEXT_2XS))
-            .font_features(crate::theme::tabular())
-            .text_color(ink)
-            .children(turn_line::short(&self.turn, super::time::now_ms()))
     }
 }
 

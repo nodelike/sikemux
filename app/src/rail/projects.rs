@@ -762,7 +762,7 @@ fn team_menu(
 const FACE_SIZE: f32 = 20.;
 const FACE_STEP: f32 = 14.;
 const CHIEF_FACE_STEP: f32 = 18.;
-const MAX_PROJECT_FACES: usize = 5;
+const MAX_PROJECT_FACES: usize = 3;
 const MIN_PROJECT_TITLE_WIDTH: f32 = 76.;
 
 pub(super) fn face_step(prev_chief: bool, curr_chief: bool) -> f32 {
@@ -829,8 +829,8 @@ pub(super) fn visible_faces(agents: &[AgentRow], max_width: f32) -> usize {
     0
 }
 
-/// Up to five agents' faces, trimmed to keep the project name readable; `@Chief`'s bare mark
-/// stays clear of neighboring faces while other faces overlap by 6px.
+/// Up to three agents' faces, then how many more there are, trimmed to keep the project name
+/// readable; `@Chief`'s bare mark stays clear of neighboring faces while other faces overlap by 6px.
 pub(super) fn faces(agents: &[AgentRow], max_width: f32, cx: &App) -> Option<AnyElement> {
     let shown = visible_faces(agents, max_width);
     if shown == 0 {

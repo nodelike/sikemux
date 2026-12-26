@@ -1,5 +1,5 @@
 //! Artifact header bar: clickable title opening the session-scoped artifact switcher,
-//! version switcher, quiet accent update pill, Star, Export, and Share controls.
+//! version switcher, Send pins, Share and Snip, with everything else behind `⋯`.
 
 use gpui_kit::base::Selectable;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
@@ -10,7 +10,7 @@ use gpui_kit::{
     Stateful, StatefulInteractiveElement, StyleRefinement, Styled, WeakEntity, Window,
 };
 
-use super::versions;
+use super::{versions, width};
 use crate::icons::Icon;
 use crate::theme::{
     radius_2, ui_text, Tokens, SPACE_1, SPACE_1H, SPACE_2, TEXT_2XS, TEXT_3XS, TEXT_SM, TEXT_XS,
@@ -28,6 +28,8 @@ pub(super) struct ArtifactBarInput {
     pub(super) owner: String,
     pub(super) tab_id: Option<String>,
     pub(super) asked_call_id: Option<String>,
+    pub(super) snip: Option<IconButton>,
+    pub(super) external: Option<String>,
 }
 
 pub(super) fn populate(
@@ -37,7 +39,6 @@ pub(super) fn populate(
     input: ArtifactBarInput,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    let t = Tokens::get(cx).clone();
     if !bench.pages.has_requested_session(agent) {
         let (this, agent_id) = (cx.weak_entity(), agent.to_owned());
         cx.defer(move |cx| {
@@ -95,26 +96,13 @@ pub(super) fn populate(
         cx,
     );
 
-    let review_controls = review_cluster(agent, &input.id, starred, draft_pins, narrow, cx);
-
-    let export_control = input
-        .tab_id
-        .as_deref()
-        .map(|tab_id| export_menu(&input.owner, tab_id, &input.title, cx));
+    let send_pins = (draft_pins > 0).then(|| send_pins_button(agent, draft_pins, cx));
+    let more = more_menu(bench, agent, &input, starred, draft_pins, cx);
 
     let back_to_ask = input
         .asked_call_id
         .map(|call_id| back_to_ask_button(call_id, agent, cx));
-    let share = share_button(bench, &input.id, &input.title, cx);
-
-    let hairline = |t: &Tokens| {
-        div()
-            .flex_none()
-            .w(crate::theme::border())
-            .h(px(14.))
-            .mx(px(2.))
-            .bg(t.border)
-    };
+    let share = share_button(bench, &input.id, &input.title, narrow, cx);
 
     let width_watch = {
         let desks = bench.desks.clone();
@@ -136,194 +124,163 @@ pub(super) fn populate(
         .child(width_watch)
         .children(back_to_ask)
         .child(title_cluster)
-        .child(review_controls)
-        .when(export_control.is_some() || share.is_some(), |row| {
-            row.child(hairline(&t))
-        })
-        .children(export_control)
+        .children(send_pins)
         .children(share)
+        .children(input.snip)
+        .child(more)
 }
 
-/// Star toggle that keeps the artifact, and the queued review-notes send pill.
-fn review_cluster(
-    agent: &str,
-    page_id: &str,
-    starred: bool,
-    draft_pins: usize,
-    narrow: bool,
-    cx: &Context<Workbench>,
-) -> AnyElement {
+fn send_pins_button(agent: &str, pins: usize, cx: &Context<Workbench>) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let star_id = page_id.to_owned();
-    let star_btn = div()
-        .id(SharedString::from(format!("artifact-star-{agent}")))
-        .flex_none()
-        .h(px(24.))
-        .px(if narrow { SPACE_1H } else { SPACE_2 })
-        .rounded(radius_2())
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .cursor_pointer()
-        .when(starred, |btn| {
-            btn.text_color(t.warn)
-                .hover(move |btn| btn.bg(t.surface_hover))
-        })
-        .when(!starred, |btn| {
-            btn.text_color(t.text_secondary)
-                .hover(move |btn| btn.bg(t.surface_hover).text_color(t.text_primary))
-        })
-        .tooltip(ui::tooltip(if starred {
-            t!("Unstar artifact")
-        } else {
-            t!("Star artifact")
-        }))
-        .child(ui::icon(Icon::star(starred), 12.5).flex_none())
-        .when(!narrow, |btn| {
-            btn.child(
-                div()
-                    .text_size(ui_text(TEXT_2XS))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(if starred { t!("Starred") } else { t!("Star") }),
-            )
-        })
-        .clicks(cx.listener(move |bench, _, _, cx| bench.pin_page(&star_id, !starred, cx)));
-
-    let batch_pill = (draft_pins > 0).then(|| {
-        let label = match draft_pins {
-            1 => t!("Send 1 pin").to_owned(),
-            p => t!("Send {p} pins", p = p),
-        };
-        let send_agent = agent.to_owned();
-        let clear_agent = agent.to_owned();
-        let dim_bg = Hsla {
-            a: 0.16,
-            ..t.accent
-        };
-        let hover_bg = Hsla {
-            a: 0.26,
-            ..t.accent
-        };
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .child(
-                div()
-                    .id(SharedString::from(format!("artifact-send-batch-{agent}")))
-                    .h(px(22.))
-                    .px(SPACE_2)
-                    .rounded(px(11.))
-                    .flex()
-                    .items_center()
-                    .bg(dim_bg)
-                    .hover(move |btn| btn.bg(hover_bg))
-                    .cursor_pointer()
-                    .text_size(ui_text(TEXT_2XS))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.accent)
-                    .tooltip(ui::tooltip(t!("Send all queued review notes in one turn")))
-                    .child(label)
-                    .clicks(cx.listener(move |bench, _, _, cx| {
-                        bench.send_review_batch(&send_agent, cx);
-                    })),
-            )
-            .child(
-                IconButton::new(
-                    SharedString::from(format!("artifact-clear-batch-{agent}")),
-                    Icon::Close,
-                    t!("Clear review draft"),
-                )
-                .glyph(11.)
-                .width(20.)
-                .height(22.)
-                .on_click(cx.listener(move |bench, _, _, cx| {
-                    bench.clear_review_batch(&clear_agent, cx);
-                })),
-            )
-    });
-
+    let label = match pins {
+        1 => t!("Send 1 pin").to_owned(),
+        p => t!("Send {p} pins", p = p),
+    };
+    let agent = agent.to_owned();
+    let ground = |a: f32| Hsla { a, ..t.accent };
+    let hover = ground(0.26);
     div()
+        .id(SharedString::from(format!("artifact-send-batch-{agent}")))
         .flex_none()
+        .h(px(22.))
+        .px(SPACE_2)
+        .rounded(px(11.))
         .flex()
         .items_center()
-        .gap(px(2.))
-        .child(star_btn)
-        .children(batch_pill)
+        .bg(ground(0.16))
+        .hover(move |btn| btn.bg(hover))
+        .cursor_pointer()
+        .text_size(ui_text(TEXT_2XS))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.accent)
+        .tooltip(ui::tooltip(t!("Send all queued review notes in one turn")))
+        .child(label)
+        .clicks(cx.listener(move |bench, _, _, cx| bench.send_review_batch(&agent, cx)))
         .into_any_element()
 }
 
-/// Native WebKit PNG / PDF export dropdown (zero DMG bloat).
-fn export_menu(owner: &str, tab_id: &str, title: &str, cx: &Context<Workbench>) -> AnyElement {
-    let bench = cx.weak_entity();
-    let (owner, tab_id, title) = (owner.to_owned(), tab_id.to_owned(), title.to_owned());
-    let face = IconButton::new(
-        "artifact-export-face",
-        Icon::Download,
-        t!("Export PNG / PDF"),
-    )
-    .glyph(13.);
+/// Everything about the artifact that isn't one of the bar's own buttons.
+fn more_menu(
+    bench: &Workbench,
+    agent: &str,
+    input: &ArtifactBarInput,
+    starred: bool,
+    pins: usize,
+    cx: &Context<Workbench>,
+) -> AnyElement {
+    let this = cx.weak_entity();
+    let (agent, page_id, title) = (agent.to_owned(), input.id.clone(), input.title.clone());
+    let external = input.external.clone();
+    let tab = input.tab_id.clone().map(|tab| {
+        let width = width::choice(bench, &input.owner, &tab, cx);
+        (input.owner.clone(), tab, width)
+    });
+    let face = IconButton::new("artifact-more-face", Icon::More, t!("More")).glyph(13.);
     div()
         .flex_none()
         .child(ui::menu_button(
-            "artifact-export",
+            "artifact-more",
             Anchor::TopRight,
             face,
-            move |popup, _, cx| {
-                let (b1, o1, t1, n1) =
-                    (bench.clone(), owner.clone(), tab_id.clone(), title.clone());
-                let (b2, o2, t2, n2) =
-                    (bench.clone(), owner.clone(), tab_id.clone(), title.clone());
-                let (b3, o3, t3, n3) =
-                    (bench.clone(), owner.clone(), tab_id.clone(), title.clone());
-                let (b4, o4, t4) = (bench.clone(), owner.clone(), tab_id.clone());
+            move |mut popup, window, cx| {
+                let warn = Tokens::get(cx).warn;
+                let (bench, id) = (this.clone(), page_id.clone());
+                let star = MenuRow::new(if starred { t!("Unstar") } else { t!("Star") })
+                    .icon(Icon::Star)
+                    .when(starred, |row| {
+                        row.mark(move || ui::icon(Icon::StarFill, 14.).text_color(warn))
+                    });
+                popup = popup.item(star.item(cx).on_click(move |_, _, cx| {
+                    let _ = bench.update(cx, |bench, cx| bench.pin_page(&id, !starred, cx));
+                }));
+                if let Some((owner, tab, width)) = &tab {
+                    let export = export_rows(this.clone(), owner, tab, &title);
+                    popup = popup.submenu_with_icon(
+                        Some(Icon::Download.into()),
+                        t!("Export"),
+                        window,
+                        cx,
+                        ui::menu(move |menu, _, cx| export(menu, cx)),
+                    );
+                    let rows = width.rows.clone();
+                    popup = popup.submenu_with_icon(
+                        Some(width.icon.into()),
+                        width.label.clone(),
+                        window,
+                        cx,
+                        ui::menu(move |menu, _, cx| rows(menu, cx)),
+                    );
+                }
+                if let Some(address) = external.clone() {
+                    popup = popup.item(
+                        MenuRow::new(t!("Open in default browser"))
+                            .icon(Icon::ExternalLink)
+                            .item(cx)
+                            .on_click(move |_, _, cx| cx.open_url(&address)),
+                    );
+                }
+                if pins > 0 {
+                    let (bench, agent) = (this.clone(), agent.clone());
+                    popup = popup.separator().item(
+                        MenuRow::new(t!("Clear review draft"))
+                            .icon(Icon::Close)
+                            .item(cx)
+                            .on_click(move |_, _, cx| {
+                                let _ = bench
+                                    .update(cx, |bench, cx| bench.clear_review_batch(&agent, cx));
+                            }),
+                    );
+                }
                 popup
-                    .min_w(px(210.))
-                    .item(
-                        MenuRow::new(t!("Export PNG (Full page)"))
-                            .icon(Icon::Image)
-                            .item(cx)
-                            .on_click(move |_, _, cx| {
-                                let _ = b1.update(cx, |bench, cx| {
-                                    bench.export_desk_png(&o1, &t1, &n1, true, cx);
-                                });
-                            }),
-                    )
-                    .item(
-                        MenuRow::new(t!("Export PNG (Visible view)"))
-                            .icon(Icon::Camera)
-                            .item(cx)
-                            .on_click(move |_, _, cx| {
-                                let _ = b2.update(cx, |bench, cx| {
-                                    bench.export_desk_png(&o2, &t2, &n2, false, cx);
-                                });
-                            }),
-                    )
-                    .item(
-                        MenuRow::new(t!("Export PDF"))
-                            .icon(Icon::File)
-                            .item(cx)
-                            .on_click(move |_, _, cx| {
-                                let _ = b3.update(cx, |bench, cx| {
-                                    bench.export_desk_pdf(&o3, &t3, &n3, cx);
-                                });
-                            }),
-                    )
-                    .separator()
-                    .item(
-                        MenuRow::new(t!("Copy PNG to clipboard"))
-                            .icon(Icon::Copy)
-                            .item(cx)
-                            .on_click(move |_, _, cx| {
-                                let _ = b4.update(cx, |bench, cx| {
-                                    bench.copy_desk_png(&o4, &t4, false, cx);
-                                });
-                            }),
-                    )
             },
         ))
         .into_any_element()
+}
+
+/// The ways to save the artifact as a picture or a PDF.
+fn export_rows(
+    bench: WeakEntity<Workbench>,
+    owner: &str,
+    tab_id: &str,
+    title: &str,
+) -> impl Fn(PopupMenu, &App) -> PopupMenu + 'static {
+    let (owner, tab_id, title) = (owner.to_owned(), tab_id.to_owned(), title.to_owned());
+    type Export = fn(&mut Workbench, &str, &str, &str, &mut Context<Workbench>);
+    move |popup, cx| {
+        let row = |label: &'static str, icon: Icon, export: Export| {
+            let (bench, owner, tab, title) =
+                (bench.clone(), owner.clone(), tab_id.clone(), title.clone());
+            MenuRow::new(label)
+                .icon(icon)
+                .item(cx)
+                .on_click(move |_, _, cx| {
+                    let _ = bench.update(cx, |bench, cx| export(bench, &owner, &tab, &title, cx));
+                })
+        };
+        popup
+            .min_w(px(210.))
+            .item(row(
+                t!("Export PNG (Full page)"),
+                Icon::Image,
+                |bench, owner, tab, title, cx| bench.export_desk_png(owner, tab, title, true, cx),
+            ))
+            .item(row(
+                t!("Export PNG (Visible view)"),
+                Icon::Camera,
+                |bench, owner, tab, title, cx| bench.export_desk_png(owner, tab, title, false, cx),
+            ))
+            .item(row(
+                t!("Export PDF"),
+                Icon::File,
+                |bench, owner, tab, title, cx| bench.export_desk_pdf(owner, tab, title, cx),
+            ))
+            .separator()
+            .item(row(
+                t!("Copy PNG to clipboard"),
+                Icon::Copy,
+                |bench, owner, tab, _, cx| bench.copy_desk_png(owner, tab, false, cx),
+            ))
+    }
 }
 
 #[derive(IntoElement)]
@@ -593,22 +550,36 @@ fn share_button(
     bench: &Workbench,
     id: &str,
     title: &str,
+    narrow: bool,
     cx: &mut Context<Workbench>,
-) -> Option<IconButton> {
+) -> Option<AnyElement> {
     let listed = bench.pages.page(id)?;
-    let shared = listed.shared.is_some();
-    let accent = Tokens::get(cx).accent;
-    let share_tip = match shared {
-        true => t!("Shared"),
-        false => t!("Share"),
+    let t = Tokens::get(cx).clone();
+    let (label, ink) = match listed.shared.is_some() {
+        true => (t!("Shared"), t.accent),
+        false => (t!("Share"), t.text_secondary),
     };
     let (share_id, share_title) = (id.to_owned(), title.to_owned());
     let project = Some(listed.project.clone()).filter(|p| !p.is_empty());
     Some(
-        IconButton::new("page-share", Icon::Share, share_tip)
-            .glyph(13.)
-            .when(shared, |button| button.tint(accent))
-            .on_click(cx.listener(move |bench, _, window, cx| {
+        div()
+            .id("page-share")
+            .flex_none()
+            .h(px(24.))
+            .px(if narrow { SPACE_1H } else { SPACE_2 })
+            .rounded(radius_2())
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .cursor_pointer()
+            .text_color(ink)
+            .hover(move |btn| btn.bg(t.surface_hover))
+            .tooltip(ui::tooltip(label))
+            .child(ui::icon(Icon::Share, 13.).flex_none())
+            .when(!narrow, |btn| {
+                btn.child(ui::text(label, TEXT_XS, FontWeight::MEDIUM))
+            })
+            .clicks(cx.listener(move |bench, _, window, cx| {
                 bench.open_send_to_teammate(
                     crate::send_to::SendSubject::Artifact {
                         page_id: share_id.clone(),
@@ -618,7 +589,8 @@ fn share_button(
                     window,
                     cx,
                 );
-            })),
+            }))
+            .into_any_element(),
     )
 }
 

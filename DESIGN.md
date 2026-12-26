@@ -45,6 +45,10 @@ made for other apps.
   go does: open on the left or right, open here, or swap in here. Over the composer it goes in
   the draft instead. Two chats is the most a split takes, so Desk in a split takes the place of the
   other chat, with Undo.
+- A project's row shows three agents' faces at most, then `+N`. An agent's row says one thing about
+  how it stands: on a live call, making sound, its turn's mark, asleep until a time, or what it
+  runs in the background, the first that holds. Its hover card says the rest, such as how long it
+  has waited.
 - The left rail is Thoughts, then PROJECTS. Hosts live only in the top bar's Devices gauge: a dot
   under strain, no count, faded with one healthy device. Its popover is a glance card,
   one-line device rows and Open Devices, never load tables.
@@ -93,6 +97,11 @@ made for other apps.
   when focused, no box or fill.
 - A Library card's picture shows the artifact's whole width from its top, in the
   theme worn, and follows the card's rounded corners inside its border.
+- An artifact's bar is its title and version, then Send pins, Share, Snip and `⋯`, led by Back to
+  Ask when a call brought it up. Star, Export, width, the default browser and clearing the pins
+  sit in `⋯`.
+- A Desk page shows one notice under its bar: the page's own dialog or sign-in, then a handover,
+  then an older version, then who sent it. The rest wait behind a dim "1 more notice".
 - A starred artifact has a filled amber star everywhere; one that isn't has the outline.
 - The Swarm opens on its map, a graph that lays itself out: a round node for each agent, its mark
   inside a ring in the colour of its state, and `@Name` over its chat's title under it. Titles go

@@ -1044,15 +1044,14 @@ fn pages_desk(
                 Some((id.to_owned(), title, Some(tab.id.clone())))
             })
         });
-    let older_bar = artifact.as_ref().and_then(|(id, _, tab)| {
+    let older = artifact.as_ref().and_then(|(id, _, tab)| {
         let standing = bench.pages.standing(id).filter(|standing| standing.older)?;
         let shown = versions::Shown {
             agent: agent.to_owned(),
             id: id.clone(),
             tab: tab.clone()?,
         };
-        let narrow = desks.bar_narrow(agent);
-        Some(versions::banner(shown, &standing, narrow, cx))
+        Some((shown, standing, desks.bar_narrow(agent)))
     });
     let shown = opening
         .as_ref()
@@ -1079,32 +1078,34 @@ fn pages_desk(
     let asked = (shown.as_deref()).and_then(|page| bench.asked_about(page, agent, cx));
     let shown_front = front.filter(|_| opening.is_none());
     let is_projected = projected_front.is_some();
-    let bar = second_row(cx)
-        .map(|bar| match artifact {
-            Some((id, title, tab_id)) => artifact_bar::populate(
-                bar,
-                bench,
-                agent,
-                artifact_bar::ArtifactBarInput {
-                    id,
-                    title,
-                    owner: front_owner.to_owned(),
-                    tab_id,
-                    asked_call_id: asked.map(|call| call.id),
-                },
-                cx,
-            ),
-            None => navigation(
-                bar,
-                bench,
-                agent,
-                front_owner,
-                is_projected,
-                shown_front,
-                window,
-                cx,
-            ),
-        })
+    let snip = (opening.is_none()).then(|| snip_toggle(bench, agent, cx));
+    let external = shown_front.and_then(external_address);
+    let bar = second_row(cx).map(|bar| match artifact {
+        Some((id, title, tab_id)) => artifact_bar::populate(
+            bar,
+            bench,
+            agent,
+            artifact_bar::ArtifactBarInput {
+                id,
+                title,
+                owner: front_owner.to_owned(),
+                tab_id,
+                asked_call_id: asked.map(|call| call.id),
+                snip,
+                external,
+            },
+            cx,
+        ),
+        None => navigation(
+            bar,
+            bench,
+            agent,
+            front_owner,
+            is_projected,
+            shown_front,
+            window,
+            cx,
+        )
         .children(shown_front.map(|tab| width::chip(bench, front_owner, &tab.id, cx)))
         .children(handoff_pill(
             bench,
@@ -1114,10 +1115,8 @@ fn pages_desk(
             cx,
         ))
         .children(blind_fill_pill(bench, front_owner, shown_front, cx))
-        .when(opening.is_none(), |bar| {
-            bar.child(snip_toggle(bench, agent, cx))
-        })
-        .children(shown_front.and_then(external_address).map(|address| {
+        .children(snip)
+        .children(external.map(|address| {
             IconButton::new(
                 "desk-open-external",
                 Icon::ExternalLink,
@@ -1125,17 +1124,31 @@ fn pages_desk(
             )
             .glyph(13.)
             .on_click(move |_, _, cx| cx.open_url(&address))
-        }));
-    let ribbon = projected_front
-        .as_ref()
-        .filter(|_| opening.is_none())
-        .map(|item| takeover_ribbon(bench, item, cx))
-        .or_else(|| {
-            received_sender
-                .as_ref()
-                .filter(|_| opening.is_none())
-                .map(|(page_id, sender)| received_item_ribbon(bench, page_id, sender, cx))
-        });
+        })),
+    });
+    let dialog = shown_front.filter(|tab| tab.dialog.is_some());
+    let takeover = projected_front.as_ref().filter(|_| opening.is_none());
+    let received = received_sender.as_ref().filter(|_| opening.is_none());
+    let more = [
+        dialog.is_some(),
+        takeover.is_some(),
+        older.is_some(),
+        received.is_some(),
+    ]
+    .into_iter()
+    .filter(|waiting| *waiting)
+    .count()
+    .saturating_sub(1);
+    // The page is held until its dialog is answered, so that comes first. Who sent it can wait.
+    let notice = if dialog.is_some() {
+        dialog::banner(bench, front_owner, dialog, more, cx)
+    } else if let Some(item) = takeover {
+        Some(takeover_ribbon(bench, item, more, cx))
+    } else if let Some((shown, standing, narrow)) = older {
+        Some(versions::banner(shown, &standing, narrow, more, cx))
+    } else {
+        received.map(|(page_id, sender)| received_item_ribbon(bench, page_id, sender, cx))
+    };
     let borrowed_view = match (
         opening.is_none() && !no_pages,
         borrowed_target.as_deref(),
@@ -1209,16 +1222,13 @@ fn pages_desk(
         .children(foot)
         .children(find::bar(bench, agent, cx))
         .children(address::overlay(bench, agent, cx));
-    let dialog_bar = dialog::banner(bench, front_owner, shown_front, cx);
     div()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
         .when(show_bar, |content| content.child(bar))
-        .children(ribbon)
-        .children(older_bar)
-        .children(dialog_bar)
+        .children(notice)
         .child(body)
         .into_any_element()
 }
@@ -1251,6 +1261,16 @@ pub(super) fn handover_tooltip(handle: Option<&str>) -> String {
         Some(who) => t!("Handed over by @{who}", who = who),
         None => t!("Handed over by an agent").to_owned(),
     }
+}
+
+/// How many notices wait behind the one shown, said beside its buttons.
+pub(super) fn more_notices(more: usize, cx: &App) -> Option<impl IntoElement> {
+    let label = match more {
+        0 => return None,
+        1 => t!("1 more notice").to_owned(),
+        count => t!("{count} more notices", count = count),
+    };
+    Some(ui::meta(label, cx).flex_none())
 }
 
 /// Quiet inline attribution ribbon above an artifact or read-only chat snapshot sent by a teammate.
@@ -1352,6 +1372,7 @@ fn received_item_ribbon(
 fn takeover_ribbon(
     bench: &Workbench,
     projected: &ProjectedTab,
+    more: usize,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
@@ -1415,6 +1436,7 @@ fn takeover_ribbon(
                 .flex()
                 .items_center()
                 .gap(SPACE_1H)
+                .children(more_notices(more, cx))
                 .child(
                     ui::Button::new(
                         SharedString::from(format!("takeover-return-{tab_id}")),

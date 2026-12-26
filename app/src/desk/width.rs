@@ -3,13 +3,15 @@
 
 use crate::ui::Clicks;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::Sizable;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, relative, AnyElement, Context, FontWeight, Image, ImageFormat, InteractiveElement,
-    IntoElement, ParentElement, SharedString, Styled,
+    div, px, relative, AnyElement, App, Context, FontWeight, Image, ImageFormat,
+    InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
 };
 use sikemux_browser::viewport::Viewport;
 use sikemux_browser::BrowserTab;
@@ -91,6 +93,15 @@ fn named(preset: &str) -> (&'static str, Icon) {
         })
 }
 
+type Rows = Rc<dyn Fn(PopupMenu, &App) -> PopupMenu>;
+
+/// The width a tab lays out at, by icon and name, and the menu rows that change it.
+pub(super) struct Choice {
+    pub(super) icon: Icon,
+    pub(super) label: String,
+    pub(super) rows: Rows,
+}
+
 /// The icon beside the address bar showing the width, and a menu of the widths and All.
 pub(super) fn chip(
     bench: &Workbench,
@@ -98,6 +109,25 @@ pub(super) fn chip(
     tab_id: &str,
     cx: &Context<Workbench>,
 ) -> AnyElement {
+    let Choice { icon, label, rows } = choice(bench, agent, tab_id, cx);
+    let face = ui::IconButton::new("desk-width-face", icon, label).glyph(13.);
+    div()
+        .flex_none()
+        .child(ui::menu_button(
+            "desk-width",
+            gpui_kit::Anchor::TopRight,
+            face,
+            move |popup, _, cx| rows(popup, cx),
+        ))
+        .into_any_element()
+}
+
+pub(super) fn choice(
+    bench: &Workbench,
+    agent: &str,
+    tab_id: &str,
+    cx: &Context<Workbench>,
+) -> Choice {
     let engine = bench.desks.read(cx).engine.clone();
     let held = engine
         .as_ref()
@@ -119,77 +149,72 @@ pub(super) fn chip(
             ),
         },
     };
-    let face = ui::IconButton::new("desk-width-face", icon, t!("Width: {label}", label = label))
-        .glyph(13.);
     let chosen = move |preset: Option<&str>| !all && preset_of(held) == preset;
     let (bench, agent, tab_id) = (cx.entity().downgrade(), agent.to_owned(), tab_id.to_owned());
-    div()
-        .flex_none()
-        .child(ui::menu_button(
-            "desk-width",
-            gpui_kit::Anchor::TopRight,
-            face,
-            move |mut popup, _, cx| {
-                popup = popup.min_w(px(200.));
-                let fit = std::iter::once((None, t!("Fit"), Icon::Resize));
-                let fixed = WIDTHS
-                    .iter()
-                    .map(|(preset, name, icon)| (Some(*preset), crate::i18n::tr(name), *icon));
-                for (preset, name, icon) in fit.chain(fixed) {
-                    let size = preset.and_then(Viewport::preset);
-                    let (bench, agent, tab_id) = (bench.clone(), agent.clone(), tab_id.clone());
-                    popup = popup.item(
-                        MenuRow::new(name)
-                            .icon(icon)
-                            .when_some(size, |row, size| {
-                                row.hint(format!("{}×{}", size.width, size.height))
+    let rows = move |mut popup: PopupMenu, cx: &App| {
+        popup = popup.min_w(px(200.));
+        let fit = std::iter::once((None, t!("Fit"), Icon::Resize));
+        let fixed = WIDTHS
+            .iter()
+            .map(|(preset, name, icon)| (Some(*preset), crate::i18n::tr(name), *icon));
+        for (preset, name, icon) in fit.chain(fixed) {
+            let size = preset.and_then(Viewport::preset);
+            let (bench, agent, tab_id) = (bench.clone(), agent.clone(), tab_id.clone());
+            popup = popup.item(
+                MenuRow::new(name)
+                    .icon(icon)
+                    .when_some(size, |row, size| {
+                        row.hint(format!("{}×{}", size.width, size.height))
+                    })
+                    .chosen(chosen(preset))
+                    .item(cx)
+                    .on_click(move |_, _, cx| {
+                        crate::keymap::counted("browser.width", cx);
+                        bench
+                            .update(cx, |bench, cx| {
+                                bench.with_engine(cx, |engine| {
+                                    engine.set_all_widths(&agent, &tab_id, false);
+                                    engine.set_viewport(&agent, &tab_id, size)
+                                });
+                                cx.notify();
                             })
-                            .chosen(chosen(preset))
-                            .item(cx)
-                            .on_click(move |_, _, cx| {
-                                crate::keymap::counted("browser.width", cx);
-                                bench
-                                    .update(cx, |bench, cx| {
-                                        bench.with_engine(cx, |engine| {
-                                            engine.set_all_widths(&agent, &tab_id, false);
-                                            engine.set_viewport(&agent, &tab_id, size)
-                                        });
-                                        cx.notify();
-                                    })
-                                    .ok();
-                            }),
-                    );
-                }
-                let (bench, agent, tab_id) = (bench.clone(), agent.clone(), tab_id.clone());
-                popup.separator().item(
-                    MenuRow::new(t!("All three"))
-                        .icon(Icon::Viewport)
-                        .chosen(all)
-                        .item(cx)
-                        .on_click(move |_, _, cx| {
-                            crate::keymap::counted("browser.widthAll", cx);
-                            bench
-                                .update(cx, |bench, cx| {
-                                    bench.with_engine(cx, |engine| {
-                                        engine.set_all_widths(&agent, &tab_id, true);
-                                        match engine.viewport(&agent, &tab_id) {
-                                            Some(held) if preset_of(Some(held)).is_some() => Ok(()),
-                                            _ => engine.set_viewport(
-                                                &agent,
-                                                &tab_id,
-                                                Viewport::preset("mobile"),
-                                            ),
-                                        }
-                                    });
-                                    bench.take_pictures(&agent, cx);
-                                    cx.notify();
-                                })
-                                .ok();
-                        }),
-                )
-            },
-        ))
-        .into_any_element()
+                            .ok();
+                    }),
+            );
+        }
+        let (bench, agent, tab_id) = (bench.clone(), agent.clone(), tab_id.clone());
+        popup.separator().item(
+            MenuRow::new(t!("All three"))
+                .icon(Icon::Viewport)
+                .chosen(all)
+                .item(cx)
+                .on_click(move |_, _, cx| {
+                    crate::keymap::counted("browser.widthAll", cx);
+                    bench
+                        .update(cx, |bench, cx| {
+                            bench.with_engine(cx, |engine| {
+                                engine.set_all_widths(&agent, &tab_id, true);
+                                match engine.viewport(&agent, &tab_id) {
+                                    Some(held) if preset_of(Some(held)).is_some() => Ok(()),
+                                    _ => engine.set_viewport(
+                                        &agent,
+                                        &tab_id,
+                                        Viewport::preset("mobile"),
+                                    ),
+                                }
+                            });
+                            bench.take_pictures(&agent, cx);
+                            cx.notify();
+                        })
+                        .ok();
+                }),
+        )
+    };
+    Choice {
+        icon,
+        label: t!("Width: {label}", label = label),
+        rows: Rc::new(rows),
+    }
 }
 
 /// Whether the desk shows `tab` with All.

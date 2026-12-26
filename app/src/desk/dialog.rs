@@ -249,12 +249,13 @@ pub(super) fn banner(
     bench: &Workbench,
     agent: &str,
     front: Option<&BrowserTab>,
+    more: usize,
     cx: &mut Context<Workbench>,
 ) -> Option<AnyElement> {
     let tab = front?;
     let dialog = tab.dialog.as_ref()?;
     if let Some(auth) = dialog.auth.as_ref() {
-        return auth_banner(bench, agent, tab, auth, cx);
+        return auth_banner(bench, agent, tab, auth, more, cx);
     }
     let t = Tokens::get(cx).clone();
     let host = url::Url::parse(&tab.url)
@@ -327,6 +328,7 @@ pub(super) fn banner(
                             .flex()
                             .items_center()
                             .gap(SPACE_1H)
+                            .children(super::render::more_notices(more, cx))
                             .when(show_cancel, |actions| {
                                 actions.child(
                                     ui::Button::new(
@@ -380,6 +382,7 @@ fn auth_banner(
     agent: &str,
     tab: &BrowserTab,
     auth: &sikemux_browser::AuthChallenge,
+    more: usize,
     cx: &mut Context<Workbench>,
 ) -> Option<AnyElement> {
     let t = Tokens::get(cx).clone();
@@ -461,6 +464,7 @@ fn auth_banner(
                             .flex()
                             .items_center()
                             .gap(SPACE_1H)
+                            .children(super::render::more_notices(more, cx))
                             .child(
                                 ui::Button::new(
                                     "page-auth-cancel",

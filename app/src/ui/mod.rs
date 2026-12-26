@@ -72,7 +72,7 @@ pub use pane::{floating_panel, notice_bar, pane, pane_frame, pane_title, PaneHea
 pub(crate) use pinned_foot::pinned_foot;
 pub use qr::qr_picture;
 pub use select::{select, select_across, Pick};
-pub use state_mark::{speaker_mark, status_mark, turn_mark, turn_time, twinkle};
+pub use state_mark::{speaker_mark, status_mark, turn_mark, twinkle};
 pub use stepper::stepper;
 
 use std::f32::consts::TAU;
