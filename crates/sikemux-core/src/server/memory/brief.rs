@@ -1908,15 +1908,17 @@ fn jit_for_topics_and_sources(
         if delivered_sources.contains(&versioned_key) {
             continue;
         }
-        let top_claim = card
+        let latest_claim = card
             .claims
             .iter()
-            .find(|c| c.status == super::research::ClaimStatus::Active)
+            .filter(|c| c.status == super::research::ClaimStatus::Active)
+            .max_by_key(|c| c.updated_at_ms);
+        let top_claim = latest_claim
             .map(|c| crate::text::clipped(&crate::text::one_line(&c.text), 150))
             .unwrap_or_else(|| crate::text::clipped(&crate::text::one_line(&card.title), 120));
-        let anchor = card
-            .source_refs
-            .first()
+        let anchor = latest_claim
+            .and_then(|c| c.evidence.first())
+            .or_else(|| card.source_refs.first())
             .map(|r| format!(" [{r}]"))
             .unwrap_or_default();
         let line = format!(

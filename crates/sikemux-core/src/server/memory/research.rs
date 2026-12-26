@@ -225,6 +225,63 @@ pub(crate) struct PatchDeadEndInput {
     pub(crate) evidence: Vec<String>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum TopicCardOp {
+    AddClaim {
+        text: String,
+        #[serde(default)]
+        evidence: Vec<String>,
+    },
+    RefineClaim {
+        #[serde(alias = "claimId")]
+        claim_id: String,
+        text: String,
+        #[serde(default)]
+        evidence: Vec<String>,
+    },
+    SupersedeClaim {
+        #[serde(alias = "claimId")]
+        claim_id: String,
+        text: String,
+        #[serde(default)]
+        evidence: Vec<String>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    AddConstraint {
+        text: String,
+    },
+    RemoveConstraint {
+        text: String,
+    },
+    AddDeadEnd {
+        approach: String,
+        reason: String,
+        #[serde(default)]
+        evidence: Vec<String>,
+    },
+    LinkSource {
+        #[serde(alias = "sourceRef")]
+        source_ref: String,
+        #[serde(default)]
+        relation: Option<String>,
+    },
+    AddTriggers {
+        triggers: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TopicCardVersionState {
+    pub(crate) card_id: String,
+    pub(crate) topic_key: String,
+    pub(crate) title: String,
+    pub(crate) version: u64,
+    pub(crate) updated_at_ms: u64,
+    pub(crate) retired: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PatchParams {
@@ -247,12 +304,14 @@ struct PatchParams {
     #[serde(default)]
     source_refs: Vec<String>,
     #[serde(default)]
+    ops: Vec<TopicCardOp>,
+    #[serde(default)]
     retire: bool,
     #[serde(default)]
     op_id: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PatchCardRequest {
     pub(crate) store_key: String,
     pub(crate) project_key: Option<String>,
@@ -265,6 +324,7 @@ pub(crate) struct PatchCardRequest {
     pub(crate) constraints: Vec<String>,
     pub(crate) rejected_dead_ends: Vec<PatchDeadEndInput>,
     pub(crate) source_refs: Vec<String>,
+    pub(crate) ops: Vec<TopicCardOp>,
     pub(crate) retire: bool,
     pub(crate) op_id: Option<String>,
     pub(crate) origin_host_id: Option<String>,
@@ -276,7 +336,17 @@ pub(crate) struct PatchCardResult {
     pub(crate) card: TopicCard,
     pub(crate) created: bool,
     pub(crate) idempotent_replay: bool,
+    pub(crate) applied_ops: usize,
     pub(crate) op_id: String,
+}
+
+struct PendingCardEdge {
+    from_kind: &'static str,
+    from_id: u64,
+    to_kind: &'static str,
+    to_id: u64,
+    relation: EdgeRelation,
+    reason: Value,
 }
 
 /// Deterministic 63-bit row key derived from a globally unique ID. Used only for SQLite's
@@ -619,6 +689,7 @@ pub(crate) fn upsert_topic_card_conn(
                 card: card.clone(),
                 created: false,
                 idempotent_replay: true,
+                applied_ops: 0,
                 op_id,
             });
         }
@@ -706,16 +777,52 @@ pub(crate) fn upsert_topic_card_conn(
         240,
     );
 
-    let mut newly_linked_sources = Vec::new();
-    for raw_ref in &req.source_refs {
+    let mut pending_edges: Vec<PendingCardEdge> = Vec::new();
+    let card_row_id = stable_row_id(&card.card_id);
+    let push_source_edge = |pending_edges: &mut Vec<PendingCardEdge>,
+                            card_source_refs: &mut Vec<String>,
+                            raw_ref: &str,
+                            relation: EdgeRelation,
+                            force_edge: bool| {
         let trimmed = raw_ref.trim();
-        if trimmed.is_empty() || card.source_refs.len() >= MAX_SOURCE_REFS {
-            continue;
+        if trimmed.is_empty() {
+            return;
         }
-        if !card.source_refs.iter().any(|existing| existing == trimmed) {
-            card.source_refs.push(trimmed.to_owned());
-            newly_linked_sources.push(trimmed.to_owned());
+        let mut added = false;
+        if card_source_refs.len() < MAX_SOURCE_REFS
+            && !card_source_refs.iter().any(|existing| existing == trimmed)
+        {
+            card_source_refs.push(trimmed.to_owned());
+            added = true;
         }
+        if added || force_edge {
+            let (src_id, _) = parse_source_ref(trimmed);
+            if !src_id.is_empty() {
+                pending_edges.push(PendingCardEdge {
+                    from_kind: TOPIC_CARD_KIND,
+                    from_id: card_row_id,
+                    to_kind: "source",
+                    to_id: stable_row_id(&src_id),
+                    relation,
+                    reason: json!({
+                        "fromRef": card.card_id,
+                        "toRef": trimmed,
+                        "opId": op_id,
+                        "originHostId": req.origin_host_id,
+                    }),
+                });
+            }
+        }
+    };
+
+    for raw_ref in &req.source_refs {
+        push_source_edge(
+            &mut pending_edges,
+            &mut card.source_refs,
+            raw_ref,
+            EdgeRelation::DerivedFrom,
+            false,
+        );
     }
 
     for input in &req.claims {
@@ -725,12 +832,14 @@ pub(crate) fn upsert_topic_card_conn(
         }
         let evidence = clean_strings(&input.evidence, 16, 200);
         for ev in &evidence {
-            if ev.starts_with("src:")
-                && card.source_refs.len() < MAX_SOURCE_REFS
-                && !card.source_refs.iter().any(|s| s == ev)
-            {
-                card.source_refs.push(ev.clone());
-                newly_linked_sources.push(ev.clone());
+            if ev.starts_with("src:") {
+                push_source_edge(
+                    &mut pending_edges,
+                    &mut card.source_refs,
+                    ev,
+                    EdgeRelation::DerivedFrom,
+                    false,
+                );
             }
         }
         if let Some(cid) = input
@@ -780,12 +889,295 @@ pub(crate) fn upsert_topic_card_conn(
             continue;
         }
         let evidence = clean_strings(&dead.evidence, 8, 200);
+        for ev in &evidence {
+            if ev.starts_with("src:") {
+                push_source_edge(
+                    &mut pending_edges,
+                    &mut card.source_refs,
+                    ev,
+                    EdgeRelation::DerivedFrom,
+                    false,
+                );
+            }
+        }
         card.rejected_dead_ends.push(TopicDeadEnd {
             approach: approach.chars().take(200).collect(),
             reason: reason.chars().take(360).collect(),
             evidence,
             recorded_at_ms: now_ms,
         });
+    }
+
+    // Apply atomic delta operations in order.
+    let mut applied_ops = 0usize;
+    for op in &req.ops {
+        match op {
+            TopicCardOp::AddClaim { text, evidence } => {
+                let text = text.trim();
+                if text.is_empty() {
+                    return Err("add_claim requires non-empty text".to_owned());
+                }
+                if card.claims.len() >= MAX_CLAIMS {
+                    return Err(format!(
+                        "topic card already reached max {MAX_CLAIMS} claims"
+                    ));
+                }
+                let cleaned_ev = clean_strings(evidence, 16, 200);
+                for ev in &cleaned_ev {
+                    if ev.starts_with("src:") {
+                        push_source_edge(
+                            &mut pending_edges,
+                            &mut card.source_refs,
+                            ev,
+                            EdgeRelation::DerivedFrom,
+                            false,
+                        );
+                    }
+                }
+                card.claims.push(TopicClaim {
+                    claim_id: format!("clm-{}", Uuid::now_v7()),
+                    text: text.chars().take(500).collect(),
+                    evidence: cleaned_ev,
+                    status: ClaimStatus::Active,
+                    superseded_by: None,
+                    updated_at_ms: now_ms,
+                    origin_host_id: req.origin_host_id.clone(),
+                });
+                applied_ops += 1;
+            }
+            TopicCardOp::RefineClaim {
+                claim_id,
+                text,
+                evidence,
+            } => {
+                let cid = claim_id.trim();
+                let text = text.trim();
+                if cid.is_empty() || text.is_empty() {
+                    return Err("refine_claim requires non-empty claimId and text".to_owned());
+                }
+                let target = card
+                    .claims
+                    .iter_mut()
+                    .find(|c| c.claim_id == cid)
+                    .ok_or_else(|| {
+                        format!(
+                            "refine_claim: claim `{cid}` not found on card `{}`",
+                            card.card_id
+                        )
+                    })?;
+                if target.status == ClaimStatus::Superseded {
+                    return Err(format!(
+                        "refine_claim: claim `{cid}` is already superseded and cannot be refined"
+                    ));
+                }
+                let cleaned_ev = clean_strings(evidence, 16, 200);
+                for ev in &cleaned_ev {
+                    if ev.starts_with("src:") {
+                        push_source_edge(
+                            &mut pending_edges,
+                            &mut card.source_refs,
+                            ev,
+                            EdgeRelation::DerivedFrom,
+                            false,
+                        );
+                    }
+                }
+                target.text = text.chars().take(500).collect();
+                push_unique_ci(&mut target.evidence, &cleaned_ev, 16, 200);
+                target.updated_at_ms = now_ms;
+                target.origin_host_id = req.origin_host_id.clone();
+                pending_edges.push(PendingCardEdge {
+                    from_kind: "topic_claim",
+                    from_id: stable_row_id(cid),
+                    to_kind: TOPIC_CARD_KIND,
+                    to_id: card_row_id,
+                    relation: EdgeRelation::Refines,
+                    reason: json!({
+                        "cardId": card.card_id,
+                        "fromRef": cid,
+                        "toRef": card.card_id,
+                        "opId": op_id,
+                        "originHostId": req.origin_host_id,
+                    }),
+                });
+                applied_ops += 1;
+            }
+            TopicCardOp::SupersedeClaim {
+                claim_id,
+                text,
+                evidence,
+                reason,
+            } => {
+                let cid = claim_id.trim();
+                let text = text.trim();
+                if cid.is_empty() || text.is_empty() {
+                    return Err("supersede_claim requires non-empty claimId and text".to_owned());
+                }
+                if card.claims.len() >= MAX_CLAIMS {
+                    return Err(format!(
+                        "topic card already reached max {MAX_CLAIMS} claims"
+                    ));
+                }
+                let Some(idx) = card.claims.iter().position(|c| c.claim_id == cid) else {
+                    return Err(format!(
+                        "supersede_claim: claim `{cid}` not found on card `{}`",
+                        card.card_id
+                    ));
+                };
+                if card
+                    .claims
+                    .get(idx)
+                    .is_some_and(|c| c.status == ClaimStatus::Superseded)
+                {
+                    return Err(format!(
+                        "supersede_claim: claim `{cid}` is already superseded"
+                    ));
+                }
+                let new_claim_id = format!("clm-{}", Uuid::now_v7());
+                if let Some(old_claim) = card.claims.get_mut(idx) {
+                    old_claim.status = ClaimStatus::Superseded;
+                    old_claim.superseded_by = Some(new_claim_id.clone());
+                    old_claim.updated_at_ms = now_ms;
+                    old_claim.origin_host_id = req.origin_host_id.clone();
+                }
+                let cleaned_ev = clean_strings(evidence, 16, 200);
+                for ev in &cleaned_ev {
+                    if ev.starts_with("src:") {
+                        push_source_edge(
+                            &mut pending_edges,
+                            &mut card.source_refs,
+                            ev,
+                            EdgeRelation::DerivedFrom,
+                            false,
+                        );
+                    }
+                }
+                card.claims.push(TopicClaim {
+                    claim_id: new_claim_id.clone(),
+                    text: text.chars().take(500).collect(),
+                    evidence: cleaned_ev,
+                    status: ClaimStatus::Active,
+                    superseded_by: None,
+                    updated_at_ms: now_ms,
+                    origin_host_id: req.origin_host_id.clone(),
+                });
+                pending_edges.push(PendingCardEdge {
+                    from_kind: "topic_claim",
+                    from_id: stable_row_id(&new_claim_id),
+                    to_kind: "topic_claim",
+                    to_id: stable_row_id(cid),
+                    relation: EdgeRelation::Supersedes,
+                    reason: json!({
+                        "cardId": card.card_id,
+                        "fromRef": new_claim_id,
+                        "toRef": cid,
+                        "note": reason.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                        "opId": op_id,
+                        "originHostId": req.origin_host_id,
+                    }),
+                });
+                applied_ops += 1;
+            }
+            TopicCardOp::AddConstraint { text } => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Err("add_constraint requires non-empty text".to_owned());
+                }
+                push_unique_ci(
+                    &mut card.constraints,
+                    &[trimmed.to_owned()],
+                    MAX_CONSTRAINTS,
+                    240,
+                );
+                applied_ops += 1;
+            }
+            TopicCardOp::RemoveConstraint { text } => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return Err("remove_constraint requires non-empty text".to_owned());
+                }
+                card.constraints
+                    .retain(|existing| !existing.eq_ignore_ascii_case(trimmed));
+                applied_ops += 1;
+            }
+            TopicCardOp::AddDeadEnd {
+                approach,
+                reason,
+                evidence,
+            } => {
+                let approach = approach.trim();
+                let reason = reason.trim();
+                if approach.is_empty() || reason.is_empty() {
+                    return Err("add_dead_end requires non-empty approach and reason".to_owned());
+                }
+                if card.rejected_dead_ends.len() >= MAX_DEAD_ENDS {
+                    return Err(format!(
+                        "topic card already reached max {MAX_DEAD_ENDS} rejected dead ends"
+                    ));
+                }
+                let cleaned_ev = clean_strings(evidence, 8, 200);
+                for ev in &cleaned_ev {
+                    if ev.starts_with("src:") {
+                        push_source_edge(
+                            &mut pending_edges,
+                            &mut card.source_refs,
+                            ev,
+                            EdgeRelation::DerivedFrom,
+                            false,
+                        );
+                    }
+                }
+                if !card
+                    .rejected_dead_ends
+                    .iter()
+                    .any(|existing| existing.approach.eq_ignore_ascii_case(approach))
+                {
+                    card.rejected_dead_ends.push(TopicDeadEnd {
+                        approach: approach.chars().take(200).collect(),
+                        reason: reason.chars().take(360).collect(),
+                        evidence: cleaned_ev,
+                        recorded_at_ms: now_ms,
+                    });
+                }
+                applied_ops += 1;
+            }
+            TopicCardOp::LinkSource {
+                source_ref,
+                relation,
+            } => {
+                let trimmed = source_ref.trim();
+                if trimmed.is_empty() {
+                    return Err("link_source requires non-empty sourceRef".to_owned());
+                }
+                let edge_rel = match relation
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
+                    None | Some("") | Some("derived_from") => EdgeRelation::DerivedFrom,
+                    Some("supports") => EdgeRelation::Supports,
+                    Some("contradicts") => EdgeRelation::Contradicts,
+                    Some(other) => {
+                        return Err(format!(
+                            "link_source: unsupported relation `{other}` (expected derived_from, supports, or contradicts)"
+                        ));
+                    }
+                };
+                push_source_edge(
+                    &mut pending_edges,
+                    &mut card.source_refs,
+                    trimmed,
+                    edge_rel,
+                    true,
+                );
+                applied_ops += 1;
+            }
+            TopicCardOp::AddTriggers { triggers } => {
+                push_unique_ci(&mut card.plain_triggers, triggers, MAX_TRIGGERS, 120);
+                applied_ops += 1;
+            }
+        }
     }
 
     if req.retire {
@@ -864,30 +1256,19 @@ pub(crate) fn upsert_topic_card_conn(
     }
 
     let edge_org = org_id_for_store_key(store_key).or_else(|| req.org_id.clone());
-    for source_ref in &newly_linked_sources {
-        let (src_id, _) = parse_source_ref(source_ref);
-        if src_id.is_empty() {
-            continue;
-        }
-        let reason = json!({
-            "fromRef": card.card_id,
-            "toRef": source_ref,
-            "opId": op_id,
-            "originHostId": req.origin_host_id,
-        })
-        .to_string();
+    for pending in pending_edges {
         let edge = MemoryEdge {
             edge_id: format!("edge-{}", Uuid::now_v7()),
             store_key: store_key.to_owned(),
             org_id: edge_org.clone(),
-            from_kind: TOPIC_CARD_KIND.to_owned(),
-            from_id: stable_row_id(&card.card_id),
-            to_kind: "source".to_owned(),
-            to_id: stable_row_id(&src_id),
-            relation: EdgeRelation::DerivedFrom,
+            from_kind: pending.from_kind.to_owned(),
+            from_id: pending.from_id,
+            to_kind: pending.to_kind.to_owned(),
+            to_id: pending.to_id,
+            relation: pending.relation,
             valid_at: now_ms,
             invalid_at: None,
-            reason: Some(reason),
+            reason: Some(pending.reason.to_string()),
             created_by: req.created_by.clone(),
         };
         insert_edge(&tx, &edge).map_err(|e| format!("failed to record topic card edge: {e}"))?;
@@ -900,8 +1281,81 @@ pub(crate) fn upsert_topic_card_conn(
         card,
         created,
         idempotent_replay: false,
+        applied_ops,
         op_id,
     })
+}
+
+/// Batch-looks up live Living Topic Card versions & tombstone states by canonical UUID `card_id`s
+/// in a single SQLite query (<1 ms) for artifact projection staleness calculation.
+pub(crate) fn lookup_topic_card_versions_conn(
+    conn: &Connection,
+    card_ids: &[String],
+) -> Result<HashMap<String, TopicCardVersionState>, String> {
+    let mut wanted: HashSet<&str> = HashSet::new();
+    let mut row_ids: Vec<i64> = Vec::new();
+    let mut seen_rows: HashSet<i64> = HashSet::new();
+    for id in card_ids {
+        let trimmed = id.trim();
+        if trimmed.is_empty() || !wanted.insert(trimmed) {
+            continue;
+        }
+        let row_id = stable_row_id(trimmed) as i64;
+        if seen_rows.insert(row_id) {
+            row_ids.push(row_id);
+        }
+    }
+    if row_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let places = vec!["?"; row_ids.len()].join(", ");
+    let sql = format!(
+        "SELECT body FROM entries
+         WHERE kind = ? AND id IN ({places})"
+    );
+    let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + row_ids.len());
+    values.push(TOPIC_CARD_KIND.to_owned().into());
+    for row_id in row_ids {
+        values.push(row_id.into());
+    }
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("failed to prepare topic card version lookup: {e}"))?;
+    let rows = stmt
+        .query_map(params_from_iter(values), |row| row.get::<_, String>(0))
+        .map_err(|e| format!("failed to query topic card versions: {e}"))?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let body = row.map_err(|e| format!("failed to read topic card version row: {e}"))?;
+        let Ok(card) = serde_json::from_str::<TopicCard>(&body) else {
+            continue;
+        };
+        if wanted.contains(card.card_id.as_str()) {
+            out.insert(
+                card.card_id.clone(),
+                TopicCardVersionState {
+                    card_id: card.card_id,
+                    topic_key: card.topic_key,
+                    title: card.title,
+                    version: card.version,
+                    updated_at_ms: card.updated_at_ms,
+                    retired: card.deleted_at_ms.is_some(),
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn lookup_topic_card_versions(
+    core: &Core,
+    card_ids: &[String],
+) -> HashMap<String, TopicCardVersionState> {
+    if card_ids.is_empty() {
+        return HashMap::new();
+    }
+    let db = core.memory().db.locked();
+    lookup_topic_card_versions_conn(db.connection(), card_ids).unwrap_or_default()
 }
 
 /// Fast (<10 ms) FTS5/BM25 search across Living Topic Cards (`entries.kind = 'topic_card'`)
@@ -940,6 +1394,7 @@ pub(crate) fn search_topic_cards_scoped_conn(
          JOIN entries e ON e.rowid = entries_fts.rowid
          WHERE entries_fts MATCH ?
            AND e.kind = ?
+           AND e.deleted_at_ms IS NULL
            AND e.key IN ({places})
          ORDER BY score DESC
          LIMIT ?"
@@ -1301,6 +1756,7 @@ pub(crate) async fn tool_patch(
             constraints: input.constraints,
             rejected_dead_ends: input.rejected_dead_ends,
             source_refs: input.source_refs,
+            ops: input.ops,
             retire: input.retire,
             op_id: input.op_id,
             origin_host_id,
@@ -1324,6 +1780,7 @@ pub(crate) async fn tool_patch(
             "card": format_topic_card_compact(&result.card, MAX_CLAIMS),
             "created": result.created,
             "idempotentReplay": result.idempotent_replay,
+            "appliedOps": result.applied_ops,
             "opId": result.op_id,
         }))
     })
@@ -1431,6 +1888,7 @@ mod tests {
                     evidence: vec![source_ref.clone()],
                 }],
                 source_refs: vec![source_ref.clone()],
+                ops: vec![],
                 retire: false,
                 op_id: Some("op-fixed-1".to_owned()),
                 origin_host_id: Some("host-temple-1".to_owned()),
@@ -1471,6 +1929,7 @@ mod tests {
                 constraints: vec![],
                 rejected_dead_ends: vec![],
                 source_refs: vec![],
+                ops: vec![],
                 retire: false,
                 op_id: Some("op-fixed-1".to_owned()),
                 origin_host_id: Some("host-temple-1".to_owned()),
@@ -1520,6 +1979,7 @@ mod tests {
                 constraints: vec![],
                 rejected_dead_ends: vec![],
                 source_refs: vec![],
+                ops: vec![],
                 retire: true,
                 op_id: Some("op-retire-1".to_owned()),
                 origin_host_id: Some("host-temple-1".to_owned()),
@@ -1564,6 +2024,7 @@ mod tests {
                 constraints: vec![],
                 rejected_dead_ends: vec![],
                 source_refs: vec![],
+                ops: vec![],
                 retire: false,
                 op_id: None,
                 origin_host_id: Some("host-a".to_owned()),
@@ -1592,5 +2053,175 @@ mod tests {
         )
         .expect_err("org boundary violation must error");
         assert!(err.contains("org boundary violation"));
+    }
+
+    #[test]
+    fn topic_card_delta_ops_and_edges_compound_without_full_rewrite() {
+        let (mut db, _) = Db::open(None, "memory");
+        let conn = db.connection_mut();
+        let store_key = "repo:nodelike/sikemux";
+        let src_a = format!("src-{}", Uuid::now_v7());
+        let src_b = format!("src-{}", Uuid::now_v7());
+        let ref_a = format!("src:{src_a}@00:08:15");
+        let ref_b = format!("src:{src_b}@00:19:40");
+
+        // Create card v1 using atomic delta ops only.
+        let v1 = upsert_topic_card_conn(
+            conn,
+            &PatchCardRequest {
+                store_key: store_key.to_owned(),
+                project_key: Some("nodelike/sikemux".to_owned()),
+                topic_key: Some("cloud-canonical-context".to_owned()),
+                title: Some("Cloud-Canonical Context Architecture".to_owned()),
+                ops: vec![
+                    TopicCardOp::AddTriggers {
+                        triggers: vec![
+                            "reinstalling app loses context".to_owned(),
+                            "switching hosts drops research".to_owned(),
+                        ],
+                    },
+                    TopicCardOp::AddClaim {
+                        text: "Local SQLite is a fast cache replica; cloud is canonical."
+                            .to_owned(),
+                        evidence: vec![ref_a.clone()],
+                    },
+                    TopicCardOp::AddConstraint {
+                        text: "Never use SQLite integer rowids as external IDs".to_owned(),
+                    },
+                    TopicCardOp::AddConstraint {
+                        text: "Temporary draft constraint".to_owned(),
+                    },
+                ],
+                op_id: Some("op-delta-1".to_owned()),
+                origin_host_id: Some("host-temple".to_owned()),
+                created_by: "agent-wave2".to_owned(),
+                ..Default::default()
+            },
+            10_000,
+        )
+        .expect("v1 created via delta ops");
+        assert!(v1.created);
+        assert_eq!(v1.card.version, 1);
+        assert_eq!(v1.applied_ops, 4);
+        assert_eq!(v1.card.claims.len(), 1);
+        let claim1_id = v1.card.claims[0].claim_id.clone();
+
+        // Evolve to v2 via refine_claim, remove_constraint, add_dead_end, link_source(supports).
+        let v2 = upsert_topic_card_conn(
+            conn,
+            &PatchCardRequest {
+                store_key: store_key.to_owned(),
+                card_id: Some(v1.card.card_id.clone()),
+                ops: vec![
+                    TopicCardOp::RefineClaim {
+                        claim_id: claim1_id.clone(),
+                        text: "Local SQLite is strictly a disposable cache replica; cloud is canonical."
+                            .to_owned(),
+                        evidence: vec![ref_b.clone()],
+                    },
+                    TopicCardOp::RemoveConstraint {
+                        text: "temporary draft constraint".to_owned(),
+                    },
+                    TopicCardOp::AddDeadEnd {
+                        approach: "Hard DELETE FROM on topic cards".to_owned(),
+                        reason: "Breaks cloud delta sync tombstones".to_owned(),
+                        evidence: vec![ref_b.clone()],
+                    },
+                    TopicCardOp::LinkSource {
+                        source_ref: ref_b.clone(),
+                        relation: Some("supports".to_owned()),
+                    },
+                ],
+                op_id: Some("op-delta-2".to_owned()),
+                origin_host_id: Some("host-mac".to_owned()),
+                created_by: "agent-wave2".to_owned(),
+                ..Default::default()
+            },
+            20_000,
+        )
+        .expect("v2 delta ops applied");
+        assert_eq!(v2.card.version, 2);
+        assert_eq!(v2.applied_ops, 4);
+        assert_eq!(v2.card.constraints.len(), 1);
+        assert_eq!(v2.card.rejected_dead_ends.len(), 1);
+        assert!(v2.card.claims[0].text.contains("disposable cache replica"));
+        assert_eq!(v2.card.claims[0].evidence.len(), 2);
+
+        // Evolve to v3 via supersede_claim.
+        let v3 = upsert_topic_card_conn(
+            conn,
+            &PatchCardRequest {
+                store_key: store_key.to_owned(),
+                card_id: Some(v1.card.card_id.clone()),
+                ops: vec![TopicCardOp::SupersedeClaim {
+                    claim_id: claim1_id.clone(),
+                    text: "Hosts are disposable execution layers; cloud stores canonical research and tombstones."
+                        .to_owned(),
+                    evidence: vec![ref_b.clone()],
+                    reason: Some("Clarified host disposability invariant".to_owned()),
+                }],
+                op_id: Some("op-delta-3".to_owned()),
+                origin_host_id: Some("host-mac".to_owned()),
+                created_by: "agent-wave2".to_owned(),
+                ..Default::default()
+            },
+            30_000,
+        )
+        .expect("v3 supersede applied");
+        assert_eq!(v3.card.version, 3);
+        assert_eq!(v3.card.claims.len(), 2);
+        assert_eq!(v3.card.claims[0].status, ClaimStatus::Superseded);
+        let new_claim_id = v3.card.claims[1].claim_id.clone();
+        assert_eq!(
+            v3.card.claims[0].superseded_by.as_deref(),
+            Some(new_claim_id.as_str())
+        );
+        assert_eq!(v3.card.claims[1].status, ClaimStatus::Active);
+
+        // Attempting to refine an already-superseded claim must fail cleanly.
+        let refine_err = upsert_topic_card_conn(
+            conn,
+            &PatchCardRequest {
+                store_key: store_key.to_owned(),
+                card_id: Some(v1.card.card_id.clone()),
+                ops: vec![TopicCardOp::RefineClaim {
+                    claim_id: claim1_id.clone(),
+                    text: "Should fail".to_owned(),
+                    evidence: vec![],
+                }],
+                op_id: Some("op-delta-fail".to_owned()),
+                created_by: "agent-wave2".to_owned(),
+                ..Default::default()
+            },
+            31_000,
+        )
+        .expect_err("refining superseded claim must error");
+        assert!(refine_err.contains("already superseded"));
+
+        // Verify memory_edges recorded DerivedFrom, Refines, Supports, and Supersedes.
+        let edges = list_edges_for_store(conn, store_key, true).expect("list edges");
+        assert!(edges
+            .iter()
+            .any(|e| e.relation == EdgeRelation::DerivedFrom));
+        assert!(edges.iter().any(|e| e.relation == EdgeRelation::Refines));
+        assert!(edges.iter().any(|e| e.relation == EdgeRelation::Supports));
+        assert!(edges.iter().any(|e| e.relation == EdgeRelation::Supersedes));
+
+        // Verify plain-English problem query hits via plain_triggers without naming internal keys.
+        let scopes = vec![(store_key.to_owned(), None)];
+        let hits =
+            search_topic_cards_scoped_conn(conn, &scopes, "reinstalling app loses context", 3)
+                .expect("search by plain trigger");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].card.card_id, v1.card.card_id);
+        assert_eq!(hits[0].card.version, 3);
+
+        // Verify batch version lookup sees live version 3 and tracks retirement.
+        let live = lookup_topic_card_versions_conn(conn, std::slice::from_ref(&v1.card.card_id))
+            .expect("lookup live versions");
+        let state = live.get(&v1.card.card_id).expect("card state found");
+        assert_eq!(state.version, 3);
+        assert_eq!(state.updated_at_ms, 30_000);
+        assert!(!state.retired);
     }
 }

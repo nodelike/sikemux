@@ -49,17 +49,37 @@ pub(crate) fn compute_spawn_context_sync(
     } else {
         project_root.as_str()
     };
+    // Living Topic Cards in memory.sqlite3 are the primary research index.
     let card_hits = super::super::memory::search_topic_cards_for_project(
         core,
         resolved_project,
         &query,
         MAX_RELATED_CARDS,
     );
+    let card_ids: HashSet<&str> = card_hits
+        .iter()
+        .map(|hit| hit.card.card_id.as_str())
+        .collect();
     let cards: Vec<Value> = card_hits
         .iter()
         .map(|hit| super::super::memory::research::format_topic_card_compact(&hit.card, 2))
         .collect();
-    let research = related_research(core, resolved_project, &query, MAX_RELATED_RESEARCH);
+    // Graceful read-only fallback for any legacy Shared Space `research/active-map` docs
+    // (capped to remaining research slots and deduplicated against matched Topic Cards).
+    let legacy_slots = MAX_RELATED_RESEARCH.saturating_sub(cards.len());
+    let research = if legacy_slots > 0 {
+        related_research(core, resolved_project, &query, MAX_RELATED_RESEARCH)
+            .into_iter()
+            .filter(|item| {
+                item.get("cardId")
+                    .and_then(Value::as_str)
+                    .is_none_or(|cid| !card_ids.contains(cid))
+            })
+            .take(legacy_slots)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let (signals, decisions) = super::super::memory::related_signals_and_decisions_for_spawn(
         core,
         resolved_project,
@@ -202,14 +222,15 @@ pub(crate) fn format_spawn_dynamic_tail(
             let card_id = card.get("cardId").and_then(Value::as_str).unwrap_or("");
             let version = card.get("version").and_then(Value::as_u64).unwrap_or(1);
             let title = card.get("title").and_then(Value::as_str).unwrap_or("card");
-            let claim = card
+            let latest_claim = card
                 .get("claims")
                 .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
+                .and_then(|arr| arr.last());
+            let claim = latest_claim
                 .and_then(|c| c.get("text"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let refs = card
+            let mut refs = card
                 .get("sourceRefs")
                 .and_then(Value::as_array)
                 .map(|arr| {
@@ -220,6 +241,16 @@ pub(crate) fn format_spawn_dynamic_tail(
                         .join(", ")
                 })
                 .unwrap_or_default();
+            if refs.is_empty() {
+                if let Some(ev) = latest_claim
+                    .and_then(|c| c.get("evidence"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                {
+                    refs = ev.to_owned();
+                }
+            }
             let refs_tag = if refs.is_empty() {
                 String::new()
             } else {
@@ -243,7 +274,7 @@ pub(crate) fn format_spawn_dynamic_tail(
         }
     }
 
-    if !research.is_empty() && append_line("Research:") {
+    if !research.is_empty() && append_line("Legacy Research (read-only fallback):") {
         for item in research {
             let title = item.get("title").and_then(Value::as_str).unwrap_or("note");
             let space = item.get("space").and_then(Value::as_str).unwrap_or("");
@@ -944,5 +975,39 @@ mod tests {
             .expect("rendered tail");
         assert!(tail.contains("card-01949999"));
         assert!(tail.contains("artifact:52ee10b5066e4323873c0450ec0bf5ee"));
+        assert!(tail.contains("Legacy Research (read-only fallback):"));
+    }
+
+    #[test]
+    fn topic_cards_render_ahead_of_legacy_active_map_fallback_and_use_latest_claim() {
+        let cards = vec![json!({
+            "cardId": "card-0194aaaa",
+            "version": 4,
+            "title": "Cloud Sync Delta Contract",
+            "claims": [
+                { "claimId": "clm-1", "text": "Old initial claim", "evidence": [] },
+                { "claimId": "clm-2", "text": "Latest refined claim with tombstones", "evidence": ["src:src-2@00:09:10"] }
+            ],
+            "sourceRefs": []
+        })];
+        let legacy = vec![json!({
+            "space": "research/active-map",
+            "title": "Legacy Map Entry",
+            "artifactId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "summary": "Read-only legacy active-map fallback"
+        })];
+        let tail =
+            format_spawn_dynamic_tail(&cards, &legacy, &[], &[], &[]).expect("rendered tail");
+        assert!(tail.chars().count() <= MAX_SPAWN_TAIL_CHARS);
+        let card_pos = tail.find("Topic Cards:").expect("topic cards section");
+        let legacy_pos = tail
+            .find("Legacy Research (read-only fallback):")
+            .expect("legacy section");
+        assert!(
+            card_pos < legacy_pos,
+            "Living Topic Cards must appear ahead of legacy active-map fallback"
+        );
+        assert!(tail.contains("Latest refined claim with tombstones"));
+        assert!(tail.contains("[src:src-2@00:09:10]"));
     }
 }

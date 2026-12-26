@@ -136,8 +136,8 @@ Say "artifact" to the person (never "page"). Link artifacts as `[Title](sikemux:
 - `.md` supports YAML frontmatter (`title`, `subtitle`, `eyebrow`, `date`, `author`, `theme: light|dark`), GFM tables, GitHub callouts (`> [!NOTE]` etc.), code blocks, inline `<svg>`. Write reports to read straight through; keep main sections, trade-offs, and architecture unfolded (never hide core sections in `<details>` accordions), and put raw file paths, logs, or wide reference tables in a `<details>` appendix only if genuinely needed.
 - `.html` must include `<meta name="viewport" content="width=device-width, initial-scale=1">`, stack multi-column grids below ~640px, keep media fluid (`max-width: 100%; height: auto`), wrap wide tables in `overflow-x: auto`, body >= 14px, restrained palette (2-3 neutrals + 1 accent), no AI dashboard slop (KPI stat-card grids for prose, 3px colored left borders, nested boxed cards, unstyled OS selects). Add `data-sikemux-raw` on `<html>` to opt out of Sikemux's `@layer sikemux` reset.
 
-### Lifecycle, sharing & GIFs
-Showing the same title creates a new immutable version. `page_list` searches by `words` or inspects `id`. `page_share` creates/updates a sealed `/p/<id>#<key>` link (key stays in fragment; `stop: true` revokes). Inline `[gif: reaction]` renders a GIF and strips the tag.
+### Lifecycle, provenance, sharing & GIFs
+Showing the same title creates a new immutable version. Pass `derivedFrom` on `page_show` (`[{cardId, version}]` / `[{sourceId, anchor}]` or `"card:<cardId>@v<N>"` / `"src:<sourceId>@<anchor>"`, never local paths or integer rowids) to bind an artifact to the Living Topic Cards and primary sources it projects from. `page_list` searches by `words` or inspects `id` and reports `derivedFrom`, `isStale`, and `staleCards` whenever a referenced Topic Card has advanced or retired. `page_share` creates/updates a sealed `/p/<id>#<key>` link (key stays in fragment; `stop: true` revokes). Inline `[gif: reaction]` renders a GIF and strips the tag.
 
 ## browser-reading: Reading a page
 
@@ -280,16 +280,16 @@ Sikemux injects relevant rules, decisions, and knowledge into briefs (**What Sik
 
 ### Compounding research (`research`)
 
-Store dense, evidence-anchored agent research in `memory.sqlite3` underneath disposable human `page` artifacts:
+Living Topic Cards in `memory.sqlite3` are the primary compounding research index underneath disposable human `page` artifacts (retiring manual `research/active-map` maintenance; legacy `research/active-map` docs in Shared Space remain read-only fallback only):
 
 - `research_ingest`: save a raw primary source (transcript with timestamps, web doc, audit, note) zstd-compressed and chunked by SHA-256 content hash (`trustClass`: `internal_authored`, `verified_org_doc`, or `external_untrusted`).
 - `research_read`: pull an exact anchored window (`sourceRef: "src:<id>@<anchor>"` or `chunkIndex`/`endChunkIndex`) on demand.
-- `research_query`: FTS5/BM25 search across Living Topic Cards and ingested primary source chunks.
-- `research_patch`: create or update a Living Topic Card (`topicKey`/`cardId`, problem-phrased `plainTriggers`, evidence-anchored `claims`, `constraints`, `rejectedDeadEnds`, `sourceRefs`, idempotent `opId`, or soft-delete `retire: true`).
+- `research_query`: FTS5/BM25 search across Living Topic Cards (with 2x boost on problem-phrased `plainTriggers`) and ingested primary source chunks.
+- `research_patch`: create or atomically evolve a Living Topic Card (`topicKey`/`cardId`, `plainTriggers`, `opId`, or soft-delete `retire: true`) using delta-only `ops` (`add_claim`, `refine_claim`, `supersede_claim`, `add_constraint`, `remove_constraint`, `add_dead_end`, `link_source`, `add_triggers`) without rewriting the whole card; records `memory_edges` back to immutable sources and claims.
 
 ## space: Shared Space KV, blobs, and leases
 
-Use `space` for structured cross-agent state, research maps, blobs, and leases without polluting repos or transcripts.
+Use `space` for structured cross-agent state, blobs, and leases without polluting repos or transcripts (store compounding research in Living Topic Cards via `research_*` rather than hand-maintained `research/active-map` docs).
 
 - **Scopes** (`scope`, default `"space"`): `personal`, `space` (optional `spaceId` for read-only overlapping Space), `project`, `org` (optional `orgId`, `projectScoped`).
 - **KV:** `list` (omit `collection` for counts/leases), `read`, `write` (optional `patch: true`, `leaseToken`), `delete`.
