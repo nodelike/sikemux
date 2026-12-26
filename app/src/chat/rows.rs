@@ -2938,9 +2938,10 @@ mod tests {
     /// Every line the preview steps through as `text` streams in a letter at a time.
     fn steps(earlier: Option<&str>, text: &str) -> Vec<String> {
         let mut steps: Vec<String> = Vec::new();
-        for (at, char) in text.char_indices() {
-            let so_far = &text[..at + char.len_utf8()];
-            let thoughts = [(so_far, false)].into_iter();
+        let mut so_far = String::new();
+        for char in text.chars() {
+            so_far.push(char);
+            let thoughts = [(so_far.as_str(), false)].into_iter();
             let Some(line) = thought_preview(thoughts.chain(earlier.map(|text| (text, true))))
             else {
                 continue;
