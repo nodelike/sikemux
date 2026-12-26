@@ -73,6 +73,7 @@ object ArtifactRange {
     ): Map<String, String> =
         buildMap {
             put("Accept-Ranges", "bytes")
+            put("Cache-Control", "no-cache")
             put("Content-Type", contentType)
             if (!etag.isNullOrBlank()) put("ETag", etag)
             when (outcome) {

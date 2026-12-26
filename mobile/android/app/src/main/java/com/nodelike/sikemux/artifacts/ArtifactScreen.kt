@@ -47,6 +47,9 @@ import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 @Composable
@@ -86,10 +89,10 @@ fun ArtifactScreen(
             animationSpec = if (reduced) SikemuxMotion.snappy(true) else tween(SikemuxMotion.DUR_2_MS),
             label = "artifactReveal",
         )
-    LaunchedEffect(activeKey) {
-        val expectedVersions = if (activeId == item.id) shown.versions else null
-        store.open(item.core, activeId, expectedVersions)
-    }
+    val connected by remember(hub, item.core) {
+        (hub?.snapshots ?: emptyFlow()).map { it[item.core]?.isOpen == true }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(hub?.snapshots?.value?.get(item.core)?.isOpen == true)
+    LaunchedEffect(activeKey, connected) { store.open(item.core, activeId) }
     LaunchedEffect(page) {
         if (page is ArtifactPage.Ready && !revealed) {
             delay(REVEAL_FALLBACK_MS)
@@ -155,7 +158,7 @@ fun ArtifactScreen(
             revealed = revealed,
             revealAlpha = revealAlpha.value,
             onShown = { revealed = true },
-            onRetry = { scope.launch { store.open(item.core, activeId, null) } },
+            onRetry = { scope.launch { store.open(item.core, activeId) } },
             modifier = Modifier.weight(1f).fillMaxWidth(),
         )
         if (hub != null) {
@@ -205,7 +208,7 @@ private fun ArtifactPageBody(
                 ArtifactWebView(
                     pageId = activeId,
                     page = page,
-                    onLoadAsset = { asset, range -> store.serveAsset(core, activeId, asset, range) },
+                    onLoadAsset = { asset, range -> store.serveAsset(core, activeId, page.shownAt, asset, range) },
                     onShown = onShown,
                     modifier = Modifier.fillMaxSize().graphicsLayer { alpha = revealAlpha },
                 )

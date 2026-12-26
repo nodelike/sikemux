@@ -93,6 +93,7 @@ enum ArtifactRange {
     ) -> [String: String] {
         var result: [String: String] = [
             "Accept-Ranges": "bytes",
+            "Cache-Control": "no-cache",
             "Content-Type": contentType,
         ]
         if let etag, !etag.isEmpty { result["ETag"] = etag }
@@ -132,12 +133,13 @@ actor ArtifactAssetCache {
         self.maxBytes = maxBytes
     }
 
-    func meta(host: String, pageId: String, asset: String) -> ArtifactAssetMeta? {
-        metas[metaKey(host: host, pageId: pageId, asset: asset)]
+    /// `shownAt` is the revision of the page asking: an overwrite can reuse an asset's name.
+    func meta(host: String, pageId: String, shownAt: Int, asset: String) -> ArtifactAssetMeta? {
+        metas[metaKey(host: host, pageId: pageId, shownAt: shownAt, asset: asset)]
     }
 
-    func putMeta(host: String, pageId: String, asset: String, meta: ArtifactAssetMeta) {
-        metas[metaKey(host: host, pageId: pageId, asset: asset)] = meta
+    func putMeta(host: String, pageId: String, shownAt: Int, asset: String, meta: ArtifactAssetMeta) {
+        metas[metaKey(host: host, pageId: pageId, shownAt: shownAt, asset: asset)] = meta
     }
 
     func get(_ key: ArtifactChunkKey) -> Data? {
@@ -245,8 +247,8 @@ actor ArtifactAssetCache {
         }
     }
 
-    private func metaKey(host: String, pageId: String, asset: String) -> String {
-        "\(host)\u{0000}\(pageId)\u{0000}\(asset)"
+    private func metaKey(host: String, pageId: String, shownAt: Int, asset: String) -> String {
+        "\(host)\u{0000}\(pageId)\u{0000}\(shownAt)\u{0000}\(asset)"
     }
 
     private func fileName(for key: ArtifactChunkKey) -> String {

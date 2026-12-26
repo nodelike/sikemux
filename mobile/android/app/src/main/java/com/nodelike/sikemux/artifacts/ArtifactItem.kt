@@ -3,6 +3,7 @@ package com.nodelike.sikemux.artifacts
 import androidx.compose.runtime.Immutable
 import com.nodelike.sikemux.core.ListedPage
 import com.nodelike.sikemux.core.PageShare
+import java.util.Objects
 
 @Immutable
 sealed interface ArtifactLife {
@@ -100,11 +101,11 @@ sealed interface ArtifactPage {
 
     data class Ready(
         val html: String,
-        val versions: Long,
+        val shownAt: Long,
         val lazyAssets: Boolean = false,
         val desk: String? = null,
     ) : ArtifactPage {
-        val htmlKey: Int = 31 * html.hashCode() + if (lazyAssets) 1 else 0
+        val htmlKey: Int = Objects.hash(html, shownAt, lazyAssets)
     }
 
     data class Failed(val problem: String) : ArtifactPage
