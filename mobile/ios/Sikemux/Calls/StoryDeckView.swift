@@ -51,6 +51,7 @@ struct StoryDeckView: View {
                 let canAnswer = !watchOnly && Hub.shared.live(core).isOpen
                 let primaryLabel = StoryDeckRules.primaryActionLabel(call, explicitChoice: draft.explicitChosen)
                 let hasPrimary = !call.options.isEmpty
+                let hasComposer = CallWords.hasAskerAgent(call)
                 let spoken = DictationTarget.ask(core: core, callId: call.id, agentId: call.asker.agentId)
                 let speaking = VoiceStore.shared.dictation(in: spoken) != nil
 
@@ -81,7 +82,7 @@ struct StoryDeckView: View {
                         )
                     } else {
                         VStack(spacing: 0) {
-                            if hasPrimary && !writing {
+                            if hasPrimary && !(writing && hasComposer) {
                                 StoryPrimaryActionButton(
                                     label: primaryLabel,
                                     enabled: canAnswer && !draft.sending && !speaking,
@@ -89,7 +90,7 @@ struct StoryDeckView: View {
                                 )
                                 .padding(.horizontal, 10)
                             }
-                            if CallWords.hasAskerAgent(call) {
+                            if hasComposer {
                                 StoryDeckComposerBar(
                                     core: core, call: call, draft: draft, canAnswer: canAnswer,
                                     problem: draft.sending ? nil : refused, report: { refused = $0 },
@@ -141,7 +142,6 @@ struct StoryDeckView: View {
             snoozeOpen = false
             takeoverOpen = false
             frontTab = nil
-            writing = false
         }
         .onDisappear {
             StoryDeckSession.shared.flushPending()

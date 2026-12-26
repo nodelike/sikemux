@@ -66,11 +66,24 @@ internal object ShowcaseHarness {
         val openUrl = openRaw?.let(Uri::parse)
         val core = world.paired.firstOrNull()?.core ?: ShowcaseWorld.STUDIO_CORE
         val (route, tab, settings) = resolveScene(core, scene)
-        val linkedChat = openUrl?.pathSegments?.takeIf { "chat" in it }?.last()
-        val composer = linkedChat?.let { DictationTarget.chat(core, it) } ?: composerOf(route)
+        val composer = openUrl?.let { composerOf(core, it) } ?: composerOf(route)
         val voice = composer?.let { ShowcaseVoice.scene(scene, it) }
         val servers = ShowcaseServers(file, main.paired)
         return ShowcaseLaunch(world, servers, route, tab, settings, openUrl, voice)
+    }
+
+    private fun composerOf(
+        core: String,
+        link: Uri,
+    ): DictationTarget? {
+        val (page, id) = link.pathSegments.takeLast(2).takeIf { it.size == 2 } ?: return null
+        return when {
+            page == "chat" -> DictationTarget.chat(core, id)
+            page == "artifact" -> DictationTarget.artifact(core, "$core/$id", agentId = null)
+            page == "call" -> DictationTarget.ask(core, id, agentId = null)
+            id == "new" -> DictationTarget.newChat(core, project = null)
+            else -> null
+        }
     }
 
     private fun composerOf(route: Route): DictationTarget? =
