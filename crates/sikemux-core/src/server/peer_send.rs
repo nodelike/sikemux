@@ -837,9 +837,13 @@ pub(crate) async fn flush_outbox(core: &Arc<Core>, org: Option<&str>, member: Op
                 PeerSay::WorkStatus { id: seq, status }
             }
             QueuedKind::AgentMessage { message } => {
+                let local_project_id = match &message.project {
+                    sikemux_accounts::peer::ProjectBinding::ProjectUid(uid) => Some(uid.clone()),
+                    sikemux_accounts::peer::ProjectBinding::RepoHash(_) => None,
+                };
                 let target = A2ATarget {
                     org: entry.org.clone(),
-                    local_project_id: None,
+                    local_project_id,
                     member: entry.member.clone(),
                     hosts: entry.hosts.clone(),
                     server_id: None,

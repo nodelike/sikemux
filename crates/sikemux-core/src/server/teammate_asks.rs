@@ -14,9 +14,12 @@ use sikemux_process::sync::Locked;
 
 use super::ask_aside::{self, MAX_QUESTION_CHARS};
 use sikemux_calls::board::{SetTeammateAskTrustParams, TeammateAskingParams};
+use sikemux_calls::peer_a2a::{A2ATrustListParams, SetTeammateA2ATrustParams};
+use sikemux_drivers::policy::A2ATrustCeiling;
 use sikemux_git::remote::ChildRepo;
 use sikemux_remote::server::account::OrgPolicy;
 use sikemux_view::calls::{CallAsker, CallOption, CallOutcome, CallResult, PersonCall};
+use sikemux_view::peer_a2a::{A2ATrustEntry, A2ATrustLevel, A2ATrustPosture};
 use sikemux_view::task_list::{AskingOff, ProjectTasks, TeammateAsk, TeammateAsks};
 use sikemux_view::teammates::{
     ProjectAskSummary, TeamSharing, Teammate as ViewTeammate, TeammateTrust, TeammateTrustState,
@@ -72,32 +75,6 @@ pub(crate) struct Asker {
     pub agent_cli: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum A2ATargetScope {
-    /// Default posture: only `@Chief` may be woken or addressed by peer agents.
-    #[default]
-    ChiefOnly,
-    /// Opt-in: `@Chief` and active project workers in the bound project.
-    ProjectWorkers,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "status")]
-pub(crate) enum A2ATrustState {
-    #[default]
-    Pending,
-    Allowed {
-        #[serde(default)]
-        targets: A2ATargetScope,
-        /// Per-peer downgrade toggle: queue inbound messages without auto-waking `@Chief`.
-        #[serde(default)]
-        pull_only: bool,
-    },
-    Paused,
-    Revoked,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct A2ATrustRecord {
@@ -108,7 +85,7 @@ pub(crate) struct A2ATrustRecord {
     pub(crate) member: String,
     pub(crate) name: String,
     #[serde(default)]
-    pub(crate) state: A2ATrustState,
+    pub(crate) state: A2ATrustPosture,
     #[serde(default)]
     pub(crate) updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -254,12 +231,15 @@ impl Teammates {
 
     /// Returns the separate A2A trust posture for `(scope_id, member)`.
     /// Intentionally never inherits read-only `agent_read` trust from `kept.trust`.
-    #[allow(dead_code)]
-    pub(crate) fn a2a_trust(&self, scope_id: &str, member: &str) -> A2ATrustState {
+    pub(crate) fn a2a_trust(&self, scope_id: &str, member: &str) -> A2ATrustPosture {
         let kept = self.kept.locked();
         kept.a2a_trust
             .get(&trust_key(scope_id, member))
-            .map_or(A2ATrustState::Pending, |record| record.state)
+            .map_or(A2ATrustPosture::Pending, |record| record.state)
+    }
+
+    pub(crate) fn a2a_records(&self) -> Vec<A2ATrustRecord> {
+        self.kept.locked().a2a_trust.values().cloned().collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -272,7 +252,7 @@ impl Teammates {
         name: &str,
         preview: &str,
         now: u64,
-    ) -> A2ATrustState {
+    ) -> A2ATrustPosture {
         let (state, save) = {
             let mut kept = self.kept.locked();
             let key = trust_key(scope_id, member);
@@ -303,12 +283,12 @@ impl Teammates {
                         } else {
                             name.to_owned()
                         },
-                        state: A2ATrustState::Pending,
+                        state: A2ATrustPosture::Pending,
                         updated_at: now,
                         first_message_preview: (!headline.is_empty()).then_some(headline),
                     },
                 );
-                (A2ATrustState::Pending, self.file.prepare(&*kept))
+                (A2ATrustPosture::Pending, self.file.prepare(&*kept))
             }
         };
         if let Some(save) = save {
@@ -323,76 +303,47 @@ impl Teammates {
         member: &str,
         org: Option<&str>,
         name: Option<&str>,
-        state: A2ATrustState,
+        state: A2ATrustPosture,
         now: u64,
-    ) {
-        let save = {
+    ) -> A2ATrustRecord {
+        let (record, save) = {
             let mut kept = self.kept.locked();
             let key = trust_key(scope_id, member);
-            if let Some(record) = kept.a2a_trust.get_mut(&key) {
+            let record = if let Some(record) = kept.a2a_trust.get_mut(&key) {
                 record.state = state;
                 record.updated_at = now;
                 if let Some(name) = name.filter(|n| !n.is_empty()) {
                     record.name = name.to_owned();
                 }
-                if state != A2ATrustState::Pending {
+                if state != A2ATrustPosture::Pending {
                     record.first_message_preview = None;
                 }
+                record.clone()
             } else {
-                kept.a2a_trust.insert(
-                    key,
-                    A2ATrustRecord {
-                        scope_id: scope_id.to_owned(),
-                        org: org.unwrap_or(scope_id).to_owned(),
-                        org_slug: None,
-                        member: member.to_owned(),
-                        name: name.unwrap_or("Teammate").to_owned(),
-                        state,
-                        updated_at: now,
-                        first_message_preview: None,
-                    },
-                );
-            }
-            self.file.prepare(&*kept)
+                let created = A2ATrustRecord {
+                    scope_id: scope_id.to_owned(),
+                    org: org.unwrap_or(scope_id).to_owned(),
+                    org_slug: None,
+                    member: member.to_owned(),
+                    name: name.unwrap_or("Teammate").to_owned(),
+                    state,
+                    updated_at: now,
+                    first_message_preview: None,
+                };
+                kept.a2a_trust.insert(key, created.clone());
+                created
+            };
+            (record, self.file.prepare(&*kept))
         };
         if let Some(save) = save {
             save.write_blocking();
         }
-    }
-
-    /// Toggles the per-peer `pull_only` downgrade on an already-allowed A2A peer.
-    #[allow(dead_code)]
-    pub(crate) fn set_a2a_pull_only(
-        &self,
-        scope_id: &str,
-        member: &str,
-        pull_only: bool,
-        now: u64,
-    ) -> bool {
-        let (updated, save) = {
-            let mut kept = self.kept.locked();
-            let key = trust_key(scope_id, member);
-            if let Some(record) = kept.a2a_trust.get_mut(&key) {
-                if let A2ATrustState::Allowed { targets, .. } = record.state {
-                    record.state = A2ATrustState::Allowed { targets, pull_only };
-                    record.updated_at = now;
-                    (true, self.file.prepare(&*kept))
-                } else {
-                    (false, None)
-                }
-            } else {
-                (false, None)
-            }
-        };
-        if let Some(save) = save {
-            save.write_blocking();
-        }
-        updated
+        record
     }
 
     #[allow(dead_code)]
     pub(crate) fn revoke_a2a(&self, scope_id: &str, member: &str, now: u64) {
-        self.set_a2a_trust(scope_id, member, None, None, A2ATrustState::Revoked, now);
+        self.set_a2a_trust(scope_id, member, None, None, A2ATrustPosture::Revoked, now);
     }
 
     #[cfg(test)]
@@ -1669,19 +1620,16 @@ pub(crate) fn trust_call_answered(core: &Arc<Core>, call: &PersonCall, key: &str
             .as_ref()
             .and_then(|answer| answer.option.as_deref())
         {
-            Some(A2A_ALLOW_CHIEF_OPTION) => A2ATrustState::Allowed {
-                targets: A2ATargetScope::ChiefOnly,
-                pull_only: false,
+            Some(A2A_ALLOW_CHIEF_OPTION) => A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::DirectChief,
             },
-            Some(A2A_ALLOW_PULL_ONLY_OPTION) => A2ATrustState::Allowed {
-                targets: A2ATargetScope::ChiefOnly,
-                pull_only: true,
+            Some(A2A_ALLOW_PULL_ONLY_OPTION) => A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::PullOnly,
             },
-            Some(A2A_ALLOW_WORKERS_OPTION) => A2ATrustState::Allowed {
-                targets: A2ATargetScope::ProjectWorkers,
-                pull_only: false,
+            Some(A2A_ALLOW_WORKERS_OPTION) => A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::DirectWorker,
             },
-            Some(A2A_DECLINE_OPTION) => A2ATrustState::Revoked,
+            Some(A2A_DECLINE_OPTION) => A2ATrustPosture::Revoked,
             _ => return,
         };
         core.harness().mailbox.asks.teammates.set_a2a_trust(
@@ -1694,7 +1642,7 @@ pub(crate) fn trust_call_answered(core: &Arc<Core>, call: &PersonCall, key: &str
         );
         super::peer::changed(core);
         core.changed(What::Read(Topic::Boards));
-        if matches!(next_state, A2ATrustState::Allowed { .. }) {
+        if matches!(next_state, A2ATrustPosture::Allowed { .. }) {
             let core_pull = core.clone();
             tokio::spawn(async move {
                 super::peer_a2a::pull_dead_drops_all(&core_pull).await;
@@ -1724,6 +1672,126 @@ pub(crate) fn trust_call_answered(core: &Arc<Core>, call: &PersonCall, key: &str
     );
     sync_all_chat_asks(core);
     core.changed(What::Read(Topic::Boards));
+}
+
+pub(crate) fn ceiling_to_level(ceiling: A2ATrustCeiling) -> A2ATrustLevel {
+    match ceiling {
+        A2ATrustCeiling::PullOnly => A2ATrustLevel::PullOnly,
+        A2ATrustCeiling::DirectChief => A2ATrustLevel::DirectChief,
+        A2ATrustCeiling::DirectWorker => A2ATrustLevel::DirectWorker,
+    }
+}
+
+fn hydrate_a2a_trust_entry(core: &Core, record: A2ATrustRecord) -> A2ATrustEntry {
+    let org_policy = super::yolo_policy::resolve_for_org(core, &record.org);
+    let org_a2a_enabled = org_policy
+        .as_ref()
+        .is_none_or(sikemux_drivers::policy::OrgAutonomyPolicy::effective_a2a_enabled);
+    let org_max_level = org_policy
+        .as_ref()
+        .map(|p| ceiling_to_level(p.effective_a2a_max_trust()));
+    let effective_level = if !org_a2a_enabled {
+        None
+    } else if let A2ATrustPosture::Allowed { level } = record.state {
+        Some(match org_max_level {
+            Some(max_level) => level.min(max_level),
+            None => level,
+        })
+    } else {
+        None
+    };
+    A2ATrustEntry {
+        org_id: record.org,
+        org_slug: record.org_slug,
+        member: record.member,
+        name: record.name,
+        posture: record.state,
+        org_max_level,
+        effective_level,
+        org_a2a_enabled,
+        updated_at: record.updated_at,
+        first_message_preview: record.first_message_preview,
+    }
+}
+
+/// Lists per-teammate same-org A2A trust entries hydrated with active org policy ceilings.
+pub(crate) async fn list_a2a_trust(
+    core: &Arc<Core>,
+    params: A2ATrustListParams,
+) -> Result<Vec<A2ATrustEntry>, String> {
+    let core = core.clone();
+    blocking(move || {
+        let filter = params
+            .org_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut entries: Vec<A2ATrustEntry> = core
+            .harness()
+            .mailbox
+            .asks
+            .teammates
+            .a2a_records()
+            .into_iter()
+            .filter(|rec| {
+                filter.is_none_or(|org| {
+                    super::peer_a2a::orgs_match(&core, &rec.org, org)
+                        || super::peer_a2a::orgs_match(&core, &rec.scope_id, org)
+                })
+            })
+            .map(|rec| hydrate_a2a_trust_entry(&core, rec))
+            .collect();
+        entries.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(entries)
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Sets a teammate's same-org A2A trust posture (`Pending` / `Allowed { level }` / `Paused` / `Revoked`).
+pub(crate) async fn set_a2a_trust_rpc(
+    core: &Arc<Core>,
+    params: SetTeammateA2ATrustParams,
+) -> Result<A2ATrustEntry, String> {
+    let org_id = params.org_id.trim().to_owned();
+    let member = params.member.trim().to_owned();
+    if org_id.is_empty() || member.is_empty() {
+        return Err("orgId and member are required".into());
+    }
+    let set_core = core.clone();
+    let posture = params.posture;
+    let entry = blocking(move || {
+        let record = set_core.harness().mailbox.asks.teammates.set_a2a_trust(
+            &org_id,
+            &member,
+            Some(&org_id),
+            params.name.as_deref(),
+            posture,
+            epoch_ms(),
+        );
+        if posture != A2ATrustPosture::Pending {
+            let key = a2a_trust_call_key(&org_id, &member);
+            for (call_id, _) in person_calls::open_keyed_all(&set_core, &key) {
+                person_calls::set_outcome(&set_core, &call_id, ended_call(CallResult::Heard));
+            }
+        }
+        super::peer::changed(&set_core);
+        set_core.changed(What::Read(Topic::Boards));
+        Ok(hydrate_a2a_trust_entry(&set_core, record))
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    if matches!(posture, A2ATrustPosture::Allowed { .. }) {
+        let core_pull = core.clone();
+        tokio::spawn(async move {
+            super::peer_a2a::pull_dead_drops_all(&core_pull).await;
+        });
+    }
+    Ok(entry)
 }
 
 /// Switches a teammate between Allowed and Revoked globally across all connected org projects.

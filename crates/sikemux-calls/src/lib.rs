@@ -63,6 +63,7 @@ pub mod open_files;
 pub mod org_catalog;
 pub mod outside;
 pub mod params;
+pub mod peer_a2a;
 pub mod pictures;
 pub mod playbook;
 pub mod plugins;

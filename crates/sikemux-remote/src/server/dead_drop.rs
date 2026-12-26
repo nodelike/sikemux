@@ -209,7 +209,7 @@ mod tests {
 
         // Swapped scope_id breaks AEAD/HKDF context binding.
         let mut wrong_scope = envelope.clone();
-        wrong_scope.scope_id = "fed_99".into();
+        wrong_scope.scope_id = "org_other".into();
         assert!(open_dead_drop(&recipient, &wrong_scope, now_ms + 10_000).is_err());
 
         // Forged sender: bystander seals claiming to be `sender`.

@@ -197,6 +197,42 @@ pub enum ActionScope {
     ExternalOrProduction,
 }
 
+/// Organization-level trust ceiling for same-org agent-to-agent (A2A) coordination.
+/// Strictly ordered from least privileged to most privileged so `.min()` clamps safely.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum A2ATrustCeiling {
+    PullOnly,
+    DirectChief,
+    #[default]
+    DirectWorker,
+}
+
+impl A2ATrustCeiling {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pull_only" | "pull-only" | "pullonly" => Some(Self::PullOnly),
+            "direct_chief" | "direct-chief" | "directchief" | "chief_only" => {
+                Some(Self::DirectChief)
+            }
+            "direct_worker" | "direct-worker" | "directworker" | "project_workers" => {
+                Some(Self::DirectWorker)
+            }
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PullOnly => "pull_only",
+            Self::DirectChief => "direct_chief",
+            Self::DirectWorker => "direct_worker",
+        }
+    }
+}
+
 /// Active org autonomy policy evaluated by the desktop client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrgAutonomyPolicy {
@@ -213,6 +249,11 @@ pub struct OrgAutonomyPolicy {
     pub insight_sharing_level: Option<InsightSharingLevel>,
     pub policy_version: Option<u64>,
     pub integrity_failure: Option<PolicyIntegrityFailure>,
+    pub a2a_enabled: bool,
+    pub a2a_max_trust: Option<A2ATrustCeiling>,
+    pub a2a_max_wakes_per_hour: Option<u32>,
+    pub a2a_max_hops: Option<u8>,
+    pub a2a_max_turns: Option<u8>,
 }
 
 impl Default for OrgAutonomyPolicy {
@@ -230,6 +271,11 @@ impl Default for OrgAutonomyPolicy {
             insight_sharing_level: None,
             policy_version: None,
             integrity_failure: None,
+            a2a_enabled: true,
+            a2a_max_trust: None,
+            a2a_max_wakes_per_hour: None,
+            a2a_max_hops: None,
+            a2a_max_turns: None,
         }
     }
 }
@@ -313,6 +359,41 @@ impl OrgAutonomyPolicy {
         }
         self.insight_sharing_level
             .unwrap_or(InsightSharingLevel::LocalOnly)
+    }
+
+    pub fn effective_a2a_enabled(&self) -> bool {
+        if self.is_clamped_fail_closed() {
+            false
+        } else {
+            self.a2a_enabled
+        }
+    }
+
+    pub fn effective_a2a_max_trust(&self) -> A2ATrustCeiling {
+        if self.is_clamped_fail_closed() {
+            A2ATrustCeiling::PullOnly
+        } else {
+            self.a2a_max_trust.unwrap_or(A2ATrustCeiling::DirectWorker)
+        }
+    }
+
+    pub fn effective_a2a_max_wakes_per_hour(&self, default_cap: usize) -> usize {
+        if self.is_clamped_fail_closed() {
+            0
+        } else {
+            self.a2a_max_wakes_per_hour
+                .map_or(default_cap, |limit| (limit as usize).min(default_cap))
+        }
+    }
+
+    pub fn effective_a2a_max_hops(&self, default_cap: u8) -> u8 {
+        self.a2a_max_hops
+            .map_or(default_cap, |limit| limit.clamp(1, default_cap))
+    }
+
+    pub fn effective_a2a_max_turns(&self, default_cap: u8) -> u8 {
+        self.a2a_max_turns
+            .map_or(default_cap, |limit| limit.clamp(1, default_cap))
     }
 }
 

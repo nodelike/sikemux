@@ -599,6 +599,30 @@ struct ResolvedPeerA2A {
     peer_label: String,
 }
 
+/// Parses a same-org A2A handle of the form `<person>#@<agent>` or `<person>#<agent>`
+/// (e.g. `Vikas#Chief`, `Vikas#@Chief`, `Vikas#@Shizuru`). Rejects numeric task refs like `foo#123`.
+fn parse_peer_a2a_handle(trimmed: &str) -> Option<(&str, String)> {
+    let (person_raw, rest) = trimmed.split_once('#')?;
+    let person_part = person_raw.trim().trim_start_matches('@').trim();
+    if person_part.is_empty() || person_part.contains('/') {
+        return None;
+    }
+    let rest = rest.trim();
+    if let Some(after_at) = rest.strip_prefix('@') {
+        let agent = after_at.trim();
+        let to_agent = if agent.is_empty() {
+            "Chief".to_owned()
+        } else {
+            agent.to_owned()
+        };
+        return Some((person_part, to_agent));
+    }
+    if rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((person_part, rest.to_owned()))
+}
+
 fn resolve_peer_a2a_target(
     core: &Core,
     project: &str,
@@ -610,76 +634,103 @@ fn resolve_peer_a2a_target(
         return None;
     }
 
-    // Same-org A2A handle: `<person>#@<agent>` (distinct from read-only `agent_read`).
-    if let Some((person_raw, agent_raw)) = trimmed.split_once("#@") {
-        let person_part = person_raw.trim().trim_start_matches('@').trim();
-        if person_part.is_empty() {
-            return None;
-        }
-        let teammates = super::peer::teammates_of(core, project);
-        let matched: Vec<_> = teammates
+    // Same-org A2A handle: `<person>#<agent>` or `<person>#@<agent>` (distinct from read-only `agent_read`).
+    let (person_part, to_agent) = parse_peer_a2a_handle(trimmed)?;
+    let teammates = super::peer::teammates_of(core, project);
+    let matched: Vec<_> = teammates
+        .iter()
+        .filter(|tm| {
+            tm.person.member.eq_ignore_ascii_case(person_part)
+                || tm.ask_target.eq_ignore_ascii_case(person_part)
+                || tm.person.name.eq_ignore_ascii_case(person_part)
+                || peer_first_word(&tm.person.name).eq_ignore_ascii_case(person_part)
+        })
+        .collect();
+    if matched.is_empty() {
+        return None;
+    }
+    if matched.len() > 1 {
+        let choices: Vec<String> = matched
             .iter()
-            .filter(|tm| {
-                tm.person.member.eq_ignore_ascii_case(person_part)
-                    || tm.ask_target.eq_ignore_ascii_case(person_part)
-                    || tm.person.name.eq_ignore_ascii_case(person_part)
-                    || peer_first_word(&tm.person.name).eq_ignore_ascii_case(person_part)
-            })
+            .map(|tm| format!("{} (\"{}#@Chief\")", tm.person.name, tm.ask_target))
             .collect();
-        if matched.is_empty() {
-            return None;
-        }
-        if matched.len() > 1 {
-            let choices: Vec<String> = matched
-                .iter()
-                .map(|tm| format!("{} (\"{}#@Chief\")", tm.person.name, tm.ask_target))
-                .collect();
-            return Some(Err(format!(
-                "More than one teammate matches `{person_part}`: {}",
-                choices.join(", ")
-            )));
-        }
-        let &tm = matched.first()?;
-        let to_agent = agent_raw.trim().trim_start_matches('@');
-        let to_agent = if to_agent.is_empty() {
-            "Chief".to_owned()
-        } else {
-            to_agent.to_owned()
-        };
-        let hosts = super::peer::hosts_for_member(core, &tm.org_id, &tm.person.member);
-        let project_binding = tm
-            .shared_keys
-            .first()
-            .cloned()
-            .or_else(|| {
-                super::shares::share_keys(core, Path::new(project))
-                    .into_iter()
-                    .next()
-            })
-            .map(sikemux_accounts::peer::ProjectBinding::RepoHash)
-            .unwrap_or_else(|| {
-                sikemux_accounts::peer::ProjectBinding::ProjectUid(project.to_owned())
-            });
-        let peer_handle = format!("{}#@{}", tm.ask_target, to_agent);
-        let peer_label = format!("@{} ({})", to_agent, tm.person.name);
-        return Some(Ok(ResolvedPeerA2A {
-            target: super::peer_send::A2ATarget {
-                org: tm.org_id.clone(),
-                local_project_id: None,
-                member: tm.person.member.clone(),
-                hosts,
-                server_id: None,
-            },
-            scope_id: tm.org_id.clone(),
-            bound_folder: project.to_owned(),
-            project_binding,
-            to_agent,
-            peer_handle,
-            peer_label,
-        }));
+        return Some(Err(format!(
+            "More than one teammate matches `{person_part}`: {}",
+            choices.join(", ")
+        )));
+    }
+    let &tm = matched.first()?;
+    if super::shares::paused(core, project) {
+        return Some(Err("sharing is paused for this project".into()));
     }
 
-    None
+    let local_project = core.workspaces().projects().into_iter().find(|known| {
+        known.path.to_string_lossy().trim_end_matches('/') == project.trim_end_matches('/')
+    });
+    let (project_binding, local_project_id) =
+        if let Some(link) = local_project.as_ref().and_then(|p| p.org_project.as_ref()) {
+            if !super::peer_a2a::orgs_match(core, &link.org_id, &tm.org_id) {
+                return Some(Err(
+                    "project belongs to a different organization than the selected teammate".into(),
+                ));
+            }
+            if !link.is_active() {
+                return Some(Err(
+                    "this org project is archived or your access was revoked".into(),
+                ));
+            }
+            if link.is_viewer() {
+                return Some(Err(
+                    "read-only project viewers cannot send agent-to-agent messages".into(),
+                ));
+            }
+            (
+                sikemux_accounts::peer::ProjectBinding::ProjectUid(link.org_project_id.clone()),
+                Some(link.org_project_id.clone()),
+            )
+        } else {
+            let shared_matches = super::shares::shared_with(core, project)
+                .as_deref()
+                .is_some_and(|shared| super::peer_a2a::orgs_match(core, shared, &tm.org_id));
+            if !shared_matches {
+                return Some(Err(
+                    "project is not shared with the selected teammate's organization".into(),
+                ));
+            }
+            let binding = tm
+                .shared_keys
+                .first()
+                .cloned()
+                .or_else(|| {
+                    super::shares::share_keys(core, Path::new(project))
+                        .into_iter()
+                        .next()
+                })
+                .map(sikemux_accounts::peer::ProjectBinding::RepoHash)
+                .unwrap_or_else(|| {
+                    sikemux_accounts::peer::ProjectBinding::ProjectUid(project.to_owned())
+                });
+            (binding, None)
+        };
+
+    let hosts = super::peer::hosts_for_member(core, &tm.org_id, &tm.person.member);
+    let peer_handle = format!("{}#@{}", tm.ask_target, to_agent);
+    let peer_label = format!("@{} ({})", to_agent, tm.person.name);
+    Some(Ok(ResolvedPeerA2A {
+        target: super::peer_send::A2ATarget {
+            org: tm.org_id.clone(),
+            local_project_id,
+            member: tm.person.member.clone(),
+            hosts,
+            server_id: None,
+        },
+        scope_id: tm.org_id.clone(),
+        bound_folder: project.to_owned(),
+        project_binding,
+        to_agent,
+        peer_handle,
+        peer_label,
+    }))
 }
 
 async fn try_send_peer_a2a(
@@ -705,6 +756,15 @@ async fn try_send_peer_a2a(
     if switching {
         return Some(Err("runOn cannot be used with peer A2A targets".into()));
     }
+    let org_policy = super::yolo_policy::resolve_for_org(core, &resolved.scope_id);
+    if org_policy
+        .as_ref()
+        .is_some_and(|p| !p.effective_a2a_enabled())
+    {
+        return Some(Err(
+            "Organization policy disables agent-to-agent coordination for this org.".into(),
+        ));
+    }
     if let Err(err) = core.peer().outbox.check_agent_rate_limit(from) {
         return Some(Err(err));
     }
@@ -712,7 +772,7 @@ async fn try_send_peer_a2a(
         Ok(id) => id.map(str::to_owned),
         Err(err) => return Some(Err(err)),
     };
-    let ctx = match super::peer_a2a::prepare_outbound_thread(
+    let mut ctx = match super::peer_a2a::prepare_outbound_thread(
         core,
         from,
         &resolved.scope_id,
@@ -722,6 +782,22 @@ async fn try_send_peer_a2a(
         Ok(ctx) => ctx,
         Err(err) => return Some(Err(err)),
     };
+    if let Some(policy) = org_policy.as_ref() {
+        ctx.max_hops = policy.effective_a2a_max_hops(ctx.max_hops);
+        ctx.max_turns = policy.effective_a2a_max_turns(ctx.max_turns);
+        if ctx.hop > ctx.max_hops {
+            return Some(Err(format!(
+                "Organization policy caps A2A hops at {} (attempted hop {}).",
+                ctx.max_hops, ctx.hop
+            )));
+        }
+        if ctx.turn > ctx.max_turns {
+            return Some(Err(format!(
+                "Organization policy caps A2A turns at {} (attempted turn {}).",
+                ctx.max_turns, ctx.turn
+            )));
+        }
+    }
     let from_agent_name = core.names().name(from);
     let from_agent = from_agent_name
         .as_deref()
