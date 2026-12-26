@@ -66,9 +66,14 @@ fn first_picked(project: &ProjectInfo) -> BTreeSet<String> {
     }
 }
 
-fn picked<'a>(getting: &GettingCode, project: &'a ProjectInfo) -> Vec<&'a AttachedRepo> {
+fn picked<'a>(
+    bench: &Workbench,
+    getting: &GettingCode,
+    project: &'a ProjectInfo,
+) -> Vec<&'a AttachedRepo> {
     elsewhere(project)
         .filter(|repo| getting.picked.contains(&repo.id))
+        .filter(|repo| !bench.repo_arriving(&project.id, &repo.id))
         .collect()
 }
 
@@ -104,6 +109,11 @@ impl Workbench {
         cx.notify();
     }
 
+    fn code_sheet_is_for(&self, place: &Place, project: &str) -> bool {
+        (self.overlays.getting_code.as_ref())
+            .is_some_and(|getting| getting.project == project && &getting.place == place)
+    }
+
     fn close_code(&mut self, cx: &mut Context<Self>) {
         self.overlays.getting_code = None;
         cx.notify();
@@ -116,7 +126,10 @@ impl Workbench {
         let Some(project) = (self.project_on(&getting.place, &getting.project)).cloned() else {
             return self.close_code(cx);
         };
-        let picked: Vec<_> = picked(getting, &project).into_iter().cloned().collect();
+        let picked: Vec<_> = picked(self, getting, &project)
+            .into_iter()
+            .cloned()
+            .collect();
         if picked.is_empty() {
             return;
         }
@@ -124,10 +137,22 @@ impl Workbench {
         self.get_repos(&project, picked, cx);
     }
 
-    fn say_of_code(&mut self, project: &str, search: Search, cx: &mut Context<Self>) {
+    /// Says how looking for the project's code goes, in a toast once the sheet is closed.
+    fn say_of_code(
+        &mut self,
+        place: &Place,
+        project: &str,
+        search: Search,
+        cx: &mut Context<Self>,
+    ) {
         let open = self.overlays.getting_code.as_mut();
-        if let Some(getting) = open.filter(|getting| getting.project == project) {
-            getting.search = search;
+        match open.filter(|getting| getting.project == project && &getting.place == place) {
+            Some(getting) => getting.search = search,
+            None => match search {
+                Search::Idle | Search::Looking(_) => {}
+                Search::Said(words) => self.notify(toast::success(words), cx),
+                Search::Failed(words) => self.notify(toast::error(words), cx),
+            },
         }
         cx.notify();
     }
@@ -143,7 +168,8 @@ impl Workbench {
         else {
             return;
         };
-        let target = Target::new(&self.asks, getting.place.clone());
+        let place = getting.place.clone();
+        let target = Target::new(&self.asks, place.clone());
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -162,7 +188,7 @@ impl Workbench {
             };
             let folder = short(&root.to_string_lossy());
             let _ = bench.update(cx, |bench, cx| {
-                bench.say_of_code(&project, Search::Looking(folder.clone()), cx)
+                bench.say_of_code(&place, &project, Search::Looking(folder.clone()), cx)
             });
             let found = target
                 .request_typed::<call::OrgCatalogScanAndLink>(OrgCatalogScanAndLinkParams {
@@ -173,9 +199,13 @@ impl Workbench {
                 })
                 .await;
             let _ = bench.update(cx, |bench, cx| match (found, look) {
-                (Err(error), _) => bench.say_of_code(&project, Search::Failed(error), cx),
-                (Ok(found), Look::One) => bench.link_found(&project, &root, &folder, &found, cx),
-                (Ok(found), Look::Inside) => bench.linked_inside(&project, &folder, &found, cx),
+                (Err(error), _) => bench.say_of_code(&place, &project, Search::Failed(error), cx),
+                (Ok(found), Look::One) => {
+                    bench.link_found(&place, &project, &root, &folder, &found, cx)
+                }
+                (Ok(found), Look::Inside) => {
+                    bench.linked_inside(&place, &project, &folder, &found, cx)
+                }
             });
         })
         .detach();
@@ -184,17 +214,14 @@ impl Workbench {
     /// Links `root` as the repository of `project` it was found to be.
     fn link_found(
         &mut self,
+        place: &Place,
         project_id: &str,
         root: &Path,
         folder: &str,
         found: &OrgCatalogScanAndLinkResult,
         cx: &mut Context<Self>,
     ) {
-        let place = (self.overlays.getting_code.as_ref()).map(|getting| getting.place.clone());
-        let Some(project) = place
-            .and_then(|place| self.project_on(&place, project_id))
-            .cloned()
-        else {
+        let Some(project) = self.project_on(place, project_id).cloned() else {
             return;
         };
         let matched = (found.linked.iter()).find(|repo| repo.project_id == project_id);
@@ -207,8 +234,8 @@ impl Workbench {
                 let mut repo = repo.clone();
                 repo.suggested_local_path = Some(root.to_string_lossy().into_owned());
                 let last = elsewhere(&project).count() == 1;
-                self.say_of_code(project_id, Search::Idle, cx);
-                if last {
+                self.say_of_code(place, project_id, Search::Idle, cx);
+                if last && self.code_sheet_is_for(place, project_id) {
                     self.close_code(cx);
                 }
                 return self.get_repos(&project, vec![repo], cx);
@@ -227,11 +254,12 @@ impl Workbench {
                 name = project.name
             ),
         };
-        self.say_of_code(project_id, Search::Failed(refused), cx);
+        self.say_of_code(place, project_id, Search::Failed(refused), cx);
     }
 
     fn linked_inside(
         &mut self,
+        place: &Place,
         project: &str,
         folder: &str,
         found: &OrgCatalogScanAndLinkResult,
@@ -239,25 +267,16 @@ impl Workbench {
     ) {
         self.refresh_git_repos(cx);
         let words = found_words(project, folder, found);
-        let open = (self.overlays.getting_code.as_ref())
-            .filter(|getting| getting.project == project)
-            .and_then(|getting| self.project_on(&getting.place, project));
-        let rest = open.map(|project| {
-            elsewhere(project)
-                .filter(|repo| {
-                    !(found.linked.iter())
-                        .any(|linked| Some(&linked.org_repo_id) == repo.org_repo_id.as_ref())
-                })
-                .count()
+        let more = (self.project_on(place, project)).is_some_and(|project| {
+            elsewhere(project).any(|repo| {
+                !(found.linked.iter())
+                    .any(|linked| Some(&linked.org_repo_id) == repo.org_repo_id.as_ref())
+            })
         });
-        match rest {
-            Some(1..) => self.say_of_code(project, Search::Said(words), cx),
-            Some(0) => {
-                self.close_code(cx);
-                self.notify(toast::success(words), cx);
-            }
-            None => self.notify(toast::success(words), cx),
+        if !more && self.code_sheet_is_for(place, project) {
+            self.close_code(cx);
         }
+        self.say_of_code(place, project, Search::Said(words), cx);
     }
 }
 
@@ -298,23 +317,27 @@ fn folder_row(
 
 fn repo_row(
     getting: &GettingCode,
+    arriving: bool,
     repo: &AttachedRepo,
     several: bool,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let here = repo.path.is_some();
+    let main = repo.primary && several;
     let aside: Option<SharedString> = match (&repo.path, &repo.suggested_local_path) {
         (Some(_), _) => Some(t!("Here already").into()),
+        _ if arriving => Some(t!("Arriving…").into()),
+        (None, Some(path)) if main => Some(t!("Main, links {path}", path = short(path)).into()),
         (None, Some(path)) => Some(t!("Links {path}", path = short(path)).into()),
-        (None, None) => (repo.primary && several).then(|| t!("Main").into()),
+        (None, None) => main.then(|| t!("Main").into()),
     };
     let (this, id) = (cx.entity(), repo.id.clone());
     check_row(
         format!("get-code-{}", repo.id),
         repo.name.clone(),
         aside,
-        here || getting.picked.contains(&repo.id),
-        here,
+        here || arriving || getting.picked.contains(&repo.id),
+        here || arriving,
         move |cx: &mut App| {
             let id = id.clone();
             this.update(cx, |bench, cx| {
@@ -336,7 +359,10 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
     let this = cx.entity();
     let several = project.repos.len() > 1;
     let rows: Vec<_> = (project.repos.iter())
-        .map(|repo| repo_row(getting, repo, several, cx))
+        .map(|repo| {
+            let arriving = bench.repo_arriving(&project.id, &repo.id);
+            repo_row(getting, arriving, repo, several, cx)
+        })
         .collect();
     let busy = matches!(getting.search, Search::Looking(_));
     let danger = Tokens::get(cx).danger;
@@ -388,7 +414,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
     };
     let get: dialog::Answer =
         Rc::new(move |_, cx| this.update(cx, |bench, cx| bench.get_picked(cx)));
-    let count = picked(getting, project).len();
+    let count = picked(bench, getting, project).len();
     let label = match count {
         0 => t!("Get repositories").to_owned(),
         1 => t!("Get 1 repository").to_owned(),

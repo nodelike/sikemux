@@ -37,13 +37,6 @@ use crate::ui;
 use crate::ui::path::{this_home, tilde};
 use crate::workbench::Workbench;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Shortcut {
-    Undecided,
-    Taken,
-    Declined,
-}
-
 #[derive(Clone, Copy)]
 enum Beat {
     Resolving(Instant),
@@ -108,7 +101,6 @@ impl Candidate {
 pub struct Welcome {
     root: FocusHandle,
     required: bool,
-    shortcut: Shortcut,
     stage: Stage,
     at: Option<Stop>,
     git_missing: bool,
@@ -136,7 +128,9 @@ pub struct Welcome {
     signed_in: bool,
     joining: bool,
     join_failed: bool,
-    team_models: bool,
+    /// The organizations that bring their own models, once read.
+    team_models: Option<Vec<String>>,
+    /// The team project to open.
     joined: Option<String>,
     /// The step this opened on, which has nothing before it.
     first: Stage,
@@ -153,10 +147,6 @@ impl Welcome {
         Self {
             root: cx.focus_handle(),
             required,
-            shortcut: match required {
-                true => Shortcut::Undecided,
-                false => Shortcut::Declined,
-            },
             stage: first,
             at: None,
             git_missing: false,
@@ -181,7 +171,7 @@ impl Welcome {
             signed_in: false,
             joining: false,
             join_failed: false,
-            team_models: false,
+            team_models: None,
             joined: None,
             first,
             _typing: None,
@@ -300,7 +290,7 @@ pub fn render(
         ),
         Stage::Team => (
             team_poster(bench, welcome, lit, room, this, &t),
-            team_pane(bench, welcome, lit, room, this, cx),
+            team_pane(bench, welcome, room, this, cx),
         ),
         Stage::Agents => (
             agents_poster(bench, welcome, lit, keyboard, room, this, cx),

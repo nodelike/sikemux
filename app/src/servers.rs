@@ -606,7 +606,8 @@ impl Workbench {
         new: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.adding_server_in(run).is_some() {
+        let waited = self.adding_server_in(run).is_some();
+        if waited {
             self.overlays.adding_server = None;
         }
         let others: Vec<String> = (self.servers.signed_in())
@@ -631,7 +632,7 @@ impl Workbench {
         if server.primary || others.is_empty() {
             crate::pairing::offer_account_phones(self, cx);
         }
-        crate::screens::welcome::signed_in(self, cx);
+        crate::screens::welcome::signed_in(self, waited, cx);
         self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
         cx.notify();
     }

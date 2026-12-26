@@ -217,6 +217,10 @@ impl Workbench {
         let project = self
             .project()
             .map(|p| p.path.to_string_lossy().into_owned());
+        let held = self.project().map(|project| project.id.clone());
+        if let Some(held) = held.filter(|held| !self.may_run_on(held, target.host.as_deref())) {
+            return self.say_kept(&self.place(), &held, cx);
+        }
         let label = target.label.clone();
         let asked = self
             .target()
