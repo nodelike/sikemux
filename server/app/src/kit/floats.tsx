@@ -353,6 +353,7 @@ export function Confirm({
   problem,
   busy,
   label,
+  keep = "Cancel",
   danger,
   unchanged,
   onCancel,
@@ -364,6 +365,8 @@ export function Confirm({
   problem?: string;
   busy: boolean;
   label: string;
+  /** What the way out says, where "Cancel" could mean the deed itself. */
+  keep?: string;
   danger?: boolean;
   unchanged?: boolean;
   onCancel: () => void;
@@ -379,7 +382,7 @@ export function Confirm({
       foot={
         <>
           <Btn quiet onClick={onCancel} disabled={busy} autoFocus={danger}>
-            Cancel
+            {keep}
           </Btn>
           <Btn
             type="submit"
