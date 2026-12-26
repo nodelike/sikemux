@@ -39,9 +39,9 @@ private struct SidebarOrgGroup: Identifiable {
 
     @MainActor
     static func of(_ projects: [SidebarProject]) -> [SidebarOrgGroup] {
-        Dictionary(grouping: projects) { $0.shared?.org ?? "" }.values
+        Dictionary(grouping: projects) { $0.org?.org.id ?? "" }.values
             .map { projects in
-                let org = projects.first?.shared.map { ServerOrg(id: $0.org, name: $0.name, logo: $0.logo) }
+                let org = projects.first?.org?.org
                 let servers = Set(projects.flatMap(\.pathsByCore.keys).map { Hub.shared.serverId(for: $0) })
                 let company = servers.count == 1 ? servers.first.flatMap { $0.isCloud ? nil : $0 } : nil
                 return SidebarOrgGroup(

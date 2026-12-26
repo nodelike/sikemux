@@ -504,13 +504,13 @@ struct UnifiedHome: View {
         }
 
         var foldedGroups: [FoldedGroup] = []
-        var byIdentity: [String: Int] = [:]
+        var byFoldKey: [String: Int] = [:]
         var copyToGroupKey: [String: String] = [:]
 
         for (hostIndex, host) in hosts.enumerated() {
             guard let view = host.view else { continue }
             let openProjects = openProjectsByHost[host.core] ?? []
-            for (projectIndex, project) in view.workspace.projects.enumerated() {
+            for (projectIndex, project) in view.workspace.shownProjects.enumerated() {
                 let shown =
                     project.chief != nil || project.chiefHome != nil || (project.agents ?? 0) > 0
                     || openProjects.contains(project.id)
@@ -518,21 +518,18 @@ struct UnifiedHome: View {
 
                 let copy = Copy(host: host, hostIndex: hostIndex, project: project, projectIndex: projectIndex)
                 let projectRank = rank(project)
-                if let identity = project.identity, !identity.isEmpty, let existingIndex = byIdentity[identity] {
+                if let foldKey = project.foldKey, let existingIndex = byFoldKey[foldKey] {
                     foldedGroups[existingIndex].copies.append(copy)
                     if projectRank < foldedGroups[existingIndex].rank {
                         foldedGroups[existingIndex].rank = projectRank
                     }
                     copyToGroupKey["\(host.core):\(project.id)"] = foldedGroups[existingIndex].key
                 } else {
-                    let key =
-                        project.identity.flatMap { $0.isEmpty ? nil : "id:\($0)" } ?? "\(host.core):\(project.id)"
+                    let key = project.foldKey ?? "\(host.core):\(project.id)"
                     let group = FoldedGroup(
                         key: key, copies: [copy], rank: projectRank,
                         firstHostIndex: hostIndex, firstProjectIndex: projectIndex)
-                    if let identity = project.identity, !identity.isEmpty {
-                        byIdentity[identity] = foldedGroups.count
-                    }
+                    if let foldKey = project.foldKey { byFoldKey[foldKey] = foldedGroups.count }
                     foldedGroups.append(group)
                     copyToGroupKey["\(host.core):\(project.id)"] = key
                 }

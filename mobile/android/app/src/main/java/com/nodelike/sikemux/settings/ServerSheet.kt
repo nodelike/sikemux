@@ -49,7 +49,7 @@ import com.nodelike.sikemux.auth.othersStay
 import com.nodelike.sikemux.auth.reach
 import com.nodelike.sikemux.auth.rememberServerSignIn
 import com.nodelike.sikemux.auth.signInProvider
-import com.nodelike.sikemux.core.SharedOrg
+import com.nodelike.sikemux.core.ServerOrg
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.ButtonKind
@@ -77,7 +77,7 @@ private enum class ServerStep { About, SigningOut, Removing }
 internal fun ServerSheet(
     server: ServerSummary,
     servers: Servers,
-    orgs: List<SharedOrg>,
+    orgs: List<ServerOrg>,
     onSignIn: () -> Unit,
     onRetry: () -> Unit,
     onOpenUrl: (String) -> Unit,
@@ -112,7 +112,7 @@ internal fun ServerSheet(
 @Composable
 private fun ServerAbout(
     server: ServerSummary,
-    orgs: List<SharedOrg>,
+    orgs: List<ServerOrg>,
 ) {
     val palette = SikemuxTheme.palette
     val reach = server.reach

@@ -115,7 +115,7 @@ struct HomeSidebarSearchView: View {
             onSelectProject(project.key)
         } label: {
             HStack(spacing: 12) {
-                ProjectGlyph(shared: project.shared, size: 17)
+                ProjectGlyph(org: project.org, size: 17)
                 highlightedText(project.name, needle: needle, baseColor: palette.secondary, matchColor: palette.ink)
                     .font(Theme.ui(14.5, .medium))
                     .tracking(-0.15)

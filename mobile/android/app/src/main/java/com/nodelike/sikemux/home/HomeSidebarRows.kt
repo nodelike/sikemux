@@ -127,7 +127,7 @@ internal fun SidebarProjectRow(
                     .semantics { this.selected = selected }
                     .padding(horizontal = 10.dp),
         ) {
-            ProjectGlyph(shared = project.shared.takeIf { under == null }, size = 17.dp)
+            ProjectGlyph(org = project.org, plain = under != null, size = 17.dp)
             Text(
                 text = project.name,
                 style = SikemuxTheme.typography.ui(14.5f, FontWeight.Medium).copy(letterSpacing = (-0.15).sp),
@@ -148,6 +148,9 @@ internal fun SidebarProjectTrailing(project: SidebarProject) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        project.org?.access?.word?.let { word ->
+            Text(word, style = SikemuxTheme.typography.ui(12.5f), color = palette.tertiary, maxLines = 1)
+        }
         if (project.crew.isNotEmpty()) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,

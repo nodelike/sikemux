@@ -113,6 +113,11 @@ fn default_git_permission() -> GitPermission {
 #[serde(rename_all = "camelCase")]
 pub struct OrgProjectLink {
     pub org_id: String,
+    /// Kept on the link so a project whose access ended still says whose it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_logo: Option<String>,
     pub org_project_id: String,
     pub slug: String,
     pub role: ProjectRole,

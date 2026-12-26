@@ -107,7 +107,9 @@ private struct NewChatContent: View {
             space.launchers.first { $0.id == launcherId } ?? space.launchers.first
         }
         let accounts = workspace?.launchers.filter { $0.provider == launcher?.provider } ?? []
-        let project = workspace.flatMap { space in space.projects.first { $0.id == projectId } ?? space.projects.first }
+        let project = workspace.flatMap { space in
+            space.projects.first { $0.id == projectId } ?? space.shownProjects.first
+        }
         let worktree = (flipped?.project == project?.id ? flipped?.on : nil) ?? project?.worktreeDefault ?? false
         let starting = sending != nil
         let sendable = draft.written && launcher != nil && project != nil && live.isOpen && !starting
@@ -257,11 +259,11 @@ private struct NewChatContent: View {
         .onDisappear { if sending == nil { draft.keep(core: core) } }
         .sheet(
             shown: Binding(get: { sheet == .project }, set: { if !$0 { sheet = nil } }),
-            tall: (workspace?.projects.count ?? 0) > 6,
+            tall: (workspace?.shownProjects.count ?? 0) > 6,
             scrolls: false
         ) {
             ProjectSheet(
-                projects: workspace?.projects ?? [],
+                projects: workspace?.shownProjects ?? [],
                 chosen: project?.id,
                 tail: { item in
                     if let branch = item.git?.branch, !branch.isEmpty {

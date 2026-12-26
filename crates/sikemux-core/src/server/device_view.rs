@@ -796,6 +796,11 @@ fn stand_projects(
         });
         project.calls = open.clone().count() as u32;
         project.shared = super::shares::shared_org(core, &path);
+        if let Some(link) = project.org_project.as_mut() {
+            if let Some(org) = super::shares::known_org(core, &link.org_id) {
+                super::shares::name_link(link, &org);
+            }
+        }
         project.execution_lease = project
             .identity
             .as_deref()

@@ -34,6 +34,7 @@ import com.nodelike.sikemux.core.HostJoins
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.LimitsStore
 import com.nodelike.sikemux.core.ProjectInfo
+import com.nodelike.sikemux.core.orgOf
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.IconActionButton
 import com.nodelike.sikemux.design.LocalAnimationsActive
@@ -157,7 +158,7 @@ internal fun ActiveProjectScopeBar(
                     )
                     .padding(start = 9.dp, end = 4.dp),
         ) {
-            ProjectGlyph(shared = project.shared, size = 14.dp)
+            ProjectGlyph(org = project.org, size = 14.dp)
             Text(
                 text = project.name,
                 style = SikemuxTheme.typography.ui(13f, FontWeight.Medium),
@@ -213,14 +214,14 @@ internal fun HomePanesContainer(
     val singleAsksSlot: (@Composable (String, ProjectInfo?) -> Unit)? =
         asksTabContent?.let { slot ->
             { core, project ->
-                val sidebarProject = project?.let { singleProjectScope(core, it) }
+                val sidebarProject = project?.let { singleProjectScope(hostEntries, core, it) }
                 slot(hostEntries, core, sidebarProject)
             }
         }
     val singleArtifactsSlot: (@Composable (String, ProjectInfo?) -> Unit)? =
         artifactsTabContent?.let { slot ->
             { core, project ->
-                val sidebarProject = project?.let { singleProjectScope(core, it) }
+                val sidebarProject = project?.let { singleProjectScope(hostEntries, core, it) }
                 slot(hostEntries, core, sidebarProject)
             }
         }
@@ -305,13 +306,14 @@ private fun canShowTopBarSearch(
 }
 
 private fun singleProjectScope(
+    hosts: List<UnifiedHostEntry>,
     core: String,
     project: ProjectInfo,
 ): SidebarProject =
     SidebarProject(
         key = project.id,
         name = project.name,
-        shared = project.shared,
+        org = hosts.firstOrNull { it.core == core }?.view?.workspace?.orgOf(project),
         pathsByCore = mapOf(core to setOf(project.path)),
         projectIdsByCore = mapOf(core to setOf(project.id)),
         primaryProject = project,

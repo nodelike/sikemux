@@ -43,6 +43,7 @@ import com.nodelike.sikemux.core.SmartPickParams
 import com.nodelike.sikemux.core.Workspace
 import com.nodelike.sikemux.core.call
 import com.nodelike.sikemux.core.need
+import com.nodelike.sikemux.core.shownProjects
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.IconActionButton
 import com.nodelike.sikemux.design.PhoneIcons
@@ -345,7 +346,7 @@ private fun NewChatSheets(
                 }, onDismiss)
             }
         NewChatSheet.Project ->
-            NewChatProjectSheet(workspace?.projects.orEmpty(), project?.id, {
+            NewChatProjectSheet(workspace?.shownProjects.orEmpty(), project?.id, {
                 state.projectId = it.id
                 onDismiss()
             }, onDismiss)

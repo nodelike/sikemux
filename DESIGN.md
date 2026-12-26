@@ -65,7 +65,12 @@ made for other apps.
 - A phone signed in to more than one org groups the rail's projects under quiet org headings:
   the org's logo and name, no hairline, and rows keep their plain folder. A server that can't
   be reached stays in the list with a hollow ring, one line on what brings it back and its last
-  sync dimmed, never an alarm colour. One org shows no headings.
+  sync dimmed, never an alarm colour. One org shows no headings. A project the org has put away
+  or stopped sharing keeps its place and its org, with its mark faded, and the row says "View
+  only", "Archived" or "Not shared any more" once in tertiary ink.
+- The terminal app's rail follows a project's name with its org's first letter on a chip, faint
+  once access is over, then how many repositories it has when there are several and there is
+  room. The name comes first, and a project no org holds has no chip.
 - Plan limits live behind the ring at the right end of the right rail's footer, never as a rail
   section. The ring fills with the fullest window of the accounts new chats start on, amber
   from 70% and red from 90%. Its popover lists one row per account: the agent, a masked email,

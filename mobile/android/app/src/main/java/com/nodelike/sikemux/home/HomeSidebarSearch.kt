@@ -228,7 +228,7 @@ private fun SearchProjectRow(
                 .clickable(role = Role.Button, onClick = onClick)
                 .padding(horizontal = 10.dp),
     ) {
-        ProjectGlyph(shared = project.shared, size = 17.dp)
+        ProjectGlyph(org = project.org, size = 17.dp)
         Text(
             text = highlightedMatch(project.name, needle, palette.secondary, palette.ink),
             style = SikemuxTheme.typography.ui(14.5f, FontWeight.Medium).copy(letterSpacing = (-0.15).sp),

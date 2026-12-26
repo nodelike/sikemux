@@ -43,7 +43,7 @@ private struct DeviceStandalone: View {
                         HostTitle(
                             name: hostName, online: showOnline, connecting: connecting,
                             project: view.map { DeviceBody.projectLabel($0, device: device) },
-                            onPick: view.flatMap { !$0.workspace.projects.isEmpty ? { picking = true } : nil })
+                            onPick: view.flatMap { !$0.workspace.shownProjects.isEmpty ? { picking = true } : nil })
                     },
                     end: {
                         if view != nil, !status.unpaired {
@@ -81,10 +81,10 @@ private struct DeviceStandalone: View {
         .sheet(shown: $options) {
             if let device { ForgetSheet(device: device) { options = false } }
         }
-        .sheet(shown: $picking, tall: (view?.workspace.projects.count ?? 0) > 6, scrolls: false) {
+        .sheet(shown: $picking, tall: (view?.workspace.shownProjects.count ?? 0) > 6, scrolls: false) {
             if let view {
                 ProjectSheet(
-                    device: device?.displayName, projects: view.workspace.projects, chosen: scope?.id,
+                    device: device?.displayName, projects: view.workspace.shownProjects, chosen: scope?.id,
                     all: HostStatus.summary(view),
                     tail: { ProjectTail(view: view, project: $0) },
                     onChoose: { nextProject in

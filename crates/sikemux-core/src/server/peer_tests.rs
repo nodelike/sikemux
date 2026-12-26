@@ -80,6 +80,8 @@ async fn setup_polyrepo_with_alex() -> (Arc<Core>, tempfile::TempDir, String, St
                 ));
                 p.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
                     org_id: org_id.clone(),
+                    org_name: None,
+                    org_logo: None,
                     org_project_id: op_id.clone(),
                     slug: "acme".into(),
                     role: sikemux_calls::org_catalog::ProjectRole::Contributor,
@@ -694,6 +696,8 @@ async fn setup_fernhill_polyrepo_with_vikas(
                 ));
                 p.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
                     org_id: org_id.clone(),
+                    org_name: None,
+                    org_logo: None,
                     org_project_id: op_id.clone(),
                     slug: parent_name.into(),
                     role: sikemux_calls::org_catalog::ProjectRole::Contributor,

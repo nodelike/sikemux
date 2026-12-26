@@ -4,9 +4,13 @@ import com.nodelike.sikemux.core.AgentGroup
 import com.nodelike.sikemux.core.AgentShown
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.ProjectInfo
+import com.nodelike.sikemux.core.ProjectOrg
 import com.nodelike.sikemux.core.ProjectStanding
-import com.nodelike.sikemux.core.SharedOrg
 import com.nodelike.sikemux.core.TurnPhase
+import com.nodelike.sikemux.core.betterOrg
+import com.nodelike.sikemux.core.foldKey
+import com.nodelike.sikemux.core.orgOf
+import com.nodelike.sikemux.core.shownProjects
 import com.nodelike.sikemux.design.PhoneIcons
 import java.util.Locale
 
@@ -30,7 +34,7 @@ private fun singleHostSidebarProjects(
     val view = entry.view ?: return emptyList()
     val hostArtifacts = artifactRefs.filter { it.core == entry.core }
     val calls = openCallsOf(view)
-    return view.workspace.projects.map { project ->
+    return view.workspace.shownProjects.map { project ->
         val openAgents = view.inbox.agents.filter { isOpenWorkerAgent(it) && it.project == project.id }
         val count = maxOf(openAgents.size, project.agents?.toInt()?.coerceAtLeast(0) ?: 0)
         val asksCount =
@@ -47,7 +51,7 @@ private fun singleHostSidebarProjects(
         SidebarProject(
             key = project.id,
             name = project.name,
-            shared = project.shared,
+            org = view.workspace.orgOf(project),
             agentCount = count,
             asksCount = asksCount,
             artifactsCount = artifactsCount,
@@ -63,7 +67,7 @@ private fun singleHostSidebarProjects(
 private data class FoldedSidebarGroup(
     val key: String,
     var name: String,
-    var shared: SharedOrg?,
+    var org: ProjectOrg?,
     var primaryRank: Int,
     var primaryChiefCount: Long,
     var hasPrimaryOwner: Boolean,
@@ -84,20 +88,21 @@ private fun unifiedSidebarProjects(
     artifactRefs: List<SidebarArtifactRef>,
 ): List<SidebarProject> {
     val groups = mutableListOf<FoldedSidebarGroup>()
-    val byIdentity = HashMap<String, FoldedSidebarGroup>()
+    val byFoldKey = HashMap<String, FoldedSidebarGroup>()
 
     hosts.forEachIndexed { hostIndex, host ->
         val view = host.view ?: return@forEachIndexed
         val openByProject = openAgentsByProject(view)
-        view.workspace.projects.forEachIndexed { projectIndex, project ->
+        view.workspace.shownProjects.forEachIndexed { projectIndex, project ->
             val projectAgents = openByProject[project.id].orEmpty()
             mergeUnifiedProject(
                 groups = groups,
-                byIdentity = byIdentity,
+                byFoldKey = byFoldKey,
                 hostCore = host.core,
                 hostIndex = hostIndex,
                 projectIndex = projectIndex,
                 project = project,
+                org = view.workspace.orgOf(project),
                 projectAgents = projectAgents,
             )
         }
@@ -109,15 +114,16 @@ private fun unifiedSidebarProjects(
 
 private fun mergeUnifiedProject(
     groups: MutableList<FoldedSidebarGroup>,
-    byIdentity: HashMap<String, FoldedSidebarGroup>,
+    byFoldKey: HashMap<String, FoldedSidebarGroup>,
     hostCore: String,
     hostIndex: Int,
     projectIndex: Int,
     project: ProjectInfo,
+    org: ProjectOrg?,
     projectAgents: List<AgentShown>,
 ) {
-    val identity = project.identity?.takeIf { it.isNotEmpty() }
-    val existing = identity?.let(byIdentity::get)
+    val foldKey = project.foldKey
+    val existing = foldKey?.let(byFoldKey::get)
     val projectRank = projectStandingRank(project)
     val isOwner = project.chief != null && project.chiefHome == null
     val chiefCount = project.chiefCount ?: 0L
@@ -128,13 +134,11 @@ private fun mergeUnifiedProject(
         if (projectRank < existing.primaryRank) existing.primaryRank = projectRank
         if (isOwner && (!existing.hasPrimaryOwner || chiefCount > existing.primaryChiefCount)) {
             existing.name = project.name
-            existing.shared = project.shared ?: existing.shared
             existing.primaryProject = project
             existing.primaryChiefCount = chiefCount
             existing.hasPrimaryOwner = true
-        } else if (existing.shared == null && project.shared != null) {
-            existing.shared = project.shared
         }
+        existing.org = betterOrg(existing.org, org)
         existing.pathsByCore.getOrPut(hostCore) { LinkedHashSet() }.add(project.path)
         existing.projectIdsByCore.getOrPut(hostCore) { LinkedHashSet() }.add(project.id)
         existing.openAgentIds.addAll(projectAgents.map { it.agentId })
@@ -143,12 +147,12 @@ private fun mergeUnifiedProject(
         existing.hasNeedsYou = existing.hasNeedsYou || needsYou
         existing.hasWorking = existing.hasWorking || working
     } else {
-        val key = if (identity != null) "id:$identity" else "$hostCore:${project.id}"
+        val key = foldKey ?: "$hostCore:${project.id}"
         val group =
             FoldedSidebarGroup(
                 key = key,
                 name = project.name,
-                shared = project.shared,
+                org = org,
                 primaryRank = projectRank,
                 primaryChiefCount = chiefCount,
                 hasPrimaryOwner = isOwner,
@@ -164,7 +168,7 @@ private fun mergeUnifiedProject(
                 hasWorking = working,
             )
         groups.add(group)
-        if (identity != null) byIdentity[identity] = group
+        if (foldKey != null) byFoldKey[foldKey] = group
     }
 }
 
@@ -202,7 +206,7 @@ private fun buildUnifiedSidebarProject(
     return SidebarProject(
         key = group.key,
         name = group.name,
-        shared = group.shared,
+        org = group.org,
         agentCount = maxOf(group.openAgentIds.size, group.fallbackAgentCount).coerceAtLeast(0),
         asksCount = asksCount,
         artifactsCount = artifactKeys.size,
