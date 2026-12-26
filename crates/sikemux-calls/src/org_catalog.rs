@@ -413,6 +413,132 @@ pub struct OrgCatalogConnectProjectResult {
 #[serde(rename_all = "camelCase")]
 pub struct OrgCatalogKeepLocalParams {
     pub project_id: String,
+    /// Lets go of a project that is still open in its org, on this computer only.
+    #[serde(default)]
+    pub disconnect: bool,
+}
+
+/// Params for `org_catalog.publish`: puts a local project in an org's catalog.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogPublishParams {
+    pub project_id: String,
+    pub org_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub default_access: ProjectDefaultAccess,
+    #[serde(default)]
+    pub discoverable: bool,
+}
+
+/// Params for `org_catalog.archive` and `org_catalog.restore`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogProjectParams {
+    pub org_id: String,
+    pub org_project_id: String,
+}
+
+/// Params for `org_catalog.keep_personal`: stops suggesting an org for a local project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogKeepPersonalParams {
+    pub project_id: String,
+    pub org_id: String,
+}
+
+/// One project in an org's directory, open to the person or not.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgDirectoryProject {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub repo_count: u32,
+    #[serde(default)]
+    pub has_access: bool,
+    #[serde(default)]
+    pub can_manage: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_request_id: Option<String>,
+}
+
+/// Answer for `org_catalog.directory`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgDirectory {
+    pub org_id: String,
+    #[serde(default)]
+    pub can_create_projects: bool,
+    #[serde(default)]
+    pub projects: Vec<OrgDirectoryProject>,
+}
+
+/// What the person asks an org's project managers for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum OrgProjectAsk {
+    /// A new org project made from a local one.
+    CreateProject { project_id: String },
+    /// A local project's repositories added to an org project.
+    AttachRepo {
+        project_id: String,
+        target_project_id: String,
+    },
+    /// Access to a project the directory shows.
+    AccessProject { target_project_id: String },
+}
+
+/// Params for `org_catalog.request`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogRequestParams {
+    pub org_id: String,
+    pub ask: OrgProjectAsk,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Params for `org_catalog.requests`: the person's own waiting requests for one local project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogRequestsParams {
+    pub org_id: String,
+    pub project_id: String,
+}
+
+/// Params for `org_catalog.cancel_request`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogCancelRequestParams {
+    pub org_id: String,
+    pub request_id: String,
+}
+
+/// A request waiting on an org's project managers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgProjectRequest {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed_repos: Vec<OrgProposedRepo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgProposedRepo {
+    pub remote_url: String,
 }
 
 /// Params for `org_catalog.scan_and_link`: explicitly scans a user-chosen root folder for git
