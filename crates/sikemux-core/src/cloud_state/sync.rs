@@ -290,7 +290,8 @@ impl CloudStateSyncEngine {
                         && snapshot.memory.stores.is_empty()
                         && snapshot.memory.entries.is_empty()
                         && snapshot.memory.memory_edges.is_empty()
-                        && snapshot.memory.sources.is_empty();
+                        && snapshot.memory.sources.is_empty()
+                        && snapshot.trigger_state.is_none();
                     let count = if snapshot.search_manifest_zstd_b64.is_empty() {
                         0
                     } else {
