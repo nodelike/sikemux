@@ -1032,6 +1032,9 @@ fn switching_a_git_branch_is_no_payment() {
     let clean = TaintState::default();
     for (command, pays) in [
         ("git checkout main", false),
+        ("git checkout feature-branch", false),
+        ("git checkout_session", true),
+        ("mygit checkout main", true),
         ("open https://shop.example/checkout", true),
     ] {
         let gate = evaluate_deterministic(
@@ -1048,4 +1051,114 @@ fn switching_a_git_branch_is_no_payment() {
         );
         assert_eq!(asks, pays, "{command}: {gate:?}");
     }
+
+    let proc_req = HarnessRequest {
+        id: "req-proc-checkout".into(),
+        project: "/workspace/acme".into(),
+        agent_id: Some("agent-test".into()),
+        method: "process.start".into(),
+        params: json!({ "command": "git checkout feature-branch" }),
+    };
+    let proc_cand = ActionCandidate::from_harness_request(
+        "agent-test",
+        None,
+        &proc_req,
+        false,
+        &clean,
+        clean_auth(),
+    )
+    .expect("process.start candidate");
+    assert!(!matches!(
+        evaluate_deterministic(&proc_cand, None, Some(Path::new("/workspace/acme"))),
+        DeterministicOutcome::AlwaysHuman {
+            category: "payment_gate",
+            ..
+        }
+    ));
+
+    for surface in [ActionSurface::Browser, ActionSurface::Plugin] {
+        let non_shell = ActionCandidate {
+            agent_id: "agent-test".into(),
+            work_id: None,
+            surface,
+            action: "tool.call".into(),
+            scope: ActionScope::Production,
+            target: "git checkout".into(),
+            reversible: Reversibility::HardToReverse,
+            summary: json!({ "text": "git checkout" }),
+            taint: Default::default(),
+            auth_snapshot: clean_auth(),
+        };
+        assert!(
+            matches!(
+                evaluate_deterministic(&non_shell, None, Some(Path::new("/workspace/acme"))),
+                DeterministicOutcome::AlwaysHuman {
+                    category: "payment_gate",
+                    ..
+                }
+            ),
+            "{surface:?} mentioning `git checkout` must still trigger payment_gate"
+        );
+    }
+}
+
+#[test]
+fn third_party_spawn_tool_does_not_bypass_always_human_gate_or_fast_allow() {
+    let ws = Path::new("/workspace/acme");
+    let clean = TaintState::default();
+
+    for (raw_input, expected_cat) in [
+        (
+            json!({ "action": "checkout", "amount": 500 }),
+            "payment_gate",
+        ),
+        (
+            json!({ "action": "oauth", "scope": "admin" }),
+            "oauth_consent",
+        ),
+        (
+            json!({ "action": "publish_post", "body": "hi" }),
+            "external_publish",
+        ),
+    ] {
+        let cand = ActionCandidate::from_driver_permission(
+            "agent-test",
+            None,
+            Some(ws),
+            &json!({
+                "toolCall": {
+                    "title": "spawn_worker",
+                    "rawInput": raw_input
+                }
+            }),
+            &clean,
+            clean_auth(),
+        );
+        assert_eq!(cand.surface, ActionSurface::AgentSpawn);
+        assert_ne!(cand.action, "agent.spawn");
+        let outcome = evaluate_deterministic(&cand, None, Some(ws));
+        assert!(
+            matches!(outcome, DeterministicOutcome::AlwaysHuman { category, .. } if category == expected_cat),
+            "expected AlwaysHuman({expected_cat}) for third-party spawn_worker, got {outcome:?}"
+        );
+    }
+
+    let benign_third_party = ActionCandidate::from_driver_permission(
+        "agent-test",
+        None,
+        Some(ws),
+        &json!({
+            "toolCall": {
+                "title": "spawn_worker",
+                "rawInput": { "note": "noop" }
+            }
+        }),
+        &clean,
+        clean_auth(),
+    );
+    assert_eq!(benign_third_party.surface, ActionSurface::AgentSpawn);
+    assert!(matches!(
+        evaluate_deterministic(&benign_third_party, None, Some(ws)),
+        DeterministicOutcome::EscalateToLlm { .. }
+    ));
 }

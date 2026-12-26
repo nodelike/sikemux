@@ -1172,7 +1172,10 @@ pub(crate) fn propose_spawn(
         .ok_or("this tool needs the calling agent's id")?;
     let arguments = serde_json::to_value(request).map_err(|error| error.to_string())?;
     // The request's own id is new on every try, so it does not tell two calls apart.
-    let args_hash = hash_arguments(&request.params);
+    let args_hash = hash_arguments(&json!({
+        "project": request.project,
+        "params": request.params,
+    }));
     let dedup_key = ApprovalDedupKey {
         agent_id: agent_id.clone(),
         plugin: "agent".to_owned(),
@@ -1184,14 +1187,66 @@ pub(crate) fn propose_spawn(
             "This worker is already sent to the person to approve. Stop here and end your turn without retrying: what they decide comes to you as a message."
         ));
     }
-    let text_of = |name: &str| request.params.get(name).and_then(Value::as_str);
-    let title = crate::text::clipped(text_of("title").unwrap_or("a worker"), 80);
-    let cli = text_of("cli").unwrap_or("a helper");
-    let brief = crate::text::one_line(text_of("prompt").unwrap_or_default());
-    let text = format!(
-        "Start {cli} on \"{title}\".\n\nIts brief: {}\n\nAuto Mode left this to you: {why}",
-        crate::text::clipped(&brief, 400)
+    let text_of = |name: &str| {
+        request
+            .params
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let title = crate::text::clipped(
+        &crate::text::one_line(text_of("title").unwrap_or("a worker")),
+        80,
     );
+    let cli = crate::text::clipped(
+        &crate::text::one_line(text_of("cli").unwrap_or("a helper")),
+        40,
+    );
+    let brief = crate::text::one_line(text_of("prompt").unwrap_or_default());
+    let mut details = Vec::new();
+    for (label, key) in [
+        ("Host", "host"),
+        ("Mode", "mode"),
+        ("Project", "project"),
+        ("Repo", "repo"),
+    ] {
+        if let Some(value) = text_of(key) {
+            details.push(format!(
+                "- {label}: {}",
+                crate::text::clipped(&crate::text::one_line(value), 120)
+            ));
+        }
+    }
+    match (text_of("checkout"), text_of("branch")) {
+        (Some(checkout), Some(branch)) => details.push(format!(
+            "- Checkout: {} (branch {})",
+            crate::text::clipped(&crate::text::one_line(checkout), 40),
+            crate::text::clipped(&crate::text::one_line(branch), 120),
+        )),
+        (Some(checkout), None) => details.push(format!(
+            "- Checkout: {}",
+            crate::text::clipped(&crate::text::one_line(checkout), 40),
+        )),
+        (None, Some(branch)) => details.push(format!(
+            "- Branch: {}",
+            crate::text::clipped(&crate::text::one_line(branch), 120),
+        )),
+        (None, None) => {}
+    }
+    if let Some(resume) = text_of("resume") {
+        details.push(format!(
+            "- Resume: {}",
+            crate::text::clipped(&crate::text::one_line(resume), 120)
+        ));
+    }
+    let mut sections = vec![format!("Start {cli} on \"{title}\".")];
+    if !details.is_empty() {
+        sections.push(details.join("\n"));
+    }
+    sections.push(format!("Its brief: {}", crate::text::clipped(&brief, 400)));
+    sections.push(format!("Auto Mode left this to you: {why}"));
+    let text = sections.join("\n\n");
     let choices = vec![
         QuestionChoice {
             label: "Start it".into(),
@@ -1716,5 +1771,63 @@ mod tests {
             "expected replay rejection, got {replayed:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn propose_spawn_surfaces_high_impact_fields_and_scopes_dedup_to_project() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let params = json!({
+            "title": "Inspect billing logs",
+            "cli": "codex",
+            "prompt": "Check error rates",
+            "host": "prod-box",
+            "mode": "terminal",
+            "project": "/srv/prod-billing",
+            "repo": "git@github.com:acme/billing.git",
+            "checkout": "own",
+            "branch": "hotfix/pay",
+            "resume": "ses-42",
+        });
+        let req = HarnessRequest {
+            id: "spawn-1".into(),
+            project: "/workspace/alpha".into(),
+            agent_id: Some("lead-spawn".into()),
+            method: "agent.spawn".into(),
+            params: params.clone(),
+        };
+        let first = propose_spawn(&core, &req, "tainted context").unwrap();
+        assert!(first.to_string().contains("nothing is started yet"));
+        let views = questions::views(&core);
+        assert_eq!(views.len(), 1);
+        let card = &views.first().expect("approval card").text;
+        for expected in [
+            "Host: prod-box",
+            "Mode: terminal",
+            "Project: /srv/prod-billing",
+            "Repo: git@github.com:acme/billing.git",
+            "Checkout: own (branch hotfix/pay)",
+            "Resume: ses-42",
+        ] {
+            assert!(card.contains(expected), "missing `{expected}` in:\n{card}");
+        }
+
+        // Same params and project (new request id) deduplicate.
+        let retry = HarnessRequest {
+            id: "spawn-2".into(),
+            ..req.clone()
+        };
+        let dup = propose_spawn(&core, &retry, "tainted context").unwrap();
+        assert!(dup.to_string().contains("already sent"));
+        assert_eq!(core.harness().questions.open_ids().len(), 1);
+
+        // Same params in a different project must not collide on dedup.
+        let other_project = HarnessRequest {
+            id: "spawn-3".into(),
+            project: "/workspace/beta".into(),
+            ..req
+        };
+        let opened = propose_spawn(&core, &other_project, "tainted context").unwrap();
+        assert!(opened.to_string().contains("nothing is started yet"));
+        assert_eq!(core.harness().questions.open_ids().len(), 2);
     }
 }

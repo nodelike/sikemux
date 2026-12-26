@@ -158,8 +158,9 @@ pub(crate) fn evaluate_deterministic(
         }
     }
 
-    // 11. Fast-allow reversible internal subagent spawns when not tainted with untrusted input.
+    // 11. Fast-allow reversible internal Sikemux worker spawns when not tainted with untrusted input.
     if candidate.surface == ActionSurface::AgentSpawn
+        && candidate.action == "agent.spawn"
         && candidate.scope == ActionScope::Internal
         && candidate.reversible == Reversibility::Reversible
         && !candidate.taint.read_untrusted
@@ -189,7 +190,10 @@ fn is_external_egress_or_mutation(candidate: &ActionCandidate) -> bool {
         ActionSurface::Shell | ActionSurface::Process => candidate
             .command_text()
             .is_some_and(has_network_egress_token),
-        ActionSurface::FileWrite | ActionSurface::AgentSpawn => false,
+        ActionSurface::FileWrite => false,
+        ActionSurface::AgentSpawn => {
+            candidate.action != "agent.spawn" && !is_pure_read_only_internal(candidate)
+        }
     }
 }
 
@@ -405,22 +409,27 @@ fn match_always_human_gate(candidate: &ActionCandidate) -> Option<(&'static str,
         ));
     }
 
-    // Starting a worker does none of what follows, whatever its brief is about; what the worker
-    // does then is checked itself. `checkout: "own"` is a worktree, not a purchase.
-    if candidate.surface == ActionSurface::AgentSpawn {
+    // Starting a Sikemux worker does none of what follows, whatever its brief is about; what the
+    // worker does then is checked itself. `checkout: "own"` is a worktree, not a purchase.
+    if candidate.surface == ActionSurface::AgentSpawn && candidate.action == "agent.spawn" {
         return None;
     }
 
     let summary_text = serde_json::to_string(&candidate.summary)
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let combined = format!(
+    let mut combined = format!(
         "{} {} {}",
         candidate.action.to_ascii_lowercase(),
         candidate.target.to_ascii_lowercase(),
         summary_text
-    )
-    .replace("git checkout", "git switch");
+    );
+    if matches!(
+        candidate.surface,
+        ActionSurface::Shell | ActionSurface::Process
+    ) {
+        combined = replace_git_checkout_tokens(&combined);
+    }
 
     // Payments / checkout / financial transfers / billing mutations (non-software native).
     let payment_markers = [
@@ -519,6 +528,48 @@ fn match_always_human_gate(candidate: &ActionCandidate) -> Option<(&'static str,
     }
 
     None
+}
+
+fn replace_git_checkout_tokens(lower: &str) -> String {
+    const NEEDLE: &str = "git checkout";
+    const REPLACEMENT: &str = "git switch";
+
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(lower.len());
+    let mut cursor = 0;
+
+    while let Some(rel) = lower.get(cursor..).and_then(|rest| rest.find(NEEDLE)) {
+        let start = cursor + rel;
+        let end = start + NEEDLE.len();
+        let prev_ok = start
+            .checked_sub(1)
+            .and_then(|idx| bytes.get(idx))
+            .is_none_or(|byte| {
+                matches!(
+                    byte,
+                    b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(' | b'"' | b'\'' | b'`'
+                )
+            });
+        let next_ok = bytes.get(end).is_none_or(|byte| {
+            matches!(
+                byte,
+                b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b')' | b'"' | b'\'' | b'`'
+            )
+        });
+        if let Some(prefix) = lower.get(cursor..start) {
+            out.push_str(prefix);
+        }
+        if prev_ok && next_ok {
+            out.push_str(REPLACEMENT);
+        } else {
+            out.push_str(NEEDLE);
+        }
+        cursor = end;
+    }
+    if let Some(tail) = lower.get(cursor..) {
+        out.push_str(tail);
+    }
+    out
 }
 
 fn is_pure_read_only_internal(candidate: &ActionCandidate) -> bool {
