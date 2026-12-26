@@ -121,14 +121,35 @@ impl Sharing {
         org_shed: bool,
         org_allows_outbound: Option<bool>,
     ) -> Self {
-        if do_not_track() {
+        Self::of_with_env(
+            install,
+            explicit_shares,
+            onboarded,
+            signed_in,
+            org_shed,
+            org_allows_outbound,
+            |name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn of_with_env(
+        install: Install,
+        explicit_shares: Option<bool>,
+        onboarded: bool,
+        signed_in: bool,
+        org_shed: bool,
+        org_allows_outbound: Option<bool>,
+        mut lookup: impl FnMut(&str) -> Option<String>,
+    ) -> Self {
+        if do_not_track_with(&mut lookup) {
             return Sharing::Off;
         }
         if org_allows_outbound == Some(false) {
             return Sharing::Off;
         }
         if org_shed {
-            let opted_in = explicit_shares == Some(true) || headless_usage_opt_in();
+            let opted_in = explicit_shares == Some(true) || headless_usage_opt_in_with(&mut lookup);
             return if org_allows_outbound == Some(true) && opted_in && signed_in {
                 Sharing::On
             } else {
@@ -145,7 +166,8 @@ impl Sharing {
                 }
             }
             Install::Host => {
-                let opted_in = explicit_shares == Some(true) || headless_usage_opt_in();
+                let opted_in =
+                    explicit_shares == Some(true) || headless_usage_opt_in_with(&mut lookup);
                 if opted_in && signed_in {
                     Sharing::On
                 } else {
@@ -157,6 +179,17 @@ impl Sharing {
 
     /// As the core's files say, read without the core.
     pub fn saved(install: Install, data_dir: &Path, socket: Option<&Path>) -> Self {
+        Self::saved_with_env(install, data_dir, socket, |name| {
+            std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+        })
+    }
+
+    fn saved_with_env(
+        install: Install,
+        data_dir: &Path,
+        socket: Option<&Path>,
+        lookup: impl FnMut(&str) -> Option<String>,
+    ) -> Self {
         let org_shed = data_dir.join(SHED_CONFIG_FILE).is_file();
         if org_shed {
             // Without a live verified org policy evaluation, org sheds fail closed.
@@ -178,13 +211,14 @@ impl Sharing {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Saved::default(),
             Err(_) => return Sharing::Off,
         };
-        Self::of_with_policy(
+        Self::of_with_env(
             install,
             saved.share_usage_data,
             saved.onboarding_complete,
             install == Install::Host && socket.and_then(signed_in_account).is_some(),
             false,
             None,
+            lookup,
         )
     }
 }
@@ -332,64 +366,113 @@ mod tests {
 
     #[test]
     fn headless_and_org_shed_default_off_while_personal_desktop_preserves_opt_in() {
+        let clean_env = |_: &str| None;
         // Headless host defaults Off even when signed in without explicit opt-in.
         assert_eq!(Sharing::of(Install::Host, true, false, true), Sharing::Off);
         assert_eq!(
-            Sharing::of_with_policy(Install::Host, None, false, true, false, None),
+            Sharing::of_with_env(Install::Host, None, false, true, false, None, clean_env),
             Sharing::Off
         );
         // Explicit opt-in on personal headless host enables sharing.
         assert_eq!(
-            Sharing::of_with_policy(Install::Host, Some(true), false, true, false, None),
+            Sharing::of_with_env(
+                Install::Host,
+                Some(true),
+                false,
+                true,
+                false,
+                None,
+                clean_env
+            ),
             Sharing::On
+        );
+        // CI / DO_NOT_TRACK env always forces Off even when opted in.
+        assert_eq!(
+            Sharing::of_with_env(Install::Host, Some(true), false, true, false, None, |k| (k
+                == "CI")
+                .then(|| "true".into()),),
+            Sharing::Off
         );
         // OrgShed defaults Off even with explicit local opt-in unless org policy allows outbound.
         assert_eq!(
-            Sharing::of_with_policy(Install::Host, Some(true), true, true, true, None),
+            Sharing::of_with_env(Install::Host, Some(true), true, true, true, None, clean_env),
             Sharing::Off
         );
         assert_eq!(
-            Sharing::of_with_policy(Install::Host, Some(true), true, true, true, Some(false)),
+            Sharing::of_with_env(
+                Install::Host,
+                Some(true),
+                true,
+                true,
+                true,
+                Some(false),
+                clean_env
+            ),
             Sharing::Off
         );
         assert_eq!(
-            Sharing::of_with_policy(Install::Host, Some(true), true, true, true, Some(true)),
+            Sharing::of_with_env(
+                Install::Host,
+                Some(true),
+                true,
+                true,
+                true,
+                Some(true),
+                clean_env
+            ),
             Sharing::On
         );
         // Personal desktop app preserves Unasked -> On/Off onboarding opt-in semantics.
         assert_eq!(
-            Sharing::of_with_policy(Install::App, None, false, false, false, None),
+            Sharing::of_with_env(Install::App, None, false, false, false, None, clean_env),
             Sharing::Unasked
         );
         assert_eq!(
-            Sharing::of_with_policy(Install::App, None, true, false, false, None),
+            Sharing::of_with_env(Install::App, None, true, false, false, None, clean_env),
             Sharing::On
         );
         assert_eq!(
-            Sharing::of_with_policy(Install::App, Some(false), true, false, false, None),
+            Sharing::of_with_env(
+                Install::App,
+                Some(false),
+                true,
+                false,
+                false,
+                None,
+                clean_env
+            ),
             Sharing::Off
         );
         // Org policy fail-closed overrides personal desktop opt-in.
         assert_eq!(
-            Sharing::of_with_policy(Install::App, Some(true), true, true, false, Some(false)),
+            Sharing::of_with_env(
+                Install::App,
+                Some(true),
+                true,
+                true,
+                false,
+                Some(false),
+                clean_env
+            ),
             Sharing::Off
         );
     }
 
     #[test]
     fn saved_defaults_off_for_headless_and_org_shed_directories() {
+        let clean_env = |_: &str| None;
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("core.sock");
         std::fs::write(remote_file(&socket), br#"{"owner":"user-1"}"#).unwrap();
 
         // Headless host with no preferences.json defaults Off.
         assert_eq!(
-            Sharing::saved(Install::Host, dir.path(), Some(&socket)),
+            Sharing::saved_with_env(Install::Host, dir.path(), Some(&socket), clean_env),
             Sharing::Off
         );
         // Desktop app with no preferences.json is Unasked (preserves onboarding flow).
         assert_eq!(
-            Sharing::saved(Install::App, dir.path(), Some(&socket)),
+            Sharing::saved_with_env(Install::App, dir.path(), Some(&socket), clean_env),
             Sharing::Unasked
         );
         // Org shed (shed.json present) always fails closed to Off on disk.
@@ -400,11 +483,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            Sharing::saved(Install::App, dir.path(), Some(&socket)),
+            Sharing::saved_with_env(Install::App, dir.path(), Some(&socket), clean_env),
             Sharing::Off
         );
         assert_eq!(
-            Sharing::saved(Install::Host, dir.path(), Some(&socket)),
+            Sharing::saved_with_env(Install::Host, dir.path(), Some(&socket), clean_env),
             Sharing::Off
         );
     }
