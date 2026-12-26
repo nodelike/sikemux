@@ -59,6 +59,12 @@ export function PeoplePage({
   const say = useToast();
   const [dialog, setDialog] = useState<"invite" | "group">();
   const [made, setMade] = useState<OrgInviteCreated>();
+  /** Links made since the page opened, which the server never gives again. */
+  const [links, setLinks] = useState<Record<string, string>>({});
+  const keepLink = (created: OrgInviteCreated) => {
+    setMade(created);
+    setLinks((last) => ({ ...last, [created.invite.id]: created.link }));
+  };
   const manager = runs(org);
   const loaded = useLoad(async () => {
     const routes = await client("see your org");
@@ -69,7 +75,16 @@ export function PeoplePage({
     ]);
     return { members, invites, teams };
   }, `${version}:${org.role}`);
-  const { members, invites, teams } = loaded.data ?? {};
+  /** A group just made, standing in until the list that has it loads. */
+  const [started, setStarted] = useState<{
+    group: OrgTeam;
+    over: NonNullable<typeof loaded.data>;
+  }>();
+  const { members, invites } = loaded.data ?? {};
+  const teams =
+    started && started.over === loaded.data
+      ? [...started.over.teams, started.group]
+      : loaded.data?.teams;
   const open = changeable(org, team);
   const editable = manager && open;
   const free = freeSeats(org);
@@ -252,6 +267,7 @@ export function PeoplePage({
           groups={teams}
           follow={follow}
           onInvite={editable && free > 0 ? invite : undefined}
+          asks={manager ? undefined : (boss ?? "an owner")}
         />
       ) : tab === invitesAt ? (
         <>
@@ -266,10 +282,11 @@ export function PeoplePage({
             invites={invites}
             open={editable}
             fresh={made?.invite.id}
+            links={links}
             onInvite={invite}
             onChanged={changed}
             onSent={(sent) => {
-              setMade(sent);
+              keepLink(sent);
               setDialog("invite");
               loaded.again();
             }}
@@ -291,7 +308,7 @@ export function PeoplePage({
           org={org}
           made={made}
           onMade={(created) => {
-            setMade(created);
+            keepLink(created);
             loaded.again();
             void reload();
           }}
@@ -303,6 +320,7 @@ export function PeoplePage({
           org={org}
           onSaved={(created) => {
             setDialog(undefined);
+            if (loaded.data) setStarted({ group: created, over: loaded.data });
             changed(`Created ${created.name}`);
             go(orgPath(org.id, "people", "groups", created.id));
           }}
@@ -336,6 +354,7 @@ function MemberTable({
   groups,
   follow,
   onInvite,
+  asks,
 }: {
   org: OrgPart["org"];
   /** Unset while loading. */
@@ -344,6 +363,8 @@ function MemberTable({
   follow: OrgPart["follow"];
   /** Offered while you are alone here and there is a seat free. */
   onInvite?: () => void;
+  /** Who someone that can't invite people asks to. */
+  asks?: string;
 }) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
@@ -453,10 +474,21 @@ function MemberTable({
         </DataTable>
       )}
       {members?.length === 1 && onInvite ? (
-        <p className="fine">
-          It's only you here. {freeSeats(org)} of {org.seats.limit} seats are
-          free.
-        </p>
+        <Card>
+          <EmptyState
+            title="It's only you here"
+            actions={
+              <Btn small onClick={onInvite}>
+                <IconPlus size={14} />
+                Invite people
+              </Btn>
+            }
+          >
+            {freeSeats(org)} of {org.seats.limit} seats are free.
+          </EmptyState>
+        </Card>
+      ) : members && asks ? (
+        <p className="fine">To bring someone in, ask {asks} for an invite.</p>
       ) : null}
     </>
   );

@@ -140,8 +140,8 @@ export function GroupTable({
                 ) : undefined
               }
             >
-              A group is a named list of people, so agents and policies can
-              point at all of them at once.
+              A group is a named list of people, so agents can point at all of
+              them at once.
             </EmptyState>
           )}
         </DataTable>

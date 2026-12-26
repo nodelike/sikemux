@@ -12,7 +12,7 @@ import { useCallback, useEffect, useEffectEvent, useState } from "react";
 import { problemText } from "./api.ts";
 import { useClient } from "./client.ts";
 import { loadLogos } from "./logos.ts";
-import { seesExtraPage } from "./extensions.tsx";
+import type { OrgAccess } from "./extensions.tsx";
 
 const LAST_KEY = "sikemux.org";
 
@@ -45,9 +45,14 @@ export function manages(actor: OrgRole, role: OrgRole): boolean {
 }
 
 /** Whether the org's page is one the API answers someone with this role. `billed` is whether billing answers them at all. */
-export function seesPage(org: Org, page: string, billed: boolean): boolean {
-  const extra = seesExtraPage(org, page);
-  if (extra !== undefined) return extra;
+export function seesPage(
+  org: Org,
+  page: string,
+  billed: boolean,
+  access: OrgAccess,
+): boolean {
+  const extra = access.sees(page);
+  if (extra !== undefined) return extra === true;
   if (["people", "policy", "settings"].includes(page)) return true;
   return page === "billing" ? billed && org.role === "owner" : runs(org);
 }

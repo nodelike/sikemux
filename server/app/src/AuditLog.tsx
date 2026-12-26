@@ -51,7 +51,7 @@ export function AuditLogPage({ org }: { org: Org }) {
     org.role,
   );
   const page = (children: ReactNode) => (
-    <Page title="Audit log" sub={`Changes people made in ${org.name}.`}>
+    <Page title="Audit log" sub={`Changes in ${org.name}, newest first.`}>
       {children}
     </Page>
   );
@@ -156,7 +156,7 @@ export function AuditLogPage({ org }: { org: Org }) {
                 end={
                   <time className="dim" dateTime={entry.at}>
                     {new Date(entry.at).toLocaleTimeString(undefined, {
-                      hour: "2-digit",
+                      hour: "numeric",
                       minute: "2-digit",
                     })}
                   </time>
@@ -168,7 +168,14 @@ export function AuditLogPage({ org }: { org: Org }) {
       ))}
       {rows.length === 0 ? (
         <Card>
-          <EmptyState title="Nothing matches">
+          <EmptyState
+            title="Nothing matches"
+            actions={
+              <Btn small onClick={() => setQuery("")}>
+                Clear search
+              </Btn>
+            }
+          >
             {next
               ? "Try a shorter word, or load older entries."
               : "Try a shorter word."}
@@ -238,6 +245,8 @@ function Glyph({ action }: { action: OrgAuditEntry["action"] }) {
 
 type Part = string | { b: string };
 
+const article = (word: string) => (/^[aeiou]/i.test(word) ? "an" : "a");
+
 const strong = (value: string): Part => ({ b: value });
 
 function renderParts(parts: Part[]): { nodes: ReactNode; text: string } {
@@ -306,7 +315,10 @@ function auditLine(
             ...(entry.from ? [", was ", role(entry.from)] : []),
           ]);
     case "invite_created":
-      return renderParts(["invited a ", strong(role(entry.role))]);
+      return renderParts([
+        entry.role ? `invited ${article(role(entry.role))} ` : "invited ",
+        strong(role(entry.role)),
+      ]);
     case "invite_revoked":
       return renderParts(["revoked an invite"]);
     case "seats_changed":

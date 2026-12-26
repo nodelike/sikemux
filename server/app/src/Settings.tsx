@@ -42,6 +42,7 @@ import {
   useToast,
   type Follow,
 } from "./kit/index.ts";
+import { formatDay } from "./shared/lib/format";
 
 const NAME_LENGTH = 64;
 const LOGO_BYTES = 1_000_000;
@@ -88,7 +89,11 @@ export function SettingsPage({
         reload={reload}
       />
       {runs(org) ? <Domains org={org} open={changeable(org, team)} /> : null}
-      <Slots at="settingsEnd" {...part} />
+      <Slots
+        at="settingsEnd"
+        {...part}
+        editable={runs(org) && changeable(org, team)}
+      />
       <DangerZone org={org} follow={follow} onLeft={onLeft} />
     </Page>
   );
@@ -161,7 +166,11 @@ function Identity({
     : {};
 
   return (
-    <Section label="Org" className={over ? "dropping" : undefined} {...drop}>
+    <Section
+      label="General"
+      className={over ? "dropping" : undefined}
+      {...drop}
+    >
       <Rows>
         <Row
           name={over ? "Drop it to use it" : "Logo"}
@@ -382,6 +391,9 @@ function DomainRow({
   const [missing, setMissing] = useState(false);
   const [removing, setRemoving] = useState(false);
   const verified = domain.verifiedAt !== null;
+  const since = domain.verifiedAt
+    ? ` Verified ${formatDay(domain.verifiedAt, "short")}.`
+    : "";
 
   const setJoining = (joining: OrgDomainJoining) => {
     if (joining === domain.joining) return;
@@ -432,8 +444,8 @@ function DomainRow({
       detail={
         verified
           ? domain.joining === "open"
-            ? `Anyone with a ${domain.domain} address joins on a free seat, as a member.`
-            : `People with a ${domain.domain} address are asked when they sign in, and join as a member.`
+            ? `Anyone with a ${domain.domain} address joins on a free seat, as a member.${since}`
+            : `People with a ${domain.domain} address are asked when they sign in, and join as a member.${since}`
           : "Nobody can join through it yet."
       }
       end={
@@ -505,7 +517,10 @@ function DomainRow({
         <RemoveDomain
           org={org}
           domain={domain}
-          onRemoved={onChanged}
+          onRemoved={(text) => {
+            setRemoving(false);
+            onChanged(text);
+          }}
           onCancel={() => setRemoving(false)}
         />
       ) : null}

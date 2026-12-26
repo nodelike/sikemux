@@ -42,7 +42,7 @@ function ForgeTile({ host }: { host: string }) {
   );
 }
 
-const slugOf = (rule: OrgRepoRule) =>
+export const slugOf = (rule: OrgRepoRule) =>
   [rule.host, rule.owner, rule.repo].filter(Boolean).join("/");
 
 /** What waits for an owner or admin, or what a member asked for. */
@@ -93,7 +93,7 @@ export function RepoApprovals({
   );
 }
 
-function RequestRow({
+export function RequestRow({
   org,
   request,
   manager,
@@ -170,12 +170,16 @@ function RequestRow({
 export function RepoSources({
   org,
   rules,
+  manager,
   editable,
   onChanged,
 }: {
   org: Org;
   /** Unset while loading. */
   rules?: OrgRepoRule[];
+  /** Whether they are an owner or admin, who can remove one even while the org is frozen. */
+  manager: boolean;
+  /** Whether one can be added now. */
   editable: boolean;
   onChanged: (text: string) => void;
 }) {
@@ -196,7 +200,7 @@ export function RepoSources({
       }
       foot={
         rules?.length
-          ? "Repositories from these connect right away. Any others wait for an admin."
+          ? "Repositories from these connect right away. Any others wait for an admin. Source code and local paths never leave anyone's hosts."
           : undefined
       }
     >
@@ -229,7 +233,7 @@ export function RepoSources({
               name={slugOf(rule)}
               detail={`${rule.kind === "git_org" ? "Every repository in this org" : "Only this repository"}. Added ${formatDay(rule.createdAt, "short")}.`}
               end={
-                editable ? (
+                manager ? (
                   <button
                     type="button"
                     className="icon-btn"
@@ -270,7 +274,7 @@ export function RepoSources({
   );
 }
 
-function AddSource({
+export function AddSource({
   org,
   onAdded,
   onClose,
@@ -334,7 +338,7 @@ function AddSource({
   );
 }
 
-function RemoveSource({
+export function RemoveSource({
   org,
   rule,
   last,

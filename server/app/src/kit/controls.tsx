@@ -132,7 +132,9 @@ export function moveRadio(event: KeyboardEvent<HTMLElement>) {
   if (!step) return;
   event.preventDefault();
   const all = [
-    ...event.currentTarget.querySelectorAll<HTMLElement>("[role=radio]"),
+    ...event.currentTarget.querySelectorAll<HTMLElement>(
+      "[role=radio]:not(:disabled, [aria-disabled=true])",
+    ),
   ];
   const next =
     all[
@@ -164,10 +166,12 @@ export function Segmented<Value extends string>({
           key={option.value}
           type="button"
           role="radio"
-          disabled={disabled}
+          aria-disabled={disabled || undefined}
           aria-checked={option.value === value}
           tabIndex={option.value === value ? 0 : -1}
-          onClick={() => onChange(option.value)}
+          onClick={() => {
+            if (!disabled && option.value !== value) onChange(option.value);
+          }}
         >
           {option.name}
         </button>
@@ -196,10 +200,12 @@ export function Choices<Value extends string>({
           key={option.value}
           type="button"
           role="radio"
-          disabled={disabled}
+          aria-disabled={disabled || undefined}
           aria-checked={option.value === value}
           tabIndex={option.value === value ? 0 : -1}
-          onClick={() => onChange(option.value)}
+          onClick={() => {
+            if (!disabled && option.value !== value) onChange(option.value);
+          }}
         >
           <b>{option.name}</b>
           {option.detail ? <small>{option.detail}</small> : null}

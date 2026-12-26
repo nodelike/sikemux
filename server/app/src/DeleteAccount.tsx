@@ -42,10 +42,10 @@ function count(n: number, one: string, many: string): string {
 }
 
 /** The orgs that have no other owner, and whether anyone else is in them. */
-function useOwnedAlone(orgs: Org[]): { org: Org; shared: boolean }[] {
+function useOwnedAlone(orgs: Org[]) {
   const client = useClient();
   const owned = orgs.filter((org) => org.role === "owner");
-  const { data } = useLoad(
+  return useLoad(
     async () => {
       const api = await client("see who else is in your orgs");
       const read = await Promise.all(
@@ -63,7 +63,6 @@ function useOwnedAlone(orgs: Org[]): { org: Org; shared: boolean }[] {
     },
     owned.map((org) => org.id).join(" "),
   );
-  return data ?? [];
 }
 
 /** Signed in: what deleting takes with it, and the one button that does it. */
@@ -95,13 +94,15 @@ export function DeleteAccount({
     return orReverify(() => api(token).deleteAccount());
   });
 
-  const owned = useOwnedAlone(orgs);
+  const alone = useOwnedAlone(orgs);
+  const owned = alone.data ?? [];
   const handOver = owned.filter((each) => each.shared);
   const goes = owned.filter((each) => !each.shared);
 
   const submit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!confirmsDeletion(typed) || busy || handOver.length > 0) return;
+    if (!confirmsDeletion(typed) || busy || !alone.data || handOver.length > 0)
+      return;
     setBusy(true);
     setProblem(undefined);
     try {
@@ -214,10 +215,18 @@ export function DeleteAccount({
           disabled={busy}
         />
         <Problem>{problem}</Problem>
+        {alone.problem ? (
+          <Problem>
+            {alone.problem} We have to check who else owns your orgs first.{" "}
+            <Txt onClick={alone.again}>Try again</Txt>
+          </Problem>
+        ) : null}
         <Btn
           bad
           type="submit"
-          disabled={!confirmsDeletion(typed) || handOver.length > 0}
+          disabled={
+            !confirmsDeletion(typed) || !alone.data || handOver.length > 0
+          }
           busy={busy}
         >
           Delete account

@@ -34,7 +34,7 @@ import {
 } from "./kit/index.ts";
 import { APPS, HOST, HOSTS } from "./navigation.ts";
 import { ShedNotHost } from "./pages.ts";
-import { formatAgo } from "./shared/lib/format";
+import { formatAgo, formatDay } from "./shared/lib/format";
 import { platformName } from "./shared/remote/access";
 
 export type Load =
@@ -138,7 +138,7 @@ const APP_COLS: Column[] = [
 ];
 
 const seen = (device: Device) =>
-  device.lastSeenAt ? formatAgo(device.lastSeenAt) : "Not yet";
+  device.lastSeenAt ? formatAgo(device.lastSeenAt) : "Never";
 
 function DeviceGlyph({ device }: { device: Device }) {
   const Glyph =
@@ -276,6 +276,7 @@ export function DevicesPage({
                     <Who
                       lead={<DeviceGlyph device={device} />}
                       name={device.name}
+                      detail={`Added ${formatDay(device.createdAt, "short")}`}
                       phone={
                         onHosts ? (
                           <>
@@ -295,7 +296,9 @@ export function DevicesPage({
                         <span className="cap-first">{device.channel}</span>
                       </Td>
                       <Td from="mid">
-                        <span className="mono">{shortKey(device.key)}</span>
+                        <span className="mono" title={device.key}>
+                          {shortKey(device.key)}
+                        </span>
                       </Td>
                     </>
                   ) : null}
@@ -349,8 +352,8 @@ export function DevicesPage({
                   code here.
                 </EmptyState>
               ) : (
-                <EmptyState title="No phones yet">
-                  Sign in to Sikemux on yours.
+                <EmptyState title="No apps yet">
+                  Sign in to Sikemux on your phone, and it shows here.
                 </EmptyState>
               )}
             </DataTable>

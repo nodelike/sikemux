@@ -6,6 +6,7 @@ import type {
 } from "@sikemux/protocol";
 import {
   IconClose,
+  IconCopy,
   IconLink,
   IconMail,
   IconPlus,
@@ -39,6 +40,7 @@ import {
   Tile,
   Tr,
   useAction,
+  useToast,
   Who,
   type Column,
 } from "./kit/index.ts";
@@ -64,6 +66,7 @@ export function InviteTable({
   org,
   invites,
   fresh,
+  links,
   open,
   onInvite,
   onChanged,
@@ -74,6 +77,8 @@ export function InviteTable({
   invites?: OrgInvite[];
   /** The invite just made, lit for a moment. */
   fresh?: string;
+  /** The links this page made, by invite. */
+  links: Record<string, string>;
   /** Whether the org takes new people. */
   open: boolean;
   onInvite: () => void;
@@ -105,6 +110,7 @@ export function InviteTable({
               invite={invite}
               open={open}
               fresh={invite.id === fresh}
+              link={links[invite.id]}
               onChanged={onChanged}
               onSent={onSent}
               onProblem={setProblem}
@@ -135,6 +141,7 @@ function InviteRow({
   invite,
   open,
   fresh,
+  link,
   onChanged,
   onSent,
   onProblem,
@@ -143,16 +150,25 @@ function InviteRow({
   invite: OrgInvite;
   open: boolean;
   fresh: boolean;
+  link?: string;
   onChanged: (text: string) => void;
   onSent: (sent: OrgInviteCreated) => void;
   onProblem: (text?: string) => void;
 }) {
   const client = useClient();
   const action = useAction();
+  const say = useToast();
   const [revoking, setRevoking] = useState(false);
   const label = invite.email ? maskEmail(invite.email) : "Invite link";
   const sent = invite.sentAt ?? invite.createdAt;
 
+  const copy = (text: string) => {
+    onProblem(undefined);
+    navigator.clipboard.writeText(text).then(
+      () => say("Link copied"),
+      () => onProblem("Couldn't copy the link. Allow copying and try again."),
+    );
+  };
   const resend = () => {
     onProblem(undefined);
     void action.run(
@@ -196,6 +212,17 @@ function InviteRow({
             label={`More for ${label}`}
             disabled={action.busy}
             options={[
+              ...(link
+                ? [
+                    {
+                      key: "copy",
+                      name: "Copy link",
+                      detail: "Until you leave this page",
+                      icon: <IconCopy size={15} />,
+                      choose: () => copy(link),
+                    },
+                  ]
+                : []),
               ...(invite.email && open
                 ? [
                     {
@@ -239,6 +266,7 @@ function InviteRow({
                   await (
                     await client("revoke an invite")
                   ).revokeOrgInvite(org.id, invite.id);
+                  setRevoking(false);
                   onChanged("Invite revoked. Its seat is free.");
                 },
                 (error) => `${problemText(error)} The invite still works.`,
@@ -311,7 +339,8 @@ export function InviteDialog({
         </p>
         <CopyBox lines={[{ text: made.link, copy: "Copy the invite link" }]} />
         <p className="hint">
-          Copy it now: it isn't shown again. It works once, until {until}.
+          Copy it before you leave this page, which is the last that shows it.
+          It works once, until {until}.
         </p>
       </Modal>
     );

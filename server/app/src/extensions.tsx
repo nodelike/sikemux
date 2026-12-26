@@ -1,4 +1,4 @@
-import type { Org, OrgRole, TeamAccess } from "@sikemux/protocol";
+import type { AccountEvent, Org, OrgRole, TeamAccess } from "@sikemux/protocol";
 import type { ComponentType, ReactNode } from "react";
 
 import type { Follow } from "./kit/index.ts";
@@ -11,6 +11,12 @@ export type OrgPart = {
   under: string[];
   follow: Follow;
   go: (to: string, options?: { replace?: boolean }) => void;
+};
+
+/** What a section added to a core page is told as well. */
+export type SlotPart = OrgPart & {
+  /** Whether the person may change what the page holds. */
+  editable: boolean;
 };
 
 export type ExtraPage = {
@@ -32,10 +38,23 @@ export type ExtraPage = {
 /** Org pages, each at `/orgs/:id/:page`. */
 export const extraPages: ExtraPage[] = [];
 
-/** Whether someone sees an org page. `undefined` leaves it to `seesPage`. */
-export function seesExtraPage(_org: Org, _page: string): boolean | undefined {
-  return undefined;
+/** What this edition says about one org's pages. */
+export type OrgAccess = {
+  /** Whether the person sees a page; `pending` until that is known, `undefined` to leave it to `seesPage`. */
+  sees: (page: string) => boolean | "pending" | undefined;
+  /** The number beside a page's name. */
+  count: (page: string) => number | undefined;
+};
+
+const PLAIN: OrgAccess = { sees: () => undefined, count: () => undefined };
+
+/** Read once around the console, so an edition can ask its API and draw again. */
+export function useOrgAccess(_org: Org | undefined): OrgAccess {
+  return PLAIN;
 }
+
+/** Hears what the API sent, or nothing after a gap that may have hidden some. */
+export function heard(_events?: readonly AccountEvent[]): void {}
 
 /** The roles this edition gives people, most able first, and what each is for. */
 export const roles: { role: OrgRole; detail: string }[] = [
@@ -44,19 +63,24 @@ export const roles: { role: OrgRole; detail: string }[] = [
   { role: "user", detail: "Works in the org" },
 ];
 
-type Slot = ComponentType<OrgPart>;
+type Slot = ComponentType<SlotPart>;
 
 /** Sections inside a core page, drawn in order. */
 export const slots: {
   policyTop: Slot[];
   policyEnd: Slot[];
   settingsEnd: Slot[];
+  /** Drawn in place of the repository approvals and sources on Policies. */
+  policyRepos?: Slot;
 } = {
   policyTop: [],
   policyEnd: [],
   settingsEnd: [],
 };
 
-export function Slots({ at, ...part }: OrgPart & { at: keyof typeof slots }) {
+export function Slots({
+  at,
+  ...part
+}: SlotPart & { at: "policyTop" | "policyEnd" | "settingsEnd" }) {
   return slots[at].map((Part, index) => <Part key={index} {...part} />);
 }

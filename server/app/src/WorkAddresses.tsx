@@ -135,7 +135,10 @@ export function WorkAddressesCard({ team }: { team: TeamAccess }) {
       >
         {addresses.length === 0 ? (
           <Card>
-            <EmptyState title="None yet" actions={open ? verify : undefined}>
+            <EmptyState
+              title="No work addresses yet"
+              actions={open ? verify : undefined}
+            >
               Verify a work Google account to join orgs at your work domain.
             </EmptyState>
           </Card>

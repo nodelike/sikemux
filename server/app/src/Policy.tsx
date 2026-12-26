@@ -4,7 +4,7 @@ import { useState } from "react";
 
 import { problemText } from "./api.ts";
 import { useClient } from "./client.ts";
-import { Slots, type OrgPart } from "./extensions.tsx";
+import { slots, Slots, type OrgPart, type SlotPart } from "./extensions.tsx";
 import { OrgNotice } from "./OrgNotice.tsx";
 import { changeable, RULE_WORDS, runs, useLoad } from "./orgs.ts";
 import { RepoApprovals, RepoSources } from "./Repos.tsx";
@@ -33,9 +33,29 @@ const RULES = (["every_member", "admins_approve"] as const).map((value) => ({
 
 export function PolicyPage(part: OrgPart) {
   const { org, team, follow } = part;
+  const editable = runs(org) && changeable(org, team);
+  const Repos = slots.policyRepos ?? OrgRepos;
+  return (
+    <Page
+      title="Policies & approvals"
+      sub={
+        runs(org)
+          ? `What agents may do across ${org.name}, and what is waiting for you.`
+          : `What agents may do across ${org.name}. Owners and admins can change this.`
+      }
+      notice={<OrgNotice org={org} team={team} follow={follow} />}
+    >
+      <Slots at="policyTop" {...part} editable={editable} />
+      <Repos {...part} editable={editable} />
+      <Teammates {...part} editable={editable} />
+      <Slots at="policyEnd" {...part} editable={editable} />
+    </Page>
+  );
+}
+
+function OrgRepos({ org, editable }: SlotPart) {
   const client = useClient();
   const say = useToast();
-  const editable = runs(org) && changeable(org, team);
   const repos = useLoad(async () => {
     const api = await client("see the org's repositories");
     const [sources, waiting] = await Promise.all([
@@ -48,43 +68,31 @@ export function PolicyPage(part: OrgPart) {
     say(text);
     repos.again();
   };
+  if (repos.problem)
+    return (
+      <Section label="Approved repository sources">
+        <NotLoaded what="Repositories" again={repos.again}>
+          {repos.problem}
+        </NotLoaded>
+      </Section>
+    );
   return (
-    <Page
-      title="Policies & approvals"
-      sub={
-        runs(org)
-          ? `What agents may do across ${org.name}, and what is waiting for you.`
-          : `What agents may do across ${org.name}. Owners and admins can change this.`
-      }
-      notice={<OrgNotice org={org} team={team} follow={follow} />}
-    >
-      <Slots at="policyTop" {...part} />
-      {repos.problem ? (
-        <Section label="Approved repository sources">
-          <NotLoaded what="Repositories" again={repos.again}>
-            {repos.problem}
-          </NotLoaded>
-        </Section>
-      ) : (
-        <>
-          <RepoApprovals
-            org={org}
-            requests={repos.data?.requests}
-            manager={runs(org)}
-            open={editable}
-            onChanged={changed}
-          />
-          <RepoSources
-            org={org}
-            rules={repos.data?.rules}
-            editable={editable}
-            onChanged={changed}
-          />
-        </>
-      )}
-      <Teammates {...part} editable={editable} />
-      <Slots at="policyEnd" {...part} />
-    </Page>
+    <>
+      <RepoApprovals
+        org={org}
+        requests={repos.data?.requests}
+        manager={runs(org)}
+        open={editable}
+        onChanged={changed}
+      />
+      <RepoSources
+        org={org}
+        rules={repos.data?.rules}
+        manager={runs(org)}
+        editable={editable}
+        onChanged={changed}
+      />
+    </>
   );
 }
 
@@ -114,7 +122,7 @@ function NotLoaded({
   );
 }
 
-function Teammates({ org, editable }: OrgPart & { editable: boolean }) {
+function Teammates({ org, editable }: SlotPart) {
   const client = useClient();
   const say = useToast();
   const action = useAction();
@@ -234,12 +242,10 @@ function Teammates({ org, editable }: OrgPart & { editable: boolean }) {
           detail={
             shown.asking
               ? `Questions each person's agents can ask, from ${DAILY_QUESTIONS.min} to ${DAILY_QUESTIONS.max}.`
-              : "Not used while agents can't ask each other."
+              : "Counts once agents can ask teammates' agents."
           }
           end={
-            !shown.asking ? (
-              "Off"
-            ) : editable ? (
+            editable ? (
               <span className="number">
                 <input
                   className="field"
