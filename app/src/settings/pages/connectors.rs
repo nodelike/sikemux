@@ -24,7 +24,7 @@ use crate::settings::index::{section, Entry};
 use crate::settings::rows;
 use crate::theme::{
     self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS,
-    TEXT_3XS, TEXT_SM, TEXT_XS,
+    TEXT_SM, TEXT_XS,
 };
 use crate::toast;
 use crate::ui::{self, sign_in, Clicks, MenuRow, Tone};
@@ -529,46 +529,14 @@ fn picture_tile(picture: impl IntoElement, cx: &App) -> Div {
         .child(picture)
 }
 
-fn chip(text: SharedString, mono: bool, warn: bool, cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    div()
-        .max_w(px(200.))
-        .truncate()
-        .px(SPACE_1H)
-        .py(px(1.))
-        .rounded(theme::radius_1())
-        .border(crate::theme::border())
-        .border_color(if warn { t.warn.opacity(0.35) } else { t.border })
-        .bg(if warn {
-            t.warn.opacity(0.08)
-        } else {
-            t.surface_raised
-        })
-        .when(mono, |chip| chip.font_family(theme::mono_font()))
-        .text_size(theme::ui_text(TEXT_2XS))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(if warn { t.warn } else { t.text_secondary })
-        .child(text)
-}
-
-fn local_pill(plugin_id: &str, cx: &App) -> AnyElement {
-    let t = Tokens::get(cx);
+fn local_tag(plugin_id: &str) -> impl IntoElement {
     div()
         .id(SharedString::from(format!(
-            "connector-local-pill-{plugin_id}"
+            "connector-local-tag-{plugin_id}"
         )))
         .flex_none()
-        .px(px(5.))
-        .py(px(1.))
-        .rounded(theme::radius_1())
-        .border(crate::theme::border())
-        .border_color(t.border)
-        .text_size(theme::ui_text(TEXT_3XS))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(t.text_tertiary)
         .tooltip(ui::tooltip(t!("Kept on this host only")))
-        .child(t!("THIS HOST"))
-        .into_any_element()
+        .child(ui::Tag::new(t!("This host")))
 }
 
 fn toolbar(plugins: &[&Listed], fields: &Fields, this: &Entity<Workbench>, cx: &App) -> AnyElement {
@@ -818,21 +786,27 @@ fn connected_row(
         .map(|problem| rows::about_line(problem.into(), t.danger));
 
     let scope_chip = if locked {
-        Some(chip(t!("Locked on this host").into(), false, true, cx).into_any_element())
+        Some(
+            ui::Tag::new(t!("Locked on this host"))
+                .ink(Tokens::get(cx).warn)
+                .into_any_element(),
+        )
     } else if drift_count > 0 {
         Some(
-            chip(
-                t!("{count} schema changed", count = drift_count).into(),
-                false,
-                true,
-                cx,
-            )
-            .into_any_element(),
+            ui::Tag::new(t!("{count} schema changed", count = drift_count))
+                .ink(Tokens::get(cx).warn)
+                .into_any_element(),
         )
     } else if !plugin.enabled {
-        Some(chip(t!("Off for agents").into(), false, false, cx).into_any_element())
+        Some(ui::Tag::new(t!("Off for agents")).into_any_element())
     } else {
-        scope(plugin, fields).map(|text| chip(text, plugin.id == AWS, false, cx).into_any_element())
+        scope(plugin, fields).map(|text| {
+            let tag = ui::Tag::new(text);
+            match plugin.id == AWS {
+                true => tag.mono().into_any_element(),
+                false => tag.into_any_element(),
+            }
+        })
     };
 
     let configure_btn = {
@@ -975,7 +949,7 @@ fn connected_row(
         .items_center()
         .gap(SPACE_1H)
         .children(scope_chip)
-        .when(kept_local && !locked, |row| row.child(local_pill(&id, cx)))
+        .when(kept_local && !locked, |row| row.child(local_tag(&id)))
         .child(configure_btn)
         .child(more_menu);
 
@@ -1050,7 +1024,7 @@ fn tailscale_row(tailscale: &TailscaleView, cx: &App) -> AnyElement {
         .flex()
         .items_center()
         .gap(SPACE_2)
-        .children((tailscale.tailnet.clone()).map(|tailnet| chip(tailnet.into(), true, false, cx)))
+        .children((tailscale.tailnet.clone()).map(|tailnet| ui::Tag::new(tailnet).mono()))
         .child(
             div()
                 .text_size(theme::ui_text(TEXT_XS))
@@ -1907,12 +1881,9 @@ fn aws_settings(fields: &Fields, this: &Entity<Workbench>, cx: &App) -> Vec<AnyE
         return Vec::new();
     };
     if aws.profiles.is_empty() {
-        return vec![setting(
-            t!("No profiles yet"),
-            Some(t!("Add one to ~/.aws/config, then open this page again.").into()),
-            div(),
-            cx,
-        )];
+        return vec![ui::EmptyState::new(Icon::User, t!("No profiles yet"))
+            .why(t!("Add one to ~/.aws/config, then open this page again."))
+            .into_any_element()];
     }
     let picks = |automatic: Option<&str>| {
         automatic

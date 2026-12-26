@@ -964,7 +964,7 @@ fn top_strip(
                 .map_or_else(|| project.name.clone(), |naming| naming.typed(cx).into())
         })
         .unwrap_or_else(|| crate::ui::path::file_name(Path::new(folder)));
-    let access = project.and_then(|project| crate::org_projects::access_tag(project, cx));
+    let access = project.and_then(crate::org_projects::access_tag);
     let branch_pill = project
         .filter(|project| project.has_local_repos())
         .and_then(|p| p.git.as_ref())

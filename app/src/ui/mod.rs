@@ -23,6 +23,7 @@ pub mod clock;
 mod controls;
 pub(crate) mod dialog;
 mod dock;
+mod empty_state;
 mod file_card;
 pub mod find_bar;
 mod find_field;
@@ -45,6 +46,7 @@ pub mod sign_in;
 pub(crate) mod slice_state;
 pub(crate) mod state_mark;
 mod stepper;
+mod tag;
 pub mod time;
 pub mod welcome_dots;
 pub mod yolo;
@@ -54,6 +56,7 @@ pub use controls::{
 };
 pub use dialog::{Cheatsheet, Choice, Choices, Confirm, Prompt, Section};
 pub use dock::{shell as dock_shell, DockMenu, DockRow, DockScope};
+pub use empty_state::EmptyState;
 pub use file_card::{file_head, Opens};
 pub use find_bar::FindBar;
 pub use find_field::FindField;
@@ -74,6 +77,7 @@ pub use qr::qr_picture;
 pub use select::{select, select_across, Pick};
 pub use state_mark::{speaker_mark, status_mark, turn_mark, turn_time, twinkle};
 pub use stepper::stepper;
+pub use tag::Tag;
 
 use std::f32::consts::TAU;
 

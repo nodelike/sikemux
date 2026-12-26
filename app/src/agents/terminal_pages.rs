@@ -27,7 +27,7 @@ use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::process_share;
 use crate::reads::Read;
-use crate::theme::{radius_1, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, TEXT_2XS};
+use crate::theme::{Tokens, SPACE_1, SPACE_2, SPACE_2H, TEXT_2XS};
 use crate::ui::{self, IconButton, Row};
 use crate::workbench::actions;
 use crate::workbench::{Strip, Workbench};
@@ -477,7 +477,7 @@ fn chat_terminal_row(
             .group_hover(ui::MENU_ROW, |port| port.w_0().ml(-SPACE_2).opacity(0.))
             .child(ui::mono(format!(":{port}"), TEXT_2XS, cx).whitespace_nowrap())
     }))
-    .children(host.map(|host| host_chip(bench, &chat.place, host, cx)))
+    .children(host.map(|host| host_tag(bench, &chat.place, host, cx)))
     .children(handle.map(|handle| {
         ui::text(handle, TEXT_2XS, FontWeight::MEDIUM)
             .flex_none()
@@ -550,21 +550,10 @@ fn chat_terminal_row(
 }
 
 /// The other host a chat's terminal runs on.
-fn host_chip(bench: &Workbench, place: &Place, name: SharedString, cx: &App) -> AnyElement {
-    let t = Tokens::get(cx).clone();
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .h(px(18.))
-        .px(SPACE_1H)
-        .rounded(radius_1())
-        .bg(t.surface_hover)
-        .text_color(t.host)
-        .child(ui::icon(crate::hosts::host_icon(bench.host_kind_at(place)), 11.).text_color(t.host))
-        .child(ui::text(name, TEXT_2XS, FontWeight::MEDIUM))
-        .into_any_element()
+fn host_tag(bench: &Workbench, place: &Place, name: SharedString, cx: &App) -> ui::Tag {
+    ui::Tag::new(name)
+        .icon(crate::hosts::host_icon(bench.host_kind_at(place)))
+        .ink(Tokens::get(cx).host)
 }
 
 /// A terminal the person can let an agent read.

@@ -835,7 +835,7 @@ pub fn overlay(
             .justify_center()
             .items_start()
             .pt(viewport.height * list_picker::BACKDROP_TOP)
-            .bg(list_picker::backdrop_color(&t))
+            .bg(theme::scrim())
             .occlude()
             .on_mouse_down(MouseButton::Left, close)
             .child(

@@ -167,19 +167,7 @@ pub fn render(
                 .child("sikemux"),
         )
         .when(!release.is_empty(), |row| {
-            row.child(
-                div()
-                    .px(SPACE_1H)
-                    .py(px(1.))
-                    .rounded(theme::radius_1())
-                    .bg(t.surface_raised)
-                    .border(crate::theme::border())
-                    .border_color(t.border)
-                    .font_family(theme::mono_font())
-                    .text_size(theme::ui_text(TEXT_2XS))
-                    .text_color(t.text_secondary)
-                    .child(release),
-            )
+            row.child(ui::Tag::new(release).mono())
         });
     let about: SharedString = match state {
         Some(CliInstallState::NotInstalled) => {

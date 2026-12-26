@@ -4,7 +4,7 @@ use sikemux_view::calls::{CallLink, CallOption};
 
 use super::super::prose::{self, Prose};
 use super::super::*;
-use super::actions::{format_option_label, tiles};
+use super::actions::tiles;
 use super::opened::opened_by;
 use super::{kbd_chip, Page, HERO_PREVIEW_HEIGHT};
 use crate::ui::selectable;
@@ -456,31 +456,15 @@ fn why_strip_and_drawer(
     t: &Tokens,
     cx: &mut App,
 ) -> Option<gpui_kit::Div> {
-    let pick_detail = call
-        .pick
-        .as_ref()
-        .and_then(|pick| call.options.iter().find(|option| &option.id == pick))
-        .and_then(|option| option.detail.as_deref());
-    let option_details =
-        body_in_drawer && call.options.iter().any(|option| option.detail.is_some());
     let body_moved = body_in_drawer && prose.rendered.body.is_some();
-    let summary_text = pick_detail
-        .or(call.context.as_deref())
+    let summary_text = (call.context.as_deref())
         .or(call.against.as_deref())
         .or_else(|| call.evidence.first().map(|e| e.what.as_str()));
-    let has_drawer = summary_text.is_some()
-        || body_moved
-        || option_details
-        || !call.opened.is_empty()
-        || call.action.is_some();
+    let has_drawer =
+        summary_text.is_some() || body_moved || !call.opened.is_empty() || call.action.is_some();
     if !has_drawer {
         return None;
     }
-    let tag = if call.pick.is_some() {
-        t!("PICK")
-    } else {
-        t!("WHY")
-    };
     let preview_line = summary_text
         .map(|s| s.lines().next().unwrap_or(s).trim().to_owned())
         .unwrap_or_else(|| t!("See context and details").to_owned());
@@ -504,7 +488,7 @@ fn why_strip_and_drawer(
                 .text_size(theme::ui_text(12.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.live)
-                .child(tag),
+                .child(t!("WHY")),
         )
         .child(
             div()
@@ -541,23 +525,6 @@ fn why_strip_and_drawer(
                     cx,
                 ))
         });
-        let options = option_details.then(|| {
-            div().flex().flex_col().gap(px(4.)).children(
-                call.options.iter().enumerate().filter_map(|(ix, option)| {
-                    let detail = option.detail.as_deref()?;
-                    Some(
-                        div()
-                            .text_size(theme::ui_text(12.5))
-                            .line_height(relative(1.45))
-                            .text_color(t.text_tertiary)
-                            .child(selectable::plain(
-                                SharedString::from(format!("call-option-detail-{}-{ix}", call.id)),
-                                format!("{}: {detail}", format_option_label(ix, &option.label)),
-                            )),
-                    )
-                }),
-            )
-        });
         let context = prose.rendered.context.as_ref().map(|context| {
             prose::block(prose.pen.markdown(
                 SharedString::from(format!("call-page-context-{}", call.id)),
@@ -584,7 +551,6 @@ fn why_strip_and_drawer(
             .into_iter()
             .chain(context)
             .chain(against)
-            .chain(options)
             .chain(evidence)
             .collect();
         let reading = (!blocks.is_empty())

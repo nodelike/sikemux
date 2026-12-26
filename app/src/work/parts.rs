@@ -13,7 +13,7 @@ use sikemux_view::work::RunOutcome;
 use super::model::{Holder, Lifecycle, With, WorkItem, WorkState};
 use crate::agents::rows::AgentRow;
 use crate::icons::Icon;
-use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2};
+use crate::theme::{self, Tokens, SPACE_1, SPACE_2};
 use crate::ui;
 
 /// What every project's chief is called.
@@ -94,28 +94,14 @@ pub(super) fn state_mark(state: WorkState, size: f32, cx: &App) -> AnyElement {
     ui::icon(glyph, size).text_color(color).into_any_element()
 }
 
-/// A Work's live state as the memo's one pill.
-pub(super) fn state_pill(item: &WorkItem, cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    let color = state_color(item.state, t);
-    pill()
-        .bg(color.opacity(0.14))
-        .text_color(color)
-        .child(div().size(px(6.)).rounded_full().bg(color))
-        .child(state_label(item))
+/// A Work's live state as the memo's one tag.
+pub(super) fn state_pill(item: &WorkItem, cx: &App) -> ui::Tag {
+    ui::Tag::new(state_label(item)).ink(state_color(item.state, Tokens::get(cx)))
 }
 
 /// Said only when a yes changes something outside: Internal Work wears nothing.
-pub(super) fn trust_badge(production: bool, cx: &App) -> Option<Div> {
-    let t = Tokens::get(cx);
-    production.then(|| {
-        pill()
-            .border_1()
-            .border_color(t.line)
-            .text_color(t.text_secondary)
-            .child(ui::icon(Icon::ShieldBolt, 11.).text_color(t.warn))
-            .child(t!("Production"))
-    })
+pub(super) fn trust_badge(production: bool) -> Option<ui::Tag> {
+    production.then(|| ui::Tag::new(t!("Production")).icon(Icon::ShieldBolt))
 }
 
 pub(super) fn holder_words(holder: &Holder) -> String {
@@ -269,20 +255,6 @@ pub(super) fn facepile(people: &[Holder], size: f32, me: &Me, cx: &App) -> Optio
     )
 }
 
-pub(super) fn pill() -> Div {
-    div()
-        .flex_none()
-        .h(px(20.))
-        .px(SPACE_2)
-        .flex()
-        .items_center()
-        .gap(SPACE_1H)
-        .rounded_full()
-        .text_size(theme::ui_text(theme::TEXT_2XS_H))
-        .font_weight(FontWeight::MEDIUM)
-        .whitespace_nowrap()
-}
-
 /// A block's heading: its name, a quiet count, and whatever sits at its right edge.
 pub(super) fn section_head(words: &str, count: Option<usize>, cx: &App) -> Div {
     let t = Tokens::get(cx);
@@ -339,30 +311,14 @@ pub(super) fn ago(at: u64) -> String {
 }
 
 /// The quiet tag an outside party wears beside its name.
-pub(super) fn external_tag(cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    div()
-        .flex_none()
-        .px(SPACE_1)
-        .rounded(theme::radius_2())
-        .border_1()
-        .border_color(t.line)
-        .text_size(theme::ui_text(theme::TEXT_3XS_H))
-        .text_color(t.text_tertiary)
-        .child(t!("External"))
+pub(super) fn external_tag() -> ui::Tag {
+    ui::Tag::new(t!("External"))
 }
 
 /// Said only for standing Work, which keeps going after each run: finite Work wears nothing.
-pub(super) fn standing_tag(item: &WorkItem, cx: &App) -> Option<Div> {
-    let t = Tokens::get(cx);
-    (item.lifecycle == Lifecycle::Standing).then(|| {
-        pill()
-            .border_1()
-            .border_color(t.line)
-            .text_color(t.text_secondary)
-            .child(ui::icon(Icon::Refresh, 11.).text_color(t.text_tertiary))
-            .child(t!("Standing"))
-    })
+pub(super) fn standing_tag(item: &WorkItem) -> Option<ui::Tag> {
+    (item.lifecycle == Lifecycle::Standing)
+        .then(|| ui::Tag::new(t!("Standing")).icon(Icon::Refresh))
 }
 
 /// What wakes a trigger, said short; a mail account or webhook address never shows.

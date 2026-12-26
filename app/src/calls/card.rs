@@ -25,7 +25,7 @@ use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::picture::Picture;
-use crate::theme::{self, radius_2, Tokens, SPACE_1, SPACE_1H, SPACE_2};
+use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2};
 use crate::ui::{self, selectable, Button, Clicks, Variant};
 use crate::workbench::Workbench;
 
@@ -132,22 +132,8 @@ pub(super) fn tab_host_label(url: &str) -> String {
         .unwrap_or_else(|| url.to_owned())
 }
 
-pub(super) fn profile_badge(name: String, t: &Tokens) -> gpui_kit::Div {
-    div()
-        .h(px(19.))
-        .px(px(6.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .rounded(radius_2())
-        .bg(t.surface_hover)
-        .border(crate::theme::border())
-        .border_color(t.border)
-        .text_size(theme::ui_text(11.))
-        .text_color(t.text_secondary)
-        .child(ui::icon(Icon::User, 10.).text_color(t.text_tertiary))
-        .child(name)
+pub(super) fn profile_badge(name: String) -> ui::Tag {
+    ui::Tag::new(name).icon(Icon::User)
 }
 
 /// The name of `agent_id` as a call about its work shows it.
@@ -456,7 +442,7 @@ pub(super) fn card(
         .is_some_and(|field| !field.read(cx).value().trim().is_empty());
     // What a teammate did with a request is read and put away: it takes no option and no words.
     let notice = call.work.is_some() && !call.is_work_request();
-    let tail = snoozed_pill(call, &t).or_else(|| super::page::work_tag(call, false, &t));
+    let tail = snoozed_pill(call).or_else(|| super::page::work_tag(call, false, &t));
     let who = who(
         call,
         through,

@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 
 use crate::core::{self, Asks};
 use crate::icons::Icon;
-use crate::theme::{self, Tokens, SPACE_0, SPACE_2, TEXT_2XS, TEXT_SM};
+use crate::theme::{self, Tokens, SPACE_0, SPACE_2, TEXT_2XS};
 use crate::ui::IconButton;
 use dbml::{Ref, Schema};
 
@@ -684,14 +684,11 @@ impl Render for Diagram {
         }
         let t = Tokens::get(cx).clone();
         if self.schema.tables.is_empty() {
+            let state = crate::ui::EmptyState::new(Icon::Table, t!("No tables in this file yet"));
             return div()
                 .size_full()
                 .flex()
-                .items_center()
-                .justify_center()
-                .text_size(theme::ui_text(TEXT_SM))
-                .text_color(t.text_tertiary)
-                .child(t!("No tables in this file yet"))
+                .child(state.filling())
                 .into_any_element();
         }
         let frame = Frame {

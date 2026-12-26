@@ -539,7 +539,6 @@ fn type_menu(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
 }
 
 fn empty(bench: &Workbench, nothing_yet: bool, cx: &mut Context<Workbench>) -> AnyElement {
-    let t = Tokens::get(cx).clone();
     let lib = &bench.library;
     let query = lib.search.read(cx).value().to_string();
     let reason = match () {
@@ -562,21 +561,11 @@ fn empty(bench: &Workbench, nothing_yet: bool, cx: &mut Context<Workbench>) -> A
             }),
         )
     });
-    div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(theme::SPACE_2)
-        .child(ui::icon(Icon::Library, 22.).text_color(t.text_tertiary))
-        .child(
-            ui::text(t!("Nothing here yet"), TEXT_SM, FontWeight::MEDIUM)
-                .text_color(t.text_primary),
-        )
-        .child(ui::text(reason, TEXT_XS, FontWeight::NORMAL).text_color(t.text_tertiary))
-        .children(reset.map(|reset| div().mt(theme::SPACE_2).child(reset)))
-        .into_any_element()
+    let mut state = ui::EmptyState::new(Icon::Library, t!("Nothing here yet")).why(reason);
+    if let Some(reset) = reset {
+        state = state.action(reset);
+    }
+    state.filling().into_any_element()
 }
 
 fn grid(bench: &Workbench, found: usize, cx: &mut Context<Workbench>) -> AnyElement {

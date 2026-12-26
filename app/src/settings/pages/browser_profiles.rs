@@ -23,8 +23,8 @@ use crate::settings::index::{row, section, Entry};
 use crate::settings::rows;
 use crate::settings::Settings;
 use crate::theme::{
-    self, radius_1, Tokens, SPACE_1H, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS_H, TEXT_3XS_H, TEXT_MD,
-    TEXT_SM, TEXT_XS, TEXT_XS_H,
+    self, Tokens, SPACE_1H, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS_H, TEXT_3XS_H, TEXT_MD, TEXT_SM,
+    TEXT_XS, TEXT_XS_H,
 };
 use crate::toast;
 use crate::ui::{self, dialog, Button, Clicks, IconButton, MenuRow, Variant};
@@ -472,18 +472,7 @@ pub fn render(
                         .child(profile.name.clone()),
                 )
                 .when(show_default_tag, |row| {
-                    row.child(
-                        div()
-                            .flex_none()
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(radius_1())
-                            .border(theme::border())
-                            .border_color(t.border)
-                            .text_size(theme::ui_text(TEXT_3XS_H))
-                            .text_color(t.text_tertiary)
-                            .child(t!("Default")),
-                    )
+                    row.child(ui::Tag::new(t!("Default")))
                 })
                 .child(
                     div()

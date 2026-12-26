@@ -471,7 +471,7 @@ fn row(
                         .child(parts::with_words(with)),
                 )
                 .when(matches!(with, With::Outside { .. }), |it| {
-                    it.child(parts::external_tag(cx))
+                    it.child(parts::external_tag())
                 })
         })
     };

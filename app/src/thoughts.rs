@@ -26,7 +26,7 @@ use crate::core::Target;
 use crate::icons::Icon;
 use crate::reads::Read;
 use crate::stage_screen::Screen;
-use crate::theme::{self, Tokens, TEXT_2XS_H, TEXT_SM, TEXT_XS_H};
+use crate::theme::{self, Tokens, TEXT_2XS_H, TEXT_SM};
 use crate::toast;
 use crate::ui;
 use crate::workbench::Workbench;
@@ -133,7 +133,7 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
     let entries = page.view.as_ref().map_or(&[][..], |view| &view.entries);
     let body = match entries.is_empty() && page.sending.is_empty() {
         true if page.view.is_none() => div().flex_1().min_h_0().into_any_element(),
-        true => nothing_yet(&t),
+        true => nothing_yet(),
         false => transcript(bench, entries, &t, cx),
     };
     let this = cx.weak_entity();
@@ -172,27 +172,12 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
 }
 
 /// What the page says before the first thought.
-fn nothing_yet(t: &Tokens) -> AnyElement {
-    div()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(theme::SPACE_1)
-        .child(
-            ui::text(t!("Nothing dumped yet"), TEXT_SM, FontWeight::MEDIUM)
-                .text_color(t.text_secondary),
-        )
-        .child(
-            ui::text(
-                t!("Type or say a thought. It goes to the right @Chief, and a line here says where."),
-                TEXT_XS_H,
-                FontWeight::NORMAL,
-            )
-            .text_color(t.text_tertiary),
-        )
+fn nothing_yet() -> AnyElement {
+    ui::EmptyState::new(Icon::Lightbulb, t!("Nothing dumped yet"))
+        .why(t!(
+            "Type or say a thought. It goes to the right @Chief, and a line here says where."
+        ))
+        .filling()
         .into_any_element()
 }
 

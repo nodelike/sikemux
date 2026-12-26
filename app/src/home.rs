@@ -199,55 +199,41 @@ fn under_header(
 
 /// A project with every tab closed, which would otherwise show nothing to click.
 fn empty_stage(cx: &mut Context<Workbench>) -> impl IntoElement {
-    let t = Tokens::get(cx).clone();
     let hint = |id: CommandId| crate::keymap::hint(id, cx);
-    div()
-        .size_full()
+    let openers = div()
         .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(SPACE_3)
-        .text_color(t.text_tertiary)
+        .gap(SPACE_2)
         .child(
-            ui::text(
-                t!("Nothing open in this project"),
-                TEXT_XS_H,
-                FontWeight::NORMAL,
-            )
-            .text_color(t.text_secondary),
+            Button::new("empty-new-agent", t!("New agent"), Variant::Outline)
+                .keys(hint(actions::NewChat::ID))
+                .on_click(cx.listener(|bench, _, window, cx| bench.new_chat(window, cx))),
         )
         .child(
-            div()
-                .flex()
-                .gap(SPACE_2)
-                .child(
-                    Button::new("empty-new-agent", t!("New agent"), Variant::Outline)
-                        .keys(hint(actions::NewChat::ID))
-                        .on_click(cx.listener(|bench, _, window, cx| bench.new_chat(window, cx))),
-                )
-                .child(
-                    Button::new("empty-new-terminal", t!("New terminal"), Variant::Outline)
-                        .keys(hint(actions::NewTerminal::ID))
-                        .on_click(|_, window, cx| {
-                            crate::keymap::dispatch(actions::NewTerminal::ID, window, cx)
-                        }),
-                )
-                .child(
-                    Button::new("empty-open-browser", t!("Open browser"), Variant::Outline)
-                        .keys(hint(actions::NewPage::ID))
-                        .on_click(|_, window, cx| {
-                            crate::keymap::dispatch(actions::NewPage::ID, window, cx)
-                        }),
-                )
-                .child(
-                    Button::new("empty-open-file", t!("Open file"), Variant::Outline)
-                        .keys(hint(actions::OpenFile::ID))
-                        .on_click(|_, window, cx| {
-                            crate::keymap::dispatch(actions::OpenFile::ID, window, cx)
-                        }),
-                ),
+            Button::new("empty-new-terminal", t!("New terminal"), Variant::Outline)
+                .keys(hint(actions::NewTerminal::ID))
+                .on_click(|_, window, cx| {
+                    crate::keymap::dispatch(actions::NewTerminal::ID, window, cx)
+                }),
         )
+        .child(
+            Button::new("empty-open-browser", t!("Open browser"), Variant::Outline)
+                .keys(hint(actions::NewPage::ID))
+                .on_click(|_, window, cx| {
+                    crate::keymap::dispatch(actions::NewPage::ID, window, cx)
+                }),
+        )
+        .child(
+            Button::new("empty-open-file", t!("Open file"), Variant::Outline)
+                .keys(hint(actions::OpenFile::ID))
+                .on_click(|_, window, cx| {
+                    crate::keymap::dispatch(actions::OpenFile::ID, window, cx)
+                }),
+        );
+    div().size_full().flex().child(
+        ui::EmptyState::new(Icon::Folder, t!("Nothing open in this project"))
+            .action(openers)
+            .filling(),
+    )
 }
 
 /// A terminal agent put to sleep: its CLI starts again on its saved session when woken.

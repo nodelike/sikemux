@@ -279,7 +279,7 @@ fn panel(
         .flex()
         .items_center()
         .justify_center()
-        .bg(gpui_kit::black().opacity(0.4))
+        .bg(crate::theme::scrim())
         .occlude()
         .clicks_keep_cursor(move |_, _, cx| close(cx))
         .child(

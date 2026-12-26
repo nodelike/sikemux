@@ -12,7 +12,6 @@ use super::actions::{
     check_stale_entry, move_entry, not_now, promote_to_rule, retire, save_edit, set_pinned,
     set_sensitive, store_name, take_back, update_text,
 };
-use super::list::small_tag;
 use super::new_entry::new_entry_inspector;
 use super::{find_entry, is_rule, memory_editor, Inspector};
 use crate::icons::Icon;
@@ -465,19 +464,9 @@ fn entry_inspector(
             .flex_wrap()
             .justify_end()
             .gap(SPACE_1H)
-            .child(
-                div()
-                    .px(px(6.))
-                    .py(px(2.))
-                    .rounded(theme::radius_1())
-                    .bg(t.surface_hover)
-                    .font_family(theme::mono_font())
-                    .text_size(theme::ui_text(TEXT_2XS))
-                    .text_color(t.text_secondary)
-                    .child(paths),
-            )
+            .child(ui::Tag::new(paths).mono())
             .when(entry.stale, |row| {
-                row.child(small_tag(t!("Changed"), t.warn, t.warn.opacity(0.11)))
+                row.child(ui::Tag::new(t!("Changed")).ink(t.warn))
             })
             .into_any_element();
         prop_row(t!("About"), val, None, cx)

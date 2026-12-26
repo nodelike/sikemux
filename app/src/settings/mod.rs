@@ -3,6 +3,7 @@
 //! goes to the core as it is made.
 
 use crate::core::Target;
+use crate::overlays::Dialog;
 use crate::ui::Clicks;
 use crate::workbench::actions;
 use sikemux_calls::call;
@@ -353,12 +354,23 @@ fn go_to(
     .detach();
 }
 
+/// The dialogs of the Settings page in front, which the window draws over itself.
+pub fn dialogs(
+    bench: &Workbench,
+    this: &Entity<Workbench>,
+    cx: &mut Context<Workbench>,
+) -> Vec<Dialog> {
+    match &bench.settings.read(cx).open {
+        Some(settings) if settings.query.trim().is_empty() => pages::dialogs(bench, this, cx),
+        _ => Vec::new(),
+    }
+}
+
 pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> AnyElement {
     let Some(settings) = bench.settings.read(cx).open.as_ref() else {
         return div().into_any_element();
     };
     let this = cx.entity();
-    let mut dialogs = Vec::new();
     if settings.query.trim().is_empty() {
         let page = settings.page;
         let wanted = (settings.reveal_section.get())
@@ -367,7 +379,6 @@ pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> 
         cx.set_global(rows::Shown(page.name()));
         cx.set_global(rows::Reveal(wanted));
         pages::prepare(bench, page, window, cx);
-        dialogs = pages::dialogs(bench, &this, cx);
     }
     let Some(settings) = bench.settings.read(cx).open.as_ref() else {
         return div().into_any_element();
@@ -695,7 +706,7 @@ pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> 
                 .flash
                 .filter(|(_, at)| at.elapsed() < FLASH)
                 .map(|(section, _)| section);
-            let mut sections = pages::render(bench, settings, flash, &this, window, cx);
+            let sections = pages::render(bench, settings, flash, &this, window, cx);
             if let Some(at) = settings.revealed_at.take() {
                 let offset = settings.scroll.offset();
                 let top = settings.scroll.bounds().top() + SPACE_3;
@@ -704,7 +715,6 @@ pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> 
                     .set_offset(gpui_kit::point(offset.x, offset.y - (at.top() - top)));
                 settings.reveal_section.set(None);
             }
-            sections.extend(dialogs);
             sections
         }
     };

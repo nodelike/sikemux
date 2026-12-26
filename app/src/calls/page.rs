@@ -761,21 +761,9 @@ pub(crate) fn reply_hint(call: &PersonCall, chosen: &[String]) -> SharedString {
 }
 
 pub(super) fn kbd_chip(key: &str, on_accent: bool, t: &Tokens) -> gpui_kit::Div {
-    let (bg, border, fg) = if on_accent {
-        (
-            gpui_kit::transparent_black(),
-            Hsla {
-                a: 0.35,
-                ..t.on_accent
-            },
-            t.on_accent,
-        )
-    } else {
-        (
-            gpui_kit::transparent_black(),
-            t.border_strong,
-            t.text_tertiary,
-        )
+    let (border, fg) = match on_accent {
+        true => (t.on_accent.opacity(0.35), t.on_accent),
+        false => (t.border_strong, t.text_tertiary),
     };
     div()
         .h(px(17.))
@@ -786,7 +774,6 @@ pub(super) fn kbd_chip(key: &str, on_accent: bool, t: &Tokens) -> gpui_kit::Div 
         .items_center()
         .justify_center()
         .rounded(px(4.))
-        .bg(bg)
         .border(theme::border())
         .border_color(border)
         .text_size(theme::ui_text(10.5))

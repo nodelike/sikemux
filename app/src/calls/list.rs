@@ -14,8 +14,8 @@ use super::{
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
-use crate::theme::{self, radius_2, Tokens, SPACE_2};
-use crate::ui::{self, Button, Clicks, Variant};
+use crate::theme::{self, radius_2, Tokens};
+use crate::ui::{self, Button, Clicks, EmptyState, Tag, Variant};
 use crate::workbench::Workbench;
 
 pub(crate) const ROW_HEIGHT: f32 = 32.;
@@ -118,20 +118,8 @@ impl<'a> AsksList<'a> {
     pub(crate) fn render(self, cx: &App) -> gpui_kit::Div {
         let t = Tokens::get(cx);
         let active_body: Option<AnyElement> = if self.calls.is_empty() {
-            self.show_empty.then(|| {
-                div()
-                    .w_full()
-                    .pt(px(72.))
-                    .pb(px(40.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(SPACE_2)
-                    .child(ui::icon(Icon::Bell, 18.).text_color(t.text_disabled))
-                    .child(ui::meta(t!("Nothing waits on you"), cx))
-                    .into_any_element()
-            })
+            self.show_empty
+                .then(|| div().pt(px(48.)).child(nothing_asked()).into_any_element())
         } else {
             Some(
                 div()
@@ -194,6 +182,11 @@ impl<'a> AsksList<'a> {
             .children(active_body)
             .children(snoozed_block)
     }
+}
+
+/// What the Asks page and its popover say when no agent is asking.
+pub(super) fn nothing_asked() -> EmptyState {
+    EmptyState::new(Icon::Bell, t!("No asks")).why(t!("Agents ask here when a choice is yours."))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -517,7 +510,7 @@ pub(super) fn tab_row_controls(
     id_prefix: &str,
     t: &Tokens,
     cx: &App,
-) -> Option<(Option<gpui_kit::Div>, AnyElement)> {
+) -> Option<(Option<Tag>, AnyElement)> {
     let strong = bench.upgrade()?;
     tab_row_controls_in(call, target, bench, strong.read(cx), id_prefix, t, cx)
 }
@@ -530,14 +523,14 @@ fn tab_row_controls_in(
     id_prefix: &str,
     t: &Tokens,
     cx: &App,
-) -> Option<(Option<gpui_kit::Div>, AnyElement)> {
+) -> Option<(Option<Tag>, AnyElement)> {
     let Some(tab) = call.tab.as_ref() else {
         return front_control(call, target, bench, id_prefix);
     };
     let state = tab_takeover_state(bench_read, target.place(), tab, cx);
     let profile = bench_read
         .non_default_profile_name(tab.profile_id.as_deref())
-        .map(|name| profile_badge(name, t));
+        .map(profile_badge);
     let action = match state {
         TabTakeoverState::Waiting => {
             let (bench_take, id_take) = (bench.clone(), call.id.clone());
@@ -600,7 +593,7 @@ fn front_control(
     target: &Target,
     bench: &WeakEntity<Workbench>,
     id_prefix: &str,
-) -> Option<(Option<gpui_kit::Div>, AnyElement)> {
+) -> Option<(Option<Tag>, AnyElement)> {
     let front = call.front.as_ref()?;
     if !matches!(target.place(), Place::This) {
         return None;

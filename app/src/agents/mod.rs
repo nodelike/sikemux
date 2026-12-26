@@ -255,12 +255,8 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 cx,
             )
         } else if bench.launchers().is_empty() {
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .child(rail_empty(Icon::Agent, t!("No agents set up"), None, cx))
-                .child(
+            ui::EmptyState::new(Icon::Agent, t!("No agents set up"))
+                .action(
                     ui::Button::new("set-up-agent", t!("Set one up"), ui::Variant::Outline)
                         .on_click(cx.listener(|bench, _, window, cx| {
                             bench.open_settings(crate::settings::Page::Agents, window, cx)

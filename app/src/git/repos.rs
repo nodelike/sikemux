@@ -1,17 +1,15 @@
 //! What Changes shows in a project without a repository: how to attach one.
 
-use gpui_kit::{div, AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled};
+use gpui_kit::{div, AnyElement, Context, IntoElement, ParentElement, Styled};
 
 use crate::hosts::Place;
 use crate::icons::Icon;
-use crate::theme::{Tokens, SPACE_1H, SPACE_2, TEXT_XS_H};
 use crate::ui::{self, Button, Variant};
 use crate::workbench::Workbench;
 
 /// What Changes says in a project with no repository: that there is nothing to follow yet, and
 /// how to give it one.
 pub fn none_yet(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
-    let t = Tokens::get(cx).clone();
     let project = bench.project();
     let cloning = project.is_some_and(|project| project.cloning.is_some());
     let attach = (project.filter(|project| !project.space_home && !cloning))
@@ -37,32 +35,27 @@ pub fn none_yet(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
             t!("Attach one to follow its changes, branches and worktrees here."),
         )
     };
+    let get = elsewhere.map(|project| {
+        Button::new("git-get-code", t!("Get the code…"), Variant::Outline)
+            .icon(Icon::Download)
+            .on_click(cx.listener(move |bench, _, _, cx| bench.choose_code(&project, cx)))
+    });
+    let attach = attach.map(|id| {
+        Button::new(
+            "git-attach-repos",
+            t!("Attach repositories…"),
+            Variant::Outline,
+        )
+        .icon(Icon::Plus)
+        .on_click(cx.listener(move |bench, _, _, cx| bench.choose_repos(&id, cx)))
+    });
+    let mut state = ui::EmptyState::new(Icon::Git, title).why(said);
+    if let Some(button) = get.or(attach) {
+        state = state.action(button);
+    }
     div()
         .size_full()
         .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(SPACE_1H)
-        .child(ui::text(title, TEXT_XS_H, FontWeight::MEDIUM).text_color(t.text_secondary))
-        .child(ui::meta(said, cx))
-        .children(attach.map(|id| {
-            div().pt(SPACE_2).child(
-                Button::new(
-                    "git-attach-repos",
-                    t!("Attach repositories…"),
-                    Variant::Outline,
-                )
-                .icon(Icon::Plus)
-                .on_click(cx.listener(move |bench, _, _, cx| bench.choose_repos(&id, cx))),
-            )
-        }))
-        .children(elsewhere.map(|project| {
-            div().pt(SPACE_2).child(
-                Button::new("git-get-code", t!("Get the code…"), Variant::Outline)
-                    .icon(Icon::Download)
-                    .on_click(cx.listener(move |bench, _, _, cx| bench.choose_code(&project, cx))),
-            )
-        }))
+        .child(state.filling())
         .into_any_element()
 }

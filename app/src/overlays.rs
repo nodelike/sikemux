@@ -20,6 +20,16 @@ pub enum Layer {
     InPlace,
 }
 
+/// An open dialog under the name that tells it from the others.
+pub type Dialog = (&'static str, AnyElement);
+
+/// What stands over the window, drawn alone so the window is dimmed only once.
+pub enum Front {
+    Finder,
+    Over,
+    Dialog(AnyElement),
+}
+
 macro_rules! overlays {
     ($(
         $(#[$doc:meta])*
@@ -47,15 +57,19 @@ macro_rules! overlays {
         }
 
         /// Draws the dialogs open, each from its row of the table.
-        pub fn dialogs(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<AnyElement> {
+        fn dialogs(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<Dialog> {
             let mut drawn = Vec::new();
-            $($(drawn.extend($draw(bench, cx).map(IntoElement::into_any_element));)?)*
+            $($(drawn.extend(
+                $draw(bench, cx).map(|dialog| (stringify!($field), dialog.into_any_element())),
+            );)?)*
             drawn
         }
 
         #[derive(Default)]
         pub struct Overlays {
             $($(#[$doc])* pub $field: Option<$held>,)*
+            /// What dims the window, by name, in the order it opened.
+            opened: Vec<&'static str>,
         }
 
         impl Overlays {
@@ -113,5 +127,43 @@ impl Overlays {
 
     pub fn in_layer(&self, layer: Layer) -> bool {
         self.open().any(|overlay| overlay.layer() == layer)
+    }
+}
+
+impl Workbench {
+    /// The last thing opened over the window. What it stands in for stays open and comes back as
+    /// it closes.
+    pub(crate) fn front(
+        &mut self,
+        asked: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Option<Front> {
+        let this = cx.entity();
+        let mut open = Vec::new();
+        if self.over_shown() {
+            open.push(("over", Front::Over));
+        }
+        let account = crate::settings::account_dialog(self, &this, cx);
+        let setup = crate::agents::setup::sheet(self, &this, cx);
+        let connector = crate::connector_sign_in::dialog(self, &this, cx);
+        let dialogs = (dialogs(self, cx).into_iter())
+            .chain(crate::settings::dialogs(self, &this, cx))
+            .chain(account.map(|dialog| ("account", dialog.into_any_element())))
+            .chain(setup.map(|dialog| ("setup", dialog)))
+            .chain(connector.map(|dialog| ("connector", dialog)))
+            .chain(asked.map(|dialog| ("asked", dialog)));
+        open.extend(dialogs.map(|(name, dialog)| (name, Front::Dialog(dialog))));
+        if self.overlays.in_layer(Layer::Finder) {
+            open.push(("finder", Front::Finder));
+        }
+        let opened = &mut self.overlays.opened;
+        opened.retain(|name| open.iter().any(|(is, _)| is == name));
+        for (name, _) in &open {
+            if !opened.contains(name) {
+                opened.push(name);
+            }
+        }
+        let last = *opened.last()?;
+        (open.into_iter()).find_map(|(name, front)| (name == last).then_some(front))
     }
 }

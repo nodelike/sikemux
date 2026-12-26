@@ -412,22 +412,9 @@ fn float(
     cx: &mut App,
 ) -> AlertDialog {
     let t = Tokens::get(cx).clone();
-    let scrim = if flat {
-        Hsla {
-            a: 0.62,
-            ..t.surface_sunken
-        }
-    } else {
-        Hsla {
-            h: 0.,
-            s: 0.,
-            l: 0.,
-            a: 0.55,
-        }
-    };
     AlertDialog::new(cx)
         .open(true)
-        .backdrop(div().size_full().bg(scrim))
+        .backdrop(div().size_full().bg(crate::theme::scrim()))
         .on_cancel(move |_, window, cx| {
             no(window, cx);
             true

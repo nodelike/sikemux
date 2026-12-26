@@ -6,6 +6,7 @@ use gpui_kit::{AnyElement, App, Context, Entity, EventEmitter, Subscription, Win
 pub use activity::week_read;
 
 use super::{Open, Page, Settings, Sub};
+use crate::overlays::Dialog;
 use crate::workbench::Workbench;
 
 pub(super) mod about;
@@ -268,20 +269,21 @@ pub(super) fn select_browser_profile(
     browser_profiles::select_profile(bench, profile_id, cx);
 }
 
-/// A vault editor or org key dialog over whichever page is open.
+/// The vault, browser profile, provider and command dialogs open.
 pub fn dialogs(
     bench: &Workbench,
     this: &Entity<Workbench>,
     cx: &mut Context<Workbench>,
-) -> Vec<AnyElement> {
-    let vault_dialog = vault::dialog(bench, this, cx);
-    let bp_dialog = browser_profiles::dialog(bench, this, cx);
-    vault_dialog
-        .into_iter()
-        .chain(bp_dialog)
-        .chain(agents::dialogs(bench, this, cx))
-        .chain(actions::dialog(bench, this, cx))
-        .collect()
+) -> Vec<Dialog> {
+    [
+        ("vault", vault::dialog(bench, this, cx)),
+        ("browser-profile", browser_profiles::dialog(bench, this, cx)),
+        ("provider", agents::dialogs(bench, this, cx)),
+        ("command", actions::dialog(bench, this, cx)),
+    ]
+    .into_iter()
+    .filter_map(|(name, dialog)| Some((name, dialog?)))
+    .collect()
 }
 
 /// Lists the model providers again while a page shows them, as after one is added.
