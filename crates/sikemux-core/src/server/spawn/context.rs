@@ -940,8 +940,8 @@ mod tests {
                 .and_then(Value::as_str),
             Some("src:src-9@00:05:10")
         );
-        let tail =
-            format_spawn_dynamic_tail(&[], &[item.clone()], &[], &[], &[]).expect("rendered tail");
+        let tail = format_spawn_dynamic_tail(&[], std::slice::from_ref(item), &[], &[], &[])
+            .expect("rendered tail");
         assert!(tail.contains("card-01949999"));
         assert!(tail.contains("artifact:52ee10b5066e4323873c0450ec0bf5ee"));
     }
