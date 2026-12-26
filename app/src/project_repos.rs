@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use gpui_kit::{Context, PathPromptOptions};
 use sikemux_calls::call;
 use sikemux_calls::workspace::{
-    AttachProjectRepoParams, DetachProjectRepoParams, SetPrimaryProjectRepoParams,
+    AttachProjectFolderParams, AttachProjectRepoParams, DetachProjectFolderParams,
+    DetachProjectRepoParams, SetPrimaryProjectRepoParams,
 };
 use sikemux_view::prefs::PreferenceChange;
 use sikemux_view::workspace::{AttachedRepo, ProjectInfo, Workspace};
@@ -189,6 +190,95 @@ impl Workbench {
         );
     }
 
+    /// Asks which folders on this computer to add to its project `id`'s files.
+    pub(crate) fn choose_folders(&mut self, id: &str, cx: &mut Context<Self>) {
+        let project = id.to_owned();
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some(t!("Attach").into()),
+        });
+        let target = Target::new(&self.asks, Place::This);
+        cx.spawn(async move |bench, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let mut attached = Vec::new();
+            let mut refused = None;
+            for path in paths {
+                let name = crate::ui::path::file_name(&path);
+                let params = AttachProjectFolderParams {
+                    project_id: project.clone(),
+                    path,
+                    name: None,
+                };
+                match (target.request_typed::<call::AttachProjectFolder>(params)).await {
+                    Ok(_) => attached.push(name),
+                    Err(error) => refused = Some(error),
+                }
+            }
+            let _ = bench.update(cx, |bench, cx| {
+                let said = match attached.as_slice() {
+                    [] => None,
+                    [only] => Some(t!("Attached {name}", name = only)),
+                    many => Some(t!("Attached {count} folders", count = many.len())),
+                };
+                if let Some(said) = said {
+                    bench.notify(toast::success(said), cx);
+                }
+                if let Some(error) = refused {
+                    let said = t!("Not attached: {error}", error = error);
+                    bench.notify(toast::error(said).autohide(false), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Takes the attached folder `id` out of the project in front, leaving it on disk.
+    pub(crate) fn detach_folder(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some((project, folder)) = self.project().and_then(|project| {
+            let folder = (project.attached_folders.iter()).find(|folder| folder.id == id)?;
+            Some((project.id.clone(), folder.clone()))
+        }) else {
+            return;
+        };
+        let place = self.place();
+        let asked =
+            self.target()
+                .request_typed::<call::DetachProjectFolder>(DetachProjectFolderParams {
+                    project_id: project.clone(),
+                    folder_id: folder.id.clone(),
+                });
+        self.report(
+            asked,
+            t!("The folder was not detached"),
+            move |bench, _, cx| {
+                let this = cx.weak_entity();
+                let said = t!(
+                    "Detached {name}. Its folder stays on disk.",
+                    name = folder.name
+                );
+                let undo = toast::undoable(said, move |_, cx| {
+                    let place = place.clone();
+                    let back = AttachProjectFolderParams {
+                        project_id: project.clone(),
+                        path: folder.path.clone(),
+                        name: Some(folder.name.clone()),
+                    };
+                    let _ = this.update(cx, |bench, cx| {
+                        let asked = Target::new(&bench.asks, place)
+                            .request_typed::<call::AttachProjectFolder>(back);
+                        bench.report(asked, t!("Not attached"), |_, _, _| {}, cx);
+                    });
+                });
+                bench.notify(undo, cx);
+            },
+            cx,
+        );
+    }
+
     /// Makes `repo` the one the project's git views and new worktrees start from.
     pub(crate) fn make_main_repo(
         &mut self,
@@ -221,21 +311,26 @@ impl Workbench {
         );
     }
 
-    /// Reads the project in front's repositories again once the core lists different ones.
+    /// Reads the project in front's repositories and folders again once the core lists different
+    /// ones.
     pub(crate) fn follow_attached(&mut self, cx: &mut Context<Self>) {
         self.refresh_git_repos(cx);
+        self.show_files();
+        self.parts.redraw(&self.parts.agents, cx);
     }
 }
 
-/// Whether the project at `folder` has other repositories, or another main one, in `next`.
+/// Whether the project at `folder` has other repositories or folders, or another main one, in
+/// `next`.
 pub(crate) fn attached_moved(prev: &Workspace, next: &Workspace, folder: &str) -> bool {
     let held = |workspace: &Workspace| {
         (workspace.projects.iter())
             .find(|project| project.path == Path::new(folder))
             .map(|project| {
-                (project.repos.iter())
+                let repos: Vec<_> = (project.repos.iter())
                     .map(|repo| (repo.path.clone(), repo.primary))
-                    .collect::<Vec<_>>()
+                    .collect();
+                (repos, project.local_roots())
             })
     };
     held(prev) != held(next)

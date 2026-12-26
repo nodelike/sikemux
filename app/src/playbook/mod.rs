@@ -967,42 +967,60 @@ fn top_strip(
         })
         .unwrap_or_else(|| crate::ui::path::file_name(Path::new(folder)));
     let access = project.and_then(crate::org_projects::access_tag);
-    let branch_pill = project
-        .filter(|project| project.has_local_repos())
-        .and_then(|p| p.git.as_ref())
-        .filter(|g| !g.branch.is_empty())
-        .map(|git| {
-            let mut extra = String::new();
-            if git.ahead > 0 {
-                extra.push_str(&format!(" ↑{}", git.ahead));
-            }
-            if git.behind > 0 {
-                extra.push_str(&format!(" ↓{}", git.behind));
-            }
-            let branch = git.branch.clone();
-            BaseButton::new("home-strip-branch")
-                .h(px(24.))
-                .px(px(7.))
-                .rounded(theme::radius_2())
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(5.))
-                .font_family(theme::mono_font())
-                .text_size(theme::ui_text(TEXT_2XS))
-                .text_color(t.text_tertiary)
-                .hover({
-                    let hover = t.surface_hover;
-                    let ink = t.text_secondary;
-                    move |s| s.bg(hover).text_color(ink)
-                })
-                .on_click(|_, window, cx| {
-                    crate::keymap::dispatch(crate::workbench::actions::FocusGit::ID, window, cx);
-                })
-                .child(ui::icon(Icon::Git, 12.).text_color(t.text_tertiary))
-                .child(div().text_color(t.text_secondary).child(branch))
-                .when(!extra.is_empty(), |btn| btn.child(extra))
-        });
+    let several = project.filter(|project| project.repo_count() > 1);
+    let git = match several {
+        Some(project) => {
+            let (here, all) = (project.local_repo_count(), project.repo_count());
+            let held = match here == all {
+                true => t!("{n} repos", n = all),
+                false => t!("{here}/{all} repos", here = here, all = all),
+            };
+            let changed = (bench.git_repos().into_iter().flatten())
+                .filter(|repo| repo.changes > 0)
+                .count();
+            let moved = (changed > 0).then(|| t!("· {n} changed", n = changed));
+            Some((held.to_owned(), moved.map(|moved| moved.to_owned())))
+        }
+        None => project
+            .filter(|project| project.has_local_repos())
+            .and_then(|project| project.git.as_ref())
+            .filter(|git| !git.branch.is_empty())
+            .map(|git| {
+                let mut moved = Vec::new();
+                if git.ahead > 0 {
+                    moved.push(format!("↑{}", git.ahead));
+                }
+                if git.behind > 0 {
+                    moved.push(format!("↓{}", git.behind));
+                }
+                let moved = (!moved.is_empty()).then(|| moved.join(" "));
+                (git.branch.clone(), moved)
+            }),
+    };
+    let git_pill = git.map(|(held, moved)| {
+        BaseButton::new("home-strip-branch")
+            .h(px(24.))
+            .px(px(7.))
+            .rounded(theme::radius_2())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(5.))
+            .font_family(theme::mono_font())
+            .text_size(theme::ui_text(TEXT_2XS))
+            .text_color(t.text_tertiary)
+            .hover({
+                let hover = t.surface_hover;
+                let ink = t.text_secondary;
+                move |s| s.bg(hover).text_color(ink)
+            })
+            .on_click(|_, window, cx| {
+                crate::keymap::dispatch(crate::workbench::actions::FocusGit::ID, window, cx);
+            })
+            .child(ui::icon(Icon::Git, 12.).text_color(t.text_tertiary))
+            .child(div().text_color(t.text_secondary).child(held))
+            .children(moved)
+    });
 
     let tabs = TABS.into_iter().map(|(tab, label)| {
         let active = settings.tab == tab;
@@ -1086,7 +1104,7 @@ fn top_strip(
                         .child(project_name),
                 )
                 .children(access)
-                .children(branch_pill)
+                .children(git_pill)
                 .child(
                     div()
                         .w(theme::border())

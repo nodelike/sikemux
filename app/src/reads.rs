@@ -1063,7 +1063,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if let Ok(status) = &status {
-            self.files.mark(status);
+            if let Some(repo) = self.git_repo() {
+                self.files.mark(std::path::Path::new(&repo), status);
+            }
         }
         let in_front = self.git_in_front();
         self.git.status(&status, in_front, cx);

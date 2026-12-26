@@ -48,6 +48,8 @@ pub struct GitTab {
     pub(crate) behind: bool,
     /// The project's folder changed while its Changes tab was out of sight and had no repository.
     pub(crate) repos_behind: bool,
+    /// Whether the repositories this host has no copy of are unfolded under the changes.
+    pub(crate) elsewhere_open: bool,
     /// A commit to show once the Changes pane is made.
     pub(crate) wanted: Option<String>,
 }
@@ -117,6 +119,26 @@ pub(crate) fn pane(
         }
         None => ui::pane(cx).into_any_element(),
     }
+}
+
+/// The repositories this host has no copy of, folded under the Changes of the project in front
+/// when they are those of `repos` on `place`.
+fn elsewhere_under(
+    bench: &gpui_kit::WeakEntity<Workbench>,
+    place: &Place,
+    repos: &[&str],
+    cx: &mut App,
+) -> Option<gpui_kit::AnyElement> {
+    bench
+        .update(cx, |bench, cx| {
+            let shown = bench.place() == *place
+                && (bench.git_repo()).is_some_and(|repo| repos.contains(&repo.as_str()));
+            shown
+                .then(|| crate::files::elsewhere(bench, crate::files::Under::Changes, cx))
+                .flatten()
+        })
+        .ok()
+        .flatten()
 }
 
 /// A diff side longer than this is drawn without colours.

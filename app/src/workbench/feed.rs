@@ -7,7 +7,7 @@ use sikemux_calls::drafts::DraftsParams;
 use sikemux_calls::git::call as git_call;
 use sikemux_calls::ports::PortsParams;
 use sikemux_calls::tasks::ProjectParams;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::Context;
@@ -679,9 +679,7 @@ impl Workbench {
             }
         }
         if topic == Topic::Git {
-            let root = (self.files.root.as_ref()).map(|root| root.to_string_lossy().into_owned());
             let matches_project_root = project.is_none()
-                || project == root.as_deref()
                 || project.is_some_and(|changed| {
                     let changed_path = Path::new(changed);
                     self.project().is_some_and(|active| {
@@ -693,14 +691,13 @@ impl Workbench {
                     })
                 });
             if matches_project_root {
-                if (project.is_none() || project == root.as_deref()) && self.files.changed(paths) {
+                if self.files.changed(project.map(Path::new), paths) {
                     self.parts.redraw(&self.parts.agents, cx);
                 }
                 if self.overlays.finder.is_some() {
                     let target_project = self
                         .project()
-                        .map(|p| p.path.to_string_lossy().into_owned())
-                        .or(root);
+                        .map(|p| p.path.to_string_lossy().into_owned());
                     self.project_files
                         .read(target_project.as_deref(), &self.target());
                 }
@@ -802,9 +799,9 @@ impl Workbench {
                 feed.runs.clear();
             }
         }
-        self.files.show(path.clone().map(PathBuf::from), &target);
         self.watched.project = path;
         self.watched.place = place;
+        self.show_files();
         self.watch_drafts();
     }
 

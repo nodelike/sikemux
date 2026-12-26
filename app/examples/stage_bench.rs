@@ -223,6 +223,7 @@ fn main() -> anyhow::Result<()> {
             .block_on(here.request_typed::<call::NewTerminal>(NewTerminal {
                 project: project.clone(),
                 terminals: false,
+                folder: None,
             }))
             .map_err(anyhow::Error::msg)?;
         let split = SplitPane {
