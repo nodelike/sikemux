@@ -389,6 +389,7 @@ pub async fn git_discover_repos(root: String) -> Result<Vec<DiscoveredRepo>, Str
                 path,
                 name,
                 branch: status.branch,
+                upstream: status.upstream.is_some(),
                 ahead: status.ahead,
                 behind: status.behind,
                 changes: status.files.len(),
@@ -434,6 +435,7 @@ pub async fn git_project_repo(
                 path,
                 name,
                 branch: String::new(),
+                upstream: false,
                 ahead: 0,
                 behind: 0,
                 changes: 0,
@@ -456,6 +458,7 @@ pub async fn git_chip(repo: String) -> Result<sikemux_view::workspace::ProjectGi
     let status = git_status(repo).await?;
     Ok(sikemux_view::workspace::ProjectGit {
         branch: status.branch,
+        upstream: status.upstream.is_some(),
         ahead: u32::try_from(status.ahead).unwrap_or(0),
         behind: u32::try_from(status.behind).unwrap_or(0),
         dirty: !status.files.is_empty(),

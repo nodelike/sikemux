@@ -89,8 +89,11 @@ impl Section {
         !self.shut && !self.pane.read(cx).review.items().is_empty()
     }
 
-    fn is_clean_listed(&self) -> bool {
-        self.listed.changes == 0 && self.listed.ahead <= 0 && self.listed.behind <= 0
+    fn is_listed_in_sync(&self) -> bool {
+        self.listed.upstream
+            && self.listed.changes == 0
+            && self.listed.ahead <= 0
+            && self.listed.behind <= 0
     }
 
     /// Those with changes first, then those with commits to move, then the rest.
@@ -569,7 +572,7 @@ impl RepoStream {
             let pane = section.pane.read(cx);
             match pane.status_ok() {
                 Some(_) => pane.in_sync(),
-                None => section.is_clean_listed(),
+                None => section.is_listed_in_sync(),
             }
         });
         let failed: Vec<u32> = (self.sections.iter())
@@ -1151,11 +1154,7 @@ impl RepoStream {
                 .text_color(t.text_tertiary)
                 .into_any_element();
         }
-        if pane.in_sync()
-            || (pane.status_ok().is_none()
-                && section.is_clean_listed()
-                && !section.listed.branch.is_empty())
-        {
+        if pane.in_sync() || (pane.status_ok().is_none() && section.is_listed_in_sync()) {
             return in_sync_mark(&t);
         }
         div().into_any_element()

@@ -704,6 +704,9 @@ pub enum PullChecks {
 #[serde(rename_all = "camelCase")]
 pub struct ProjectGit {
     pub branch: String,
+    /// Whether the branch has been pushed, so ahead and behind mean something.
+    #[serde(default)]
+    pub upstream: bool,
     pub ahead: u32,
     pub behind: u32,
     pub dirty: bool,

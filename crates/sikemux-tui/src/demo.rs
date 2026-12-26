@@ -253,6 +253,7 @@ fn sample_device_view() -> DeviceView {
             copies: Vec::new(),
             git: Some(ProjectGit {
                 branch: "main".into(),
+                upstream: true,
                 ahead: 2,
                 behind: 0,
                 dirty: true,
@@ -298,6 +299,7 @@ fn sample_device_view() -> DeviceView {
             copies: Vec::new(),
             git: Some(ProjectGit {
                 branch: "main".into(),
+                upstream: true,
                 ahead: 0,
                 behind: 0,
                 dirty: false,
@@ -343,6 +345,7 @@ fn sample_device_view() -> DeviceView {
             copies: Vec::new(),
             git: Some(ProjectGit {
                 branch: "feat/cuda".into(),
+                upstream: true,
                 ahead: 1,
                 behind: 0,
                 dirty: false,
