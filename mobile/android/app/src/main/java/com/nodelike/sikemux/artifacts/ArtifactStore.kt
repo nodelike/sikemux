@@ -24,8 +24,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 @Serializable
 private data class CachedHtml(
-    val versions: Long,
     val html: String,
+    val shownAt: Long = 0L,
     val lazyAssets: Boolean = false,
     val desk: String? = null,
 )
@@ -94,14 +94,13 @@ class ArtifactStore(
     suspend fun open(
         core: String,
         id: String,
-        versions: Long?,
     ) {
         val flow = pageFlow(core, id)
         val shown = shownOrCached(flow, core, id)
-        if (shown != null && shown.versions == versions) return
         if (shown == null) flow.value = ArtifactPage.Loading
         val doc =
             try {
+                if (shown != null && stillLatest(core, id, shown)) return
                 withTimeoutOrNull(readTimeoutMs) { source.read(core, id, readTimeoutMs) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -117,12 +116,12 @@ class ArtifactStore(
         }
         val lazyAssets = doc.lazyAssets == true
         val desk = doc.desk?.takeIf { it.isNotBlank() }
-        val read = ArtifactPage.Ready(html, doc.page?.versions ?: versions ?: 0L, lazyAssets, desk)
+        val read = ArtifactPage.Ready(html, doc.page?.shownAt ?: 0L, lazyAssets, desk)
         if (read != shown) {
             flow.value = read
             kept.saveCached(
                 htmlDiskKey(core, id),
-                CachedHtml(read.versions, html, lazyAssets, desk),
+                CachedHtml(html, read.shownAt, lazyAssets, desk),
                 CachedHtml.serializer(),
                 HTML_MAX_BYTES,
             )
@@ -138,17 +137,31 @@ class ArtifactStore(
     fun serveAsset(
         core: String,
         pageId: String,
+        shownAt: Long,
         asset: String,
         rangeHeader: String?,
     ): WebResourceResponse =
         ArtifactAssetResponder.respond(
             host = core,
             pageId = pageId,
+            shownAt = shownAt,
             asset = asset,
             rangeHeader = rangeHeader,
             source = source,
             cache = chunkCache,
         )
+
+    /** An overwrite keeps the page's id and only moves `shownAt`, so only the host can say what is latest. */
+    private suspend fun stillLatest(
+        core: String,
+        id: String,
+        shown: ArtifactPage.Ready,
+    ): Boolean {
+        val latest = withTimeoutOrNull(readTimeoutMs) { source.latest(core, id) } ?: return false
+        if (latest.shownAt != shown.shownAt) return false
+        record(ArtifactItem.of(core, latest))
+        return true
+    }
 
     private suspend fun shownOrCached(
         flow: MutableStateFlow<ArtifactPage>,
@@ -157,7 +170,7 @@ class ArtifactStore(
     ): ArtifactPage.Ready? {
         (flow.value as? ArtifactPage.Ready)?.let { return it }
         val cached = kept.loadCached(htmlDiskKey(core, id), CachedHtml.serializer()) ?: return null
-        return ArtifactPage.Ready(cached.html, cached.versions, cached.lazyAssets, cached.desk).also { flow.value = it }
+        return ArtifactPage.Ready(cached.html, cached.shownAt, cached.lazyAssets, cached.desk).also { flow.value = it }
     }
 
     fun pin(
@@ -207,7 +220,7 @@ class ArtifactStore(
     private suspend fun hydrate(key: ArtifactListKey) {
         val cached = kept.loadCached(key.diskKey, pagesSerializer) ?: return
         val items = cached.map { ArtifactItem.of(key.core, it) }
-        _byId.update { map -> map + items.associateBy { it.key } }
+        _byId.update { map -> items.associateBy { it.key } + map }
         _lists.update {
                 lists ->
             if (lists[key] != null) lists else lists + (key to ArtifactList(items, hasLoaded = true))

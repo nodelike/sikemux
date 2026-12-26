@@ -24,10 +24,13 @@ class ArtifactStoreTest {
         var pages: List<ListedPage> = emptyList()
         var html: String = "<p>one</p>"
         var versions: Long = 1
+        var title: String = "Page a"
+        var shownAt: Long = 100
         var hang: CompletableDeferred<Unit>? = null
         var failList = false
         var lists = 0
         var reads = 0
+        var checks = 0
 
         override suspend fun list(
             core: String,
@@ -45,7 +48,24 @@ class ArtifactStoreTest {
         ): PageHtml {
             reads++
             hang?.await()
-            return PageHtml(html = html, page = listed(id, versions))
+            return PageHtml(html = html, page = current(id))
+        }
+
+        override suspend fun latest(
+            core: String,
+            id: String,
+        ): ListedPage {
+            checks++
+            return current(id)
+        }
+
+        fun current(id: String) = listed(id, versions).copy(title = title, shownAt = shownAt)
+
+        fun overwrite() {
+            title = "Second"
+            html = "<p>two</p>"
+            versions = 2
+            shownAt = 200
         }
 
         override suspend fun pin(
@@ -120,18 +140,19 @@ class ArtifactStoreTest {
     }
 
     @Test
-    fun `cached html shows at once and the same versions skip the read`(
+    fun `cached html shows at once and an unchanged artifact is not read again`(
         @TempDir dir: File,
     ) {
         val source = FakeSource()
         withStore(dir, source) { store, kept ->
-            store.open(CORE, "a", 1)
+            store.open(CORE, "a")
             kept.flush()
         }
         val again = FakeSource()
         withStore(dir, again) { store, _ ->
-            store.open(CORE, "a", 1)
-            assertEquals(ArtifactPage.Ready("<p>one</p>", 1), store.page(CORE, "a").value)
+            store.open(CORE, "a")
+            assertEquals(ArtifactPage.Ready("<p>one</p>", 100), store.page(CORE, "a").value)
+            assertEquals(1, again.checks)
             assertEquals(0, again.reads)
         }
     }
@@ -142,15 +163,36 @@ class ArtifactStoreTest {
     ) {
         val source = FakeSource()
         withStore(dir, source) { store, _ ->
-            store.open(CORE, "a", null)
+            store.open(CORE, "a")
             val first = store.page(CORE, "a").value
-            store.open(CORE, "a", null)
+            store.open(CORE, "a")
             assertSame(first, store.page(CORE, "a").value)
-            assertEquals(2, source.reads)
-            source.html = "<p>two</p>"
-            source.versions = 2
-            store.open(CORE, "a", null)
-            assertEquals(ArtifactPage.Ready("<p>two</p>", 2), store.page(CORE, "a").value)
+            assertEquals(1, source.reads)
+            source.overwrite()
+            store.open(CORE, "a")
+            assertEquals(ArtifactPage.Ready("<p>two</p>", 200), store.page(CORE, "a").value)
+        }
+    }
+
+    @Test
+    fun `an artifact overwritten in place opens as its new version while the cached list is still old`(
+        @TempDir dir: File,
+    ) {
+        val source = FakeSource()
+        source.pages = listOf(source.current("a"))
+        withStore(dir, source) { store, kept ->
+            store.load(key)
+            store.open(CORE, "a")
+            kept.flush()
+        }
+        source.overwrite()
+        withStore(dir, source) { store, _ ->
+            source.failList = true
+            store.load(key)
+            assertEquals("Page a", store.byId.value["$CORE/a"]?.title)
+            store.open(CORE, "a")
+            assertEquals("<p>two</p>", (store.page(CORE, "a").value as ArtifactPage.Ready).html)
+            assertEquals("Second", store.byId.value["$CORE/a"]?.title)
         }
     }
 
@@ -160,11 +202,11 @@ class ArtifactStoreTest {
     ) {
         val source = FakeSource().apply { hang = CompletableDeferred() }
         withStore(dir, source, readTimeoutMs = 50) { store, _ ->
-            store.open(CORE, "a", 1)
+            store.open(CORE, "a")
             assertEquals(ArtifactPage.Failed(ArtifactWords.TIMED_OUT), store.page(CORE, "a").value)
             source.hang = null
-            store.open(CORE, "a", null)
-            assertEquals(ArtifactPage.Ready("<p>one</p>", 1), store.page(CORE, "a").value)
+            store.open(CORE, "a")
+            assertEquals(ArtifactPage.Ready("<p>one</p>", 100), store.page(CORE, "a").value)
         }
     }
 

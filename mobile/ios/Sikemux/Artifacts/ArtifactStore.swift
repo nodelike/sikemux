@@ -3,109 +3,6 @@ import Observation
 import SikemuxCore
 import UIKit
 
-struct ArtifactShare: Codable, Equatable, Sendable {
-    let url: String
-    let expiresAt: Int
-    let anyone: Bool
-    let problem: String?
-}
-
-enum ArtifactLife: Equatable, Sendable {
-    case withCall
-    case goes(at: Int)
-}
-
-struct ArtifactItem: Identifiable, Equatable, Sendable, Codable {
-    let id: String
-    let title: String
-    let project: String?
-    let agent: String?
-    let agentId: String?
-    let shownAt: Int
-    let version: Int
-    let versions: Int
-    let latestId: String?
-    var pinned: Bool
-    var life: ArtifactLife
-    var shared: ArtifactShare?
-
-    private enum CodingKeys: String, CodingKey {
-        case id, title, project, agent, agentId, shownAt, version, versions, latestId, pinned, life, at, shared
-    }
-
-    init(
-        id: String, title: String, project: String?, agent: String?, agentId: String? = nil, shownAt: Int,
-        version: Int = 0, versions: Int = 1, latestId: String? = nil, pinned: Bool = false, life: ArtifactLife,
-        shared: ArtifactShare? = nil
-    ) {
-        self.id = id
-        self.title = title
-        self.project = project?.isEmpty == false ? project : nil
-        self.agent = agent?.isEmpty == false ? agent : nil
-        self.agentId = agentId?.isEmpty == false ? agentId : nil
-        self.shownAt = shownAt
-        self.version = version
-        self.versions = versions
-        self.latestId = latestId?.isEmpty == false ? latestId : nil
-        self.pinned = pinned
-        self.life = life
-        self.shared = shared
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(String.self, forKey: .id)
-        title = try container.decode(String.self, forKey: .title)
-        let rawProject = try container.decodeIfPresent(String.self, forKey: .project)
-        project = rawProject?.isEmpty == false ? rawProject : nil
-        let rawAgent = try container.decodeIfPresent(String.self, forKey: .agent)
-        agent = rawAgent?.isEmpty == false ? rawAgent : nil
-        let rawAgentId = try container.decodeIfPresent(String.self, forKey: .agentId)
-        agentId = rawAgentId?.isEmpty == false ? rawAgentId : nil
-        shownAt = try container.decode(Int.self, forKey: .shownAt)
-        version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 0
-        versions = try container.decodeIfPresent(Int.self, forKey: .versions) ?? 1
-        let rawLatestId = try container.decodeIfPresent(String.self, forKey: .latestId)
-        latestId = rawLatestId?.isEmpty == false ? rawLatestId : nil
-        pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
-        shared = try container.decodeIfPresent(ArtifactShare.self, forKey: .shared)
-        let rawLife = try container.decodeIfPresent(String.self, forKey: .life)
-        switch rawLife {
-        case "withCall":
-            life = .withCall
-        case "goes":
-            let at = try container.decodeIfPresent(Int.self, forKey: .at) ?? 0
-            life = .goes(at: at)
-        default:
-            life = .withCall
-        }
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(id, forKey: .id)
-        try container.encode(title, forKey: .title)
-        try container.encodeIfPresent(project, forKey: .project)
-        try container.encodeIfPresent(agent, forKey: .agent)
-        try container.encodeIfPresent(agentId, forKey: .agentId)
-        try container.encode(shownAt, forKey: .shownAt)
-        if version > 0 { try container.encode(version, forKey: .version) }
-        try container.encode(versions, forKey: .versions)
-        try container.encodeIfPresent(latestId, forKey: .latestId)
-        if pinned {
-            try container.encode(pinned, forKey: .pinned)
-        }
-        try container.encodeIfPresent(shared, forKey: .shared)
-        switch life {
-        case .withCall:
-            try container.encode("withCall", forKey: .life)
-        case .goes(let at):
-            try container.encode("goes", forKey: .life)
-            try container.encode(at, forKey: .at)
-        }
-    }
-}
-
 struct ArtifactDocument: Decodable, Sendable {
     let html: String
     let path: String?
@@ -123,24 +20,6 @@ struct ArtifactAssetChunk: Decodable, Sendable {
     let offset: UInt64
     let totalSize: UInt64
     let etag: String
-}
-
-struct CachedArtifactHtml: Codable, Equatable, Sendable {
-    let html: String
-    let versions: Int?
-    let page: ArtifactItem?
-    let lazyAssets: Bool?
-    var desk: String?
-
-    init(
-        html: String, versions: Int?, page: ArtifactItem?, lazyAssets: Bool? = nil, desk: String? = nil
-    ) {
-        self.html = html
-        self.versions = versions
-        self.page = page
-        self.lazyAssets = lazyAssets
-        self.desk = desk
-    }
 }
 
 enum ArtifactAPI {
@@ -168,7 +47,7 @@ enum ArtifactAPI {
         let length: UInt64
     }
 
-    private struct ReadPictureParams: Encodable, Sendable {
+    private struct WithoutHtmlParams: Encodable, Sendable {
         let id: String
         let skipHtml: Bool
         let skipPicture: Bool
@@ -214,10 +93,16 @@ enum ArtifactAPI {
         return try await request(connection, method: "pageAsset", params: params)
     }
 
-    static func readPicture(_ connection: Connection, id: String) async throws -> String? {
-        let params = ReadPictureParams(id: id, skipHtml: true, skipPicture: false)
-        let doc: ArtifactDocument = try await request(connection, method: "page", params: params)
-        return doc.picture
+    static func readPicture(_ connection: Connection, id: String) async throws -> ArtifactDocument {
+        try await request(
+            connection, method: "page", params: WithoutHtmlParams(id: id, skipHtml: true, skipPicture: false))
+    }
+
+    /// The page's listing as the host has it now, without its content.
+    static func latest(_ connection: Connection, id: String) async throws -> ArtifactItem? {
+        let doc: ArtifactDocument = try await request(
+            connection, method: "page", params: WithoutHtmlParams(id: id, skipHtml: true, skipPicture: true))
+        return doc.page
     }
 
     static func pin(_ connection: Connection, id: String, pinned: Bool) async throws {
@@ -274,8 +159,8 @@ private enum ArtifactDiskCache {
         folder.appendingPathComponent("html-\(safe(core))-\(hash(id)).json")
     }
 
-    private static func pictureFile(core: String, id: String) -> URL {
-        folder.appendingPathComponent("pic-\(safe(core))-\(hash(id)).jpg")
+    private static func pictureFile(core: String, id: String, shownAt: Int) -> URL {
+        folder.appendingPathComponent("pic-\(safe(core))-\(hash(id))-\(shownAt).jpg")
     }
 
     static func loadList(core: String, scope: String) async -> [ArtifactItem]? {
@@ -326,8 +211,8 @@ private enum ArtifactDiskCache {
         }
     }
 
-    static func loadPicture(core: String, id: String) async -> Data? {
-        let file = pictureFile(core: core, id: id)
+    static func loadPicture(core: String, id: String, shownAt: Int) async -> Data? {
+        let file = pictureFile(core: core, id: id, shownAt: shownAt)
         return await withCheckedContinuation { done in
             queue.async {
                 done.resume(returning: try? Data(contentsOf: file))
@@ -335,11 +220,17 @@ private enum ArtifactDiskCache {
         }
     }
 
-    static func savePicture(core: String, id: String, data: Data) {
-        let file = pictureFile(core: core, id: id)
+    static func savePicture(core: String, id: String, shownAt: Int, data: Data) {
+        let file = pictureFile(core: core, id: id, shownAt: shownAt)
         queue.async {
             guard data.count <= maxBytes else { return }
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let older = "pic-\(safe(core))-\(hash(id))"
+            let files =
+                (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+            for stale in files where stale.lastPathComponent.hasPrefix(older) && stale != file {
+                try? FileManager.default.removeItem(at: stale)
+            }
             try? data.write(to: file, options: .atomic)
         }
     }
@@ -389,9 +280,9 @@ final class HostArtifacts {
     @ObservationIgnored private var hydratedScopes: Set<String> = []
     @ObservationIgnored private var htmlCache: [String: CachedArtifactHtml] = [:]
     @ObservationIgnored private var htmlOrder: [String] = []
-    @ObservationIgnored private var pictureCache: [String: UIImage] = [:]
+    @ObservationIgnored private var pictureCache: [String: (shownAt: Int, image: UIImage)] = [:]
     @ObservationIgnored private var pictureOrder: [String] = []
-    @ObservationIgnored private var noPicture: Set<String> = []
+    @ObservationIgnored private var noPicture: [String: Int] = [:]
     @ObservationIgnored private var pictureFailedAt: [String: Date] = [:]
     @ObservationIgnored private var pictureInflight: [String: Task<UIImage?, Never>] = [:]
     @ObservationIgnored private var loadSeq = 0
@@ -428,52 +319,58 @@ final class HostArtifacts {
     }
 
     func cachedPicture(_ id: String) -> UIImage? {
-        pictureCache[id]
+        guard let hit = pictureCache[id], hit.shownAt == item(id)?.shownAt else { return nil }
+        return hit.image
     }
 
     func picture(_ id: String) async -> UIImage? {
-        if let hit = pictureCache[id] { return hit }
-        if noPicture.contains(id) { return nil }
-        if let task = pictureInflight[id] { return await task.value }
+        if let hit = cachedPicture(id) { return hit }
+        let known = item(id)?.shownAt
+        if let known, noPicture[id] == known { return nil }
+        let inflightKey = "\(id)|\(known ?? 0)"
+        if let task = pictureInflight[inflightKey] { return await task.value }
         if let failedAt = pictureFailedAt[id], Date().timeIntervalSince(failedAt) < Self.pictureRetryWindow {
             return nil
         }
         let core = self.core
         let task = Task<UIImage?, Never> { [weak self] in
-            if let data = await ArtifactDiskCache.loadPicture(core: core, id: id),
+            if let known, let data = await ArtifactDiskCache.loadPicture(core: core, id: id, shownAt: known),
                 let image = await Self.decodePicture(data)
             {
-                self?.storePicture(id: id, image: image)
+                self?.storePicture(id: id, shownAt: known, image: image)
                 return image
             }
             guard let connection = Hub.shared.live(core).connection else { return nil }
             do {
-                guard let encoded = try await ArtifactAPI.readPicture(connection, id: id),
-                    !encoded.isEmpty,
+                let doc = try await ArtifactAPI.readPicture(connection, id: id)
+                let shownAt = doc.page?.shownAt ?? known ?? 0
+                guard let encoded = doc.picture, !encoded.isEmpty,
                     let data = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters),
                     let image = await Self.decodePicture(data)
                 else {
-                    self?.noPicture.insert(id)
+                    self?.noPicture[id] = shownAt
+                    if let page = doc.page { self?.record(page) }
                     return nil
                 }
-                ArtifactDiskCache.savePicture(core: core, id: id, data: data)
-                self?.storePicture(id: id, image: image)
+                ArtifactDiskCache.savePicture(core: core, id: id, shownAt: shownAt, data: data)
+                self?.storePicture(id: id, shownAt: shownAt, image: image)
+                if let page = doc.page { self?.record(page) }
                 return image
             } catch {
                 self?.pictureFailedAt[id] = Date()
                 return nil
             }
         }
-        pictureInflight[id] = task
+        pictureInflight[inflightKey] = task
         let image = await task.value
-        pictureInflight.removeValue(forKey: id)
+        pictureInflight.removeValue(forKey: inflightKey)
         return image
     }
 
-    private func storePicture(id: String, image: UIImage) {
-        pictureCache[id] = image
+    private func storePicture(id: String, shownAt: Int, image: UIImage) {
+        pictureCache[id] = (shownAt, image)
         pictureFailedAt.removeValue(forKey: id)
-        noPicture.remove(id)
+        noPicture.removeValue(forKey: id)
         if let idx = pictureOrder.firstIndex(of: id) { pictureOrder.remove(at: idx) }
         pictureOrder.append(id)
         while pictureOrder.count > Self.maxMemoryPictures {
@@ -489,7 +386,9 @@ final class HostArtifacts {
     func hydrateHtml(_ id: String) async -> CachedArtifactHtml? {
         if let hit = htmlCache[id] { return hit }
         guard let loaded = await ArtifactDiskCache.loadHtml(core: core, id: id) else { return nil }
+        if let hit = htmlCache[id] { return hit }
         storeHtml(id: id, doc: loaded, writeDisk: false)
+        if item(id) == nil, let page = loaded.page { record(page) }
         return loaded
     }
 
@@ -501,11 +400,11 @@ final class HostArtifacts {
             let evicted = htmlOrder.removeFirst()
             htmlCache.removeValue(forKey: evicted)
         }
-        if let page = doc.page { record(page) }
         if writeDisk { ArtifactDiskCache.saveHtml(core: core, id: id, doc: doc) }
     }
 
     func record(_ item: ArtifactItem) {
+        if byId[item.id] == item { return }
         byId[item.id] = item
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items[index] = item
@@ -517,12 +416,6 @@ final class HostArtifacts {
                 itemsByScope[scope] = next
                 ArtifactDiskCache.saveList(core: core, scope: scope, items: next)
             }
-        }
-        if let doc = htmlCache[item.id] {
-            let updated = CachedArtifactHtml(
-                html: doc.html, versions: item.versions, page: item, lazyAssets: doc.lazyAssets, desk: doc.desk
-            )
-            htmlCache[item.id] = updated
         }
     }
 

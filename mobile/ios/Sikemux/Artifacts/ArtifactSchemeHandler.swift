@@ -17,20 +17,23 @@ final class ArtifactSchemeHandler: NSObject, WKURLSchemeHandler {
     private var core: String
     private var pageId: String
     private var html: String
+    private var shownAt: Int
     private let cache: ArtifactAssetCache
     private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
 
-    init(core: String, pageId: String, html: String, cache: ArtifactAssetCache = .shared) {
+    init(core: String, pageId: String, html: String, shownAt: Int, cache: ArtifactAssetCache = .shared) {
         self.core = core
         self.pageId = pageId
         self.html = html
+        self.shownAt = shownAt
         self.cache = cache
     }
 
-    func update(core: String, pageId: String, html: String) {
+    func update(core: String, pageId: String, html: String, shownAt: Int) {
         self.core = core
         self.pageId = pageId
         self.html = html
+        self.shownAt = shownAt
     }
 
     func cancelAll() {
@@ -69,6 +72,7 @@ final class ArtifactSchemeHandler: NSObject, WKURLSchemeHandler {
         let taskId = ObjectIdentifier(urlSchemeTask)
         let core = self.core
         let pageId = self.pageId
+        let shownAt = self.shownAt
         let cache = self.cache
 
         let streamTask = Task { @MainActor [weak self] in
@@ -80,6 +84,7 @@ final class ArtifactSchemeHandler: NSObject, WKURLSchemeHandler {
                 url: url,
                 core: core,
                 pageId: pageId,
+                shownAt: shownAt,
                 asset: asset,
                 rangeHeader: rangeHeader,
                 cache: cache
@@ -99,12 +104,14 @@ final class ArtifactSchemeHandler: NSObject, WKURLSchemeHandler {
         url: URL,
         core: String,
         pageId: String,
+        shownAt: Int,
         asset: String,
         rangeHeader: String?,
         cache: ArtifactAssetCache
     ) async {
         do {
-            let meta = try await resolveMeta(core: core, pageId: pageId, asset: asset, cache: cache)
+            let meta = try await resolveMeta(
+                core: core, pageId: pageId, shownAt: shownAt, asset: asset, cache: cache)
             guard !Task.isCancelled, activeTasks[taskId] != nil else { return }
 
             let outcome = ArtifactRange.resolve(header: rangeHeader, totalSize: meta.totalSize)
@@ -141,6 +148,7 @@ final class ArtifactSchemeHandler: NSObject, WKURLSchemeHandler {
                 let chunkData = try await loadChunk(
                     core: core,
                     pageId: pageId,
+                    shownAt: shownAt,
                     asset: asset,
                     etag: activeEtag,
                     chunkIndex: chunkIndex,
@@ -167,9 +175,9 @@ final class ArtifactSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     private func resolveMeta(
-        core: String, pageId: String, asset: String, cache: ArtifactAssetCache
+        core: String, pageId: String, shownAt: Int, asset: String, cache: ArtifactAssetCache
     ) async throws -> ArtifactAssetMeta {
-        if let cached = await cache.meta(host: core, pageId: pageId, asset: asset) {
+        if let cached = await cache.meta(host: core, pageId: pageId, shownAt: shownAt, asset: asset) {
             return cached
         }
         guard let connection = Hub.shared.live(core).connection else {
@@ -181,7 +189,7 @@ final class ArtifactSchemeHandler: NSObject, WKURLSchemeHandler {
         let meta = ArtifactAssetMeta(
             totalSize: first.totalSize, contentType: first.contentType, etag: first.etag
         )
-        await cache.putMeta(host: core, pageId: pageId, asset: asset, meta: meta)
+        await cache.putMeta(host: core, pageId: pageId, shownAt: shownAt, asset: asset, meta: meta)
         if !first.bytesB64.isEmpty, let decoded = Data(base64Encoded: first.bytesB64) {
             await cache.put(
                 ArtifactChunkKey(host: core, pageId: pageId, asset: asset, etag: first.etag, chunkIndex: 0),
@@ -194,6 +202,7 @@ final class ArtifactSchemeHandler: NSObject, WKURLSchemeHandler {
     private func loadChunk(
         core: String,
         pageId: String,
+        shownAt: Int,
         asset: String,
         etag: String,
         chunkIndex: UInt64,
@@ -217,6 +226,7 @@ final class ArtifactSchemeHandler: NSObject, WKURLSchemeHandler {
             await cache.putMeta(
                 host: core,
                 pageId: pageId,
+                shownAt: shownAt,
                 asset: asset,
                 meta: ArtifactAssetMeta(totalSize: chunk.totalSize, contentType: chunk.contentType, etag: chunk.etag)
             )
