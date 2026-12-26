@@ -17,6 +17,7 @@ use gpui_kit::{
 
 use crate::agents::menu::{AgentMenu, HeaderView};
 use crate::icons::Icon;
+use crate::run_place::RunsAt;
 use crate::theme::{
     self, Tokens, SPACE_1H, SPACE_2, SPACE_3, SPACE_6, TEXT_SM, TEXT_XL, TEXT_XS, TEXT_XS_H,
 };
@@ -200,14 +201,20 @@ fn under_header(
 /// A project with every tab closed, which would otherwise show nothing to click.
 fn empty_stage(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
     let hint = |id: CommandId| crate::keymap::hint(id, cx);
-    let terminals =
-        (bench.project()).is_none_or(|project| bench.runs_there(&bench.place(), &project.id));
+    let place = bench.place();
+    let runs =
+        (bench.project()).map_or(RunsAt::There, |project| bench.runs_at(&place, &project.id));
+    let terminals = matches!(runs, RunsAt::There);
+    let kept = bench
+        .project()
+        .and_then(|project| bench.kept_words(&place, project));
     let openers = div()
         .flex()
         .gap(SPACE_2)
         .child(
             Button::new("empty-new-agent", t!("New agent"), Variant::Outline)
                 .keys(hint(actions::NewChat::ID))
+                .disabled(matches!(runs, RunsAt::Nowhere))
                 .on_click(cx.listener(|bench, _, window, cx| bench.new_chat(window, cx))),
         )
         .children(terminals.then(|| {
@@ -233,6 +240,7 @@ fn empty_stage(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoEleme
         );
     div().size_full().flex().child(
         ui::EmptyState::new(Icon::Folder, t!("Nothing open in this project"))
+            .when_some(kept, |empty, kept| empty.why(kept))
             .action(openers)
             .filling(),
     )

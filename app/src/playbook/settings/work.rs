@@ -36,7 +36,7 @@ pub(super) fn work_landing_group(
 ) -> Option<Vec<AnyElement>> {
     let mut rows = Vec::new();
     let project = bench.project_at(folder);
-    let has_code = project.is_none_or(|project| !project.repos.is_empty());
+    let has_code = !super::without_code(bench, folder);
     let has_repos = project.is_some_and(|project| project.has_local_repos());
 
     if has_repos && match_row(query, "new chats start in a worktree edits branch") {

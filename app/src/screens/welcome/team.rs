@@ -37,20 +37,32 @@ pub(super) fn read(bench: &mut Workbench, cx: &mut Context<Workbench>) {
         welcome.join_failed = false;
     }
     let here = Target::here(&bench.asks);
+    let models = here.request_typed::<call::ModelProviders>(NoParams {});
     cx.spawn(async move |bench, cx| {
-        let models = here
-            .request_typed::<call::ModelProviders>(NoParams {})
-            .await
-            .unwrap_or_default();
+        let models = models.await.unwrap_or_default();
+        let _ = bench.update(cx, |bench, cx| {
+            if let Some(welcome) = welcome_of(bench) {
+                welcome.team_models = Some(
+                    (models.into_iter())
+                        .filter(|provider| provider.connected)
+                        .filter_map(|provider| Some(provider.org?.id))
+                        .collect(),
+                );
+            }
+            redraw(bench, cx);
+        });
+    })
+    .detach();
+    cx.spawn(async move |bench, cx| {
         let synced = here
             .request_typed::<call::OrgCatalogSync>(OrgCatalogSyncParams { org_id: None })
             .await;
         let _ = bench.update(cx, |bench, cx| {
+            // An organization that didn't answer is left out of the count, not reported.
+            let orgs = crate::servers::orgs(bench).len();
             if let Some(welcome) = welcome_of(bench) {
                 welcome.joining = false;
-                welcome.join_failed = synced.is_err();
-                welcome.team_models =
-                    (models.iter()).any(|provider| provider.connected && provider.org.is_some());
+                welcome.join_failed = !synced.is_ok_and(|synced| synced.synced_orgs >= orgs);
             }
             redraw(bench, cx);
         });
@@ -60,24 +72,35 @@ pub(super) fn read(bench: &mut Workbench, cx: &mut Context<Workbench>) {
 
 /// Whether everything needed to say what comes next has been read.
 pub(super) fn settled(bench: &Workbench, welcome: &Welcome) -> bool {
-    !welcome.joining && bench.agent_setup.found.is_some()
+    if team_projects(bench).is_empty() {
+        return !welcome.joining;
+    }
+    bench.agent_setup.found.is_some()
+        && (welcome.team_models.is_some() || !needs_agent(bench, welcome))
 }
 
 /// Whether an agent still has to be set up here. A team with its own host or models brings one.
 pub(super) fn needs_agent(bench: &Workbench, welcome: &Welcome) -> bool {
-    let team_host = (bench.feeds.hosts())
-        .filter_map(|(_, feed)| feed.view.as_deref())
-        .any(|view| view.shed.is_some());
-    usable_agents(bench) == 0 && !welcome.team_models && !team_host
+    let org = (chosen_project(bench, welcome))
+        .and_then(|project| project.org_project.as_ref())
+        .map(|link| link.org_id.as_str());
+    let brought = org.is_some_and(|org| {
+        let models = (welcome.team_models.iter().flatten()).any(|known| known == org);
+        models || bench.org_host_answers(org)
+    });
+    usable_agents(bench) == 0 && !brought
 }
 
-pub(super) fn chosen_project(bench: &Workbench, welcome: &Welcome) -> Option<String> {
+/// The project the person pointed at last, or the first one listed.
+pub(super) fn chosen_project<'a>(
+    bench: &'a Workbench,
+    welcome: &Welcome,
+) -> Option<&'a ProjectInfo> {
     let projects = team_projects(bench);
-    let at = match welcome.at {
-        Some(Stop::Row(at)) => at,
-        _ => 0,
-    };
-    (projects.get(at).or(projects.first())).map(|project| project.id.clone())
+    (projects.iter())
+        .find(|project| Some(&project.id) == welcome.joined.as_ref())
+        .or(projects.first())
+        .copied()
 }
 
 /// Opens the team project the person chose, with nothing to pick on this host.
@@ -85,7 +108,7 @@ pub(super) fn finish(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     let Some(welcome) = welcome_in(bench) else {
         return;
     };
-    let Some(project) = welcome.joined.clone() else {
+    let Some(project) = chosen_project(bench, welcome).map(|project| project.id.clone()) else {
         return;
     };
     let (required, agent) = (welcome.required, welcome.chosen.clone());
@@ -161,15 +184,15 @@ fn project_row(
 pub(super) fn team_pane(
     bench: &Workbench,
     welcome: &Welcome,
-    lit: Option<Stop>,
     room: Room,
     this: &Entity<Workbench>,
     cx: &App,
 ) -> Div {
     let t = Tokens::get(cx).clone();
+    let chosen = chosen_project(bench, welcome).map(|project| project.id.as_str());
     let mut rows: Vec<AnyElement> = (team_projects(bench).into_iter().enumerate())
         .map(|(at, project)| {
-            let on = lit == Some(Stop::Row(at));
+            let on = chosen == Some(project.id.as_str());
             project_row(bench, at, project, on, room, this, cx)
         })
         .collect();
@@ -223,10 +246,11 @@ pub(super) fn team_pane(
         )
 }
 
-/// A sign-in that went through while the welcome is up leads on to the team's projects.
-pub fn signed_in(bench: &mut Workbench, cx: &mut Context<Workbench>) {
+/// A sign-in that went through while the welcome is up leads on to the team's projects, unless
+/// the person gave up on it (`waited` is false) and has moved on since.
+pub fn signed_in(bench: &mut Workbench, waited: bool, cx: &mut Context<Workbench>) {
     if let Some(welcome) = welcome_of(bench) {
-        welcome.signed_in = true;
+        welcome.signed_in |= waited || welcome.stage == Stage::Start;
         redraw(bench, cx);
     }
 }

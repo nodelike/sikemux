@@ -129,7 +129,7 @@ pub(super) fn repos_group(
     if project.repos.is_empty() && match_row(query, "repositories git attach") {
         rows.push(setting_row(
             t!("No code attached"),
-            Some(t!("Chats, tasks and files work without it.").into()),
+            None,
             true,
             narrow,
             div().into_any_element(),

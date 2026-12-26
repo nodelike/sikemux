@@ -607,7 +607,8 @@ impl Workbench {
             return;
         };
         if !self.runs_there(&self.place(), &saved.project) {
-            return self.say_kept(&self.place(), &saved.project, cx);
+            let (launcher, project) = (saved.provider.clone(), saved.project.clone());
+            return self.open_chat_where_it_runs(self.place(), launcher, &project, None, cx);
         }
         let launcher = self.launchers().iter().find(|launcher| {
             launcher.provider == saved.provider

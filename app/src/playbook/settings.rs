@@ -41,12 +41,8 @@ pub(super) fn filter_count(
         "name rename project".to_owned(),
         format!("folder path {folder}"),
         "space".to_owned(),
-        "code repositories git attach detach main".to_owned(),
         "browser profile".to_owned(),
-        "language servers lsp trust".to_owned(),
-        "new chats start in a worktree".to_owned(),
         "who lands agents you".to_owned(),
-        "landed means committed pushed merged".to_owned(),
         "when a turn ends".to_owned(),
         format!("check command {check_text}"),
         "same for every project notifications limits quiet hours outbound host-wide".to_owned(),
@@ -57,8 +53,14 @@ pub(super) fn filter_count(
         "branch git",
         "new checkouts setup verify fresh checkout sikemux.json",
         "ports heavy commands one at a time",
+        "code repositories git attach detach main",
+        "new chats start in a worktree",
+        "landed means committed pushed merged",
+        "language servers lsp trust",
     ];
-    if !without_code(bench, folder) {
+    if without_code(bench, folder) {
+        hits += usize::from("repositories git attach".contains(query));
+    } else {
         hits += code_rows.iter().filter(|hay| hay.contains(query)).count();
     }
     for hay in &static_rows {

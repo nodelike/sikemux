@@ -12,6 +12,7 @@ use sikemux_wire::protocol::PermissionMode;
 use crate::core::Target;
 use crate::hosts::{HostChoice, Place};
 use crate::icons::Icon;
+use crate::org_projects::Access;
 use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, TEXT_SM};
 use crate::workbench::Workbench;
 use crate::{toast, ui};
@@ -29,6 +30,7 @@ pub(crate) enum RunsAt {
 fn kept(project: &ProjectInfo) -> Option<&OrgProjectLink> {
     (project.org_project.as_ref())
         .filter(|link| link.execution_policy == Some(ProjectExecutionPolicy::ShedOnly))
+        .filter(|_| !Access::of(project).ended())
 }
 
 fn is_host_of(view: &DeviceView, org: &str) -> bool {
@@ -39,6 +41,14 @@ impl Workbench {
     fn held_at(&self, place: &Place, project: &str) -> Option<&ProjectInfo> {
         let view = self.feeds.at(place)?.view.as_deref()?;
         (view.workspace.projects.iter()).find(|held| held.id == project)
+    }
+
+    /// Whether a host of `org` can be reached from here right now.
+    pub(crate) fn org_host_answers(&self, org: &str) -> bool {
+        (self.feeds.hosts())
+            .filter(|(_, feed)| feed.reached)
+            .filter_map(|(_, feed)| feed.view.as_deref())
+            .any(|view| is_host_of(view, org))
     }
 
     pub(crate) fn runs_at(&self, place: &Place, project: &str) -> RunsAt {
@@ -72,6 +82,25 @@ impl Workbench {
         matches!(self.runs_at(place, project), RunsAt::There)
     }
 
+    /// Whether work of `project`, held in front, may be sent to `host`, or stay where it is
+    /// without one.
+    pub(crate) fn may_run_on(&self, project: &str, host: Option<&str>) -> bool {
+        match (self.runs_at(&self.place(), project), host) {
+            (RunsAt::There, None) => true,
+            (RunsAt::There, Some(host)) => self
+                .held_at(&self.place(), project)
+                .and_then(kept)
+                .is_none_or(|link| self.is_org_host(host, &link.org_id)),
+            (RunsAt::OrgHost { host: org, .. }, Some(host)) => org == host,
+            (RunsAt::OrgHost { .. }, None) | (RunsAt::Nowhere, _) => false,
+        }
+    }
+
+    fn is_org_host(&self, host: &str, org: &str) -> bool {
+        (self.feeds.host(host).and_then(|feed| feed.view.as_deref()))
+            .is_some_and(|view| is_host_of(view, org))
+    }
+
     /// Opens a new chat with `launcher` in `project`, on the organization's host when its work
     /// is kept there.
     pub(crate) fn open_chat_where_it_runs(
@@ -95,8 +124,8 @@ impl Workbench {
                             .find(|known| known.provider == provider)
                             .or(launchers.first())
                     })
-                    .map(|known| known.id.clone());
-                let Some(launcher) = there else {
+                    .map(|known| (known.id.clone(), known.provider.clone()));
+                let Some((launcher, started)) = there else {
                     let name = self.host_name(&host);
                     return self.notify(
                         toast::error(t!("{host} has no agent to start", host = name)),
@@ -105,6 +134,15 @@ impl Workbench {
                 };
                 Target::new(&self.asks, Place::Account(host.clone()))
                     .open_new_chat(launcher, project, mode);
+                if !provider.is_empty() && started != provider {
+                    let words = t!(
+                        "{host} doesn't have {wanted}, so {started} started instead.",
+                        host = self.host_name(&host),
+                        wanted = self.agent_name(&provider),
+                        started = self.agent_name(&started)
+                    );
+                    self.notify(toast::info(words), cx);
+                }
                 self.choose_host(HostChoice::Account(host), cx);
             }
             RunsAt::Nowhere => self.say_kept(&place, project, cx),

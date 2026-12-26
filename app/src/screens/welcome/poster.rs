@@ -354,6 +354,9 @@ pub(super) fn team_poster(
     let agent_first = needs_agent(bench, welcome);
     let words = match (empty, welcome.joining) {
         (true, true) => t!("Getting your team's projects."),
+        (true, false) if welcome.join_failed => {
+            t!("Check your connection and try again, or start with your own folders.")
+        }
         (true, false) => t!("Ask your team to add you to one, or start with your own folders."),
         (false, _) => t!("Choose where to begin. The others stay in your project list."),
     };
@@ -376,7 +379,7 @@ pub(super) fn team_poster(
     } else {
         extras.push(quiet(
             "welcome-local",
-            t!("Start locally instead").to_owned(),
+            format!("{} ›", t!("Start locally instead")),
             Stop::Local,
             lit,
             room,
