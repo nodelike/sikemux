@@ -212,7 +212,7 @@ function PasteLink({
           Back
         </a>
       }
-      say="If a link brought you here, it has no invite in it. Ask the org's owner or an admin for a new one."
+      say="Came from a link? This link doesn't include an invite. Ask the org's owner or an admin for a new one."
     >
       <form
         onSubmit={(event) => {
@@ -230,7 +230,7 @@ function PasteLink({
           <span className="gfi">
             <input
               aria-label="Invite link"
-              placeholder={`${location.host}${JOIN}#…`}
+              placeholder={`${window.location.origin}${JOIN}#…`}
               value={link}
               autoFocus
               autoComplete="off"

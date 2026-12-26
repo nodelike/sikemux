@@ -31,12 +31,16 @@ const RULES = (["every_member", "admins_approve"] as const).map((value) => ({
   name: RULE_WORDS[value],
 }));
 
-export function PolicyPage(part: OrgPart) {
+export function PolicyPage({
+  onSettled,
+  ...part
+}: OrgPart & { onSettled: () => void }) {
   const { org, team, follow } = part;
   const editable = runs(org) && changeable(org, team);
-  const Repos = slots.policyRepos ?? OrgRepos;
+  const Repos = slots.policyRepos;
   return (
     <Page
+      narrow
       title="Policies & approvals"
       sub={
         runs(org)
@@ -46,14 +50,22 @@ export function PolicyPage(part: OrgPart) {
       notice={<OrgNotice org={org} team={team} follow={follow} />}
     >
       <Slots at="policyTop" {...part} editable={editable} />
-      <Repos {...part} editable={editable} />
+      {Repos ? (
+        <Repos {...part} editable={editable} />
+      ) : (
+        <OrgRepos {...part} editable={editable} onSettled={onSettled} />
+      )}
       <Teammates {...part} editable={editable} />
       <Slots at="policyEnd" {...part} editable={editable} />
     </Page>
   );
 }
 
-function OrgRepos({ org, editable }: SlotPart) {
+function OrgRepos({
+  org,
+  editable,
+  onSettled,
+}: SlotPart & { onSettled: () => void }) {
   const client = useClient();
   const say = useToast();
   const repos = useLoad(async () => {
@@ -83,7 +95,10 @@ function OrgRepos({ org, editable }: SlotPart) {
         requests={repos.data?.requests}
         manager={runs(org)}
         open={editable}
-        onChanged={changed}
+        onChanged={(text) => {
+          changed(text);
+          onSettled();
+        }}
       />
       <RepoSources
         org={org}
@@ -275,7 +290,7 @@ function Teammates({ org, editable }: SlotPart) {
           name="Who can add a rule"
           detail={
             shown.ruleAdding === "every_member"
-              ? "Rules every agent in the org follows. Anyone's new rule counts at once."
+              ? "Rules every agent in the org follows. New rules apply right away."
               : "Rules every agent in the org follows. A member's new rule waits for an owner or admin, who approves it in the Sikemux app."
           }
           end={

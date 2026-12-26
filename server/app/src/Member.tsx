@@ -79,6 +79,9 @@ export function MemberPage({
   const managed = Boolean(
     member && !member.you && open && manages(org.role, member.role),
   );
+  const removable = Boolean(
+    member && !member.you && manages(org.role, member.role),
+  );
   const wanted = query.trim().toLowerCase();
   const mine = member
     ? groups?.filter((group) => group.members.includes(member.id))
@@ -207,7 +210,7 @@ export function MemberPage({
               <Btn bad disabled={soleOwner} onClick={() => ask("leave")}>
                 Leave org
               </Btn>
-            ) : managed ? (
+            ) : removable ? (
               <Btn bad onClick={() => ask("remove")}>
                 Remove
               </Btn>

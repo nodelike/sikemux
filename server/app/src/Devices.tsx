@@ -293,7 +293,9 @@ export function DevicesPage({
                   {onHosts ? (
                     <>
                       <Td from="wide">
-                        <span className="cap-first">{device.channel}</span>
+                        <span className="cap-first">
+                          {device.channel ?? "—"}
+                        </span>
                       </Td>
                       <Td from="mid">
                         <span className="mono" title={device.key}>

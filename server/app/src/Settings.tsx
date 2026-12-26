@@ -71,6 +71,7 @@ export function SettingsPage({
   const { org, team, follow } = part;
   return (
     <Page
+      narrow
       title="Settings"
       sub={
         runs(org)
@@ -392,7 +393,7 @@ function DomainRow({
   const [removing, setRemoving] = useState(false);
   const verified = domain.verifiedAt !== null;
   const since = domain.verifiedAt
-    ? ` Verified ${formatDay(domain.verifiedAt, "short")}.`
+    ? ` Verified ${formatDay(domain.verifiedAt, "short").replaceAll(" ", "\u00a0")}.`
     : "";
 
   const setJoining = (joining: OrgDomainJoining) => {
@@ -436,7 +437,7 @@ function DomainRow({
           {domain.domain}
           {verified ? null : (
             <StatusPill tone={missing ? "bad" : "wait"}>
-              {missing ? "No record yet" : "Waiting for its record"}
+              {missing ? "No record yet" : "Waiting for DNS record"}
             </StatusPill>
           )}
         </>
@@ -493,8 +494,8 @@ function DomainRow({
       ) : (
         <>
           <p className="dt">
-            Add this TXT record where {domain.domain} lives, then verify it. It
-            can take up to an hour to show.
+            Add this TXT record at your DNS provider, then verify it. It can
+            take up to an hour to show.
           </p>
           <CopyBox
             lines={[
@@ -585,7 +586,7 @@ function AddDomain({
         />
       </Labelled>
       <p className="hint">
-        Next you add a TXT record where the domain lives, to show it's yours.
+        Next you add a TXT record at your DNS provider, to show it's yours.
       </p>
       <Choices
         label="How people with an address there join"

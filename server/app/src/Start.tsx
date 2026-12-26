@@ -132,9 +132,8 @@ export function StartPage({
       <Section
         foot={
           <>
-            Hold a seat on another account? Sign in with that account once and
-            its seat moves here. It must hold nothing but the seat.{" "}
-            <BringSeat />
+            Have a seat on another account? <BringSeat /> That account must have
+            nothing else on it.
           </>
         }
       >

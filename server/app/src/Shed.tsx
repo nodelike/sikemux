@@ -90,7 +90,6 @@ export function ShedBoxes({
   const forSale = buying && boxes.length > 0;
   const [interval, setInterval] = useState<BillingInterval>("month");
   if (!forSale && bought.length === 0) return null;
-  const one = bought.length === 1 && bought[0]?.quantity === 1;
   return (
     <Section
       label="Shed boxes"
@@ -104,13 +103,12 @@ export function ShedBoxes({
         ) : null
       }
       foot={
-        <span className="staff-only fine">
-          <IconLock size={12} />
-          Staff only until boxes are provisioned.
-          {bought.length > 0
-            ? ` Nothing is provisioned behind ${one ? "this box" : "these boxes"} yet: no machine runs, and nothing is used. Boxes join your Hosts the day they ship.`
-            : " Nothing runs behind a bought box yet."}
-        </span>
+        buying ? (
+          <span className="staff-only fine">
+            <IconLock size={12} />
+            Staff preview. No machine runs behind a box yet.
+          </span>
+        ) : null
       }
     >
       <Rows>
@@ -252,17 +250,14 @@ export function ShedNotHost({ follow }: { follow: Follow }) {
   const [buyingId, setBuyingId] = useState<string>();
   if (!load) return null;
   const bought = boxesOf(load);
-  const aside = (
-    <span className="fine">Staff only until boxes are provisioned</span>
-  );
+  const aside = <span className="fine">Staff preview</span>;
   if (bought.length > 0) {
-    const one = bought.length === 1 && bought[0]?.quantity === 1;
     return (
       <Section
         label="Shed"
         count={bought.length}
         aside={aside}
-        foot={`Nothing is provisioned behind ${one ? "this box" : "these boxes"} yet. ${one ? "It joins" : "They join"} this list once boxes ship.`}
+        foot="No machine runs behind a box yet."
       >
         <Rows>
           {bought.map((sub) => {

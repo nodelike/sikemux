@@ -75,11 +75,7 @@ export function AuditLogPage({ org }: { org: Org }) {
 
   const search = (
     <Toolbar>
-      <SearchBar
-        label="Filter loaded entries"
-        value={query}
-        onChange={setQuery}
-      />
+      <SearchBar label="Filter entries" value={query} onChange={setQuery} />
     </Toolbar>
   );
   if (!loaded.data)
@@ -308,11 +304,11 @@ function auditLine(
       return entry.to === "owner"
         ? renderParts(["handed ", strong(about), " ownership"])
         : renderParts([
-            "made ",
+            "changed ",
             strong(about),
-            " ",
+            ...(entry.from ? [" from ", role(entry.from)] : []),
+            " to ",
             strong(role(entry.to)),
-            ...(entry.from ? [", was ", role(entry.from)] : []),
           ]);
     case "invite_created":
       return renderParts([

@@ -70,10 +70,19 @@ export function OrgBillingPage({
         load={load}
         reload={reload}
         sub={subOf(org)}
+        planRows={4}
         failBody="We couldn't reach Sikemux. Nothing was changed."
       />
     );
-  return <OrgBill loaded={load} org={org} team={team} reload={reload} />;
+  return (
+    <OrgBill
+      loaded={load}
+      org={org}
+      version={version}
+      team={team}
+      reload={reload}
+    />
+  );
 }
 
 const subOf = (org: Org) => `The plan, seats and invoices for ${org.name}.`;
@@ -81,11 +90,13 @@ const subOf = (org: Org) => `The plan, seats and invoices for ${org.name}.`;
 function OrgBill({
   loaded,
   org,
+  version,
   team,
   reload,
 }: {
   loaded: LoadedBill;
   org: Org;
+  version: number;
   team: OrgPart["team"];
   reload: () => void;
 }) {
@@ -120,7 +131,7 @@ function OrgBill({
   const people = useLoad(async () => {
     const routes = await client("see who holds the seats");
     return (await routes.listOrgMembers(org.id)).members.length;
-  }, org.id).data;
+  }, `${org.id}:${version}`).data;
   const heldWords =
     people === undefined
       ? `${org.seats.held} used by members and open invites.`
@@ -283,6 +294,7 @@ function OrgBill({
 
   return (
     <Page
+      narrow
       title={
         <>
           Billing <TestMode live={live} />
@@ -438,7 +450,7 @@ function OrgBill({
           <Rows>
             <Row
               wrap
-              name="Cancel Team"
+              name="Cancel plan"
               detail={`Everyone keeps it until ${ends}, the end of the month you paid for.`}
               end={
                 <Btn bad onClick={() => setOpen("cancel")}>
