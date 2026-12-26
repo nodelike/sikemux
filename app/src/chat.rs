@@ -741,7 +741,7 @@ impl Chat {
         std::mem::take(&mut self.head_moved)
     }
 
-    fn last_said(&self, cx: &App) -> u64 {
+    pub(crate) fn last_said(&self, cx: &App) -> u64 {
         said_at(self.transcript.read(cx).rows())
     }
 

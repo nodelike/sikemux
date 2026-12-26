@@ -2543,6 +2543,166 @@ async fn joined_call_answers_remaining_open_questions_when_sibling_already_answe
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn answer_call_returns_promptly_when_agent_delivery_is_slow() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::access::Peer;
+    use crate::server::names::Adopted;
+    use crate::server::parts::Parts;
+    use crate::server::person_calls;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+    use sikemux_chat::server::chat::{ChatCommand, Delivery, Origin as ChatOrigin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_view::calls::{AnswerCallParams, CallResult, CallState};
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
+
+    let data = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("project");
+    let path = project.path.to_string_lossy().into_owned();
+
+    let draft: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({
+            "id": "slow-agent",
+            "provider": "claude",
+            "project": project.id,
+            "cwd": project.path,
+            "title": "Slow",
+            "permissionMode": "auto",
+            "asleep": false,
+        }))
+        .expect("draft");
+    core.workspaces().put_agent_draft(draft).expect("agent");
+    core.names().adopt(
+        Adopted {
+            agent_id: "slow-agent",
+            name: "Slow",
+            project: path.clone(),
+            parent: None,
+            provider: "claude",
+            reports: false,
+            task: None,
+        },
+        HashSet::from(["slow-agent".to_owned()]),
+    );
+
+    let launch = ChatLaunch {
+        agent_id: "slow-agent".to_owned(),
+        provider: "claude".to_owned(),
+        cwd: project.path.clone(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut inserted = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .expect("chat inserted");
+    inserted.chat.mark_ready(ChatStart {
+        session_id: "ses-slow".into(),
+        capabilities: serde_json::Value::Null,
+        setup: serde_json::Value::Null,
+    });
+    let received: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let seen = received.clone();
+    tokio::spawn(async move {
+        while let Some(cmd) = inserted.queue.recv().await {
+            if let ChatCommand::Letter { text, reply, .. } = cmd {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                seen.lock().unwrap().push(text);
+                let _ = reply.send(Delivery::NewTurn);
+            }
+        }
+    });
+
+    let req = HarnessRequest {
+        id: "slow-ask-1".into(),
+        project: path,
+        agent_id: Some("slow-agent".into()),
+        method: "agent.ask".into(),
+        params: serde_json::json!({
+            "title": "Ship build",
+            "question": "Ship the build now?",
+            "choices": ["Ship", "Hold"],
+        }),
+    };
+    let question_id = super::ask(&core, &req)
+        .await
+        .expect("ask raised")
+        .get("questionId")
+        .and_then(|v| v.as_str())
+        .expect("questionId")
+        .to_owned();
+    super::settle(&core);
+    let call_id = person_calls::asked_by(&core, &question_id)
+        .expect("open person call")
+        .id;
+
+    let started = Instant::now();
+    person_calls::answer(
+        &core,
+        &Peer::App,
+        AnswerCallParams {
+            id: call_id.clone(),
+            option: Some("1".into()),
+            ..AnswerCallParams::default()
+        },
+    )
+    .await
+    .expect("answer call succeeds without waiting for slow delivery");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(350),
+        "person_calls::answer blocked {elapsed:?} on slow downstream delivery"
+    );
+
+    let call = person_calls::shown(&core)
+        .into_iter()
+        .find(|c| c.id == call_id)
+        .expect("call still in shown");
+    assert_eq!(call.state, CallState::Answered);
+    assert!(!core.harness().questions.is_open(&question_id));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if !received.lock().unwrap().is_empty() {
+            let settled = person_calls::shown(&core)
+                .into_iter()
+                .find(|c| c.id == call_id);
+            if settled
+                .as_ref()
+                .and_then(|c| c.outcome.as_ref())
+                .map(|o| o.result)
+                == Some(CallResult::Heard)
+            {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background delivery never reached the slow agent"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn lead_can_ask_with_direct_worker_tab_id_but_not_unrelated_agent_tab() {
     use crate::cli::protocol::HarnessRequest;
     use crate::server::goals::set_desks;

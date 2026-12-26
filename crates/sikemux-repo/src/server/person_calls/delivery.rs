@@ -81,6 +81,28 @@ pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> 
     };
     let evidence_expanded = params.evidence_expanded;
     crate::server::chat::prompt::check_attachments(&params.paths)?;
+    if core.person_calls().all_questions_closed(core, &call.id) {
+        core.person_calls().settle(&call.id, CallResult::Withdrawn);
+        let work_id = call
+            .work_id
+            .as_deref()
+            .and_then(|raw| raw.trim().trim_start_matches('#').parse::<u64>().ok());
+        let harness = (!call.asker.cli.trim().is_empty()).then_some(call.asker.cli.as_str());
+        (core.repo_above().ask_settled)(
+            core,
+            &call.id,
+            work_id,
+            harness,
+            epoch_ms().saturating_sub(call.raised_at),
+            true,
+            None,
+            !call.options.is_empty(),
+            None,
+            &call.asker.agent_id,
+        );
+        core.person_calls().changed_now(core);
+        return Err(CoreError::of(ErrorKind::NotPending, ALREADY_ANSWERED));
+    }
     let (call, source) = core.person_calls().take_answer(&call.id, answer)?;
     if let Err(error) = core.person_calls().starting_on_yes(&call.id) {
         return Err(core.person_calls().unanswer(core, &call.id, error));
@@ -105,7 +127,7 @@ pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> 
     if params.from_push {
         core.person_calls().note_push_action_tapped();
     }
-    core.person_calls().changed(core);
+    core.person_calls().changed_now(core);
     let core = core.clone();
     let mut delivering = tokio::spawn(async move {
         let reached = Box::pin(deliver(&core, &call, &source, typed, params.paths)).await;
@@ -132,6 +154,8 @@ pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> 
                     &call.asker.agent_id,
                 );
             }
+            core.person_calls().changed_now(&core);
+        } else {
             core.person_calls().changed(&core);
         }
         reached
@@ -151,9 +175,9 @@ pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> 
     }
 }
 
-/// How long answering a call waits for the answer to reach the asker, so a quick failure still
-/// says why in the reply.
-const REPLY_WAITS_FOR_DELIVERY: Duration = Duration::from_secs(2);
+/// How long answering a call waits for the answer to reach the asker, so an immediate failure
+/// still reports in the reply without blocking the UI on slow agent wakes or remote relays.
+const REPLY_WAITS_FOR_DELIVERY: Duration = Duration::from_millis(50);
 
 /// Takes the answer to whatever raised the call.
 pub(super) async fn deliver(

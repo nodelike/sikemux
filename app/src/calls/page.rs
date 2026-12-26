@@ -42,20 +42,20 @@ pub(crate) fn project_of(bench: &Workbench, agent: &str) -> Option<String> {
 }
 
 pub(crate) fn waiting_on_desk(bench: &Workbench, agent: &str, cx: &App) -> usize {
-    bench.open_calls(&bench.place(), agent).len()
+    bench.open_calls(&bench.place(), agent, cx).len()
         + crate::chat::sign_in_card::pending_count_for(bench, agent, cx)
         + crate::chat::vault_cards::pending_count_for(bench, agent)
         + crate::chat::bug_cards::pending_count_for(bench, agent)
 }
 
-pub(crate) fn on_desk(bench: &Workbench, agent: &str) -> Vec<PersonCall> {
-    (bench.open_calls(&bench.place(), agent).into_iter())
+pub(crate) fn on_desk(bench: &Workbench, agent: &str, cx: &App) -> Vec<PersonCall> {
+    (bench.open_calls(&bench.place(), agent, cx).into_iter())
         .cloned()
         .collect()
 }
 
-pub(crate) fn snoozed_on_desk(bench: &Workbench, agent: &str) -> Vec<PersonCall> {
-    (bench.snoozed_calls(&bench.place(), agent).into_iter())
+pub(crate) fn snoozed_on_desk(bench: &Workbench, agent: &str, cx: &App) -> Vec<PersonCall> {
+    (bench.snoozed_calls(&bench.place(), agent, cx).into_iter())
         .cloned()
         .collect()
 }
@@ -159,11 +159,7 @@ impl Page {
 
     fn neighbour(&self, id: &str, forward: bool, cx: &App) -> Option<String> {
         let bench = self.bench.upgrade()?;
-        let cards = self.cards.read(cx);
-        let calls: Vec<PersonCall> = on_desk(bench.read(cx), &self.agent)
-            .into_iter()
-            .filter(|call| !cards.is_pending(&call.id))
-            .collect();
+        let calls = on_desk(bench.read(cx), &self.agent, cx);
         let pos = calls.iter().position(|call| call.id == id)?;
         let to = match forward {
             true => pos + 1,
@@ -305,11 +301,11 @@ impl Render for Page {
         let Some(bench) = self.bench.upgrade() else {
             return div().into_any_element();
         };
-        let (all_calls, snoozed, forwarded, target, vault_cards) = {
+        let (calls, snoozed, forwarded, target, vault_cards) = {
             let read = bench.read(cx);
             (
-                on_desk(read, &self.agent),
-                snoozed_on_desk(read, &self.agent),
+                on_desk(read, &self.agent, cx),
+                snoozed_on_desk(read, &self.agent, cx),
                 forwarded_on_desk(read, &self.agent),
                 read.target(),
                 (crate::chat::sign_in_card::cards_for(read, &self.agent, bench.downgrade(), cx)
@@ -328,13 +324,6 @@ impl Render for Page {
                 ))
                 .collect::<Vec<_>>(),
             )
-        };
-        let calls: Vec<PersonCall> = {
-            let cards = self.cards.read(cx);
-            all_calls
-                .into_iter()
-                .filter(|call| !cards.is_pending(&call.id))
-                .collect()
         };
         let through = Through {
             target: &target,
@@ -574,7 +563,7 @@ impl Workbench {
     pub(crate) fn asked_about(&self, page: &str, agent: &str, cx: &App) -> Option<PersonCall> {
         let asks = |call: &PersonCall| call.pages().any(|linked| linked.id == page);
         let opened = self.calls.read(cx).opened.as_deref();
-        let mut listed = on_desk(self, agent);
+        let mut listed = on_desk(self, agent, cx);
         listed.retain(asks);
         match listed
             .iter()

@@ -108,12 +108,30 @@ pub(crate) async fn answer_from_client(
         }
     }
     if !fallback.is_empty() {
-        answer_all(core, AnswersParams { answers: fallback })
-            .await
+        let taken = take_answers(core, AnswersParams { answers: fallback })
             .map_err(crate::server::CoreError::from)?;
+        let bg = core.clone();
+        let mut delivering = tokio::spawn(async move { deliver_taken(&bg, taken).await });
+        match tokio::time::timeout(ANSWER_WAITS_FOR_DELIVERY, &mut delivering).await {
+            Ok(reached) => reached
+                .unwrap_or(Ok(()))
+                .map_err(crate::server::CoreError::from)?,
+            Err(_) => {
+                tokio::spawn(async move {
+                    if let Ok(Err(error)) = delivering.await {
+                        eprintln!(
+                            "sikemux core: an answered question did not reach its asker, so it is open again: {error}"
+                        );
+                    }
+                });
+            }
+        }
     }
     Ok(())
 }
+
+/// How long answering a question waits for downstream delivery before returning promptly.
+const ANSWER_WAITS_FOR_DELIVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
 pub(crate) trait AnswerParamsExt: Sized {
     /// Writes the files and context into `answer`: what was typed, the files, then the context,
@@ -144,7 +162,16 @@ impl AnswerParamsExt for AnswerParams {
 /// The person's answers to questions asked together. Each asker gets all of
 /// its answers in one message, so the first does not start a turn before the
 /// rest arrive.
-pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> Result<(), String> {
+pub(crate) async fn answer_all(core: &Arc<Core>, params: AnswersParams) -> Result<(), String> {
+    let taken = take_answers(core, params)?;
+    deliver_taken(core, taken).await
+}
+
+type TakenAnswer = (Question, AnswerParams, String);
+
+/// Synchronously validates and marks the questions answered, emitting view/question updates
+/// immediately before any slow downstream delivery runs.
+fn take_answers(core: &Arc<Core>, mut params: AnswersParams) -> Result<Vec<TakenAnswer>, String> {
     attach_picked_pictures(core, &mut params.answers);
     params
         .answers
@@ -203,6 +230,11 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
             &question.id,
         );
     }
+    core.changed(What::ViewNow);
+    Ok(taken)
+}
+
+async fn deliver_taken(core: &Arc<Core>, taken: Vec<TakenAnswer>) -> Result<(), String> {
     let reopen = |questions: Vec<Question>| {
         let mut state = core.harness().questions.state.locked();
         state.answered.retain(|answered| {
@@ -226,6 +258,7 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
         for (project, task_id, ask_id) in relink {
             crate::server::board::link_ask(core, &project, task_id, &ask_id);
         }
+        core.changed(What::ViewNow);
     };
     // Each answer as the asker gets it, with what was done about it when that is not the answer itself.
     let mut letters: Vec<Letter> = Vec::new();
@@ -414,7 +447,14 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
             }
         }
         for letter in own {
-            copy_to_lead(core, &letter.question, &letter.text).await;
+            if matches!(letter.question.stage, Stage::Person { lead: Some(_), .. }) {
+                let core = core.clone();
+                let question = letter.question.clone();
+                let text = letter.text.clone();
+                tokio::spawn(async move {
+                    copy_to_lead(&core, &question, &text).await;
+                });
+            }
         }
     }
     crate::server::finished::moved(core);

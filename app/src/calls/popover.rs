@@ -149,8 +149,8 @@ pub(super) fn answered_in_chat<'a>(
 /// window reaches, with their count, which opens them; dimmed with no badge when only snoozed
 /// calls exist, and none while nothing is open.
 pub(crate) fn chip(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
-    let count = bench.count_everywhere();
-    let snoozed = bench.snoozed_count_everywhere();
+    let count = bench.count_everywhere(cx);
+    let snoozed = bench.snoozed_count_everywhere(cx);
     if count == 0 && snoozed == 0 {
         return None;
     }
@@ -224,13 +224,13 @@ pub(super) fn popover(
     let asks = bench.read(cx).asks.clone();
     let (calls, snoozed) = {
         let read = bench.read(cx);
-        let active: Vec<_> = (read.calls_everywhere().into_iter())
+        let active: Vec<_> = (read.calls_everywhere(cx).into_iter())
             .map(|(place, call)| {
                 let named = read.call_place(&place, call);
                 (Target::new(&asks, place), named, call.clone())
             })
             .collect();
-        let deferred: Vec<_> = (read.snoozed_everywhere().into_iter())
+        let deferred: Vec<_> = (read.snoozed_everywhere(cx).into_iter())
             .map(|(place, call)| {
                 let named = read.call_place(&place, call);
                 (Target::new(&asks, place), named, call.clone())
