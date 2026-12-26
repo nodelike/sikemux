@@ -2,7 +2,7 @@
 //! fired triggers, and subagents. Runs of messages between agents are in `team`.
 
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{ClickEvent, ElementId, Pixels};
+use gpui_kit::{ClickEvent, ElementId, Pixels, StyledText};
 
 use super::draft::Quoted;
 use super::*;
@@ -955,23 +955,20 @@ fn event_card(
         )
         .children(when);
     let summary = request.summary.as_ref().map(|summary| {
-        let (subject, happened) = match summary.split_once(" · ") {
-            Some((subject, happened)) => (subject.to_owned(), format!(" · {happened}")),
-            None => (summary.clone(), String::new()),
-        };
+        let happened = summary
+            .find(" · ")
+            .map(|at| (at..summary.len(), HighlightStyle::color(looks.faint)));
         div()
+            .w_full()
             .min_w_0()
             .pl(CARD_INDENT)
-            .flex()
             .font_family(theme::mono_font())
             .text_size(crate::theme::ui_text(TEXT_3XS_H))
-            .child(div().flex_none().text_color(looks.quiet).child(subject))
+            .text_color(looks.quiet)
             .child(
                 div()
-                    .min_w_0()
                     .truncate()
-                    .text_color(looks.faint)
-                    .child(happened),
+                    .child(StyledText::new(summary.clone()).with_highlights(happened)),
             )
     });
     let prompt_key = format!("fired:{id}:prompt");
@@ -1092,11 +1089,13 @@ fn request_payload(
             .child(
                 div()
                     .flex_none()
+                    .max_w(relative(0.5))
                     .text_color(looks.faint)
                     .child(header.name.clone()),
             )
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .text_color(looks.ink)
                     .child(header.value.clone()),
