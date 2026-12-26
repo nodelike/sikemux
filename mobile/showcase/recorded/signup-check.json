@@ -295,6 +295,17 @@
       "cut": false,
       "image": false
      },
+     "sent": {
+      "blocks": [
+       {
+        "t": "p",
+        "c": [
+         "Check the signup form for the same fixed width"
+        ]
+       }
+      ],
+      "n": 46
+     },
      "startedAt": 1794386227747,
      "endedAt": 1794386227948
     },

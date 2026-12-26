@@ -17,7 +17,7 @@ const swiftAvailable =
   spawnSync("xcrun", ["--find", "swiftc"]).status === 0;
 
 test(
-  "keeps a failed call inside a shut fold in the iOS transcript",
+  "keeps failed calls and sent messages inside a shut fold in the iOS transcript",
   { skip: !swiftAvailable },
   async () => {
     const dir = mkdtempSync(join(tmpdir(), "sikemux-ios-failed-call-"));
@@ -43,9 +43,11 @@ test(
         ],
         { stdio: "pipe" },
       );
-      const chat = join(root, "mobile/showcase/recorded/login-fix.json");
+      const chats = ["login-fix", "signup-check"].map((name) =>
+        join(root, `mobile/showcase/recorded/${name}.json`),
+      );
       assert.equal(
-        execFileSync(binary, [chat], { encoding: "utf8" }).trim(),
+        execFileSync(binary, chats, { encoding: "utf8" }).trim(),
         "ok",
       );
     } finally {
