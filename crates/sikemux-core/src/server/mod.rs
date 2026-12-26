@@ -1105,6 +1105,7 @@ pub(crate) async fn run_core(
         background.extend([
             tokio::spawn(usage::serve(core.clone(), data_dir.clone())),
             tokio::spawn(harness::page_index::serve(core.clone(), data_dir.clone())),
+            tokio::spawn(crate::cloud_state::serve(core.clone(), data_dir.clone())),
             tokio::spawn(harness::pages::serve_uploads(core.clone(), data_dir)),
         ]);
         merge_projects::watch_expiry(&core);
