@@ -90,6 +90,41 @@ async fn run_async(sub: &str, args: &[String]) -> Result<i32, String> {
             print_json(&answer)?;
             Ok(0)
         }
+        "attach-folder" => {
+            let raw_path =
+                positional(args, 0).ok_or("project attach-folder needs a folder PATH")?;
+            let path = resolve_path(&raw_path)?;
+            let name = flag_value(args, "--name");
+            let answer = core
+                .call(
+                    "attachProjectFolder",
+                    json!({
+                        "projectId": project,
+                        "path": path,
+                        "name": name,
+                    }),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            print_json(&answer)?;
+            Ok(0)
+        }
+        "detach-folder" => {
+            let folder =
+                positional(args, 0).ok_or("project detach-folder needs a FOLDER id or name")?;
+            let answer = core
+                .call(
+                    "detachProjectFolder",
+                    json!({
+                        "projectId": project,
+                        "folderId": folder,
+                    }),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            print_json(&answer)?;
+            Ok(0)
+        }
         other => Err(format!(
             "unknown `sikemux project` subcommand `{other}`; run `sikemux help project`"
         )),
