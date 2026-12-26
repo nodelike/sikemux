@@ -64,6 +64,8 @@ import { formatDay } from "./shared/lib/format";
 
 export const FREE_DURING_PREVIEW = "Free during preview";
 export const NOT_OPEN = "Buying is not open yet";
+const CARD_NOTE =
+  "The payment provider holds the card. We never see its number.";
 
 export type LoadedBill = {
   catalog: BillingCatalog;
@@ -249,7 +251,7 @@ export function BillNotLoaded({
             end={<Skeleton shape="line" size={96} />}
           />
         </Section>
-        <Section label="Payment method">
+        <Section label="Payment method" foot={CARD_NOTE}>
           <SkeletonRows rows={1} lead="squircle" />
         </Section>
         <Section label="Invoices">
@@ -491,10 +493,7 @@ export function PaymentMethod({
 }) {
   const portal = usePortal(query);
   return (
-    <Section
-      label="Payment method"
-      foot="The payment provider holds the card. We never see its number."
-    >
+    <Section label="Payment method" foot={CARD_NOTE}>
       <Rows>
         <Row
           lead={
