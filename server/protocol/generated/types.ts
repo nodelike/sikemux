@@ -841,7 +841,7 @@ export interface HookChallenge {
 }
 
 /** What a host sends on a webhook connection. */
-export type HookClientMessage = HookHello | HookDone | HookPong;
+export type HookClientMessage = HookHello | HookDone | TriggerDone | HookPong;
 
 /** Why the server closed a webhook connection, as the WebSocket close code. */
 export const HookCloseCode = {
@@ -952,7 +952,13 @@ export type HookScopeId = string;
 
 /** What the server sends on a webhook connection. */
 export type HookServerMessage =
-  HookChallenge | HookReady | HookDelivered | HookPing | HookBye;
+  | HookChallenge
+  | HookReady
+  | HookDelivered
+  | TriggerDelivered
+  | TriggerWaitingCapability
+  | HookPing
+  | HookBye;
 
 /** The secret at the end of a webhook's address: 32 random bytes in lowercase hex. The host makes it and keeps it; the server keeps only its SHA-256. */
 export type HookToken = string;
@@ -2582,6 +2588,64 @@ export interface ScopeMemberRevokeResult {
   revokedAt: string;
 }
 
+/** A stored Class B cloud-synced trigger. */
+export interface ScopeTrigger {
+  triggerId: TriggerId;
+  scopeId: HookScopeId;
+  kind: TriggerKind;
+  scheduleSpec: TriggerScheduleSpec;
+  timezone: string;
+  nextFireAt: string | null;
+  misfirePolicy: TriggerMisfirePolicy;
+  requiredCapabilities: HookCapability[];
+  preferredHostKey: string | null;
+  targetKind: TriggerTargetKind;
+  epoch: number;
+  sealedSpec: string;
+  enabled: boolean;
+  pausedReason: string | null;
+  updatedAt: string;
+  deletedAt: string | null;
+}
+
+/** Triggers in one scope. */
+export interface ScopeTriggerList {
+  triggers: ScopeTrigger[];
+}
+
+/** Partial update for a Class B cloud-synced trigger. */
+export interface ScopeTriggerPatch {
+  scheduleSpec?: TriggerScheduleSpec;
+  timezone?: string;
+  misfirePolicy?: TriggerMisfirePolicy;
+  requiredCapabilities?: HookCapability[];
+  preferredHostKey?: DeviceKey;
+  clearPreferredHostKey?: boolean;
+  targetKind?: TriggerTargetKind;
+  epoch?: number;
+  sealedSpec?: string;
+  enabled?: boolean;
+  pausedReason?: string;
+  clearPausedReason?: boolean;
+}
+
+/** Create or replace a Class B cloud-synced trigger whose prompt and targets are E2EE in sealedSpec. */
+export interface ScopeTriggerPut {
+  scopeId: HookScopeId;
+  kind: TriggerKind;
+  scheduleSpec: TriggerScheduleSpec;
+  timezone: string;
+  misfirePolicy?: TriggerMisfirePolicy;
+  requiredCapabilities?: HookCapability[];
+  preferredHostKey?: DeviceKey;
+  targetKind: TriggerTargetKind;
+  epoch: number;
+  /** AES-256-GCM E2EE trigger payload sealed under the Scope Epoch Key, in standard base64. */
+  sealedSpec: string;
+  enabled?: boolean;
+  pausedReason?: string;
+}
+
 /** What the host sealed for the share's viewers: a 12-byte nonce, then AES-256-GCM ciphertext and tag, in unpadded base64url. The key lives only in the share's link, so the server cannot read it. */
 export type Sealed = string;
 
@@ -3091,6 +3155,91 @@ export const teamAccessValues: readonly TeamAccess[] = [
   "kept",
   "shut",
 ];
+
+/** A leased cloud trigger delivery for a capable host. Answer with trigger_done. */
+export interface TriggerDelivered {
+  type: "trigger_delivery";
+  delivery: TriggerDelivery;
+}
+
+/** A leased cloud trigger delivery dispatched to a capable host in the trigger's scope. */
+export interface TriggerDelivery {
+  id: HookDeliveryId;
+  triggerId: TriggerId;
+  scopeId: HookScopeId;
+  idempotencyKey: string;
+  dueAt: string;
+  kind: TriggerKind;
+  targetKind: TriggerTargetKind;
+  epoch: number;
+  sealedSpec: string;
+  fencingEpoch: number;
+  requiredCapabilities: HookCapability[];
+  attempt: number;
+}
+
+/** The host finished handling (or NACKed) a leased cloud trigger delivery. */
+export interface TriggerDone {
+  type: "trigger_done";
+  id: HookDeliveryId;
+  handled: boolean;
+  fencingEpoch?: number;
+}
+
+/** A cloud-synced trigger's identifier. */
+export type TriggerId = string;
+
+/** Cleartext trigger schedule or source kind. */
+export type TriggerKind =
+  "once" | "daily" | "every" | "webhook" | "mod" | "mail" | "ci" | "rundeck";
+export const triggerKindValues: readonly TriggerKind[] = [
+  "once",
+  "daily",
+  "every",
+  "webhook",
+  "mod",
+  "mail",
+  "ci",
+  "rundeck",
+];
+
+/** How missed schedule slots are handled when a host or ticker catches up. */
+export type TriggerMisfirePolicy = "fire_once" | "skip" | "catch_up_bounded";
+export const triggerMisfirePolicyValues: readonly TriggerMisfirePolicy[] = [
+  "fire_once",
+  "skip",
+  "catch_up_bounded",
+];
+
+/** Cleartext schedule parameters used by the cloud schedule ticker. */
+export interface TriggerScheduleSpec {
+  atMs?: number;
+  seconds?: number;
+  anchorMs?: number;
+  minute?: number;
+  weekdays?: number[];
+  cron?: string;
+}
+
+/** Cleartext target routing kind for capability-aware failover. */
+export type TriggerTargetKind = "chief" | "role" | "work" | "board" | "chat";
+export const triggerTargetKindValues: readonly TriggerTargetKind[] = [
+  "chief",
+  "role",
+  "work",
+  "board",
+  "chat",
+];
+
+/** A due cloud trigger delivery has no online capable host in its scope. */
+export interface TriggerWaitingCapability {
+  type: "trigger_waiting_capability";
+  id: HookDeliveryId;
+  triggerId: TriggerId;
+  scopeId: HookScopeId;
+  dueAt: string;
+  requiredCapabilities: HookCapability[];
+}
 
 /** Published public identity key bundle for a user. */
 export interface UserIdentityKey {
@@ -3736,6 +3885,10 @@ export interface Definitions {
   ScopeEpochWrapsPut: ScopeEpochWrapsPut;
   ScopeMemberRevoke: ScopeMemberRevoke;
   ScopeMemberRevokeResult: ScopeMemberRevokeResult;
+  ScopeTrigger: ScopeTrigger;
+  ScopeTriggerList: ScopeTriggerList;
+  ScopeTriggerPatch: ScopeTriggerPatch;
+  ScopeTriggerPut: ScopeTriggerPut;
   Sealed: Sealed;
   ShareAnswer: ShareAnswer;
   ShareAnswered: ShareAnswered;
@@ -3803,6 +3956,15 @@ export interface Definitions {
   SubscriptionId: SubscriptionId;
   SubscriptionStatus: SubscriptionStatus;
   TeamAccess: TeamAccess;
+  TriggerDelivered: TriggerDelivered;
+  TriggerDelivery: TriggerDelivery;
+  TriggerDone: TriggerDone;
+  TriggerId: TriggerId;
+  TriggerKind: TriggerKind;
+  TriggerMisfirePolicy: TriggerMisfirePolicy;
+  TriggerScheduleSpec: TriggerScheduleSpec;
+  TriggerTargetKind: TriggerTargetKind;
+  TriggerWaitingCapability: TriggerWaitingCapability;
   UserIdentityKey: UserIdentityKey;
   UserIdentityKeyPut: UserIdentityKeyPut;
   Vault: Vault;

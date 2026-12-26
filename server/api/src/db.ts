@@ -944,6 +944,74 @@ export interface Tables {
     compacted_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
     created_at: CreatedAt;
   };
+  scope_triggers: {
+    trigger_id: string;
+    scope_id: string;
+    user_id: string;
+    kind:
+      | "once"
+      | "daily"
+      | "every"
+      | "webhook"
+      | "mod"
+      | "mail"
+      | "ci"
+      | "rundeck";
+    schedule_spec: ColumnType<unknown, unknown, unknown>;
+    timezone: string;
+    next_fire_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    misfire_policy: "fire_once" | "skip" | "catch_up_bounded";
+    required_capabilities: ColumnType<string[], string[] | undefined, string[]>;
+    preferred_host_key: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    target_kind: "chief" | "role" | "work" | "board" | "chat";
+    epoch: number;
+    sealed_spec: Buffer;
+    enabled: ColumnType<boolean, boolean | undefined, boolean>;
+    paused_reason: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
+    deleted_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+  };
+  trigger_deliveries: {
+    id: Generated<string>;
+    trigger_id: string;
+    scope_id: string;
+    idempotency_key: string;
+    due_at: Date;
+    status:
+      "queued" | "leased" | "waiting_capability" | "acked" | "dead_letter";
+    lease_holder_host_key: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    lease_until: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    fencing_epoch: ColumnType<number, number | undefined, number>;
+    required_capabilities: ColumnType<string[], string[] | undefined, string[]>;
+    preferred_host_key: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    attempts: ColumnType<number, number | undefined, number>;
+    retry_at: ColumnType<Date, Date | undefined, Date>;
+    expires_at: Date;
+    waiting_notified_at: ColumnType<
+      Date | null,
+      Date | null | undefined,
+      Date | null
+    >;
+    created_at: CreatedAt;
+    acked_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+  };
 }
 
 export interface Database {

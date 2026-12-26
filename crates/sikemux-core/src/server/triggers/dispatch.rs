@@ -780,6 +780,9 @@ pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief
                 held: Vec::new(),
                 dropped: 0,
                 from_github: item.from_github,
+                timezone: None,
+                cloud_id: None,
+                scope_id: None,
             });
         }
     });
@@ -899,6 +902,9 @@ mod tests {
             held: Vec::new(),
             dropped: 0,
             from_github: false,
+            timezone: None,
+            cloud_id: None,
+            scope_id: None,
         }
     }
 

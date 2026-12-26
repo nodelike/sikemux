@@ -23,6 +23,7 @@ use super::Core;
 mod api;
 mod check;
 mod ci;
+pub(crate) mod cloud;
 pub mod dedupe;
 mod dispatch;
 mod github;
@@ -122,6 +123,12 @@ struct Trigger {
     dropped: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     from_github: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloud_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope_id: Option<String>,
 }
 
 fn is_zero(count: &u32) -> bool {
@@ -331,6 +338,7 @@ pub(crate) struct Triggers {
     parked: Mutex<park::ParkIndex>,
     ci_looking: Mutex<HashMap<u64, Option<bool>>>,
     ci_recently_fired: Mutex<VecDeque<(String, String, u64)>>,
+    scope_keys: Mutex<cloud::ScopeKeyMap>,
 }
 
 struct Firing {

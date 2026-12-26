@@ -24,7 +24,7 @@ use super::triggers::{self, HookDelivery};
 use super::{Core, CoreError, CoreResult};
 use crate::accounts::hooks::{
     Hook, HookAdd, HookClientMessage, HookCloseCode, HookDelivery as Received, HookDone,
-    HookHeader, HookHello, HookMethod, HookPong, HookRole, HookServerMessage,
+    HookHeader, HookHello, HookMethod, HookPong, HookRole, HookServerMessage, TriggerDone,
 };
 use crate::accounts::live::{parse_rfc3339, socket_url};
 use crate::accounts::socket::{self, Closed, Failures, Frame, Socket};
@@ -484,6 +484,25 @@ async fn session(core: &Arc<Core>, server: &ServerContext, url: &str) -> Ended {
                     }),
                 )
                 .await
+            }
+            HookServerMessage::TriggerDelivery(delivered) => {
+                let id = delivered.delivery.id.clone();
+                let fencing_epoch = delivered.delivery.fencing_epoch;
+                let handled =
+                    triggers::cloud::handle_trigger_delivery(core, delivered.delivery).await;
+                send(
+                    &mut socket,
+                    &HookClientMessage::TriggerDone(TriggerDone {
+                        id,
+                        handled,
+                        fencing_epoch: Some(fencing_epoch),
+                    }),
+                )
+                .await
+            }
+            HookServerMessage::TriggerWaitingCapability(waiting) => {
+                triggers::cloud::handle_waiting_capability(core, waiting);
+                true
             }
             HookServerMessage::Ping(_) => {
                 send(&mut socket, &HookClientMessage::Pong(HookPong {})).await

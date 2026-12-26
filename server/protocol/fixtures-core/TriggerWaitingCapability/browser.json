@@ -1,0 +1,8 @@
+{
+  "type": "trigger_waiting_capability",
+  "id": "42",
+  "triggerId": "trg_daily_standup_01",
+  "scopeId": "org:acme",
+  "dueAt": "2026-12-28T03:30:00.000Z",
+  "requiredCapabilities": ["browser", "vault"]
+}

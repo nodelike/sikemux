@@ -55,6 +55,9 @@ pub(crate) fn park_in_line(
             held: Vec::new(),
             dropped: 0,
             from_github: false,
+            timezone: None,
+            cloud_id: None,
+            scope_id: None,
         };
         state.triggers.push(trigger.clone());
         trigger
@@ -102,6 +105,9 @@ pub(crate) fn park_for_thing(
             held: Vec::new(),
             dropped: 0,
             from_github: false,
+            timezone: None,
+            cloud_id: None,
+            scope_id: None,
         };
         state.triggers.push(trigger.clone());
         trigger
@@ -258,6 +264,9 @@ fn watch_after_push(core: &Arc<Core>, watch: ci::CiWatch) {
                     held: Vec::new(),
                     dropped: 0,
                     from_github: false,
+                    timezone: None,
+                    cloud_id: None,
+                    scope_id: None,
                 });
             }
             (None, _) => {}

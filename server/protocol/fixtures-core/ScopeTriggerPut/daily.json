@@ -1,0 +1,16 @@
+{
+  "scopeId": "personal:user_2abc",
+  "kind": "daily",
+  "scheduleSpec": {
+    "minute": 540,
+    "weekdays": [1, 2, 3, 4, 5]
+  },
+  "timezone": "Asia/Kolkata",
+  "misfirePolicy": "fire_once",
+  "requiredCapabilities": ["browser"],
+  "preferredHostKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "targetKind": "chief",
+  "epoch": 1,
+  "sealedSpec": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5",
+  "enabled": true
+}

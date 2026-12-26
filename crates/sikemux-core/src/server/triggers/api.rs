@@ -19,7 +19,7 @@ use super::super::chat::reset::when;
 use super::super::Core;
 use super::dispatch::{next_after, next_daily, show};
 use super::{
-    check, ci, mail, on_mod, park, rundeck, webhook_filter, FiringGuard, Trigger,
+    check, ci, cloud, mail, on_mod, park, rundeck, webhook_filter, FiringGuard, Trigger,
     MAX_AHEAD_SECONDS, MAX_PER_AGENT, MAX_PER_BOARD, MAX_PROMPT_CHARS, MAX_TITLE_CHARS,
     MAX_TRIGGERS, MIN_EVERY_SECONDS, WEEKDAYS,
 };
@@ -267,6 +267,16 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             ));
         }
         state.next_id += 1;
+        let is_class_a = park.is_some() || check.is_some();
+        let timezone = matches!(
+            rule,
+            TriggerWhen::Once { .. } | TriggerWhen::Daily { .. } | TriggerWhen::Every { .. }
+        )
+        .then(cloud::detect_local_iana_timezone);
+        let cloud_id = (!is_class_a).then(cloud::new_cloud_trigger_id);
+        let scope_id = (!is_class_a)
+            .then(|| cloud::default_scope_id(core))
+            .flatten();
         let trigger = Trigger {
             id: state.next_id,
             agent_id: agent_id.clone(),
@@ -291,6 +301,9 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             held: Vec::new(),
             dropped: 0,
             from_github: false,
+            timezone,
+            cloud_id,
+            scope_id,
         };
         state.triggers.push(trigger.clone());
         Ok(trigger)
@@ -308,6 +321,7 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         }
     };
     show(core, &trigger);
+    cloud::sync_put_async(core, &trigger);
     if trigger.ci.is_some() {
         super::super::codehost::ci::start(core);
     }
@@ -438,6 +452,13 @@ pub(crate) async fn add_own(
             return Err(format!("This host already holds {MAX_TRIGGERS} triggers"));
         }
         state.next_id += 1;
+        let timezone = matches!(
+            rule,
+            TriggerWhen::Once { .. } | TriggerWhen::Daily { .. } | TriggerWhen::Every { .. }
+        )
+        .then(cloud::detect_local_iana_timezone);
+        let cloud_id = Some(cloud::new_cloud_trigger_id());
+        let scope_id = cloud::default_scope_id(core);
         let trigger = Trigger {
             id: state.next_id,
             agent_id,
@@ -462,6 +483,9 @@ pub(crate) async fn add_own(
             held: Vec::new(),
             dropped: 0,
             from_github: false,
+            timezone,
+            cloud_id,
+            scope_id,
         };
         state.triggers.push(trigger.clone());
         Ok(trigger)
@@ -476,6 +500,7 @@ pub(crate) async fn add_own(
         }
     };
     show(core, &trigger);
+    cloud::sync_put_async(core, &trigger);
     Ok(trigger.line())
 }
 
@@ -623,6 +648,7 @@ pub(crate) fn hold(core: &Arc<Core>, params: HoldTriggerParams) -> bool {
         return false;
     };
     show(core, &trigger);
+    cloud::sync_patch_enabled_async(core, &trigger);
     true
 }
 
@@ -700,6 +726,7 @@ fn text(params: &Value, key: &str, max: usize) -> Result<String, String> {
 }
 
 pub(super) fn unhook(core: &Core, trigger: &Trigger) {
+    cloud::sync_delete_async(core, trigger);
     if let (Some(hook_id), Some(core)) = (trigger.hook_id.clone(), core.arc()) {
         tokio::spawn(async move {
             if let Err(error) = super::super::hooks::remove_hook(&core, &hook_id).await {

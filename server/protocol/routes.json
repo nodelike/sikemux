@@ -4379,6 +4379,108 @@
           "body": "ApiError"
         }
       }
+    },
+    {
+      "method": "get",
+      "path": "/v1/triggers",
+      "operationId": "listScopeTriggers",
+      "summary": "List cloud-synced triggers registered in an org-agnostic scope",
+      "auth": "sessionOrHost",
+      "responses": {
+        "200": {
+          "description": "Registered triggers in the requested scope.",
+          "body": "ScopeTriggerList"
+        },
+        "400": {
+          "description": "Missing or invalid scopeId query parameter.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller is not an active member of this scope.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/triggers/{triggerId}",
+      "operationId": "getScopeTrigger",
+      "summary": "Fetch one cloud-synced trigger by id",
+      "auth": "sessionOrHost",
+      "responses": {
+        "200": {
+          "description": "The trigger metadata and E2EE sealed spec.",
+          "body": "ScopeTrigger"
+        },
+        "404": {
+          "description": "No authorized trigger has this id.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "put",
+      "path": "/v1/triggers/{triggerId}",
+      "operationId": "putScopeTrigger",
+      "summary": "Create or update a cloud-synced trigger with explicit IANA timezone and E2EE sealed spec",
+      "auth": "sessionOrHost",
+      "request": "ScopeTriggerPut",
+      "responses": {
+        "200": {
+          "description": "The trigger was updated.",
+          "body": "ScopeTrigger"
+        },
+        "201": {
+          "description": "The trigger was created.",
+          "body": "ScopeTrigger"
+        },
+        "400": {
+          "description": "Invalid schedule specification, timezone, or sealed spec.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller is not an active member of this trigger scope.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "patch",
+      "path": "/v1/triggers/{triggerId}",
+      "operationId": "patchScopeTrigger",
+      "summary": "Partially update a cloud-synced trigger (pause/resume, reschedule, rotate sealed spec)",
+      "auth": "sessionOrHost",
+      "request": "ScopeTriggerPatch",
+      "responses": {
+        "200": {
+          "description": "The updated trigger.",
+          "body": "ScopeTrigger"
+        },
+        "400": {
+          "description": "Invalid schedule specification, timezone, or sealed spec.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No authorized trigger has this id.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/triggers/{triggerId}",
+      "operationId": "deleteScopeTrigger",
+      "summary": "Soft-delete a cloud-synced trigger and cancel its queued or waiting deliveries",
+      "auth": "sessionOrHost",
+      "responses": {
+        "204": {
+          "description": "The trigger was deleted."
+        },
+        "404": {
+          "description": "No authorized trigger has this id.",
+          "body": "ApiError"
+        }
+      }
     }
   ]
 }
