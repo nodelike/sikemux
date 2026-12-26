@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use sikemux_corekit::wall_clock::{calendar, Zone};
 use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::proof::{ProofBadge, ProofState};
-use sikemux_view::task_list::{TaskFact, TaskHolder, TaskOf, TaskSection, TeammateTask};
+use sikemux_view::task_list::{TaskFact, TaskHolder, TaskOf, TaskRow, TaskSection, TeammateTask};
 use sikemux_view::work::{
     is_done_today, BatonHop, BatonHopKind, ExternalBlocker, InternalWait, InternalWaitKind,
     RunOutcome, WorkQuickAction, WorkRule, WorkState, WorkStreamItem, WorkStreamView,
@@ -59,6 +59,22 @@ pub fn work_stream(core: &Core, folder: &str, context: WorkFoldContext) -> WorkS
     let state = core.boards().state.locked();
     let board = state.of(folder);
     fold_board_and_context(core, folder, board, context)
+}
+
+/// Computes both the board's listed task rows and the folded Workstream v2 view under one
+/// `boards().state` lock.
+pub fn task_rows_and_work_stream(
+    core: &Core,
+    folder: &str,
+    context: WorkFoldContext,
+) -> (Vec<TaskRow>, WorkStreamView) {
+    let state = core.boards().state.locked();
+    let board = state.of(folder);
+    let rows = board
+        .map(|board| task_rows::rows_of_board(core, board))
+        .unwrap_or_default();
+    let work = fold_board_and_context(core, folder, board, context);
+    (rows, work)
 }
 
 /// Stamps `last_checked_at` on a card's external blocker so "Check now" refreshes state cleanly.

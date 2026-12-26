@@ -459,6 +459,22 @@ fn fold_activity(hops: &[BatonHop]) -> Vec<WorkActivityRow> {
     rows
 }
 
+pub(crate) fn build_context(
+    core: &Core,
+    folder: &str,
+    now_ms: u64,
+    calls: Vec<PersonCall>,
+    teammate_tasks: Vec<sikemux_view::task_list::TeammateTask>,
+) -> WorkFoldContext {
+    WorkFoldContext {
+        now_ms,
+        calls,
+        teammate_tasks,
+        batons: baton_signals(core, folder),
+        external_triggers: super::triggers::external_waits(core, folder),
+    }
+}
+
 pub(crate) fn of_folder(core: &Core, folder: &str) -> WorkStreamView {
     of_folder_at(core, folder, epoch_ms())
 }
@@ -470,20 +486,9 @@ pub(crate) fn of_folder_at(core: &Core, folder: &str, now_ms: u64) -> WorkStream
         .collect();
 
     let teammate_tasks = super::peer::tasks(core, folder);
-    let batons = baton_signals(core, folder);
-    let external_triggers = super::triggers::external_waits(core, folder);
+    let context = build_context(core, folder, now_ms, calls, teammate_tasks);
 
-    board_work::work_stream(
-        core,
-        folder,
-        WorkFoldContext {
-            now_ms,
-            calls,
-            teammate_tasks,
-            batons,
-            external_triggers,
-        },
-    )
+    board_work::work_stream(core, folder, context)
 }
 
 /// Handles "Check now" for a `BlockedExternal` work item by firing any linked external
