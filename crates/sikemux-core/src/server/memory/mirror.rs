@@ -901,6 +901,39 @@ pub(crate) fn sync_scope_for_core(
     }
 }
 
+/// Whether any permitted scope for `project` currently holds at least one active topic card or source.
+pub(crate) fn project_has_research(core: &Core, project: &str) -> bool {
+    let scopes = resolve_project_source_scopes(core, project);
+    if scopes.is_empty() {
+        return false;
+    }
+    let db = core.memory().db.locked();
+    let conn = db.connection();
+    for (store_key, _) in scopes {
+        let has_topic: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE key = ?1 AND kind = ?2 AND deleted_at_ms IS NULL)",
+                params![store_key, TOPIC_CARD_KIND],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if has_topic {
+            return true;
+        }
+        let has_source: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sources WHERE store_key = ?1 AND archived_at IS NULL)",
+                params![store_key],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if has_source {
+            return true;
+        }
+    }
+    false
+}
+
 /// Computes the deterministic absolute mirror directories permitted for `project` WITHOUT writing
 /// files (safe to call from prompt/brief builders for byte-stable Turn-1 pointers).
 pub(crate) fn permitted_scope_dirs_for_project(core: &Core, project: &str) -> Vec<PathBuf> {
