@@ -18,6 +18,28 @@ use sikemux_calls::call;
 use sikemux_calls::workspace::CloseAgentsParams;
 
 impl Workbench {
+    /// Closes `agent` without asking when it is idle and not a chief, returning `false` when it
+    /// should be left open instead.
+    pub(crate) fn close_idle_agent(&mut self, agent: &str, cx: &mut Context<Self>) -> bool {
+        let Some(row) = self.agent_by_id(agent) else {
+            return false;
+        };
+        if row.chief
+            || row.busy
+            || row.background
+            || row.triggers > 0
+            || !self.workers_of(std::slice::from_ref(&row.id)).is_empty()
+        {
+            return false;
+        }
+        if row.place != self.place() {
+            self.close_elsewhere(&row, cx);
+        } else {
+            self.close_agents(vec![row.id], cx);
+        }
+        true
+    }
+
     /// Closes an agent that runs on another host, asking first while it is at work. The host
     /// it runs on closes it: asked straight when this window holds its feed, else through this
     /// host's core, which passes the call on for a worker of its own agents.

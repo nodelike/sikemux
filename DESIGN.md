@@ -46,8 +46,9 @@ made for other apps.
   workspace's icon. Short of room the role goes first and whole. With both rails shut the name
   leads and is not said twice.
 - A near-white logo with no ground of its own stands on a dark tile on Light, wherever it shows.
-- Leaving and ending are two words. `⌘W` leaves a chat, whose agent keeps working, and never
-  asks. End stops the agent, and asks only mid-turn. Both say so in a toast with Undo.
+- Leaving and ending are two words. `⌘W` closes an idle chat straight away, and leaves a
+  working, split, or `@Chief` chat so it keeps running, never asking. End stops an agent, and
+  asks only mid-turn. Both say so in a toast with Undo.
 - `⌃Tab` lists the recent chats while Ctrl is held. Held for 180 ms, `⌘` swaps the handles of
   the rail's first nine chats for `⌘1` to `⌘9` at the row's right edge; at rest no row
   shows a number.
