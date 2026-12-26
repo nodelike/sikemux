@@ -661,7 +661,8 @@ pub(crate) fn set_identities(
             (old != new).then_some((old, new))
         })
         .collect();
-    let (child_renamed, identities_changed) = super::shares::set_identities(core, &discovered);
+    let (child_renamed, identities_changed) =
+        super::shares::set_discovered_identities(core, &discovered);
     let mut all_renamed: Vec<(String, String)> = renamed
         .iter()
         .filter(|(old, new)| {
