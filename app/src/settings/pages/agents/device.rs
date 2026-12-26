@@ -19,7 +19,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::icons::Icon;
-use crate::settings::index::Page::{Developer, General};
+use crate::settings::index::Page::{Developer, Notifications};
 use crate::settings::index::Sub::Notch;
 use crate::settings::index::{row, section, within, Entry};
 use crate::settings::rows::{self, Choice};
@@ -30,22 +30,25 @@ use crate::workbench::Workbench;
 /// What a search finds of the island and the simulators, wherever they now live.
 pub(in crate::settings) const ENTRIES: &[Entry] = &[
     row(
-        General,
+        Notifications,
         "Notifications",
         "Play a sound",
         "sound when an agent needs you notch sound alert",
     ),
     row(
-        General,
+        Notifications,
         "Notifications",
         "Notch island",
         "notch dynamic island menu bar overlay agents running",
     ),
-    within(Notch, section(General, "Island", "notch dynamic island")),
+    within(
+        Notch,
+        section(Notifications, "Island", "notch dynamic island"),
+    ),
     within(
         Notch,
         row(
-            General,
+            Notifications,
             "Island",
             "Show the island",
             "notch dynamic island enable disable",
@@ -54,7 +57,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     within(
         Notch,
         row(
-            General,
+            Notifications,
             "Island",
             "Peek open when",
             "peek when finished needs you notch",
@@ -63,7 +66,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     within(
         Notch,
         row(
-            General,
+            Notifications,
             "Island",
             "Answer permissions there",
             "answer permissions in the notch allow deny permission",
@@ -72,7 +75,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     within(
         Notch,
         section(
-            General,
+            Notifications,
             "Advanced",
             "notch display opening full screen trackpad",
         ),
@@ -80,7 +83,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     within(
         Notch,
         row(
-            General,
+            Notifications,
             "Advanced",
             "Show on",
             "notch display monitor external screen",
@@ -89,7 +92,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     within(
         Notch,
         row(
-            General,
+            Notifications,
             "Advanced",
             "Open by",
             "open with notch hover click",
@@ -98,7 +101,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     within(
         Notch,
         row(
-            General,
+            Notifications,
             "Advanced",
             "In full-screen apps",
             "notch fullscreen hide",
@@ -107,7 +110,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     within(
         Notch,
         row(
-            General,
+            Notifications,
             "Advanced",
             "Trackpad feedback",
             "haptic feedback haptics trackpad force touch tick vibration swipe",
@@ -116,7 +119,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     within(
         Notch,
         row(
-            General,
+            Notifications,
             "Advanced",
             "Step aside for Sikemux Dev",
             "notch dev build development",

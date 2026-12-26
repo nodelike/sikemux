@@ -123,6 +123,11 @@ made for other apps.
   fills while it is held.
 - Settings pages are one sheet, not stacked cards: each section is a spaced-capital
   label over a hairline, then hairline rows.
+- Each kind of setting has one home. Settings is you and this host, including
+  Notifications & limits (quiet hours, question batches, what agents may send). Project
+  Home is one project: its rules, memory, decisions and project settings; a host-wide
+  setting shows there only as one row with Open in Settings. Devices is the only list of
+  hosts and phones; Account says how many and offers Manage in Devices.
 - Several Sikemux servers draw as one. The rail and pickers never name a server; an org whose
   server can't be reached wears the muted ring and says why on hover, and what is already
   on this host stays usable.
