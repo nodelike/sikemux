@@ -68,12 +68,13 @@ internal object VoiceWire {
     }
 
     fun encodeDictationStart(
-        agentId: String,
+        target: DictationTarget,
         polish: Boolean,
         sampleRateHz: Int,
     ): String =
         buildJsonObject {
-            put("agentId", JsonPrimitive(agentId))
+            target.agentId?.let { put("agentId", JsonPrimitive(it)) }
+            target.project?.let { put("project", JsonPrimitive(it)) }
             put("polish", JsonPrimitive(polish))
             put("sampleRateHz", JsonPrimitive(sampleRateHz))
             put("channels", JsonPrimitive(MONO_CHANNELS))

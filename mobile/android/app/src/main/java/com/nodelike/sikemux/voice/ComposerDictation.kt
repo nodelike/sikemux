@@ -80,6 +80,7 @@ fun DictationPromise(dictation: DictationSession) {
 fun ComposerDictation(
     dictation: DictationSession,
     kept: String,
+    canSend: Boolean,
 ) {
     val voice = LocalVoiceStore.current ?: return
     val haptics = LocalHaptics.current
@@ -126,18 +127,20 @@ fun ComposerDictation(
                 voice.stopDictation(sendImmediately = false)
             },
         )
-        RowButton(
-            icon = PhoneIcons.ArrowUp,
-            label = "Send now",
-            tint = palette.ground,
-            fill = palette.ink,
-            enabled = !cleaning,
-            dimmed = 0.28f,
-            onClick = {
-                haptics.askApprove()
-                voice.stopDictation(sendImmediately = true)
-            },
-        )
+        if (canSend) {
+            RowButton(
+                icon = PhoneIcons.ArrowUp,
+                label = "Send now",
+                tint = palette.ground,
+                fill = palette.ink,
+                enabled = !cleaning,
+                dimmed = 0.28f,
+                onClick = {
+                    haptics.askApprove()
+                    voice.stopDictation(sendImmediately = true)
+                },
+            )
+        }
     }
 }
 
@@ -242,16 +245,13 @@ private fun RowButton(
     }
 }
 
-/** The words being spoken into this chat's composer, if any are. */
+/** The words being spoken into this composer, if any are. */
 @Composable
-fun dictationIn(
-    core: String,
-    agentId: String,
-): DictationSession? =
+fun dictationIn(target: DictationTarget): DictationSession? =
     LocalVoiceStore.current
         ?.shown()
         ?.dictation
-        ?.takeIf { it.active && it.core == core && it.agentId == agentId }
+        ?.takeIf { it.active && it.target?.sameComposer(target) == true }
 
 fun joinDictated(
     kept: String,

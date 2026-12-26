@@ -243,7 +243,6 @@ enum CallWords {
     static let pick = String(localized: "pick")
     static let againstIt = String(localized: "Against it:")
     static let about = String(localized: "about")
-    static let addNote = String(localized: "Add a note…")
     static let secretField = String(localized: "Type or paste it…")
     static let goWithThis = String(localized: "Go with this")
     static let openChat = String(localized: "Open chat")
@@ -270,12 +269,6 @@ enum CallWords {
     static func pageTitle(_ call: PersonCall) -> String {
         let title = call.title?.trimmingCharacters(in: .whitespaces) ?? ""
         return title.isEmpty ? askerLabel(call) : title
-    }
-    /// What the empty composer on a call's page says its words will be.
-    static func composerHint(_ call: PersonCall, chosen: [String]) -> String {
-        if call.options.isEmpty { return String(localized: "Answer in your own words…") }
-        if chosen.isEmpty { return String(localized: "Pick one above, or answer in your own words…") }
-        return addNote
     }
     static let whatRuns = String(localized: "What runs")
     /// Go with this while the host has not yet taken that this phone drew the call.

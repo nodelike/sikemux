@@ -30,8 +30,16 @@ final class CallDraft {
     /// The options chosen; until the person touches the rows, the asker's pick.
     var chosen: [String]?
     var explicitChosen: [String] = []
-    var typed = ""
-    var attachments: [Attachment] = []
+    /// The note or own words, with their files.
+    let composer = ComposerDraft.ephemeral()
+    var typed: String {
+        get { composer.text }
+        set { composer.write(newValue) }
+    }
+    var attachments: [Attachment] {
+        get { composer.attachments }
+        set { composer.attachments = newValue }
+    }
     var runsOpen = false
     var sending = false
 

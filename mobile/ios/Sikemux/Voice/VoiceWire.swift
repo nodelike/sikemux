@@ -39,7 +39,7 @@ struct VoiceConfigSetWire: Encodable {
 
 struct VoiceDictationStartWire: Encodable {
     let project: String?
-    let agentId: String
+    let agentId: String?
     let sampleRateHz: Int
     let channels: Int
     let encoding: String
@@ -143,7 +143,7 @@ struct VoiceDuetUpdateWire: Encodable {
                 )
             case "dictation":
                 dictation = VoiceDictationState(
-                    phase: .recording, core: core, agentId: nil, sessionId: "showcase-dict",
+                    phase: .recording, target: showcaseComposer(core), sessionId: "showcase-dict",
                     startedAt: Date().addingTimeInterval(-6),
                     partialText: "Check PR #389 and ping @Suzi when the mobile checks turn green",
                     rmsLevel: 0.55
@@ -152,6 +152,16 @@ struct VoiceDuetUpdateWire: Encodable {
                 settingsShown = true
             default:
                 break
+            }
+        }
+
+        /// The composer of the screen the showcase opens on.
+        private func showcaseComposer(_ core: String) -> DictationTarget {
+            switch Showcase.opening.flatMap(Route.init(url:)) {
+            case .chat(let core, let agent): .chat(core: core, agentId: agent)
+            case .artifact(let core, let id, _): .artifact(core: core, id: id, agentId: nil)
+            case .call(let core, let call): .ask(core: core, callId: call, agentId: "")
+            default: .newChat(core: core, project: nil)
             }
         }
     }

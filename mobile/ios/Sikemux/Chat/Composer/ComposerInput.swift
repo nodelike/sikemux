@@ -26,8 +26,6 @@ struct ComposerInput: View {
     let placeholder: String
     var editable = true
     var focus: ComposerFocus?
-    /// Takes the keyboard as soon as it shows, as a new chat's composer does.
-    var focusOnShow = false
     var onFocus: (Bool) -> Void = { _ in }
     var attachments: [Attachment] = []
     var core: String?
@@ -43,7 +41,7 @@ struct ComposerInput: View {
         }
         ComposerField(
             palette: palette, crew: crew, scale: scale, text: $text, tokens: tokens, placeholder: placeholder,
-            editable: editable, focus: focus, focusOnShow: focusOnShow, onFocus: onFocus,
+            editable: editable, focus: focus, onFocus: onFocus,
             attachments: attachments, thumbs: thumbs
         )
         .task(id: imageKeys) {
@@ -70,7 +68,6 @@ private struct ComposerField: UIViewRepresentable {
     let placeholder: String
     var editable: Bool
     var focus: ComposerFocus?
-    var focusOnShow: Bool
     var onFocus: (Bool) -> Void
     var attachments: [Attachment]
     var thumbs: [String: UIImage]
@@ -87,7 +84,6 @@ private struct ComposerField: UIViewRepresentable {
         field.isScrollEnabled = false
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         field.accessibilityLabel = String(localized: "Message")
-        field.focusOnShow = focusOnShow
         focus?.field = field
         return field
     }
@@ -265,7 +261,6 @@ private final class PillAttachment: NSTextAttachment {
 /// A text view that draws its placeholder while it is empty and maps inline `PillAttachment`s to/from wire text.
 private final class PlaceholderTextView: UITextView {
     var placeholder: NSAttributedString?
-    var focusOnShow = false
 
     var wireText: String {
         Self.wireString(from: attributedText, in: NSRange(location: 0, length: attributedText.length))
@@ -349,13 +344,6 @@ private final class PlaceholderTextView: UITextView {
         attributedText = mutable
         selectedRange = NSRange(location: location, length: 0)
         delegate?.textViewDidChange?(self)
-    }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        guard window != nil, focusOnShow else { return }
-        focusOnShow = false
-        becomeFirstResponder()
     }
 
     func placeholderHeight(width: CGFloat) -> CGFloat {

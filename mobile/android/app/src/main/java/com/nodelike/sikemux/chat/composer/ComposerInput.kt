@@ -23,7 +23,6 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -205,7 +204,6 @@ fun ComposerInput(
     modifier: Modifier = Modifier,
     placeholder: String = "Message",
     editable: Boolean = true,
-    focusOnShow: Boolean = false,
 ) {
     val palette = SikemuxTheme.palette
     val style = SikemuxTheme.typography.ui(14.5f).copy(lineHeight = 20.sp, color = palette.ink)
@@ -235,7 +233,6 @@ fun ComposerInput(
             if (draft.onExternalEdit === sync) draft.onExternalEdit = null
         }
     }
-    LaunchedEffect(focusOnShow) { if (focusOnShow) focus.request() }
 
     BasicTextField(
         state = field,

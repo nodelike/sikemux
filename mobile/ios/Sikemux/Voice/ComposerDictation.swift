@@ -22,21 +22,23 @@ struct DictationPromise: View {
     }
 }
 
-/// What the composer's box holds while words are spoken into it: the draft growing, and one row to end it.
+/// What a composer's box holds while words are spoken into it: the draft growing, and one row to end it.
 struct ComposerDictation: View {
     @Environment(\.palette) private var palette
     let state: VoiceDictationState
-    let kept: String
-    let onCancel: () -> Void
-    let onKeep: () -> Void
-    let onSend: () -> Void
+    let draft: ComposerDraft
+    /// Sends the words once they are in the draft; without it they are only kept.
+    let onSend: (@MainActor () -> Void)?
 
     var body: some View {
+        let voice = VoiceStore.shared
         let polishing = state.phase == .polishing
         VStack(spacing: 4) {
             DictatedWords(kept: kept, heard: state.partialText, polishing: polishing)
             HStack(spacing: 6) {
-                button(Icons.close, String(localized: "Discard dictation"), tint: palette.inkDim, action: onCancel)
+                button(Icons.close, String(localized: "Discard dictation"), tint: palette.inkDim) {
+                    voice.cancelDictation()
+                }
                 SpeechStrip(level: state.rmsLevel, listening: !polishing)
                     .opacity(polishing ? 0.4 : 1)
                 VoiceClock(started: state.startedAt ?? .now)
@@ -44,17 +46,28 @@ struct ComposerDictation: View {
                     .padding(.trailing, 2)
                 button(
                     Icons.check, String(localized: "Keep to edit"), tint: palette.ink, fill: palette.raised,
-                    edge: palette.borderStrong, action: onKeep
+                    edge: palette.borderStrong, action: { voice.finishDictation() }
                 )
                 .disabled(polishing)
                 .opacity(polishing ? 0.4 : 1)
-                button(
-                    Icons.arrowUp, String(localized: "Send now"), tint: palette.ground, fill: palette.ink,
-                    action: onSend
-                )
-                .disabled(polishing)
-                .opacity(polishing ? 0.28 : 1)
+                if let onSend {
+                    button(
+                        Icons.arrowUp, String(localized: "Send now"), tint: palette.ground, fill: palette.ink,
+                        action: { voice.finishDictation(then: onSend) }
+                    )
+                    .disabled(polishing)
+                    .opacity(polishing ? 0.28 : 1)
+                }
             }
+        }
+    }
+
+    /// The draft with each chip in it read by its name.
+    private var kept: String {
+        draft.tokens.sorted { $0.start > $1.start }.reduce(draft.text) { words, token in
+            guard let label = token.label else { return words }
+            let end = (words as NSString).length
+            return words.units(0, token.start) + label + words.units(token.end, end)
         }
     }
 
@@ -123,37 +136,4 @@ private struct DictatedWords: View {
         let drawn = UIGraphicsImageRenderer(size: size).image { _ in UIRectFill(CGRect(origin: .zero, size: size)) }
         return Image(uiImage: drawn.withRenderingMode(.alwaysTemplate))
     }()
-}
-
-/// The dictation in a chat's composer, wired to the microphone and the chat's draft.
-struct ComposerDictationHost: View {
-    let session: ChatSession
-    let onSend: () -> Void
-
-    var body: some View {
-        let voice = VoiceStore.shared
-        ComposerDictation(
-            state: voice.dictation,
-            kept: shown(session.draft.text, session.draft.tokens),
-            onCancel: voice.cancelDictation,
-            onKeep: { finish() },
-            onSend: { finish(then: onSend) }
-        )
-    }
-
-    /// The draft with each chip in it read by its name.
-    private func shown(_ text: String, _ tokens: [TextToken]) -> String {
-        tokens.sorted { $0.start > $1.start }.reduce(text) { words, token in
-            guard let label = token.label else { return words }
-            let end = (words as NSString).length
-            return words.units(0, token.start) + label + words.units(token.end, end)
-        }
-    }
-
-    private func finish(then: @escaping () -> Void = {}) {
-        VoiceStore.shared.finishDictation(draftContext: session.draftText) { spoken in
-            session.setDraft(joinVoiceTranscript(before: session.draftText, spoken: spoken))
-            then()
-        }
-    }
 }

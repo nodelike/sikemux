@@ -2,12 +2,9 @@ package com.nodelike.sikemux.chat.composer
 
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.TextFieldValue
 import com.nodelike.sikemux.core.AccountMove
 import com.nodelike.sikemux.core.AgentWorktreeParams
 import com.nodelike.sikemux.core.ChatContext
@@ -45,6 +42,7 @@ data class NewChatSending(
     val message: ChatMessage,
     val text: String,
     val attachments: List<Attachment>,
+    val tokens: List<TextToken>,
     val since: Long,
 )
 
@@ -53,6 +51,7 @@ data class NewChatKept(
     val text: String,
     val attachments: List<Attachment>,
     val chips: List<ChatContext>,
+    val tokens: List<TextToken>,
 )
 
 // The chat that started and the first message, with its files on the host, for the chat to send once attached.
@@ -71,12 +70,7 @@ class NewChatState(
     internal val drafts: DraftStore,
     private val connection: () -> ConnectionInterface?,
 ) {
-    var draft by mutableStateOf(TextFieldValue(""))
-    var externalVersion by mutableIntStateOf(0)
-        private set
-    internal var onExternalEdit: ((TextFieldValue) -> Unit)? = null
-    var attachments by mutableStateOf(emptyList<Attachment>())
-    var chips by mutableStateOf(emptyList<ChatContext>())
+    val draft = ephemeralComposerDraft(scope)
     var projectId by mutableStateOf<String?>(null)
     var launcherId by mutableStateOf<String?>(null)
     var chosenMode by mutableStateOf<PermissionMode?>(null)
@@ -100,11 +94,11 @@ class NewChatState(
 
     val starting: Boolean get() = sending != null
 
-    val written: Boolean get() = draft.text.isNotBlank() || attachments.isNotEmpty() || chips.isNotEmpty()
+    val written: Boolean get() = draft.text.isNotBlank() || draft.attachments.isNotEmpty() || draft.chips.isNotEmpty()
 
     val stashable: Boolean get() = written && sending == null
 
-    val room: Int get() = LIMITS.MAX_ATTACHMENTS.toInt() - attachments.size
+    val room: Int get() = LIMITS.MAX_ATTACHMENTS.toInt() - draft.attachments.size
 
     fun project(workspace: Workspace?): ProjectInfo? =
         workspace?.projects?.let { all -> all.firstOrNull { it.id == projectId } ?: all.firstOrNull() }
@@ -127,12 +121,6 @@ class NewChatState(
     // `picker` with what the person picked before the chat starts as its current choice.
     fun picked(picker: ConfigPicker?): ConfigPicker? =
         picker?.let { it.copy(current = chosenConfig[it.id] ?: it.current) }
-
-    fun write(value: TextFieldValue) {
-        draft = value
-        externalVersion += 1
-        onExternalEdit?.invoke(value)
-    }
 
     fun pickAgent(
         workspace: Workspace?,
@@ -165,62 +153,52 @@ class NewChatState(
     }
 
     // Adds what was picked and names each picture in the words at the caret, as `[Image #n]`.
-    fun attach(picked: List<Attachment>) {
-        val fitting = Uploads.fitting(attachments.size, picked)
-        fitting.notice?.let { problem = it }
-        val held = attachments.size
-        attachments = attachments + fitting.fits
-        val numbers =
-            fitting.fits.withIndex().filter { it.value.kind == AttachmentKind.Image }.map { held + it.index + 1 }
-        if (numbers.isEmpty()) return
-        val text = ImageTags.written(draft.text, draft.selection.end, numbers)
-        val caret = draft.selection.end + text.length - draft.text.length
-        write(TextFieldValue(text, TextRange(caret.coerceIn(0, text.length))))
+    fun attach(
+        picked: List<Attachment>,
+        caret: Int? = null,
+    ) {
+        draft.attach(picked, caret)?.let { problem = it }
     }
 
     fun removeAttachment(id: String) {
-        val at = attachments.indexOfFirst { it.id == id }
-        if (starting || at < 0) return
-        attachments = attachments.filterIndexed { index, _ -> index != at }
-        write(TextFieldValue(ImageTags.removing(at + 1, draft.text)))
-    }
-
-    fun addChips(added: List<ChatContext>) {
-        chips = chips + added.filter { chip -> chips.none { it.uri == chip.uri } }
-    }
-
-    fun removeChip(uri: String) {
-        chips = chips.filterNot { it.uri == uri }
+        if (!starting) draft.removeAttachment(id)
     }
 
     // Empties the composer for its prompt to be stashed, answering what it held.
     fun takeForStash(): NewChatKept {
-        val held = NewChatKept(draft.text, attachments, chips)
-        write(TextFieldValue(""))
-        attachments = emptyList()
-        chips = emptyList()
+        val held = NewChatKept(draft.text, draft.attachments, draft.chips, draft.tokens)
+        draft.clear()
         return held
     }
 
     fun putBack(held: NewChatKept) {
-        write(TextFieldValue(listOf(held.text, draft.text).filter { it.isNotEmpty() }.joinToString("\n\n")))
-        attachments = held.attachments + attachments
-        chips = held.chips + chips.filter { chip -> held.chips.none { it.uri == chip.uri } }
+        val newer = draft.chips
+        draft.chips.forEach { draft.removeChip(it.uri) }
+        draft.putBack(listOf(held.text), held.attachments, held.tokens)
+        draft.addChips(held.chips + newer)
     }
 
     fun restore() {
-        if (draft.text.isNotEmpty() || attachments.isNotEmpty() || chips.isNotEmpty()) return
+        if (written) return
         val held = drafts.load(keptKey) ?: return
-        write(TextFieldValue(held.text, TextRange(held.text.length)))
-        attachments = held.attachments.filter { File(it.uri).exists() }
-        chips = held.chips
+        val files = held.attachments.filter { File(it.uri).exists() }
+        putBack(NewChatKept(held.text, files, held.chips, Mentions.tokens(held.text, held.tokens)))
     }
 
     fun keep() {
         if (sending != null) return
         if (!written) return drafts.clear(keptKey)
-        drafts.save(keptKey, UnsavedDraft(draft.text, attachments, chips, emptyList(), emptyMap()))
+        drafts.save(keptKey, unsaved())
     }
+
+    internal fun unsaved(): UnsavedDraft =
+        UnsavedDraft(
+            text = draft.text,
+            attachments = draft.attachments,
+            chips = draft.chips,
+            tokens = Mentions.kept(draft.text, draft.tokens),
+            tracked = emptyMap(),
+        )
 
     fun flipWorktree(project: ProjectInfo) {
         val open = connection() ?: return
@@ -246,9 +224,10 @@ class NewChatState(
         clock: () -> Long = System::currentTimeMillis,
     ): NewChatStarted? {
         val shown = draft.text.trim()
-        val text = ComposerDraft.withContext(shown, chips)
+        val files = draft.attachments
+        val text = ComposerDraft.withContext(shown, draft.chips)
         val open = connection()
-        val empty = text.isEmpty() && attachments.isEmpty()
+        val empty = text.isEmpty() && files.isEmpty()
         if (sending != null || empty) return null
         if (launcher == null || project == null || open == null) return null
         val since = clock()
@@ -257,12 +236,13 @@ class NewChatState(
                 id = "starting",
                 role = ChatRole.USER,
                 parts = if (shown.isEmpty()) emptyList() else listOf(ChatPart.Text("starting-text", shown)),
-                attachments = attachments.map { it.uri }.ifEmpty { null },
+                attachments = files.map { it.uri }.ifEmpty { null },
                 sentAt = since,
             )
-        sending = NewChatSending(message, draft.text, attachments, since)
-        write(TextFieldValue(""))
-        attachments = emptyList()
+        sending = NewChatSending(message, draft.text, files, draft.tokens, since)
+        val chips = draft.chips
+        draft.clear()
+        draft.addChips(chips)
         problem = null
         return try {
             run(open, launcher, project, text)
@@ -300,8 +280,8 @@ class NewChatState(
                 mark = { id, change -> files = files.map { if (it.id == id) change(it) else it } },
             )
         val sent = uploaded.sent ?: return fail(uploaded.problem ?: "Could not send every file to the host", files)
-        val taken = sent.mapNotNull { it.stashId } + chips.map { it.uri }
-        chips = emptyList()
+        val taken = sent.mapNotNull { it.stashId } + draft.chips.map { it.uri }
+        draft.clear()
         drafts.clear(keptKey)
         return NewChatStarted(agentId, text, sent, taken)
     }
@@ -331,27 +311,11 @@ class NewChatState(
     ): NewChatStarted? {
         problem = said
         val held = sending
-        if (held != null) {
-            write(TextFieldValue(held.text, TextRange(held.text.length)))
-            attachments = files ?: held.attachments
-        }
+        if (held != null) draft.putBack(listOf(held.text), files ?: held.attachments, held.tokens)
         sending = null
         step = null
         return null
     }
-}
-
-fun NewChatState.syncFromField(
-    text: String,
-    selection: TextRange,
-) {
-    if (draft.text == text && draft.selection == selection) return
-    draft = TextFieldValue(text, selection)
-}
-
-fun NewChatState.syncSelection(selection: TextRange) {
-    if (draft.selection == selection) return
-    draft = draft.copy(selection = selection)
 }
 
 internal suspend fun NewChatState.keepAsync() {
@@ -361,6 +325,6 @@ internal suspend fun NewChatState.keepAsync() {
         withContext(Dispatchers.IO) { drafts.clear(key) }
         return
     }
-    val snapshot = UnsavedDraft(draft.text, attachments, chips, emptyList(), emptyMap())
+    val snapshot = unsaved()
     withContext(Dispatchers.IO) { drafts.save(key, snapshot) }
 }

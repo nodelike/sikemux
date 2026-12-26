@@ -61,14 +61,7 @@ struct NewChatScreen: View {
 }
 
 private struct NewChatContent: View {
-    enum SheetShown { case model, project, host, settings, attach }
-
-    /// What the screen held when it was left, so coming back to it finds it as it was.
-    struct Kept: Codable {
-        var text: String
-        var attachments: [Attachment]
-        var chips: [StashItem]
-    }
+    enum SheetShown { case model, project, host, settings }
 
     /// How long typing rests before the draft is written down.
     private static let keepAfter: Duration = .milliseconds(400)
@@ -76,12 +69,9 @@ private struct NewChatContent: View {
     /// What was sent, drawn as the chat will draw it while the agent starts.
     struct Sending {
         let message: ChatMessage
-        let draft: String
-        let attachments: [Attachment]
+        let held: NewChatDraft.Kept
         let since: Date
     }
-
-    private static let idle = String(localized: "Ask about this project, / for commands, $ for skills")
 
     @Environment(\.palette) private var palette
     @Binding var core: String
@@ -93,17 +83,10 @@ private struct NewChatContent: View {
     /// The connected providers the launcher's agent can run on, and the model picked from one.
     @State private var routes: [ModelRoute] = []
     @State private var routed: RoutePick?
-    @State private var draft = ""
-    @State private var attachments: [Attachment] = []
-    @State private var chips: [StashItem] = []
-    @State private var prompt = PromptStash()
-    /// What the composer held when its prompt went to the stash, to put back on Undo.
-    @State private var stashedFrom: Kept?
-    @State private var heldStart = false
+    @State private var draft = NewChatDraft()
     @State private var sheet: SheetShown?
     @State private var sending: Sending?
     @State private var context: TranscriptContext?
-    @State private var problem: String?
     /// The agent an earlier try started, sent to again rather than starting another.
     @State private var started: String?
     /// Where the first message is while the host makes its worktree and starts the agent there.
@@ -115,7 +98,6 @@ private struct NewChatContent: View {
     /// The account smart accounts will start the chat on, as the host answers for this launcher and project.
     @State private var smartPick: AccountMove?
     @StateObject private var focus = ComposerFocus()
-    @State private var focused = false
     @State private var keyboardOpen = false
 
     var body: some View {
@@ -128,7 +110,7 @@ private struct NewChatContent: View {
         let project = workspace.flatMap { space in space.projects.first { $0.id == projectId } ?? space.projects.first }
         let worktree = (flipped?.project == project?.id ? flipped?.on : nil) ?? project?.worktreeDefault ?? false
         let starting = sending != nil
-        let sendable = written && launcher != nil && project != nil && live.isOpen && !starting
+        let sendable = draft.written && launcher != nil && project != nil && live.isOpen && !starting
         let blocked: String? =
             !live.isOpen
             ? (live.view != nil
@@ -174,7 +156,7 @@ private struct NewChatContent: View {
                         compact: keyboardOpen,
                         onPickHost: canSwitchHost ? { sheet = .host } : nil,
                         onPickProject: { sheet = .project })
-                    if let problem {
+                    if let problem = draft.problem {
                         Text(problem).font(Theme.ui(13.5)).foregroundStyle(palette.danger).multilineTextAlignment(
                             .center)
                     } else if let blocked {
@@ -243,7 +225,7 @@ private struct NewChatContent: View {
                 }
             }
         }
-        .onAppear(perform: restore)
+        .onAppear { draft.restore(core: core) }
         .task(id: [core, launcher?.id, project?.id, live.isOpen ? "open" : nil]) {
             smartPick = nil
             guard let launcher, let project, let connection = live.connection else { return }
@@ -264,21 +246,15 @@ private struct NewChatContent: View {
                 print("sikemux: could not read the model providers: \(Sikemux.problem(error))")
             }
         }
-        .task(id: keptPrint) {
+        .task(id: draft.print) {
             do {
                 try await Task.sleep(for: Self.keepAfter)
-                keep()
+                if sending == nil { draft.keep(core: core) }
             } catch {
                 return
             }
         }
-        .onDisappear { if sending == nil { keep() } }
-        .attachSheet(
-            shown: Binding(get: { sheet == .attach }, set: { if !$0 { sheet = nil } }),
-            room: WireLimits.maxAttachments - attachments.count,
-            onAttach: attach, onStash: { fromStash($0) }, onStashPrompt: stashable ? { stashPrompt() } : nil,
-            onProblem: { problem = $0 }
-        )
+        .onDisappear { if sending == nil { draft.keep(core: core) } }
         .sheet(
             shown: Binding(get: { sheet == .project }, set: { if !$0 { sheet = nil } }),
             tall: (workspace?.projects.count ?? 0) > 6,
@@ -316,109 +292,13 @@ private struct NewChatContent: View {
         launcher: LauncherInfo?, project: ProjectInfo?, worktree: Bool, sendable: Bool, starting: Bool
     ) -> some View {
         VStack(spacing: 0) {
-            if let toast = prompt.toast {
-                StashedToast(done: toast != .stashing) {
-                    prompt.undo(
-                        { id in
-                            if let held = stashedFrom { putBack(held) }
-                            try await StashAPI.delete(id)
-                        }, report: { problem = $0 })
-                }
-            }
-            if let query = StashWords.query(in: draft) {
-                StashMenu(query: query) { fromStash([$0], base: StashWords.withoutQuery(draft)) }
-            }
-            VStack(spacing: 0) {
-                if !attachments.isEmpty || !chips.isEmpty {
-                    ComposerAttachments(
-                        attachments: attachments,
-                        onRemove: { id in
-                            guard !starting, let at = attachments.firstIndex(where: { $0.id == id }) else { return }
-                            attachments.remove(at: at)
-                            draft = ImageTags.removing(at + 1, from: draft)
-                        }, onRetry: { start(launcher: launcher, project: project, worktree: worktree) }
-                    ) {
-                        ForEach(chips, id: \.id) { chip in
-                            StashChip(chip: StashWords.contextChip(chip)) { chips.removeAll { $0.id == chip.id } }
-                        }
-                    }
-                }
-                ComposerInput(
-                    text: $draft, tokens: ImageTags.tokens(in: draft, count: attachments.count), placeholder: Self.idle,
-                    editable: !starting, focus: focus, focusOnShow: false, onFocus: { focused = $0 },
-                    attachments: attachments)
-                HStack(spacing: 4) {
-                    Button {
-                        sheet = .attach
-                    } label: {
-                        IconView(icon: Icons.plus, size: 17).foregroundStyle(palette.inkDim).frame(
-                            width: 32, height: 34
-                        ).contentShape(Circle())
-                    }
-                    .buttonStyle(RowPressStyle())
-                    .disabled(starting)
-                    .opacity(starting ? 0.4 : 1)
-                    .accessibilityLabel("Add photos, files or stash")
-                    .fixedSize()
-                    if let launcher {
-                        YoloToggle(
-                            core: core, mode: chosenMode ?? launcher.permissionMode, provider: launcher.provider,
-                            locked: starting || started != nil
-                        ) { chosenMode = $0 }
-                        .fixedSize()
-                        Capped(width: 260) {
-                            ModelChip(
-                                provider: launcher.provider,
-                                model: routed?.model ?? Composer.label(picked(launcher.model)),
-                                effort: Composer.label(picked(launcher.effort))
-                            ) { sheet = .model }
-                            .disabled(started != nil)
-                        }
-                    }
-                    Spacer(minLength: 4)
-                    Button {
-                        // A finger lifted after holding Start has already stashed the prompt.
-                        if heldStart {
-                            heldStart = false
-                        } else {
-                            start(launcher: launcher, project: project, worktree: worktree)
-                        }
-                    } label: {
-                        Group {
-                            if starting {
-                                Working()
-                            } else {
-                                IconView(icon: Icons.arrowUp, size: 16).foregroundStyle(palette.ground)
-                            }
-                        }
-                        .frame(width: 34, height: 34)
-                        .background(Circle().fill(palette.ink))
-                        .opacity(sendable ? 1 : 0.28)
-                    }
-                    .buttonStyle(PressFade())
-                    .simultaneousGesture(
-                        LongPressGesture().onEnded { _ in
-                            guard stashable else { return }
-                            heldStart = true
-                            stashPrompt()
-                        }
-                    )
-                    .disabled(!sendable && !stashable)
-                    .accessibilityLabel("Start")
-                    .fixedSize()
-                }
-                .padding(.top, 4)
-            }
-            .padding(8)
-            .background(RoundedRectangle(cornerRadius: Radius.row, style: .continuous).fill(palette.composer))
-            .overlay {
-                let box = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
-                if (chosenMode ?? launcher?.permissionMode) == .bypass {
-                    box.strokeBorder(palette.accent.opacity(YoloToggle.edge), lineWidth: 1)
-                } else {
-                    box.strokeBorder(focused ? palette.borderSelected : palette.border, lineWidth: 1)
-                }
-            }
+            NewChatBox(
+                core: core, draft: draft, focus: focus, project: project, launcher: launcher,
+                mode: chosenMode ?? launcher?.permissionMode,
+                model: routed?.model ?? Composer.label(picked(launcher?.model)),
+                effort: Composer.label(picked(launcher?.effort)), settled: started != nil, starting: starting,
+                sendable: sendable, onMode: { chosenMode = $0 }, onModel: { sheet = .model },
+                onStart: { start(launcher: launcher, project: project, worktree: worktree) })
             if let project, let git = project.git {
                 worktreeFooter(project: project, branch: git.branch, worktree: worktree, starting: starting)
             }
@@ -480,7 +360,8 @@ private struct NewChatContent: View {
 
     private func switchHost(to nextCore: String) {
         guard nextCore != core else { return }
-        if written { DraftStore.clear(keptKey) }
+        VoiceStore.shared.finishDictation(in: .newChat(core: core, project: nil))
+        if draft.written { draft.forget(core: core) }
         LastNewChatHost.remember(nextCore)
         projectId = nil
         launcherId = nil
@@ -490,98 +371,8 @@ private struct NewChatContent: View {
         routed = nil
         flipped = nil
         smartPick = nil
-        problem = nil
+        draft.problem = nil
         core = nextCore
-    }
-
-    private var written: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty || !chips.isEmpty
-    }
-
-    private var stashable: Bool { written && sending == nil }
-
-    private var keptKey: String { "\(core):new" }
-
-    private var kept: Kept? {
-        written ? Kept(text: draft, attachments: attachments, chips: chips) : nil
-    }
-
-    /// Changes whenever what would be kept does, so the draft is written down once typing rests.
-    private var keptPrint: String {
-        "\(draft)|\(attachments.map(\.id))|\(chips.map(\.id))"
-    }
-
-    private func restore() {
-        guard draft.isEmpty, attachments.isEmpty, chips.isEmpty,
-            let held = DraftStore.load(keptKey, as: Kept.self)
-        else { return }
-        draft = held.text
-        attachments = held.attachments.filter { FileManager.default.fileExists(atPath: $0.uri.path) }
-        chips = held.chips
-    }
-
-    private func keep() {
-        if let kept { DraftStore.save(keptKey, kept) } else { DraftStore.clear(keptKey) }
-    }
-
-    /// Stashes what the composer holds as one prompt and empties it; Undo puts it back.
-    private func stashPrompt() {
-        let held = Kept(text: draft, attachments: attachments, chips: chips)
-        stashedFrom = held
-        draft = ""
-        attachments = []
-        chips = []
-        prompt.stash(
-            {
-                let words = StashWords.withContext(
-                    held.text.trimmingCharacters(in: .whitespacesAndNewlines), held.chips.map(StashWords.contextChip))
-                let text = words.isEmpty ? held.attachments.map(\.name).joined(separator: ", ") : words
-                do {
-                    let files = held.attachments.map { StashFile(url: $0.uri, name: $0.name, mime: $0.mime) }
-                    return try await StashAPI.stashPrompt(text: text, files: files).id
-                } catch {
-                    putBack(held)
-                    throw error
-                }
-            }, report: { problem = $0 })
-    }
-
-    private func putBack(_ held: Kept) {
-        draft = [held.text, draft].filter { !$0.isEmpty }.joined(separator: "\n\n")
-        attachments = held.attachments + attachments
-        chips = held.chips + chips.filter { chip in !held.chips.contains { $0.id == chip.id } }
-    }
-
-    /// Adds what was picked and names each picture in the words at the caret, as `[Image #n]`.
-    private func attach(_ picked: [Attachment]) {
-        let (fits, notice) = Uploads.fitting(held: attachments.count, picked)
-        if let notice { problem = notice }
-        let held = attachments.count
-        attachments += fits
-        let numbers = fits.enumerated().filter { $0.element.kind == .image }.map { held + $0.offset + 1 }
-        draft = ImageTags.written(draft, at: focus.caret, numbers: numbers)
-    }
-
-    /// Stash items into the message: notes into its words, links and text as chips, files fetched to go with it.
-    private func fromStash(_ items: [StashItem], base: String? = nil) {
-        let put = StashWords.intoMessage(items, draft: base ?? draft)
-        draft = put.draft
-        chips += put.chips.filter { chip in !chips.contains { $0.id == chip.id } }
-        if let files = put.files {
-            Task {
-                do {
-                    attach(
-                        try await files.value.map {
-                            var file = Pick.file($0.url)
-                            file.stashId = $0.item.id
-                            return file
-                        })
-                } catch {
-                    problem = String(localized: "Could not pick: \(Sikemux.problem(error))")
-                }
-            }
-        }
-        if !put.restored.isEmpty { Task { await StashStore.shared.take(put.restored) } }
     }
 
     private func flipWorktree(_ project: ProjectInfo, _ now: Bool) {
@@ -594,12 +385,11 @@ private struct NewChatContent: View {
                     PhoneCall.SetWorktreeDefault.self, WorktreeDefaultParams(project: project.path, on: on))
             } catch {
                 flipped = nil
-                problem = String(localized: "Could not change the worktree default: \(Sikemux.problem(error))")
+                draft.problem = String(localized: "Could not change the worktree default: \(Sikemux.problem(error))")
             }
         }
     }
 
-    /// Starts the agent, makes its worktree when asked, and leaves the message with the chat to go once it is attached.
     /// `picker` with what the person picked before the chat starts as its current choice.
     private func picked(_ picker: ConfigPicker?) -> ConfigPicker? {
         guard var picker else { return nil }
@@ -607,26 +397,25 @@ private struct NewChatContent: View {
         return picker
     }
 
+    /// Starts the agent, makes its worktree when asked, and leaves the message with the chat to go once it is attached.
     private func start(launcher: LauncherInfo?, project: ProjectInfo?, worktree: Bool) {
-        let text = StashWords.withContext(
-            draft.trimmingCharacters(in: .whitespacesAndNewlines), chips.map(StashWords.contextChip))
-        guard sending == nil, !text.isEmpty || !attachments.isEmpty, let launcher, let project,
+        guard sending == nil, draft.written, let launcher, let project,
             let connection = Hub.shared.live(core).connection
         else { return }
         Haptics.tap()
         let since = Date()
-        let shown = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let held = draft.take()
+        let shown = held.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = StashWords.withContext(shown, held.chips.map(StashWords.contextChip))
         let message = ChatMessage(
             id: "starting", role: .user, parts: shown.isEmpty ? [] : [.text(.init(id: "starting-text", text: shown))],
-            attachments: attachments.isEmpty ? nil : attachments.map(\.uri.absoluteString),
+            attachments: held.attachments.isEmpty ? nil : held.attachments.map(\.uri.absoluteString),
             sentAt: Int(since.timeIntervalSince1970 * 1000))
         context = TranscriptContext(
             provider: launcher.provider, core: core, agentId: nil, folds: Folds(), messages: { [message] },
             toolDetail: nil)
-        sending = Sending(message: message, draft: draft, attachments: attachments, since: since)
-        draft = ""
-        attachments = []
-        problem = nil
+        sending = Sending(message: message, held: held, since: since)
+        draft.problem = nil
         Task {
             do {
                 var agentId = started
@@ -667,7 +456,7 @@ private struct NewChatContent: View {
                     }
                     step = String(localized: "Starting the agent in the worktree")
                 }
-                var files = sending?.attachments ?? []
+                var files = held.attachments
                 let (sent, failure) = await Uploads.each(
                     files,
                     put: { file in
@@ -684,10 +473,9 @@ private struct NewChatContent: View {
                 }
                 ChatSession.of(core: core, agentId: agentId).sendWhenAttached(text, sent)
                 LastNewChatHost.remember(core)
-                let taken = sent.compactMap(\.stashId) + chips.map(\.id)
+                let taken = sent.compactMap(\.stashId) + held.chips.map(\.id)
                 if !taken.isEmpty { Task { await StashStore.shared.take(taken) } }
-                chips = []
-                DraftStore.clear(keptKey)
+                draft.forget(core: core)
                 Router.shared.replace(.chat(core: core, agent: agentId))
             } catch {
                 fail(Sikemux.problem(error))
@@ -697,9 +485,11 @@ private struct NewChatContent: View {
 
     private func fail(_ said: String, files: [Attachment]? = nil) {
         Haptics.failure()
-        problem = said
-        draft = sending?.draft ?? draft
-        attachments = files ?? sending?.attachments ?? attachments
+        draft.problem = said
+        if var held = sending?.held {
+            held.attachments = files ?? held.attachments
+            draft.putBack(held)
+        }
         sending = nil
         step = nil
     }

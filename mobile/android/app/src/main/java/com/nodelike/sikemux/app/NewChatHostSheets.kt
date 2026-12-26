@@ -278,7 +278,7 @@ internal fun applyStashItem(
 ) {
     if (!item.kind.carriesFile) {
         val label = item.preview?.title ?: item.text?.take(48) ?: item.url ?: "Stashed item"
-        state.addChips(listOf(ChatContext(URIS.STASH_URI + item.id, label, item.text.orEmpty())))
+        state.draft.addChips(listOf(ChatContext(URIS.STASH_URI + item.id, label, item.text.orEmpty())))
         return
     }
     scope.launch {

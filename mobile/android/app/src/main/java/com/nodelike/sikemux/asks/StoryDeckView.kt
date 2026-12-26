@@ -41,6 +41,8 @@ import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
 import com.nodelike.sikemux.home.AwayNoteBanner
+import com.nodelike.sikemux.voice.DictationTarget
+import com.nodelike.sikemux.voice.dictationIn
 import kotlinx.coroutines.delay
 
 @Composable
@@ -72,7 +74,7 @@ fun StoryDeckView(
     var snoozeOpen by remember { mutableStateOf(false) }
     var takeoverOpen by remember { mutableStateOf(false) }
     var frontTab by remember { mutableStateOf<CallFront.Tab?>(null) }
-    var composerExpanded by remember { mutableStateOf(false) }
+    var writing by remember { mutableStateOf(false) }
 
     LaunchedEffect(initialCallId, asks) {
         if (initialCallId != null) {
@@ -94,7 +96,7 @@ fun StoryDeckView(
         snoozeOpen = false
         takeoverOpen = false
         frontTab = null
-        composerExpanded = false
+        writing = false
     }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -171,8 +173,8 @@ fun StoryDeckView(
             } else {
                 StoryDeckBottomDock(
                     store = store, core = core, call = call, draft = draft, canAnswer = canAnswer,
-                    composerExpanded = composerExpanded, bottomClearance = bottomClearance,
-                    hostFiles = hostFiles, onExpandedChange = { composerExpanded = it },
+                    writing = writing, bottomClearance = bottomClearance,
+                    hostFiles = hostFiles, onEngagedChange = { writing = it },
                 )
             }
         }
@@ -204,12 +206,13 @@ private fun StoryDeckBottomDock(
     call: com.nodelike.sikemux.core.PersonCall,
     draft: CallDraft,
     canAnswer: Boolean,
-    composerExpanded: Boolean,
+    writing: Boolean,
     bottomClearance: androidx.compose.ui.unit.Dp,
     hostFiles: HostFiles?,
-    onExpandedChange: (Boolean) -> Unit,
+    onEngagedChange: (Boolean) -> Unit,
 ) {
     val hasPrimaryAction = call.options.isNotEmpty()
+    val speaking = dictationIn(DictationTarget.ask(core, call.id, call.asker.agentId.ifBlank { null })) != null
     val primaryLabel =
         remember(call, draft.explicitChosen) { StoryDeckRules.primaryActionLabel(call, draft.explicitChosen) }
     val insets = WindowInsets.navigationBars.union(WindowInsets.ime).only(WindowInsetsSides.Bottom)
@@ -221,16 +224,16 @@ private fun StoryDeckBottomDock(
                 .fillMaxWidth()
                 .windowInsetsPadding(insets)
                 .padding(
-                    start = SikemuxSpace.s3,
-                    end = SikemuxSpace.s3,
+                    start = SikemuxSpace.s2h,
+                    end = SikemuxSpace.s2h,
                     top = SikemuxSpace.s1h,
                     bottom = SikemuxSpace.s2 + bottomClearance,
                 ),
     ) {
-        if (hasPrimaryAction && !composerExpanded) {
+        if (hasPrimaryAction && !writing) {
             StoryPrimaryActionButton(
                 label = primaryLabel,
-                enabled = canAnswer && !draft.sending,
+                enabled = canAnswer && !draft.sending && !speaking,
                 onCommit = { commitDeckPrimary(store, core, call, draft, canAnswer) },
             )
         }
@@ -242,7 +245,7 @@ private fun StoryDeckBottomDock(
                 draft = draft,
                 canAnswer = canAnswer,
                 hostFiles = hostFiles,
-                onExpandedChange = onExpandedChange,
+                onEngagedChange = onEngagedChange,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
