@@ -286,9 +286,11 @@ pub(crate) fn stable_row_id(global_id: &str) -> u64 {
     let mut hasher = Sha256::new();
     hasher.update(global_id.as_bytes());
     let digest = hasher.finalize();
-    let raw = u64::from_be_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ]);
+    let bytes: [u8; 8] = digest
+        .get(..8)
+        .and_then(|slice| slice.try_into().ok())
+        .unwrap_or_default();
+    let raw = u64::from_be_bytes(bytes);
     let positive = raw & 0x7FFF_FFFF_FFFF_FFFF;
     if positive == 0 {
         1
@@ -386,20 +388,19 @@ fn card_fts_fields(card: &TopicCard) -> (String, String, String) {
     (text_parts.join(" "), about, why_parts.join(" "))
 }
 
+struct CallerScopeContext {
+    store_key: String,
+    org_id: Option<String>,
+    project_key: Option<String>,
+    caller_space_id: Option<String>,
+    caller_org_id: Option<String>,
+}
+
 fn resolve_caller_context(
     core: &Core,
     project: &str,
     scope: ResearchScope,
-) -> Result<
-    (
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ),
-    String,
-> {
+) -> Result<CallerScopeContext, String> {
     let space = core.workspaces().space_of_path(Path::new(project));
     let caller_space_id = space.as_ref().map(|s| s.id.clone());
     let space_org = space.as_ref().and_then(|s| s.org_id.clone());
@@ -442,13 +443,13 @@ fn resolve_caller_context(
             .first()
             .map(|entry| entry.org.clone())
     });
-    Ok((
+    Ok(CallerScopeContext {
         store_key,
         org_id,
         project_key,
         caller_space_id,
         caller_org_id,
-    ))
+    })
 }
 
 fn write_target_for_store<'a>(store_key: &'a str, org_id: Option<&'a str>) -> WriteTarget<'a> {
@@ -1048,8 +1049,13 @@ pub(crate) async fn tool_ingest(
     let project = crate::server::caller::project_of(core, request);
     let core = core.clone();
     run(move || {
-        let (store_key, org_id, project_key, caller_space_id, caller_org_id) =
-            resolve_caller_context(&core, &project, input.scope)?;
+        let CallerScopeContext {
+            store_key,
+            org_id,
+            project_key,
+            caller_space_id,
+            caller_org_id,
+        } = resolve_caller_context(&core, &project, input.scope)?;
         let origin_host_id = core.remote().core_id();
         let now = epoch_ms();
         let mut metadata = match input.metadata {
@@ -1132,8 +1138,8 @@ pub(crate) async fn tool_read(core: &Arc<Core>, request: &HarnessRequest) -> Res
         let window_chars = input.window_chars.unwrap_or(3_200);
 
         let candidate_orgs: Vec<Option<String>> = if let Some(scope) = input.scope {
-            let (_, org_id, _, _, _) = resolve_caller_context(&core, &project, scope)?;
-            vec![org_id]
+            let ctx = resolve_caller_context(&core, &project, scope)?;
+            vec![ctx.org_id]
         } else {
             let mut orgs = Vec::new();
             for (_, org) in resolve_project_source_scopes(&core, &project) {
@@ -1268,8 +1274,13 @@ pub(crate) async fn tool_patch(
     let project = crate::server::caller::project_of(core, request);
     let core = core.clone();
     run(move || {
-        let (store_key, org_id, project_key, caller_space_id, caller_org_id) =
-            resolve_caller_context(&core, &project, input.scope)?;
+        let CallerScopeContext {
+            store_key,
+            org_id,
+            project_key,
+            caller_space_id,
+            caller_org_id,
+        } = resolve_caller_context(&core, &project, input.scope)?;
         let target = write_target_for_store(&store_key, org_id.as_deref());
         core.space().taint().check_space_boundary_write(
             Some(&agent),
