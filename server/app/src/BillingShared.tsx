@@ -289,6 +289,7 @@ export function Stepper({
   label?: string;
 }) {
   const [typed, setTyped] = useState<string>();
+  const settle = () => setTyped(undefined);
   return (
     <span className="stepper">
       <button
@@ -306,13 +307,20 @@ export function Stepper({
         onChange={(event) => {
           setTyped(event.target.value);
           const next = Number.parseInt(event.target.value, 10);
-          if (next >= min && next <= max) onChange(next);
-        }}
-        onBlur={() => {
-          const next = Number.parseInt(typed ?? "", 10);
           if (Number.isFinite(next))
             onChange(Math.min(max, Math.max(min, next)));
-          setTyped(undefined);
+        }}
+        onBlur={settle}
+        onKeyDown={(event) => {
+          // Enter first shows the number that would be bought, if it isn't the one typed.
+          if (
+            event.key !== "Enter" ||
+            typed === undefined ||
+            typed.trim() === String(value)
+          )
+            return;
+          event.preventDefault();
+          settle();
         }}
       />
       <button
@@ -883,6 +891,7 @@ export function ShedBox({
         .join(", ")
     : undefined;
 
+  const price = priceOf(product, sub.interval);
   const cycles = (["month", "year"] as const).flatMap((interval) => {
     const unit = priceOf(product, interval);
     return unit
@@ -902,19 +911,19 @@ export function ShedBox({
         name={name}
         detail={
           [
+            sub.quantity > 1 ? countWord(sub.quantity, false) : undefined,
             refunding
               ? "Ends when its refund is paid"
               : held && becomes
                 ? `Becomes ${becomes} from ${ends}`
                 : open
-                  ? cycles.length > 1
-                    ? undefined
-                    : cycles[0]?.name
+                  ? cycles.length === 1 && price
+                    ? `${money(price, { cents: false })} a ${sub.interval}${sub.quantity > 1 ? " each" : ""}`
+                    : undefined
                   : intervalWord(sub.interval),
-            sub.quantity > 1 ? countWord(sub.quantity, false) : undefined,
           ]
             .filter(Boolean)
-            .join(" · ") || undefined
+            .join(", ") || undefined
         }
         end={
           open ? (

@@ -974,6 +974,10 @@ textarea.field {
 .segmented button:hover {
   color: var(--text-primary);
 }
+.segmented [aria-disabled="true"]:not([aria-checked="true"]),
+.choices [aria-disabled="true"]:not([aria-checked="true"]) {
+  opacity: 0.55;
+}
 .segmented [aria-checked="true"] {
   background: var(--segment-on);
   color: var(--text-primary);
@@ -1383,6 +1387,7 @@ dialog {
   }
   .who .phone {
     display: block;
+    white-space: normal;
   }
   .who small:has(+ .phone) {
     display: none;

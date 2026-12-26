@@ -14,6 +14,7 @@ import { createPortal } from "react-dom";
 
 import { Avatar, OrgAvatar } from "./Avatar.tsx";
 import { useClient } from "./client.ts";
+import { Txt } from "./kit/index.ts";
 import { APPS, HOSTS, orgPath, START } from "./navigation.ts";
 import { runs, useLoad } from "./orgs.ts";
 import { MemberAvatar, nameOf } from "./Seats.tsx";
@@ -45,7 +46,7 @@ export function Palette({
   const [query, setQuery] = useState("");
   const wanted = useDeferredValue(query.trim().toLowerCase());
   const [picked, setPicked] = useState(0);
-  const { data } = useLoad(async () => {
+  const { data, problem, again } = useLoad(async () => {
     if (!org) return undefined;
     const routes = await client("search this org");
     const [{ members }, { teams }] = await Promise.all([
@@ -66,7 +67,9 @@ export function Palette({
     icon,
     kind: "Page",
   });
-  const hits: Hit[] = [
+  const found = (all: Hit[]) =>
+    all.filter(({ name }) => name.toLowerCase().includes(wanted));
+  const pages = found([
     ...items.flatMap((item) => [
       page(item.path, item.name, item.icon),
       ...(item.path === HOSTS
@@ -86,20 +89,26 @@ export function Palette({
             ]
           : []),
     ]),
+  ]);
+  const inside = org
+    ? found([
+        ...(data?.teams ?? []).map((team) => ({
+          to: orgPath(org.id, "people", "groups", team.id),
+          name: team.name,
+          kind: "Group",
+          icon: <IconUsers size={15} />,
+        })),
+        ...(data?.members ?? []).map((member) => ({
+          to: orgPath(org.id, "people", "m", member.id),
+          name: nameOf(member),
+          kind: "Person",
+          icon: <MemberAvatar member={member} size={20} />,
+        })),
+      ]).slice(0, SHOWN)
+    : [];
+  const elsewhere = found([
     ...(org
       ? [
-          ...(data?.teams ?? []).map((team) => ({
-            to: orgPath(org.id, "people", "groups", team.id),
-            name: team.name,
-            kind: "Group",
-            icon: <IconUsers size={15} />,
-          })),
-          ...(data?.members ?? []).map((member) => ({
-            to: orgPath(org.id, "people", "m", member.id),
-            name: nameOf(member),
-            kind: "Person",
-            icon: <MemberAvatar member={member} size={20} />,
-          })),
           {
             to: "/",
             name: "Personal",
@@ -119,9 +128,8 @@ export function Palette({
     ...(canStart
       ? [page(START, "Start or join an org", <IconPlus size={15} />)]
       : []),
-  ]
-    .filter(({ name }) => name.toLowerCase().includes(wanted))
-    .slice(0, SHOWN);
+  ]);
+  const hits = [...pages, ...inside, ...elsewhere];
   const at = Math.min(picked, hits.length - 1);
   useEffect(() => {
     dialog.current
@@ -199,6 +207,12 @@ export function Palette({
         {hits.length ? null : (
           <p className="none">Nothing matches. Try a shorter word.</p>
         )}
+        {problem ? (
+          <p className="none" role="alert">
+            People and groups didn&apos;t load.{" "}
+            <Txt onClick={again}>Try again</Txt>
+          </p>
+        ) : null}
       </div>
     </dialog>,
     document.body,

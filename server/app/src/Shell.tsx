@@ -21,7 +21,7 @@ import {
 import logo from "../../../brand/mark/mark-purple.svg";
 import { useAppUser } from "./auth/context.tsx";
 import { Avatar, OrgAvatar } from "./Avatar.tsx";
-import { extraPages, type ExtraPage } from "./extensions.tsx";
+import { extraPages, type ExtraPage, type OrgAccess } from "./extensions.tsx";
 import { Drawer, type Follow } from "./kit/index.ts";
 import { ORG_PAGES, orgPath, START, type OrgPage } from "./navigation.ts";
 import { frozen, renewable, ROLE_WORDS, seesPage } from "./orgs.ts";
@@ -83,6 +83,7 @@ export function ConsoleShell({
   current,
   team,
   billed,
+  access,
   canStart,
   offered,
   children,
@@ -95,6 +96,7 @@ export function ConsoleShell({
   current?: Org;
   team: TeamAccess;
   billed: boolean;
+  access: OrgAccess;
   canStart: boolean;
   offered: boolean;
   children: ReactNode;
@@ -104,10 +106,10 @@ export function ConsoleShell({
   const [finding, setFinding] = useState(false);
   const [more, setMore] = useState(false);
   const starting = path === START;
-  const items = current ? pagesOf(current, billed) : you;
+  const items = current ? pagesOf(current, billed, access) : you;
   const name =
     current?.name ?? (user?.fullName || user?.username || "Personal");
-  const under = current ? standing(current) : OWN_ACCOUNT;
+  const under = current ? standing(current, team) : OWN_ACCOUNT;
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (
@@ -221,12 +223,19 @@ export function ConsoleShell({
   );
 }
 
-const PLAN_WORDS = (org: Org) =>
-  org.preview ? "Preview" : frozen(org) ? "Frozen" : "Team";
+const planWord = (org: Org, team: TeamAccess) =>
+  org.preview
+    ? "Preview"
+    : !frozen(org)
+      ? "Team"
+      : renewable(org, team)
+        ? "Frozen"
+        : "Paused";
 
-const standing = (org: Org) => `${ROLE_WORDS[org.role]}, ${PLAN_WORDS(org)}`;
+const standing = (org: Org, team: TeamAccess) =>
+  `${ROLE_WORDS[org.role]}, ${planWord(org, team)}`;
 
-function pagesOf(org: Org, billed: boolean): NavItem[] {
+function pagesOf(org: Org, billed: boolean, access: OrgAccess): NavItem[] {
   const extra = ({ page, name, short, icon }: ExtraPage) => ({
     page,
     name,
@@ -238,10 +247,11 @@ function pagesOf(org: Org, billed: boolean): NavItem[] {
       ...extraPages.filter((each) => each.before === page).map(extra),
       { page, name, ...ORG_NAV[page] },
     ])
-    .filter(({ page }) => seesPage(org, page, billed))
+    .filter(({ page }) => seesPage(org, page, billed, access))
     .map(({ page, ...item }) => ({
       ...item,
       path: orgPath(org.id, page),
+      count: access.count(page),
       cap: page === "policy" ? "Org" : undefined,
     }));
 }
@@ -342,11 +352,7 @@ function Strip({
         {scope("you", "/", you, "Personal", <Avatar size={30} />)}
         {orgs.length > 0 || canStart ? <hr /> : null}
         {orgs.map((org) => {
-          const still = !frozen(org)
-            ? ""
-            : renewable(org, team)
-              ? ". Its Team plan ended"
-              : ". Paused";
+          const still = frozen(org) ? `, ${planWord(org, team)}` : "";
           return scope(
             org.id,
             orgPath(org.id),

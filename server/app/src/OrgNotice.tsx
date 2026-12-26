@@ -25,13 +25,14 @@ export function OrgNotice({
         icon={<IconPause size={16} />}
         title="Team isn't open to your account now"
       >
-        You can still read everything here, and leave.
+        You can still read everything here, remove people and leave.
       </Notice>
     );
   if (!renewable(org, team))
     return (
       <Notice icon={<IconPause size={16} />} title={`${org.name} is paused`}>
-        Team isn't open to your account now. Nothing is deleted.
+        Team isn't open to your account now. Nothing is deleted, but nothing new
+        can be added.
       </Notice>
     );
   const billing = orgPath(org.id, "billing");
@@ -52,8 +53,9 @@ export function OrgNotice({
         ) : undefined
       }
     >
-      Its Team plan ended. Nothing is deleted, and nothing can change until it
-      is renewed.{org.role === "owner" ? null : ` ${renewer} can renew it.`}
+      Its Team plan ended. Nothing is deleted. You can remove things, but
+      nothing can be added or changed until it is renewed.
+      {org.role === "owner" ? null : ` ${renewer} can renew it.`}
     </Notice>
   );
 }

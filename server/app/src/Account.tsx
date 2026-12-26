@@ -22,7 +22,12 @@ import { DeleteAccount } from "./DeleteAccount.tsx";
 import { DevicesPage, useDevices } from "./Devices.tsx";
 import { JoinPage } from "./Join.tsx";
 import { useLive } from "./live.ts";
-import { extraPages, type OrgPart } from "./extensions.tsx";
+import {
+  extraPages,
+  heard,
+  useOrgAccess,
+  type OrgPart,
+} from "./extensions.tsx";
 import {
   APPS,
   BILLING,
@@ -81,7 +86,7 @@ export function Account({
   go: (to: string, options?: { replace?: boolean }) => void;
   onDeleted: (deletesAt?: string) => void;
 }) {
-  const { isSignedIn } = useAppAuth();
+  const { isSignedIn, userId } = useAppAuth();
   const [planVersion, setPlanVersion] = useState(0);
   const { account, staff, team, restored } = useAccountState(
     ready,
@@ -90,7 +95,7 @@ export function Account({
   const active = account.state === "active";
   const devices = useDevices(ready && active);
   const signIns = useSignIns(ready && active);
-  const billingShown = useBillingShown(ready && active, planVersion);
+  const billingShown = useBillingShown(userId, ready && active, planVersion);
   const teamShown = team !== "shut";
   const canStart = team === "sold" || team === "preview";
   const offers = useOffers(canStart);
@@ -98,13 +103,16 @@ export function Account({
   const orgs = useOrgs(teamShown, `${route?.id ?? ""} ${planVersion}`);
   const list = teamShown ? (orgs.list ?? []) : [];
   const org = list.find((each) => each.id === route?.id);
+  const access = useOrgAccess(org);
   const current =
     route && org
       ? {
           org,
-          page: seesPage(org, route.page, billingShown !== false)
-            ? route.page
-            : "people",
+          page:
+            seesPage(org, route.page, billingShown !== false, access) ||
+            access.sees(route.page) === "pending"
+              ? route.page
+              : "people",
         }
       : undefined;
   const named = path === TEAM || route !== null;
@@ -153,6 +161,7 @@ export function Account({
 
   useLive(ready && isSignedIn === true && active, {
     onEvents: (events) => {
+      heard(events);
       devices.apply(events);
       signIns.apply(events);
       if (
@@ -164,6 +173,7 @@ export function Account({
         setPlanVersion((version) => version + 1);
     },
     onResync: () => {
+      heard();
       devices.reload();
       signIns.reload();
       setPlanVersion((version) => version + 1);
@@ -241,70 +251,73 @@ export function Account({
     go("/", { replace: true });
   };
 
-  const body = part ? (
-    <OrgPageBody
-      key={part.org.id}
-      page={current.page}
-      part={part}
-      version={planVersion}
-      reload={orgs.reload}
-      onLeft={onLeft}
-    />
-  ) : named ? (
-    orgs.problem ? (
-      <Page title="Orgs">
-        <Card>
-          <EmptyState
-            title="Your orgs didn't load"
-            actions={
-              <Btn small onClick={() => void orgs.reload()}>
-                <IconRefresh size={14} />
-                Try again
-              </Btn>
-            }
-          >
-            {orgs.problem}
-          </EmptyState>
-        </Card>
-      </Page>
+  const body =
+    part && access.sees(current.page) === "pending" ? (
+      <Opening title={pageName(current.page)} />
+    ) : part ? (
+      <OrgPageBody
+        key={part.org.id}
+        page={current.page}
+        part={part}
+        version={planVersion}
+        reload={orgs.reload}
+        onLeft={onLeft}
+      />
+    ) : named ? (
+      orgs.problem ? (
+        <Page title="Orgs">
+          <Card>
+            <EmptyState
+              title="Your orgs didn't load"
+              actions={
+                <Btn small onClick={() => void orgs.reload()}>
+                  <IconRefresh size={14} />
+                  Try again
+                </Btn>
+              }
+            >
+              {orgs.problem}
+            </EmptyState>
+          </Card>
+        </Page>
+      ) : (
+        <Opening title={route ? pageName(route.page) : "People & groups"} />
+      )
+    ) : waiting && page !== BILLING ? (
+      <Opening title={TITLES[page] ?? ""} />
+    ) : page === START ? (
+      <StartPage
+        team={team}
+        staff={staff}
+        orgs={list}
+        offers={offers.offers}
+        follow={follow}
+        onJoined={joined}
+      />
+    ) : page === PRICING ? (
+      <PricingPage orgs={list} reload={orgs.reload} />
+    ) : page === BILLING ? (
+      <BillingPage
+        version={planVersion}
+        staff={staff}
+        team={team}
+        orgs={list}
+        follow={follow}
+      />
+    ) : page === HOSTS || page === APPS ? (
+      <DevicesPage
+        key={page}
+        tab={page === APPS ? "apps" : "hosts"}
+        load={devices.load}
+        remove={devices.remove}
+        staff={staff}
+        follow={follow}
+      />
+    ) : page === CONNECTORS ? (
+      <ConnectorsPage signIns={signIns.load} />
     ) : (
-      <Opening title={route ? pageName(route.page) : "People & groups"} />
-    )
-  ) : waiting && page !== BILLING ? (
-    <Opening title={TITLES[page] ?? ""} />
-  ) : page === START ? (
-    <StartPage
-      team={team}
-      staff={staff}
-      orgs={list}
-      offers={offers.offers}
-      follow={follow}
-      onJoined={joined}
-    />
-  ) : page === PRICING ? (
-    <PricingPage orgs={list} reload={orgs.reload} />
-  ) : page === BILLING ? (
-    <BillingPage
-      version={planVersion}
-      staff={staff}
-      team={team}
-      orgs={list}
-      follow={follow}
-    />
-  ) : page === HOSTS || page === APPS ? (
-    <DevicesPage
-      key={page}
-      tab={page === APPS ? "apps" : "hosts"}
-      load={devices.load}
-      remove={devices.remove}
-      staff={staff}
-      follow={follow}
-    />
-  ) : page === CONNECTORS ? (
-    <ConnectorsPage signIns={signIns.load} />
-  ) : (
-    <AccountPage team={team} onDelete={follow(DELETE_ACCOUNT)} />
-  );
+      <AccountPage team={team} onDelete={follow(DELETE_ACCOUNT)} />
+    );
 
   return (
     <ConsoleShell
@@ -324,6 +337,7 @@ export function Account({
       current={current?.org}
       team={team}
       billed={billingShown === true}
+      access={access}
       canStart={canStart}
       offered={offers.offers.length > 0}
     >

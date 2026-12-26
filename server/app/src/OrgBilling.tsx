@@ -53,7 +53,8 @@ import {
   useToast,
 } from "./kit/index.ts";
 import { money, priceOf, productOf, times } from "./money.ts";
-import { frozen } from "./orgs.ts";
+import { frozen, useLoad } from "./orgs.ts";
+import { freeSeats } from "./Seats.tsx";
 import { formatDay } from "./shared/lib/format";
 
 /** The org's own plan and bill, for its owners. */
@@ -116,7 +117,20 @@ function OrgBill({
     : undefined;
   const cost = (seats: number) =>
     unit ? `${money(times(unit, seats), { cents: false })} a month` : "";
-  const heldWords = `${org.seats.held} used by members and open invites.`;
+  const people = useLoad(async () => {
+    const routes = await client("see who holds the seats");
+    return (await routes.listOrgMembers(org.id)).members.length;
+  }, org.id).data;
+  const heldWords =
+    people === undefined
+      ? `${org.seats.held} used by members and open invites.`
+      : `${[
+          `${people} ${people === 1 ? "person" : "people"}`,
+          org.seats.held > people && `${org.seats.held - people} invited`,
+          `${freeSeats(org)} free`,
+        ]
+          .filter(Boolean)
+          .join(", ")}.`;
 
   const notice = (() => {
     if (!planSub) {
