@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, AnyElement, App, Context, IntoElement, ParentElement, Render, SharedString,
+    div, px, AnyElement, Context, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Task, Window,
 };
 
@@ -96,7 +96,7 @@ impl Thought {
         self.before = (self.shown.replace((latest, motion::now()))).map(|(before, _)| before);
     }
 
-    fn line(&self, window: &mut Window, cx: &App) -> Option<impl IntoElement> {
+    fn line(&self, window: &Window, cx: &mut Context<Working>) -> Option<impl IntoElement> {
         // Half a line: how far each of the two travels.
         const RISE: f32 = 9.;
         let (shown, since) = self.shown.as_ref()?;
@@ -105,10 +105,8 @@ impl Thought {
             .saturating_duration_since(*since)
             .as_secs_f32()
             / ease.duration.as_secs_f32();
-        let before = (self.before.clone()).filter(|_| through < 1. && ease.moves(cx));
-        if before.is_some() {
-            window.request_animation_frame();
-        }
+        let before = (self.before.clone())
+            .filter(|_| through < 1. && ease.moves(cx) && ui::clock::tick(window, cx));
         let risen = before.as_ref().map_or(1., |_| ease.at(through));
         let line = |words: SharedString| div().w_full().truncate().child(words);
         Some(
@@ -232,7 +230,9 @@ impl Render for Working {
             .aria_label(aria)
             .test_support();
         let thought = (!open).then(|| self.thought.line(window, cx)).flatten();
+        // Drawn again on its own, it only fits its place at the full width.
         line_ruled(line, looks.rule)
+            .w_full()
             .children(thought)
             .into_any_element()
     }
