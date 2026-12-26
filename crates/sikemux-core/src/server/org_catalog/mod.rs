@@ -692,11 +692,11 @@ pub(crate) async fn request(
             "targetProjectId": target_project_id,
         }),
     };
-    if let Some(reason) = (params.reason.as_deref())
+    let reason = (params.reason.as_deref())
         .map(str::trim)
-        .filter(|reason| !reason.is_empty())
-    {
-        body["reason"] = json!(reason);
+        .filter(|reason| !reason.is_empty());
+    if let (Some(reason), Some(body)) = (reason, body.as_object_mut()) {
+        body.insert("reason".into(), json!(reason));
     }
     let asked: Asked = as_host_for_org(
         core,
