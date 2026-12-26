@@ -1600,8 +1600,27 @@ pub(crate) async fn purge_revoked_org_project(core: &Arc<Core>, revoked: &Revoke
         .map(|(_, raw)| raw)
         .unwrap_or_else(|| revoked.org_id.clone());
 
-    // 1. Org memory RAM + SQLite + local markdown mirror.
+    // 1. Org memory RAM + SQLite + local markdown mirror + Cloud State scope epoch keys.
     memory::purge_org_project_plaintext(core, &revoked.org_id, &revoked.org_project_id);
+    memory::evict_org_project_scope_keys(
+        core,
+        &revoked.org_id,
+        &revoked.org_project_id,
+        revoked.whole_org_revoked,
+    )
+    .await;
+    if let Some(data_dir) = core.data_dir() {
+        let server_id = core
+            .servers()
+            .for_org_str(&revoked.org_id)
+            .map(|(s, _)| s.server_id.as_str().to_owned())
+            .unwrap_or_else(|| "primary".to_owned());
+        let scope_id = sikemux_remote::server::cloud_state::org_project_scope_id(
+            &raw_org,
+            &revoked.org_project_id,
+        );
+        memory::mirror::wipe_scope_by_data_dir(data_dir, &server_id, &scope_id);
+    }
 
     // 2. Cached org vault project entries (and whole-org PDEK/keys on org removal).
     let mut project_keys = vec![shares::org_project_key(

@@ -360,12 +360,12 @@ impl CloudStateSyncEngine {
                 scope_id,
                 self.api
                     .upload_start(&CloudStateObjectUploadStart {
-                        object_id: object_id.clone(),
+                        object_id: Some(object_id.clone()),
                         scope_id: scope_id.to_owned(),
                         tier: CloudStateTier::Brain,
                         epoch,
                         size_bytes,
-                        expires_at: None,
+                        ttl_seconds: None,
                     })
                     .await,
             )
@@ -384,14 +384,10 @@ impl CloudStateSyncEngine {
                     .upload_commit(
                         &object_id,
                         &CloudStateObjectUploadCommit {
-                            scope_id: scope_id.to_owned(),
-                            tier: CloudStateTier::Brain,
-                            epoch,
+                            upload_id: ticket.upload_id,
                             wrapped_dek,
-                            r2_key: ticket.r2_key,
-                            size_bytes,
                             content_hmac,
-                            expires_at: None,
+                            ttl_seconds: None,
                             no_expiry: None,
                         },
                     )
@@ -717,12 +713,12 @@ impl CloudStateSyncEngine {
                     scope_id,
                     self.api
                         .upload_start(&CloudStateObjectUploadStart {
-                            object_id: object_id.clone(),
+                            object_id: Some(object_id.clone()),
                             scope_id: scope_id.to_owned(),
                             tier: CloudStateTier::Media,
                             epoch,
                             size_bytes,
-                            expires_at: None,
+                            ttl_seconds: None,
                         })
                         .await,
                 )
@@ -740,14 +736,10 @@ impl CloudStateSyncEngine {
                     .upload_commit(
                         &object_id,
                         &CloudStateObjectUploadCommit {
-                            scope_id: scope_id.to_owned(),
-                            tier: CloudStateTier::Media,
-                            epoch,
+                            upload_id: ticket.upload_id,
                             wrapped_dek,
-                            r2_key: ticket.r2_key,
-                            size_bytes,
                             content_hmac,
-                            expires_at: None,
+                            ttl_seconds: None,
                             no_expiry: Some(true),
                         },
                     )
@@ -1104,7 +1096,7 @@ impl CloudStateSyncEngine {
         }
 
         let object_id = chat_archive_object_id(scope_id, chat_id);
-        let dek = self.ensure_archive_dek(scope_id, &object_id).await?;
+        let (epoch, dek) = self.ensure_archive_dek(scope_id, &object_id).await?;
 
         let sealed = dek
             .seal(&object_id, seq, &folded.bytes)
@@ -1117,9 +1109,9 @@ impl CloudStateSyncEngine {
                 .append_delta(
                     &object_id,
                     &CloudStateDeltaAppend {
-                        scope_id: scope_id.to_owned(),
-                        seq,
-                        ciphertext_b64: STANDARD.encode(sealed),
+                        seq: Some(seq),
+                        epoch,
+                        sealed_delta: STANDARD.encode(sealed),
                     },
                 )
                 .await,
@@ -1242,12 +1234,12 @@ impl CloudStateSyncEngine {
         let ticket = self
             .api
             .upload_start(&CloudStateObjectUploadStart {
-                object_id: object_id.clone(),
+                object_id: Some(object_id.clone()),
                 scope_id: scope_id.to_owned(),
                 tier: CloudStateTier::Archive,
                 epoch,
                 size_bytes,
-                expires_at: None,
+                ttl_seconds: None,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -1263,32 +1255,26 @@ impl CloudStateSyncEngine {
                 .compact_object(
                     &object_id,
                     &CloudStateCompactRequest {
-                        scope_id: scope_id.to_owned(),
+                        upload_id: ticket.upload_id,
                         epoch,
                         wrapped_dek,
-                        r2_key: ticket.r2_key,
-                        size_bytes,
                         content_hmac,
-                        compacted_up_to_seq,
+                        up_to_seq: compacted_up_to_seq,
                     },
                 )
                 .await
                 .map_err(|error| error.to_string())?;
-            (compacted.object.epoch, compacted.deltas_pruned)
+            (compacted.object.epoch, compacted.compacted_deltas)
         } else {
             let committed = self
                 .api
                 .upload_commit(
                     &object_id,
                     &CloudStateObjectUploadCommit {
-                        scope_id: scope_id.to_owned(),
-                        tier: CloudStateTier::Archive,
-                        epoch,
+                        upload_id: ticket.upload_id,
                         wrapped_dek,
-                        r2_key: ticket.r2_key,
-                        size_bytes,
                         content_hmac,
-                        expires_at: None,
+                        ttl_seconds: None,
                         no_expiry: None,
                     },
                 )
@@ -1385,7 +1371,7 @@ impl CloudStateSyncEngine {
         let mut delta_plains = Vec::with_capacity(deltas.len());
         for delta in &deltas {
             let ciphertext = STANDARD
-                .decode(&delta.ciphertext_b64)
+                .decode(&delta.sealed_delta)
                 .map_err(|error| format!("decode delta {}: {error}", delta.seq))?;
             let plain = dek
                 .open(&object_id, delta.seq, &ciphertext)
@@ -1458,7 +1444,7 @@ impl CloudStateSyncEngine {
         &self,
         scope_id: &str,
         object_id: &str,
-    ) -> Result<ObjectDek, String> {
+    ) -> Result<(u32, ObjectDek), String> {
         if let Some(existing) = self
             .api
             .get_object(object_id)
@@ -1476,9 +1462,10 @@ impl CloudStateSyncEngine {
                     object_id,
                     epoch: existing.object.epoch,
                 };
-                return seal_key
+                let dek = seal_key
                     .unwrap_dek(place, wrapped_dek)
-                    .map_err(|error| error.to_string());
+                    .map_err(|error| error.to_string())?;
+                return Ok((existing.object.epoch, dek));
             }
         }
 
@@ -1509,12 +1496,12 @@ impl CloudStateSyncEngine {
         let ticket = self
             .api
             .upload_start(&CloudStateObjectUploadStart {
-                object_id: object_id.to_owned(),
+                object_id: Some(object_id.to_owned()),
                 scope_id: scope_id.to_owned(),
                 tier: CloudStateTier::Archive,
                 epoch,
                 size_bytes,
-                expires_at: None,
+                ttl_seconds: None,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -1528,21 +1515,17 @@ impl CloudStateSyncEngine {
             .upload_commit(
                 object_id,
                 &CloudStateObjectUploadCommit {
-                    scope_id: scope_id.to_owned(),
-                    tier: CloudStateTier::Archive,
-                    epoch,
+                    upload_id: ticket.upload_id,
                     wrapped_dek,
-                    r2_key: ticket.r2_key,
-                    size_bytes,
                     content_hmac,
-                    expires_at: None,
+                    ttl_seconds: None,
                     no_expiry: None,
                 },
             )
             .await
             .map_err(|error| error.to_string())?;
 
-        Ok(dek)
+        Ok((epoch, dek))
     }
 
     async fn upload_media_blob(&self, scope_id: &str, blob: &ArchiveBlob) -> Result<(), String> {
@@ -1584,12 +1567,12 @@ impl CloudStateSyncEngine {
         let ticket = self
             .api
             .upload_start(&CloudStateObjectUploadStart {
-                object_id: object_id.clone(),
+                object_id: Some(object_id.clone()),
                 scope_id: scope_id.to_owned(),
                 tier: CloudStateTier::Media,
                 epoch,
                 size_bytes,
-                expires_at: None,
+                ttl_seconds: None,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -1603,14 +1586,10 @@ impl CloudStateSyncEngine {
             .upload_commit(
                 &object_id,
                 &CloudStateObjectUploadCommit {
-                    scope_id: scope_id.to_owned(),
-                    tier: CloudStateTier::Media,
-                    epoch,
+                    upload_id: ticket.upload_id,
                     wrapped_dek,
-                    r2_key: ticket.r2_key,
-                    size_bytes,
                     content_hmac,
-                    expires_at: None,
+                    ttl_seconds: None,
                     no_expiry: None,
                 },
             )

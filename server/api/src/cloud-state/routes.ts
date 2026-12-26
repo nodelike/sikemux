@@ -24,6 +24,7 @@ import {
   getScopeEpoch,
   getScopeTransparencyLog,
   getUserIdentityKey,
+  listScopeMembers,
   putKeybag,
   putScopeEpochWraps,
   putUserIdentityKey,
@@ -150,6 +151,7 @@ export function cloudStateRoutes(services: Services) {
       identity.userId,
       actorOf(identity),
       body,
+      extension,
     );
     return c.json(epoch, 201);
   });
@@ -160,6 +162,7 @@ export function cloudStateRoutes(services: Services) {
       database.db,
       c.req.param("scopeId"),
       identity.userId,
+      extension,
     );
     return c.json(epoch);
   });
@@ -171,6 +174,7 @@ export function cloudStateRoutes(services: Services) {
       c.req.param("scopeId"),
       parsePositiveEpoch(c.req.param("epoch")),
       identity.userId,
+      extension,
     );
     return c.json(epoch);
   });
@@ -185,6 +189,7 @@ export function cloudStateRoutes(services: Services) {
       identity.userId,
       actorOf(identity),
       body,
+      extension,
     );
     return c.json(epoch);
   });
@@ -197,6 +202,18 @@ export function cloudStateRoutes(services: Services) {
       c.req.param("scopeId"),
       identity.userId,
       body,
+      extension,
+    );
+    return c.json(result);
+  });
+
+  app.get("/scopes/:scopeId/members", async (c) => {
+    const identity = c.get("identity");
+    const result = await listScopeMembers(
+      database.db,
+      c.req.param("scopeId"),
+      identity.userId,
+      extension,
     );
     return c.json(result);
   });
@@ -209,6 +226,7 @@ export function cloudStateRoutes(services: Services) {
       c.req.param("scopeId"),
       identity.userId,
       afterId,
+      extension,
     );
     return c.json(result);
   });
@@ -268,6 +286,7 @@ export function cloudStateRoutes(services: Services) {
       c.req.param("scopeId"),
       identity.userId,
       tier,
+      extension,
     );
     return c.json(list);
   });
@@ -279,6 +298,7 @@ export function cloudStateRoutes(services: Services) {
       r2,
       c.req.param("objectId"),
       identity.userId,
+      extension,
     );
     return c.json(obj);
   });
@@ -291,6 +311,7 @@ export function cloudStateRoutes(services: Services) {
       c.req.param("objectId"),
       identity.userId,
       log,
+      extension,
     );
     return c.json(result);
   });
@@ -303,6 +324,7 @@ export function cloudStateRoutes(services: Services) {
       c.req.param("objectId"),
       identity.userId,
       body,
+      extension,
     );
     return c.json(delta, 201);
   });
@@ -315,6 +337,7 @@ export function cloudStateRoutes(services: Services) {
       c.req.param("objectId"),
       identity.userId,
       afterSeq,
+      extension,
     );
     return c.json(list);
   });

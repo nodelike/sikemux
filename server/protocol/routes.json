@@ -4163,6 +4163,23 @@
     },
     {
       "method": "get",
+      "path": "/v1/cloud-state/scopes/{scopeId}/members",
+      "operationId": "listScopeMembers",
+      "summary": "List active authorized members and identity keys for a generic Cloud State scope",
+      "auth": "sessionOrDevice",
+      "responses": {
+        "200": {
+          "description": "Authorized members of this scope with identity key metadata and wrap status.",
+          "body": "ScopeMemberList"
+        },
+        "403": {
+          "description": "Caller is not an active member of this scope.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
       "path": "/v1/cloud-state/scopes/{scopeId}/transparency-log",
       "operationId": "getScopeTransparencyLog",
       "summary": "Read the append-only hash-chained Key Transparency log for a scope",

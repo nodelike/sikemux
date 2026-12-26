@@ -143,6 +143,7 @@ import type {
   ScopeEpoch,
   ScopeEpochCreate,
   ScopeEpochWrapsPut,
+  ScopeMemberList,
   ScopeMemberRevoke,
   ScopeMemberRevokeResult,
   ScopeTrigger,
@@ -987,6 +988,12 @@ export function apiClient(send: Send) {
         "POST",
         `/v1/cloud-state/scopes/${encodeURIComponent(scopeId)}/revoke`,
         body,
+      ),
+    /** List active authorized members and identity keys for a generic Cloud State scope. */
+    listScopeMembers: (scopeId: string) =>
+      send<ScopeMemberList>(
+        "GET",
+        `/v1/cloud-state/scopes/${encodeURIComponent(scopeId)}/members`,
       ),
     /** Read the append-only hash-chained Key Transparency log for a scope. */
     getScopeTransparencyLog: (

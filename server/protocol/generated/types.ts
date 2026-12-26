@@ -2632,6 +2632,25 @@ export interface ScopeEpochWrapsPut {
   wraps: ScopeEpochWrapInput[];
 }
 
+/** An active authorized member of a generic Cloud State scope, with their registered identity key and current epoch wrap presence. */
+export interface ScopeMember {
+  userId: string;
+  role: ScopeMemberRole;
+  keyVersion: number | null;
+  ed25519Pub: string | null;
+  x25519Pub: string | null;
+  pqPub: string | null;
+  bindingSignature: string | null;
+  hasCurrentEpochWrap: boolean;
+}
+
+/** Active authorized members for a generic Cloud State scope. */
+export interface ScopeMemberList {
+  scopeId: string;
+  latestEpoch: number | null;
+  members: ScopeMember[];
+}
+
 /** Immediately revoke a member from a scope and mark the latest epoch as requiring rotation. */
 export interface ScopeMemberRevoke {
   memberUserId: string;
@@ -2645,6 +2664,13 @@ export interface ScopeMemberRevokeResult {
   rotateRequired: boolean;
   revokedAt: string;
 }
+
+/** Role held by an active member of a Cloud State scope. */
+export type ScopeMemberRole = "owner" | "member";
+export const scopeMemberRoleValues: readonly ScopeMemberRole[] = [
+  "owner",
+  "member",
+];
 
 /** A stored Class B cloud-synced trigger. */
 export interface ScopeTrigger {
@@ -3949,8 +3975,11 @@ export interface Definitions {
   ScopeEpochWrap: ScopeEpochWrap;
   ScopeEpochWrapInput: ScopeEpochWrapInput;
   ScopeEpochWrapsPut: ScopeEpochWrapsPut;
+  ScopeMember: ScopeMember;
+  ScopeMemberList: ScopeMemberList;
   ScopeMemberRevoke: ScopeMemberRevoke;
   ScopeMemberRevokeResult: ScopeMemberRevokeResult;
+  ScopeMemberRole: ScopeMemberRole;
   ScopeTrigger: ScopeTrigger;
   ScopeTriggerList: ScopeTriggerList;
   ScopeTriggerPatch: ScopeTriggerPatch;

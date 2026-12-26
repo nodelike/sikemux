@@ -977,4 +977,243 @@ describe("Cloud State Wave 1B API", () => {
     expect(mockR2.bucket.has(archiveTicket.r2Key)).toBe(false);
     expect(mockR2.bucket.has(sourceTicket.r2Key)).toBe(true);
   });
+
+  it("enforces cloudStateScope extension authorization, eligible wrap validation, and GET /scopes/:scopeId/members", async () => {
+    const CAROL = "user_cloud_carol_guest";
+    await database.db
+      .insertInto("users")
+      .values([{ id: CAROL }])
+      .execute();
+    const carolToken = await sessionToken(CAROL);
+
+    const projectScope = "project:org-1:proj-secret";
+    // Dynamic ACL controlled by the extension (simulates EE `ee_org_project_grants` with `assigned_only`):
+    // Alice (owner/lead) + Carol (granted guest) have access; Bob (unassigned org member) does NOT.
+    let authorized = new Map<
+      string,
+      { role: "owner" | "member"; canWrite: boolean; canManage: boolean }
+    >([
+      [ALICE, { role: "owner", canWrite: true, canManage: true }],
+      [CAROL, { role: "member", canWrite: true, canManage: false }],
+    ]);
+
+    const extApp = testApp(database, new RateLimiter(), {
+      stash: new StashFiles({ key: randomBytes(32), r2: mockR2.r2 }),
+      extension: {
+        async accountPlan() {
+          return "team";
+        },
+        cloudStateScope: {
+          async authorize(_db, { scopeId, userId, action }) {
+            if (scopeId !== projectScope) return null;
+            const entry = authorized.get(userId);
+            if (!entry) return { allowed: false, role: "member" };
+            const allowed =
+              action === "read"
+                ? true
+                : action === "write" || action === "bootstrap"
+                  ? entry.canWrite
+                  : entry.canManage;
+            return {
+              allowed,
+              role: entry.role,
+              eligibleUserIds: [...authorized.keys()],
+            };
+          },
+          async listAuthorizedMembers(_db, scopeId) {
+            if (scopeId !== projectScope) return null;
+            return [...authorized.entries()].map(([userId, entry]) => ({
+              userId,
+              role: entry.role,
+            }));
+          },
+        },
+      },
+    });
+
+    const req = (
+      path: string,
+      token: string,
+      init: { method?: string; json?: unknown } = {},
+    ) =>
+      extApp.request(path, {
+        method: init.method ?? "GET",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        ...(init.json === undefined ? {} : { body: JSON.stringify(init.json) }),
+      });
+
+    // Publish identity keys for Alice, Bob, and Carol.
+    for (const [token, tag] of [
+      [aliceToken, "alice"],
+      [bobToken, "bob"],
+      [carolToken, "carol"],
+    ] as const) {
+      const res = await req("/v1/cloud-state/identity-key", token, {
+        method: "PUT",
+        json: {
+          ed25519Pub: `ed25519_pub_${tag}_${"a".repeat(32)}`,
+          x25519Pub: `x25519_pub_${tag}_${"b".repeat(32)}`,
+          pqPub: null,
+          bindingSignature: `sig_${tag}_${"c".repeat(64)}`,
+        },
+      });
+      expect(res.status).toBe(201);
+    }
+
+    // Before epoch creation, Alice lists authorized members (Alice + Carol, NOT Bob).
+    const preMembers = await body(
+      await req(
+        `/v1/cloud-state/scopes/${encodeURIComponent(projectScope)}/members`,
+        aliceToken,
+      ),
+      "ScopeMemberList",
+    );
+    expect(preMembers.latestEpoch).toBeNull();
+    expect(preMembers.members.map((m) => m.userId).sort()).toEqual(
+      [ALICE, CAROL].sort(),
+    );
+    expect(
+      preMembers.members.every((m) => m.hasCurrentEpochWrap === false),
+    ).toBe(true);
+
+    // Unassigned Bob is blocked from listing members or reading epochs.
+    expect(
+      (
+        await req(
+          `/v1/cloud-state/scopes/${encodeURIComponent(projectScope)}/members`,
+          bobToken,
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await req(
+          `/v1/cloud-state/scopes/${encodeURIComponent(projectScope)}/epochs`,
+          bobToken,
+        )
+      ).status,
+    ).toBe(403);
+
+    // Attempting to wrap an epoch key for unauthorized Bob is rejected with 403.
+    const badWrapRes = await req(
+      `/v1/cloud-state/scopes/${encodeURIComponent(projectScope)}/epochs`,
+      aliceToken,
+      {
+        method: "POST",
+        json: {
+          epoch: 1,
+          shareHistory: false,
+          orgRecoverySlot: null,
+          epochHistoryBlob: null,
+          wraps: [
+            {
+              memberUserId: ALICE,
+              recipientKeyVersion: 1,
+              wrappedEpochKey: `wrap_alice_${"1".repeat(32)}`,
+            },
+            {
+              memberUserId: BOB,
+              recipientKeyVersion: 1,
+              wrappedEpochKey: `wrap_bob_${"2".repeat(32)}`,
+            },
+          ],
+        },
+      },
+    );
+    expect(badWrapRes.status).toBe(403);
+
+    // Alice creates epoch 1 wrapping Alice only first; Carol shows `hasCurrentEpochWrap = false`.
+    const ep1Res = await req(
+      `/v1/cloud-state/scopes/${encodeURIComponent(projectScope)}/epochs`,
+      aliceToken,
+      {
+        method: "POST",
+        json: {
+          epoch: 1,
+          shareHistory: false,
+          orgRecoverySlot: null,
+          epochHistoryBlob: null,
+          wraps: [
+            {
+              memberUserId: ALICE,
+              recipientKeyVersion: 1,
+              wrappedEpochKey: `wrap_alice_${"1".repeat(32)}`,
+            },
+          ],
+        },
+      },
+    );
+    expect(ep1Res.status).toBe(201);
+
+    const midMembers = await body(
+      await req(
+        `/v1/cloud-state/scopes/${encodeURIComponent(projectScope)}/members`,
+        aliceToken,
+      ),
+      "ScopeMemberList",
+    );
+    expect(midMembers.latestEpoch).toBe(1);
+    expect(
+      midMembers.members.find((m) => m.userId === ALICE)?.hasCurrentEpochWrap,
+    ).toBe(true);
+    expect(
+      midMembers.members.find((m) => m.userId === CAROL)?.hasCurrentEpochWrap,
+    ).toBe(false);
+
+    // Alice backfills Carol's wrap on epoch 1 -> Carol can now read epoch 1 & hasCurrentEpochWrap = true.
+    const backfillRes = await req(
+      `/v1/cloud-state/scopes/${encodeURIComponent(projectScope)}/epochs/1/wraps`,
+      aliceToken,
+      {
+        method: "PUT",
+        json: {
+          wraps: [
+            {
+              memberUserId: CAROL,
+              recipientKeyVersion: 1,
+              wrappedEpochKey: `wrap_carol_${"3".repeat(32)}`,
+            },
+          ],
+        },
+      },
+    );
+    expect(backfillRes.status).toBe(200);
+
+    const carolEpoch = await body(
+      await req(
+        `/v1/cloud-state/scopes/${encodeURIComponent(projectScope)}/epochs`,
+        carolToken,
+      ),
+      "ScopeEpoch",
+    );
+    expect(carolEpoch.epoch).toBe(1);
+    expect(carolEpoch.myWrap?.memberUserId).toBe(CAROL);
+
+    const postMembers = await body(
+      await req(
+        `/v1/cloud-state/scopes/${encodeURIComponent(projectScope)}/members`,
+        carolToken,
+      ),
+      "ScopeMemberList",
+    );
+    expect(
+      postMembers.members.find((m) => m.userId === CAROL)?.hasCurrentEpochWrap,
+    ).toBe(true);
+
+    // Revoking Carol removes her from authorized set -> immediate 403 on epochs & members.
+    authorized = new Map([
+      [ALICE, { role: "owner", canWrite: true, canManage: true }],
+    ]);
+    expect(
+      (
+        await req(
+          `/v1/cloud-state/scopes/${encodeURIComponent(projectScope)}/epochs`,
+          carolToken,
+        )
+      ).status,
+    ).toBe(403);
+  });
 });

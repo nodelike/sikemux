@@ -49,6 +49,7 @@ pub(crate) mod moving;
 mod now_check;
 mod offer_match;
 mod org;
+mod org_cloud_state;
 mod personal_sync;
 mod promote;
 mod record;
@@ -71,6 +72,7 @@ pub(crate) use now_check::{set_aside, why as set_aside_why, SetAside};
 pub(crate) use org::purge_cached_plaintext as purge_org_project_plaintext;
 #[cfg(test)]
 pub(crate) use org::{has_org_store_for_test, seed_org_store_for_test};
+pub(crate) use org_cloud_state::evict_org_project_scope_keys;
 pub(crate) use personal_sync::{sync_personal, COLLECTION as PERSONAL_SYNC_COLLECTION};
 pub(crate) use promote::promote_all;
 pub(crate) use record::{
@@ -714,6 +716,8 @@ pub(crate) struct Memory {
     rev: AtomicU64,
     /// Recent compact change log used to emit cache-safe `memory-delta` updates mid-session.
     changes: Mutex<VecDeque<MemoryChange>>,
+    /// Cached per-server Cloud State `ScopeKeyManager` sessions for org-project E2EE memory.
+    org_scopes: tokio::sync::Mutex<org_cloud_state::OrgScopeManagerMap>,
 }
 
 impl Memory {
@@ -743,6 +747,7 @@ impl Memory {
             answers: Mutex::default(),
             rev: AtomicU64::new(1),
             changes: Mutex::default(),
+            org_scopes: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 

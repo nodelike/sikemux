@@ -4985,6 +4985,58 @@ export const schema = {
         },
       },
     },
+    ScopeMember: {
+      description:
+        "An active authorized member of a generic Cloud State scope, with their registered identity key and current epoch wrap presence.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "userId",
+        "role",
+        "keyVersion",
+        "ed25519Pub",
+        "x25519Pub",
+        "pqPub",
+        "bindingSignature",
+        "hasCurrentEpochWrap",
+      ],
+      properties: {
+        userId: { type: "string", minLength: 1, maxLength: 128 },
+        role: { $ref: "#/$defs/ScopeMemberRole" },
+        keyVersion: {
+          type: ["integer", "null"],
+          minimum: 1,
+          maximum: 2147483647,
+        },
+        ed25519Pub: { type: ["string", "null"], minLength: 32, maxLength: 256 },
+        x25519Pub: { type: ["string", "null"], minLength: 32, maxLength: 256 },
+        pqPub: { type: ["string", "null"], minLength: 32, maxLength: 8192 },
+        bindingSignature: {
+          type: ["string", "null"],
+          minLength: 64,
+          maxLength: 512,
+        },
+        hasCurrentEpochWrap: { type: "boolean" },
+      },
+    },
+    ScopeMemberList: {
+      description: "Active authorized members for a generic Cloud State scope.",
+      type: "object",
+      additionalProperties: false,
+      required: ["scopeId", "latestEpoch", "members"],
+      properties: {
+        scopeId: {
+          type: "string",
+          pattern: "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$",
+        },
+        latestEpoch: {
+          type: ["integer", "null"],
+          minimum: 1,
+          maximum: 2147483647,
+        },
+        members: { type: "array", items: { $ref: "#/$defs/ScopeMember" } },
+      },
+    },
     ScopeMemberRevoke: {
       description:
         "Immediately revoke a member from a scope and mark the latest epoch as requiring rotation.",
@@ -5016,6 +5068,11 @@ export const schema = {
         rotateRequired: { type: "boolean" },
         revokedAt: { type: "string", format: "date-time" },
       },
+    },
+    ScopeMemberRole: {
+      description: "Role held by an active member of a Cloud State scope.",
+      type: "string",
+      enum: ["owner", "member"],
     },
     ScopeTrigger: {
       description: "A stored Class B cloud-synced trigger.",
