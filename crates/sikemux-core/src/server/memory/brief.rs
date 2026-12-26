@@ -1239,8 +1239,14 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
             priority: 5,
         });
     }
-    if let Some(mirror_pointer) = collect_research_mirror_pointer(core, &project) {
-        static_sections.push(mirror_pointer);
+    let has_brief_content = !static_sections.is_empty()
+        || !notes.is_empty()
+        || board::briefing::goal_for(core, agent_id).is_some()
+        || super::mirror::project_has_research(core, &project);
+    if has_brief_content {
+        if let Some(mirror_pointer) = collect_research_mirror_pointer(core, &project) {
+            static_sections.push(mirror_pointer);
+        }
     }
     let (mut sections, prefix_dropped) = cap_static_prefix(static_sections);
     dropped_items += prefix_dropped;
@@ -1989,8 +1995,19 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
             priority: 5,
         });
     }
-    if let Some(mirror_pointer) = collect_research_mirror_pointer(core, &project) {
-        static_sections.push(mirror_pointer);
+    let has_brief_content = !static_sections.is_empty()
+        || !on_board.is_empty()
+        || !knowledge.is_empty()
+        || !dynamic_org_knowledge.is_empty()
+        || !priority_notes.is_empty()
+        || !general_notes.is_empty()
+        || goal.is_some()
+        || !standing.is_empty()
+        || super::mirror::project_has_research(core, &project);
+    if has_brief_content {
+        if let Some(mirror_pointer) = collect_research_mirror_pointer(core, &project) {
+            static_sections.push(mirror_pointer);
+        }
     }
     let (mut sections, prefix_dropped) = cap_static_prefix(static_sections);
     dropped_items += prefix_dropped;
