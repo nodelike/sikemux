@@ -93,19 +93,25 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let page = &bench.swarm;
     let body = match &page.view {
-        None => said(t!("Reading the swarm"), None, &t),
-        Some(view) if view.agents.is_empty() && view.governor.queued_spawns.is_empty() => said(
-            t!("No agents are open"),
-            Some(t!(
-                "Every agent you start, on this host and the ones linked to it, shows here."
-            )),
-            &t,
-        ),
-        Some(view) if page.canvas && view.agents.is_empty() => said(
-            t!("Nothing running"),
-            Some(t!("What waits in line starts when there is room.")),
-            &t,
-        ),
+        None => quiet(t!("Reading the swarm"), &t),
+        Some(view) if view.agents.is_empty() && view.governor.queued_spawns.is_empty() => {
+            ui::EmptyState::new(Icon::Agent, t!("No agents are open"))
+                .why(t!(
+                    "Every agent you start, on this host and the ones linked to it, shows here."
+                ))
+                .action(
+                    ui::Button::new("swarm-new-agent", t!("New agent"), ui::Variant::Outline)
+                        .on_click(cx.listener(|bench, _, window, cx| bench.new_chat(window, cx))),
+                )
+                .filling()
+                .into_any_element()
+        }
+        Some(view) if page.canvas && view.agents.is_empty() => {
+            ui::EmptyState::new(Icon::Agent, t!("Nothing running"))
+                .why(t!("What waits in line starts when there is room."))
+                .filling()
+                .into_any_element()
+        }
         Some(view) if page.canvas => canvas::map(bench, view, cx),
         Some(view) => wall::wall(bench, view, cx),
     };
@@ -171,19 +177,14 @@ fn mark(agent: &SwarmAgentView, row: Option<&AgentRow>, size: f32, cx: &App) -> 
 }
 
 /// A line in the middle of the page while it has nothing to draw.
-fn said(title: &'static str, detail: Option<&'static str>, t: &Tokens) -> AnyElement {
+fn quiet(words: &'static str, t: &Tokens) -> AnyElement {
     div()
         .flex_1()
         .min_h_0()
         .flex()
-        .flex_col()
         .items_center()
         .justify_center()
-        .gap(SPACE_1H)
-        .child(ui::text(title, TEXT_SM, FontWeight::MEDIUM).text_color(t.text_secondary))
-        .children(detail.map(|detail| {
-            ui::text(detail, TEXT_XS, FontWeight::NORMAL).text_color(t.text_tertiary)
-        }))
+        .child(ui::text(words, TEXT_SM, FontWeight::MEDIUM).text_color(t.text_secondary))
         .into_any_element()
 }
 

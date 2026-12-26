@@ -14,7 +14,7 @@ use sikemux_calls::plugins::SignInCardParams;
 use sikemux_view::agent_accounts::CliStatus;
 use sikemux_view::chat::{SignInCard, SignInConnector, SignInHarness, SignInState};
 
-use crate::theme::{SPACE_1H, SPACE_2, SPACE_3, TEXT_2XS_H, TEXT_XS_H};
+use crate::theme::{SPACE_1H, SPACE_2, SPACE_3, TEXT_XS_H};
 
 const TILE: f32 = 28.;
 const BAR: f32 = 64.;
@@ -568,17 +568,10 @@ fn harness_row(
             .into_any_element()
         }
     };
-    let host_badge = harness.host_name.as_ref().map(|host| {
-        div()
-            .px(px(5.))
-            .rounded(crate::theme::radius_1())
-            .bg(t.surface_hover)
-            .border(crate::theme::border())
-            .border_color(t.line_soft)
-            .text_size(crate::theme::ui_text(TEXT_2XS_H))
-            .text_color(looks.quiet)
-            .child(t!("on {host}", host = host))
-    });
+    let host_badge = harness
+        .host_name
+        .as_ref()
+        .map(|host| ui::Tag::new(t!("on {host}", host = host)));
     div()
         .px(SPACE_3)
         .py(SPACE_2)

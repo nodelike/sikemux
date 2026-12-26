@@ -34,9 +34,9 @@ use crate::icons::Icon;
 use crate::picture::{Picture, Remote};
 use crate::theme::{
     self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_3H, SPACE_4,
-    SPACE_5, SPACE_6, TEXT_2XS, TEXT_2XS_H, TEXT_3XS_H, TEXT_MD, TEXT_XS, TEXT_XS_H,
+    SPACE_5, SPACE_6, TEXT_2XS, TEXT_2XS_H, TEXT_3XS_H, TEXT_XS, TEXT_XS_H,
 };
-use crate::ui::{self, IconButton};
+use crate::ui::{self, Button, IconButton, Variant};
 use crate::workbench::Workbench;
 use sikemux_view::chat::SentContext;
 use sikemux_view::layout::PaneKind;
@@ -55,6 +55,7 @@ fn next_pending_id() -> String {
 }
 
 /// How long a stashed prompt can be put back from its composer.
+const HOW_TO_SHARE: &str = "https://docs.sikemux.com/getting-started/stash";
 const UNDO_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 /// The narrowest a card gets before the grid drops a column, and the gap between cards.
 const MIN_CARD: f32 = 260.;
@@ -1213,17 +1214,7 @@ fn tray_row(
                 .items_center()
                 .gap(SPACE_1H)
                 .when(new, |aside| {
-                    aside.child(
-                        div()
-                            .px(px(5.))
-                            .rounded(theme::radius_1())
-                            .bg(t.accent)
-                            .text_size(theme::ui_text(9.))
-                            .font_weight(FontWeight::BOLD)
-                            .letter_spacing(0.08)
-                            .text_color(t.on_accent)
-                            .child(t!("NEW")),
-                    )
+                    aside.child(ui::Tag::new(t!("New")).ink(t.accent))
                 })
                 .children(ago.map(|ago| {
                     ui::text(ago, TEXT_2XS, FontWeight::NORMAL).text_color(t.text_tertiary)
@@ -1625,7 +1616,7 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
             .text_color(t.text_tertiary),
         );
     let body = if !stash.signed_in || stash.items.is_empty() {
-        empty(stash.signed_in, &t).into_any_element()
+        empty(stash.signed_in, cx).into_any_element()
     } else {
         let columns = cx.try_global::<Columns>().map_or(2, |columns| columns.0);
         let cards: Vec<(AnyElement, f32)> = stash
@@ -1721,48 +1712,27 @@ fn grid(cards: Vec<(AnyElement, f32)>, columns: u16) -> impl IntoElement {
         )
 }
 
-fn empty(signed_in: bool, t: &Tokens) -> Div {
-    let (head, words) = match signed_in {
-        true => (
-            t!("Nothing in your Stash"),
-            t!("Share a link, a picture or a file to Sikemux from any app on your phone. It waits here until you add it to a chat."),
-        ),
-        false => (
-            t!("Your Stash is on your account"),
-            t!("Sign in to Sikemux to keep what you share from your phone here."),
-        ),
+fn empty(signed_in: bool, cx: &mut Context<Workbench>) -> ui::EmptyState {
+    let state = match signed_in {
+        true => ui::EmptyState::new(Icon::Stash, t!("Nothing saved yet"))
+            .why(t!("Share a link or file and it lands here."))
+            .action(
+                Button::new("stash-how-to", t!("How to share"), Variant::Outline)
+                    .on_click(|_, _, cx| cx.open_url(HOW_TO_SHARE)),
+            ),
+        false => ui::EmptyState::new(Icon::Stash, t!("Your Stash is on your account"))
+            .why(t!(
+                "Sign in to Sikemux to keep what you share from your phone here."
+            ))
+            .action(
+                Button::new("stash-sign-in", t!("Sign in"), Variant::Outline).on_click(
+                    cx.listener(|bench, _, window, cx| {
+                        bench.open_settings(crate::settings::Page::Account, window, cx)
+                    }),
+                ),
+            ),
     };
-    div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(SPACE_1H)
-        .pb(px(64.))
-        .child(
-            div()
-                .size(px(40.))
-                .mb(SPACE_1H)
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(theme::radius_3())
-                .bg(t.surface_raised)
-                .border(crate::theme::border())
-                .border_color(t.line)
-                .child(ui::icon(Icon::Stash, 18.).text_color(t.text_tertiary)),
-        )
-        .child(ui::text(head, TEXT_MD, FontWeight::MEDIUM).text_color(t.text_primary))
-        .child(
-            div()
-                .max_w(px(340.))
-                .text_size(theme::ui_text(TEXT_XS_H))
-                .line_height(theme::ui_text(18.))
-                .text_color(t.text_tertiary)
-                .text_center()
-                .child(words),
-        )
+    state.filling()
 }
 
 /// One item: its preview over its title, where it is from and its note, then what to do with it.

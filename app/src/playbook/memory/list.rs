@@ -3,8 +3,8 @@ use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, Context, Entity, FontWeight, Hsla, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, SharedString, Styled,
+    div, px, Anchor, AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, SharedString, Styled,
 };
 use sikemux_view::memory::Store;
 use sikemux_view::playbook::Entry;
@@ -354,11 +354,11 @@ fn entry_row(
         );
     }
     if checking {
-        meta.push(small_tag(t!("Checking"), t.text_secondary, t.surface_hover));
+        meta.push(ui::Tag::new(t!("Checking")).into_any_element());
     } else if entry.stale {
-        meta.push(small_tag(t!("Stale"), t.warn, t.warn.opacity(0.11)));
+        meta.push(ui::Tag::new(t!("Stale")).ink(t.warn).into_any_element());
     } else if entry.waiting {
-        meta.push(small_tag(t!("Waiting"), t.text_tertiary, t.surface_hover));
+        meta.push(ui::Tag::new(t!("Waiting")).into_any_element());
     } else if entry.pinned {
         meta.push(
             div()
@@ -370,10 +370,10 @@ fn entry_row(
         );
     }
     if entry.store == Store::Personal && settings.mem_scope != MemoryScope::Yours {
-        meta.push(small_tag(t!("Yours"), t.text_tertiary, t.surface_hover));
+        meta.push(ui::Tag::new(t!("Yours")).into_any_element());
     } else if entry.store == Store::Space && settings.mem_scope != MemoryScope::Space {
         let label = entry.space.as_deref().unwrap_or(t!("Space"));
-        meta.push(small_tag(label, t.accent, t.accent.opacity(0.11)));
+        meta.push(ui::Tag::new(label).ink(t.accent).into_any_element());
     }
     meta.push(
         div()
@@ -611,22 +611,5 @@ fn entry_row(
                 )
                 .child(more_menu),
         )
-        .into_any_element()
-}
-
-pub(super) fn small_tag(label: &str, ink: Hsla, bg: Hsla) -> AnyElement {
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .h(px(18.))
-        .px(px(6.))
-        .rounded(theme::radius_1())
-        .bg(bg)
-        .text_size(theme::ui_text(TEXT_3XS_H))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(ink)
-        .whitespace_nowrap()
-        .child(label.to_owned())
         .into_any_element()
 }

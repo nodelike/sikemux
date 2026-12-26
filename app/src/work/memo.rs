@@ -162,7 +162,7 @@ fn head(
                     }),
             )
             .when(matches!(with, With::Outside { .. }), |it| {
-                it.child(parts::external_tag(cx))
+                it.child(parts::external_tag())
             })
             .child(quiet(format!("· {}", ui::time::age(*since)))),
         (None, Some((who, agent))) => holder
@@ -209,7 +209,7 @@ fn head(
                 .items_center()
                 .gap(SPACE_2)
                 .child(parts::state_pill(item, cx))
-                .children(parts::standing_tag(item, cx))
+                .children(parts::standing_tag(item))
                 .when(!place.is_empty(), |it| {
                     it.child(
                         div()
@@ -476,7 +476,7 @@ fn ask_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> 
                         .text_color(t.text_primary)
                         .child(question),
                 )
-                .children(parts::trust_badge(item.production, cx)),
+                .children(parts::trust_badge(item.production)),
         )
         .children(context)
         .when(!details.is_empty(), |it| it.child(div().children(details)))
@@ -899,7 +899,7 @@ fn wakes(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Opt
                     .text_ellipsis()
                     .child(words),
             )
-            .when(inherited, |it| it.child(quiet_tag(t!("Inherited"), cx)))
+            .when(inherited, |it| it.child(ui::Tag::new(t!("Inherited"))))
             .children(right.map(|right| parts::stamp(right, cx)))
     };
     let mut card = div()
@@ -1003,19 +1003,6 @@ fn wakes(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Opt
         }
     }
     Some(card)
-}
-
-fn quiet_tag(words: &'static str, cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    div()
-        .flex_none()
-        .px(SPACE_1)
-        .rounded(theme::radius_2())
-        .border_1()
-        .border_color(t.line)
-        .text_size(theme::ui_text(theme::TEXT_3XS_H))
-        .text_color(t.text_tertiary)
-        .child(words)
 }
 
 /// A standing Work's recent runs, newest first: how each ended, what it saw, and the Work it

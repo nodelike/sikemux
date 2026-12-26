@@ -33,31 +33,13 @@ fn face_of(person: &Teammate, size: f32, through: Through, cx: &App) -> gpui_kit
         .child(face)
 }
 
-fn tag(mark: Icon, words: &'static str, ink: Hsla) -> gpui_kit::Div {
-    div()
-        .h(px(20.))
-        .px(px(7.))
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(5.))
-        .rounded(px(5.))
-        .bg(Hsla { a: 0.14, ..ink })
-        .text_size(theme::ui_text(11.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(ink)
-        .whitespace_nowrap()
-        .child(ui::icon(mark, 11.5).text_color(ink))
-        .child(words)
+fn tag(mark: Icon, words: &'static str, ink: Hsla) -> ui::Tag {
+    ui::Tag::new(words).icon(mark).ink(ink)
 }
 
 /// The tag a list row and a card wear for a call about a work request, saying which it is, in a
 /// word where the row is `brief`.
-pub(in crate::calls) fn work_tag(
-    call: &PersonCall,
-    brief: bool,
-    t: &Tokens,
-) -> Option<gpui_kit::Div> {
+pub(in crate::calls) fn work_tag(call: &PersonCall, brief: bool, t: &Tokens) -> Option<ui::Tag> {
     Some(match (call.work.as_ref()?, brief) {
         (CallWork::Request { .. }, false) => tag(Icon::Briefcase, t!("Work request"), t.accent),
         (CallWork::Request { .. }, true) => tag(Icon::Briefcase, t!("Request"), t.accent),
@@ -66,15 +48,15 @@ pub(in crate::calls) fn work_tag(
     })
 }
 
-fn stage_tag(stage: WorkStage, brief: bool, t: &Tokens) -> gpui_kit::Div {
+fn stage_tag(stage: WorkStage, brief: bool, t: &Tokens) -> ui::Tag {
     match (stage, brief) {
         (WorkStage::AcceptedResearch, false) => tag(Icon::Flask, t!("Accepted · Research"), t.live),
         (WorkStage::AcceptedResearch, true) => tag(Icon::Flask, t!("Research"), t.live),
         (WorkStage::AcceptedBuild, false) => tag(Icon::Wrench, t!("Accepted · Build"), t.live),
         (WorkStage::AcceptedBuild, true) => tag(Icon::Wrench, t!("Build"), t.live),
-        (WorkStage::Declined, _) => tag(Icon::CircleSlash, t!("Declined"), t.text_secondary),
+        (WorkStage::Declined, _) => ui::Tag::new(t!("Declined")).icon(Icon::CircleSlash),
         (WorkStage::Done, _) => tag(Icon::CheckCircle, t!("Done"), t.live),
-        (WorkStage::Unknown, _) => tag(Icon::Briefcase, t!("Updated"), t.text_secondary),
+        (WorkStage::Unknown, _) => ui::Tag::new(t!("Updated")).icon(Icon::Briefcase),
     }
 }
 
@@ -358,10 +340,7 @@ fn way(
 ) -> AnyElement {
     let (bench, id, picked) = (bench.clone(), call.id.clone(), option.id.clone());
     let edge = t.border_strong;
-    let lit = Hsla {
-        l: (t.accent.l + 0.04).min(1.),
-        ..t.accent
-    };
+    let lit = t.accent.opacity(0.9);
     let ink = if armed { t.on_accent } else { t.text_primary };
     let mark_ink = if armed { t.on_accent } else { t.text_secondary };
     let key = match armed {

@@ -31,7 +31,7 @@ use crate::core::{Asks, Link, Target};
 use crate::files::FileTree;
 use crate::hosts::Place;
 use crate::motion;
-use crate::overlays::{Layer, Overlays};
+use crate::overlays::{Front, Layer, Overlays};
 use crate::pickers::finder::ProjectFiles;
 use crate::reads::Reads;
 use crate::theme::{self, Tokens, TEXT_SM};
@@ -571,6 +571,8 @@ impl Workbench {
         bench.desk_news.follow(&bench.desks, &bench.sims, cx);
         bench.parts.stage_follows(&bench.editors, cx);
         bench.parts.stage_follows(&bench.settings, cx);
+        // The dialogs of Settings are drawn over the window, not on the stage.
+        cx.observe(&bench.settings, |_, _, cx| cx.notify()).detach();
         bench.parts.bar.update(cx, |part, cx| {
             part.stores
                 .push(cx.observe(&bench.calls, |_, _, cx| cx.notify()));
@@ -629,6 +631,13 @@ impl Workbench {
     /// or the welcome, the release notes or runtime diagnostics.
     pub(crate) fn over_shown(&self) -> bool {
         self.overlays.in_layer(Layer::Over) || self.someone_waits()
+    }
+
+    /// Whether what is over the window is a page of its own, which a dialog opens on top of.
+    fn over_is_page(&self) -> bool {
+        !self.someone_waits()
+            && self.overlays.command_popup.is_none()
+            && (self.overlays.experience.as_ref()).is_some_and(|experience| experience.is_page())
     }
 
     /// The clock and every "ago" move each minute, which draws the whole window again. What
@@ -1193,6 +1202,7 @@ impl Render for Workbench {
             let tucked = if open { 0. } else { 1. };
             motion::spring_share(id, tucked, motion::RAIL_DRAWER.toward(open), window, cx)
         });
+        let front = self.front(asked, cx);
         let t = Tokens::get(cx);
         window.set_ground(Some(crate::see_through::ground(t.surface_sunken, cx)));
         self.fit_rails(
@@ -1254,6 +1264,14 @@ impl Render for Workbench {
                     || required.is_some()
                     || opening.is_some()
                     || stuck.is_some();
+                let cover = (stuck.or(opening).or(required).or(stopped).or(reconnecting))
+                    .filter(|_| front.is_none());
+                let (finder, over, dialog) = match front {
+                    Some(Front::Finder) => (true, self.over_is_page(), None),
+                    Some(Front::Over) => (false, true, None),
+                    Some(Front::Dialog(dialog)) => (false, self.over_is_page(), Some(dialog)),
+                    None => (false, false, None),
+                };
                 div()
                     .absolute()
                     .inset_0()
@@ -1263,28 +1281,20 @@ impl Render for Workbench {
                     .when(!self.rails.tab_open, |above| {
                         above.child(self.rail_edge(Rail::Agents, window, cx))
                     })
-                    .children(asked)
-                    .children(crate::overlays::dialogs(self, cx))
-                    .children(crate::settings::account_dialog(self, &cx.entity(), cx))
-                    .children(crate::agents::setup::sheet(self, &cx.entity(), cx))
-                    .children(crate::connector_sign_in::dialog(self, &cx.entity(), cx))
-                    .children(reconnecting)
-                    .children(stopped)
-                    .children(required)
-                    .children(opening)
-                    .children(stuck)
-                    .when(self.overlays.in_layer(Layer::Finder), |above| {
+                    .children(cover)
+                    .when(over, |above| {
                         above.child(
                             parts
-                                .finder
+                                .over
                                 .clone()
                                 .cached(StyleRefinement::default().absolute().inset_0()),
                         )
                     })
-                    .when(self.over_shown(), |above| {
+                    .children(dialog)
+                    .when(finder, |above| {
                         above.child(
                             parts
-                                .over
+                                .finder
                                 .clone()
                                 .cached(StyleRefinement::default().absolute().inset_0()),
                         )

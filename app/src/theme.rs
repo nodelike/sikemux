@@ -221,6 +221,11 @@ pub fn dense(points: f32) -> f32 {
     (points * DENSITY.with(Cell::get)).round()
 }
 
+/// What dims the window under a dialog, a picker or anything else that stands over it.
+pub fn scrim() -> Hsla {
+    gpui_kit::black().opacity(0.55)
+}
+
 /// How wide a border is in the worn theme.
 pub fn border() -> Pixels {
     px(BORDER.with(Cell::get))
@@ -557,7 +562,7 @@ fn install_tokens(palette: &Palette, cx: &mut App) {
     kit.foreground = tokens.text_primary;
     kit.muted_foreground = tokens.text_disabled;
     kit.popover = tokens.surface_overlay;
-    kit.overlay = gpui_kit::black().opacity(0.55);
+    kit.overlay = scrim();
     kit.popover_foreground = tokens.text_primary;
     kit.border = tokens.border;
     kit.input = tokens.border;

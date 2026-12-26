@@ -88,7 +88,7 @@ pub(super) fn repos_group(
             .flex()
             .items_center()
             .gap(SPACE_1)
-            .children(shared.map(|said| org_projects::tag(said, cx)))
+            .children(shared.map(crate::ui::Tag::new))
             .children(branch.map(|branch| value_pill(branch, true, cx).max_w(px(180.))))
             .when(several, |row| {
                 let primary = repo.primary;

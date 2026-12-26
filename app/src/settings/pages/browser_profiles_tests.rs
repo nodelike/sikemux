@@ -19,14 +19,16 @@ impl Render for Shown {
         let settings = self
             .0
             .update(cx, |bench, cx| crate::settings::view(bench, window, cx));
-        let dialogs = self
-            .0
-            .update(cx, |bench, cx| crate::overlays::dialogs(bench, cx));
+        let front = self.0.update(cx, |bench, cx| bench.front(None, cx));
+        let dialog = front.and_then(|front| match front {
+            crate::overlays::Front::Dialog(dialog) => Some(dialog),
+            _ => None,
+        });
         div()
             .relative()
             .size_full()
             .child(settings)
-            .children(dialogs)
+            .children(dialog)
     }
 }
 

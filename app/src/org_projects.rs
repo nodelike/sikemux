@@ -9,7 +9,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::Disableable;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
+    div, px, AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_calls::call;
@@ -25,7 +25,7 @@ use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::theme::{
-    self, radius_1, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, TEXT_2XS_H, TEXT_SM, TEXT_XS,
+    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, TEXT_2XS_H, TEXT_SM, TEXT_XS,
 };
 use crate::toast;
 use crate::ui::{self, dialog, Button, Clicks as _, Variant};
@@ -84,22 +84,8 @@ pub(crate) fn org_of<'a>(
 }
 
 /// The word beside a project's name when the person can't do everything in it.
-pub(crate) fn access_tag(project: &ProjectInfo, cx: &App) -> Option<Div> {
-    Access::of(project).word().map(|word| tag(word, cx))
-}
-
-pub(crate) fn tag(word: impl Into<SharedString>, cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    div()
-        .flex_none()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(radius_1())
-        .border(theme::border())
-        .border_color(t.border_strong)
-        .text_size(theme::ui_text(TEXT_2XS_H))
-        .text_color(t.text_secondary)
-        .child(word.into())
+pub(crate) fn access_tag(project: &ProjectInfo) -> Option<ui::Tag> {
+    Access::of(project).word().map(ui::Tag::new)
 }
 
 /// The line that says why a project is quieter than the person's own, with what they can do.

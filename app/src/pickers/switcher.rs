@@ -4,7 +4,7 @@
 use crate::ui::Clicks;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
     Modifiers, ModifiersChangedEvent, ParentElement, SharedString, StatefulInteractiveElement,
     Styled, Window,
 };
@@ -226,10 +226,7 @@ pub fn overlay(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElem
             .flex()
             .justify_center()
             .items_center()
-            .bg(Hsla {
-                a: 0.4,
-                ..t.surface_sunken
-            })
+            .bg(theme::scrim())
             .child(
                 ui::float(cx)
                     .w(px(420.))

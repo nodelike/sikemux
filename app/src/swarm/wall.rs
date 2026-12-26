@@ -416,24 +416,7 @@ fn band_head(
         )
         .child(ui::text(count, TEXT_2XS, FontWeight::NORMAL).text_color(t.text_tertiary))
         .when(!group.queued.is_empty(), |head| {
-            head.child(
-                div()
-                    .flex_none()
-                    .h(px(16.))
-                    .px(SPACE_1H)
-                    .flex()
-                    .items_center()
-                    .rounded(radius_1())
-                    .bg(t.warn.opacity(0.12))
-                    .child(
-                        ui::text(
-                            t!("{count} in line", count = group.queued.len()),
-                            TEXT_2XS,
-                            FontWeight::MEDIUM,
-                        )
-                        .text_color(t.warn),
-                    ),
-            )
+            head.child(ui::Tag::new(t!("{count} in line", count = group.queued.len())).ink(t.warn))
         })
         .child(div().flex_1())
         .children(host_facts)

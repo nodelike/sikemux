@@ -20,6 +20,16 @@ made for other apps.
 - The project tree stays a tree: spine, tick, bare icons, and the current page
   in the accent, not filled pills.
 - Picker rows stay one line.
+- A tag is one shape, `ui::Tag`: 20 tall, `radius_1`, its state's ink over a wash of the same
+  ink, neutral when it names a kind and mono when it names a branch or scope. Nothing clickable
+  wears it; those are chips.
+- A page or list with nothing in it shows `ui::EmptyState`: a small framed icon, what is so, one
+  line on why, and the one thing to do. A search with no match and a loading line stay one line.
+- An ask's options are bordered boxes that show their whole reason under the label. The chosen one
+  takes an accent edge and wash, the asker's own wears the `Pick` tag, and Space opens only what
+  the options do not say.
+- One dimmer, `theme::scrim()`, lies over the window. A dialog opened over another takes its
+  place, and closing it brings the first one back; the window never darkens twice.
 - There are no tabs over the workbench. The top bar is 36 tall: the window buttons, back and
   forward, open space that drags the window, and the status chips. The rail says what is open.
 - A tab is live in one window at a time. The others show a quiet card in its place: a window icon,

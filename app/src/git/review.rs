@@ -678,9 +678,8 @@ fn change_of_letter(letter: &str) -> GitChange {
 
 /// The PR-style diff stream, or the clean-tree empty state when nothing changed.
 pub fn review(pane: &mut GitPane, window: &mut Window, cx: &mut Context<GitPane>) -> AnyElement {
-    let t = Tokens::get(cx).clone();
     if pane.review.cards.is_empty() {
-        return empty_state(pane, &t, cx);
+        return empty_state(pane, cx);
     }
     let core = pane.core.clone();
     pane.review.read(&core, cx);
@@ -736,49 +735,39 @@ pub(super) fn colour(pane: &mut GitPane, cx: &mut Context<GitPane>) {
     }
 }
 
-fn empty_state(pane: &GitPane, t: &Tokens, cx: &mut Context<GitPane>) -> AnyElement {
+fn empty_state(pane: &GitPane, cx: &mut Context<GitPane>) -> AnyElement {
     let (kind, title, subtitle) = pane.empty_copy();
-    let mark = match kind {
-        Empty::Clean => ui::icon(Icon::CheckCircle, 26.)
-            .text_color(t.live)
+    let state = match kind {
+        Empty::Loading => {
+            let t = Tokens::get(cx);
+            div()
+                .m_auto()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .child(ui::working(14., t.text_tertiary))
+                .child(ui::text(title, TEXT_SM, FontWeight::MEDIUM).text_color(t.text_secondary))
+                .into_any_element()
+        }
+        Empty::Clean => ui::EmptyState::new(Icon::CheckCircle, title)
+            .why(subtitle)
+            .filling()
             .into_any_element(),
-        Empty::Loading => ui::working(22., t.text_tertiary),
-        Empty::Failed => ui::icon(Icon::Warning, 26.)
-            .text_color(t.warn)
+        Empty::Failed => ui::EmptyState::new(Icon::Warning, title)
+            .why(subtitle)
+            .action(
+                ui::Button::new("changes-retry", t!("Try again"), ui::Variant::Outline)
+                    .icon(Icon::Refresh)
+                    .on_click(cx.listener(|pane, _, _, cx| pane.read_again(cx))),
+            )
+            .filling()
             .into_any_element(),
     };
     div()
         .size_full()
         .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(SPACE_1H)
-        .px(SPACE_3)
         .font_family(crate::theme::ui_font())
-        .child(div().mb(SPACE_1H).child(mark))
-        .child(
-            div()
-                .text_size(crate::theme::ui_text(TEXT_SM))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_primary)
-                .child(title),
-        )
-        .child(
-            div()
-                .text_size(crate::theme::ui_text(TEXT_XS))
-                .text_color(t.text_tertiary)
-                .child(subtitle),
-        )
-        .when(matches!(kind, Empty::Failed), |state| {
-            state.child(
-                div().mt(SPACE_1H).child(
-                    ui::Button::new("changes-retry", t!("Try again"), ui::Variant::Outline)
-                        .icon(Icon::Refresh)
-                        .on_click(cx.listener(|pane, _, _, cx| pane.read_again(cx))),
-                ),
-            )
-        })
+        .child(state)
         .into_any_element()
 }
 

@@ -372,10 +372,7 @@ pub fn render(
         .flex()
         .items_center()
         .justify_center()
-        .bg(Hsla {
-            a: 0.76,
-            ..t.surface_sunken
-        })
+        .bg(theme::scrim())
         .occlude()
         .on_mouse_down(gpui_kit::MouseButton::Left, close)
         .on_key_down({

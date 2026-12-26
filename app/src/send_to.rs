@@ -1537,10 +1537,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
             .absolute()
             .inset_0()
             .p(SPACE_4)
-            .bg(gpui_kit::Hsla {
-                a: 0.55,
-                ..t.surface_sunken
-            })
+            .bg(theme::scrim())
             .flex()
             .flex_col()
             .items_center()
@@ -1567,10 +1564,12 @@ mod tests {
 
     impl Render for Shown {
         fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let dialogs = self
-                .0
-                .update(cx, |bench, cx| crate::overlays::dialogs(bench, cx));
-            div().relative().size_full().children(dialogs)
+            let front = self.0.update(cx, |bench, cx| bench.front(None, cx));
+            let dialog = front.and_then(|front| match front {
+                crate::overlays::Front::Dialog(dialog) => Some(dialog),
+                _ => None,
+            });
+            div().relative().size_full().children(dialog)
         }
     }
 

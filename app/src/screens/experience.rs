@@ -23,6 +23,11 @@ impl Experience {
     fn has_sky(&self) -> bool {
         !matches!(self, Experience::Diagnostics(_))
     }
+
+    /// Whether it fills the window, rather than floating over it dimmed.
+    pub fn is_page(&self) -> bool {
+        !matches!(self, Experience::WhatsNew(_))
+    }
 }
 
 /// Which screens this run has already shown on its own, so neither comes back once closed.

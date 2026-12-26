@@ -2,7 +2,11 @@ use sikemux_view::calls::CallOption;
 
 use super::super::*;
 use super::{kbd_chip, Page};
+use crate::theme::{TEXT_SM, TEXT_XS};
 use crate::ui::selectable;
+
+/// The height of an option's first line, which its mark, tag and key centre on.
+const LINE: f32 = 20.;
 
 pub(super) fn format_option_label(ix: usize, label: &str) -> String {
     format!(
@@ -38,26 +42,65 @@ fn tile(
     let picked = call.pick.as_ref() == Some(&option.id);
     let num_key = (ix < 9).then(|| kbd_chip(&(ix + 1).to_string(), false, t));
     let (cards, held, id) = (cards.clone(), call.clone(), option.id.clone());
-    let edge = t.border_strong;
+    let hover = t.surface_hover;
+    let title = div()
+        .w_full()
+        .flex()
+        .items_start()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .h(theme::ui_text(LINE))
+                .child(radio(on, t)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(theme::ui_text(TEXT_SM))
+                .line_height(theme::ui_text(LINE))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_primary)
+                .child(format_option_label(ix, &option.label)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(theme::ui_text(LINE))
+                .children(picked.then(|| pick_tag(t)))
+                .children(num_key),
+        );
+    let reason = option.detail.as_ref().map(|detail| {
+        div()
+            .w_full()
+            .mt(px(2.))
+            .pl(px(22.))
+            .text_size(theme::ui_text(TEXT_XS))
+            .line_height(theme::ui_text(17.))
+            .text_color(t.text_tertiary)
+            .child(selectable::plain(
+                SharedString::from(format!("call-option-detail-{}-{ix}", call.id)),
+                detail.clone(),
+            ))
+    });
     BaseButton::new(SharedString::from(format!("call-option-{}-{ix}", call.id)))
         .w_full()
-        .min_h(px(34.))
-        .pl(px(11.))
-        .pr(px(9.))
-        .py(px(5.))
+        .px(px(11.))
+        .py(SPACE_2)
         .flex()
-        .items_center()
-        .gap(px(9.))
-        .overflow_hidden()
-        .rounded(px(8.))
-        .border(crate::theme::border())
+        .flex_col()
+        .rounded(radius_2())
+        .border(theme::border())
         .disabled(sending)
         .map(|tile| match on {
-            true => tile
-                .bg(crate::see_through::chosen_surface(t))
-                .border_color(t.border_strong),
+            true => tile.bg(t.accent.opacity(0.12)).border_color(t.accent),
             false => (tile.bg(t.surface_composer).border_color(t.line))
-                .hover(move |style| style.border_color(edge)),
+                .hover(move |style| style.bg(hover)),
         })
         .on_click(move |click, window, cx| {
             if selectable::selected_by(click, window, cx) {
@@ -65,39 +108,15 @@ fn tile(
             }
             cards.update(cx, |cards, cx| cards.choose(&held, &id, cx));
         })
-        .child(radio(on, t))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(theme::ui_text(13.))
-                .text_color(t.text_primary)
-                .child(format_option_label(ix, &option.label)),
-        )
-        .children(picked.then(|| pick_pill(t)))
-        .children(num_key)
+        .child(title)
+        .children(reason)
         .into_any_element()
 }
 
-fn pick_pill(t: &Tokens) -> gpui_kit::Div {
-    div()
-        .h(px(18.))
-        .px(px(6.))
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(4.))
-        .rounded(px(5.))
-        .bg(Hsla {
-            a: 0.14,
-            ..t.accent
-        })
-        .text_size(theme::ui_text(11.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(t.accent)
-        .child(ui::chief_mark(11.))
-        .child(t!("pick"))
+fn pick_tag(t: &Tokens) -> ui::Tag {
+    ui::Tag::new(t!("Pick"))
+        .mark(ui::chief_mark(11.))
+        .ink(t.accent)
 }
 
 pub(super) fn deck_actions(
@@ -293,10 +312,7 @@ pub(super) fn accent_deck_button(
     disabled: bool,
     t: &Tokens,
 ) -> BaseButton {
-    let hover = Hsla {
-        l: (t.accent.l + 0.04).min(1.),
-        ..t.accent
-    };
+    let hover = t.accent.opacity(0.9);
     BaseButton::new(id)
         .h(px(30.))
         .px(px(12.))

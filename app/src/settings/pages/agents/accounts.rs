@@ -17,9 +17,7 @@ use crate::accounts::{self, SignIn};
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::settings::rows;
-use crate::theme::{
-    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, TEXT_2XS_H, TEXT_3XS_H, TEXT_SM, TEXT_XS,
-};
+use crate::theme::{Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, TEXT_2XS_H, TEXT_SM, TEXT_XS};
 use crate::ui::{self, dialog, sign_in};
 use crate::workbench::Workbench;
 use sikemux_view::agent_accounts::BUILT_IN;
@@ -331,18 +329,7 @@ fn account_row(
         .items_center()
         .gap(SPACE_1H)
         .child(accounts::who_line(&name, detail.as_deref(), TEXT_XS, cx))
-        .when(in_use, |label| {
-            label.child(
-                div()
-                    .flex_none()
-                    .px(px(5.))
-                    .rounded(theme::radius_1())
-                    .bg(t.surface_chosen)
-                    .text_size(crate::theme::ui_text(TEXT_3XS_H))
-                    .text_color(t.text_secondary)
-                    .child(t!("In use")),
-            )
-        });
+        .when(in_use, |label| label.child(ui::Tag::new(t!("In use"))));
     div()
         .flex()
         .items_center()

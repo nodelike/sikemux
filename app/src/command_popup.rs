@@ -2,7 +2,7 @@
 //! once the person says so while that still runs.
 
 use gpui_kit::{
-    actions, div, hsla, px, AnyElement, App, Context, InteractiveElement, IntoElement, KeyBinding,
+    actions, div, px, AnyElement, App, Context, InteractiveElement, IntoElement, KeyBinding,
     MouseButton, ParentElement, SharedString, Styled,
 };
 use sikemux_calls::call;
@@ -218,7 +218,7 @@ pub fn overlay(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElem
             .flex()
             .items_center()
             .justify_center()
-            .bg(hsla(0., 0., 0., 0.55))
+            .bg(theme::scrim())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|bench, _, _, cx| bench.close_command_popup(cx)),

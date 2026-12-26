@@ -196,7 +196,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
         redraw,
     );
     let head = dialog::head(Some(Icon::Bug.into()), t!("Report a bug").into(), cx)
-        .child(bug_ui::public_pill(cx))
+        .child(bug_ui::public_tag(cx))
         .child(div().flex_1())
         .children((reporting.diagnostics.as_ref()).map(|found| {
             bug_ui::scrub_pill(&at, found.redactions_count, &found.redaction_categories, cx)

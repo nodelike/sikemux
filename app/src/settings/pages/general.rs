@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, Context, Entity, IntoElement, ParentElement,
-    PathPromptOptions, SharedString, Styled, Window,
+    div, Anchor, AnyElement, App, Context, Entity, IntoElement, ParentElement, PathPromptOptions,
+    SharedString, Styled, Window,
 };
 use sikemux_view::prefs::PreferenceChange;
 use sikemux_view::prefs::ProjectRoot;
@@ -14,7 +14,7 @@ use crate::icons::Icon;
 use crate::settings::index::Page::General;
 use crate::settings::index::{row, section, Entry};
 use crate::settings::rows;
-use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, SPACE_4, TEXT_XS};
+use crate::theme::{self, Tokens, SPACE_1H, TEXT_XS};
 use crate::ui::{self, MenuRow};
 use crate::workbench::Workbench;
 
@@ -325,31 +325,10 @@ fn add_folder(id: &'static str, this: &Entity<Workbench>) -> ui::Button {
 }
 
 /// What Project folders shows before there is one.
-fn no_folders(this: &Entity<Workbench>, cx: &App) -> AnyElement {
-    let t = Tokens::get(cx);
-    div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(SPACE_2)
-        .px(SPACE_4)
-        .pt(px(26.))
-        .pb(px(28.))
-        .child(
-            ui::mark_box(32., ui::icon(Icon::Folder, 16.))
-                .rounded(theme::radius_2())
-                .bg(t.surface_raised)
-                .border(theme::border())
-                .border_color(t.border)
-                .text_color(t.text_tertiary),
-        )
-        .child(
-            div()
-                .text_size(theme::ui_text(TEXT_XS))
-                .text_color(t.text_secondary)
-                .child(t!("Add the folder your projects live in.")),
-        )
-        .child(div().pt(SPACE_1H).child(add_folder("root-add-first", this)))
+fn no_folders(this: &Entity<Workbench>) -> AnyElement {
+    ui::EmptyState::new(Icon::Folder, t!("No folders yet"))
+        .why(t!("Add the folder your projects live in."))
+        .action(add_folder("root-add-first", this))
         .into_any_element()
 }
 
@@ -366,7 +345,7 @@ pub fn render(
     let basics = div().child(rows::row(t!("Language"), None, fields.language.view(), cx));
     let roots = &bench.preferences().project_roots;
     let folders: AnyElement = match roots.is_empty() {
-        true => no_folders(this, cx),
+        true => no_folders(this),
         false => div()
             .children(roots.iter().map(|root| folder_row(root, this, cx)))
             .into_any_element(),

@@ -470,25 +470,16 @@ fn device_row(
                 )
                 .child(line),
         )
-        .child(access_pill(device.access, t))
+        .child(access_tag(device.access))
         .child(device_menu(device, name, cx))
         .into_any_element()
 }
 
-fn access_pill(access: DeviceAccess, t: &Tokens) -> Div {
-    let said = match access {
+fn access_tag(access: DeviceAccess) -> ui::Tag {
+    ui::Tag::new(match access {
         DeviceAccess::Full => t!("Full access"),
         DeviceAccess::Watch => t!("Watch"),
-    };
-    div()
-        .flex_none()
-        .px(SPACE_2)
-        .py(px(2.))
-        .rounded(px(6.))
-        .border(crate::theme::border())
-        .border_color(hair(t))
-        .bg(ink(t, 0.04))
-        .child(ui::text(said, TEXT_2XS_H, FontWeight::MEDIUM).text_color(t.text_secondary))
+    })
 }
 
 /// A host card's App line: this host's own app is always let in; another host's app shows
@@ -532,7 +523,7 @@ pub(super) fn app_line(
                     )
                     .text_color(t.text_secondary),
                 )
-                .child(access_pill(app.access, t))
+                .child(access_tag(app.access))
                 .child(device_menu(app, app.name.clone(), cx))
                 .into_any_element()
         }

@@ -1140,12 +1140,10 @@ pub(super) fn render(
         let typed = fields.search.read(cx).value().trim().to_owned();
         shown.push(rows::card(
             false,
-            vault_ui::empty_state(
-                Icon::Search,
-                t!("No matches"),
-                t!("Nothing in your vault matches “{typed}”.", typed = typed),
-                cx,
-            ),
+            ui::EmptyState::new(Icon::Search, t!("No matches")).why(t!(
+                "Nothing in your vault matches “{typed}”.",
+                typed = typed
+            )),
             cx,
         ));
     }
@@ -1240,7 +1238,8 @@ fn render_entries(
                 t!("PDFs, images and IDs up to 25 MB, encrypted on this host."),
             ),
         };
-        return vault_ui::empty_state(vault_ui::category_icon(category), title, body, cx)
+        return ui::EmptyState::new(vault_ui::category_icon(category), title)
+            .why(body)
             .into_any_element();
     }
 
@@ -1749,13 +1748,11 @@ fn detail_row(label: impl Into<SharedString>, value: impl IntoElement, cx: &App)
 fn render_activity(fields: &Fields, query: &str, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     if fields.audit.is_empty() {
-        return vault_ui::empty_state(
-            Icon::ShieldCheck,
-            t!("Nothing filled in yet"),
-            t!("Every time an agent fills something in, it is listed here."),
-            cx,
-        )
-        .into_any_element();
+        return ui::EmptyState::new(Icon::ShieldCheck, t!("Nothing filled in yet"))
+            .why(t!(
+                "Every time an agent fills something in, it is listed here."
+            ))
+            .into_any_element();
     }
     div()
         .flex()

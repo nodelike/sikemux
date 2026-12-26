@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 use sikemux_view::calls::PersonCall;
 
-use super::card::{asker_mark, card, notice, Through, SPACE_3_PX};
+use super::card::{asker_mark, card, notice, Through};
 use super::{list, page, prose, CallsOf, Cards, CARD_WIDTH};
 use crate::chat::Press;
 use crate::core::Target;
@@ -310,14 +310,7 @@ pub(super) fn popover(
             .rounded(radius_4())
             .shadow(t.shadow_float())
             .child(head)
-            .child(
-                div()
-                    .px(px(10.))
-                    .py(SPACE_3_PX)
-                    .text_size(theme::ui_text(12.5))
-                    .text_color(t.text_tertiary)
-                    .child(t!("Nothing waits on you")),
-            )
+            .child(super::list::nothing_asked())
             .children(snoozed_block)
             .into_any_element();
     };
@@ -478,23 +471,9 @@ pub(super) fn teammate_chip(
 }
 
 /// Subtle badge naming when a snoozed ask resurfaces.
-pub(super) fn snoozed_pill(call: &PersonCall, t: &Tokens) -> Option<gpui_kit::Div> {
+pub(super) fn snoozed_pill(call: &PersonCall) -> Option<ui::Tag> {
     let until = call.snoozed_until.filter(|_| call.snoozed())?;
-    Some(
-        div()
-            .h(px(19.))
-            .px(px(7.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(4.))
-            .rounded(radius_2())
-            .bg(t.surface_hover)
-            .text_size(theme::ui_text(11.5))
-            .text_color(t.text_tertiary)
-            .child(ui::icon(Icon::Clock, 10.5).text_color(t.text_tertiary))
-            .child(t!("Until {time}", time = ui::time::clock(until))),
-    )
+    Some(ui::Tag::new(t!("Until {time}", time = ui::time::clock(until))).icon(Icon::Clock))
 }
 
 /// Collapsed-by-default `Snoozed (N)` disclosure section shared between the Asks page and popover.
