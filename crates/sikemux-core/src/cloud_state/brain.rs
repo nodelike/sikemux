@@ -286,8 +286,9 @@ impl BrainSnapshot {
 /// Captures a scrubbed, consistent Tier-1 Brain snapshot from `data_dir`.
 ///
 /// Shared scopes (`Scope::SharedOrg`, i.e. `org:*` / `space:*`) capture strictly scoped `memory`
-/// rows only so personal files (`boards`, `chat-goals.json`, `workspace.json`, `sessions.sqlite3`,
-/// `pages.sqlite3`, mail triggers, and personal search index) can never leak into a shared scope.
+/// rows and scoped trigger state only so personal files (`boards`, `chat-goals.json`,
+/// `workspace.json`, `sessions.sqlite3`, `pages.sqlite3`, and personal search index) can never
+/// leak into a shared scope.
 pub fn capture_brain(
     data_dir: &Path,
     scope_id: &str,
@@ -296,6 +297,7 @@ pub fn capture_brain(
 ) -> Result<BrainSnapshot, String> {
     let memory = read_memory_snapshot(&data_dir.join("memory.sqlite3"), scope_id, redactor, scope)?;
     let now = epoch_ms();
+    let trigger_state = capture_trigger_sync_state(data_dir, scope_id, scope, now);
     if scope == Scope::SharedOrg {
         return Ok(BrainSnapshot {
             schema_version: BRAIN_SCHEMA_VERSION,
@@ -308,7 +310,7 @@ pub fn capture_brain(
             sessions: Vec::new(),
             pages: Vec::new(),
             search_manifest_zstd_b64: String::new(),
-            trigger_state: None,
+            trigger_state,
         });
     }
 
@@ -317,7 +319,6 @@ pub fn capture_brain(
     let workspace = read_scrubbed_json(&data_dir.join("workspace.json"), redactor)?;
     let sessions = read_sessions_snapshot(&data_dir.join("sessions.sqlite3"), redactor)?;
     let pages = read_pages_snapshot(&data_dir.join("pages.sqlite3"), redactor)?;
-    let trigger_state = capture_trigger_sync_state(data_dir, now);
 
     let records = collect(data_dir, redactor)?;
     let mut manifest = Manifest::default();
@@ -341,17 +342,25 @@ pub fn capture_brain(
     })
 }
 
-fn capture_trigger_sync_state(data_dir: &Path, now: u64) -> Option<TriggerSyncState> {
+fn capture_trigger_sync_state(
+    data_dir: &Path,
+    scope_id: &str,
+    scope: Scope,
+    now: u64,
+) -> Option<TriggerSyncState> {
     let mail = capture_mail_trigger_state(data_dir);
     let dedupe_path = data_dir
         .join("state")
         .join("triggers")
         .join("dedupe.sqlite");
-    let dedupe_entries = if dedupe_path.is_file() {
+    let mut dedupe_entries = if dedupe_path.is_file() {
         DedupeStore::new(Some(data_dir)).export_all_recent(now, DEDUPE_EXPORT_LIMIT)
     } else {
         Vec::new()
     };
+    if scope == Scope::SharedOrg {
+        dedupe_entries.retain(|entry| entry.scope_or_project == scope_id);
+    }
     if mail.is_none() && dedupe_entries.is_empty() {
         return None;
     }
