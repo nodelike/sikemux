@@ -11,6 +11,7 @@ members = [
 # A bare cargo run here leaves out the GPUI app and its crates, which take far longer to build than the
 # core; name them with -p to build them.
 default-members = ["crates/*", "plugins/*"]
+exclude = ["patches/rustls-platform-verifier"]
 resolver = "2"
 
 [workspace.package]
@@ -236,3 +237,6 @@ gpui-kit-assets = { git = "https://github.com/sikemux/gpui-kit", rev = "7183be41
 crash-handler = { git = "https://github.com/sikemux/crash-handling", rev = "7443679fda95eb546cd4ec33100a13d3c6674aab" }
 # irosashi with C Oniguruma and Shiki's injection rules, until frostybee/irosashi takes them.
 irosashi = { git = "https://github.com/sikemux/irosashi", rev = "80b45db8aaf19a060d05fa27caf752a72cee8a21" }
+# rustls-platform-verifier 0.7.1 with NULL checks around Apple's SecPolicyCreateSSL /
+# SecTrustEvaluateWithError so Security.framework failures return a TLS error instead of panicking.
+rustls-platform-verifier = { path = "patches/rustls-platform-verifier" }

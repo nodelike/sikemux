@@ -11,6 +11,7 @@ on:
       # The Rust the phone links, then the wire-type and asset inputs mobile builds read.
       - "crates/sikemux-mobile/**"
       - "crates/sikemux-client/**"
+      - "patches/**"
       - "crates/sikemux-wire/**"
       - "crates/sikemux-view/**"
       - "crates/sikemux-calls/**"
