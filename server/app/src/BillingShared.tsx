@@ -658,6 +658,7 @@ export function CancelPlanConfirm({
       problem={action.problem}
       busy={action.busy}
       label={`Cancel ${name}`}
+      keep={`Keep ${name}`}
       danger
       onCancel={onClose}
       onConfirm={() =>

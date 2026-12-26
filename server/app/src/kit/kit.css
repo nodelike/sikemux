@@ -1176,12 +1176,14 @@ dialog {
 }
 .modal footer {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
   gap: 8px;
   padding: 4px 22px 20px;
 }
 .modal footer > .left {
   margin-right: auto;
+  color: var(--text-tertiary);
 }
 .modal .body > .rows {
   margin: 14px -22px 0;
