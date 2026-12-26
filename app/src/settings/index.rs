@@ -114,7 +114,7 @@ impl Page {
             ),
             Team => (
                 n!("Team"),
-                n!("Projects this host connects to your orgs."),
+                n!("Your orgs' projects on this host, and who can ask your agents."),
                 Icon::Users,
             ),
             Vault => (

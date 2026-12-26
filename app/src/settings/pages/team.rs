@@ -796,7 +796,7 @@ fn standing(link: &OrgProjectLink) -> &'static str {
         OrgSyncState::Active if link.paused => {
             t!("Paused: teammates get nothing from this project")
         }
-        OrgSyncState::Active if link.can_manage => t!("You can manage it"),
+        OrgSyncState::Active if link.can_manage => t!("You can manage"),
         OrgSyncState::Active if link.can_write => t!("You can edit"),
         OrgSyncState::Active => t!("You can view"),
     }
@@ -861,10 +861,7 @@ fn org_section(
         .collect();
     let none = projects.is_empty().then(|| {
         rows::note(
-            t!(
-                "None of {org}'s projects are in Sikemux yet.",
-                org = org.name
-            ),
+            t!("No {org} projects on this host yet.", org = org.name),
             cx,
         )
     });
