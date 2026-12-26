@@ -358,6 +358,8 @@ pub struct Workspaces {
     /// The launchers whose agents are being asked what they offer.
     offers_asking: Mutex<HashSet<String>>,
     offers_read: Mutex<HashMap<String, OfferRead>>,
+    /// Cached canonicalized paths for projects and repos, cleared when workspace state changes.
+    canonical_paths: Mutex<HashMap<PathBuf, PathBuf>>,
 }
 
 fn prune_managed_host_mirrors(saved: &mut Saved) -> bool {
@@ -447,6 +449,7 @@ impl Workspaces {
             recent_stale: Notify::new(),
             offers_asking: Mutex::default(),
             offers_read: Mutex::default(),
+            canonical_paths: Mutex::default(),
         };
         if upgraded || pruned || reconciled || stripped {
             workspaces.file.save(&workspaces.published.locked().saved);
@@ -461,6 +464,29 @@ impl Workspaces {
             .map_err(|_| "Projects are being merged or renamed. Try again in a moment.".into())
     }
 
+    /// Whether a project with `id` exists on this host.
+    pub fn has_project(&self, id: &str) -> bool {
+        self.published.locked().saved.project(id).is_some()
+    }
+
+    /// Canonical path for `path`, cached across view builds until workspace state mutates.
+    pub fn canonical_path(&self, path: &Path) -> PathBuf {
+        if let Some(cached) = self.canonical_paths.locked().get(path).cloned() {
+            return cached;
+        }
+        match sikemux_process::files::real_path(path) {
+            Ok(real) => {
+                let mut cache = self.canonical_paths.locked();
+                if cache.len() >= 4096 {
+                    cache.clear();
+                }
+                cache.insert(path.to_path_buf(), real.clone());
+                real
+            }
+            Err(_) => path.to_path_buf(),
+        }
+    }
+
     /// Changes what is saved, keeps it, and tells the core when anything
     /// changed.
     fn change<T>(&self, change: impl FnOnce(&mut Saved) -> CoreResult<T>) -> CoreResult<T> {
@@ -468,6 +494,7 @@ impl Workspaces {
         let changed = change(&mut published.saved)?;
         let saved = self.file.save_soon(&published.saved);
         drop(published);
+        self.canonical_paths.locked().clear();
         if saved {
             self.wake.now();
         }
