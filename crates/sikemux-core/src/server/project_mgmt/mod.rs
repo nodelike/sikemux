@@ -11,7 +11,7 @@
 
 pub(crate) mod merge;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -50,6 +50,9 @@ const MAX_PLANS: usize = 64;
 const MAX_UNDOS: usize = 64;
 const MAX_OPS_PER_PLAN: usize = 32;
 const CATALOG_STALE_MS: u64 = 15 * 60 * 1_000;
+const CHILD_DISCOVERY_MAX_DEPTH: usize = 2;
+const CHILD_DISCOVERY_MAX_VISITED_DIRS: usize = 256;
+const CHILD_DISCOVERY_MAX_REPOS: usize = 64;
 
 /// Core-owned ephemeral state for Space `@Chief` project plans and reverse-LIFO batch undos.
 #[derive(Default)]
@@ -339,51 +342,453 @@ fn org_capabilities_from_cache(
     )
 }
 
+/// Workspace projects with nearest-ancestor Space inheritance applied (same resolution as
+/// `Workspaces::projects_in_space`, `agent.list`, and the Space prompt).
+fn resolved_workspace_projects(core: &Core) -> Vec<ProjectInfo> {
+    let mut projects = core.workspaces().projects();
+    core.workspaces().reaches.follow(&mut projects);
+    projects
+}
+
+fn legacy_shared_org(core: &Core, path: &Path) -> Option<String> {
+    crate::server::shares::shared_with(core, &path.to_string_lossy())
+        .map(|id| canonical_org_key(&id))
+        .filter(|s| !s.is_empty())
+}
+
+fn canonical_path_lossy(path: &Path) -> PathBuf {
+    sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Projects visible within `space` (strict Space/Org isolation).
-fn scoped_projects_for_space(core: &Core, space: &SpaceInfo) -> Vec<ProjectInfo> {
+fn scoped_projects_from(
+    core: &Core,
+    space: &SpaceInfo,
+    all_projects: &[ProjectInfo],
+) -> Vec<ProjectInfo> {
     let space_org = space
         .org_id
         .as_deref()
         .map(canonical_org_key)
         .filter(|s| !s.is_empty());
-    let mut list: Vec<ProjectInfo> = core
+    let space_org_by_id: HashMap<String, Option<String>> = core
         .workspaces()
-        .projects()
+        .spaces()
         .into_iter()
+        .map(|sp| {
+            let org = sp
+                .org_id
+                .as_deref()
+                .map(canonical_org_key)
+                .filter(|s| !s.is_empty());
+            (sp.id, org)
+        })
+        .collect();
+
+    let mut list: Vec<ProjectInfo> = all_projects
+        .iter()
         .filter(|project| {
             if project.space_home {
                 return false;
             }
+            let linked_org = project
+                .org_project
+                .as_ref()
+                .map(|link| canonical_org_key(&link.org_id))
+                .filter(|s| !s.is_empty());
+            let shared_org = legacy_shared_org(core, &project.path);
+
             if let Some(org) = space_org.as_deref() {
+                if linked_org.as_deref().is_some_and(|o| o != org) {
+                    return false;
+                }
+                if shared_org.as_deref().is_some_and(|o| o != org) {
+                    return false;
+                }
+                let in_other_org_space = project
+                    .space
+                    .as_deref()
+                    .filter(|sp| *sp != space.id.as_str())
+                    .and_then(|sp| space_org_by_id.get(sp))
+                    .and_then(|other_org| other_org.as_deref())
+                    .is_some_and(|other_org| other_org != org);
+                if in_other_org_space {
+                    return false;
+                }
+
                 let in_space = project.space.as_deref() == Some(space.id.as_str());
-                let linked_to_org = project
-                    .org_project
-                    .as_ref()
-                    .is_some_and(|link| canonical_org_key(&link.org_id) == org);
+                let linked_to_org = linked_org.as_deref() == Some(org);
+                let shared_to_org = shared_org.as_deref() == Some(org);
                 let hinted_to_org = project.space.is_none()
-                    && project.org_project.is_none()
+                    && linked_org.is_none()
+                    && shared_org.is_none()
                     && project
                         .org_match_hint
                         .as_ref()
                         .is_some_and(|hint| canonical_org_key(&hint.org_id) == org);
-                // Never leak a project bound to a different org into this org Space.
-                if let Some(link) = project.org_project.as_ref() {
-                    if canonical_org_key(&link.org_id) != org {
-                        return false;
-                    }
-                }
-                in_space || linked_to_org || hinted_to_org
+                in_space || linked_to_org || shared_to_org || hinted_to_org
             } else {
-                // Personal Space: never leak any org-bound project.
-                if project.org_project.is_some() {
+                // Personal Space: never leak org-linked, org-shared, or other-Space projects.
+                if linked_org.is_some() || shared_org.is_some() {
                     return false;
                 }
                 project.space.as_deref() == Some(space.id.as_str()) || project.space.is_none()
             }
         })
+        .cloned()
         .collect();
     list.sort_by(|a, b| a.id.cmp(&b.id));
     list
+}
+
+/// Projects visible within `space` (strict Space/Org isolation).
+fn scoped_projects_for_space(core: &Core, space: &SpaceInfo) -> Vec<ProjectInfo> {
+    let all_projects = resolved_workspace_projects(core);
+    scoped_projects_from(core, space, &all_projects)
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoveredChildRepo {
+    name: String,
+    path: String,
+    remote_url: Option<String>,
+    repo_slug: Option<String>,
+    provider: Option<GitProvider>,
+    already_opened_project_id: Option<String>,
+}
+
+struct SpacePathScope {
+    scoped_project_by_path: HashMap<PathBuf, String>,
+    scoped_repo_owner_by_path: HashMap<PathBuf, String>,
+    /// Nearest-ancestor lookup: `(canonical_project_path, is_in_space)`.
+    project_roots: Vec<(PathBuf, bool)>,
+    foreign_exact_paths: HashSet<PathBuf>,
+}
+
+impl SpacePathScope {
+    fn build(
+        core: &Core,
+        space: &SpaceInfo,
+        all_projects: &[ProjectInfo],
+        scoped: &[ProjectInfo],
+    ) -> Self {
+        let scoped_ids: HashSet<&str> = scoped.iter().map(|p| p.id.as_str()).collect();
+        let space_org = space
+            .org_id
+            .as_deref()
+            .map(canonical_org_key)
+            .filter(|s| !s.is_empty());
+
+        let mut scoped_project_by_path = HashMap::new();
+        let mut scoped_repo_owner_by_path = HashMap::new();
+        let mut project_roots = Vec::new();
+        let mut foreign_exact_paths = HashSet::new();
+
+        for project in all_projects {
+            if project.space_home {
+                continue;
+            }
+            let in_scope = scoped_ids.contains(project.id.as_str());
+            let canon_root = canonical_path_lossy(&project.path);
+            project_roots.push((canon_root.clone(), in_scope));
+            if in_scope {
+                scoped_project_by_path.insert(canon_root, project.id.clone());
+                for repo in &project.repos {
+                    if let Some(repo_path) = repo.path.as_ref() {
+                        scoped_repo_owner_by_path
+                            .entry(canonical_path_lossy(repo_path))
+                            .or_insert_with(|| project.id.clone());
+                    }
+                }
+            } else {
+                foreign_exact_paths.insert(canon_root);
+                for repo in &project.repos {
+                    if let Some(repo_path) = repo.path.as_ref() {
+                        foreign_exact_paths.insert(canonical_path_lossy(repo_path));
+                    }
+                }
+            }
+        }
+
+        // Include any board folders shared with a different org (or any org in a Personal Space).
+        let board_shares: Vec<(String, String)> = core
+            .boards()
+            .state
+            .locked()
+            .boards
+            .iter()
+            .filter_map(|(folder, board)| {
+                let shared = board.settings.shared_with.as_deref()?;
+                let canon_org = canonical_org_key(shared);
+                (!canon_org.is_empty()).then(|| (folder.clone(), canon_org))
+            })
+            .collect();
+        for (folder, shared_org) in board_shares {
+            let is_foreign = match space_org.as_deref() {
+                Some(org) => shared_org != org,
+                None => true,
+            };
+            if is_foreign {
+                let canon = canonical_path_lossy(Path::new(&folder));
+                foreign_exact_paths.insert(canon.clone());
+                project_roots.push((canon, false));
+            }
+        }
+
+        // Longest path first so the first prefix match is the nearest ancestor.
+        project_roots.sort_by(|(a, a_in), (b, b_in)| {
+            b.components()
+                .count()
+                .cmp(&a.components().count())
+                .then_with(|| b.as_os_str().len().cmp(&a.as_os_str().len()))
+                .then_with(|| a_in.cmp(b_in))
+        });
+
+        Self {
+            scoped_project_by_path,
+            scoped_repo_owner_by_path,
+            project_roots,
+            foreign_exact_paths,
+        }
+    }
+
+    fn is_foreign(&self, canonical_path: &Path) -> bool {
+        if self.scoped_project_by_path.contains_key(canonical_path)
+            || self.scoped_repo_owner_by_path.contains_key(canonical_path)
+        {
+            return false;
+        }
+        if self.foreign_exact_paths.contains(canonical_path) {
+            return true;
+        }
+        if let Some((_, in_scope)) = self
+            .project_roots
+            .iter()
+            .find(|(root, _)| canonical_path == root.as_path() || canonical_path.starts_with(root))
+        {
+            return !*in_scope;
+        }
+        false
+    }
+
+    fn already_opened_project_id(&self, canonical_path: &Path) -> Option<String> {
+        self.scoped_project_by_path
+            .get(canonical_path)
+            .or_else(|| self.scoped_repo_owner_by_path.get(canonical_path))
+            .cloned()
+    }
+}
+
+fn path_belongs_to_foreign_space(
+    core: &Core,
+    space: &SpaceInfo,
+    all_projects: &[ProjectInfo],
+    scoped: &[ProjectInfo],
+    target_path: &Path,
+) -> bool {
+    let scope = SpacePathScope::build(core, space, all_projects, scoped);
+    let canon = canonical_path_lossy(target_path);
+    scope.is_foreign(&canon)
+}
+
+enum DiscoveryFolderKind {
+    Repo,
+    LinkedWorktree,
+    Plain,
+}
+
+fn discovery_folder_kind(dir: &Path) -> DiscoveryFolderKind {
+    let dot_git = dir.join(".git");
+    match std::fs::symlink_metadata(&dot_git) {
+        Ok(meta) if meta.is_dir() => DiscoveryFolderKind::Repo,
+        Ok(_) if links_a_worktree(dir, &dot_git) => DiscoveryFolderKind::LinkedWorktree,
+        Ok(_) => DiscoveryFolderKind::Repo,
+        Err(_) => DiscoveryFolderKind::Plain,
+    }
+}
+
+fn links_a_worktree(dir: &Path, dot_git: &Path) -> bool {
+    let Ok(link) = std::fs::read_to_string(dot_git) else {
+        return false;
+    };
+    link.strip_prefix("gitdir:")
+        .is_some_and(|gitdir| dir.join(gitdir.trim()).join("commondir").is_file())
+}
+
+fn is_skipped_discovery_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules"
+                | "target"
+                | "dist"
+                | "build"
+                | "out"
+                | "vendor"
+                | "venv"
+                | "__pycache__"
+                | "Pods"
+                | "DerivedData"
+                | "Library"
+                | "coverage"
+                | "pkg"
+                | "bower_components"
+                | "Carthage"
+        )
+}
+
+fn parse_remote_metadata(remote_url: &str) -> (Option<String>, Option<GitProvider>) {
+    let normalized = crate::server::org_catalog::sync::fast_normalized_remote(remote_url);
+    let Some((host, owner, repo)) = sikemux_git::remote::identity_git_repo(&normalized) else {
+        return (None, None);
+    };
+    let bare_host = host.split(':').next().unwrap_or(&host);
+    let provider = match bare_host {
+        "github.com" => Some(GitProvider::Github),
+        "bitbucket.org" => Some(GitProvider::BitbucketCloud),
+        "gitlab.com" => Some(GitProvider::Gitlab),
+        h if h.contains("bitbucket") => Some(GitProvider::BitbucketDc),
+        h if h.contains("gitlab") => Some(GitProvider::Gitlab),
+        h if h.contains("github") => Some(GitProvider::Github),
+        _ => None,
+    };
+    (Some(format!("{owner}/{repo}")), provider)
+}
+
+fn relative_repo_name(root: &Path, repo: &Path) -> String {
+    if let Ok(rel) = repo.strip_prefix(root) {
+        let s = rel
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    repo.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| repo.to_string_lossy().into_owned())
+}
+
+struct ProjectDiscoveryInput {
+    project_id: String,
+    root_path: PathBuf,
+    is_managed: bool,
+    attached_paths: HashSet<PathBuf>,
+}
+
+fn discover_child_repos_sync(
+    inputs: Vec<ProjectDiscoveryInput>,
+    path_scope: SpacePathScope,
+) -> HashMap<String, Vec<DiscoveredChildRepo>> {
+    let mut results = HashMap::with_capacity(inputs.len());
+    for input in inputs {
+        if input.is_managed || !input.root_path.is_dir() {
+            results.insert(input.project_id, Vec::new());
+            continue;
+        }
+        let Ok(root_canon) = sikemux_process::files::real_path(&input.root_path) else {
+            results.insert(input.project_id, Vec::new());
+            continue;
+        };
+        // Only scan plain container folders; never descend inside an existing git repository.
+        if !matches!(
+            discovery_folder_kind(&root_canon),
+            DiscoveryFolderKind::Plain
+        ) {
+            results.insert(input.project_id, Vec::new());
+            continue;
+        }
+
+        let mut discovered: Vec<DiscoveredChildRepo> = Vec::new();
+        let mut seen_repos: HashSet<PathBuf> = HashSet::new();
+        let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::from([(root_canon.clone(), 0)]);
+
+        while let Some((dir, depth)) = queue.pop_front() {
+            if depth >= CHILD_DISCOVERY_MAX_DEPTH
+                || visited_dirs.len() >= CHILD_DISCOVERY_MAX_VISITED_DIRS
+                || discovered.len() >= CHILD_DISCOVERY_MAX_REPOS
+            {
+                break;
+            }
+            if !visited_dirs.insert(dir.clone()) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut child_dirs: Vec<(String, PathBuf)> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let file_type = entry.file_type().ok()?;
+                    // Never follow symlinks so discovery stays strictly inside the Space root.
+                    if file_type.is_symlink() || !file_type.is_dir() {
+                        return None;
+                    }
+                    let name = entry.file_name().into_string().ok()?;
+                    if is_skipped_discovery_dir(&name) {
+                        return None;
+                    }
+                    Some((name, entry.path()))
+                })
+                .collect();
+            child_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (_name, child_path) in child_dirs {
+                if discovered.len() >= CHILD_DISCOVERY_MAX_REPOS {
+                    break;
+                }
+                let Ok(child_canon) = sikemux_process::files::real_path(&child_path) else {
+                    continue;
+                };
+                if !child_canon.starts_with(&root_canon) || child_canon == root_canon {
+                    continue;
+                }
+                if path_scope.is_foreign(&child_canon) {
+                    continue;
+                }
+                match discovery_folder_kind(&child_canon) {
+                    DiscoveryFolderKind::LinkedWorktree => {}
+                    DiscoveryFolderKind::Plain => {
+                        if depth + 1 < CHILD_DISCOVERY_MAX_DEPTH {
+                            queue.push_back((child_canon, depth + 1));
+                        }
+                    }
+                    DiscoveryFolderKind::Repo => {
+                        if input.attached_paths.contains(&child_canon)
+                            || !seen_repos.insert(child_canon.clone())
+                        {
+                            continue;
+                        }
+                        let Some(remote_url) =
+                            sikemux_git::remote::fast_repo_remote_url(&child_canon)
+                        else {
+                            continue;
+                        };
+                        let (repo_slug, provider) = remote_url
+                            .as_deref()
+                            .map(parse_remote_metadata)
+                            .unwrap_or((None, None));
+                        let already_opened_project_id =
+                            path_scope.already_opened_project_id(&child_canon);
+                        discovered.push(DiscoveredChildRepo {
+                            name: relative_repo_name(&root_canon, &child_canon),
+                            path: child_canon.to_string_lossy().into_owned(),
+                            remote_url,
+                            repo_slug,
+                            provider,
+                            already_opened_project_id,
+                        });
+                    }
+                }
+            }
+        }
+
+        discovered.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+        results.insert(input.project_id, discovered);
+    }
+    results
 }
 
 fn compute_space_state_revision(
@@ -741,7 +1146,8 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
         None => (None, None, None),
     };
 
-    let projects = scoped_projects_for_space(core, &space);
+    let all_projects = resolved_workspace_projects(core);
+    let projects = scoped_projects_from(core, &space, &all_projects);
     let linked_org_ids: HashSet<&str> = projects
         .iter()
         .filter_map(|p| p.org_project.as_ref().map(|l| l.org_project_id.as_str()))
@@ -763,7 +1169,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
     let state_revision =
         compute_space_state_revision(core, &space, catalog_opt.as_ref(), etag_opt.as_deref());
 
-    let project_rows: Vec<Value> = projects
+    let visible_projects: Vec<&ProjectInfo> = projects
         .iter()
         .filter(|p| {
             include_archived
@@ -771,6 +1177,30 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     .as_ref()
                     .is_none_or(|l| l.org_sync_state != OrgSyncState::Archived)
         })
+        .collect();
+
+    let discovery_inputs: Vec<ProjectDiscoveryInput> = visible_projects
+        .iter()
+        .map(|project| ProjectDiscoveryInput {
+            project_id: project.id.clone(),
+            root_path: project.path.clone(),
+            is_managed: core.workspaces().is_managed_project(&project.path),
+            attached_paths: project
+                .repos
+                .iter()
+                .filter_map(|repo| repo.path.as_deref().map(canonical_path_lossy))
+                .collect(),
+        })
+        .collect();
+    let path_scope = SpacePathScope::build(core, &space, &all_projects, &projects);
+    let discovered_by_project = tokio::task::spawn_blocking(move || {
+        discover_child_repos_sync(discovery_inputs, path_scope)
+    })
+    .await
+    .unwrap_or_default();
+
+    let project_rows: Vec<Value> = visible_projects
+        .into_iter()
         .map(|project| {
             let repos: Vec<Value> = project
                 .repos
@@ -789,6 +1219,10 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     })
                 })
                 .collect();
+            let discovered_repos = discovered_by_project
+                .get(&project.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             json!({
                 "id": project.id,
                 "name": project.name,
@@ -796,6 +1230,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                 "space": project.space,
                 "repoCount": project.repos.len(),
                 "repos": repos,
+                "discoveredRepos": discovered_repos,
                 "orgProject": project.org_project,
                 "orgMatchHint": project.org_match_hint,
                 "capabilities": project_capabilities(core, project, &space, org_caps_opt.as_ref()),
@@ -988,7 +1423,8 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
         ));
     }
 
-    let scoped = scoped_projects_for_space(core, &space);
+    let all_projects = resolved_workspace_projects(core);
+    let scoped = scoped_projects_from(core, &space, &all_projects);
     let (org_caps_opt, catalog_opt, etag_opt) = match space.org_id.as_deref() {
         Some(org_id) => {
             let (caps, cat, etag) = org_capabilities_from_cache(core, org_id);
@@ -1099,6 +1535,16 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                             op_index: Some(idx),
                             code: "invalid_path",
                             reason: format!("`folder` must be an absolute path (`{folder}`)."),
+                        });
+                        continue;
+                    }
+                    if path_belongs_to_foreign_space(core, &space, &all_projects, &scoped, path) {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "space_boundary",
+                            reason: format!(
+                                "Space boundary guard: folder `{folder}` belongs to another Space or org."
+                            ),
                         });
                         continue;
                     }
@@ -1348,6 +1794,16 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         code: "invalid_path",
                         reason: format!(
                             "`repoPath` `{repo_path}` does not exist or is not a folder."
+                        ),
+                    });
+                    continue;
+                }
+                if path_belongs_to_foreign_space(core, &space, &all_projects, &scoped, path) {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "space_boundary",
+                        reason: format!(
+                            "Space boundary guard: `repoPath` `{repo_path}` belongs to another Space or org."
                         ),
                     });
                     continue;
@@ -2286,8 +2742,27 @@ async fn verify_plan_toctou_and_boundaries(
     plan: &StoredPlan,
 ) -> Result<(), String> {
     // Re-check Space/Org boundary on every op at apply time (TOCTOU protection).
+    let all_projects = resolved_workspace_projects(core);
+    let scoped = scoped_projects_from(core, space, &all_projects);
     for op in &plan.ordered_ops {
         check_boundary_for_space(core, agent_id, space, is_org_write(&op.op, op.scope))?;
+        if op.scope == OpScope::Local {
+            let local_path = match op.op.as_str() {
+                "attach_repo" => op.raw.repo_path.as_deref(),
+                "create" => op.raw.folder.as_deref(),
+                _ => None,
+            }
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+            if let Some(p) = local_path {
+                if path_belongs_to_foreign_space(core, space, &all_projects, &scoped, Path::new(p))
+                {
+                    return Err(format!(
+                        "Space boundary guard: `{p}` now belongs to another Space or org."
+                    ));
+                }
+            }
+        }
     }
 
     // For Tier 3 org plans, perform a conditional ETag check before mutating shared org state.

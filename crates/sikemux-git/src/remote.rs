@@ -174,6 +174,36 @@ pub fn main_remote(path: &str) -> Option<String> {
     git_ok(path, &["remote", "get-url", &remote]).ok()
 }
 
+/// Fast, zero-subprocess check that `repo_path` is a non-bare git repository root and lookup of
+/// its primary remote URL (`origin`, else `upstream`, else the first remote by name).
+/// Returns `None` if `repo_path` is not a valid non-bare repository, `Some(None)` if it has no
+/// remotes, or `Some(Some(url))` if a primary remote URL is configured.
+pub fn fast_repo_remote_url(repo_path: &Path) -> Option<Option<String>> {
+    let repo = git2::Repository::open(repo_path).ok()?;
+    if repo.is_bare() {
+        return None;
+    }
+    for preferred in ["origin", "upstream"] {
+        if let Ok(remote) = repo.find_remote(preferred) {
+            if let Some(url) = remote.url().ok().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(Some(url.to_owned()));
+            }
+        }
+    }
+    if let Ok(remotes) = repo.remotes() {
+        let mut names: Vec<&str> = remotes.iter().flatten().collect();
+        names.sort_unstable();
+        for name in names {
+            if let Ok(remote) = repo.find_remote(name) {
+                if let Some(url) = remote.url().ok().map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(Some(url.to_owned()));
+                }
+            }
+        }
+    }
+    Some(None)
+}
+
 /// The earliest root commit of the repository at `path`, shared across clones regardless of
 /// remote URL spelling.
 pub fn root_commit(path: &str) -> Option<String> {

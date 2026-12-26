@@ -83,7 +83,9 @@ pub(crate) fn merge_source_block_reason(
             ));
         }
         if let Some(space_org) = target_space.org_id.as_deref() {
-            if org_link.org_id != space_org {
+            if crate::server::space::taint::canonical_org_key(&org_link.org_id)
+                != crate::server::space::taint::canonical_org_key(space_org)
+            {
                 return Some(format!(
                     "Project `{}` belongs to a different org (`{}`) than this Space (`{}`).",
                     source.name, org_link.org_id, space_org

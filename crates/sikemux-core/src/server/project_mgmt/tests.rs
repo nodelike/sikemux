@@ -1012,3 +1012,618 @@ async fn compound_create_rename_merge_undoes_cleanly_in_reverse_lifo_order() {
     assert!(core.workspaces().project_info(&svc_a.id).is_some());
     assert!(core.workspaces().project_info(&svc_b.id).is_some());
 }
+
+fn make_git_dir_with_remote(parent: &Path, name: &str, remote_url: Option<&str>) -> PathBuf {
+    let dir = make_git_dir(parent, name);
+    if let Some(url) = remote_url {
+        let out = sikemux_process::user_environment::command("git")
+            .args(["remote", "add", "origin", url])
+            .current_dir(&dir)
+            .output()
+            .expect("git remote add");
+        assert!(out.status.success(), "git remote add failed");
+    }
+    dir
+}
+
+#[tokio::test]
+async fn list_and_plan_include_inherited_and_legacy_shared_space_projects_without_cross_space_leaks(
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core =
+        Core::new(Default::default(), Some(&dir.path().join("data"))).expect("core with data_dir");
+
+    setup_space_chief(
+        &core,
+        "space-work",
+        "Work",
+        Some("org_swishx"),
+        "chief-work",
+    );
+    setup_space_chief(
+        &core,
+        "space-other-org",
+        "Other Org",
+        Some("org_other"),
+        "chief-other-org",
+    );
+    setup_space_chief(&core, "space-personal", "Home", None, "chief-personal");
+
+    // Work Space 0-repo container + inherited child repos (persisted space: None, inherited via Reaches).
+    let swishx_root = dir.path().join("swishx");
+    std::fs::create_dir_all(&swishx_root).expect("mkdir swishx");
+    let miq_web = make_git_dir(&swishx_root, "marketingiq-web");
+    let academy_mob = make_git_dir(&swishx_root, "academy-mobile");
+    let terraform = make_git_dir(&swishx_root, "terraform");
+    let analytics = make_git_dir(&swishx_root, "analytics-service");
+
+    // Multi-repo project explicitly placed in Work Space.
+    let miq_root = dir.path().join("marketingiq");
+    std::fs::create_dir_all(&miq_root).expect("mkdir marketingiq");
+    let miq_r1 = make_git_dir(&miq_root, "api");
+    let miq_r2 = make_git_dir(&miq_root, "worker");
+
+    // Standalone repo outside swishx/ with space: None, connected via legacy board share.
+    let user_svc = make_git_dir(dir.path(), "user-service");
+
+    // Other org Space container + inherited child.
+    let other_root = dir.path().join("other-org");
+    std::fs::create_dir_all(&other_root).expect("mkdir other-org");
+    let other_secret = make_git_dir(&other_root, "secret-svc");
+
+    // Personal Space container + inherited child.
+    let personal_root = dir.path().join("personal");
+    std::fs::create_dir_all(&personal_root).expect("mkdir personal");
+    let personal_app = make_git_dir(&personal_root, "side-project");
+
+    workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: swishx_root.clone(),
+            name: Some("swishx".into()),
+            id: Some("proj-swishx".into()),
+            space: Some("space-work".into()),
+        },
+    )
+    .await
+    .expect("add swishx");
+
+    let miq = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: miq_root.clone(),
+            name: Some("marketingiq".into()),
+            id: Some("proj-marketingiq".into()),
+            space: Some("space-work".into()),
+        },
+    )
+    .await
+    .expect("add marketingiq");
+    workspace::attach_project_repo(
+        &core,
+        AttachProjectRepoParams {
+            project_id: miq.id.clone(),
+            path: miq_r1,
+            name: Some("api".into()),
+            primary: true,
+        },
+    )
+    .await
+    .expect("attach miq api");
+    workspace::attach_project_repo(
+        &core,
+        AttachProjectRepoParams {
+            project_id: miq.id.clone(),
+            path: miq_r2,
+            name: Some("worker".into()),
+            primary: false,
+        },
+    )
+    .await
+    .expect("attach miq worker");
+
+    for (id, name, path) in [
+        ("proj-miq-web", "marketingiq-web", miq_web),
+        ("proj-academy", "academy-mobile", academy_mob),
+        ("proj-terraform", "terraform", terraform),
+        ("proj-analytics", "analytics-service", analytics),
+    ] {
+        workspace::add_project(
+            &core,
+            AddProjectParams {
+                path,
+                name: Some(name.into()),
+                id: Some(id.into()),
+                space: None,
+            },
+        )
+        .await
+        .expect("add inherited child");
+    }
+
+    let user_svc_proj = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: user_svc.clone(),
+            name: Some("user-service".into()),
+            id: Some("proj-user-svc".into()),
+            space: None,
+        },
+    )
+    .await
+    .expect("add user-service");
+    crate::server::board::person_share(
+        &core,
+        user_svc_proj.path.to_string_lossy().into_owned(),
+        Some("org_swishx".into()),
+    )
+    .await
+    .expect("legacy share user-service");
+
+    workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: other_root,
+            name: Some("other-org".into()),
+            id: Some("proj-other-root".into()),
+            space: Some("space-other-org".into()),
+        },
+    )
+    .await
+    .expect("add other root");
+    workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: other_secret,
+            name: Some("secret-svc".into()),
+            id: Some("proj-other-secret".into()),
+            space: None,
+        },
+    )
+    .await
+    .expect("add other secret");
+
+    workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: personal_root,
+            name: Some("personal".into()),
+            id: Some("proj-personal-root".into()),
+            space: Some("space-personal".into()),
+        },
+    )
+    .await
+    .expect("add personal root");
+    workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: personal_app,
+            name: Some("side-project".into()),
+            id: Some("proj-personal-app".into()),
+            space: None,
+        },
+    )
+    .await
+    .expect("add personal app");
+
+    // Work Space `project.list` must return all 7 Work Space projects (including inherited children
+    // and legacy org-shared project) and zero projects from Personal or Other Org spaces.
+    let work_list = tool_list(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.list",
+            json!({ "refreshCatalog": false, "includeArchived": true, "includeGroupingHints": true }),
+        ),
+    )
+    .await
+    .expect("work list");
+    let mut work_ids: Vec<&str> = work_list["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    work_ids.sort();
+    assert_eq!(
+        work_ids,
+        vec![
+            "proj-academy",
+            "proj-analytics",
+            "proj-marketingiq",
+            "proj-miq-web",
+            "proj-swishx",
+            "proj-terraform",
+            "proj-user-svc",
+        ]
+    );
+    // Effective space on inherited children matches `Workspaces::projects_in_space`.
+    let tf_row = work_list["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "proj-terraform")
+        .unwrap();
+    assert_eq!(tf_row["space"], "space-work");
+
+    // Work Space `project.plan` can target both an inherited child and the legacy org-shared project.
+    let valid_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.plan",
+            json!({
+                "summary": "Rename inherited and legacy-shared projects",
+                "operations": [
+                    { "op": "rename", "scope": "local", "projectId": "proj-terraform", "name": "Terraform Infra" },
+                    { "op": "rename", "scope": "local", "projectId": "proj-user-svc", "name": "User Service" }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("work plan");
+    assert_eq!(
+        valid_plan["valid"], true,
+        "refusals: {:?}",
+        valid_plan["refusals"]
+    );
+
+    // Cross-Space targets remain refused.
+    let cross_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.plan",
+            json!({
+                "operations": [
+                    { "op": "rename", "scope": "local", "projectId": "proj-other-secret", "name": "Nope" },
+                    { "op": "rename", "scope": "local", "projectId": "proj-personal-app", "name": "Nope2" }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("cross plan");
+    assert_eq!(cross_plan["valid"], false);
+    let codes: Vec<&str> = cross_plan["refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, vec!["not_in_space", "not_in_space"]);
+
+    // Personal Space must NEVER see inherited org-Space children or legacy org-shared projects.
+    let personal_list = tool_list(
+        &core,
+        &make_request(
+            "chief-personal",
+            "project.list",
+            json!({ "refreshCatalog": false }),
+        ),
+    )
+    .await
+    .expect("personal list");
+    let mut personal_ids: Vec<&str> = personal_list["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    personal_ids.sort();
+    assert_eq!(
+        personal_ids,
+        vec!["proj-personal-app", "proj-personal-root"]
+    );
+
+    // Other Org Space must ONLY see its own container + inherited child.
+    let other_list = tool_list(
+        &core,
+        &make_request(
+            "chief-other-org",
+            "project.list",
+            json!({ "refreshCatalog": false }),
+        ),
+    )
+    .await
+    .expect("other list");
+    let mut other_ids: Vec<&str> = other_list["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    other_ids.sort();
+    assert_eq!(other_ids, vec!["proj-other-root", "proj-other-secret"]);
+}
+
+#[tokio::test]
+async fn list_discovers_unattached_child_git_repos_and_plan_attaches_them_safely() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core =
+        Core::new(Default::default(), Some(&dir.path().join("data"))).expect("core with data_dir");
+
+    setup_space_chief(
+        &core,
+        "space-work",
+        "Work",
+        Some("org_swishx"),
+        "chief-work",
+    );
+    setup_space_chief(&core, "space-personal", "Home", None, "chief-personal");
+
+    let swishx_root = dir.path().join("swishx");
+    std::fs::create_dir_all(&swishx_root).expect("mkdir swishx");
+
+    // Unopened depth-1 git repo with GitHub SSH remote.
+    let billing_dir = make_git_dir_with_remote(
+        &swishx_root,
+        "unopened-billing",
+        Some("git@github.com:swishx/billing-service.git"),
+    );
+    // Commit once so we can also create a linked worktree to verify worktrees are skipped.
+    let commit_out = sikemux_process::user_environment::command("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ])
+        .current_dir(&billing_dir)
+        .output()
+        .expect("git commit");
+    assert!(commit_out.status.success(), "git commit failed");
+    let wt_dir = swishx_root.join("linked-wt");
+    let wt_out = sikemux_process::user_environment::command("git")
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            "wt-branch",
+            wt_dir.to_str().unwrap(),
+        ])
+        .current_dir(&billing_dir)
+        .output()
+        .expect("git worktree add");
+    assert!(wt_out.status.success(), "git worktree add failed");
+
+    // Unopened depth-2 git repo with Bitbucket Cloud HTTPS remote.
+    let services_dir = swishx_root.join("services");
+    std::fs::create_dir_all(&services_dir).expect("mkdir services");
+    let _auth_dir = make_git_dir_with_remote(
+        &services_dir,
+        "unopened-auth",
+        Some("https://bitbucket.org/swishx/auth-svc.git"),
+    );
+
+    // Depth-1 git repo already opened as a separate project in the SAME Space (inherits space-work).
+    let tf_dir = make_git_dir_with_remote(
+        &swishx_root,
+        "opened-terraform",
+        Some("git@gitlab.com:swishx/terraform.git"),
+    );
+
+    // Depth-1 git repo already attached to `swishx` (must be excluded from `discoveredRepos`).
+    let attached_dir = make_git_dir_with_remote(
+        &swishx_root,
+        "attached-api",
+        Some("https://github.com/swishx/attached-api.git"),
+    );
+
+    // Git repo inside `node_modules` (must be skipped).
+    let nm_dir = swishx_root.join("node_modules");
+    std::fs::create_dir_all(&nm_dir).expect("mkdir node_modules");
+    let _fake_nm = make_git_dir(&nm_dir, "fake-repo");
+
+    // Child repo explicitly placed in Personal Space (must NOT leak into Work Space discovery or plan).
+    let personal_child = make_git_dir_with_remote(
+        &swishx_root,
+        "personal-escape",
+        Some("git@github.com:me/personal.git"),
+    );
+
+    let swishx_proj = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: swishx_root.clone(),
+            name: Some("swishx".into()),
+            id: Some("proj-swishx".into()),
+            space: Some("space-work".into()),
+        },
+    )
+    .await
+    .expect("add swishx");
+    workspace::attach_project_repo(
+        &core,
+        AttachProjectRepoParams {
+            project_id: swishx_proj.id.clone(),
+            path: attached_dir,
+            name: Some("attached-api".into()),
+            primary: true,
+        },
+    )
+    .await
+    .expect("attach api");
+
+    workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: tf_dir,
+            name: Some("terraform".into()),
+            id: Some("proj-terraform".into()),
+            space: None,
+        },
+    )
+    .await
+    .expect("add terraform");
+
+    workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: personal_child.clone(),
+            name: Some("personal-escape".into()),
+            id: Some("proj-personal-escape".into()),
+            space: Some("space-personal".into()),
+        },
+    )
+    .await
+    .expect("add personal child");
+
+    let list = tool_list(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.list",
+            json!({ "refreshCatalog": false }),
+        ),
+    )
+    .await
+    .expect("work list");
+    let projects = list["projects"].as_array().unwrap();
+    let swishx_row = projects
+        .iter()
+        .find(|p| p["id"] == "proj-swishx")
+        .expect("swishx row");
+    let discovered = swishx_row["discoveredRepos"]
+        .as_array()
+        .expect("discoveredRepos array");
+    let names: Vec<&str> = discovered
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "opened-terraform",
+            "services/unopened-auth",
+            "unopened-billing"
+        ],
+        "unexpected discoveredRepos: {discovered:?}"
+    );
+
+    let billing = discovered
+        .iter()
+        .find(|d| d["name"] == "unopened-billing")
+        .unwrap();
+    assert_eq!(
+        billing["remoteUrl"],
+        "git@github.com:swishx/billing-service.git"
+    );
+    assert_eq!(billing["repoSlug"], "swishx/billing-service");
+    assert_eq!(billing["provider"], "github");
+    assert!(billing["alreadyOpenedProjectId"].is_null());
+
+    let auth = discovered
+        .iter()
+        .find(|d| d["name"] == "services/unopened-auth")
+        .unwrap();
+    assert_eq!(auth["repoSlug"], "swishx/auth-svc");
+    assert_eq!(auth["provider"], "bitbucket_cloud");
+    assert!(auth["alreadyOpenedProjectId"].is_null());
+
+    let opened_tf = discovered
+        .iter()
+        .find(|d| d["name"] == "opened-terraform")
+        .unwrap();
+    assert_eq!(opened_tf["repoSlug"], "swishx/terraform");
+    assert_eq!(opened_tf["provider"], "gitlab");
+    assert_eq!(opened_tf["alreadyOpenedProjectId"], "proj-terraform");
+
+    // A git-repo project itself does not descend for child repos.
+    let tf_row = projects
+        .iter()
+        .find(|p| p["id"] == "proj-terraform")
+        .expect("terraform row");
+    assert_eq!(tf_row["discoveredRepos"].as_array().unwrap().len(), 0);
+
+    // Work Space `project.plan` + `project.apply` can cleanly attach the unopened discovered repo.
+    let billing_path = billing["path"].as_str().unwrap().to_owned();
+    let attach_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.plan",
+            json!({
+                "summary": "Attach discovered billing repo to swishx",
+                "operations": [
+                    { "op": "attach_repo", "scope": "local", "projectId": "proj-swishx", "repoPath": billing_path }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("attach plan");
+    assert_eq!(
+        attach_plan["valid"], true,
+        "refusals: {:?}",
+        attach_plan["refusals"]
+    );
+    let applied = tool_apply(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.apply",
+            json!({ "planId": attach_plan["planId"] }),
+        ),
+    )
+    .await
+    .expect("attach apply");
+    assert_eq!(applied["ok"], true, "apply failed: {applied}");
+
+    // Once attached, `unopened-billing` moves from `discoveredRepos` into `repos`.
+    let after_list = tool_list(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.list",
+            json!({ "refreshCatalog": false }),
+        ),
+    )
+    .await
+    .expect("after list");
+    let after_swishx = after_list["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "proj-swishx")
+        .unwrap();
+    assert_eq!(after_swishx["repoCount"], 2);
+    let after_names: Vec<&str> = after_swishx["discoveredRepos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        after_names,
+        vec!["opened-terraform", "services/unopened-auth"]
+    );
+
+    // Attempting to attach the child repo that was moved to Personal Space is refused.
+    let blocked_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.plan",
+            json!({
+                "operations": [
+                    {
+                        "op": "attach_repo",
+                        "scope": "local",
+                        "projectId": "proj-swishx",
+                        "repoPath": personal_child.to_string_lossy()
+                    }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("blocked plan");
+    assert_eq!(blocked_plan["valid"], false);
+    assert_eq!(blocked_plan["refusals"][0]["code"], "space_boundary");
+}
