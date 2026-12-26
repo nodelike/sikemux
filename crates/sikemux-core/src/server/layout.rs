@@ -1637,11 +1637,26 @@ async fn owning_project(core: &Arc<Core>, path: &Path, root: &str) -> CoreResult
 }
 
 pub(crate) fn activate_project(core: &Core, params: ActivateProjectParams) -> CoreResult<()> {
-    edit(core, |layout| {
-        strip(layout, &params.project)?;
-        bring_forward(layout, &At::project(&params.project));
-        Ok(())
-    })?;
+    if !core.workspaces().has_project(&params.project) {
+        return Err("that project is not on this host".into());
+    }
+    let device = asker();
+    {
+        let mut kept = core.layouts().layout.locked();
+        let mut fronts = core.layouts().fronts.locked();
+        if let Some(device) = device {
+            let front = fronts.entry(device).or_insert_with(|| Front::of(&kept));
+            front.chosen_host = None;
+            front.terminals_in_front = false;
+            front.active_project = Some(params.project.clone());
+        } else {
+            kept.projects.entry(params.project.clone()).or_default();
+            bring_forward(&mut kept, &At::project(&params.project));
+            remember_front(&mut kept);
+            core.layouts().kept.save_soon(&*kept);
+        }
+    }
+    notify_changed(core);
     super::git::prioritize_project(core, &params.project);
     Ok(())
 }
