@@ -36,7 +36,7 @@ struct NewChatBox: View {
             }
             ComposerBox(
                 draft: composer, focus: focus, target: .newChat(core: core, project: project?.id),
-                placeholder: Self.idle, onSend: onStart, onAdd: { adding = true },
+                placeholder: Self.idle, onSend: { onStart() }, onAdd: { adding = true },
                 onDictated: { draft.keep(core: core) },
                 editable: !starting, canAdd: !starting, edge: PermissionChip.edge(mode, palette), promises: true
             ) {
