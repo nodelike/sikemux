@@ -60,11 +60,11 @@ afterEach(async () => {
   for (const ws of openSockets.splice(0)) {
     ws.terminate();
   }
-  if (hooksServer) {
-    await hooksServer.stop();
-  }
   if (server?.listening) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+  if (hooksServer) {
+    await hooksServer.stop();
   }
 });
 
