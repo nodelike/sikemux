@@ -94,3 +94,21 @@ fn headless_error_on_broken_stderr_pipe_exits_without_panicking() {
     assert_eq!(status.code(), Some(1));
     assert!(!has_panic_reports(home.path()));
 }
+
+#[test]
+fn project_help_on_broken_stdout_pipe_exits_without_panicking() {
+    let home = tempfile::tempdir().unwrap();
+    let status = sikemux_process::user_environment::command(env!("CARGO_BIN_EXE_sikemux-host"))
+        .arg("project")
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env(sikemux_process::vars::CONFIG_DIR, home.path())
+        .stdin(Stdio::null())
+        .stdout(broken_pipe())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+
+    assert_eq!(status.code(), Some(0));
+    assert!(!has_panic_reports(home.path()));
+}

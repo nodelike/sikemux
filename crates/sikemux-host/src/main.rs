@@ -3,6 +3,10 @@
 //! and `sikemux core` runs the background process that owns terminals. Run as
 //! `git`, it is the git agents find first on their PATH.
 
+// Route stdout/stderr through `sikemux_hostkit::{out, outln, errln}` so closed
+// pipes never panic.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 mod core_mode;
 #[cfg(windows)]
 mod service_mode;
