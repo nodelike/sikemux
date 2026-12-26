@@ -86,9 +86,11 @@ pub fn choices(bench: &Workbench) -> Vec<Choice> {
     let installed = |launcher: &&LauncherInfo| {
         !matches!(launcher.status.as_deref(), Some("missing" | "broken"))
     };
+    let starts_here = bench.runs_there(&bench.place(), &project.id);
     let fresh = bench
         .launchers()
         .iter()
+        .filter(|_| starts_here)
         .filter(installed)
         .map(|launcher| Choice {
             label: t!("New {agent} chat", agent = launcher.label).into(),

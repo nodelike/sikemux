@@ -2278,7 +2278,7 @@ impl Workbench {
 
     /// Opens a terminal in the project in front, or among the terminals of no project while
     /// those are in front.
-    pub fn new_terminal(&self, cx: &mut App) {
+    pub fn new_terminal(&self, cx: &mut Context<Self>) {
         match (self.strip(), self.project()) {
             (Some(Strip::Terminals), _) => self.new_loose_terminal(cx),
             (_, Some(project)) => self.new_terminal_in(self.place(), project.id.clone(), cx),
@@ -2287,19 +2287,28 @@ impl Workbench {
     }
 
     /// Opens a terminal in the project `project` of the host at `place`.
-    pub fn new_terminal_in(&self, place: Place, project: String, cx: &mut App) {
+    pub fn new_terminal_in(&self, place: Place, project: String, cx: &mut Context<Self>) {
         self.terminal_in(place, project, None, cx);
     }
 
     /// Opens a terminal in `folder`, one of those of the project in front.
-    pub(crate) fn new_terminal_at(&self, folder: &Path, cx: &mut App) {
+    pub(crate) fn new_terminal_at(&self, folder: &Path, cx: &mut Context<Self>) {
         if let Some(project) = self.project() {
             let folder = Some(folder.to_owned());
             self.terminal_in(self.place(), project.id.clone(), folder, cx);
         }
     }
 
-    fn terminal_in(&self, place: Place, project: String, folder: Option<PathBuf>, cx: &mut App) {
+    fn terminal_in(
+        &self,
+        place: Place,
+        project: String,
+        folder: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.runs_there(&place, &project) {
+            return self.say_kept(&place, &project, cx);
+        }
         self.take_keys_when_shown(TakesKeys::Terminal, cx);
         Target::new(&self.asks, place).call_typed::<call::NewTerminal>(NewTerminal {
             project,

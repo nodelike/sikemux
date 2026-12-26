@@ -30,6 +30,7 @@ pub(in crate::playbook) const WEEKDAYS: [&str; 7] = [
 pub(super) fn automation_group(
     playbook: Option<&Playbook>,
     folder: &str,
+    without_code: bool,
     query: &str,
     narrow: bool,
     this: &Entity<Workbench>,
@@ -72,9 +73,11 @@ pub(super) fn automation_group(
             .py(px(7.))
             .text_size(theme::ui_text(TEXT_XS))
             .text_color(t.text_tertiary)
-            .child(t!(
-                "Nothing yet. Ask any agent to do something on a schedule, or when CI ends, and it shows here."
-            ))
+            .child(if without_code {
+                t!("Nothing yet. Ask any agent to do something every morning or every week, and it shows here.")
+            } else {
+                t!("Nothing yet. Ask any agent to do something on a schedule, or when CI ends, and it shows here.")
+            })
             .into_any_element()]
     } else {
         shown

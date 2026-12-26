@@ -159,6 +159,8 @@ pub(super) fn page(
         sections.extend(
             project.and_then(|project| crate::org_projects::access_line(bench, project, this, cx)),
         );
+        sections
+            .extend(project.and_then(|project| crate::run_place::kept_line(bench, project, cx)));
         let open_agents = agents.as_ref().map_or(&[][..], |agents| &agents.open);
         sections.push(stat_strip(
             open_agents,

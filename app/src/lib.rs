@@ -35,6 +35,7 @@ mod faces;
 mod file_icons;
 mod files;
 mod fronts;
+mod get_code;
 mod git;
 mod handover;
 mod hang_watch;
@@ -77,6 +78,7 @@ mod recents;
 mod rename_folder;
 mod rename_project;
 mod retry;
+mod run_place;
 mod screens;
 #[cfg(target_os = "linux")]
 pub mod second_start;

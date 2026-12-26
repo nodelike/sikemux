@@ -180,7 +180,7 @@ made for other apps.
   as in Changes; detaching leaves the folder alone, so it asks nothing and offers Undo.
 - An org's projects sit in the one PROJECTS list with the person's own; a small quiet org mark is
   the only difference. Only a project in the org's catalog wears it: any other keeps the green
-  folder, even in an org's workspace or with its board shared, and its tooltip says which. Code that isn't on this computer is a muted line with **Get the code…**,
+  folder, even in an org's workspace or with its board shared, and its tooltip says which. Code that isn't on this host is a muted line with **Get the code…**,
   never an error, and a project with none of it here opens like any other.
 - What the org allows is one 40px line atop the project: read only, put away, or no longer
   shared. It is said once, in secondary ink, and nothing is taken off the computer for it.

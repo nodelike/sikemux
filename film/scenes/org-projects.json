@@ -111,6 +111,7 @@
           "remoteUrl": "https://acme.invalid/mobile-ios.git",
           "repoSlug": "acme/mobile-ios",
           "defaultBranch": "main",
+          "isPrimary": true,
           "createdAt": "2026-12-01T09:00:00Z"
         },
         {

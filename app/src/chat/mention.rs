@@ -1116,7 +1116,7 @@ impl Workbench {
             match own {
                 Own::Side => {}
                 Own::Model => composing.model_open = true,
-                Own::Clear => self.fresh_chat(agent),
+                Own::Clear => self.fresh_chat(agent, cx),
                 Own::Fork => self.fork_chat(agent, cx),
                 Own::Yolo => {
                     crate::keymap::count(crate::workbench::actions::ToggleYolo::ID.name(), cx);

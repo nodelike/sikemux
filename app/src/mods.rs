@@ -186,6 +186,9 @@ impl Workbench {
         let Some(Strip::Project(project)) = self.strip() else {
             return;
         };
+        if !self.runs_there(&self.place(), &project) {
+            return self.say_kept(&self.place(), &project, cx);
+        }
         let Some(launcher) = self
             .launcher()
             .map(|launcher| self.new_chat_launcher(launcher))

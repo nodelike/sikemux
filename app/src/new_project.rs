@@ -418,7 +418,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
     let t = Tokens::get(cx).clone();
     let name = making.typed(cx);
     let this = cx.entity();
-    // Only this host's folders can be picked with this computer's own dialog.
+    // Only this host's folders can be picked with its own dialog.
     let starts: Vec<Start> = (Start::ALL.into_iter())
         .filter(|start| *start != Start::Existing || making.place == Place::This)
         .collect();

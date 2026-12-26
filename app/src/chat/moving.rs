@@ -205,10 +205,13 @@ impl Workbench {
     }
 
     /// Starts a new chat in `agent`'s project with the same agent, account, model and mode.
-    pub fn fresh_chat(&self, agent: &str) {
+    pub fn fresh_chat(&self, agent: &str, cx: &mut Context<Self>) {
         let Some(saved) = self.saved_agent(agent) else {
             return;
         };
+        if !self.runs_there(&self.place(), &saved.project) {
+            return self.say_kept(&self.place(), &saved.project, cx);
+        }
         let own =
             (saved.profile_id.as_ref()).map(|profile| format!("{}:{profile}", saved.provider));
         let launcher = own

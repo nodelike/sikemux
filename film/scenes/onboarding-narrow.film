@@ -1,0 +1,36 @@
+# The first run in the smallest window.
+stage 860 540
+window 860 540
+prefer themeId aura-noir
+prefer onboardingComplete false
+settle 8
+key right
+settle 1
+snap onboarding-start-narrow
+prefer themeId aura-day
+settle 1
+snap onboarding-start-narrow-light
+prefer themeId aura-noir
+settle 1
+key enter
+settle 2
+snap onboarding-sign-in-narrow
+key escape
+settle 2
+key right
+key enter
+settle 3
+snap onboarding-agents-narrow
+prefer themeId aura-day
+settle 1
+snap onboarding-agents-narrow-light
+prefer themeId aura-noir
+settle 1
+key enter
+settle 3
+snap onboarding-projects-narrow
+prefer themeId aura-day
+settle 1
+snap onboarding-projects-narrow-light
+prefer themeId aura-noir
+settle 1
