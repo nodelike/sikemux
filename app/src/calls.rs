@@ -44,7 +44,7 @@ pub(crate) use page::{
 pub(crate) use popover::chip;
 pub use popover::InChat;
 use popover::*;
-pub(crate) use prose::{install, plain_line, plain_name};
+pub(crate) use prose::{install, plain_line, plain_name, AskProse};
 
 /// Whether agent `agent`'s chat lists `call`, as the core places it.
 pub(crate) fn listed_in(call: &PersonCall, agent: &str) -> bool {

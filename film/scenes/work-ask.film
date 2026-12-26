@@ -1,0 +1,57 @@
+# The open ask on a piece of Work: one written in Markdown under a title of its own, wide and
+# beside the chat, then one whose title is the Work's. Shot in Dark, then Light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies work-ask.json
+project storefront shop-site
+chat Yuno
+title "Annual price"
+say "Put the annual plan at $96 on the live store"
+settle 3
+core openChief {"project":"storefront"}
+settle 5
+chat Rimuru
+title "Store console"
+say "Redesign the store console"
+settle 4
+front Chief
+settle 2
+key cmd-alt-7
+settle 10
+key cmd-k
+settle 3
+click "Store console redesign"
+settle 3
+snap work-ask-dark
+key cmd-k
+settle 3
+snap work-ask-narrow-dark
+key cmd-k
+settle 3
+click "Work"
+settle 2
+click "Annual plan price to $96"
+settle 3
+snap work-ask-same-title-dark
+click "Work"
+settle 2
+prefer themeId aura-day
+settle 3
+click "Store console redesign"
+settle 3
+snap work-ask-light
+key cmd-k
+settle 3
+snap work-ask-narrow-light
+key cmd-k
+settle 3
+click "Work"
+settle 2
+click "Annual plan price to $96"
+settle 3
+snap work-ask-same-title-light
+click "Work"
+settle 2

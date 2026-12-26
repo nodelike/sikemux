@@ -147,8 +147,6 @@ pub(crate) struct WorkItem {
     pub request: Option<String>,
     /// Why it is here, when the asker said more than the line.
     pub context: Option<String>,
-    /// The question put to the person, while one waits.
-    pub ask: Option<String>,
     pub requester: Holder,
     /// The agent that filed it, by bare name.
     pub requester_agent: Option<String>,
@@ -449,8 +447,7 @@ fn of_item(
         line: item.one_line_summary.clone(),
         request: item.details.clone().filter(|_| item.task_id.is_some()),
         context: (call.and_then(context_of))
-            .or_else(|| item.details.clone().filter(|_| item.task_id.is_none())),
-        ask: (call.filter(|_| item.state == WorkState::NeedsYou)).map(|call| call.question.clone()),
+            .or_else(|| (item.details.as_deref().map(plain)).filter(|_| item.task_id.is_none())),
         requester: (item.requester.as_deref())
             .map_or(Holder::You, |name| holder_of(name, item.requester_agent)),
         requester_agent: (item.requester.as_deref())
@@ -564,17 +561,28 @@ fn waited_for(label: &str) -> String {
 }
 
 fn context_of(call: &PersonCall) -> Option<String> {
-    (call.context.clone())
+    (call.context.as_deref().map(plain))
         .or_else(|| (call.headline != call.name()).then(|| call.headline.clone()))
         .filter(|words| !words.trim().is_empty())
 }
 
+/// `text` with its markdown taken off, for lines drawn as plain words.
+fn plain(text: &str) -> String {
+    let words = sikemux_markdown::words(text);
+    match words.trim() {
+        "" => text.to_owned(),
+        words => words.to_owned(),
+    }
+}
+
 fn proof_of(call: &PersonCall) -> Vec<String> {
     let mut proof: Vec<String> = (call.evidence.iter())
-        .map(|evidence| evidence.what.clone())
+        .map(|evidence| plain(&evidence.what))
         .collect();
-    proof.extend((call.assumption.iter()).map(|assumed| t!("Assumes {what}", what = assumed)));
-    proof.extend((call.against.iter()).map(|against| t!("Against: {what}", what = against)));
+    proof.extend(
+        (call.assumption.iter()).map(|assumed| t!("Assumes {what}", what = plain(assumed))),
+    );
+    proof.extend((call.against.iter()).map(|against| t!("Against: {what}", what = plain(against))));
     proof
 }
 
@@ -600,7 +608,6 @@ fn snoozed(from: &Sources) -> Vec<WorkItem> {
                 line: call.question.clone(),
                 request: None,
                 context: context_of(call),
-                ask: Some(call.question.clone()),
                 requester: requester.clone(),
                 requester_agent: None,
                 owner: None,
@@ -660,7 +667,6 @@ fn dropped(from: &Sources) -> Vec<WorkItem> {
                 line: why.clone().unwrap_or_else(|| t!("Dropped").to_owned()),
                 request: None,
                 context: None,
-                ask: None,
                 requester: Holder::You,
                 requester_agent: None,
                 owner: None,

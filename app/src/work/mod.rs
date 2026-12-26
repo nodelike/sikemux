@@ -114,6 +114,8 @@ pub struct Page {
     /// What the list shows was just narrowed or widened, so it starts from its top again.
     to_top: bool,
     memo_scroll: ScrollHandle,
+    /// The words of the ask on the open memo.
+    ask: crate::calls::AskProse,
     focus: FocusHandle,
     _cards: Subscription,
 }
@@ -155,6 +157,7 @@ impl Page {
                 list: ListState::new(0, ListAlignment::Top, gpui_kit::px(800.)),
                 to_top: false,
                 memo_scroll: ScrollHandle::new(),
+                ask: crate::calls::AskProse::new(cx),
                 focus: cx.focus_handle(),
                 _cards: cx.observe(&cards, |_, _, cx| cx.notify()),
             }

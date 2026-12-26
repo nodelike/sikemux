@@ -816,7 +816,7 @@ pub(super) fn context_words(call: &PersonCall) -> Option<String> {
             "{} {} {}",
             brief.tried, brief.shows, brief.cannot_undo
         )),
-        None => call.context.clone(),
+        None => (call.context.clone()).filter(|context| *context != call.question),
     }
 }
 
