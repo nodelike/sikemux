@@ -17,6 +17,7 @@ pub use sikemux_corekit::{default_socket_path, SOCKET_ENV};
 pub use sikemux_git::files;
 pub use sikemux_pages as pages;
 pub use sikemux_tasks as tasks;
+pub mod cloud_state;
 pub mod server;
 pub use server::work_graph;
 pub mod spill;
