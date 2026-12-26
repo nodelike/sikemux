@@ -61,6 +61,8 @@ pub(crate) struct TaintSnapshot {
     pub(crate) read_untrusted: bool,
     pub(crate) read_personal_vault: bool,
     pub(crate) lethal_trifecta: bool,
+    #[serde(default)]
+    pub(crate) external_chat: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) private_sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -78,6 +80,7 @@ impl TaintSnapshot {
             read_untrusted: state.read_untrusted,
             read_personal_vault: state.read_personal_vault,
             lethal_trifecta: state.is_lethal_trifecta(),
+            external_chat: state.external_chat.is_some(),
             private_sources: state
                 .private_sources
                 .iter()

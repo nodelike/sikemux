@@ -70,6 +70,16 @@ pub struct OrgAutonomyPolicyRecord {
     pub policy_signature: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a_max_trust: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a_max_wakes_per_hour: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a_max_hops: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a_max_turns: Option<u8>,
 }
 
 /// Configured Ed25519 public keys used to verify signed org policy envelopes.
@@ -145,6 +155,16 @@ pub enum PolicyVerification {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CanonicalPolicyPayload<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    a2a_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    a2a_max_hops: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    a2a_max_trust: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    a2a_max_turns: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    a2a_max_wakes_per_hour: Option<u32>,
     allowed_cli_providers: Option<&'a [String]>,
     allowed_egress_domains: &'a [String],
     auto_mode_policy: Option<&'a str>,
@@ -166,11 +186,16 @@ struct CanonicalPolicyPayload<'a> {
 /// Builds the exact domain-separated canonical bytes signed with Ed25519 for an org policy.
 ///
 /// Format: `"sikemux-org-policy|v1|"` followed by compact UTF-8 JSON with keys strictly sorted
-/// alphabetically: `allowedCliProviders`, `allowedEgressDomains`, `autoModePolicy`, `egressMode`,
-/// `enforceFailClosed`, `expiresAt`, `issuedAt`, `keyId`, `maxAutonomousShellRisk`,
-/// `offlineGraceSecs`, `orgId`, `policyVersion`, `updatedAt`, `yoloMode`.
+/// alphabetically. Optional A2A ceiling fields (`a2aEnabled`, `a2aMaxHops`, `a2aMaxTrust`,
+/// `a2aMaxTurns`, `a2aMaxWakesPerHour`) are omitted when `None` to remain byte-identical with
+/// pre-A2A signed policy envelopes.
 pub fn canonical_policy_payload(record: &OrgAutonomyPolicyRecord) -> Vec<u8> {
     let payload = CanonicalPolicyPayload {
+        a2a_enabled: record.a2a_enabled,
+        a2a_max_hops: record.a2a_max_hops,
+        a2a_max_trust: record.a2a_max_trust.as_deref(),
+        a2a_max_turns: record.a2a_max_turns,
+        a2a_max_wakes_per_hour: record.a2a_max_wakes_per_hour,
         allowed_cli_providers: record.allowed_cli_providers.as_deref(),
         allowed_egress_domains: &record.allowed_egress_domains,
         auto_mode_policy: record.auto_mode_policy.as_deref(),
@@ -710,6 +735,16 @@ fn extract_autonomy_policies(
             .or_else(|| extract_str(policy, org, "keyId", "key_id"));
         let policy_signature = extract_str(policy, org, "policySignature", "policy_signature")
             .or_else(|| extract_str(policy, org, "signature", "signature"));
+        let a2a_enabled = policy_field(policy, org, "a2aEnabled", "a2a_enabled")
+            .and_then(serde_json::Value::as_bool);
+        let a2a_max_trust = extract_str(policy, org, "a2aMaxTrust", "a2a_max_trust");
+        let a2a_max_wakes_per_hour =
+            extract_u64(policy, org, "a2aMaxWakesPerHour", "a2a_max_wakes_per_hour")
+                .and_then(|v| u32::try_from(v).ok());
+        let a2a_max_hops = extract_u64(policy, org, "a2aMaxHops", "a2a_max_hops")
+            .and_then(|v| u8::try_from(v).ok());
+        let a2a_max_turns = extract_u64(policy, org, "a2aMaxTurns", "a2a_max_turns")
+            .and_then(|v| u8::try_from(v).ok());
 
         let has_policy_fields = yolo_mode.is_some()
             || enforce_fail_closed
@@ -720,7 +755,12 @@ fn extract_autonomy_policies(
             || !allowed_egress_domains.is_empty()
             || insight_sharing_level.is_some()
             || policy_version.is_some()
-            || policy_signature.is_some();
+            || policy_signature.is_some()
+            || a2a_enabled.is_some()
+            || a2a_max_trust.is_some()
+            || a2a_max_wakes_per_hour.is_some()
+            || a2a_max_hops.is_some()
+            || a2a_max_turns.is_some();
 
         if has_policy_fields {
             records.push(OrgAutonomyPolicyRecord {
@@ -742,6 +782,11 @@ fn extract_autonomy_policies(
                 policy_key_id,
                 policy_signature,
                 synced_at,
+                a2a_enabled,
+                a2a_max_trust,
+                a2a_max_wakes_per_hour,
+                a2a_max_hops,
+                a2a_max_turns,
             });
         }
     }

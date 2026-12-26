@@ -433,6 +433,10 @@ crate::calls! {
     "workSetLifecycle" WorkSetLifecycle (crate::work::WorkSetLifecycleParams) -> crate::work::WorkSetLifecycleResult;
     "teammateAsking" TeammateAsking (crate::board::TeammateAskingParams) -> sikemux_view::task_list::ProjectTasks;
     "setTeammateAskTrust" SetTeammateAskTrust (crate::board::SetTeammateAskTrustParams) -> sikemux_view::teammates::TeamSharing;
+    "a2aThreads" A2AThreads (crate::peer_a2a::A2AThreadsParams) -> Vec<sikemux_view::peer_a2a::A2AThreadSummary>;
+    "a2aThreadControl" A2AThreadControl (crate::peer_a2a::A2AThreadControlParams) -> sikemux_view::peer_a2a::A2AThreadSummary;
+    "a2aTrustList" A2ATrustList (crate::peer_a2a::A2ATrustListParams) -> Vec<sikemux_view::peer_a2a::A2ATrustEntry>;
+    "setTeammateA2ATrust" SetTeammateA2ATrust (crate::peer_a2a::SetTeammateA2ATrustParams) -> sikemux_view::peer_a2a::A2ATrustEntry;
     "boardUpdate" BoardUpdate (crate::board::BoardUpdateParams) -> crate::board::ProjectBoard;
     "boardSettings" BoardSettings (crate::board::BoardSettingsParams) -> crate::board::ProjectBoard;
     "overruleDecision" OverruleDecision (crate::board::OverruleParams) -> crate::board::ProjectBoard;

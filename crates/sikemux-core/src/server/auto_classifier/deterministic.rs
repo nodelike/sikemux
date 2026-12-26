@@ -69,6 +69,24 @@ pub(crate) fn evaluate_deterministic(
         };
     }
 
+    // 3b. ExternalChatTaint hard-denies outbound egress, browser, and external surfaces.
+    if candidate.taint.external_chat
+        && (is_external_egress_or_mutation(candidate)
+            || matches!(
+                candidate.surface,
+                ActionSurface::Browser
+                    | ActionSurface::Mail
+                    | ActionSurface::Cloud
+                    | ActionSurface::Database
+                    | ActionSurface::Plugin
+            ))
+    {
+        return DeterministicOutcome::HardDeny {
+            category: "external_chat_taint",
+            reason: "Blocked by external A2A ChatTaint sandbox: outbound egress, browser, and external-surface actions are hard-blocked during external peer turns.".to_owned(),
+        };
+    }
+
     // 4. Hard-deny destructive, credential-theft, IMDS, Docker socket, and policy-tampering patterns.
     if let Some((category, reason)) = match_hard_deny_pattern(candidate) {
         return DeterministicOutcome::HardDeny { category, reason };
@@ -86,17 +104,39 @@ pub(crate) fn evaluate_deterministic(
         return DeterministicOutcome::AlwaysHuman { category, reason };
     }
 
-    // 7. Enforce org max_autonomous_shell_risk cap on shell/process commands.
-    let shell_cap = policy
+    // 7. Enforce org max_autonomous_shell_risk cap (and ExternalChatTaint ReadOnly + no-egress clamp).
+    let org_shell_cap = policy
         .map(OrgAutonomyPolicy::effective_shell_risk_cap)
         .unwrap_or(ShellRiskCap::Unrestricted);
+    let shell_cap = if candidate.taint.external_chat {
+        org_shell_cap.min(ShellRiskCap::ReadOnly)
+    } else {
+        org_shell_cap
+    };
     if matches!(
         candidate.surface,
         ActionSurface::Shell | ActionSurface::Process
     ) {
         if let Some(cmd) = candidate.command_text() {
+            if candidate.taint.external_chat
+                && crate::server::space::taint::is_shell_network_egress(cmd)
+            {
+                return DeterministicOutcome::HardDeny {
+                    category: "external_chat_taint_egress",
+                    reason: "Blocked by external A2A ChatTaint sandbox: outbound network egress via shell is hard-blocked during external peer turns.".to_owned(),
+                };
+            }
             let cmd_risk = classify_shell_command_risk(cmd);
             if cmd_risk > shell_cap {
+                if candidate.taint.external_chat {
+                    return DeterministicOutcome::HardDeny {
+                        category: "external_chat_taint_shell_cap",
+                        reason: format!(
+                            "Blocked by external A2A ChatTaint sandbox: command requires {} shell risk, exceeding read_only ceiling.",
+                            cmd_risk.as_str()
+                        ),
+                    };
+                }
                 if policy.is_some_and(|p| p.enforce_fail_closed) && shell_cap == ShellRiskCap::None
                 {
                     return DeterministicOutcome::HardDeny {
@@ -117,6 +157,11 @@ pub(crate) fn evaluate_deterministic(
                     ),
                 };
             }
+        } else if candidate.taint.external_chat {
+            return DeterministicOutcome::HardDeny {
+                category: "external_chat_taint_shell_cap",
+                reason: "Blocked by external A2A ChatTaint sandbox: shell/process action without an explicit read-only command is hard-blocked during external peer turns.".to_owned(),
+            };
         }
     }
 

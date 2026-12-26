@@ -16,10 +16,14 @@ use sikemux_accounts::peer::{
     MAX_DEAD_DROP_TTL_SECS,
 };
 use sikemux_calls::messages::{MessageKind, MessageOutcome};
+use sikemux_calls::peer_a2a::{A2AThreadControlParams, A2AThreadsParams};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
+use sikemux_view::peer_a2a::{
+    A2AThreadAction, A2AThreadState, A2AThreadSummary, A2ATrustLevel, A2ATrustPosture,
+};
 
-use crate::accounts::ServerId;
+use crate::accounts::{OrgRef, ServerId};
 use crate::server::account::a2a;
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::kept::Kept;
@@ -33,8 +37,9 @@ use crate::server::shares;
 use crate::server::space::taint::{ExternalChatTaint, ExternalTaintScope};
 use crate::server::spawn::Ending;
 use crate::server::swarm_safety;
-use crate::server::teammate_asks::{self, A2ATargetScope, A2ATrustState};
+use crate::server::teammate_asks;
 use crate::server::workspace_state::WorkspaceParts;
+use crate::server::yolo_policy;
 use crate::server::Core;
 use crate::sessions::asked::may_hold_secret;
 
@@ -56,15 +61,7 @@ pub(crate) const HARD_MAX_TURNS: u8 = 12;
 pub(crate) const SAME_ORG_WAKES_PER_HOUR: usize = 12;
 pub(crate) const MAX_CONCURRENT_EXTERNAL_TURNS: usize = 2;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum ThreadState {
-    #[default]
-    Active,
-    Paused,
-    Closed,
-    Escalated,
-}
+pub(crate) type ThreadState = A2AThreadState;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -256,13 +253,31 @@ impl PeerA2A {
         drained
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn check_and_record_hourly_wake(
         &self,
         scope_id: &str,
         member: &str,
         now_ms: u64,
     ) -> Result<(), u64> {
-        let limit = SAME_ORG_WAKES_PER_HOUR;
+        self.check_and_record_hourly_wake_with_limit(
+            scope_id,
+            member,
+            SAME_ORG_WAKES_PER_HOUR,
+            now_ms,
+        )
+    }
+
+    fn check_and_record_hourly_wake_with_limit(
+        &self,
+        scope_id: &str,
+        member: &str,
+        limit: usize,
+        now_ms: u64,
+    ) -> Result<(), u64> {
+        if limit == 0 {
+            return Err(HOUR_MS / 1000);
+        }
         let cutoff = now_ms.saturating_sub(HOUR_MS);
         let mut wakes = self.hourly_wakes.locked();
         let bucket = wakes
@@ -314,6 +329,70 @@ impl PeerA2A {
     fn take_pull_drain_armed(&self, agent_id: &str) -> bool {
         self.pull_drain_armed.locked().remove(agent_id)
     }
+}
+
+/// Returns true when two canonical or bare Cloud org identifiers denote the same org.
+pub(crate) fn orgs_match(_core: &Core, a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    match (OrgRef::parse(a), OrgRef::parse(b)) {
+        (Some(left), Some(right)) => {
+            left.server_id == right.server_id && left.org_id == right.org_id
+        }
+        _ => false,
+    }
+}
+
+fn normalize_folder_key(path: &str) -> &str {
+    path.trim_end_matches('/')
+}
+
+/// Authorizes a resolved local folder against `ticket_org`, share pause state, and Unified Org
+/// Project RBAC (rejecting read-only viewers, archived/revoked links, and mismatched orgs).
+fn authorize_bound_folder(
+    core: &Core,
+    ticket_org: &str,
+    folder: &str,
+    explicitly_bound: bool,
+) -> Result<String, String> {
+    if shares::paused(core, folder) {
+        return Err("sharing is paused for this project".into());
+    }
+    let normalized = normalize_folder_key(folder);
+    let known = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|project| normalize_folder_key(&project.path.to_string_lossy()) == normalized);
+    if let Some(link) = known
+        .as_ref()
+        .and_then(|project| project.org_project.as_ref())
+    {
+        if !orgs_match(core, &link.org_id, ticket_org) {
+            return Err("project belongs to a different organization".into());
+        }
+        if !link.is_active() {
+            return Err("this org project is archived or access was revoked".into());
+        }
+        if link.is_viewer() {
+            return Err("read-only project viewers cannot participate in A2A".into());
+        }
+        return Ok(folder.to_owned());
+    }
+    if explicitly_bound
+        || shares::shared_with(core, folder)
+            .as_deref()
+            .is_some_and(|shared| orgs_match(core, shared, ticket_org))
+    {
+        return Ok(folder.to_owned());
+    }
+    Err("project is not shared with this organization".into())
 }
 
 /// Normalizes an organization name or identifier into a clean lowercase slug for A2A handles.
@@ -403,7 +482,7 @@ pub(crate) fn prepare_outbound_thread(
 ) -> Result<OutboundThreadContext, String> {
     let max_hops_ceiling = HARD_MAX_HOPS;
     if let Some(taint) = core.space().taint().external_chat(caller_agent_id) {
-        if taint.org_id != scope_id || taint.peer_member != peer_member {
+        if !orgs_match(core, &taint.org_id, scope_id) || taint.peer_member != peer_member {
             return Err(
                 "ExternalChatTaint blocks forwarding to another peer or organization; you may only reply to the originating peer on the active thread."
                     .into(),
@@ -465,7 +544,7 @@ pub(crate) fn prepare_outbound_thread(
         .unwrap_or_else(|| format!("a2a-{}", uuid::Uuid::now_v7()));
     let stored = core.peer().a2a.stored.locked();
     if let Some(thread) = stored.threads.get(&thread_id) {
-        if thread.scope_id != scope_id || thread.peer_member != peer_member {
+        if !orgs_match(core, &thread.scope_id, scope_id) || thread.peer_member != peer_member {
             return Err("thread belongs to a different peer or scope".into());
         }
         if thread.state != ThreadState::Active {
@@ -597,16 +676,24 @@ pub(crate) async fn drain_next_pull_message(
         let Some(item) = core.peer().a2a.pop_pull_message_for(&target.project) else {
             return Ok(false);
         };
-        // Re-check trust status before delivering a queued pull-only message.
+        // Re-check org policy, trust status, and project RBAC before delivering a queued pull-only message.
+        if yolo_policy::resolve_for_org(core, &item.org_id)
+            .is_some_and(|policy| !policy.effective_a2a_enabled())
+        {
+            continue;
+        }
         let allowed = matches!(
             core.harness()
                 .mailbox
                 .asks
                 .teammates
                 .a2a_trust(&item.scope_id, &item.peer_member),
-            A2ATrustState::Allowed { .. }
+            A2ATrustPosture::Allowed { .. }
         );
         if !allowed {
+            continue;
+        }
+        if authorize_bound_folder(core, &item.org_id, &item.bound_folder, true).is_err() {
             continue;
         }
         if !core
@@ -847,58 +934,48 @@ fn resolve_bound_folder(
     match binding {
         ProjectBinding::RepoHash(hash) => {
             if let Some(folder) = core.peer().a2a.bound_project_uid(scope_id, hash) {
-                if !shares::paused(core, &folder) {
-                    return Ok(folder);
-                }
-                return Err("sharing is paused for this project".into());
+                return authorize_bound_folder(core, &ticket.to_org, &folder, true);
             }
             if let Some((folder, _)) = peer::shared_folder(core, &ticket.to_org, hash) {
-                if shares::paused(core, &folder) {
-                    return Err("sharing is paused for this project".into());
-                }
-                return Ok(folder);
+                return authorize_bound_folder(core, &ticket.to_org, &folder, true);
             }
             for known in core.workspaces().projects() {
                 if core.hosts().copies.home_of(core, &known).is_some() {
                     continue;
                 }
-                let folder = known.path.to_string_lossy().into_owned();
-                if shares::shared_with(core, &folder).as_deref() != Some(ticket.to_org.as_str()) {
+                if shares::match_share_key(core, &known.path, hash).is_none() {
                     continue;
                 }
-                if shares::match_share_key(core, &known.path, hash).is_some() {
-                    if shares::paused(core, &folder) {
-                        return Err("sharing is paused for this project".into());
-                    }
-                    return Ok(folder);
+                let folder = known.path.to_string_lossy().into_owned();
+                if known.org_project.is_some()
+                    || shares::shared_with(core, &folder)
+                        .as_deref()
+                        .is_some_and(|shared| orgs_match(core, shared, &ticket.to_org))
+                {
+                    return authorize_bound_folder(core, &ticket.to_org, &folder, false);
                 }
             }
             Err("no local project is bound to this repository hash".into())
         }
         ProjectBinding::ProjectUid(uid) => {
             if let Some(folder) = core.peer().a2a.bound_project_uid(scope_id, uid) {
-                if shares::paused(core, &folder) {
-                    return Err("sharing is paused for this project".into());
-                }
-                return Ok(folder);
+                return authorize_bound_folder(core, &ticket.to_org, &folder, true);
             }
             for known in core.workspaces().projects() {
                 if core.hosts().copies.home_of(core, &known).is_some() {
                     continue;
                 }
-                let matches_uid =
+                let matches_org_project = known
+                    .org_project
+                    .as_ref()
+                    .is_some_and(|link| link.org_project_id == *uid);
+                let matches_local =
                     known.id == *uid || known.identity.as_deref() == Some(uid.as_str());
-                if !matches_uid {
+                if !matches_org_project && !matches_local {
                     continue;
                 }
                 let folder = known.path.to_string_lossy().into_owned();
-                if shares::shared_with(core, &folder).as_deref() != Some(ticket.to_org.as_str()) {
-                    continue;
-                }
-                if shares::paused(core, &folder) {
-                    return Err("sharing is paused for this project".into());
-                }
-                return Ok(folder);
+                return authorize_bound_folder(core, &ticket.to_org, &folder, false);
             }
             Err("no local project is bound to this project UID".into())
         }
@@ -909,13 +986,13 @@ fn find_target_agent(
     core: &Core,
     bound_folder: &str,
     requested_target: Option<&str>,
-    targets_policy: A2ATargetScope,
+    level: A2ATrustLevel,
 ) -> Result<Listed, (AgentDeliveryStatus, String)> {
     let requested = requested_target
         .map(str::trim)
         .map(|name| name.trim_start_matches('@'))
         .filter(|name| !name.is_empty());
-    if targets_policy == A2ATargetScope::ChiefOnly
+    if level != A2ATrustLevel::DirectWorker
         && requested.is_some_and(|name| !name.eq_ignore_ascii_case("chief"))
     {
         return Err((
@@ -985,6 +1062,19 @@ pub(crate) async fn handle_agent_message(
         };
         return ack(id, message_id, status, Some(reason), None);
     }
+    let org_policy = yolo_policy::resolve_for_org(core, &ticket.to_org);
+    if org_policy
+        .as_ref()
+        .is_some_and(|policy| !policy.effective_a2a_enabled())
+    {
+        return ack(
+            id,
+            message_id,
+            AgentDeliveryStatus::Rejected,
+            Some("organization policy disables agent-to-agent coordination for this org".into()),
+            None,
+        );
+    }
     if msg.from_org != ticket.from_org || msg.from_member != ticket.member {
         return ack(
             id,
@@ -1047,9 +1137,14 @@ pub(crate) async fn handle_agent_message(
         &msg.body,
         now,
     );
-    let (targets_policy, pull_only) = match trust {
-        A2ATrustState::Allowed { targets, pull_only } => (targets, pull_only),
-        A2ATrustState::Revoked => {
+    let effective_level = match trust {
+        A2ATrustPosture::Allowed { level } => match org_policy.as_ref() {
+            Some(policy) => level.min(teammate_asks::ceiling_to_level(
+                policy.effective_a2a_max_trust(),
+            )),
+            None => level,
+        },
+        A2ATrustPosture::Revoked => {
             return ack(
                 id,
                 message_id,
@@ -1058,7 +1153,7 @@ pub(crate) async fn handle_agent_message(
                 None,
             );
         }
-        A2ATrustState::Paused => {
+        A2ATrustPosture::Paused => {
             return ack(
                 id,
                 message_id,
@@ -1067,7 +1162,7 @@ pub(crate) async fn handle_agent_message(
                 None,
             );
         }
-        A2ATrustState::Pending => {
+        A2ATrustPosture::Pending => {
             let org_label = msg
                 .from_org_slug
                 .as_deref()
@@ -1093,15 +1188,15 @@ pub(crate) async fn handle_agent_message(
             );
         }
     };
+    let pull_only = effective_level == A2ATrustLevel::PullOnly;
 
     // Enforce target scope before consuming hop/turn/wake budget.
     let target_agent = if pull_only {
-        if targets_policy == A2ATargetScope::ChiefOnly
-            && msg
-                .to_agent
-                .as_deref()
-                .map(|n| n.trim().trim_start_matches('@'))
-                .is_some_and(|n| !n.is_empty() && !n.eq_ignore_ascii_case("chief"))
+        if msg
+            .to_agent
+            .as_deref()
+            .map(|n| n.trim().trim_start_matches('@'))
+            .is_some_and(|n| !n.is_empty() && !n.eq_ignore_ascii_case("chief"))
         {
             return ack(
                 id,
@@ -1113,7 +1208,12 @@ pub(crate) async fn handle_agent_message(
         }
         None
     } else {
-        match find_target_agent(core, &bound_folder, msg.to_agent.as_deref(), targets_policy) {
+        match find_target_agent(
+            core,
+            &bound_folder,
+            msg.to_agent.as_deref(),
+            effective_level,
+        ) {
             Ok(agent) => Some(agent),
             Err((status, reason)) => {
                 return ack(id, message_id, status, Some(reason), Some(30));
@@ -1121,15 +1221,21 @@ pub(crate) async fn handle_agent_message(
         }
     };
 
-    // Independent receiver-side hop, turn, dedup, thread-state, and loop enforcement.
-    let effective_max_hops = msg
+    // Independent receiver-side hop, turn, dedup, thread-state, and loop enforcement (clamped by org policy).
+    let raw_max_hops = msg
         .max_hops
         .unwrap_or(DEFAULT_MAX_HOPS)
         .clamp(1, HARD_MAX_HOPS);
-    let effective_max_turns = msg
+    let raw_max_turns = msg
         .max_turns
         .unwrap_or(DEFAULT_MAX_TURNS)
         .clamp(1, HARD_MAX_TURNS);
+    let effective_max_hops = org_policy
+        .as_ref()
+        .map_or(raw_max_hops, |p| p.effective_a2a_max_hops(raw_max_hops));
+    let effective_max_turns = org_policy
+        .as_ref()
+        .map_or(raw_max_turns, |p| p.effective_a2a_max_turns(raw_max_turns));
     let claimed_hop = msg.hop.max(1);
     if claimed_hop > effective_max_hops {
         return ack(
@@ -1174,12 +1280,15 @@ pub(crate) async fn handle_agent_message(
                 None,
             );
         }
+        // Apply org policy ceilings immediately even on existing threads.
+        let active_max_hops = thread.max_hops.min(effective_max_hops);
+        let active_max_turns = thread.max_turns.min(effective_max_turns);
         if thread
             .seen_message_ids
             .iter()
             .any(|seen| seen == &message_id)
         {
-            (thread.turns_seen, thread.max_turns, thread.max_hops, true)
+            (thread.turns_seen, active_max_turns, active_max_hops, true)
         } else {
             if thread.state != ThreadState::Active {
                 return ack(
@@ -1190,22 +1299,21 @@ pub(crate) async fn handle_agent_message(
                     None,
                 );
             }
-            if claimed_hop > thread.max_hops {
+            if claimed_hop > active_max_hops {
                 return ack(
                     id,
                     message_id,
                     AgentDeliveryStatus::CapReached,
                     Some(format!(
-                        "thread hop limit reached ({claimed_hop} > {})",
-                        thread.max_hops
+                        "thread hop limit reached ({claimed_hop} > {active_max_hops})"
                     )),
                     None,
                 );
             }
             // Receiver tracks turns independently so spoofed low remote `turn` never bypasses cap.
             let next_turn = thread.turns_seen.saturating_add(1).max(msg.turn);
-            if thread.turns_seen >= thread.max_turns || next_turn > thread.max_turns {
-                let (turns_seen, max_turns) = (thread.turns_seen, thread.max_turns);
+            if thread.turns_seen >= active_max_turns || next_turn > active_max_turns {
+                let turns_seen = thread.turns_seen;
                 thread.state = ThreadState::Escalated;
                 thread.updated_at = now;
                 core.peer().a2a.file.save_soon(&*stored);
@@ -1214,7 +1322,7 @@ pub(crate) async fn handle_agent_message(
                     message_id,
                     AgentDeliveryStatus::CapReached,
                     Some(format!(
-                        "thread turn limit reached ({turns_seen}/{max_turns}); escalated to human"
+                        "thread turn limit reached ({turns_seen}/{active_max_turns}); escalated to human"
                     )),
                     None,
                 );
@@ -1244,7 +1352,7 @@ pub(crate) async fn handle_agent_message(
                     None,
                 );
             }
-            (next_turn, thread.max_turns, thread.max_hops, false)
+            (next_turn, active_max_turns, active_max_hops, false)
         }
     };
 
@@ -1341,11 +1449,15 @@ pub(crate) async fn handle_agent_message(
         );
     }
 
-    if let Err(retry_after) =
-        core.peer()
-            .a2a
-            .check_and_record_hourly_wake(&scope_id, &ticket.member, now)
-    {
+    let hourly_wake_limit = org_policy.as_ref().map_or(SAME_ORG_WAKES_PER_HOUR, |p| {
+        p.effective_a2a_max_wakes_per_hour(SAME_ORG_WAKES_PER_HOUR)
+    });
+    if let Err(retry_after) = core.peer().a2a.check_and_record_hourly_wake_with_limit(
+        &scope_id,
+        &ticket.member,
+        hourly_wake_limit,
+        now,
+    ) {
         return ack(
             id,
             message_id,
@@ -1490,6 +1602,108 @@ pub(crate) fn handle_agent_thread_control(
         ok: true,
         reason: None,
     }
+}
+
+fn summarize_thread(record: &PeerThreadRecord, queued_pull_count: usize) -> A2AThreadSummary {
+    A2AThreadSummary {
+        thread_id: record.thread_id.clone(),
+        org_id: record.org_id.clone(),
+        peer_member: record.peer_member.clone(),
+        project_scope: record.project_scope.clone(),
+        bound_folder: record.bound_folder.clone(),
+        turns_seen: record.turns_seen,
+        last_hop: record.last_hop,
+        max_turns: record.max_turns,
+        max_hops: record.max_hops,
+        state: record.state,
+        queued_pull_count,
+        updated_at: record.updated_at,
+    }
+}
+
+/// Lists tracked same-org A2A threads, optionally filtered by local project path or org ID.
+pub(crate) fn list_threads(core: &Core, params: A2AThreadsParams) -> Vec<A2AThreadSummary> {
+    let project_filter = params
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_folder_key);
+    let org_filter = params
+        .org_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let stored = core.peer().a2a.stored.locked();
+    let mut queued_by_thread: HashMap<&str, usize> = HashMap::new();
+    for item in &stored.pull_queue {
+        *queued_by_thread.entry(item.thread_id.as_str()).or_default() += 1;
+    }
+    let mut out: Vec<A2AThreadSummary> = stored
+        .threads
+        .values()
+        .filter(|thread| params.include_closed || thread.state != A2AThreadState::Closed)
+        .filter(|thread| {
+            project_filter.is_none_or(|wanted| normalize_folder_key(&thread.bound_folder) == wanted)
+        })
+        .filter(|thread| {
+            org_filter.is_none_or(|wanted| {
+                orgs_match(core, &thread.org_id, wanted)
+                    || orgs_match(core, &thread.scope_id, wanted)
+            })
+        })
+        .map(|thread| {
+            let queued = queued_by_thread
+                .get(thread.thread_id.as_str())
+                .copied()
+                .unwrap_or(0);
+            summarize_thread(thread, queued)
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.thread_id.cmp(&b.thread_id))
+    });
+    out
+}
+
+/// Applies a local person/UI lifecycle control action (`pause`/`resume`/`close`/`escalate`) to a
+/// tracked same-org A2A thread.
+pub(crate) fn control_thread(
+    core: &Core,
+    params: A2AThreadControlParams,
+) -> Result<A2AThreadSummary, String> {
+    let thread_id = params.thread_id.trim();
+    if thread_id.is_empty() {
+        return Err("threadId is required".into());
+    }
+    let summary = {
+        let mut stored = core.peer().a2a.stored.locked();
+        let queued = stored
+            .pull_queue
+            .iter()
+            .filter(|item| item.thread_id == thread_id)
+            .count();
+        let Some(thread) = stored.threads.get_mut(thread_id) else {
+            return Err(format!("unknown A2A thread `{thread_id}`"));
+        };
+        thread.state = match params.action {
+            A2AThreadAction::Pause => A2AThreadState::Paused,
+            A2AThreadAction::Resume => A2AThreadState::Active,
+            A2AThreadAction::Close => A2AThreadState::Closed,
+            A2AThreadAction::Escalate => A2AThreadState::Escalated,
+        };
+        thread.updated_at = epoch_ms();
+        if thread.state != A2AThreadState::Active {
+            core.peer().a2a.release_external_turn(thread_id);
+        }
+        let summary = summarize_thread(thread, queued);
+        core.peer().a2a.file.save_soon(&*stored);
+        summary
+    };
+    core.changed(What::View);
+    Ok(summary)
 }
 
 /// Unseals an offline E2EE 72h dead-drop envelope fetched from `sikemux-ee`, verifies its
@@ -1944,9 +2158,8 @@ mod tests {
             "member-vikas",
             Some(&org_id),
             Some("Vikas"),
-            A2ATrustState::Allowed {
-                targets: A2ATargetScope::ChiefOnly,
-                pull_only: true,
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::PullOnly,
             },
             epoch_ms(),
         );
@@ -2024,9 +2237,8 @@ mod tests {
             "member-vikas",
             Some(&org_id),
             Some("Vikas"),
-            A2ATrustState::Allowed {
-                targets: A2ATargetScope::ChiefOnly,
-                pull_only: true,
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::PullOnly,
             },
             epoch_ms(),
         );
@@ -2285,9 +2497,8 @@ mod tests {
             "member-vikas",
             Some(&org_id),
             Some("Vikas"),
-            A2ATrustState::Allowed {
-                targets: A2ATargetScope::ChiefOnly,
-                pull_only: true,
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::PullOnly,
             },
             epoch_ms(),
         );

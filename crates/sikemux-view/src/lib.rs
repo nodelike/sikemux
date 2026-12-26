@@ -25,6 +25,7 @@ pub mod notch;
 pub mod now;
 pub mod org_catalog;
 pub mod owners;
+pub mod peer_a2a;
 pub mod pins;
 pub mod playbook;
 pub mod plugins;

@@ -436,6 +436,36 @@ impl TaintRegistry {
             ));
         }
 
+        if matches!(method, "process.start" | "process.restart")
+            || method.starts_with("shell.")
+            || method.starts_with("terminal.")
+        {
+            let cmd = params
+                .get("command")
+                .or_else(|| params.get("cmd"))
+                .or_else(|| params.get("commandLine"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if cmd.is_empty() {
+                return Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: `{method}` requires an explicit read-only command."
+                ));
+            }
+            if is_shell_network_egress(cmd) {
+                return Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: `{method}` outbound network egress is hard-blocked during external peer turns."
+                ));
+            }
+            let risk = sikemux_drivers::policy::classify_shell_command_risk(cmd);
+            if risk > sikemux_drivers::policy::ShellRiskCap::ReadOnly {
+                return Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: `{method}` shell risk is clamped to read_only (command requires {}).",
+                    risk.as_str()
+                ));
+            }
+        }
+
         if method == "git.commit" {
             let push = params.get("push").and_then(serde_json::Value::as_bool) == Some(true);
             let land = params.get("land").and_then(serde_json::Value::as_bool) == Some(true);
@@ -592,10 +622,15 @@ impl TaintRegistry {
     }
 
     pub(crate) fn check_navigate(&self, agent_id: &str, url: &str) -> Result<(), String> {
+        let state = self.state(agent_id);
+        if state.external_chat.is_some() {
+            return Err(format!(
+                "Blocked by external A2A ChatTaint sandbox: outbound navigation to `{url}` is hard-blocked during external peer turns."
+            ));
+        }
         let Some(origin) = external_origin(url) else {
             return Ok(());
         };
-        let state = self.state(agent_id);
         if !state.is_lethal_trifecta() {
             return Ok(());
         }
@@ -611,6 +646,11 @@ impl TaintRegistry {
 
     pub(crate) fn check_egress(&self, agent_id: &str, target: &str) -> Result<(), String> {
         let state = self.state(agent_id);
+        if state.external_chat.is_some() {
+            return Err(format!(
+                "Blocked by external A2A ChatTaint sandbox: outbound network egress to {target} is hard-blocked during external peer turns."
+            ));
+        }
         if state.is_lethal_trifecta() {
             return Err(format!(
                 "Blocked by Lethal-Trifecta egress taint: session read private data ({}) and untrusted input ({}). Unapproved egress to {target} requires explicit LocalPerson approval via ask.",
@@ -655,6 +695,100 @@ impl TaintRegistry {
 // Pure lowercase letters (no digits, uppercase, or `_`) so it never trips `may_hold_secret`
 // even when substituted next to a secret-named key.
 const SAFE_TOKEN_PLACEHOLDER: &str = "sikemuxpage";
+
+/// Detects shell commands that attempt outbound network egress (HTTP clients, sockets,
+/// remote git/SSH/cloud CLIs, or URL literals) so `ExternalChatTaint` can hard-block them
+/// before execution.
+pub(crate) fn is_shell_network_egress(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    for needle in [
+        "http://",
+        "https://",
+        "ws://",
+        "wss://",
+        "ftp://",
+        "ssh://",
+        "sftp://",
+        "urllib",
+        "requests.",
+        "fetch(",
+        "http.get",
+        "socket.",
+        "/dev/tcp/",
+        "/dev/udp/",
+    ] {
+        if lower.contains(needle) {
+            return true;
+        }
+    }
+
+    let segments = lower.split(['|', ';', '&', '\n', '(', ')', '`']);
+    for segment in segments {
+        let tokens: Vec<&str> = segment
+            .split_whitespace()
+            .filter(|tok| !tok.contains('=') || tok.starts_with('-'))
+            .collect();
+        let Some(&raw_bin) = tokens.first() else {
+            continue;
+        };
+        let bin = raw_bin.rsplit('/').next().unwrap_or(raw_bin);
+        if matches!(
+            bin,
+            "curl"
+                | "wget"
+                | "nc"
+                | "netcat"
+                | "ncat"
+                | "socat"
+                | "ssh"
+                | "scp"
+                | "sftp"
+                | "rsync"
+                | "ftp"
+                | "telnet"
+                | "dig"
+                | "nslookup"
+                | "host"
+                | "ping"
+                | "ping6"
+                | "traceroute"
+                | "whois"
+                | "gh"
+                | "aws"
+                | "gcloud"
+                | "az"
+                | "kubectl"
+                | "helm"
+                | "flyctl"
+                | "vercel"
+                | "wrangler"
+        ) {
+            return true;
+        }
+        if bin == "git" {
+            let sub = tokens.iter().skip(1).find(|tok| !tok.starts_with('-'));
+            if matches!(
+                sub.copied(),
+                Some("push" | "fetch" | "pull" | "clone" | "ls-remote" | "submodule")
+            ) {
+                return true;
+            }
+        }
+        if matches!(
+            bin,
+            "npm" | "pnpm" | "yarn" | "cargo" | "pip" | "pip3" | "brew"
+        ) {
+            let sub = tokens.iter().skip(1).find(|tok| !tok.starts_with('-'));
+            if matches!(
+                sub.copied(),
+                Some("publish" | "install" | "add" | "update" | "upgrade" | "login")
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 fn normalize_folder(path: &str) -> &str {
     let trimmed = path.trim();

@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use sikemux_drivers::policy::{
-    self, ActionScope, AutoModePolicy, EgressMode, InsightSharingLevel, OrgAutonomyPolicy,
-    PolicyIntegrityFailure, ShellRiskCap, YoloDecision, YoloMode,
+    self, A2ATrustCeiling, ActionScope, AutoModePolicy, EgressMode, InsightSharingLevel,
+    OrgAutonomyPolicy, PolicyIntegrityFailure, ShellRiskCap, YoloDecision, YoloMode,
 };
 use sikemux_wire::protocol::PermissionMode;
 
@@ -119,13 +119,13 @@ fn org_display_name(core: &Core, org_id: &str) -> Option<String> {
         .map(|org| org.name)
 }
 
-/// Resolves the active org autonomy policy for `cwd`, or `None` for solo/personal projects.
-pub(crate) fn resolve_for_cwd(core: &Core, cwd: &Path) -> Option<OrgAutonomyPolicy> {
+/// Resolves the active org autonomy policy for `org_id` directly (used by org-scoped A2A
+/// gates as well as `resolve_for_cwd`).
+pub(crate) fn resolve_for_org(core: &Core, org_id: &str) -> Option<OrgAutonomyPolicy> {
     if let Some(override_policy) = env_policy_override() {
         return Some(override_policy);
     }
-    let org_id = resolve_org_id_for_cwd(core, cwd)?;
-    let (record, reachable, verification) = account::autonomy_policy_verified(core, &org_id);
+    let (record, reachable, verification) = account::autonomy_policy_verified(core, org_id);
     let integrity_failure = match verification {
         PolicyVerification::Valid | PolicyVerification::UnsignedAllowed => None,
         PolicyVerification::Tampered { reason } => {
@@ -142,10 +142,13 @@ pub(crate) fn resolve_for_cwd(core: &Core, cwd: &Path) -> Option<OrgAutonomyPoli
             return Some(OrgAutonomyPolicy {
                 yolo_mode: YoloMode::Disabled,
                 enforce_fail_closed: true,
-                org_name: org_display_name(core, &org_id),
+                org_name: org_display_name(core, org_id),
                 policy_reachable: reachable,
                 max_autonomous_shell_risk: Some(ShellRiskCap::ReadOnly),
+                insight_sharing_level: Some(InsightSharingLevel::Off),
                 integrity_failure,
+                a2a_enabled: false,
+                a2a_max_trust: Some(A2ATrustCeiling::PullOnly),
                 ..OrgAutonomyPolicy::default()
             });
         }
@@ -181,83 +184,13 @@ pub(crate) fn resolve_for_cwd(core: &Core, cwd: &Path) -> Option<OrgAutonomyPoli
         .insight_sharing_level
         .as_deref()
         .map(|raw| InsightSharingLevel::parse(raw).unwrap_or(InsightSharingLevel::Off));
-
-    Some(OrgAutonomyPolicy {
-        yolo_mode,
-        enforce_fail_closed: record.enforce_fail_closed,
-        org_name: Some(record.org_name),
-        policy_reachable: reachable,
-        max_autonomous_shell_risk,
-        allowed_cli_providers: record.allowed_cli_providers,
-        auto_mode_policy,
-        egress_mode,
-        allowed_egress_domains: record.allowed_egress_domains,
-        insight_sharing_level,
-        policy_version: record.policy_version,
-        integrity_failure,
-    })
-}
-
-fn resolve_for_org(core: &Core, org_id: &str) -> Option<OrgAutonomyPolicy> {
-    let (record, reachable, verification) = account::autonomy_policy_verified(core, org_id);
-    let integrity_failure = match verification {
-        PolicyVerification::Valid | PolicyVerification::UnsignedAllowed => None,
-        PolicyVerification::Tampered { reason } => {
-            Some(PolicyIntegrityFailure::Tampered { reason })
-        }
-        PolicyVerification::Stale { reason } => Some(PolicyIntegrityFailure::Stale { reason }),
-    };
-
-    let Some(record) = record else {
-        if !reachable || integrity_failure.is_some() {
-            return Some(OrgAutonomyPolicy {
-                yolo_mode: YoloMode::Disabled,
-                enforce_fail_closed: true,
-                org_name: org_display_name(core, org_id),
-                policy_reachable: reachable,
-                max_autonomous_shell_risk: Some(ShellRiskCap::ReadOnly),
-                insight_sharing_level: Some(InsightSharingLevel::Off),
-                integrity_failure,
-                ..OrgAutonomyPolicy::default()
-            });
-        }
-        return Some(OrgAutonomyPolicy {
-            org_name: org_display_name(core, org_id),
-            policy_reachable: reachable,
-            insight_sharing_level: Some(InsightSharingLevel::LocalOnly),
-            ..OrgAutonomyPolicy::default()
-        });
-    };
-
-    let yolo_mode = match record.yolo_mode.as_deref() {
-        Some(raw) => YoloMode::parse(raw).unwrap_or(if record.enforce_fail_closed {
-            YoloMode::Disabled
-        } else {
-            YoloMode::Allowed
-        }),
-        None => YoloMode::Allowed,
-    };
-    let max_autonomous_shell_risk = record.max_autonomous_shell_risk.as_deref().and_then(|raw| {
-        ShellRiskCap::parse(raw).or(if record.enforce_fail_closed {
-            Some(ShellRiskCap::ReadOnly)
+    let a2a_max_trust = record.a2a_max_trust.as_deref().and_then(|raw| {
+        A2ATrustCeiling::parse(raw).or(if record.enforce_fail_closed {
+            Some(A2ATrustCeiling::PullOnly)
         } else {
             None
         })
     });
-    let auto_mode_policy = record
-        .auto_mode_policy
-        .as_deref()
-        .and_then(AutoModePolicy::parse)
-        .unwrap_or_default();
-    let egress_mode = record
-        .egress_mode
-        .as_deref()
-        .and_then(EgressMode::parse)
-        .unwrap_or_default();
-    let insight_sharing_level = record
-        .insight_sharing_level
-        .as_deref()
-        .map(|raw| InsightSharingLevel::parse(raw).unwrap_or(InsightSharingLevel::Off));
 
     Some(OrgAutonomyPolicy {
         yolo_mode,
@@ -272,6 +205,11 @@ fn resolve_for_org(core: &Core, org_id: &str) -> Option<OrgAutonomyPolicy> {
         insight_sharing_level,
         policy_version: record.policy_version,
         integrity_failure,
+        a2a_enabled: record.a2a_enabled.unwrap_or(true),
+        a2a_max_trust,
+        a2a_max_wakes_per_hour: record.a2a_max_wakes_per_hour,
+        a2a_max_hops: record.a2a_max_hops,
+        a2a_max_turns: record.a2a_max_turns,
     })
 }
 
@@ -302,9 +240,23 @@ pub(crate) fn host_org_insight_sharing(core: &Core) -> Option<InsightSharingLeve
     }
     let mut strictest = InsightSharingLevel::DesignPartnerCards;
     for org_id in org_ids {
-        let level = resolve_for_org(core, &org_id)
-            .map(|policy| policy.effective_insight_sharing())
-            .unwrap_or(InsightSharingLevel::Off);
+        let level = match resolve_for_org(core, &org_id) {
+            Some(policy) => policy.effective_insight_sharing(),
+            None => {
+                let (_, reachable, verification) =
+                    account::autonomy_policy_verified(core, &org_id);
+                if reachable
+                    && matches!(
+                        verification,
+                        PolicyVerification::Valid | PolicyVerification::UnsignedAllowed
+                    )
+                {
+                    InsightSharingLevel::LocalOnly
+                } else {
+                    InsightSharingLevel::Off
+                }
+            }
+        };
         strictest = strictest.min(level);
     }
     Some(strictest)
@@ -313,6 +265,15 @@ pub(crate) fn host_org_insight_sharing(core: &Core) -> Option<InsightSharingLeve
 /// Effective local+outbound `InsightSharingLevel` for this core instance.
 pub(crate) fn effective_insight_sharing(core: &Core) -> InsightSharingLevel {
     host_org_insight_sharing(core).unwrap_or(InsightSharingLevel::LocalOnly)
+}
+
+/// Resolves the active org autonomy policy for `cwd`, or `None` for solo/personal projects.
+pub(crate) fn resolve_for_cwd(core: &Core, cwd: &Path) -> Option<OrgAutonomyPolicy> {
+    if let Some(override_policy) = env_policy_override() {
+        return Some(override_policy);
+    }
+    let org_id = resolve_org_id_for_cwd(core, cwd)?;
+    resolve_for_org(core, &org_id)
 }
 
 fn agent_cwd(core: &Core, agent_id: &str) -> Option<PathBuf> {
@@ -411,6 +372,24 @@ pub(crate) fn check_shell_command_for_agent(
     cwd: &Path,
     command: &str,
 ) -> YoloDecision {
+    if let Some(id) = agent_id {
+        if core.space().taint().external_chat(id).is_some() {
+            if crate::server::space::taint::is_shell_network_egress(command) {
+                return YoloDecision::Denied {
+                    reason: "Blocked by external A2A ChatTaint sandbox: outbound network egress via shell is hard-blocked during external peer turns.".into(),
+                };
+            }
+            let risk = policy::classify_shell_command_risk(command);
+            if risk > ShellRiskCap::ReadOnly {
+                return YoloDecision::Denied {
+                    reason: format!(
+                        "Blocked by external A2A ChatTaint sandbox: shell risk is clamped to read_only during external peer turns (command requires {}).",
+                        risk.as_str()
+                    ),
+                };
+            }
+        }
+    }
     let active =
         resolve_for_cwd(core, cwd).or_else(|| agent_id.and_then(|id| resolve_for_agent(core, id)));
     policy::evaluate_shell_command(active.as_ref(), command)
