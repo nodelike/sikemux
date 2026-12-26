@@ -964,13 +964,13 @@ mod tests {
         updates
             .send(Update::Chat(
                 "a1".into(),
-                ChatNews::Attached(ChatAttachment::Live {
+                ChatNews::Attached(crate::core::ChatAttached::from_wire(ChatAttachment::Live {
                     view: chat_view,
                     mark: ChatMark {
                         feed: "f1".into(),
                         seq: 1,
                     },
-                }),
+                })),
             ))
             .expect("send chat");
         settle(window);

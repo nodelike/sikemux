@@ -1,11 +1,10 @@
 use gpui_kit::{App, Context, Entity, Focusable};
 use sikemux_view::chat::ChatPart;
-use sikemux_wire::protocol::ChatAttachment;
 
 use super::{files, Chat, CHAT_RESTS_AFTER, MOST_ARRIVING};
 use crate::agents::rows::AgentRow;
 use crate::calls::reply::About;
-use crate::core::{Ask, ChatAsk, ChatNews, Target};
+use crate::core::{Ask, ChatAsk, ChatAttached, ChatNews, Target};
 use crate::tabs::chats;
 use crate::workbench::Workbench;
 
@@ -126,8 +125,7 @@ impl Workbench {
     }
 
     pub(crate) fn sync_chat_views(&self, cx: &mut Context<Self>) {
-        let ids: Vec<String> = self.chats.open.keys().cloned().collect();
-        for id in ids {
+        for id in self.ids_on_stage() {
             self.sync_chat_view(&id, cx);
         }
     }
@@ -146,6 +144,7 @@ impl Workbench {
             place,
             ..
         } = agent;
+        self.chats.touch(&agent);
         let tab_place = self.place();
         if let Some(chat) = self.chats.open.get_mut(&agent) {
             chat.tab_place = tab_place;
@@ -192,6 +191,7 @@ impl Workbench {
         agent_id: &str,
         cx: &mut Context<Self>,
     ) {
+        self.chats.touch(agent_id);
         if let Some(chat) = self.chats.open.get_mut(agent_id) {
             if std::mem::take(&mut chat.resting) {
                 let since = chat.resume_mark();
@@ -234,7 +234,7 @@ impl Workbench {
 
     pub(crate) fn chat_arrives(&mut self, agent: String, news: ChatNews) {
         match (&mut self.chats.arriving, news) {
-            (arriving, news @ ChatNews::Arrived(ChatAttachment::Live { .. })) => {
+            (arriving, news @ ChatNews::Arrived(ChatAttached::Live { .. })) => {
                 *arriving = Some((agent, vec![news]));
             }
             (Some((new, said)), news @ ChatNews::Changes { .. }) if *new == agent => {
@@ -257,11 +257,10 @@ impl Workbench {
 
     pub(crate) fn rest_chats_later(&mut self, cx: &mut Context<Self>) {
         let shown = self.ids_on_stage();
-        let anyone = self
-            .chats
-            .open
-            .iter()
-            .any(|(agent, chat)| !chat.resting && !shown.contains(agent));
+        let warm = self.chats.warm_set();
+        let anyone = self.chats.open.iter().any(|(agent, chat)| {
+            !chat.resting && !shown.contains(agent) && !warm.contains(agent.as_str())
+        });
         if !anyone {
             self.chats.resting = None;
             return;
@@ -287,6 +286,7 @@ impl Workbench {
     pub(crate) fn rest_chats(&mut self, cx: &App) {
         self.chats.resting = None;
         let shown = self.ids_on_stage();
+        let warm = self.chats.warm_set();
         let call_agent = self
             .live_call
             .read(cx)
@@ -298,6 +298,7 @@ impl Workbench {
             .iter_mut()
             .filter(|(agent, chat)| {
                 !shown.contains(agent)
+                    && !warm.contains(agent.as_str())
                     && Some(*agent) != call_agent.as_ref()
                     && !chat.resting
                     && chat.can_rest()
@@ -332,6 +333,7 @@ impl Workbench {
             .collect();
         let closed = !gone.is_empty();
         for agent in gone {
+            self.chats.forget(&agent);
             let removed = self.chats.open.remove(&agent);
             if let Some(composing) = removed.as_ref().and_then(|chat| chat.composer.as_ref()) {
                 self.release_keys(composing.draft.read(cx).focus_handle(cx), cx);

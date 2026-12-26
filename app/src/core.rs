@@ -12,8 +12,8 @@ pub use sikemux_hostkit::login_item::IDENTIFIER;
 pub use target::{typed_call, CallError, Method, Part, Streaming, Target};
 pub(crate) use types::paths_affect_folder;
 pub use types::{
-    Ask, Asks, ChatAsk, ChatNews, Detection, Link, NewChat, RemoteAsk, RestartPhase, Screenful,
-    Seat, TerminalAsk, Update, Watch,
+    Ask, Asks, ChatAsk, ChatAttached, ChatNews, Detection, Link, NewChat, RemoteAsk, RestartPhase,
+    Screenful, Seat, TerminalAsk, Update, Watch,
 };
 
 use std::collections::HashMap;
@@ -63,7 +63,10 @@ pub fn start(home: Home) -> Link {
         .name("core".into())
         .spawn(move || {
             crate::thread_priority::interactive();
-            let runtime = tokio::runtime::Builder::new_current_thread()
+            let workers =
+                std::thread::available_parallelism().map_or(2, |count| count.get().clamp(2, 4));
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
                 .enable_all()
                 .on_thread_start(crate::thread_priority::interactive)
                 .build()

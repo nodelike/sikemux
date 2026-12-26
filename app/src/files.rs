@@ -69,6 +69,24 @@ pub struct Row {
 
 type Marks = HashMap<PathBuf, (Option<char>, Mark)>;
 
+/// How many recently visited projects keep their file tree warm across switches.
+const FILE_TREE_CACHE_LIMIT: usize = 16;
+
+struct SavedTree {
+    project: PathBuf,
+    roots: Vec<LocalRoot>,
+    place: Place,
+    listed: HashMap<PathBuf, Vec<Entry>>,
+    expanded: HashSet<PathBuf>,
+    selected_dir: Option<PathBuf>,
+    marks: HashMap<PathBuf, Marks>,
+    elsewhere_open: bool,
+    rows: Option<Rc<Vec<Row>>>,
+    keyed: Option<PathBuf>,
+    scroll: UniformListScrollHandle,
+    revealed: Option<PathBuf>,
+}
+
 /// The project's folders as far as the person opened them. The listings are what the core
 /// last answered for each; nothing here decides what a folder holds.
 #[derive(Default)]
@@ -109,6 +127,8 @@ pub struct FileTree {
     /// Folders shown that changed since the tree was last drawn, listed again once it is, so
     /// a tree out of sight asks the core for nothing.
     behind: HashSet<PathBuf>,
+    /// Per-project file tree LRU (most recent last) for instant frame-1 project switching.
+    cache: Vec<SavedTree>,
 }
 
 actions!(
@@ -145,25 +165,71 @@ pub struct Naming {
 }
 
 impl FileTree {
-    /// Shows the folders `roots` of `project`, the one in front: starting over when it is another
-    /// project, else keeping what the person opened. Only the main folder is listed.
+    /// Shows the folders `roots` of `project`, the one in front: restoring its cached tree when
+    /// warm so frame 1 renders immediately while visible folders silently revalidate once drawn,
+    /// else starting fresh and listing only the main folder.
     pub fn show(&mut self, project: Option<PathBuf>, roots: Vec<LocalRoot>, core: &Target) {
         let same = project == self.project && core.place() == &self.place;
         if same && roots == self.roots {
             return;
         }
+        let mut restored = false;
         if !same {
-            *self = FileTree {
-                project,
-                place: core.place().clone(),
-                ..FileTree::default()
-            };
+            self.save_current();
+            let mut cache = std::mem::take(&mut self.cache);
+            if let Some(project_path) = project.as_ref() {
+                if let Some(pos) = cache.iter().position(|saved| {
+                    &saved.project == project_path && &saved.place == core.place()
+                }) {
+                    let saved = cache.remove(pos);
+                    *self = FileTree {
+                        project: Some(saved.project),
+                        roots: saved.roots,
+                        place: saved.place,
+                        listed: saved.listed,
+                        expanded: saved.expanded,
+                        selected_dir: saved.selected_dir,
+                        marks: saved.marks,
+                        elsewhere_open: saved.elsewhere_open,
+                        rows: RefCell::new(saved.rows),
+                        keyed: saved.keyed,
+                        scroll: saved.scroll,
+                        revealed: saved.revealed,
+                        cache,
+                        ..FileTree::default()
+                    };
+                    restored = true;
+                }
+            }
+            if !restored {
+                *self = FileTree {
+                    project,
+                    place: core.place().clone(),
+                    cache,
+                    ..FileTree::default()
+                };
+            }
+        }
+        if restored && self.roots == roots {
+            let stale = self.stale(None, None);
+            self.behind.extend(stale);
+            let repos = (self.roots.iter())
+                .filter(|root| {
+                    root.kind == LocalRootKind::Repo && self.expanded.contains(&root.path)
+                })
+                .map(|root| root.path.clone());
+            self.marks_behind.extend(repos);
+            return;
         }
         let main_was =
             (self.roots.len() > 1).then(|| self.roots.first().map(|root| root.path.clone()));
         self.roots = roots;
         self.rows.take();
         self.revealed = None;
+        if restored {
+            let stale = self.stale(None, None);
+            self.behind.extend(stale);
+        }
         let Some(main) = self.main_root().map(Path::to_owned) else {
             return;
         };
@@ -172,6 +238,33 @@ impl FileTree {
         }
         if !self.listed.contains_key(&main) {
             self.relist(vec![main], core);
+        }
+    }
+
+    fn save_current(&mut self) {
+        let Some(project) = self.project.take() else {
+            return;
+        };
+        let place = std::mem::take(&mut self.place);
+        self.cache
+            .retain(|saved| saved.project != project || saved.place != place);
+        self.cache.push(SavedTree {
+            project,
+            roots: std::mem::take(&mut self.roots),
+            place,
+            listed: std::mem::take(&mut self.listed),
+            expanded: std::mem::take(&mut self.expanded),
+            selected_dir: self.selected_dir.take(),
+            marks: std::mem::take(&mut self.marks),
+            elsewhere_open: std::mem::take(&mut self.elsewhere_open),
+            rows: self.rows.take(),
+            keyed: self.keyed.take(),
+            scroll: std::mem::take(&mut self.scroll),
+            revealed: self.revealed.take(),
+        });
+        if self.cache.len() > FILE_TREE_CACHE_LIMIT {
+            let overflow = self.cache.len() - FILE_TREE_CACHE_LIMIT;
+            self.cache.drain(..overflow);
         }
     }
 
@@ -274,8 +367,10 @@ impl FileTree {
         list(core, &fresh, None);
     }
 
-    /// Takes in a `files.list` answer, asking for the next page of any folder it left short.
-    pub fn listed(&mut self, answer: Vec<FileListing>, core: &Target) {
+    /// Takes in a `files.list` answer, asking for the next page of any folder it left short;
+    /// answers whether any folder's entries changed.
+    pub fn listed(&mut self, answer: Vec<FileListing>, core: &Target) -> bool {
+        let mut changed = false;
         for folder in answer {
             let dir = PathBuf::from(folder.dir);
             if folder.error.is_some() {
@@ -303,12 +398,14 @@ impl FileTree {
             if self.listed.get(&dir) != Some(&whole) {
                 self.listed.insert(dir.clone(), whole);
                 self.rows.take();
+                changed = true;
             }
             self.asked.remove(&dir);
             if self.again.remove(&dir) {
                 self.relist(vec![dir], core);
             }
         }
+        changed
     }
 
     /// Notes the folders shown that `paths`, given from `base`, could have changed, or every one
@@ -466,9 +563,15 @@ impl FileTree {
         (self.marks.values()).find_map(|marks| marks.get(path).copied())
     }
 
-    /// Takes in what git says of the files of the repository at `repo`.
-    pub fn mark(&mut self, repo: &Path, status: &GitStatus) {
-        self.marks.insert(repo.to_owned(), git_marks(repo, status));
+    /// Takes in what git says of the files of the repository at `repo`; answers whether its marks
+    /// changed.
+    pub fn mark(&mut self, repo: &Path, status: &GitStatus) -> bool {
+        let next = git_marks(repo, status);
+        if self.marks.get(repo) == Some(&next) {
+            return false;
+        }
+        self.marks.insert(repo.to_owned(), next);
+        true
     }
 
     /// The rows to draw: the project's entries, under a row for each of its folders where it has

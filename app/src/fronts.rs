@@ -37,6 +37,12 @@ pub(crate) struct Front {
     tab: Option<String>,
 }
 
+impl Front {
+    pub(crate) fn new(place: Place, strip: Strip, tab: Option<String>) -> Self {
+        Self { place, strip, tab }
+    }
+}
+
 /// What a window asked the core to bring forward, so the window follows its own ask alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Pushed {
@@ -44,7 +50,7 @@ pub(crate) enum Pushed {
     Host(HostChoice),
 }
 
-fn front_of(place: &Place, view: &DeviceView) -> Option<Front> {
+pub(crate) fn front_of(place: &Place, view: &DeviceView) -> Option<Front> {
     let layout = &view.layout;
     let strip = match layout.terminals_in_front {
         true => Strip::Terminals,
@@ -65,7 +71,7 @@ fn front_of(place: &Place, view: &DeviceView) -> Option<Front> {
     })
 }
 
-fn chosen_in(view: &DeviceView) -> HostChoice {
+pub(crate) fn chosen_in(view: &DeviceView) -> HostChoice {
     (view.layout.chosen_host.clone()).map_or(HostChoice::This, HostChoice::Account)
 }
 
@@ -216,7 +222,11 @@ impl Workbench {
         }
     }
 
-    fn is_front_pinned(&self) -> bool {
+    pub(crate) fn pin_strip(&mut self, host: HostChoice, strip: Strip, tab: Option<String>) {
+        self.pin(host, strip, tab);
+    }
+
+    pub(crate) fn is_front_pinned(&self) -> bool {
         let local = &self.local_front;
         local.active_project.is_some()
             || local.terminals_in_front.is_some()
@@ -305,7 +315,7 @@ impl Workbench {
                         pushes.push(Pushed::Front(mine));
                     }
                     (Strip::Project(project), None) => {
-                        self.activate_project(project);
+                        self.activate_project_rpc(project);
                         pushes.push(Pushed::Front(mine));
                     }
                     (Strip::Terminals, None) => {}
@@ -317,12 +327,27 @@ impl Workbench {
 
     /// Asks the core to follow this window onto `choice`.
     pub(crate) fn push_host(&mut self, choice: &HostChoice, cx: &mut Context<Self>) {
-        if self.this_view().map(chosen_in).as_ref() != Some(choice) {
-            self.note_pushes(vec![Pushed::Host(choice.clone())], cx);
+        let pending_host = self.store.read(cx).pushes.iter().any(|(_, pushed, asked)| {
+            matches!(pushed, Pushed::Host(_)) && asked.elapsed() < PUSH_ARRIVES
+        });
+        if !pending_host && self.this_view().map(chosen_in).as_ref() == Some(choice) {
+            return;
         }
+        self.note_pushes(vec![Pushed::Host(choice.clone())], cx);
         Target::here(&self.asks).call_typed::<call::ChooseHost>(HostParams {
             host: choice.key().to_string(),
         });
+    }
+
+    pub(crate) fn has_pending_front_push(&self, place: &Place, cx: &App) -> bool {
+        self.store.read(cx).pushes.iter().any(|(_, pushed, asked)| {
+            matches!(pushed, Pushed::Front(front) if front.place == *place)
+                && asked.elapsed() < PUSH_ARRIVES
+        })
+    }
+
+    pub(crate) fn note_front_push(&self, front: Front, cx: &mut Context<Self>) {
+        self.note_pushes(vec![Pushed::Front(front)], cx);
     }
 
     fn note_pushes(&self, pushes: Vec<Pushed>, cx: &mut Context<Self>) {
@@ -498,6 +523,7 @@ impl Workbench {
     ) {
         for agent in agents {
             self.keep_draft(agent, cx);
+            self.chats.forget(agent);
             let Some(chat) = self.chats.open.remove(agent) else {
                 continue;
             };

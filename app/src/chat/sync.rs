@@ -3,11 +3,10 @@ use std::collections::{HashMap, HashSet};
 use gpui_kit::{App, SharedString};
 use gpui_transcript::{Change, Row};
 use sikemux_view::chat::{ChatHead, ChatMessage, ChatPage, ChatView, RestoredPart, ToolDetail};
-use sikemux_wire::protocol::ChatAttachment;
 
-use super::changes::{self, Changed};
+use super::changes::Changed;
 use super::{rows, Chat, ChatRow, ComposeStage, Sent};
-use crate::core::{Ask, ChatAsk, ChatNews};
+use crate::core::{Ask, ChatAsk, ChatAttached, ChatNews};
 
 const PAGE_TURNS: u32 = 20;
 const HELD_TURNS: usize = 40;
@@ -18,13 +17,8 @@ const HELD_ROWS: usize = 400;
 const SUBAGENT_ROWS: usize = 40;
 
 impl Chat {
-    fn attached(
-        &mut self,
-        agent: &str,
-        attachment: ChatAttachment,
-        cx: &mut App,
-    ) -> Option<ChatAsk> {
-        if let ChatAttachment::Missing = attachment {
+    fn attached(&mut self, agent: &str, attachment: ChatAttached, cx: &mut App) -> Option<ChatAsk> {
+        if let ChatAttached::Missing = attachment {
             if self.detached {
                 let feed = self.mark.as_ref()?.feed.clone();
                 return Some(ChatAsk::Latest {
@@ -43,14 +37,14 @@ impl Chat {
         }
         (self.detached, self.newer_after, self.asked_later) = (false, None, false);
         match attachment {
-            ChatAttachment::Live { view, mark } => {
-                match serde_json::from_value::<ChatView>(view) {
-                    Ok(view) => self.show(view, cx),
+            ChatAttached::Live { view, mark } => {
+                match view {
+                    Ok(view) => self.show(*view, cx),
                     Err(error) => eprintln!("sikemux: the core's chat view does not read: {error}"),
                 }
                 self.mark = Some(mark);
             }
-            ChatAttachment::Resumed { changes, mark } => match changes::read(changes) {
+            ChatAttached::Resumed { changes, mark } => match changes {
                 Ok(changes) => {
                     self.apply_all(changes, cx);
                     self.mark = Some(mark);
@@ -64,7 +58,7 @@ impl Chat {
                     });
                 }
             },
-            ChatAttachment::Missing => {}
+            ChatAttached::Missing => {}
         }
         None
     }
@@ -575,7 +569,7 @@ mod tests {
     use sikemux_wire::protocol::{ChatAttachment, ChatMark};
     use tokio::sync::mpsc;
 
-    use crate::core::{Ask, ChatAsk, ChatNews, Link, Update};
+    use crate::core::{Ask, ChatAsk, ChatAttached, ChatNews, Link, Update};
     use crate::hosts::Place;
     use crate::workbench::Workbench;
 
@@ -737,13 +731,13 @@ mod tests {
         updates
             .send(Update::Chat(
                 "worker-1".into(),
-                ChatNews::Attached(ChatAttachment::Live {
+                ChatNews::Attached(ChatAttached::from_wire(ChatAttachment::Live {
                     view: chat_view,
                     mark: ChatMark {
                         feed: "f1".into(),
                         seq: 1,
                     },
-                }),
+                })),
             ))
             .expect("attached");
         settle(window);
@@ -886,7 +880,7 @@ mod tests {
         updates
             .send(Update::Chat(
                 "worker-1".into(),
-                ChatNews::Attached(ChatAttachment::Live {
+                ChatNews::Attached(ChatAttached::from_wire(ChatAttachment::Live {
                     view: json!({
                         "head": head,
                         "rows": rows,
@@ -897,7 +891,7 @@ mod tests {
                         feed: "f1".into(),
                         seq: 1,
                     },
-                }),
+                })),
             ))
             .expect("attached");
         settle(window);

@@ -2,7 +2,10 @@
 //! roots, the SSH hosts, or both.
 
 use sikemux_calls::project_roots::ScanParams;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
+use std::rc::Rc;
 
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::{
@@ -89,11 +92,52 @@ fn host_line(host: &SshHost) -> String {
     format!("{user}{name}{port}")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathProbe {
+    Dir,
+    NotDir,
+    Creatable,
+    Missing,
+}
+
+#[derive(Default)]
+struct PathProbes {
+    known: HashMap<String, PathProbe>,
+    pending: HashSet<String>,
+}
+
+fn probe_path(path: &Path) -> PathProbe {
+    if path.is_dir() {
+        PathProbe::Dir
+    } else if path.symlink_metadata().is_ok() {
+        PathProbe::NotDir
+    } else if can_make(path) {
+        PathProbe::Creatable
+    } else {
+        PathProbe::Missing
+    }
+}
+
+fn resolve_typed_path(query: &str) -> Option<(String, Option<String>)> {
+    let home = this_home();
+    let path = match query.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            format!("{}{rest}", home.as_deref()?)
+        }
+        Some(_) => return None,
+        None if query.starts_with('/') => query.to_owned(),
+        None => return None,
+    };
+    let path = path.trim_end_matches('/');
+    let path = if path.is_empty() { "/" } else { path };
+    Some((path.to_owned(), home))
+}
+
 /// What typing offers past the projects: a folder its path names, a clone of the repository
 /// its address names, or else a new project of that name.
-fn typed(query: &str, make: bool) -> Option<Row> {
-    if let Some(row) = folder_typed(query, make) {
-        return Some(row);
+fn typed(query: &str, make: bool, probes: &RefCell<PathProbes>) -> Option<Row> {
+    if resolve_typed_path(query).is_some() {
+        return folder_typed(query, make, probes);
     }
     if let Some(name) = new_project::repo_name(query) {
         let web = match query.split_once('@') {
@@ -169,36 +213,26 @@ fn edit_ssh_config_row(hosts: usize) -> Row {
 }
 
 /// The folder a typed absolute or `~` path names, to open as a project, or to make first
-/// when `make` and nothing is there yet.
-fn folder_typed(query: &str, make: bool) -> Option<Row> {
-    let home = this_home();
-    let path = match query.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            format!("{}{rest}", home.as_deref()?)
-        }
-        Some(_) => return None,
-        None if query.starts_with('/') => query.to_owned(),
-        None => return None,
-    };
-    let path = path.trim_end_matches('/');
-    let path = if path.is_empty() { "/" } else { path };
-    let there = Path::new(path);
+/// when `make` and nothing is there yet. Reads only background-probed results so typing never
+/// blocks the GPUI main thread on `std::fs`.
+fn folder_typed(query: &str, make: bool, probes: &RefCell<PathProbes>) -> Option<Row> {
+    let (path, home) = resolve_typed_path(query)?;
+    let probe = probes.borrow().known.get(&path).copied()?;
     let row = |key: &str| {
-        Row::new(format!("{key}{path}"), tilde(path, home.as_deref()))
+        Row::new(format!("{key}{path}"), tilde(&path, home.as_deref()))
             .mark(Mark::Place(Icon::FolderPlus))
     };
-    Some(if there.is_dir() {
-        row(FOLDER).meta(if make && query.ends_with('/') {
+    Some(match probe {
+        PathProbe::Dir => row(FOLDER).meta(if make && query.ends_with('/') {
             t!("open, or type a new folder's name")
         } else {
             t!("open as project")
-        })
-    } else if there.symlink_metadata().is_ok() {
-        row(FOLDER).meta(t!("a file, not a folder")).disabled(true)
-    } else if make && can_make(there) {
-        row(CREATE).meta(t!("create & open folder")).after_whole()
-    } else {
-        row(FOLDER).meta(t!("no folder here")).disabled(true)
+        }),
+        PathProbe::NotDir => row(FOLDER).meta(t!("a file, not a folder")).disabled(true),
+        PathProbe::Creatable if make => row(CREATE).meta(t!("create & open folder")).after_whole(),
+        PathProbe::Creatable | PathProbe::Missing => {
+            row(FOLDER).meta(t!("no folder here")).disabled(true)
+        }
     })
 }
 
@@ -294,7 +328,12 @@ impl Workbench {
 
     /// The project folder the chosen row lies in, with its two settings, or a typed folder
     /// that is not one yet.
-    fn picker_foot(&self, row: &Row, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn picker_foot(
+        &self,
+        row: &Row,
+        probes: &RefCell<PathProbes>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if self.picking_place() != crate::hosts::Place::This {
             return None;
         }
@@ -306,9 +345,16 @@ impl Workbench {
             .max_by_key(|root| root.path.len())
             .cloned();
         let listed = held.is_some();
+        let is_known_dir = !row.disabled
+            && (probes.borrow().known.get(&path) == Some(&PathProbe::Dir)
+                || self
+                    .reads
+                    .picker_folders
+                    .iter()
+                    .any(|found| found.path == path));
         let root = match held {
             Some(root) => root,
-            None if row.key.starts_with(FOLDER) && Path::new(&path).is_dir() => ProjectRoot {
+            None if row.key.starts_with(FOLDER) && is_known_dir => ProjectRoot {
                 path,
                 depth: 0,
                 self_index: false,
@@ -491,34 +537,87 @@ impl Workbench {
             _ => spec,
         };
         let spec = match picking.projects() {
-            true => spec
-                .typed(move |query| match moving {
-                    true => folder_typed(query, false),
-                    false => typed(query, make),
-                })
-                .foot(|row, bench, cx| bench.picker_foot(row, cx))
-                .aside(Icon::Folder, t!("Open folder"), move |bench, window, cx| {
-                    bench.close_palette(window, cx);
-                    let picked = cx.prompt_for_paths(PathPromptOptions {
-                        files: false,
-                        directories: true,
-                        multiple: false,
-                        prompt: None,
+            true => {
+                let probes = Rc::new(RefCell::new(PathProbes::default()));
+                let typed_probes = Rc::clone(&probes);
+                let foot_probes = Rc::clone(&probes);
+                let typing_probes = Rc::clone(&probes);
+                let palette_id = picking.id();
+                let mut spec = spec
+                    .typed(move |query| match moving {
+                        true => folder_typed(query, false, &typed_probes),
+                        false => typed(query, make, &typed_probes),
+                    })
+                    .foot(move |row, bench, cx| bench.picker_foot(row, &foot_probes, cx))
+                    .aside(Icon::Folder, t!("Open folder"), move |bench, window, cx| {
+                        bench.close_palette(window, cx);
+                        let picked = cx.prompt_for_paths(PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: None,
+                        });
+                        cx.spawn_in(window, async move |bench, cx| {
+                            let Ok(Ok(Some(paths))) = picked.await else {
+                                return;
+                            };
+                            let Some(path) = paths.first() else {
+                                return;
+                            };
+                            let key = format!("{FOLDER}{}", path.to_string_lossy());
+                            let _ = bench.update_in(cx, |bench, window, cx| {
+                                bench.open_place(&key, then, window, cx)
+                            });
+                        })
+                        .detach();
                     });
-                    cx.spawn_in(window, async move |bench, cx| {
-                        let Ok(Ok(Some(paths))) = picked.await else {
+                spec.typing = Some(Rc::new(move |bench, _window, cx| {
+                    let Some(query) = bench
+                        .overlays
+                        .palette
+                        .as_ref()
+                        .filter(|palette| palette.id() == palette_id)
+                        .map(|palette| palette.query(cx))
+                    else {
+                        return;
+                    };
+                    let Some((path, _)) = resolve_typed_path(query.trim()) else {
+                        return;
+                    };
+                    {
+                        let mut state = typing_probes.borrow_mut();
+                        if state.known.contains_key(&path) || !state.pending.insert(path.clone()) {
                             return;
-                        };
-                        let Some(path) = paths.first() else {
-                            return;
-                        };
-                        let key = format!("{FOLDER}{}", path.to_string_lossy());
-                        let _ = bench.update_in(cx, |bench, window, cx| {
-                            bench.open_place(&key, then, window, cx)
+                        }
+                    }
+                    let probe_target = path.clone();
+                    let probed = cx
+                        .background_executor()
+                        .spawn(async move { probe_path(Path::new(&probe_target)) });
+                    let probes_done = Rc::clone(&typing_probes);
+                    cx.spawn(async move |bench, cx| {
+                        let result = probed.await;
+                        let _ = bench.update(cx, |bench, cx| {
+                            {
+                                let mut state = probes_done.borrow_mut();
+                                state.pending.remove(&path);
+                                state.known.insert(path, result);
+                            }
+                            if let Some(palette) = bench
+                                .overlays
+                                .palette
+                                .as_mut()
+                                .filter(|palette| palette.id() == palette_id)
+                            {
+                                palette.refilter(cx);
+                                bench.parts.redraw(&bench.parts.finder, cx);
+                            }
                         });
                     })
                     .detach();
-                }),
+                }));
+                spec
+            }
             false => spec,
         };
         let spec = match picking {
@@ -652,7 +751,7 @@ impl Workbench {
         }
         if let Some(project) = key.strip_prefix(PROJECT) {
             let opens_on_chat = self.opens_on_chat(project);
-            self.activate_project(project);
+            self.activate_project(project, cx);
             self.follow_space_of(project, cx);
             if then == ThenPicked::StartChat && !opens_on_chat {
                 self.start_chat_in(project, window, cx);
@@ -665,7 +764,7 @@ impl Workbench {
                 };
                 let _ = bench.update_in(cx, |bench, window, cx| {
                     let opens_on_chat = bench.opens_on_chat(&project);
-                    bench.activate_project(&project);
+                    bench.activate_project(&project, cx);
                     if then == ThenPicked::StartChat && !opens_on_chat {
                         bench.start_chat_in(&project, window, cx);
                     }
@@ -757,7 +856,7 @@ impl Workbench {
                 };
                 self.notify(toast::success(said), cx);
                 let opens_on_chat = self.opens_on_chat(&project.id);
-                self.activate_project(&project.id);
+                self.activate_project(&project.id, cx);
                 if then == ThenPicked::StartChat && !opens_on_chat {
                     self.start_chat_in(&project.id, window, cx);
                 }

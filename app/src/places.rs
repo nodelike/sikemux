@@ -24,24 +24,29 @@ impl Workbench {
         }
     }
 
-    pub fn go_to_last_place(&self) {
+    pub fn go_to_last_place(&mut self, cx: &mut Context<Self>) {
         let open = self.strips_in_order();
-        if let Some(last) = self.last_place.as_ref().filter(|last| open.contains(last)) {
-            self.show_strip(last);
+        if let Some(last) = self
+            .last_place
+            .as_ref()
+            .filter(|last| open.contains(last))
+            .cloned()
+        {
+            self.show_strip(&last, cx);
         }
     }
 
     /// The first place of the other group: projects, or the terminals of no project.
-    pub fn next_group(&self) {
+    pub fn next_group(&mut self, cx: &mut Context<Self>) {
         let group = |strip: &Strip| match strip {
             Strip::Project(_) => 0,
             Strip::Terminals => 1,
         };
         let open = self.strips_in_order();
         let now = self.strip().as_ref().map_or(0, group);
-        let next = open.iter().find(|strip| group(strip) != now);
+        let next = open.iter().find(|strip| group(strip) != now).cloned();
         if let Some(next) = next {
-            self.show_strip(next);
+            self.show_strip(&next, cx);
         }
     }
 

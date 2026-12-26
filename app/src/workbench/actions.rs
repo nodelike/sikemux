@@ -101,9 +101,9 @@ commands! {
     /// work or lose unsaved files.
     ClosePlace = "session.close" (ClosesSettings) acts |bench, _, cx| bench.close_place(cx);
     /// Goes back to the project or host in front before this one.
-    LastPlace = "session.lastUsed" acts |bench, _, _| bench.go_to_last_place();
+    LastPlace = "session.lastUsed" acts |bench, _, cx| bench.go_to_last_place(cx);
     /// Jumps from the projects to the hosts, or back.
-    NextGroup = "session.nextGroup" acts |bench, _, _| bench.next_group();
+    NextGroup = "session.nextGroup" acts |bench, _, cx| bench.next_group(cx);
     /// Starts or ends a live voice call with the active agent or @Chief.
     ToggleLiveCall = "voice.liveCall" acts |bench, window, cx| bench.toggle_live_call(window, cx);
     /// Lets the agent in front run without asking, or has it ask again.

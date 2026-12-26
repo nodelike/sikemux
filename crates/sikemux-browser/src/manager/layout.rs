@@ -463,38 +463,68 @@ impl BrowserManager {
             }
             (here, away)
         };
-        let needed = self
-            .agents
-            .locked()
-            .get(agent_id)
-            .map(|agent| {
-                agent
+        let mut to_restore: Vec<(String, String)> = Vec::new();
+        {
+            let mut agents = self.agents.locked();
+            if let Some(agent) = agents.get_mut(agent_id) {
+                let needed: Vec<String> = agent
                     .needed_back()
                     .into_iter()
-                    .filter(|id| !projected_away.contains(id))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        for tab_id in needed {
-            self.restore(agent_id, &tab_id);
-        }
-        if !projected_here.is_empty() {
-            let restore_projected: Option<(String, String)> = {
-                let agents = self.agents.locked();
-                agents.get(agent_id).and_then(|desk| {
-                    let active = desk.active_projected.as_deref()?;
-                    desk.bounds.as_ref()?;
-                    agents.iter().find_map(|(owner, agent)| {
-                        agent
-                            .strip
-                            .unloaded
-                            .contains(active)
+                    .filter(|id| !projected_away.contains(id) && agent.restoring.insert(id.clone()))
+                    .collect();
+                for tab_id in needed {
+                    to_restore.push((agent_id.to_owned(), tab_id));
+                }
+            }
+            if !projected_here.is_empty() {
+                let restore_projected: Option<(String, String)> =
+                    agents.get(agent_id).and_then(|desk| {
+                        let active = desk.active_projected.as_deref()?;
+                        desk.bounds.as_ref()?;
+                        agents.iter().find_map(|(owner, agent)| {
+                            (agent.strip.unloaded.contains(active)
+                                && !agent.restoring.contains(active))
                             .then(|| (owner.clone(), active.to_owned()))
-                    })
+                        })
+                    });
+                if let Some((owner, tab_id)) = restore_projected {
+                    if let Some(agent) = agents.get_mut(&owner) {
+                        if agent.restoring.insert(tab_id.clone()) {
+                            to_restore.push((owner, tab_id));
+                        }
+                    }
+                }
+            }
+        }
+        if !to_restore.is_empty() {
+            let deferred = self.me.upgrade().is_some_and(|manager| {
+                let desk_id = agent_id.to_owned();
+                let batch = to_restore.clone();
+                crate::try_spawn(async move {
+                    tokio::task::yield_now().await;
+                    let mut touched_owners: HashSet<String> = HashSet::new();
+                    for (owner, tab_id) in batch {
+                        let _ = manager.restore(&owner, &tab_id);
+                        if let Some(agent) = manager.agents.locked().get_mut(&owner) {
+                            agent.restoring.remove(&tab_id);
+                        }
+                        if owner != desk_id {
+                            touched_owners.insert(owner);
+                        }
+                    }
+                    manager.relayout(&desk_id);
+                    for owner in touched_owners {
+                        manager.relayout(&owner);
+                    }
                 })
-            };
-            if let Some((owner, tab_id)) = restore_projected {
-                self.restore(&owner, &tab_id);
+            });
+            if !deferred {
+                for (owner, tab_id) in to_restore {
+                    let _ = self.restore(&owner, &tab_id);
+                    if let Some(agent) = self.agents.locked().get_mut(&owner) {
+                        agent.restoring.remove(&tab_id);
+                    }
+                }
             }
         }
         let now = Instant::now();

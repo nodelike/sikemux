@@ -397,7 +397,7 @@ impl Workbench {
             Scrolled::Moved => {}
             Scrolled::Landed((shown, from, speed, _, target)) => {
                 if let Some(target) = target {
-                    self.set_space(target);
+                    self.set_space(target, cx);
                 }
                 let moved = self.rails.spaces.travel(shown, from, Some(speed));
                 settle_part(
@@ -416,7 +416,7 @@ impl Workbench {
     /// Shows another workspace's projects, springing over to it.
     pub fn show_space(&mut self, space: Option<String>, cx: &mut Context<Self>) {
         let was = self.shown_space();
-        self.set_space(space);
+        self.set_space(space, cx);
         let order = self.workspace_order();
         if let Some(moved) = self.rails.spaces.turn(was, self.shown_space(), &order) {
             settle_part(

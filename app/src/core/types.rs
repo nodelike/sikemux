@@ -77,11 +77,40 @@ pub enum Update {
     Network(NetworkChange),
 }
 
+/// A wire [`ChatAttachment`] already decoded off the GPUI main thread.
+pub enum ChatAttached {
+    Live {
+        view: Result<Box<sikemux_view::chat::ChatView>, String>,
+        mark: ChatMark,
+    },
+    Resumed {
+        changes: Result<Vec<crate::chat::changes::Changed>, String>,
+        mark: ChatMark,
+    },
+    Missing,
+}
+
+impl ChatAttached {
+    pub fn from_wire(attachment: ChatAttachment) -> Self {
+        match attachment {
+            ChatAttachment::Live { view, mark } => Self::Live {
+                view: serde_json::from_value(view).map_err(|error| error.to_string()),
+                mark,
+            },
+            ChatAttachment::Resumed { changes, mark } => Self::Resumed {
+                changes: crate::chat::changes::read(changes),
+                mark,
+            },
+            ChatAttachment::Missing => Self::Missing,
+        }
+    }
+}
+
 pub enum ChatNews {
-    Attached(ChatAttachment),
+    Attached(ChatAttached),
     AttachFailed,
-    Arrived(ChatAttachment),
-    Taken(Option<ChatAttachment>),
+    Arrived(ChatAttached),
+    Taken(Option<ChatAttached>),
     Changes {
         seq: u64,
         changes: Result<Vec<crate::chat::changes::Changed>, String>,

@@ -676,15 +676,16 @@ impl Workbench {
             Read::FilesList => {
                 self.files_retry.answered();
                 let listed = decoded(value, "file list").unwrap_or_default();
-                self.files.listed(listed, &self.target());
-                self.parts.redraw(&self.parts.agents, cx);
+                if self.files.listed(listed, &self.target()) {
+                    self.parts.redraw(&self.parts.agents, cx);
+                }
             }
             Read::GitProjectRepo => {
                 let was = self.git_repo();
-                if let Some(found) = decoded(value, "project repository") {
-                    self.feeds.at_mut(&place).git_project_repo = Some(found);
-                }
-                self.follow_git_repo(was, cx);
+                let changed = decoded(value, "project repository").is_some_and(|found| {
+                    keep(&mut self.feeds.at_mut(&place).git_project_repo, Some(found))
+                });
+                self.follow_git_repo(was, changed, cx);
             }
             Read::GitStatus => {
                 let status = serde_json::from_value(value).map_err(|error| error.to_string());
@@ -948,16 +949,18 @@ impl Workbench {
                 }
             }
             Read::WorktreePulls => {
-                self.feeds.at_mut(&place).worktree_pulls =
-                    decoded::<PluginOutcome>(value, "worktree's pulls").and_then(|told| {
-                        told.read()
-                            .inspect_err(|error| {
-                                eprintln!("sikemux: the worktree's pulls: {error}")
-                            })
-                            .ok()
-                    });
-                self.redraw_composers(cx);
-                self.parts.redraw(&self.parts.stage, cx);
+                let pulls = decoded::<PluginOutcome>(value, "worktree's pulls").and_then(|told| {
+                    told.read()
+                        .inspect_err(|error| eprintln!("sikemux: the worktree's pulls: {error}"))
+                        .ok()
+                });
+                let slot = &mut self.feeds.at_mut(&place).worktree_pulls;
+                let changed = serde_json::to_vec(slot).ok() != serde_json::to_vec(&pulls).ok();
+                *slot = pulls;
+                if changed {
+                    self.redraw_composers(cx);
+                    self.parts.redraw(&self.parts.stage, cx);
+                }
             }
             Read::Outside => {
                 if !keep_decoded(&mut self.reads.outside, value, "outside access") {
@@ -1062,16 +1065,23 @@ impl Workbench {
         status: Result<GitStatus, String>,
         cx: &mut Context<Self>,
     ) {
-        if let Ok(status) = &status {
-            if let Some(repo) = self.git_repo() {
-                self.files.mark(std::path::Path::new(&repo), status);
+        let marks_changed = match (&status, self.git_repo()) {
+            (Ok(status), Some(repo)) => self.files.mark(std::path::Path::new(&repo), status),
+            _ => false,
+        };
+        let status_changed = keep(&mut self.feeds.at_mut(place).git_status, Some(status));
+        if status_changed || marks_changed {
+            let in_front = self.git_in_front();
+            if let Some(status) = self
+                .feeds
+                .at(place)
+                .and_then(|feed| feed.git_status.as_ref())
+            {
+                self.git.status(status, in_front, cx);
             }
+            self.parts
+                .redraw_set(PartSet::SIDE | PartSet::BAR | PartSet::AGENTS, cx);
         }
-        let in_front = self.git_in_front();
-        self.git.status(&status, in_front, cx);
-        self.feeds.at_mut(place).git_status = Some(status);
-        self.parts
-            .redraw_set(PartSet::SIDE | PartSet::BAR | PartSet::AGENTS, cx);
     }
 }
 

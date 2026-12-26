@@ -704,7 +704,7 @@ fn finish(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench
             if let Some(agent) = opened {
                 bench.open_here(OpenTab::new(At::project(&project), PaneKind::Agent, agent));
             }
-            bench.activate_project(&project);
+            bench.activate_project(&project, cx);
         });
     })
     .detach();

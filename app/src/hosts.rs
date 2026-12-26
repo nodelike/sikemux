@@ -38,7 +38,7 @@ use crate::icons::Icon;
 use crate::reads::Drafts;
 use crate::store::{LocalFront, WindowScope};
 use crate::toast;
-use crate::workbench::{Strip, Workbench};
+use crate::workbench::{PartSet, Strip, Workbench};
 use sikemux_calls::account::DeviceParams;
 use sikemux_calls::hosts::InstallParams;
 use sikemux_calls::hosts::OpenOnParams;
@@ -125,6 +125,21 @@ pub struct Feed {
 /// How long numbers a host sent last count as now; it sends them every few seconds while watched.
 pub const STATS_FRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How many recently visited projects keep their feed snapshots warm across switches.
+const PROJECT_FEED_CACHE_LIMIT: usize = 16;
+
+struct ProjectFeed {
+    tasks: Option<TaskList>,
+    task_list: Option<sikemux_view::task_list::ProjectTasks>,
+    sharing: Option<sikemux_view::teammates::ProjectSharing>,
+    batons: Vec<sikemux_calls::baton::BatonPacket>,
+    runs: Vec<RunView>,
+    activity: Option<ActivitySummary>,
+    git_project_repo: Option<ProjectRepo>,
+    git_status: Option<Result<GitStatus, String>>,
+    worktree_pulls: Option<PullList>,
+}
+
 impl Feed {
     fn is_call(&self, id: &str) -> bool {
         (self.view.as_deref()).is_some_and(|view| view.calls.iter().any(|call| call.id == id))
@@ -136,16 +151,49 @@ impl Feed {
         self.stats.as_ref().filter(|_| recent)
     }
 
-    /// Lets go of what the project in front held, as this core stops being in front.
-    pub fn leave(&mut self) {
+    /// Clears what the project in front held without dropping host-level feeds.
+    pub fn clear_project(&mut self) {
         self.tasks = None;
+        self.task_list = None;
+        self.sharing = None;
         self.batons.clear();
         self.runs.clear();
         self.activity = None;
-        self.mods = None;
         self.git_project_repo = None;
         self.git_status = None;
         self.worktree_pulls = None;
+    }
+
+    fn take_project(&mut self) -> ProjectFeed {
+        ProjectFeed {
+            tasks: self.tasks.take(),
+            task_list: self.task_list.take(),
+            sharing: self.sharing.take(),
+            batons: std::mem::take(&mut self.batons),
+            runs: std::mem::take(&mut self.runs),
+            activity: self.activity.take(),
+            git_project_repo: self.git_project_repo.take(),
+            git_status: self.git_status.take(),
+            worktree_pulls: self.worktree_pulls.take(),
+        }
+    }
+
+    fn put_project(&mut self, saved: ProjectFeed) {
+        self.tasks = saved.tasks;
+        self.task_list = saved.task_list;
+        self.sharing = saved.sharing;
+        self.batons = saved.batons;
+        self.runs = saved.runs;
+        self.activity = saved.activity;
+        self.git_project_repo = saved.git_project_repo;
+        self.git_status = saved.git_status;
+        self.worktree_pulls = saved.worktree_pulls;
+    }
+
+    /// Lets go of what the project in front held, as this core stops being in front.
+    pub fn leave(&mut self) {
+        self.clear_project();
+        self.mods = None;
     }
 }
 
@@ -160,9 +208,42 @@ pub struct Feeds {
     pub unavailable: Option<String>,
     /// This app's own key on the network, empty until it is there.
     pub app_key: String,
+    /// Per-project feed LRU (most recent last) for instant frame-1 project switching.
+    project_cache: Vec<((Place, String), ProjectFeed)>,
 }
 
 impl Feeds {
+    pub fn save_project(&mut self, place: &Place, project: &str) {
+        let saved = match place {
+            Place::This => self.this.take_project(),
+            Place::Account(host) => match self.hosts.get_mut(host) {
+                Some(feed) => feed.take_project(),
+                None => return,
+            },
+        };
+        let key = (place.clone(), project.to_owned());
+        self.project_cache.retain(|(existing, _)| *existing != key);
+        self.project_cache.push((key, saved));
+        if self.project_cache.len() > PROJECT_FEED_CACHE_LIMIT {
+            let overflow = self.project_cache.len() - PROJECT_FEED_CACHE_LIMIT;
+            self.project_cache.drain(..overflow);
+        }
+    }
+
+    pub fn restore_project(&mut self, place: &Place, project: &str) -> bool {
+        let Some(pos) =
+            self.project_cache
+                .iter()
+                .position(|((cached_place, cached_project), _)| {
+                    cached_place == place && cached_project == project
+                })
+        else {
+            return false;
+        };
+        let (_, saved) = self.project_cache.remove(pos);
+        self.at_mut(place).put_project(saved);
+        true
+    }
     pub fn host(&self, key: &str) -> Option<&Feed> {
         self.hosts.get(key)
     }
@@ -1057,17 +1138,32 @@ impl Workbench {
 
     /// Puts the person on `choice`, which the rail and the tab list then follow.
     pub fn choose_host(&mut self, choice: HostChoice, cx: &mut Context<Self>) {
+        if self.choose_host_only(choice, cx) {
+            self.show_front(cx);
+            self.redraw(
+                PartSet::SIDE | PartSet::BAR | PartSet::AGENTS | PartSet::STAGE,
+                cx,
+            );
+        }
+    }
+
+    /// Switches this window's chosen host without redrawing; returns true when the visible host
+    /// or scope changed.
+    pub(crate) fn choose_host_only(&mut self, choice: HostChoice, cx: &mut Context<Self>) -> bool {
+        let same_host = self.chosen_host() == choice;
+        let same_scope = self.scope == WindowScope::All;
+        if same_host && same_scope {
+            self.push_host(&choice, cx);
+            return false;
+        }
         self.set_scope(WindowScope::All, cx);
         self.local_front = LocalFront {
             chosen_host: Some(choice.clone()),
             ..LocalFront::default()
         };
+        self.optimistic_front = None;
         self.push_host(&choice, cx);
-        if self.store.read(cx).windows.len() > 1 {
-            self.show_front(cx);
-            self.redraw_all(cx);
-        }
-        self.parts.redraw(&self.parts.side, cx);
+        true
     }
 }
 

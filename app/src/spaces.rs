@@ -245,14 +245,19 @@ impl Workbench {
 
     /// Shows one workspace's projects, or every project, and leaves a project it hides
     /// for the first one it shows.
-    pub(crate) fn set_space(&mut self, space: Option<String>) {
+    pub(crate) fn set_space(&mut self, space: Option<String>, cx: &mut Context<Self>) {
         self.space = space;
         let shown = |project: &ProjectInfo| {
             self.space.is_none() || project.space.as_ref() == self.space.as_ref()
         };
         if !self.project().is_some_and(shown) {
-            if let Some(first) = self.projects().iter().find(|project| shown(project)) {
-                self.activate_project(&first.id);
+            if let Some(first) = self
+                .projects()
+                .iter()
+                .find(|project| shown(project))
+                .map(|project| project.id.clone())
+            {
+                self.activate_project(&first, cx);
             }
         }
     }
