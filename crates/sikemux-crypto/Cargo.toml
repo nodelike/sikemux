@@ -1,0 +1,24 @@
+[package]
+name = "sikemux-crypto"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Sealing, key wrapping and the cloud state's keys, shared by hosts and phones"
+
+# The phone links this crate, so it stays out of workspace-hack, as sikemux-client does.
+[dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
+base64.workspace = true
+curve25519-dalek = { version = "5", default-features = false }
+hex = "0.4"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+zeroize = "1"
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[lints]
+workspace = true

@@ -24,6 +24,7 @@ workspace-members = [
     "gpui-terminal-grid",
     "gpui-transcript",
     "sikemux-client",
+    "sikemux-crypto",
     "sikemux-app",
     "sikemux-browserd",
     "sikemux-desktop-helper",
