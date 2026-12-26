@@ -274,6 +274,14 @@ crate::calls! {
     "org_catalog.link_repo" OrgCatalogLinkRepo (crate::org_catalog::OrgCatalogLinkRepoParams) -> crate::org_catalog::OrgCatalogLinkRepoResult;
     "org_catalog.connect_project" OrgCatalogConnectProject (crate::org_catalog::OrgCatalogConnectProjectParams) -> crate::org_catalog::OrgCatalogConnectProjectResult;
     "org_catalog.keep_local" OrgCatalogKeepLocal (crate::org_catalog::OrgCatalogKeepLocalParams) -> sikemux_view::workspace::ProjectInfo;
+    "org_catalog.publish" OrgCatalogPublish (crate::org_catalog::OrgCatalogPublishParams) -> sikemux_view::workspace::ProjectInfo;
+    "org_catalog.archive" OrgCatalogArchive (crate::org_catalog::OrgCatalogProjectParams) -> ();
+    "org_catalog.restore" OrgCatalogRestore (crate::org_catalog::OrgCatalogProjectParams) -> ();
+    "org_catalog.keep_personal" OrgCatalogKeepPersonal (crate::org_catalog::OrgCatalogKeepPersonalParams) -> ();
+    "org_catalog.directory" OrgCatalogDirectory (crate::org_catalog::OrgCatalogListParams) -> crate::org_catalog::OrgDirectory;
+    "org_catalog.request" OrgCatalogRequest (crate::org_catalog::OrgCatalogRequestParams) -> crate::org_catalog::OrgProjectRequest;
+    "org_catalog.requests" OrgCatalogRequests (crate::org_catalog::OrgCatalogRequestsParams) -> Vec<crate::org_catalog::OrgProjectRequest>;
+    "org_catalog.cancel_request" OrgCatalogCancelRequest (crate::org_catalog::OrgCatalogCancelRequestParams) -> ();
     "org_catalog.scan_and_link" OrgCatalogScanAndLink (crate::org_catalog::OrgCatalogScanAndLinkParams) -> crate::org_catalog::OrgCatalogScanAndLinkResult;
     "org_catalog.list_org_requests" OrgCatalogListOrgRequests (crate::org_catalog::OrgCatalogListOrgRequestsParams) -> crate::org_catalog::OrgCatalogListOrgRequestsResponse;
     "org_catalog.approve_request" OrgCatalogApproveRequest (crate::org_catalog::OrgCatalogApproveRequestParams) -> crate::org_catalog::OrgCatalogApproveRequestResponse;

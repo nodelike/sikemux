@@ -20,7 +20,8 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sikemux_calls::board::CardStatus;
 use sikemux_calls::org_catalog::{
-    GitProvider, OrgCatalogProject, OrgCatalogRepo, OrgCatalogResponse, OrgProjectStatus,
+    GitProvider, OrgCatalogProject, OrgCatalogPublishParams, OrgCatalogRepo, OrgCatalogResponse,
+    OrgProjectStatus, ProjectDefaultAccess,
 };
 use sikemux_calls::workspace::{
     AddProjectParams, AttachProjectRepoParams, DetachProjectRepoParams, RemoveProjectParams,
@@ -43,7 +44,7 @@ use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::space::taint::{canonical_org_key, WriteTarget};
 use crate::server::workspace_state::WorkspaceParts;
-use crate::server::{approvals, workspace, Core};
+use crate::server::{approvals, workspace, Core, CoreResult};
 
 const PLAN_TTL_MS: u64 = 10 * 60 * 1_000;
 const UNDO_TTL_MS: u64 = 15 * 60 * 1_000;
@@ -750,6 +751,15 @@ fn inspect_child_repos_for_publish(
         });
     }
     out
+}
+
+/// The repositories of a local project in the shape the organization's server takes them.
+pub(crate) async fn repos_for_server(project: &ProjectInfo) -> Vec<Value> {
+    let repos = project.repos.clone();
+    let resolved = tokio::task::spawn_blocking(move || inspect_local_repos_for_publish(repos))
+        .await
+        .unwrap_or_default();
+    build_publish_org_repos_payload(&[], &resolved)
 }
 
 fn build_publish_org_repos_payload(
@@ -1531,7 +1541,7 @@ fn is_org_write(op: &str, scope: OpScope) -> bool {
         )
 }
 
-fn slugify_name(name: &str) -> String {
+pub(crate) fn slugify_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut prev_dash = false;
     for ch in name.chars() {
@@ -4080,201 +4090,28 @@ async fn execute_single_op(
                 .project_id
                 .as_deref()
                 .ok_or_else(|| "`publish_org` requires `projectId`.".to_owned())?;
-            let local_project_id = resolve_ref_or_id(pid_raw, ref_ids)?;
-            let local = core
-                .workspaces()
-                .project_info(&local_project_id)
-                .ok_or_else(|| format!("Local project `{local_project_id}` not found."))?;
-            if local.org_project.is_some() {
-                return Err(format!(
-                    "Project `{}` is already linked to an org catalog project.",
-                    local.name
-                ));
-            }
-            let canonical_org = org_catalog::resolve_org_server(core, &org_id)
-                .map(|(_, _, canonical)| canonical)
-                .unwrap_or_else(|_| canonical_org_key(&org_id));
-            let cached_catalog = core
-                .org_catalog_sync()
-                .cached(&canonical_org)
-                .map(|c| c.catalog);
-            if let Some((hint, cat_proj)) =
-                find_matching_org_hint_in_catalog(&local, &org_id, cached_catalog.as_ref())
-            {
-                return Err(format_org_match_hint_duplicate_reason(
-                    &local.name,
-                    &org_id,
-                    hint,
-                    cat_proj,
-                ));
-            }
-
-            let name = raw
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&local.name);
-            let slug = raw
-                .slug
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| slugify_name(name));
-
-            let local_repos_snapshot = local.repos.clone();
-            let discover_children = raw.repos.is_empty();
-            let (discovery_input, path_scope) = if discover_children {
-                let all_projects = resolved_workspace_projects(core);
-                let scoped = scoped_projects_from(core, space, &all_projects);
-                let scope = SpacePathScope::build(core, space, &all_projects, &scoped);
-                let input = build_single_project_discovery_input(core, &local, &[]);
-                (Some(input), Some(scope))
-            } else {
-                (None, None)
-            };
-            let local_id_for_discovery = local.id.clone();
-
-            let (resolved_local_repos, attachable_children, resolved_child_repos) =
-                tokio::task::spawn_blocking(move || {
-                    let resolved_local = inspect_local_repos_for_publish(local_repos_snapshot);
-                    let attachable: Vec<DiscoveredChildRepo> =
-                        if let (Some(input), Some(scope)) = (discovery_input, path_scope) {
-                            discover_child_repos_sync(vec![input], scope)
-                                .remove(&local_id_for_discovery)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .filter(|c| c.already_opened_project_id.is_none())
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
-                    let resolved_children = inspect_child_repos_for_publish(&attachable);
-                    (resolved_local, attachable, resolved_children)
-                })
-                .await
-                .unwrap_or_default();
-
-            let mut combined_resolved =
-                Vec::with_capacity(resolved_local_repos.len() + resolved_child_repos.len());
-            combined_resolved.extend(resolved_local_repos.iter().cloned());
-            combined_resolved.extend(resolved_child_repos.iter().cloned());
-
-            let mut body = json!({
-                "name": name,
-                "slug": slug,
-                "description": raw.description.clone().unwrap_or_default(),
-                "defaultAccess": raw.default_access.as_deref().unwrap_or("all_members"),
-            });
-            if let Some(discoverable) = raw.discoverable {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert("discoverable".to_owned(), Value::Bool(discoverable));
-                }
-            }
-            let repos_payload = build_publish_org_repos_payload(&raw.repos, &combined_resolved);
-            if !repos_payload.is_empty() {
-                if let Some(obj) = body.as_object_mut() {
-                    obj.insert("repos".to_owned(), Value::Array(repos_payload));
-                }
-            }
-
-            let _publish_guard = org_catalog::sync::begin_publish(core, &canonical_org, &slug);
-
-            let created = org_catalog::create_org_project_with_wake(core, &org_id, body, false)
-                .await
-                .map_err(|e| e.to_string())?;
-            let org_project_id = created
-                .get("id")
-                .or_else(|| created.get("project").and_then(|p| p.get("id")))
-                .and_then(Value::as_str)
-                .ok_or_else(|| "EE org project creation response did not include `id`.".to_owned())?
-                .to_owned();
-
-            // Attach discovered child repos locally only after EE project creation succeeded,
-            // so a failed publish never leaves unsolicited local mutations behind.
-            let local_had_no_repos = local.repos.is_empty();
-            let mut auto_attached_child_repos = 0usize;
-            for (child_idx, child) in attachable_children.iter().enumerate() {
-                if workspace::attach_project_repo(
-                    core,
-                    AttachProjectRepoParams {
-                        project_id: local_project_id.clone(),
-                        path: PathBuf::from(&child.path),
-                        name: Some(child.name.clone()),
-                        primary: local_had_no_repos && child_idx == 0,
-                    },
-                )
-                .await
-                .is_ok()
-                {
-                    auto_attached_child_repos += 1;
-                }
-            }
-
-            // Pre-populate missing remote/identity metadata on all attached local repos (both
-            // pre-existing and newly auto-attached child repos) so `connect_project` ->
-            // `merge_catalog_repos` binds every local repo 1:1 to its new `orgRepoId`.
-            let post_attach_repos = core
-                .workspaces()
-                .project_info(&local_project_id)
-                .map(|p| p.repos)
-                .unwrap_or_default();
-            let post_attach_resolved = if auto_attached_child_repos > 0 {
-                tokio::task::spawn_blocking(move || {
-                    inspect_local_repos_for_publish(post_attach_repos)
-                })
-                .await
-                .unwrap_or(resolved_local_repos)
-            } else {
-                resolved_local_repos
-            };
-            if !post_attach_resolved.is_empty() {
-                let _ = core.workspaces().mutate_projects(|projects, _, _| {
-                    if let Some(project) = projects.iter_mut().find(|p| p.id == local_project_id) {
-                        for meta in &post_attach_resolved {
-                            if let Some(repo) =
-                                project.repos.iter_mut().find(|r| r.id == meta.repo_id)
-                            {
-                                if repo.identity.is_none() && !meta.identity.is_empty() {
-                                    repo.identity = Some(meta.identity.clone());
-                                }
-                                if repo.remote_url.is_none() {
-                                    repo.remote_url = Some(meta.ee_remote_url.clone());
-                                }
-                                if repo.repo_slug.is_none() {
-                                    repo.repo_slug = meta.repo_slug.clone();
-                                }
-                                if repo.provider.is_none() {
-                                    repo.provider = meta.provider;
-                                }
-                                if repo.default_branch.is_none() {
-                                    repo.default_branch = meta.default_branch.clone();
-                                }
-                            }
-                        }
-                    }
-                    Ok(())
-                });
-            }
-
-            let connected = org_catalog::connect_project(
+            let published = publish_project(
                 core,
-                sikemux_calls::org_catalog::OrgCatalogConnectProjectParams {
-                    local_project_id,
+                space,
+                Publish {
+                    local_project_id: resolve_ref_or_id(pid_raw, ref_ids)?,
                     org_id,
-                    org_project_id: org_project_id.clone(),
+                    name: raw.name.as_deref(),
+                    slug: raw.slug.as_deref(),
+                    description: raw.description.as_deref(),
+                    default_access: raw.default_access.as_deref(),
+                    discoverable: raw.discoverable,
+                    repos: &raw.repos,
                 },
             )
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
             non_reversible_org_ops.push(step.description.clone());
             Ok(json!({
-                "projectId": connected.project.id,
-                "orgProjectId": org_project_id,
-                "orgProject": connected.project.org_project,
-                "autoAttachedChildRepos": auto_attached_child_repos,
-                "repos": connected.project.repos.iter().map(|r| json!({
+                "projectId": published.project.id,
+                "orgProjectId": published.org_project_id,
+                "orgProject": published.project.org_project,
+                "autoAttachedChildRepos": published.auto_attached_child_repos,
+                "repos": published.project.repos.iter().map(|r| json!({
                     "id": r.id,
                     "name": r.name,
                     "orgRepoId": r.org_repo_id,
@@ -4405,6 +4242,287 @@ async fn execute_single_op(
         }
         (other, scope) => Err(format!("Unsupported operation `{other}` ({scope:?}).")),
     }
+}
+
+/// A local project on its way into an org's catalog.
+struct Publish<'a> {
+    local_project_id: String,
+    org_id: String,
+    name: Option<&'a str>,
+    slug: Option<&'a str>,
+    description: Option<&'a str>,
+    default_access: Option<&'a str>,
+    discoverable: Option<bool>,
+    repos: &'a [OrgRepoInput],
+}
+
+struct Published {
+    project: ProjectInfo,
+    org_project_id: String,
+    auto_attached_child_repos: usize,
+}
+
+/// Publishes the project the person picked in the app to an org they belong to.
+pub(crate) async fn publish_for_person(
+    core: &Arc<Core>,
+    params: OrgCatalogPublishParams,
+) -> CoreResult<ProjectInfo> {
+    let (_, _, org_id) = org_catalog::resolve_org_server(core, &params.org_id)?;
+    let project = core
+        .workspaces()
+        .project_info(&params.project_id)
+        .ok_or("that project is not on this host")?;
+    let spaces = core.workspaces().spaces();
+    let elsewhere = (spaces.iter())
+        .find(|space| project.space.as_deref() == Some(space.id.as_str()))
+        .and_then(|space| space.org_id.as_deref())
+        .is_some_and(|held| !crate::server::shares::orgs_equal(core, held, &org_id));
+    if elsewhere {
+        return Err(format!("{} is in another organization's Workspace", project.name).into());
+    }
+    if let Some(hint) = (project.org_match_hint.as_ref())
+        .filter(|hint| crate::server::shares::orgs_equal(core, &hint.org_id, &org_id))
+    {
+        return Err(format!(
+            "{} already has this repository. Link to it instead.",
+            hint.org_project_name
+        )
+        .into());
+    }
+    let space = (spaces.into_iter())
+        .find(|space| {
+            (space.org_id.as_deref())
+                .is_some_and(|held| crate::server::shares::orgs_equal(core, held, &org_id))
+        })
+        .unwrap_or_else(|| SpaceInfo {
+            id: String::new(),
+            name: String::new(),
+            icon: String::new(),
+            browser_profile: None,
+            org_id: Some(org_id.clone()),
+            chief: None,
+            overlap_spaces: Vec::new(),
+        });
+    let published = publish_project(
+        core,
+        &space,
+        Publish {
+            local_project_id: params.project_id,
+            org_id,
+            name: params.name.as_deref(),
+            slug: None,
+            description: params.description.as_deref(),
+            default_access: Some(match params.default_access {
+                ProjectDefaultAccess::AllMembers => "all_members",
+                ProjectDefaultAccess::AssignedOnly => "assigned_only",
+            }),
+            discoverable: Some(params.discoverable),
+            repos: &[],
+        },
+    )
+    .await?;
+    Ok(published.project)
+}
+
+async fn publish_project(
+    core: &Arc<Core>,
+    space: &SpaceInfo,
+    raw: Publish<'_>,
+) -> Result<Published, String> {
+    let Publish {
+        local_project_id,
+        org_id,
+        ..
+    } = raw;
+    let local = core
+        .workspaces()
+        .project_info(&local_project_id)
+        .ok_or_else(|| format!("Local project `{local_project_id}` not found."))?;
+    if local.org_project.is_some() {
+        return Err(format!(
+            "Project `{}` is already linked to an org catalog project.",
+            local.name
+        ));
+    }
+    let canonical_org = org_catalog::resolve_org_server(core, &org_id)
+        .map(|(_, _, canonical)| canonical)
+        .unwrap_or_else(|_| canonical_org_key(&org_id));
+    let cached_catalog = core
+        .org_catalog_sync()
+        .cached(&canonical_org)
+        .map(|c| c.catalog);
+    if let Some((hint, cat_proj)) =
+        find_matching_org_hint_in_catalog(&local, &org_id, cached_catalog.as_ref())
+    {
+        return Err(format_org_match_hint_duplicate_reason(
+            &local.name,
+            &org_id,
+            hint,
+            cat_proj,
+        ));
+    }
+
+    let name = raw
+        .name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&local.name);
+    let slug = raw
+        .slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| slugify_name(name));
+
+    let local_repos_snapshot = local.repos.clone();
+    let discover_children = raw.repos.is_empty();
+    let (discovery_input, path_scope) = if discover_children {
+        let all_projects = resolved_workspace_projects(core);
+        let mut scoped = scoped_projects_from(core, space, &all_projects);
+        if !scoped.iter().any(|project| project.id == local.id) {
+            scoped.push(local.clone());
+        }
+        let scope = SpacePathScope::build(core, space, &all_projects, &scoped);
+        let input = build_single_project_discovery_input(core, &local, &[]);
+        (Some(input), Some(scope))
+    } else {
+        (None, None)
+    };
+    let local_id_for_discovery = local.id.clone();
+
+    let (resolved_local_repos, attachable_children, resolved_child_repos) =
+        tokio::task::spawn_blocking(move || {
+            let resolved_local = inspect_local_repos_for_publish(local_repos_snapshot);
+            let attachable: Vec<DiscoveredChildRepo> =
+                if let (Some(input), Some(scope)) = (discovery_input, path_scope) {
+                    discover_child_repos_sync(vec![input], scope)
+                        .remove(&local_id_for_discovery)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|c| c.already_opened_project_id.is_none())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            let resolved_children = inspect_child_repos_for_publish(&attachable);
+            (resolved_local, attachable, resolved_children)
+        })
+        .await
+        .unwrap_or_default();
+
+    let mut combined_resolved =
+        Vec::with_capacity(resolved_local_repos.len() + resolved_child_repos.len());
+    combined_resolved.extend(resolved_local_repos.iter().cloned());
+    combined_resolved.extend(resolved_child_repos.iter().cloned());
+
+    let mut body = json!({
+        "name": name,
+        "slug": slug,
+        "description": raw.description.unwrap_or_default(),
+        "defaultAccess": raw.default_access.unwrap_or("all_members"),
+    });
+    if let Some(discoverable) = raw.discoverable {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("discoverable".to_owned(), Value::Bool(discoverable));
+        }
+    }
+    let repos_payload = build_publish_org_repos_payload(raw.repos, &combined_resolved);
+    if !repos_payload.is_empty() {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("repos".to_owned(), Value::Array(repos_payload));
+        }
+    }
+
+    let _publish_guard = org_catalog::sync::begin_publish(core, &canonical_org, &slug);
+
+    let created = org_catalog::create_org_project_with_wake(core, &org_id, body, false)
+        .await
+        .map_err(|e| e.to_string())?;
+    let org_project_id = created
+        .get("id")
+        .or_else(|| created.get("project").and_then(|p| p.get("id")))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "EE org project creation response did not include `id`.".to_owned())?
+        .to_owned();
+
+    // Attach discovered child repos locally only after EE project creation succeeded,
+    // so a failed publish never leaves unsolicited local mutations behind.
+    let local_had_no_repos = local.repos.is_empty();
+    let mut auto_attached_child_repos = 0usize;
+    for (child_idx, child) in attachable_children.iter().enumerate() {
+        if workspace::attach_project_repo(
+            core,
+            AttachProjectRepoParams {
+                project_id: local_project_id.clone(),
+                path: PathBuf::from(&child.path),
+                name: Some(child.name.clone()),
+                primary: local_had_no_repos && child_idx == 0,
+            },
+        )
+        .await
+        .is_ok()
+        {
+            auto_attached_child_repos += 1;
+        }
+    }
+
+    // Pre-populate missing remote/identity metadata on all attached local repos (both
+    // pre-existing and newly auto-attached child repos) so `connect_project` ->
+    // `merge_catalog_repos` binds every local repo 1:1 to its new `orgRepoId`.
+    let post_attach_repos = core
+        .workspaces()
+        .project_info(&local_project_id)
+        .map(|p| p.repos)
+        .unwrap_or_default();
+    let post_attach_resolved = if auto_attached_child_repos > 0 {
+        tokio::task::spawn_blocking(move || inspect_local_repos_for_publish(post_attach_repos))
+            .await
+            .unwrap_or(resolved_local_repos)
+    } else {
+        resolved_local_repos
+    };
+    if !post_attach_resolved.is_empty() {
+        let _ = core.workspaces().mutate_projects(|projects, _, _| {
+            if let Some(project) = projects.iter_mut().find(|p| p.id == local_project_id) {
+                for meta in &post_attach_resolved {
+                    if let Some(repo) = project.repos.iter_mut().find(|r| r.id == meta.repo_id) {
+                        if repo.identity.is_none() && !meta.identity.is_empty() {
+                            repo.identity = Some(meta.identity.clone());
+                        }
+                        if repo.remote_url.is_none() {
+                            repo.remote_url = Some(meta.ee_remote_url.clone());
+                        }
+                        if repo.repo_slug.is_none() {
+                            repo.repo_slug = meta.repo_slug.clone();
+                        }
+                        if repo.provider.is_none() {
+                            repo.provider = meta.provider;
+                        }
+                        if repo.default_branch.is_none() {
+                            repo.default_branch = meta.default_branch.clone();
+                        }
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+
+    let connected = org_catalog::connect_project(
+        core,
+        sikemux_calls::org_catalog::OrgCatalogConnectProjectParams {
+            local_project_id,
+            org_id,
+            org_project_id: org_project_id.clone(),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(Published {
+        project: connected.project,
+        org_project_id,
+        auto_attached_child_repos,
+    })
 }
 
 fn resolve_org_project_id_for_apply(

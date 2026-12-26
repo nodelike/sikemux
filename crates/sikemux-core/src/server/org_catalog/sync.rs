@@ -21,7 +21,9 @@ use sikemux_process::sync::Locked;
 use sikemux_view::org_catalog::{
     OrgAffinity, OrgMatchHint, OrgProjectLink, OrgSyncState, OrgVcsBoundary,
 };
-use sikemux_view::workspace::{org_project_identity, AttachedRepo, ProjectInfo};
+use sikemux_view::workspace::{
+    org_kept_away, org_project_identity, AttachedRepo, ProjectInfo, ORG_KEPT_AWAY_PREFIX,
+};
 use tokio::sync::{Mutex, MutexGuard, Notify};
 
 use crate::server::changed::{ChangedCore, What};
@@ -1550,7 +1552,8 @@ pub(crate) fn connect_local_project(
         Some((&fallback_path, fallback_id.as_deref())),
     );
     let identity = org_project_identity(canonical_org, &cproj.id);
-    target.kept_separate.retain(|kept| *kept != identity);
+    let kept_away = org_kept_away(canonical_org);
+    (target.kept_separate).retain(|kept| *kept != identity && *kept != kept_away);
     target.identity = Some(identity);
     target.org_project = Some(build_org_link(canonical_org, cproj, epoch_ms()));
     target.org_match_hint = None;
@@ -1593,6 +1596,10 @@ pub(crate) fn keep_project_local(
     let org_identity = org_project_identity(&link.org_id, &link.org_project_id);
     if !project.kept_separate.contains(&org_identity) {
         project.kept_separate.push(org_identity);
+    }
+    let kept_away = org_kept_away(&link.org_id);
+    if !project.kept_separate.contains(&kept_away) {
+        project.kept_separate.push(kept_away);
     }
     project.org_project = None;
     project.org_match_hint = None;
@@ -1736,7 +1743,10 @@ pub(crate) fn compute_org_affinity_from_catalogs(
     }
 
     for (org_id, catalog) in ordered {
-        if catalog.org_vcs_boundaries.is_empty() {
+        let kept_away = (project.kept_separate.iter())
+            .filter_map(|kept| kept.strip_prefix(ORG_KEPT_AWAY_PREFIX))
+            .any(|kept| org_ids_match(kept, org_id));
+        if kept_away || catalog.org_vcs_boundaries.is_empty() {
             continue;
         }
         for remote in &remotes {

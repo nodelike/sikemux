@@ -490,6 +490,13 @@ pub fn org_project_identity(org_id: &str, org_project_id: &str) -> String {
     format!("{ORG_PROJECT_IDENTITY_PREFIX}{org_id}:{org_project_id}")
 }
 
+/// Marks, in `ProjectInfo::kept_separate`, an org the person keeps a local project out of.
+pub const ORG_KEPT_AWAY_PREFIX: &str = "org:";
+
+pub fn org_kept_away(org_id: &str) -> String {
+    format!("{ORG_KEPT_AWAY_PREFIX}{org_id}")
+}
+
 pub fn parse_org_project_identity(identity: &str) -> Option<(&str, &str)> {
     let rest = identity.strip_prefix(ORG_PROJECT_IDENTITY_PREFIX)?;
     let (org_id, org_project_id) = rest.split_once(':')?;

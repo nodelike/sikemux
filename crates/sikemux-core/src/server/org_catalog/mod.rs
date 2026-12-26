@@ -18,20 +18,22 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use sikemux_calls::org_catalog::{
     GitDeliveryPath, GitDeliveryRequestPath, GitPermission, GitProvider,
-    OrgCatalogBreakGlassParams, OrgCatalogBreakGlassResult, OrgCatalogCloneRepoParams,
-    OrgCatalogCloneRepoResult, OrgCatalogConnectProjectParams, OrgCatalogConnectProjectResult,
-    OrgCatalogGitTokenParams, OrgCatalogGitTokenResponse, OrgCatalogLinkRepoCandidate,
-    OrgCatalogLinkRepoParams, OrgCatalogLinkRepoResult, OrgCatalogListParams,
-    OrgCatalogRbacSettingsParams, OrgCatalogRepo, OrgCatalogResponse, OrgCatalogScanAndLinkParams,
-    OrgCatalogScanAndLinkResult, OrgCatalogSyncParams, OrgCatalogSyncResult, OrgProjectStatus,
-    OrgRbacSettings, OrgRbacSettingsUpdated, ScannedLinkedRepo, ScannedUncatalogedRepo,
-    UpdateOrgRbacSettingsParams,
+    OrgCatalogBreakGlassParams, OrgCatalogBreakGlassResult, OrgCatalogCancelRequestParams,
+    OrgCatalogCloneRepoParams, OrgCatalogCloneRepoResult, OrgCatalogConnectProjectParams,
+    OrgCatalogConnectProjectResult, OrgCatalogGitTokenParams, OrgCatalogGitTokenResponse,
+    OrgCatalogKeepPersonalParams, OrgCatalogLinkRepoCandidate, OrgCatalogLinkRepoParams,
+    OrgCatalogLinkRepoResult, OrgCatalogListParams, OrgCatalogProjectParams,
+    OrgCatalogRbacSettingsParams, OrgCatalogRepo, OrgCatalogRequestParams,
+    OrgCatalogRequestsParams, OrgCatalogResponse, OrgCatalogScanAndLinkParams,
+    OrgCatalogScanAndLinkResult, OrgCatalogSyncParams, OrgCatalogSyncResult, OrgDirectory,
+    OrgProjectAsk, OrgProjectRequest, OrgProjectStatus, OrgRbacSettings, OrgRbacSettingsUpdated,
+    ScannedLinkedRepo, ScannedUncatalogedRepo, UpdateOrgRbacSettingsParams,
 };
 use sikemux_calls::project_roots::ScanParams;
 use sikemux_git::git_command;
 pub(crate) use sikemux_git::remote::normalized_remote;
 use sikemux_view::org_catalog::{OrgProjectLink, OrgSyncState};
-use sikemux_view::workspace::{org_project_identity, AttachedRepo, ProjectInfo};
+use sikemux_view::workspace::{org_kept_away, org_project_identity, AttachedRepo, ProjectInfo};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -608,6 +610,144 @@ pub(crate) async fn restore_org_project(
     let result = as_host_json_for_org(core, org_id, Method::POST, &suffix, Some(json!({}))).await?;
     sync::wake(core);
     Ok(result)
+}
+
+pub(crate) async fn archive(core: &Arc<Core>, params: OrgCatalogProjectParams) -> CoreResult<()> {
+    archive_org_project(core, &params.org_id, &params.org_project_id).await?;
+    Ok(())
+}
+
+pub(crate) async fn restore(core: &Arc<Core>, params: OrgCatalogProjectParams) -> CoreResult<()> {
+    restore_org_project(core, &params.org_id, &params.org_project_id).await?;
+    Ok(())
+}
+
+/// Stops suggesting an org for a local project. Publishing it stays possible.
+pub(crate) fn keep_personal(
+    core: &Arc<Core>,
+    params: OrgCatalogKeepPersonalParams,
+) -> CoreResult<()> {
+    let (_, _, org_id) = resolve_org_server(core, &params.org_id)?;
+    core.workspaces().mutate_projects(|projects, _, _| {
+        let project = (projects.iter_mut())
+            .find(|project| project.id == params.project_id)
+            .ok_or_else(|| CoreError::from("that project is not on this host"))?;
+        let mark = org_kept_away(&org_id);
+        if !project.kept_separate.contains(&mark) {
+            project.kept_separate.push(mark);
+        }
+        Ok(())
+    })?;
+    core.changed(What::View);
+    Ok(())
+}
+
+/// The projects an org lets the person know about, open to them or not.
+pub(crate) async fn directory(
+    core: &Core,
+    params: OrgCatalogListParams,
+) -> CoreResult<OrgDirectory> {
+    as_host_for_org(core, &params.org_id, Method::GET, "/directory", None).await
+}
+
+/// Asks an org's project managers for a new project, a place in one, or access to one.
+pub(crate) async fn request(
+    core: &Arc<Core>,
+    params: OrgCatalogRequestParams,
+) -> CoreResult<OrgProjectRequest> {
+    #[derive(serde::Deserialize)]
+    struct Asked {
+        request: OrgProjectRequest,
+    }
+    let local = |id: &str| {
+        (core.workspaces().project_info(id))
+            .ok_or_else(|| CoreError::from("that project is not on this host"))
+    };
+    let mut body = match &params.ask {
+        OrgProjectAsk::CreateProject { project_id } => {
+            let project = local(project_id)?;
+            json!({
+                "kind": "create_project",
+                "name": project.name,
+                "slug": super::project_mgmt::slugify_name(&project.name),
+                "repos": super::project_mgmt::repos_for_server(&project).await,
+            })
+        }
+        OrgProjectAsk::AttachRepo {
+            project_id,
+            target_project_id,
+        } => {
+            let repos = super::project_mgmt::repos_for_server(&local(project_id)?).await;
+            if repos.is_empty() {
+                return Err("this project has no repository with a remote to add".into());
+            }
+            json!({
+                "kind": "attach_repo",
+                "targetProjectId": target_project_id,
+                "repos": repos,
+            })
+        }
+        OrgProjectAsk::AccessProject { target_project_id } => json!({
+            "kind": "access_project",
+            "targetProjectId": target_project_id,
+        }),
+    };
+    if let Some(reason) = (params.reason.as_deref())
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+    {
+        body["reason"] = json!(reason);
+    }
+    let asked: Asked = as_host_for_org(
+        core,
+        &params.org_id,
+        Method::POST,
+        "/project-requests",
+        Some(body),
+    )
+    .await?;
+    Ok(asked.request)
+}
+
+/// The person's waiting requests that name one of a local project's repositories.
+pub(crate) async fn requests(
+    core: &Arc<Core>,
+    params: OrgCatalogRequestsParams,
+) -> CoreResult<Vec<OrgProjectRequest>> {
+    #[derive(serde::Deserialize)]
+    struct Asked {
+        requests: Vec<OrgProjectRequest>,
+    }
+    let project = (core.workspaces().project_info(&params.project_id))
+        .ok_or("that project is not on this host")?;
+    let mine: HashSet<String> = (super::project_mgmt::repos_for_server(&project).await)
+        .iter()
+        .filter_map(|repo| repo["remoteUrl"].as_str())
+        .map(normalized_remote)
+        .collect();
+    let mut asked: Asked = as_host_for_org(
+        core,
+        &params.org_id,
+        Method::GET,
+        "/project-requests?mine=true&status=pending",
+        None,
+    )
+    .await?;
+    asked.requests.retain(|request| {
+        (request.proposed_repos.iter())
+            .any(|repo| mine.contains(&normalized_remote(&repo.remote_url)))
+    });
+    Ok(asked.requests)
+}
+
+pub(crate) async fn cancel_request(
+    core: &Core,
+    params: OrgCatalogCancelRequestParams,
+) -> CoreResult<()> {
+    let request_id = validate_path_segment("requestId", &params.request_id)?;
+    let suffix = format!("/project-requests/{request_id}/cancel");
+    as_host_json_for_org(core, &params.org_id, Method::POST, &suffix, Some(json!({}))).await?;
+    Ok(())
 }
 
 /// Attaches a repository to an org catalog project (`POST /ee/v1/orgs/:orgId/projects/:projectId/repos`).
@@ -2194,7 +2334,7 @@ pub(crate) async fn detach_local(core: &Arc<Core>, project_id: &str) -> CoreResu
     keep_local_inner(core, project_id, true).await
 }
 
-async fn keep_local_inner(
+pub(crate) async fn keep_local_inner(
     core: &Arc<Core>,
     project_id: &str,
     allow_active: bool,
