@@ -1,5 +1,6 @@
 import type {
   Org,
+  OrgDomainJoining,
   OrgOffer,
   OrgPolicy,
   OrgRole,
@@ -11,7 +12,7 @@ import { useCallback, useEffect, useEffectEvent, useState } from "react";
 import { problemText } from "./api.ts";
 import { useClient } from "./client.ts";
 import { loadLogos } from "./logos.ts";
-import type { OrgPage } from "./navigation.ts";
+import { seesExtraPage } from "./extensions.tsx";
 
 const LAST_KEY = "sikemux.org";
 
@@ -44,9 +45,10 @@ export function manages(actor: OrgRole, role: OrgRole): boolean {
 }
 
 /** Whether the org's page is one the API answers someone with this role. `billed` is whether billing answers them at all. */
-export function seesPage(org: Org, page: OrgPage, billed: boolean): boolean {
-  if (["people", "groups", "repos", "policy", "details"].includes(page))
-    return true;
+export function seesPage(org: Org, page: string, billed: boolean): boolean {
+  const extra = seesExtraPage(org, page);
+  if (extra !== undefined) return extra;
+  if (["people", "policy", "settings"].includes(page)) return true;
   return page === "billing" ? billed && org.role === "owner" : runs(org);
 }
 
@@ -138,6 +140,11 @@ export function useLoad<T>(load: () => Promise<T>, key: string) {
   const again = useCallback(() => setRound((last) => last + 1), []);
   return { ...state, again };
 }
+
+export const JOINING_WORDS: Record<OrgDomainJoining, string> = {
+  open: "Join on their own",
+  offered: "Offered at sign-in",
+};
 
 export const RULE_WORDS: Record<OrgPolicy["ruleAdding"], string> = {
   every_member: "Every member",

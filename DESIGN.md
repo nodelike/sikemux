@@ -2,7 +2,7 @@
 
 Premium and dense, in the spirit of shadcn. Every value lives in the app's
 `app/src/theme.rs`, most of them in its `Tokens`; the share page carries the same values as the
-CSS variables named below. This covers Sikemux's own UI, not pages or mockups
+CSS variables named below, and the web console its own ramp of them. This covers Sikemux's own UI, not pages or mockups
 made for other apps.
 
 ## Settled
@@ -257,6 +257,32 @@ made for other apps.
 - Colours come from the tokens, so every theme looks right.
 - UI icons are Lucide's, copied into `shared/ui/Icons.tsx` on its 24 grid at
   stroke 2 with round ends; a glyph Lucide lacks is drawn the same way.
+
+## Web console
+
+app.sikemux.com's account and org pages are the same design in a browser: `server/app/src/kit`
+holds the tokens (`theme.css`) and every shared part (`kit.css`, `index.ts`). A page is made of
+those parts and has no colours or sizes of its own.
+
+- **Frame.** A 56px strip of workspaces on `--surface-strip` (the mark, you, a hairline, your orgs,
+  add), a 232px sidebar on `--surface-side`, then one 1040px column centred on `--surface`, so a
+  title keeps its left edge from page to page. The sidebar folds to icons, on its own from 701 to
+  900px. At 700px and under the strip lies along the top with add always in view, and pages move to
+  a bar along the bottom, the rest behind More.
+- **Ground.** Flat surfaces and hairlines, sign-in included. No canvas, grain or picture.
+- **Tables** are cards that open on their column headers. Search, filters and counts sit above the
+  card, never in it. A narrow table folds columns into the line under the name rather than scroll.
+- **One solid button** a page or dialog, in the text's colour. Cancel is a quiet button. A
+  destructive step asks in a dialog; what can't be done yet is dimmed, with the reason beside it.
+- **Loading** draws the page's own title, search and headers at once, and `--bone` shapes at the
+  height of what they stand for. A circle stands only for a person.
+- **Dialogs**, menus and drawers sit on `--surface-overlay`; a dialog has the 14px radius and
+  opens over `--veil`. A radio is a fixed 18px circle, whatever text is beside it.
+- **Light and dark** are one ramp under the same names. In light, cards are white with
+  `--shadow-card`, and `--accent` deepens to `#7450c7` to stay readable. Account's Appearance picks
+  Dark, Light or System for that browser, set before the first paint. Shared chats and pages stay
+  dark.
+- An email address is masked wherever it isn't being typed.
 
 ## Tokens
 

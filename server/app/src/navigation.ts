@@ -1,12 +1,14 @@
 import { useEffect, useState, type MouseEvent } from "react";
 
 import { config } from "./config.ts";
+import { extraPages } from "./extensions.tsx";
 
 export const DELETE_ACCOUNT = "/delete-account";
 export const CONSENT = "/oauth-consent";
 export const AUTH_CALLBACK = "/auth/callback";
 export const HOST = "/host";
 export const HOSTS = "/hosts";
+export const APPS = "/hosts/apps";
 export const CONNECTORS = "/connectors";
 export const BILLING = "/billing";
 export const PRICING = "/pricing";
@@ -22,6 +24,7 @@ const PAGES = new Set([
   "/",
   CONNECTORS,
   HOSTS,
+  APPS,
   BILLING,
   TEAM,
   START,
@@ -30,26 +33,54 @@ const PAGES = new Set([
 ]);
 
 export const ORG_PAGES = {
-  people: "Members",
-  groups: "Groups",
-  domains: "Domains",
-  repos: "Repositories",
-  policy: "Rules",
+  people: "People & groups",
+  policy: "Policies & approvals",
   billing: "Billing",
   "audit-log": "Audit log",
-  details: "Settings",
+  settings: "Settings",
 } as const;
 
 export type OrgPage = keyof typeof ORG_PAGES;
 
-export function orgPath(orgId: string, page: OrgPage = "people"): string {
-  return `/orgs/${orgId}/${page}`;
+/** Where links to pages that are now part of another one go. Released Macs open `repos`. */
+const MOVED: Record<string, [OrgPage, ...string[]]> = {
+  groups: ["people", "groups"],
+  repos: ["policy"],
+  domains: ["settings"],
+  details: ["settings"],
+};
+
+/** An org's page, and the parts of the address under it: `orgPath(id, "people", "groups")`. */
+export function orgPath(
+  orgId: string,
+  page: string = "people",
+  ...under: string[]
+): string {
+  return ["/orgs", orgId, page, ...under].join("/");
 }
 
+export type OrgRoute = {
+  id: string;
+  page: string;
+  under: string[];
+  /** The address this one is now at. */
+  moved?: string;
+};
+
 /** The org and the page of it a path names. */
-export function orgRoute(path: string): { id: string; page: OrgPage } | null {
-  const [, id, page] = /^\/orgs\/([^/]+)\/([^/]+)\/?$/.exec(path) ?? [];
-  return id && page && page in ORG_PAGES ? { id, page: page as OrgPage } : null;
+export function orgRoute(path: string): OrgRoute | null {
+  const [, id, page, rest = ""] =
+    /^\/orgs\/([^/]+)\/([^/]+)((?:\/[^/]+)*)\/?$/.exec(path) ?? [];
+  if (!id || !page) return null;
+  const under = rest.split("/").filter(Boolean);
+  const to = MOVED[page];
+  if (to) {
+    const [at, ...below] = to;
+    return { id, page: at, under: below, moved: orgPath(id, ...to) };
+  }
+  return page in ORG_PAGES || extraPages.some((extra) => extra.page === page)
+    ? { id, page, under }
+    : null;
 }
 
 export function foldRoute(path: string): string | null {

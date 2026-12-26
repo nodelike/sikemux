@@ -1,6 +1,6 @@
 import { hashOf } from "@sikemux/protocol/avatar";
 
-/** The colours a page's dots and accents use, read from the tokens at the top of app.css. */
+/** The colours an org's drawn picture uses, read from the tokens in kit/theme.css. */
 export type Scene = {
   tint: string;
   alt: string;
@@ -39,11 +39,4 @@ export function sceneOf(name: SceneName): Scene {
 
 export function orgScene(orgId: string): SceneName {
   return ORG_SCENES[hashOf(orgId) % ORG_SCENES.length] ?? "teal";
-}
-
-export function wear(scene: Scene, element = document.documentElement) {
-  element.style.setProperty("--tint", scene.tint);
-  element.style.setProperty("--alt", scene.alt);
-  element.style.setProperty("--bright", scene.bright);
-  element.style.setProperty("--deep", scene.deep);
 }

@@ -1,0 +1,142 @@
+/* The web console's colours and sizes, dark then light. DESIGN.md names what each is for. */
+:root {
+  --surface-strip: #060607;
+  --surface-strip-on: #1a1a1c;
+  --surface-sunken: #060607;
+  --surface-side: #08080a;
+  --surface: #0b0b0d;
+  --surface-card: #0e0e10;
+  --surface-head: #111113;
+  --surface-well: #0b0b0d;
+  --surface-raised: #171719;
+  --surface-overlay: #121214;
+  --surface-tin: #ffffff0a;
+  --surface-hover: #ffffff08;
+  --surface-chosen: #ffffff12;
+  --surface-active: #ffffff17;
+
+  --text-primary: #ededef;
+  --text-secondary: #abacb2;
+  --text-tertiary: #8a8b92;
+  --text-disabled: #5e5f66;
+
+  --border: #1e1e21;
+  --border-faint: #1a1a1d;
+  --border-row: #18181a;
+  --border-strong: #28282b;
+
+  --accent: #a277ff;
+  --accent-ink: #b698ff;
+  --accent-soft: #a277ff24;
+  --on-accent: #0f0b1a;
+  --live: #61ffca;
+  --warn: #ffca85;
+  --danger: #ff6767;
+  --danger-soft: #ff67671a;
+  --on-danger: #1a0608;
+  --solid: #ededef;
+  --on-solid: #0b0b0d;
+
+  --switch-off: #2c2c30;
+  --segment: #ffffff0a;
+  --segment-on: #2c2c30;
+  --bone: #29292d;
+  --glint: #ffffff14;
+  --veil: #0009;
+
+  --shadow-card:
+    inset 0 1px 0 #ffffff08, 0 1px 2px #0005, 0 6px 16px -8px #0007;
+  --shadow-control: inset 0 1px 0 #ffffff08, 0 1px 2px #0004;
+  --shadow-solid: inset 0 1px 0 #fff6, 0 1px 2px #0006;
+  --shadow-chosen:
+    inset 0 0 0 1px #28282b, inset 0 1px 0 #ffffff08, 0 1px 2px #0004;
+  --shadow-float: 0 0 0 1px #262629, 0 16px 40px #000c;
+
+  /* A person's or an org's drawn mark: tint, alt, bright, deep. */
+  --scene-you: #a277ff #ff6ac1 #f6f1ff #4a2ca8;
+  --scene-blue: #82d9ff #a277ff #f2fbff #1f5f9c;
+  --scene-rose: #ff6ac1 #ffca85 #fff0f8 #8c1f63;
+  --scene-moss: #61ffca #82d9ff #eefff9 #0f7a5c;
+  --scene-amber: #ffca85 #ff6ac1 #fff8ec #8f5a1c;
+  --scene-teal: #61ffca #a277ff #eefff9 #2b5f8c;
+  --scene-plan: #a277ff #ffca85 #f6f1ff #4a2ca8;
+  --avatar-people: #a277ff #ff6ac1 #82d9ff #61ffca #ffca85;
+
+  --radius-1: 4px;
+  --radius-2: 6px;
+  --radius-control: 7px;
+  --radius-3: 9px;
+  --radius-card: 12px;
+  --radius-4: 14px;
+
+  --strip-w: 56px;
+  --rail-w: 232px;
+  --page-w: 1040px;
+  --gutter: 28px;
+  --control: 32px;
+  --control-small: 28px;
+  --row-h: 52px;
+
+  --dur-1: 90ms;
+  --dur-2: 140ms;
+  --dur-3: 220ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ui: "Figtree", system-ui, -apple-system, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  --surface-strip: #f3f3f4;
+  --surface-strip-on: #fff;
+  --surface-sunken: #f7f7f8;
+  --surface-side: #fafafb;
+  --surface: #fff;
+  --surface-card: #fff;
+  --surface-head: #fbfbfc;
+  --surface-well: #fff;
+  --surface-raised: #fff;
+  --surface-overlay: #fff;
+  --surface-tin: #0000000a;
+  --surface-hover: #00000006;
+  --surface-chosen: #0000000d;
+  --surface-active: #00000012;
+
+  --text-primary: #18181b;
+  --text-secondary: #4b4b52;
+  --text-tertiary: #696971;
+  --text-disabled: #8f8f97;
+
+  --border: #e6e6e8;
+  --border-faint: #ececee;
+  --border-row: #f0f0f1;
+  --border-strong: #dcdcdf;
+
+  --accent: #7450c7;
+  --accent-ink: #6540b8;
+  --accent-soft: #7450c71a;
+  --on-accent: #fff;
+  --live: #0f9d74;
+  --warn: #a8650a;
+  --danger: #c33149;
+  --danger-soft: #c3314914;
+  --on-danger: #fff;
+  --solid: #18181b;
+  --on-solid: #fff;
+
+  --switch-off: #cdcdd2;
+  --segment: #ececef;
+  --segment-on: #fff;
+  --bone: #e5e5e8;
+  --glint: #ffffffb8;
+  --veil: #00000055;
+
+  --shadow-card: 0 1px 2px #0000000d, 0 8px 20px -12px #00000024;
+  --shadow-control: 0 1px 2px #00000012;
+  --shadow-solid: inset 0 1px 0 #ffffff2e, 0 1px 2px #00000040;
+  --shadow-chosen: 0 0 0 1px #0000000f, 0 1px 3px #00000026;
+  --shadow-float: 0 0 0 1px #00000014, 0 16px 40px #0000001f;
+
+  color-scheme: light;
+}
