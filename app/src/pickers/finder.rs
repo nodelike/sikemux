@@ -123,8 +123,11 @@ impl ProjectFiles {
         })
     }
 
-    /// Where `entry`, a file or a folder, is on disk in a project of several folders.
+    /// Where `entry`, a file or a folder, is on disk, once the core has named the project's folders.
     pub fn path_in_root(&self, entry: &str) -> Option<PathBuf> {
+        if let [only] = self.roots.as_slice() {
+            return Some(only.resolve(entry));
+        }
         let (root, inside) = self.root_of(entry)?;
         Some(match inside {
             "" => PathBuf::from(&root.path),

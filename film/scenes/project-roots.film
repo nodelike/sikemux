@@ -83,7 +83,9 @@ settle 1
 key escape
 settle 1
 click "Brand refresh"
-settle 3
+settle 2
+move 900,600
+settle 1
 snap project-roots-none
 prefer themeId aura-day
 settle 1
@@ -101,10 +103,22 @@ settle 1
 key escape
 settle 1
 click "Mobile app"
-settle 3
+settle 2
+move 900,600
+settle 1
 snap project-roots-elsewhere
 prefer themeId aura-day
 settle 1
 snap project-roots-elsewhere-light
+prefer themeId aura-noir
+settle 1
+click 92,204
+settle 2
+move 900,300
+settle 1
+snap project-roots-elsewhere-files
+prefer themeId aura-day
+settle 1
+snap project-roots-elsewhere-files-light
 prefer themeId aura-noir
 settle 1

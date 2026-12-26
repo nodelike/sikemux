@@ -214,6 +214,8 @@ pub(super) fn empty(
         return None;
     }
     let away = org_projects::elsewhere(project).next().is_some();
+    let gettable =
+        away && project.cloning.is_none() && !project.space_home && !Access::of(project).ended();
     let (title, why) = if project.cloning.is_some() {
         (
             t!("Cloning…"),
@@ -221,8 +223,12 @@ pub(super) fn empty(
         )
     } else if away {
         (
-            t!("The code isn't on this computer yet"),
-            t!("Get it to browse and edit its files here."),
+            t!("The code isn't on this host yet"),
+            if gettable {
+                t!("Get it to browse and edit its files here.")
+            } else {
+                t!("Its files show here once a repository is.")
+            },
         )
     } else if bare {
         (
@@ -236,7 +242,7 @@ pub(super) fn empty(
         )
     };
     let mut state = ui::EmptyState::new(Icon::Folder, title).why(why);
-    if away && attaches(bench, project) {
+    if gettable {
         let project = project.clone();
         state = state.action(
             Button::new("files-get-code", t!("Get the code…"), Variant::Outline)
@@ -283,7 +289,7 @@ pub(super) fn empty(
     )
 }
 
-/// Whether folders of this computer can be added to `project` from here.
+/// Whether folders of this host can be added to `project` from here.
 fn attaches(bench: &Workbench, project: &ProjectInfo) -> bool {
     bench.place() == Place::This
         && !project.space_home
@@ -430,14 +436,22 @@ fn away_row(
             .when(!Access::of(project).ended(), |buttons| {
                 buttons
                     .child(
-                        Button::new(("files-away-clone", index), t!("Clone"), Variant::Ghost)
-                            .sized(20., 6., TEXT_2XS)
-                            .on_click(clone),
+                        Button::new(
+                            SharedString::from(format!("{}-away-clone-{index}", under.name())),
+                            t!("Clone"),
+                            Variant::Ghost,
+                        )
+                        .sized(20., 6., TEXT_2XS)
+                        .on_click(clone),
                     )
                     .children(links.then(|| {
-                        Button::new(("files-away-link", index), link_label, Variant::Ghost)
-                            .sized(20., 6., TEXT_2XS)
-                            .on_click(link)
+                        Button::new(
+                            SharedString::from(format!("{}-away-link-{index}", under.name())),
+                            link_label,
+                            Variant::Ghost,
+                        )
+                        .sized(20., 6., TEXT_2XS)
+                        .on_click(link)
                     }))
             })
             .into_any_element()
@@ -610,7 +624,8 @@ fn of_row(
             },
         ));
     }
-    let Some(folder) = whole.filter(|root| root.kind == LocalRootKind::Folder) else {
+    let open = (bench.project()).is_some_and(|project| Access::of(project) == Access::Open);
+    let Some(folder) = whole.filter(|root| open && root.kind == LocalRootKind::Folder) else {
         return popup;
     };
     let (this, id) = (this.clone(), folder.id.clone());
