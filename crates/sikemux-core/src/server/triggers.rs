@@ -341,6 +341,7 @@ struct Firing {
     in_flight: Option<FiringGuard>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Late {
     HostOff(u64),
     ChatClosed(u64),

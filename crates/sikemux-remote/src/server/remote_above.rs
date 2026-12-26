@@ -59,6 +59,8 @@ pub struct RemoteAbove {
     pub hosts_device_connected: fn(&Core, &str),
     /// Shared pages waiting to upload try again at once.
     pub page_shares_retry_now: fn(&Core),
+    /// Triggers and mail watchers re-evaluate wall-clock deadlines after wake or network return.
+    pub triggers_wake: fn(&Core),
     /// The host signed in to an account, so shared pages waiting on sign-in try again.
     pub page_shares_signed_in: fn(&Core),
     /// The links to other hosts are looked at again.

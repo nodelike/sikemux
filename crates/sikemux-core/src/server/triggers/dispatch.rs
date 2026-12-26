@@ -713,21 +713,26 @@ pub(crate) fn mirror(core: &Core, identity: &str, value: Value) -> Result<(), St
 
 /// Promotes dormant mirrored triggers into active triggers when this host takes over as home.
 pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief_id: &str) {
-    let taken = {
+    let list = {
         let mut mirrored = core.triggers().mirrored.locked();
-        let list = mirrored.remove(identity);
-        let save = list
-            .as_ref()
-            .and_then(|_| core.triggers().mirrored_kept.prepare(&*mirrored));
-        (list, save)
-    };
-    if let Some(save) = taken.1 {
-        save.write_blocking();
-    }
-    let Some(list) = taken.0.filter(|list| !list.is_empty()) else {
-        return;
+        match mirrored.get(identity) {
+            Some(list) if !list.is_empty() => list.clone(),
+            Some(_) => {
+                let save = mirrored
+                    .remove(identity)
+                    .and_then(|_| core.triggers().mirrored_kept.prepare(&*mirrored));
+                drop(mirrored);
+                if let Some(save) = save {
+                    save.write_blocking();
+                }
+                return;
+            }
+            None => return,
+        }
     };
     let now = epoch_ms();
+    // Insert active triggers before removing from `mirrored` so concurrent webhook deliveries
+    // never see a gap where the hook looks orphaned.
     core.triggers().change(|state| {
         for item in list {
             let duplicate = state.triggers.iter().any(|existing| {
@@ -778,6 +783,15 @@ pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief
             });
         }
     });
+    let save = {
+        let mut mirrored = core.triggers().mirrored.locked();
+        mirrored
+            .remove(identity)
+            .and_then(|_| core.triggers().mirrored_kept.prepare(&*mirrored))
+    };
+    if let Some(save) = save {
+        save.write_blocking();
+    }
     core.triggers().wake.now();
     super::super::board::triggers_changed(core, project_folder);
     core.changed(What::Read(super::super::changed::Topic::Playbook));
@@ -790,27 +804,27 @@ pub(crate) fn stood_down(
     project_folder: &str,
     chief_id: &str,
 ) {
-    let removed: Vec<Trigger> = core.triggers().change(|state| {
-        let mut demoted = Vec::new();
-        let mut kept = Vec::with_capacity(state.triggers.len());
-        for trigger in state.triggers.drain(..) {
-            let matches = trigger.is_replicable()
-                && (trigger.project_folder() == Some(project_folder)
-                    || (!trigger.is_project_scoped() && trigger.agent_id == chief_id));
-            if matches {
-                demoted.push(trigger);
-            } else {
-                kept.push(trigger);
-            }
-        }
-        state.triggers = kept;
-        demoted
-    });
-    if removed.is_empty() {
+    let demoted: Vec<Trigger> = {
+        let state = core.triggers().state.locked();
+        state
+            .triggers
+            .iter()
+            .filter(|trigger| {
+                trigger.is_replicable()
+                    && (trigger.project_folder() == Some(project_folder)
+                        || (!trigger.is_project_scoped() && trigger.agent_id == chief_id))
+            })
+            .cloned()
+            .collect()
+    };
+    if demoted.is_empty() {
         return;
     }
+    let demoted_ids: Vec<u64> = demoted.iter().map(|trigger| trigger.id).collect();
+    // Record in `mirrored` before removing from active triggers so concurrent webhook deliveries
+    // never treat a handed-over hook as orphaned and delete it remotely.
     if let Some(identity) = identity {
-        let list: Vec<ReplicatedTrigger> = removed
+        let list: Vec<ReplicatedTrigger> = demoted
             .into_iter()
             .map(|trigger| {
                 let binding = Some(trigger.binding());
@@ -844,6 +858,11 @@ pub(crate) fn stood_down(
             save.write_blocking();
         }
     }
+    core.triggers().change(|state| {
+        state
+            .triggers
+            .retain(|trigger| !demoted_ids.contains(&trigger.id));
+    });
     super::super::board::triggers_changed(core, project_folder);
     core.changed(What::Read(super::super::changed::Topic::Playbook));
 }

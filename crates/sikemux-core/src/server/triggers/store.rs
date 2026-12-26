@@ -493,6 +493,13 @@ impl Triggers {
         out
     }
 
+    pub(super) fn has_mirrored_hook(&self, hook_id: &str) -> bool {
+        self.mirrored.locked().values().any(|list| {
+            list.iter()
+                .any(|trigger| trigger.hook_id.as_deref() == Some(hook_id))
+        })
+    }
+
     /// Pops due triggers and advances repeating schedules to their next fire time.
     pub(super) fn take_due(&self, core: Option<&Arc<Core>>, now: u64) -> Due {
         let mut state = self.state.locked();
@@ -548,7 +555,7 @@ impl Triggers {
             if trigger.check.is_some() {
                 looking.push(trigger.id);
                 moved.push(trigger.clone());
-            } else if !late || (last && trigger.paused.is_none()) {
+            } else if !late || (last && (trigger.paused.is_none() || trigger.reopens_chat())) {
                 firing.push(Firing {
                     trigger: trigger.clone(),
                     late: late.then_some(Late::HostOff(due)),
