@@ -57,12 +57,8 @@ const PAD: f32 = 12.;
 const HEAD: f32 = 34.;
 /// How long a message that just arrived runs along its line, in seconds.
 const PULSE: f32 = 0.9;
-/// How long the view and the dimming take to get most of the way to where they are going.
+/// How long the view takes to get most of the way to where it is going.
 const GLIDE: f32 = 0.07;
-const FADE: f32 = 0.05;
-/// What is left of an agent and of a line with nothing to do with the one pointed at.
-const DIMMED: f32 = 0.24;
-const DIMMED_LINE: f32 = 0.18;
 const PEEK_WIDTH: f32 = 264.;
 
 /// Where the map sits in its room, and how close it is.
@@ -140,14 +136,12 @@ struct Link {
     label: String,
     /// When the message that has just arrived set out along it.
     pulse: Option<Instant>,
-    lit: f32,
 }
 
 /// An agent on the map, whose place in the physics is its place in the list.
 struct Dot {
     id: String,
     radius: f32,
-    lit: f32,
 }
 
 /// What the pressed pointer is doing.
@@ -262,9 +256,6 @@ impl Map {
                         (_, true) => 21.,
                         _ => 17.,
                     },
-                    lit: (self.dots.iter())
-                        .find(|dot| dot.id == agent.agent_id)
-                        .map_or(1., |dot| dot.lit),
                 }
             })
             .collect();
@@ -308,16 +299,12 @@ impl Map {
         let lead_of = |id: &str| place(agents.get(id)?.parent_agent_id.as_deref()?);
         let mut links = Vec::new();
         let mut link = |tie, ends, strength, label, pulse| {
-            let lit = (self.links.iter())
-                .find(|link| link.tie == tie && link.ends == ends)
-                .map_or(1., |link| link.lit);
             links.push(Link {
                 tie,
                 ends,
                 strength,
                 label,
                 pulse,
-                lit,
             });
         };
         for (at, dot) in self.dots.iter().enumerate() {
@@ -477,7 +464,7 @@ impl Map {
         on_disc.or_else(on_name).map(|(place, _)| place)
     }
 
-    /// The agent the rest of the map makes way for: the one in hand, else the one pointed at.
+    /// The agent in hand, else the one pointed at.
     fn lens(&self) -> Option<usize> {
         match &self.press {
             Some(Press::Agent { at, .. }) => Some(*at),
@@ -486,32 +473,11 @@ impl Map {
         }
     }
 
-    fn dot_goal(&self, at: usize) -> f32 {
-        let Some(lens) = self.lens() else {
-            return 1.;
-        };
-        let tied =
-            (self.links.iter()).any(|link| link.ends == (lens, at) || link.ends == (at, lens));
-        match lens == at || tied {
-            true => 1.,
-            false => 0.,
-        }
-    }
-
-    fn link_goal(&self, link: &Link) -> f32 {
-        match self.lens() {
-            Some(lens) if link.ends.0 != lens && link.ends.1 != lens => 0.,
-            _ => 1.,
-        }
-    }
-
     /// Whether anything on the map is on its way somewhere.
     fn moving(&self) -> bool {
         self.physics.awake()
             || self.camera != self.goal
-            || (self.dots.iter().enumerate()).any(|(at, dot)| dot.lit != self.dot_goal(at))
-            || (self.links.iter())
-                .any(|link| link.pulse.is_some() || link.lit != self.link_goal(link))
+            || (self.links.iter()).any(|link| link.pulse.is_some())
     }
 
     /// Moves everything on to `now`, or straight to where it is going while the person asked for
@@ -533,24 +499,7 @@ impl Map {
             false => 1. - (-seconds / over).exp(),
         };
         self.camera = self.camera.towards(self.goal, share(GLIDE));
-        let fade = |lit: f32, goal: f32| {
-            let next = lit + (goal - lit) * share(FADE);
-            match (next - goal).abs() < 0.02 {
-                true => goal,
-                false => next,
-            }
-        };
-        let lit: Vec<f32> = (self.dots.iter().enumerate())
-            .map(|(at, dot)| fade(dot.lit, self.dot_goal(at)))
-            .collect();
-        for (dot, lit) in self.dots.iter_mut().zip(lit) {
-            dot.lit = lit;
-        }
-        let lit: Vec<f32> = (self.links.iter())
-            .map(|link| fade(link.lit, self.link_goal(link)))
-            .collect();
-        for (link, lit) in self.links.iter_mut().zip(lit) {
-            link.lit = lit;
+        for link in &mut self.links {
             let running = |began: &Instant| {
                 !still && now.saturating_duration_since(*began).as_secs_f32() < PULSE
             };
@@ -899,6 +848,7 @@ struct Drawn {
     width: f32,
     dashes: Option<[f32; 2]>,
     arrow: bool,
+    near: bool,
     ink: Hsla,
     pulse: Option<Instant>,
 }
@@ -1023,14 +973,13 @@ fn lines(
     let mut lines: Vec<Drawn> = (map.links.iter())
         .map(|link| {
             let (a, b) = link.ends;
-            let shown = DIMMED_LINE + (1. - DIMMED_LINE) * link.lit;
             let at_work = agents.get(b).copied().flatten().is_some_and(|agent| {
                 matches!(
                     agent.state,
                     SwarmAgentState::Working | SwarmAgentState::Starting
                 )
             });
-            let near = lens.is_some() && link.lit > 0.5;
+            let near = lens.is_some_and(|at| a == at || b == at);
             let (bow, width, dashes, ink) = match link.tie {
                 Tie::Spawned => (
                     0.,
@@ -1047,9 +996,17 @@ fn lines(
                     26. * zoom,
                     if near { 2. } else { 1.5 },
                     None,
-                    t.accent.opacity(link.strength),
+                    t.accent.opacity(match near {
+                        true => link.strength.max(0.85),
+                        false => link.strength,
+                    }),
                 ),
-                Tie::Clash => (-26. * zoom, 1.5, Some([5., 5.]), t.danger),
+                Tie::Clash => (
+                    -26. * zoom,
+                    if near { 2. } else { 1.5 },
+                    Some([5., 5.]),
+                    t.danger,
+                ),
             };
             let arrow = link.tie == Tie::Message;
             let curve = Curve::between(end(a, 3.), end(b, if arrow { 6. } else { 3. }), bow);
@@ -1064,12 +1021,13 @@ fn lines(
                 width,
                 dashes,
                 arrow,
-                ink: ink.opacity(shown),
+                near,
+                ink,
                 pulse: link.pulse,
             }
         })
         .collect();
-    lines.sort_by_key(|line| (line.arrow, line.dashes.is_some()));
+    lines.sort_by_key(|line| (line.near, line.arrow, line.dashes.is_some()));
     lines
 }
 
@@ -1165,7 +1123,7 @@ pub fn map(bench: &Workbench, view: &SwarmSafetyView, cx: &mut Context<Workbench
         .collect();
     let lens = map.lens();
     let rows = map.rows.borrow();
-    // The one the map makes way for is drawn last, so nothing covers what it says.
+    // The one pointed at or dragged is drawn last, so nothing covers what it says.
     let mut order: Vec<usize> = (0..map.dots.len()).collect();
     order.sort_by_key(|at| Some(*at) == lens);
     let mut nodes: Vec<AnyElement> = Vec::new();
@@ -1186,7 +1144,6 @@ pub fn map(bench: &Workbench, view: &SwarmSafetyView, cx: &mut Context<Workbench
             let look = Look {
                 centre: (x, y),
                 radius: (dot.radius * camera.zoom).max(5.),
-                shown: DIMMED + (1. - DIMMED) * dot.lit,
                 lens: lens == Some(at),
                 chosen: map.chosen.as_deref() == Some(dot.id.as_str()),
                 clashing: model::clash_of(view, &dot.id).is_some(),
@@ -1228,7 +1185,7 @@ pub fn map(bench: &Workbench, view: &SwarmSafetyView, cx: &mut Context<Workbench
                 .map(|along| curve.at(along))
                 .find(|place| !covered(*place))
                 .unwrap_or_else(|| curve.at(0.5));
-            clash_label(&link.label, place, DIMMED + (1. - DIMMED) * link.lit, &t)
+            clash_label(&link.label, place, &t)
         })
         .collect();
     let peek = (map.chosen.as_deref())
@@ -1266,7 +1223,7 @@ pub fn map(bench: &Workbench, view: &SwarmSafetyView, cx: &mut Context<Workbench
 }
 
 /// The file two agents clash over, on the line between them.
-fn clash_label(label: &str, middle: Pair, shown: f32, t: &Tokens) -> AnyElement {
+fn clash_label(label: &str, middle: Pair, t: &Tokens) -> AnyElement {
     const WIDE: f32 = 110.;
     div()
         .absolute()
@@ -1274,7 +1231,6 @@ fn clash_label(label: &str, middle: Pair, shown: f32, t: &Tokens) -> AnyElement 
         .top(px(middle.1 - 9.))
         .w(px(WIDE))
         .h(px(18.))
-        .opacity(shown)
         .flex()
         .items_center()
         .justify_center()
@@ -1472,12 +1428,11 @@ fn frame(
         .into_any_element()
 }
 
-/// How one agent is drawn: where, how big, how strongly and with how much said under it.
+/// How one agent is drawn: where, how big and with how much said under it.
 #[derive(Clone, Copy)]
 struct Look {
     centre: Pair,
     radius: f32,
-    shown: f32,
     lens: bool,
     chosen: bool,
     clashing: bool,
@@ -1492,12 +1447,7 @@ fn node(
     t: &Tokens,
     cx: &App,
 ) -> [AnyElement; 2] {
-    let Look {
-        centre,
-        radius,
-        shown,
-        ..
-    } = look;
+    let Look { centre, radius, .. } = look;
     let quiet = matches!(
         agent.state,
         SwarmAgentState::Frozen | SwarmAgentState::Asleep | SwarmAgentState::Stopped
@@ -1518,15 +1468,21 @@ fn node(
     let halo = (tint.filter(|_| calls || look.lens)).or(look.lens.then_some(t.text_tertiary));
     let halo = halo.map(|tint| {
         let (out, strength) = match look.lens {
-            true => (6., 0.24),
+            true => (5., 0.22),
             false => (4., 0.14),
         };
         circle(radius + out).bg(tint.opacity(strength))
     });
-    let ring = match (look.chosen, tint) {
-        (true, _) => t.accent,
-        (_, Some(tint)) => tint,
-        (_, None) => t.border_strong,
+    let ring = match (look.chosen, tint, look.lens) {
+        (true, _, _) => t.accent,
+        (_, Some(tint), _) => tint,
+        (_, None, true) => t.text_secondary,
+        (_, None, false) => t.border_strong,
+    };
+    let ring_width = match (look.chosen || look.lens, tint.is_some()) {
+        (true, _) => 2.,
+        (false, true) => 1.75,
+        (false, false) => 1.25,
     };
     let mark = (radius >= 7.).then(|| {
         let mark = super::mark(agent, row, (radius * 1.3).round(), cx);
@@ -1556,14 +1512,13 @@ fn node(
             true => t.surface_overlay,
             false => t.surface_raised,
         })
-        .border(px(if tint.is_some() { 1.75 } else { 1.25 }))
+        .border(px(ring_width))
         .border_color(ring)
         .when(radius >= 12., |disc| disc.shadow(theme::shadow_small()))
         .children(mark);
     let body = div()
         .absolute()
         .size_full()
-        .opacity(shown)
         .children(halo)
         .child(disc)
         .children(cli)
@@ -1641,7 +1596,6 @@ fn said(
         .w(px(wide))
         .flex()
         .justify_center()
-        .opacity(look.shown)
         .when(words.name, |slot| {
             slot.child(
                 div()
@@ -1657,7 +1611,7 @@ fn said(
                             .rounded(radius_2())
                             .bg(t.surface_overlay)
                             .border(theme::border())
-                            .border_color(t.border)
+                            .border_color(t.border_strong)
                             .shadow(theme::shadow_small())
                     })
                     .child(
