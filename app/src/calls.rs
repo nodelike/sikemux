@@ -186,6 +186,10 @@ impl Cards {
                 return Some(opt);
             }
         }
+        // Never auto-arm option 0 on a gated action approval without an explicit choice.
+        if call.action.is_some() {
+            return None;
+        }
         call.options.first()
     }
 
@@ -612,12 +616,18 @@ mod tests {
         .unwrap();
         let mut cards = Cards::default();
         assert!(cards.chosen(&gate).is_empty());
+        assert!(cards.effective_pick(&gate).is_none());
 
         cards.toggle(&gate, "allow");
         assert_eq!(cards.chosen(&gate), ["allow"]);
+        assert_eq!(
+            cards.effective_pick(&gate).map(|opt| opt.id.as_str()),
+            Some("allow")
+        );
 
         cards.toggle(&gate, "allow");
         assert!(cards.chosen(&gate).is_empty());
+        assert!(cards.effective_pick(&gate).is_none());
     }
 
     #[test]

@@ -626,7 +626,7 @@ pub(crate) fn propose_budget_hold(
             label: "Refuse".into(),
             detail: Some("Hold and do not send".into()),
             picture: None,
-            recommended: true,
+            recommended: false,
         },
     ];
     let exact_call_token = issue_exact_call_token(
@@ -722,7 +722,7 @@ pub(crate) fn propose_external_publish(
             label: "Refuse".into(),
             detail: Some("Do not publish externally".into()),
             picture: None,
-            recommended: true,
+            recommended: false,
         },
     ];
     let budget = candidate.map(|cand| budget_record_for(cand, None, &agent_id, &request.project));
@@ -856,7 +856,7 @@ pub(crate) fn propose_mail_send(
             label: "Cancel".into(),
             detail: Some("Keep as draft / do not send".into()),
             picture: None,
-            recommended: true,
+            recommended: false,
         },
     ];
     let budget = candidate.map(|cand| budget_record_for(cand, None, &agent_id, &request.project));
@@ -973,7 +973,7 @@ pub(crate) fn propose_project_apply(
             label: "Refuse".into(),
             detail: Some("Do not apply any changes".into()),
             picture: None,
-            recommended: true,
+            recommended: false,
         },
     ];
 
@@ -1829,5 +1829,125 @@ mod tests {
         let opened = propose_spawn(&core, &other_project, "tainted context").unwrap();
         assert!(opened.to_string().contains("nothing is started yet"));
         assert_eq!(core.harness().questions.open_ids().len(), 2);
+    }
+
+    #[test]
+    fn system_approval_gates_emit_no_recommended_pick() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let req = |id: &str, agent: &str, method: &str| HarnessRequest {
+            id: id.into(),
+            project: "/workspace/org".into(),
+            agent_id: Some(agent.into()),
+            method: method.into(),
+            params: json!({}),
+        };
+
+        propose_project_apply(
+            &core,
+            &req("proj-t3", "chief-org", "project.apply"),
+            "Org: NODELIKE",
+            3,
+            "Organize 20 org projects",
+            &["+ create project Alpha".into()],
+            json!({ "planId": "plan-t3" }),
+            Caller::default(),
+        )
+        .unwrap();
+
+        propose_project_apply(
+            &core,
+            &req("proj-t2", "chief-local", "project.apply"),
+            "Personal",
+            2,
+            "Attach repo to project",
+            &["~ attach repo".into()],
+            json!({ "planId": "plan-t2" }),
+            Caller::default(),
+        )
+        .unwrap();
+
+        let cand = OutboundCandidate {
+            plugin: "mcp.slack".into(),
+            tool: "slack_send_message".into(),
+            scope: OutboundScope::Channel,
+            target: "channel:mcp.slack:#general".into(),
+            display_target: "mcp.slack (#general)".into(),
+            summary: "mcp.slack.send_message".into(),
+            agent_id: "worker-budget".into(),
+            project: "/workspace/org".into(),
+        };
+        propose_budget_hold(
+            &core,
+            &req("budget-1", "worker-budget", "plugins.call"),
+            &cand,
+            json!({ "channel": "#general", "text": "update" }),
+            Caller::default(),
+            BudgetHoldInfo {
+                reason: "cap reached".into(),
+                count: 5,
+                limit: 5,
+            },
+        )
+        .unwrap();
+
+        propose_external_publish(
+            &core,
+            &req("pub-1", "worker-pub", "plugins.call"),
+            "twitter_post",
+            json!({ "text": "launching today" }),
+            Caller::default(),
+            None,
+        )
+        .unwrap();
+
+        propose_mail_send(
+            &core,
+            &req("mail-1", "worker-mail", "mail.send"),
+            "work",
+            "Org: NODELIKE",
+            json!({
+                "to": ["person@example.com"],
+                "subject": "Status",
+                "body": "Hello",
+            }),
+            Caller::default(),
+            None,
+        )
+        .unwrap();
+
+        let spawn_req = HarnessRequest {
+            id: "spawn-no-pick".into(),
+            project: "/workspace/org".into(),
+            agent_id: Some("lead-spawn".into()),
+            method: "agent.spawn".into(),
+            params: json!({ "title": "Deploy helper", "prompt": "Check logs" }),
+        };
+        propose_spawn(&core, &spawn_req, "tainted context").unwrap();
+
+        let views = questions::views(&core);
+        assert_eq!(views.len(), 6);
+        for view in &views {
+            assert!(
+                view.choices.iter().all(|choice| !choice.recommended),
+                "approval gate `{:?}` must not mark any choice as recommended: {:?}",
+                view.header,
+                view.choices
+            );
+        }
+
+        let calls = core.harness().questions.open_calls_for_test();
+        assert_eq!(calls.len(), 6);
+        for call in &calls {
+            assert_eq!(
+                call.pick, None,
+                "approval gate `{:?}` must emit pick: None, got {:?}",
+                call.title, call.pick
+            );
+            assert!(
+                call.action.is_some(),
+                "approval gate `{:?}` must carry an action summary",
+                call.title
+            );
+        }
     }
 }
