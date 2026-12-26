@@ -45,6 +45,112 @@ pub(super) const BUNDLE_TRANSFER_WAIT: Duration = Duration::from_secs(300);
 /// How often a host is asked again whether a worker it may be starting has started.
 const PENDING_AGAIN: Duration = Duration::from_secs(20);
 pub(super) const MAX_PROMPT_BYTES: usize = 64 * 1024;
+const MAX_RESEARCH_CATCHUP_CARDS: usize = 32;
+const MAX_RESEARCH_CATCHUP_BYTES: usize = 128 * 1024;
+
+/// Lightweight Iroh delta catchup carried on `hosts/spawn` so remote workers (`temple` / Org
+/// Sheds) materialize fresh Living Topic Cards into their own OS-local disposable Markdown mirror
+/// before their first turn, without ever passing the lead host's local OS cache path across hosts.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResearchDeltaCatchup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_store_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topic_cards: Vec<crate::server::memory::research::TopicCard>,
+}
+
+pub(crate) fn collect_research_delta_catchup(
+    core: &Core,
+    project: &str,
+) -> Option<ResearchDeltaCatchup> {
+    let scopes = crate::server::memory::sources::resolve_project_source_scopes(core, project);
+    if scopes.is_empty() {
+        return None;
+    }
+    let store_keys: Vec<String> = scopes.into_iter().map(|(k, _)| k).collect();
+    let project_store_key = core.memory().project_store_key(project);
+    let db = core.memory().db().locked();
+    let topic_cards = crate::server::memory::research::collect_recent_topic_cards_conn(
+        db.connection(),
+        &store_keys,
+        MAX_RESEARCH_CATCHUP_CARDS,
+        MAX_RESEARCH_CATCHUP_BYTES,
+    );
+    if topic_cards.is_empty() {
+        return None;
+    }
+    Some(ResearchDeltaCatchup {
+        project_store_key: (!project_store_key.is_empty()).then_some(project_store_key),
+        topic_cards,
+    })
+}
+
+pub(crate) fn apply_research_delta_catchup(
+    core: &Core,
+    project: &str,
+    delta: &ResearchDeltaCatchup,
+) -> Vec<std::path::PathBuf> {
+    if delta.topic_cards.is_empty() {
+        return Vec::new();
+    }
+    let local_scopes = crate::server::memory::sources::resolve_project_source_scopes(core, project);
+    let local_project_key = core.memory().project_store_key(project);
+    let local_org_ids: std::collections::BTreeSet<String> = local_scopes
+        .iter()
+        .filter_map(|(_, org)| org.clone())
+        .collect();
+    let local_project_org_id = local_scopes
+        .iter()
+        .find(|(k, _)| k == &local_project_key)
+        .and_then(|(_, org)| org.clone());
+
+    let mut dirty_scopes: Vec<(String, Option<String>)> = Vec::new();
+    {
+        let db = core.memory().db().locked();
+        let conn = db.connection();
+        for card in delta.topic_cards.iter().take(MAX_RESEARCH_CATCHUP_CARDS) {
+            let mut remapped = card.clone();
+            let direct_scope_permitted = local_scopes
+                .iter()
+                .any(|(k, org)| k == &remapped.store_key && org == &remapped.org_id);
+            if !direct_scope_permitted {
+                let is_lead_project_card = delta
+                    .project_store_key
+                    .as_deref()
+                    .is_some_and(|pk| pk == remapped.store_key);
+                let cross_org_conflict = !local_org_ids.is_empty()
+                    && remapped
+                        .org_id
+                        .as_deref()
+                        .is_some_and(|org| !local_org_ids.contains(org));
+                if cross_org_conflict {
+                    continue;
+                }
+                if is_lead_project_card
+                    || remapped.store_key.starts_with("org:")
+                    || remapped.store_key.starts_with("space:")
+                {
+                    if local_project_key.is_empty() {
+                        continue;
+                    }
+                    remapped.store_key = local_project_key.clone();
+                    remapped.project_key = Some(local_project_key.clone());
+                    remapped.org_id = local_project_org_id.clone();
+                } else {
+                    continue;
+                }
+            }
+            if let Ok((merged, _changed)) =
+                crate::server::memory::research::upsert_merged_topic_card_conn(conn, &remapped)
+            {
+                dirty_scopes.push((merged.store_key, merged.org_id));
+            }
+        }
+    }
+
+    crate::server::memory::mirror::sync_dirty_scopes_for_core(core, &dirty_scopes)
+}
 
 fn text<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
     params
@@ -341,7 +447,7 @@ pub(crate) async fn spawn_on(
         .name(&lead_id)
         .unwrap_or_else(|| lead_id.clone());
     let title = text(params, "title").map(str::to_owned);
-    let spawn_pack = {
+    let (spawn_pack, research_delta) = {
         let (core, project, agent_id, title_str, prompt_str) = (
             core.clone(),
             request.project.clone(),
@@ -350,18 +456,19 @@ pub(crate) async fn spawn_on(
             prompt.clone(),
         );
         blocking(move || {
-            Ok(local::compute_spawn_context_sync(
+            let pack = local::compute_spawn_context_sync(
                 &core,
                 &project,
                 &agent_id,
                 &title_str,
                 &prompt_str,
-            ))
+            );
+            let delta = collect_research_delta_catchup(&core, &project);
+            Ok((pack, delta))
         })
         .await
         .unwrap_or_default()
     };
-    let dynamic_tail = spawn_pack.dynamic_tail.clone();
     let cli_for_card = provider.clone();
     let lead_for_card = lead_id.clone();
     let Handed {
@@ -390,7 +497,10 @@ pub(crate) async fn spawn_on(
             branch: text(params, "branch").map(str::to_owned),
             packed,
             wait: SPAWN_WAIT,
-            dynamic_tail,
+            // Never pass lead-host paths or lead-computed tail across hosts; executing host
+            // applies `research_delta`, syncs its own OS-local mirror, and builds its own tail.
+            dynamic_tail: None,
+            research_delta,
         },
     )
     .await
@@ -480,6 +590,7 @@ pub(crate) struct Handing {
     pub packed: Packed,
     pub wait: Duration,
     pub dynamic_tail: Option<String>,
+    pub research_delta: Option<ResearchDeltaCatchup>,
 }
 
 pub(crate) struct Handed {
@@ -511,6 +622,7 @@ pub(crate) async fn hand_over(
         packed,
         wait,
         dynamic_tail,
+        research_delta,
     } = handing;
     let id = super::call_id();
     let now = epoch_ms();
@@ -546,6 +658,7 @@ pub(crate) async fn hand_over(
         branch,
         code: packed.code.clone(),
         dynamic_tail,
+        research_delta,
     };
     let task = params_of::<asks::Spawn>(&spawn_params);
     let started = match call(core, &link.id, asks::Spawn::METHOD, task, None, wait, &id).await {
@@ -825,6 +938,8 @@ pub(super) struct SpawnParams {
     code: Code,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dynamic_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    research_delta: Option<ResearchDeltaCatchup>,
 }
 
 /// A linked host asks this one to start a worker for its agent.
@@ -909,6 +1024,14 @@ pub(super) async fn start_here(
         Checked::Ready(tree, cwd) => (*tree, cwd),
     };
     let project = core.workspaces().project_of(&cwd);
+    if let Some(delta) = params.research_delta.clone() {
+        let (core_for_delta, project_for_delta) = (core.clone(), project.clone());
+        let _ = blocking(move || {
+            let _ = apply_research_delta_catchup(&core_for_delta, &project_for_delta, &delta);
+            Ok(())
+        })
+        .await;
+    }
     let lead = &params.lead;
     take_lead(core, host, lead, &project);
     let _ = core

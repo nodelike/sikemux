@@ -1173,6 +1173,424 @@ pub(crate) fn save_topic_card_conn(
     })
 }
 
+fn merge_ci_strings(a: &[String], b: &[String], max_len: usize) -> Vec<String> {
+    let mut by_key: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for item in a.iter().chain(b.iter()) {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        by_key
+            .entry(key)
+            .and_modify(|existing| {
+                if trimmed < existing.as_str() {
+                    *existing = trimmed.to_owned();
+                }
+            })
+            .or_insert_with(|| trimmed.to_owned());
+    }
+    by_key.into_values().take(max_len).collect()
+}
+
+fn merge_claims(local: &[TopicClaim], remote: &[TopicClaim]) -> Vec<TopicClaim> {
+    let mut by_id: std::collections::BTreeMap<String, TopicClaim> =
+        std::collections::BTreeMap::new();
+    for claim in local.iter().chain(remote.iter()) {
+        by_id
+            .entry(claim.claim_id.clone())
+            .and_modify(|existing| {
+                let incoming_newer = (claim.updated_at_ms, claim.text.as_str())
+                    > (existing.updated_at_ms, existing.text.as_str());
+                if incoming_newer {
+                    existing.text = claim.text.clone();
+                    if claim.origin_host_id.is_some() {
+                        existing.origin_host_id = claim.origin_host_id.clone();
+                    }
+                } else if existing.origin_host_id.is_none() && claim.origin_host_id.is_some() {
+                    existing.origin_host_id = claim.origin_host_id.clone();
+                }
+                existing.evidence = merge_ci_strings(&existing.evidence, &claim.evidence, 8);
+                // Supersession is monotonic: once superseded on any host, it stays superseded.
+                if claim.status == ClaimStatus::Superseded
+                    || existing.status == ClaimStatus::Superseded
+                {
+                    let pick_superseded = match (existing.status, claim.status) {
+                        (ClaimStatus::Superseded, ClaimStatus::Superseded) => {
+                            if incoming_newer {
+                                claim
+                                    .superseded_by
+                                    .clone()
+                                    .or_else(|| existing.superseded_by.clone())
+                            } else {
+                                existing
+                                    .superseded_by
+                                    .clone()
+                                    .or_else(|| claim.superseded_by.clone())
+                            }
+                        }
+                        (ClaimStatus::Superseded, ClaimStatus::Active) => {
+                            existing.superseded_by.clone()
+                        }
+                        (ClaimStatus::Active, ClaimStatus::Superseded) => {
+                            claim.superseded_by.clone()
+                        }
+                        (ClaimStatus::Active, ClaimStatus::Active) => None,
+                    };
+                    existing.status = ClaimStatus::Superseded;
+                    existing.superseded_by = pick_superseded;
+                }
+                existing.updated_at_ms = existing.updated_at_ms.max(claim.updated_at_ms);
+            })
+            .or_insert_with(|| {
+                let mut cloned = claim.clone();
+                cloned.evidence = merge_ci_strings(&cloned.evidence, &[], 8);
+                cloned
+            });
+    }
+    let mut merged: Vec<TopicClaim> = by_id.into_values().collect();
+    if merged.len() > MAX_CLAIMS {
+        merged.sort_by(|a, b| {
+            let a_active = a.status == ClaimStatus::Active;
+            let b_active = b.status == ClaimStatus::Active;
+            b_active
+                .cmp(&a_active)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                .then_with(|| a.claim_id.cmp(&b.claim_id))
+        });
+        merged.truncate(MAX_CLAIMS);
+        merged.sort_by(|a, b| a.claim_id.cmp(&b.claim_id));
+    }
+    merged
+}
+
+fn merge_dead_ends(local: &[TopicDeadEnd], remote: &[TopicDeadEnd]) -> Vec<TopicDeadEnd> {
+    let mut by_key: std::collections::BTreeMap<String, TopicDeadEnd> =
+        std::collections::BTreeMap::new();
+    for dead in local.iter().chain(remote.iter()) {
+        let key = dead.approach.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        by_key
+            .entry(key)
+            .and_modify(|existing| {
+                let incoming_newer = (dead.recorded_at_ms, dead.reason.as_str())
+                    > (existing.recorded_at_ms, existing.reason.as_str());
+                if !dead.reason.is_empty() && (incoming_newer || existing.reason.is_empty()) {
+                    existing.reason = dead.reason.clone();
+                }
+                if dead.approach < existing.approach {
+                    existing.approach = dead.approach.clone();
+                }
+                existing.evidence = merge_ci_strings(&existing.evidence, &dead.evidence, 8);
+                existing.recorded_at_ms = existing.recorded_at_ms.max(dead.recorded_at_ms);
+            })
+            .or_insert_with(|| {
+                let mut cloned = dead.clone();
+                cloned.evidence = merge_ci_strings(&cloned.evidence, &[], 8);
+                cloned
+            });
+    }
+    by_key.into_values().take(MAX_DEAD_ENDS).collect()
+}
+
+fn merge_op_ids(local: &[String], remote: &[String]) -> Vec<String> {
+    let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for op in local.iter().chain(remote.iter()) {
+        if !op.is_empty() {
+            set.insert(op.clone());
+        }
+    }
+    let mut out: Vec<String> = set.into_iter().collect();
+    if out.len() > MAX_APPLIED_OPS {
+        let excess = out.len() - MAX_APPLIED_OPS;
+        out.drain(0..excess);
+    }
+    out
+}
+
+/// Deterministic, commutative, associative, and idempotent merge of two `TopicCard` replicas
+/// edited concurrently on different hosts.
+pub(crate) fn merge_topic_cards(local: &TopicCard, remote: &TopicCard) -> TopicCard {
+    if local == remote {
+        return local.clone();
+    }
+
+    let local_ops: HashSet<&str> = local.applied_op_ids.iter().map(String::as_str).collect();
+    let remote_ops: HashSet<&str> = remote.applied_op_ids.iter().map(String::as_str).collect();
+    let applied_op_ids = merge_op_ids(&local.applied_op_ids, &remote.applied_op_ids);
+
+    // Deterministic tie-breaker for LWW scalar fields: (updated_at_ms, version, card_id, title).
+    let remote_wins_scalar = (
+        remote.updated_at_ms,
+        remote.version,
+        remote.card_id.as_str(),
+        remote.title.as_str(),
+    ) > (
+        local.updated_at_ms,
+        local.version,
+        local.card_id.as_str(),
+        local.title.as_str(),
+    );
+    let primary = if remote_wins_scalar { remote } else { local };
+    let secondary = if remote_wins_scalar { local } else { remote };
+
+    let claims = merge_claims(&local.claims, &remote.claims);
+    let plain_triggers =
+        merge_ci_strings(&local.plain_triggers, &remote.plain_triggers, MAX_TRIGGERS);
+    let constraints = merge_ci_strings(&local.constraints, &remote.constraints, MAX_CONSTRAINTS);
+    let rejected_dead_ends = merge_dead_ends(&local.rejected_dead_ends, &remote.rejected_dead_ends);
+    let mut source_refs =
+        merge_ci_strings(&local.source_refs, &remote.source_refs, MAX_SOURCE_REFS);
+    for c in &claims {
+        source_refs = merge_ci_strings(&source_refs, &c.evidence, MAX_SOURCE_REFS);
+    }
+    for d in &rejected_dead_ends {
+        source_refs = merge_ci_strings(&source_refs, &d.evidence, MAX_SOURCE_REFS);
+    }
+
+    let created_at_ms = match (local.created_at_ms, remote.created_at_ms) {
+        (0, r) => r,
+        (l, 0) => l,
+        (l, r) => l.min(r),
+    };
+    let updated_at_ms = local.updated_at_ms.max(remote.updated_at_ms);
+
+    let deleted_at_ms = match (local.deleted_at_ms, remote.deleted_at_ms) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(del_ts), None) => (del_ts >= remote.updated_at_ms).then_some(del_ts),
+        (None, Some(del_ts)) => (del_ts >= local.updated_at_ms).then_some(del_ts),
+        (None, None) => None,
+    };
+
+    let card_id = if local.card_id <= remote.card_id {
+        local.card_id.clone()
+    } else {
+        remote.card_id.clone()
+    };
+
+    let mut merged = TopicCard {
+        card_id,
+        topic_key: primary.topic_key.clone(),
+        title: primary.title.clone(),
+        store_key: primary.store_key.clone(),
+        project_key: primary
+            .project_key
+            .clone()
+            .or_else(|| secondary.project_key.clone()),
+        org_id: primary.org_id.clone().or_else(|| secondary.org_id.clone()),
+        plain_triggers,
+        claims,
+        constraints,
+        rejected_dead_ends,
+        source_refs,
+        version: local.version.max(remote.version),
+        created_at_ms,
+        updated_at_ms,
+        deleted_at_ms,
+        actor_id: primary
+            .actor_id
+            .clone()
+            .or_else(|| secondary.actor_id.clone()),
+        origin_host_id: primary
+            .origin_host_id
+            .clone()
+            .or_else(|| secondary.origin_host_id.clone()),
+        applied_op_ids,
+    };
+
+    // Determine whether one replica strictly subsumes the other (fast-forward / replay) or whether
+    // both hosts made concurrent edits that require advancing `version = max(v) + 1`.
+    let local_subsumes = remote_ops.is_subset(&local_ops)
+        && local.version >= remote.version
+        && local.updated_at_ms >= remote.updated_at_ms;
+    let remote_subsumes = local_ops.is_subset(&remote_ops)
+        && remote.version >= local.version
+        && remote.updated_at_ms >= local.updated_at_ms;
+
+    if local_subsumes && !remote_subsumes {
+        merged.version = local.version;
+    } else if remote_subsumes && !local_subsumes {
+        merged.version = remote.version;
+    } else if !(local_subsumes && remote_subsumes) {
+        // Concurrent divergence (disjoint applied_op_ids or incomparable states): bump version
+        // deterministically so both hosts converge to the exact same version + payload.
+        merged.version = local.version.max(remote.version).saturating_add(1);
+    }
+
+    merged
+}
+
+/// Persists a `TopicCard` into `entries` + `entries_fts`, merging deterministically with any
+/// existing local card sharing the same `card_id` or `topic_key` in `incoming.store_key`.
+/// Returns `(final_card, changed)`.
+pub(crate) fn upsert_merged_topic_card_conn(
+    conn: &Connection,
+    incoming: &TopicCard,
+) -> Result<(TopicCard, bool), String> {
+    let mut existing: Option<(i64, TopicCard)> = None;
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, body FROM entries WHERE key = ?1 AND kind = ?2")
+            .map_err(|e| format!("failed to query existing topic cards for merge: {e}"))?;
+        let rows = stmt
+            .query_map(params![incoming.store_key, TOPIC_CARD_KIND], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("failed to read existing topic cards for merge: {e}"))?;
+        for row in rows.flatten() {
+            if let Ok(card) = serde_json::from_str::<TopicCard>(&row.1) {
+                if card.card_id == incoming.card_id || card.topic_key == incoming.topic_key {
+                    existing = Some((row.0, card));
+                    break;
+                }
+            }
+        }
+    }
+
+    let (old_row_id, final_card) = match existing {
+        Some((old_id, local)) => {
+            let merged = merge_topic_cards(&local, incoming);
+            if merged == local {
+                return Ok((local, false));
+            }
+            (Some(old_id), merged)
+        }
+        None => (None, incoming.clone()),
+    };
+
+    let row_id = stable_row_id(&final_card.card_id) as i64;
+    let body_json = serde_json::to_string(&final_card)
+        .map_err(|e| format!("failed to encode merged topic card: {e}"))?;
+    let source_refs_json = serde_json::to_string(&final_card.source_refs)
+        .map_err(|e| format!("failed to encode merged topic card source_refs: {e}"))?;
+    let topics_json = serde_json::to_string(&final_card.plain_triggers)
+        .map_err(|e| format!("failed to encode merged topic card triggers: {e}"))?;
+    let (fts_text, fts_about, fts_why) = card_fts_fields(&final_card);
+
+    conn.execute(
+        "INSERT INTO stores (key, meta) VALUES (?1, '{}') ON CONFLICT(key) DO NOTHING",
+        [&final_card.store_key],
+    )
+    .map_err(|e| format!("failed to ensure store for merged topic card: {e}"))?;
+
+    if let Some(prev_id) = old_row_id {
+        if prev_id != row_id {
+            if let Ok(old_rowid) = conn.query_row(
+                "SELECT rowid FROM entries WHERE key = ?1 AND kind = ?2 AND id = ?3 AND nth = 0",
+                params![final_card.store_key, TOPIC_CARD_KIND, prev_id],
+                |r| r.get::<_, i64>(0),
+            ) {
+                let _ = conn.execute("DELETE FROM entries_fts WHERE rowid = ?1", [old_rowid]);
+            }
+            let _ = conn.execute(
+                "DELETE FROM entries WHERE key = ?1 AND kind = ?2 AND id = ?3 AND nth = 0",
+                params![final_card.store_key, TOPIC_CARD_KIND, prev_id],
+            );
+        }
+    }
+
+    let rowid: i64 = conn
+        .query_row(
+            "INSERT INTO entries (
+                 key, kind, id, nth, pos, body, updated_at_ms, deleted_at_ms,
+                 entry_subtype, source_refs_json, topics_json
+             )
+             VALUES (?1, ?2, ?3, 0, 0, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(key, kind, id, nth) DO UPDATE SET
+                 body = excluded.body,
+                 updated_at_ms = excluded.updated_at_ms,
+                 deleted_at_ms = excluded.deleted_at_ms,
+                 entry_subtype = excluded.entry_subtype,
+                 source_refs_json = excluded.source_refs_json,
+                 topics_json = excluded.topics_json
+             RETURNING rowid",
+            params![
+                final_card.store_key,
+                TOPIC_CARD_KIND,
+                row_id,
+                body_json,
+                final_card.updated_at_ms as i64,
+                final_card.deleted_at_ms.map(|v| v as i64),
+                TOPIC_CARD_KIND,
+                source_refs_json,
+                topics_json,
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("failed to upsert merged topic card: {e}"))?;
+
+    let _ = conn.execute("DELETE FROM entries_fts WHERE rowid = ?1", [rowid]);
+    if final_card.deleted_at_ms.is_none() {
+        conn.execute(
+            "INSERT INTO entries_fts (rowid, text, about, why) VALUES (?1, ?2, ?3, ?4)",
+            params![rowid, fts_text, fts_about, fts_why],
+        )
+        .map_err(|e| format!("failed to index merged topic card fts: {e}"))?;
+    }
+
+    Ok((final_card, true))
+}
+
+/// Collects the most recently updated active `TopicCard`s across `store_keys`, capped by both card
+/// count and serialized byte budget (for lightweight Iroh spawn delta catchup).
+pub(crate) fn collect_recent_topic_cards_conn(
+    conn: &Connection,
+    store_keys: &[String],
+    max_cards: usize,
+    max_bytes: usize,
+) -> Vec<TopicCard> {
+    if store_keys.is_empty() || max_cards == 0 || max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut cards = Vec::new();
+    for store_key in store_keys {
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT body FROM entries
+             WHERE key = ?1 AND kind = ?2 AND deleted_at_ms IS NULL
+             ORDER BY updated_at_ms DESC
+             LIMIT ?3",
+        ) else {
+            continue;
+        };
+        let Ok(rows) = stmt.query_map(
+            params![store_key, TOPIC_CARD_KIND, max_cards as i64],
+            |row| row.get::<_, String>(0),
+        ) else {
+            continue;
+        };
+        for raw in rows.flatten() {
+            if let Ok(card) = serde_json::from_str::<TopicCard>(&raw) {
+                cards.push(card);
+            }
+        }
+    }
+    cards.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.card_id.cmp(&b.card_id))
+    });
+    let mut out = Vec::new();
+    let mut used_bytes = 0usize;
+    let mut seen_ids = HashSet::new();
+    for card in cards {
+        if out.len() >= max_cards {
+            break;
+        }
+        if !seen_ids.insert(card.card_id.clone()) {
+            continue;
+        }
+        let est = serde_json::to_vec(&card).map(|v| v.len()).unwrap_or(0);
+        if !out.is_empty() && used_bytes.saturating_add(est) > max_bytes {
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(est);
+        out.push(card);
+    }
+    out
+}
+
 /// Batch-looks up live Living Topic Card versions & tombstone states by canonical UUID `card_id`s
 /// in a single SQLite query (<1 ms) for artifact projection staleness calculation.
 pub(crate) fn lookup_topic_card_versions_conn(
@@ -1964,5 +2382,79 @@ sources: [\"src-019b4a11-0000-7000-8000-000000000001\"]
             .expect_err("must reject symlink");
             assert!(err.contains("symlink"));
         }
+    }
+
+    #[test]
+    fn merge_topic_cards_is_commutative_idempotent_and_converges() {
+        let (mut db_a, _) = Db::open(None, "memory");
+        let (mut db_b, _) = Db::open(None, "memory");
+        let store_key = "org:acme";
+
+        let base = save_topic_card_conn(
+            db_a.connection_mut(),
+            &SaveCardRequest {
+                store_key: store_key.to_owned(),
+                org_id: Some("acme".to_owned()),
+                topic_key: Some("sync-merge".to_owned()),
+                title: Some("Sync Merge".to_owned()),
+                add_claims: vec!["Base claim".to_owned()],
+                triggers: vec!["sync".to_owned()],
+                created_by: "host-a".to_owned(),
+                op_id: Some("op-1".to_owned()),
+                ..Default::default()
+            },
+            10_000,
+        )
+        .unwrap()
+        .card;
+        upsert_merged_topic_card_conn(db_b.connection_mut(), &base).unwrap();
+
+        let a_v2 = save_topic_card_conn(
+            db_a.connection_mut(),
+            &SaveCardRequest {
+                store_key: store_key.to_owned(),
+                org_id: Some("acme".to_owned()),
+                card_id: Some(base.card_id.clone()),
+                add_claims: vec!["Claim from A".to_owned()],
+                add_constraints: vec!["Constraint A".to_owned()],
+                created_by: "host-a".to_owned(),
+                op_id: Some("op-a".to_owned()),
+                ..Default::default()
+            },
+            11_000,
+        )
+        .unwrap()
+        .card;
+
+        let b_v2 = save_topic_card_conn(
+            db_b.connection_mut(),
+            &SaveCardRequest {
+                store_key: store_key.to_owned(),
+                org_id: Some("acme".to_owned()),
+                card_id: Some(base.card_id.clone()),
+                add_claims: vec!["Claim from B".to_owned()],
+                add_constraints: vec!["Constraint B".to_owned()],
+                created_by: "host-b".to_owned(),
+                op_id: Some("op-b".to_owned()),
+                ..Default::default()
+            },
+            12_000,
+        )
+        .unwrap()
+        .card;
+
+        let ab = merge_topic_cards(&a_v2, &b_v2);
+        let ba = merge_topic_cards(&b_v2, &a_v2);
+        assert_eq!(ab.version, ba.version);
+        assert!(ab.version >= 3);
+        assert_eq!(ab.claims.len(), 3);
+        assert_eq!(ab.claims.len(), ba.claims.len());
+        assert_eq!(ab.applied_op_ids, ba.applied_op_ids);
+        assert_eq!(ab.constraints, ba.constraints);
+
+        // Idempotent: merging the converged card again does not bump version.
+        let ab_again = merge_topic_cards(&ab, &ba);
+        assert_eq!(ab_again.version, ab.version);
+        assert_eq!(ab_again.claims.len(), ab.claims.len());
     }
 }

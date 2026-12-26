@@ -86,6 +86,12 @@ pub trait CloudStateApi: Send + Sync {
     fn get_object(&self, object_id: &str)
         -> BoxFuture<'_, CoreResult<Option<CloudStateObjectGet>>>;
     fn download_blob(&self, download_url: &str) -> BoxFuture<'_, CoreResult<Vec<u8>>>;
+    fn download_blob_range(
+        &self,
+        download_url: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> BoxFuture<'_, CoreResult<Vec<u8>>>;
     fn delete_object(
         &self,
         object_id: &str,
@@ -447,6 +453,48 @@ impl CloudStateApi for HttpCloudStateClient {
         })
     }
 
+    fn download_blob_range(
+        &self,
+        download_url: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> BoxFuture<'_, CoreResult<Vec<u8>>> {
+        let url = download_url.to_owned();
+        Box::pin(async move {
+            let range_header = format!("bytes={start}-{end_inclusive}");
+            let response = self
+                .server
+                .http_client()?
+                .get(&url)
+                .header(reqwest::header::RANGE, range_header)
+                .timeout(BLOB_TIMEOUT)
+                .send()
+                .await
+                .map_err(|error| {
+                    CoreError::unreachable("cloud state R2 range download failed", &error)
+                })?;
+            let status = response.status();
+            if status != StatusCode::PARTIAL_CONTENT && !status.is_success() {
+                let body = response.bytes().await.unwrap_or_default();
+                return Err(http_error(status, &body));
+            }
+            let bytes = response.bytes().await.map_err(|error| {
+                CoreError::unreachable("cloud state R2 range download broke off", &error)
+            })?;
+            if status == StatusCode::OK {
+                let s = start as usize;
+                let e = (end_inclusive as usize).min(bytes.len().saturating_sub(1));
+                let slice = if s >= bytes.len() || start > end_inclusive {
+                    Vec::new()
+                } else {
+                    bytes.get(s..=e).map(<[u8]>::to_vec).unwrap_or_default()
+                };
+                return Ok(slice);
+            }
+            Ok(bytes.to_vec())
+        })
+    }
+
     fn delete_object(
         &self,
         object_id: &str,
@@ -523,9 +571,13 @@ pub mod mock {
         kt_entries: Vec<KeyTransparencyEntry>,
         next_kt_id: i64,
         objects: BTreeMap<String, CloudStateObjectMeta>,
+        object_no_expiry: BTreeMap<String, bool>,
         blobs: BTreeMap<String, Vec<u8>>,
         deltas: BTreeMap<String, Vec<CloudStateDelta>>,
+        revoked_members: std::collections::BTreeSet<(String, String)>,
         next_upload_seq: u64,
+        range_download_calls: usize,
+        range_download_bytes: u64,
     }
 
     #[derive(Clone)]
@@ -565,6 +617,17 @@ pub mod mock {
         /// Returns all stored object metadata including shredded tombstones.
         pub fn raw_object_meta(&self, object_id: &str) -> Option<CloudStateObjectMeta> {
             self.state.locked().objects.get(object_id).cloned()
+        }
+
+        /// Returns whether `noExpiry` was explicitly requested on commit for `object_id`.
+        pub fn object_no_expiry(&self, object_id: &str) -> Option<bool> {
+            self.state.locked().object_no_expiry.get(object_id).copied()
+        }
+
+        /// Returns `(range_download_calls, range_download_bytes)` recorded by the mock server.
+        pub fn range_download_stats(&self) -> (usize, u64) {
+            let st = self.state.locked();
+            (st.range_download_calls, st.range_download_bytes)
         }
 
         /// Tampers with an entry's `ed25519_pub` without updating hashes (for KT verification tests).
@@ -867,6 +930,14 @@ pub mod mock {
             let scope_id = scope_id.to_owned();
             Box::pin(async move {
                 let st = self.server.state.locked();
+                if st
+                    .revoked_members
+                    .contains(&(scope_id.clone(), user_id.clone()))
+                {
+                    return Err(CoreError::from(format!(
+                        "cloud state error (403 Forbidden): member {user_id} revoked from {scope_id}"
+                    )));
+                }
                 let epochs = st
                     .epochs
                     .iter()
@@ -895,6 +966,14 @@ pub mod mock {
             let scope_id = scope_id.to_owned();
             Box::pin(async move {
                 let st = self.server.state.locked();
+                if st
+                    .revoked_members
+                    .contains(&(scope_id.clone(), user_id.clone()))
+                {
+                    return Err(CoreError::from(format!(
+                        "cloud state error (403 Forbidden): member {user_id} revoked from {scope_id}"
+                    )));
+                }
                 Ok(st.epochs.get(&(scope_id, epoch)).map(|stored| ScopeEpoch {
                     scope_id: stored.scope_id.clone(),
                     epoch: stored.epoch,
@@ -948,6 +1027,8 @@ pub mod mock {
             let member = body.member_user_id.clone();
             Box::pin(async move {
                 let mut st = self.server.state.locked();
+                st.revoked_members
+                    .insert((scope_id.clone(), member.clone()));
                 let mut wraps_deleted = 0u32;
                 let mut latest_epoch = 0u32;
                 for ((sid, ep_num), ep) in &mut st.epochs {
@@ -1078,6 +1159,15 @@ pub mod mock {
                 if !st.blobs.contains_key(&body.r2_key) {
                     return Err(CoreError::from("uploaded blob missing from mock R2"));
                 }
+                let expires_at =
+                    if body.tier == CloudStateTier::Brain || body.no_expiry == Some(true) {
+                        None
+                    } else {
+                        body.expires_at
+                    };
+                if let Some(flag) = body.no_expiry {
+                    st.object_no_expiry.insert(object_id.clone(), flag);
+                }
                 let meta = CloudStateObjectMeta {
                     object_id: object_id.clone(),
                     scope_id: body.scope_id,
@@ -1089,7 +1179,7 @@ pub mod mock {
                     content_hmac: body.content_hmac,
                     created_at: now_iso(),
                     updated_at: now_iso(),
-                    expires_at: body.expires_at,
+                    expires_at,
                     deleted_at: None,
                 };
                 st.objects.insert(object_id, meta.clone());
@@ -1102,9 +1192,18 @@ pub mod mock {
             scope_id: &str,
             tier: Option<CloudStateTier>,
         ) -> BoxFuture<'_, CoreResult<CloudStateObjectList>> {
+            let user_id = self.user_id.clone();
             let scope_id = scope_id.to_owned();
             Box::pin(async move {
                 let st = self.server.state.locked();
+                if st
+                    .revoked_members
+                    .contains(&(scope_id.clone(), user_id.clone()))
+                {
+                    return Err(CoreError::from(format!(
+                        "cloud state error (403 Forbidden): member {user_id} revoked from {scope_id}"
+                    )));
+                }
                 let objects = st
                     .objects
                     .values()
@@ -1123,12 +1222,22 @@ pub mod mock {
             &self,
             object_id: &str,
         ) -> BoxFuture<'_, CoreResult<Option<CloudStateObjectGet>>> {
+            let user_id = self.user_id.clone();
             let object_id = object_id.to_owned();
             Box::pin(async move {
                 let st = self.server.state.locked();
                 let Some(obj) = st.objects.get(&object_id) else {
                     return Ok(None);
                 };
+                if st
+                    .revoked_members
+                    .contains(&(obj.scope_id.clone(), user_id.clone()))
+                {
+                    return Err(CoreError::from(format!(
+                        "cloud state error (403 Forbidden): member {user_id} revoked from {}",
+                        obj.scope_id
+                    )));
+                }
                 if obj.deleted_at.is_some() || obj.wrapped_dek.is_none() {
                     return Ok(None);
                 }
@@ -1153,6 +1262,35 @@ pub mod mock {
                     .get(&key)
                     .cloned()
                     .ok_or_else(|| CoreError::from("mock R2 blob not found"))
+            })
+        }
+
+        fn download_blob_range(
+            &self,
+            download_url: &str,
+            start: u64,
+            end_inclusive: u64,
+        ) -> BoxFuture<'_, CoreResult<Vec<u8>>> {
+            let key = download_url
+                .strip_prefix("mock-r2://")
+                .unwrap_or(download_url)
+                .to_owned();
+            Box::pin(async move {
+                let mut st = self.server.state.locked();
+                let blob = st
+                    .blobs
+                    .get(&key)
+                    .ok_or_else(|| CoreError::from("mock R2 blob not found"))?;
+                let s = start as usize;
+                let out = if s >= blob.len() || start > end_inclusive {
+                    Vec::new()
+                } else {
+                    let e = (end_inclusive as usize).min(blob.len().saturating_sub(1));
+                    blob.get(s..=e).map(<[u8]>::to_vec).unwrap_or_default()
+                };
+                st.range_download_calls += 1;
+                st.range_download_bytes += out.len() as u64;
+                Ok(out)
             })
         }
 

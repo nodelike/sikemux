@@ -9,7 +9,7 @@
 //! - Session and artifact pointers (`sessions.sqlite3`, `pages.sqlite3`),
 //! - Wave 1C compact E2EE Search Manifest (`Manifest`), hydrated into `<data_dir>/cloud-search.sqlite3`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -47,6 +47,7 @@ pub fn is_forbidden_cloud_path(path: &Path) -> bool {
                 | "terminals"
                 | "mirrors"
                 | "mirrors.noindex"
+                | "source-blobs"
         ) {
             return true;
         }
@@ -79,6 +80,8 @@ pub struct HydrationReport {
     pub mail_cursors: usize,
     #[serde(default)]
     pub trigger_dedupe_entries: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_scopes: Vec<(String, Option<String>)>,
 }
 
 /// Bounded Tier-1 E2EE sync state for poller cursors and trigger deduplication ledgers.
@@ -126,7 +129,7 @@ pub struct MemorySnapshot {
     pub memory_edges: Vec<MemoryEdgeRow>,
     #[serde(default)]
     pub sources: Vec<MemorySourceRow>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_chunks: Vec<MemorySourceChunkRow>,
 }
 
@@ -198,6 +201,7 @@ pub struct MemorySourceRow {
     pub ingested_at: i64,
     pub content_sha256: String,
     pub trust_class: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub raw_text_zstd_b64: String,
     pub raw_chars: i64,
     pub raw_bytes: i64,
@@ -280,19 +284,39 @@ impl BrainSnapshot {
 }
 
 /// Captures a scrubbed, consistent Tier-1 Brain snapshot from `data_dir`.
+///
+/// Shared scopes (`Scope::SharedOrg`, i.e. `org:*` / `space:*`) capture strictly scoped `memory`
+/// rows only so personal files (`boards`, `chat-goals.json`, `workspace.json`, `sessions.sqlite3`,
+/// `pages.sqlite3`, mail triggers, and personal search index) can never leak into a shared scope.
 pub fn capture_brain(
     data_dir: &Path,
     scope_id: &str,
     scope: Scope,
     redactor: &Redactor,
 ) -> Result<BrainSnapshot, String> {
-    let memory = read_memory_snapshot(&data_dir.join("memory.sqlite3"), redactor, scope)?;
+    let memory = read_memory_snapshot(&data_dir.join("memory.sqlite3"), scope_id, redactor, scope)?;
+    let now = epoch_ms();
+    if scope == Scope::SharedOrg {
+        return Ok(BrainSnapshot {
+            schema_version: BRAIN_SCHEMA_VERSION,
+            scope_id: scope_id.to_owned(),
+            captured_at_ms: now,
+            memory,
+            boards: BTreeMap::new(),
+            chat_goals: None,
+            workspace: None,
+            sessions: Vec::new(),
+            pages: Vec::new(),
+            search_manifest_zstd_b64: String::new(),
+            trigger_state: None,
+        });
+    }
+
     let boards = read_boards_snapshot(&data_dir.join("boards"), redactor)?;
     let chat_goals = read_scrubbed_json(&data_dir.join("chat-goals.json"), redactor)?;
     let workspace = read_scrubbed_json(&data_dir.join("workspace.json"), redactor)?;
     let sessions = read_sessions_snapshot(&data_dir.join("sessions.sqlite3"), redactor)?;
     let pages = read_pages_snapshot(&data_dir.join("pages.sqlite3"), redactor)?;
-    let now = epoch_ms();
     let trigger_state = capture_trigger_sync_state(data_dir, now);
 
     let records = collect(data_dir, redactor)?;
@@ -383,17 +407,19 @@ pub fn hydrate_brain(data_dir: &Path, snapshot: &BrainSnapshot) -> Result<Hydrat
         report.pages = snapshot.pages.len();
     }
 
-    let manifest_bytes = STANDARD
-        .decode(&snapshot.search_manifest_zstd_b64)
-        .map_err(|e| format!("decode search manifest base64: {e}"))?;
-    let manifest =
-        Manifest::decode(&manifest_bytes).map_err(|e| format!("decode search manifest: {e}"))?;
-    report.manifest_records = manifest.records().count();
-    let mut index = SearchIndex::open(&data_dir.join(SEARCH_INDEX_FILE))
-        .map_err(|e| format!("open cloud search index: {e}"))?;
-    index
-        .load(&manifest)
-        .map_err(|e| format!("hydrate cloud search index: {e}"))?;
+    if !snapshot.search_manifest_zstd_b64.is_empty() {
+        let manifest_bytes = STANDARD
+            .decode(&snapshot.search_manifest_zstd_b64)
+            .map_err(|e| format!("decode search manifest base64: {e}"))?;
+        let manifest = Manifest::decode(&manifest_bytes)
+            .map_err(|e| format!("decode search manifest: {e}"))?;
+        report.manifest_records = manifest.records().count();
+        let mut index = SearchIndex::open(&data_dir.join(SEARCH_INDEX_FILE))
+            .map_err(|e| format!("open cloud search index: {e}"))?;
+        index
+            .load(&manifest)
+            .map_err(|e| format!("hydrate cloud search index: {e}"))?;
+    }
 
     if let Some(trigger_state) = &snapshot.trigger_state {
         if let Some(mail) = &trigger_state.mail {
@@ -475,8 +501,46 @@ fn table_columns(conn: &Connection, table: &str) -> std::collections::HashSet<St
     cols
 }
 
+fn infer_org_id_from_key(store_key: &str) -> Option<String> {
+    let rest = store_key.strip_prefix("org:")?;
+    let org = rest.split(':').next().unwrap_or(rest).trim();
+    (!org.is_empty()).then(|| org.to_owned())
+}
+
+/// Checks whether a `memory.sqlite3` row `(store_key, org_id)` strictly belongs to Cloud State
+/// `scope_id`:
+/// - `personal:*` excludes any org-scoped (`org:*` / `org_id.is_some()`) and `space:*` rows.
+/// - `org:<id>` strictly selects only rows belonging to `<id>` (never personal or other orgs).
+/// - `space:<id>` strictly selects only rows in `space:<id>` (or `space:<id>:*`).
+pub(crate) fn row_matches_cloud_scope(
+    store_key: &str,
+    org_id: Option<&str>,
+    scope_id: &str,
+) -> bool {
+    let effective_org = org_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| infer_org_id_from_key(store_key));
+
+    if scope_id.starts_with("personal:") {
+        return effective_org.is_none() && !store_key.starts_with("space:");
+    }
+    if let Some(target_org) = scope_id.strip_prefix("org:") {
+        return effective_org.as_deref() == Some(target_org);
+    }
+    if scope_id.starts_with("space:") {
+        return store_key == scope_id
+            || store_key
+                .strip_prefix(scope_id)
+                .is_some_and(|rest| rest.starts_with(':'));
+    }
+    true
+}
+
 fn read_memory_snapshot(
     path: &Path,
+    scope_id: &str,
     redactor: &Redactor,
     scope: Scope,
 ) -> Result<MemorySnapshot, String> {
@@ -501,6 +565,9 @@ fn read_memory_snapshot(
             .map_err(|e| format!("read stores: {e}"))?;
         for row in rows.flatten() {
             if row.key == crate::server::memory::mirror::MIRROR_HOST_SALT_KEY {
+                continue;
+            }
+            if !row_matches_cloud_scope(&row.key, None, scope_id) {
                 continue;
             }
             snap.stores.push(row);
@@ -548,6 +615,12 @@ fn read_memory_snapshot(
             })
             .map_err(|e| format!("read entries: {e}"))?;
         for mut row in rows.flatten() {
+            let parsed_org = serde_json::from_str::<Value>(&row.body)
+                .ok()
+                .and_then(|v| v.get("orgId").and_then(Value::as_str).map(str::to_owned));
+            if !row_matches_cloud_scope(&row.key, parsed_org.as_deref(), scope_id) {
+                continue;
+            }
             if let Ok(mut parsed) = serde_json::from_str::<Value>(&row.body) {
                 if scope == Scope::SharedOrg
                     && parsed.get("sensitive").and_then(Value::as_bool) == Some(true)
@@ -592,6 +665,9 @@ fn read_memory_snapshot(
             })
             .map_err(|e| format!("read memory_edges: {e}"))?;
         for mut row in rows.flatten() {
+            if !row_matches_cloud_scope(&row.store_key, row.org_id.as_deref(), scope_id) {
+                continue;
+            }
             if let Some(reason) = row.reason.as_mut() {
                 *reason = redactor.text(reason).into_owned();
             }
@@ -606,9 +682,11 @@ fn read_memory_snapshot(
         } else {
             "NULL"
         };
+        // Tier-1/Tier-2 split: omit `raw_text_zstd` and `source_chunks` from Tier-1 BrainSnapshot.
+        // Source bodies sync separately as immutable content-addressed Tier-2 R2 AssetSeal blobs.
         let sql = format!(
             "SELECT source_id, store_key, org_id, kind, title, author, canonical_url,
-                    published_at, ingested_at, content_sha256, trust_class, raw_text_zstd,
+                    published_at, ingested_at, content_sha256, trust_class,
                     raw_chars, raw_bytes, metadata_json, topics_json, distill_status,
                     last_mined_at, archived_at, {deleted_expr}
              FROM sources ORDER BY source_id"
@@ -618,7 +696,6 @@ fn read_memory_snapshot(
             .map_err(|e| format!("query sources: {e}"))?;
         let rows = stmt
             .query_map([], |row| {
-                let raw_blob: Vec<u8> = row.get(11)?;
                 Ok(MemorySourceRow {
                     source_id: row.get(0)?,
                     store_key: row.get(1)?,
@@ -631,52 +708,24 @@ fn read_memory_snapshot(
                     ingested_at: row.get(8)?,
                     content_sha256: row.get(9)?,
                     trust_class: row.get(10)?,
-                    raw_text_zstd_b64: STANDARD.encode(raw_blob),
-                    raw_chars: row.get(12)?,
-                    raw_bytes: row.get(13)?,
-                    metadata_json: row.get(14)?,
-                    topics_json: row.get(15)?,
-                    distill_status: row.get(16)?,
-                    last_mined_at: row.get(17)?,
-                    archived_at: row.get(18)?,
-                    deleted_at_ms: row.get(19)?,
+                    raw_text_zstd_b64: String::new(),
+                    raw_chars: row.get(11)?,
+                    raw_bytes: row.get(12)?,
+                    metadata_json: row.get(13)?,
+                    topics_json: row.get(14)?,
+                    distill_status: row.get(15)?,
+                    last_mined_at: row.get(16)?,
+                    archived_at: row.get(17)?,
+                    deleted_at_ms: row.get(18)?,
                 })
             })
             .map_err(|e| format!("read sources: {e}"))?;
         for mut row in rows.flatten() {
+            if !row_matches_cloud_scope(&row.store_key, row.org_id.as_deref(), scope_id) {
+                continue;
+            }
             row.title = redactor.text(&row.title).into_owned();
             snap.sources.push(row);
-        }
-    }
-
-    if has_table(&conn, "source_chunks") {
-        let mut stmt = conn
-            .prepare(
-                "SELECT chunk_id, source_id, store_key, org_id, chunk_index, char_start,
-                        char_end, anchor_label, context_header, body
-                 FROM source_chunks ORDER BY source_id, chunk_index",
-            )
-            .map_err(|e| format!("query source_chunks: {e}"))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(MemorySourceChunkRow {
-                    chunk_id: row.get(0)?,
-                    source_id: row.get(1)?,
-                    store_key: row.get(2)?,
-                    org_id: row.get(3)?,
-                    chunk_index: row.get(4)?,
-                    char_start: row.get(5)?,
-                    char_end: row.get(6)?,
-                    anchor_label: row.get(7)?,
-                    context_header: row.get(8)?,
-                    body: row.get(9)?,
-                })
-            })
-            .map_err(|e| format!("read source_chunks: {e}"))?;
-        for mut row in rows.flatten() {
-            row.context_header = redactor.text(&row.context_header).into_owned();
-            row.body = redactor.text(&row.body).into_owned();
-            snap.source_chunks.push(row);
         }
     }
 
@@ -789,6 +838,7 @@ fn hydrate_memory_sqlite(
     let tx = conn
         .transaction()
         .map_err(|e| format!("begin memory tx: {e}"))?;
+    let mut dirty_scopes: BTreeSet<(String, Option<String>)> = BTreeSet::new();
 
     for store in &mem.stores {
         tx.execute(
@@ -801,6 +851,25 @@ fn hydrate_memory_sqlite(
     }
 
     for entry in &mem.entries {
+        if entry.kind == crate::server::memory::research::TOPIC_CARD_KIND {
+            if let Ok(card) =
+                serde_json::from_str::<crate::server::memory::research::TopicCard>(&entry.body)
+            {
+                let (merged, changed) =
+                    crate::server::memory::research::upsert_merged_topic_card_conn(&tx, &card)?;
+                if changed {
+                    let org = merged
+                        .org_id
+                        .clone()
+                        .or_else(|| infer_org_id_from_key(&merged.store_key));
+                    dirty_scopes.insert((merged.store_key, org));
+                }
+                report.memory_entries += 1;
+                report.research_topic_cards += 1;
+                continue;
+            }
+        }
+
         tx.execute(
             "INSERT INTO entries (
                 key, kind, id, nth, pos, body, entry_subtype, source_refs_json,
@@ -868,6 +937,7 @@ fn hydrate_memory_sqlite(
         report.memory_entries += 1;
         if entry.entry_subtype.as_deref() == Some("topic_card") || entry.kind == "topic_card" {
             report.research_topic_cards += 1;
+            dirty_scopes.insert((entry.key.clone(), infer_org_id_from_key(&entry.key)));
         }
     }
 
@@ -900,9 +970,13 @@ fn hydrate_memory_sqlite(
     }
 
     for src in &mem.sources {
-        let raw_blob = STANDARD
-            .decode(&src.raw_text_zstd_b64)
-            .map_err(|e| format!("decode source blob: {e}"))?;
+        let raw_blob = if src.raw_text_zstd_b64.is_empty() {
+            Vec::new()
+        } else {
+            STANDARD
+                .decode(&src.raw_text_zstd_b64)
+                .map_err(|e| format!("decode source blob: {e}"))?
+        };
         tx.execute(
             "INSERT INTO sources (
                 source_id, store_key, org_id, kind, title, author, canonical_url,
@@ -915,10 +989,16 @@ fn hydrate_memory_sqlite(
              )
              ON CONFLICT(source_id) DO UPDATE SET
                 title = excluded.title,
+                metadata_json = excluded.metadata_json,
+                topics_json = excluded.topics_json,
                 distill_status = excluded.distill_status,
                 last_mined_at = excluded.last_mined_at,
                 archived_at = excluded.archived_at,
-                deleted_at_ms = excluded.deleted_at_ms",
+                deleted_at_ms = excluded.deleted_at_ms,
+                raw_text_zstd = CASE
+                    WHEN length(excluded.raw_text_zstd) > 0 THEN excluded.raw_text_zstd
+                    ELSE sources.raw_text_zstd
+                END",
             params![
                 src.source_id,
                 src.store_key,
@@ -943,6 +1023,11 @@ fn hydrate_memory_sqlite(
             ],
         )
         .map_err(|e| format!("upsert source: {e}"))?;
+        let org = src
+            .org_id
+            .clone()
+            .or_else(|| infer_org_id_from_key(&src.store_key));
+        dirty_scopes.insert((src.store_key.clone(), org));
         report.sources += 1;
     }
 
@@ -989,6 +1074,7 @@ fn hydrate_memory_sqlite(
     }
 
     tx.commit().map_err(|e| format!("commit memory tx: {e}"))?;
+    report.dirty_scopes = dirty_scopes.into_iter().collect();
     Ok(())
 }
 

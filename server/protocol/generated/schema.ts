@@ -960,6 +960,11 @@ export const schema = {
         wrappedDek: { type: "string", minLength: 16, maxLength: 8192 },
         contentHmac: { type: "string", pattern: "^[0-9a-f]{64}$" },
         ttlSeconds: { type: "integer", minimum: 60, maximum: 315360000 },
+        noExpiry: {
+          description:
+            "Exempt promoted research source blobs from Tier 2 ephemeral TTL GC (persists ttl_expires_at = null).",
+          type: "boolean",
+        },
       },
     },
     CloudStateObjectUploadStart: {

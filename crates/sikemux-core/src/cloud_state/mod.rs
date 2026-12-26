@@ -9,6 +9,7 @@ mod index;
 mod manifest;
 mod redact;
 mod restore;
+mod source_blobs;
 mod sync;
 #[cfg(test)]
 mod sync_tests;
@@ -29,7 +30,11 @@ pub use restore::{
     apply_unified_diff, decode_delta_events, encode_restored_log_zst, expand_event_diffs,
     reconstruct_diff, referenced_media_blob_ids, restore_archive, ReconstructedDiff, RestoredChat,
 };
+pub use source_blobs::{
+    SourceBlobCache, MAX_HOST_SOURCE_BLOB_CACHE_BYTES, MAX_SCOPE_SOURCE_BLOB_CACHE_BYTES,
+};
 pub(crate) use sync::serve;
 pub use sync::{
-    ArchiveSyncOutcome, BrainSyncOutcome, CloudStateSyncEngine, DeltaSyncOutcome, SyncPolicy,
+    ArchiveSyncOutcome, BrainSyncOutcome, CloudStateSyncEngine, DeltaSyncOutcome, PullMergeOutcome,
+    SourceBlobSyncOutcome, SyncPolicy,
 };

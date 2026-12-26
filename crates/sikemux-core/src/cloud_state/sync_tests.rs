@@ -9,15 +9,15 @@ use serde_json::{json, Value};
 use sikemux_fold::{ChatEvent, ChatEventKind};
 use sikemux_remote::server::cloud_state::client::mock::MockCloudStateServer;
 use sikemux_remote::server::cloud_state::{
-    chat_archive_object_id, enroll_first_host, unlock_with_recovery_key, CloudStateTier,
-    HostDeviceKey, MemorySecretStore, ScopeKeyManager, SecretStore,
+    chat_archive_object_id, enroll_first_host, source_blob_object_id, unlock_with_recovery_key,
+    CloudStateTier, HostDeviceKey, MemorySecretStore, ScopeKeyManager, SecretStore,
 };
 use tempfile::TempDir;
 
 use super::{
     capture_brain, is_forbidden_cloud_path, ArchiveSyncOutcome, BrainSyncOutcome,
-    CloudStateSyncEngine, DeltaSyncOutcome, RecordKind, Redactor, Scope, SearchIndex, SyncPolicy,
-    SEARCH_INDEX_FILE,
+    CloudStateSyncEngine, DeltaSyncOutcome, RecordKind, Redactor, Scope, SearchIndex,
+    SourceBlobCache, SyncPolicy, SEARCH_INDEX_FILE,
 };
 
 fn device_key(seed: u8) -> HostDeviceKey {
@@ -611,7 +611,7 @@ async fn two_host_brain_archive_deltas_compaction_unified_diff_redaction_and_cry
     assert_eq!(report.memory_entries, 3);
     assert_eq!(report.research_topic_cards, 1);
     assert_eq!(report.sources, 1);
-    assert_eq!(report.source_chunks, 1);
+    assert_eq!(report.source_chunks, 0);
     assert_eq!(report.memory_edges, 1);
     assert_eq!(report.boards, 1);
     assert_eq!(report.sessions, 1);
@@ -981,6 +981,45 @@ async fn shared_org_scope_sync_filters_sensitive_entries_and_rotates_on_revoke()
         .expect("create org:acme epoch 1");
 
     seed_memory_sqlite(alice_dir.path(), true);
+    // Seed org:acme entries (3 normal + 1 sensitive) alongside personal global/project:atlas rows
+    // to prove BOTH sensitive org entries AND personal rows are strictly excluded from org:acme.
+    {
+        let conn = Connection::open(alice_dir.path().join("memory.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO stores (key, meta) VALUES (?1, ?2)",
+            params!["org:acme", r#"{"next_id":10}"#],
+        )
+        .unwrap();
+        for (id, kind, body) in [
+            (
+                101i64,
+                "rule",
+                json!({"id": 101, "orgId": "acme", "text": "Shared org security baseline"}),
+            ),
+            (
+                102i64,
+                "decision",
+                json!({"id": 102, "orgId": "acme", "text": "Use E2EE shared epochs for org scopes"}),
+            ),
+            (
+                103i64,
+                "topic_card",
+                json!({"id": 103, "orgId": "acme", "title": "Org Architecture"}),
+            ),
+            (
+                104i64,
+                "note",
+                json!({"id": 104, "orgId": "acme", "text": "Sensitive HR draft", "sensitive": true}),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO entries (key, kind, id, nth, pos, body, updated_at_ms)
+                 VALUES (?1, ?2, ?3, 0, 0, ?4, 1735000400000)",
+                params!["org:acme", kind, id, body.to_string()],
+            )
+            .unwrap();
+        }
+    }
     let alice_engine = CloudStateSyncEngine::new(
         alice_api.clone(),
         alice_scopes,
@@ -996,7 +1035,8 @@ async fn shared_org_scope_sync_filters_sensitive_entries_and_rotates_on_revoke()
         BrainSyncOutcome::Uploaded { epoch: 1, .. }
     ));
 
-    // Bob hydrates `org:acme` Brain: gets decisions + topic card, NEVER gets Alice's sensitive note!
+    // Bob hydrates `org:acme` Brain: gets strictly the 3 non-sensitive org:acme entries
+    // (NEVER Alice's sensitive org note and NEVER Alice's personal global/project:atlas rows!).
     let bob_engine = CloudStateSyncEngine::new(
         bob_api.clone(),
         ScopeKeyManager::new(bob_enrolled.session),
@@ -1010,11 +1050,11 @@ async fn shared_org_scope_sync_filters_sensitive_entries_and_rotates_on_revoke()
         .expect("org brain exists");
     assert_eq!(
         report.memory_entries, 3,
-        "sensitive personal entry must be excluded from shared org scope"
+        "sensitive entries and personal rows must be excluded from shared org scope"
     );
 
-    // Alice revokes Bob (`rotate_required = true`), adds a new board, and syncs `org:acme`:
-    // active_write_key automatically rotates `org:acme` to epoch 2!
+    // Alice revokes Bob (`rotate_required = true`), adds a new org:acme decision, and syncs
+    // `org:acme`: active_write_key automatically rotates `org:acme` to epoch 2!
     alice_api
         .revoke_scope_member(
             "org:acme",
@@ -1025,7 +1065,19 @@ async fn shared_org_scope_sync_filters_sensitive_entries_and_rotates_on_revoke()
         )
         .await
         .expect("revoke bob");
-    seed_boards_and_workspace(alice_dir.path());
+    {
+        let conn = Connection::open(alice_dir.path().join("memory.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT INTO entries (key, kind, id, nth, pos, body, updated_at_ms)
+             VALUES (?1, 'decision', 105, 0, 0, ?2, 1735000500000)",
+            params![
+                "org:acme",
+                json!({"id": 105, "orgId": "acme", "text": "Post-revocation org decision"})
+                    .to_string(),
+            ],
+        )
+        .unwrap();
+    }
     let rotated = alice_engine
         .sync_brain("org:acme")
         .await
@@ -1037,4 +1089,538 @@ async fn shared_org_scope_sync_filters_sensitive_entries_and_rotates_on_revoke()
 
     // Bob cannot decrypt epoch 2 Brain after revocation.
     assert!(bob_engine.hydrate_fresh_host("org:acme").await.is_err());
+}
+
+#[tokio::test]
+async fn tier2_source_blob_split_random_access_range_and_no_expiry() {
+    let server = MockCloudStateServer::new();
+    let api: Arc<dyn sikemux_remote::server::cloud_state::CloudStateApi> =
+        Arc::new(server.client_for("usr_alice"));
+    let host_a_dir = TempDir::new().unwrap();
+    let host_b_dir = TempDir::new().unwrap();
+    let cache_a = TempDir::new().unwrap();
+    let cache_b = TempDir::new().unwrap();
+    let secrets_a = MemorySecretStore::new();
+    let secrets_b = MemorySecretStore::new();
+
+    // Create a >2.2 MiB deterministic plaintext source (3x 1 MiB AssetSeal chunks).
+    let mut big_text = String::with_capacity(2_350_000);
+    for idx in 0..47_000usize {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            big_text,
+            "line-{idx:06}: research corpus record payload token-{:08x}",
+            idx.wrapping_mul(2654435761)
+        );
+    }
+    let big_bytes = big_text.as_bytes();
+    assert!(big_bytes.len() > 2_200_000);
+    let content_sha256 = hex::encode(blake3::hash(big_bytes).as_bytes());
+    let zstd_blob =
+        zstd::stream::encode_all(std::io::Cursor::new(big_bytes), 3).expect("compress big text");
+
+    seed_memory_sqlite(host_a_dir.path(), false);
+    {
+        let conn = Connection::open(host_a_dir.path().join("memory.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT INTO sources (
+                source_id, store_key, org_id, kind, title, canonical_url, ingested_at,
+                content_sha256, trust_class, raw_text_zstd, raw_chars, raw_bytes,
+                metadata_json, topics_json, distill_status
+             ) VALUES (?1, ?2, NULL, 'doc', 'Large Research Corpus', 'https://example.test/big',
+                       1735000300000, ?3, 'internal_authored', ?4, ?5, ?6, '{}', '[\"sync\"]', 'distilled')",
+            params![
+                "src-big-corpus",
+                "project:atlas",
+                &content_sha256,
+                &zstd_blob,
+                big_text.chars().count() as i64,
+                big_bytes.len() as i64,
+            ],
+        )
+        .unwrap();
+    }
+
+    // Tier-1 BrainSnapshot must strip raw_text_zstd & source_chunks so it stays tiny.
+    let snap = capture_brain(
+        host_a_dir.path(),
+        "personal:usr_alice",
+        Scope::Personal,
+        &Redactor::new(Scope::Personal, None, Vec::new()),
+    )
+    .expect("capture tier-1 brain");
+    assert!(snap.memory.source_chunks.is_empty());
+    assert!(snap
+        .memory
+        .sources
+        .iter()
+        .all(|s| s.raw_text_zstd_b64.is_empty()));
+    let snap_bytes = serde_json::to_vec(&snap).unwrap();
+    assert!(
+        snap_bytes.len() < 32 * 1024,
+        "Tier-1 brain snapshot should stay tiny without raw source blobs, got {} bytes",
+        snap_bytes.len()
+    );
+
+    let enrolled = enroll_first_host(
+        api.as_ref(),
+        &secrets_a,
+        "cloud",
+        "usr_alice",
+        &device_key(0x61),
+        None,
+    )
+    .await
+    .unwrap();
+    let scope_id = enrolled.session.personal_scope_id();
+    let engine_a = CloudStateSyncEngine::new(
+        api.clone(),
+        ScopeKeyManager::new(enrolled.session),
+        host_a_dir.path().to_path_buf(),
+        SyncPolicy::default(),
+    )
+    .with_source_blob_cache(SourceBlobCache::new(cache_a.path()));
+
+    engine_a.sync_brain(&scope_id).await.unwrap();
+    let synced_blobs = engine_a
+        .sync_source_blobs(&scope_id)
+        .await
+        .expect("sync Tier-2 source blobs");
+    assert!(synced_blobs.uploaded >= 1);
+
+    let object_id = source_blob_object_id(&scope_id, &content_sha256);
+    assert_eq!(
+        server.object_no_expiry(&object_id),
+        Some(true),
+        "promoted research source blobs must commit with noExpiry: true (ttl_expires_at = null)"
+    );
+
+    // Second pass skips already uploaded content-addressed blobs.
+    let synced_again = engine_a.sync_source_blobs(&scope_id).await.unwrap();
+    assert_eq!(synced_again.uploaded, 0);
+
+    // Fresh Host B hydrates Tier-1 metadata only, then random-access reads a slice in chunk 2.
+    let recovered = unlock_with_recovery_key(
+        api.as_ref(),
+        &secrets_b,
+        "cloud",
+        "usr_alice",
+        &enrolled.recovery_key.text(),
+        Some(&device_key(0x62)),
+    )
+    .await
+    .unwrap();
+    let engine_b = CloudStateSyncEngine::new(
+        api.clone(),
+        ScopeKeyManager::new(recovered),
+        host_b_dir.path().to_path_buf(),
+        SyncPolicy::default(),
+    )
+    .with_source_blob_cache(SourceBlobCache::new(cache_b.path()));
+
+    let report = engine_b
+        .hydrate_fresh_host(&scope_id)
+        .await
+        .unwrap()
+        .expect("brain present");
+    assert_eq!(report.source_chunks, 0);
+    assert!(report.sources >= 2);
+
+    let range_start = 2_100_000u64;
+    let range_end = 2_100_511u64;
+    let slice = engine_b
+        .read_source_blob_range(&scope_id, &content_sha256, range_start, range_end)
+        .await
+        .expect("range read chunk 2")
+        .expect("blob present");
+    assert_eq!(
+        slice.as_slice(),
+        &big_bytes[range_start as usize..=range_end as usize]
+    );
+
+    let (range_calls, range_bytes) = server.range_download_stats();
+    assert_eq!(
+        range_calls, 2,
+        "expected exactly header probe + single chunk range request"
+    );
+    assert!(
+        range_bytes < 1_500_000,
+        "random-access range read downloaded too many bytes ({range_bytes}) for a >2.2 MiB blob"
+    );
+
+    // Full fetch populates the local LRU SourceBlobCache.
+    let fetched = engine_b
+        .fetch_source_blob(&scope_id, &content_sha256)
+        .await
+        .unwrap()
+        .expect("full source blob");
+    assert_eq!(fetched.as_slice(), big_bytes);
+    let cached = SourceBlobCache::new(cache_b.path())
+        .get(&scope_id, &content_sha256)
+        .expect("cached locally");
+    assert_eq!(cached.as_slice(), big_bytes);
+}
+
+#[tokio::test]
+async fn pull_then_push_merges_concurrent_topic_cards_and_syncs_dirty_mirror() {
+    use crate::server::memory::mirror::{load_or_create_host_salt, scope_dir_in};
+    use crate::server::memory::research::{
+        load_topic_card_by_id_conn, save_topic_card_conn, SaveCardRequest,
+    };
+
+    let server = MockCloudStateServer::new();
+    let alice_api: Arc<dyn sikemux_remote::server::cloud_state::CloudStateApi> =
+        Arc::new(server.client_for("usr_alice"));
+    let bob_api: Arc<dyn sikemux_remote::server::cloud_state::CloudStateApi> =
+        Arc::new(server.client_for("usr_bob"));
+
+    let alice_dir = TempDir::new().unwrap();
+    let bob_dir = TempDir::new().unwrap();
+    let alice_mirror_base = TempDir::new().unwrap();
+    let bob_mirror_base = TempDir::new().unwrap();
+    let alice_secrets = MemorySecretStore::new();
+    let bob_secrets = MemorySecretStore::new();
+
+    let alice_enrolled = enroll_first_host(
+        alice_api.as_ref(),
+        &alice_secrets,
+        "cloud",
+        "usr_alice",
+        &device_key(0x71),
+        None,
+    )
+    .await
+    .unwrap();
+    let bob_enrolled = enroll_first_host(
+        bob_api.as_ref(),
+        &bob_secrets,
+        "cloud",
+        "usr_bob",
+        &device_key(0x72),
+        None,
+    )
+    .await
+    .unwrap();
+
+    server.record_scope_kt_bind("org:acme", "usr_alice", "usr_alice");
+    server.record_scope_kt_bind("org:acme", "usr_bob", "usr_alice");
+    let mut alice_scopes = ScopeKeyManager::new(alice_enrolled.session);
+    alice_scopes
+        .create_initial_shared_epoch(
+            alice_api.as_ref(),
+            "org:acme",
+            &["usr_alice".to_owned(), "usr_bob".to_owned()],
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Seed initial shared org TopicCard v1 on Alice.
+    seed_memory_sqlite(alice_dir.path(), false);
+    let card_id = {
+        let mut conn = Connection::open(alice_dir.path().join("memory.sqlite3")).unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(text, about, why, tokenize='porter unicode61');",
+        )
+        .unwrap();
+        let saved = save_topic_card_conn(
+            &mut conn,
+            &SaveCardRequest {
+                store_key: "org:acme".to_owned(),
+                org_id: Some("acme".to_owned()),
+                topic_key: Some("cloud-e2ee".to_owned()),
+                title: Some("Cloud E2EE Split".to_owned()),
+                add_claims: vec!["Initial baseline claim".to_owned()],
+                triggers: vec!["e2ee".to_owned()],
+                created_by: "alice".to_owned(),
+                origin_host_id: Some("host-a".to_owned()),
+                op_id: Some("op-init".to_owned()),
+                ..Default::default()
+            },
+            10_000,
+        )
+        .unwrap();
+        saved.card.card_id
+    };
+
+    let alice_engine = CloudStateSyncEngine::new(
+        alice_api.clone(),
+        alice_scopes,
+        alice_dir.path().to_path_buf(),
+        SyncPolicy::default(),
+    )
+    .with_server_id("cloud")
+    .with_mirror_cache_base(alice_mirror_base.path().to_path_buf());
+
+    let bob_engine = CloudStateSyncEngine::new(
+        bob_api.clone(),
+        ScopeKeyManager::new(bob_enrolled.session),
+        bob_dir.path().to_path_buf(),
+        SyncPolicy::default(),
+    )
+    .with_server_id("cloud")
+    .with_mirror_cache_base(bob_mirror_base.path().to_path_buf());
+
+    // Alice pushes v1, Bob hydrates v1.
+    alice_engine.sync_brain("org:acme").await.unwrap();
+    bob_engine.hydrate_fresh_host("org:acme").await.unwrap();
+
+    // Concurrent edits: Alice adds claim A; Bob adds claim B independently!
+    {
+        let mut conn = Connection::open(alice_dir.path().join("memory.sqlite3")).unwrap();
+        save_topic_card_conn(
+            &mut conn,
+            &SaveCardRequest {
+                store_key: "org:acme".to_owned(),
+                org_id: Some("acme".to_owned()),
+                card_id: Some(card_id.clone()),
+                topic_key: Some("cloud-e2ee".to_owned()),
+                base_version: Some(1),
+                add_claims: vec!["Claim from Host A".to_owned()],
+                add_constraints: vec!["Zero plaintext in R2".to_owned()],
+                created_by: "alice".to_owned(),
+                origin_host_id: Some("host-a".to_owned()),
+                op_id: Some("op-alice-2".to_owned()),
+                ..Default::default()
+            },
+            11_000,
+        )
+        .unwrap();
+    }
+    {
+        let mut conn = Connection::open(bob_dir.path().join("memory.sqlite3")).unwrap();
+        save_topic_card_conn(
+            &mut conn,
+            &SaveCardRequest {
+                store_key: "org:acme".to_owned(),
+                org_id: Some("acme".to_owned()),
+                card_id: Some(card_id.clone()),
+                topic_key: Some("cloud-e2ee".to_owned()),
+                base_version: Some(1),
+                add_claims: vec!["Claim from Host B".to_owned()],
+                add_constraints: vec!["1 MiB random-access chunks".to_owned()],
+                created_by: "bob".to_owned(),
+                origin_host_id: Some("host-b".to_owned()),
+                op_id: Some("op-bob-2".to_owned()),
+                ..Default::default()
+            },
+            12_000,
+        )
+        .unwrap();
+    }
+
+    // Alice pushes her edit first.
+    alice_engine.sync_brain("org:acme").await.unwrap();
+
+    // Bob runs pull-then-push: pulls Alice's v2, deterministically merges both claims, syncs Bob's
+    // dirty Markdown mirror, and pushes merged v3.
+    let (bob_pull, bob_push, _) = bob_engine
+        .pull_then_push_brain("org:acme")
+        .await
+        .expect("bob pull_then_push");
+    match bob_pull {
+        super::PullMergeOutcome::Merged {
+            dirty_scopes_synced,
+            ..
+        } => {
+            assert!(dirty_scopes_synced >= 1);
+        }
+        other => panic!("expected Merged on bob pull, got {other:?}"),
+    }
+    assert!(matches!(bob_push, BrainSyncOutcome::Uploaded { .. }));
+
+    // Verify Bob's SQLite card AND disposable Markdown mirror have BOTH concurrent claims.
+    let bob_card = {
+        let conn = Connection::open(bob_dir.path().join("memory.sqlite3")).unwrap();
+        load_topic_card_by_id_conn(&conn, &card_id, &["org:acme".to_owned()])
+            .unwrap()
+            .expect("merged card on bob")
+    };
+    let bob_claim_texts: Vec<&str> = bob_card.claims.iter().map(|c| c.text.as_str()).collect();
+    assert!(bob_claim_texts.contains(&"Claim from Host A"));
+    assert!(bob_claim_texts.contains(&"Claim from Host B"));
+    assert!(bob_card.version >= 3);
+
+    // Check Bob's materialized mirror contains the merged topic file.
+    let bob_salt =
+        load_or_create_host_salt(&Connection::open(bob_dir.path().join("memory.sqlite3")).unwrap())
+            .unwrap();
+    let bob_topic_md = std::fs::read_to_string(
+        scope_dir_in(bob_mirror_base.path(), &bob_salt, "cloud", "org:acme")
+            .join("topics/cloud-e2ee.md"),
+    )
+    .expect("bob mirror topic markdown");
+    assert!(bob_topic_md.contains("Claim from Host A"));
+    assert!(bob_topic_md.contains("Claim from Host B"));
+
+    // Alice pulls merged v3 -> converges cleanly; second pull is a no-op (zero ping-pong).
+    let alice_pull = alice_engine
+        .pull_and_merge_brain("org:acme")
+        .await
+        .expect("alice pull merged");
+    match alice_pull {
+        super::PullMergeOutcome::Merged {
+            dirty_scopes_synced,
+            ..
+        } => {
+            assert!(dirty_scopes_synced >= 1);
+        }
+        other => panic!("expected Merged on alice pull, got {other:?}"),
+    }
+
+    let alice_card = {
+        let conn = Connection::open(alice_dir.path().join("memory.sqlite3")).unwrap();
+        load_topic_card_by_id_conn(&conn, &card_id, &["org:acme".to_owned()])
+            .unwrap()
+            .expect("merged card on alice")
+    };
+    assert_eq!(alice_card.version, bob_card.version);
+    assert_eq!(alice_card.claims.len(), bob_card.claims.len());
+
+    let alice_noop = alice_engine
+        .pull_and_merge_brain("org:acme")
+        .await
+        .expect("alice idempotent second pull");
+    assert!(matches!(
+        alice_noop,
+        super::PullMergeOutcome::UpToDate { .. }
+    ));
+}
+
+#[tokio::test]
+async fn scope_revocation_403_evicts_source_blob_cache_and_mirror() {
+    use crate::server::memory::mirror::{
+        load_or_create_host_salt, scope_dir_in, sync_dirty_scopes_from_db_in,
+    };
+
+    let server = MockCloudStateServer::new();
+    let alice_api: Arc<dyn sikemux_remote::server::cloud_state::CloudStateApi> =
+        Arc::new(server.client_for("usr_alice"));
+    let bob_api: Arc<dyn sikemux_remote::server::cloud_state::CloudStateApi> =
+        Arc::new(server.client_for("usr_bob"));
+
+    let alice_dir = TempDir::new().unwrap();
+    let bob_dir = TempDir::new().unwrap();
+    let bob_mirror_base = TempDir::new().unwrap();
+    let bob_cache_dir = TempDir::new().unwrap();
+    let alice_secrets = MemorySecretStore::new();
+    let bob_secrets = MemorySecretStore::new();
+
+    let alice_enrolled = enroll_first_host(
+        alice_api.as_ref(),
+        &alice_secrets,
+        "cloud",
+        "usr_alice",
+        &device_key(0x81),
+        None,
+    )
+    .await
+    .unwrap();
+    let bob_enrolled = enroll_first_host(
+        bob_api.as_ref(),
+        &bob_secrets,
+        "cloud",
+        "usr_bob",
+        &device_key(0x82),
+        None,
+    )
+    .await
+    .unwrap();
+
+    server.record_scope_kt_bind("org:acme", "usr_alice", "usr_alice");
+    server.record_scope_kt_bind("org:acme", "usr_bob", "usr_alice");
+    let mut alice_scopes = ScopeKeyManager::new(alice_enrolled.session);
+    alice_scopes
+        .create_initial_shared_epoch(
+            alice_api.as_ref(),
+            "org:acme",
+            &["usr_alice".to_owned(), "usr_bob".to_owned()],
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Alice uploads an org:acme brain object first so Bob's subsequent pull hits a live org object.
+    seed_memory_sqlite(alice_dir.path(), false);
+    {
+        let conn = Connection::open(alice_dir.path().join("memory.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO stores (key, meta) VALUES (?1, ?2)",
+            params!["org:acme", r#"{"next_id":2}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries (key, kind, id, nth, pos, body, updated_at_ms)
+             VALUES (?1, 'decision', 1, 0, 0, ?2, 1735000400000)",
+            params![
+                "org:acme",
+                json!({"id": 1, "orgId": "acme", "text": "Confidential org rule"}).to_string(),
+            ],
+        )
+        .unwrap();
+    }
+    let alice_engine = CloudStateSyncEngine::new(
+        alice_api.clone(),
+        alice_scopes,
+        alice_dir.path().to_path_buf(),
+        SyncPolicy::default(),
+    )
+    .with_server_id("cloud");
+    alice_engine
+        .sync_brain("org:acme")
+        .await
+        .expect("alice uploads org:acme brain");
+
+    // Seed Bob's local org:acme mirror & source blob cache.
+    seed_memory_sqlite(bob_dir.path(), false);
+    let bob_salt = {
+        let conn = Connection::open(bob_dir.path().join("memory.sqlite3")).unwrap();
+        load_or_create_host_salt(&conn).unwrap()
+    };
+    sync_dirty_scopes_from_db_in(
+        bob_dir.path(),
+        bob_mirror_base.path(),
+        "cloud",
+        &[("org:acme".to_owned(), Some("acme".to_owned()))],
+    );
+    let bob_scope_mirror = scope_dir_in(bob_mirror_base.path(), &bob_salt, "cloud", "org:acme");
+    assert!(bob_scope_mirror.exists());
+
+    let bob_blob_cache = SourceBlobCache::new(bob_cache_dir.path());
+    bob_blob_cache
+        .put("org:acme", "deadbeef", b"secret org source")
+        .unwrap();
+    assert!(bob_blob_cache.get("org:acme", "deadbeef").is_some());
+
+    // Alice revokes Bob from org:acme so Bob's next API call receives 403.
+    alice_api
+        .revoke_scope_member(
+            "org:acme",
+            &sikemux_remote::server::cloud_state::ScopeMemberRevoke {
+                member_user_id: "usr_bob".to_owned(),
+                reason: Some("revoked".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+
+    let bob_engine = CloudStateSyncEngine::new(
+        bob_api,
+        ScopeKeyManager::new(bob_enrolled.session),
+        bob_dir.path().to_path_buf(),
+        SyncPolicy::default(),
+    )
+    .with_server_id("cloud")
+    .with_mirror_cache_base(bob_mirror_base.path().to_path_buf())
+    .with_source_blob_cache(bob_blob_cache.clone());
+
+    assert!(bob_engine.pull_and_merge_brain("org:acme").await.is_err());
+    assert!(
+        !bob_scope_mirror.exists(),
+        "403 revocation must atomically wipe the scope mirror"
+    );
+    assert!(
+        bob_blob_cache.get("org:acme", "deadbeef").is_none(),
+        "403 revocation must evict cached Tier-2 source blobs for the scope"
+    );
 }

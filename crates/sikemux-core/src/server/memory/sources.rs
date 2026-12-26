@@ -418,7 +418,10 @@ fn compress_text(text: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("failed to zstd-compress source text: {e}"))
 }
 
-fn decompress_text(blob: &[u8]) -> Result<String, String> {
+pub(crate) fn decompress_text(blob: &[u8]) -> Result<String, String> {
+    if blob.is_empty() {
+        return Ok(String::new());
+    }
     let bytes = zstd::stream::decode_all(Cursor::new(blob))
         .map_err(|e| format!("failed to zstd-decompress source text: {e}"))?;
     String::from_utf8(bytes).map_err(|e| format!("decompressed source text is invalid UTF-8: {e}"))
