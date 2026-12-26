@@ -18,7 +18,7 @@ key cmd-alt-8
 settle 3
 click 1223,188
 settle 4
-click 1007,98
+click 1035,98
 move 900,60
 settle 1
 snap pages-share-dialog
@@ -28,7 +28,7 @@ settle 1
 snap pages-share-link
 key escape
 settle 1
-click 1007,98
+click 1035,98
 move 900,60
 settle 2
 snap pages-share-shared
