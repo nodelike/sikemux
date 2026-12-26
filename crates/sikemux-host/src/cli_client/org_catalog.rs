@@ -98,6 +98,46 @@ async fn run_async(sub: &str, args: &[String]) -> Result<i32, String> {
             print_json(&answer)?;
             Ok(0)
         }
+        "keep-local" => {
+            let project_id = require_flag(
+                args,
+                "--project",
+                "org-catalog keep-local requires --project <LOCAL_PROJECT_ID>",
+            )?;
+            let answer = core
+                .call("org_catalog.keep_local", json!({ "projectId": project_id }))
+                .await
+                .map_err(|error| error.to_string())?;
+            print_json(&answer)?;
+            Ok(0)
+        }
+        "scan-and-link" => {
+            let root_dir = require_flag(
+                args,
+                "--root",
+                "org-catalog scan-and-link requires --root <DIR>",
+            )?;
+            let mut params = serde_json::Map::new();
+            params.insert("rootDir".into(), json!(root_dir));
+            if let Some(org_id) = flag_value(args, "--org") {
+                params.insert("orgId".into(), json!(org_id));
+            }
+            if let Some(depth_raw) = flag_value(args, "--max-depth") {
+                let depth = depth_raw
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid --max-depth value {depth_raw:?}"))?;
+                params.insert("maxDepth".into(), json!(depth));
+            }
+            if args.iter().any(|arg| arg == "--dry-run") {
+                params.insert("dryRun".into(), json!(true));
+            }
+            let answer = core
+                .call("org_catalog.scan_and_link", Value::Object(params))
+                .await
+                .map_err(|error| error.to_string())?;
+            print_json(&answer)?;
+            Ok(0)
+        }
         "list" => {
             let org_id = require_flag(args, "--org", "org-catalog list requires --org <ORG_ID>")?;
             let answer = core
@@ -198,7 +238,7 @@ async fn run_async(sub: &str, args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         other => Err(format!(
-            "unknown org-catalog subcommand {other:?}; expected list, sync, clone, link-repo, connect-project, break-glass, or rbac-settings"
+            "unknown org-catalog subcommand {other:?}; expected list, sync, clone, link-repo, scan-and-link, connect-project, keep-local, break-glass, or rbac-settings"
         )),
     }
 }

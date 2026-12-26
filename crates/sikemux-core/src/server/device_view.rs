@@ -800,6 +800,9 @@ fn stand_projects(
             if let Some(org) = super::shares::known_org(core, &link.org_id) {
                 super::shares::name_link(link, &org);
             }
+            project.org_affinity = None;
+        } else {
+            project.org_affinity = super::org_catalog::sync::compute_org_affinity(core, project);
         }
         project.execution_lease = project
             .identity

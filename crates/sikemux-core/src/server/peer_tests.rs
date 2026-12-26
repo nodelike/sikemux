@@ -96,6 +96,7 @@ async fn setup_polyrepo_with_alex() -> (Arc<Core>, tempfile::TempDir, String, St
                     vault_epoch: Some(1),
                     last_synced_at: Some(1),
                     paused: false,
+                    discoverable: false,
                 });
                 p.repos = vec![
                     test_repo(
@@ -712,6 +713,7 @@ async fn setup_fernhill_polyrepo_with_vikas(
                     vault_epoch: Some(1),
                     last_synced_at: Some(1),
                     paused: false,
+                    discoverable: false,
                 });
                 p.repos = vec![
                     test_repo(

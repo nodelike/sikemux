@@ -2103,6 +2103,7 @@
                   "set_primary_repo",
                   "merge",
                   "connect_org",
+                  "keep_local",
                   "publish_org",
                   "org_update",
                   "org_attach_repo",
@@ -2127,6 +2128,7 @@
               "slug": {"type": "string", "minLength": 1, "maxLength": 80},
               "description": {"type": "string", "maxLength": 500},
               "defaultAccess": {"type": "string", "enum": ["all_members", "assigned_only"]},
+              "discoverable": {"type": "boolean"},
               "folder": {"type": "string", "maxLength": 4096},
               "initGit": {"type": "boolean"},
               "repoPath": {"type": "string", "maxLength": 4096},
@@ -2134,11 +2136,12 @@
               "alias": {"type": "string", "maxLength": 120},
               "provider": {
                 "type": "string",
-                "enum": ["github", "bitbucket_cloud", "bitbucket_dc", "gitlab"]
+                "enum": ["github", "bitbucket_cloud", "bitbucket_dc", "gitlab", "generic"]
               },
               "remoteUrl": {"type": "string", "maxLength": 2048},
               "repoSlug": {"type": "string", "maxLength": 256},
               "defaultBranch": {"type": "string", "maxLength": 128},
+              "isPrimary": {"type": "boolean"},
               "repos": {
                 "type": "array",
                 "maxItems": 32,
@@ -2147,12 +2150,13 @@
                   "properties": {
                     "provider": {
                       "type": "string",
-                      "enum": ["github", "bitbucket_cloud", "bitbucket_dc", "gitlab"]
+                      "enum": ["github", "bitbucket_cloud", "bitbucket_dc", "gitlab", "generic"]
                     },
                     "remoteUrl": {"type": "string", "maxLength": 2048},
                     "repoSlug": {"type": "string", "maxLength": 256},
                     "alias": {"type": "string", "maxLength": 120},
-                    "defaultBranch": {"type": "string", "maxLength": 128}
+                    "defaultBranch": {"type": "string", "maxLength": 128},
+                    "isPrimary": {"type": "boolean"}
                   },
                   "required": ["provider", "remoteUrl", "repoSlug"]
                 }

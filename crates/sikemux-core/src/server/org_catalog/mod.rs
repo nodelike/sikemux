@@ -20,8 +20,9 @@ use sikemux_calls::org_catalog::{
     OrgCatalogCloneRepoResult, OrgCatalogConnectProjectParams, OrgCatalogConnectProjectResult,
     OrgCatalogGitTokenParams, OrgCatalogGitTokenResponse, OrgCatalogLinkRepoCandidate,
     OrgCatalogLinkRepoParams, OrgCatalogLinkRepoResult, OrgCatalogListParams,
-    OrgCatalogRbacSettingsParams, OrgCatalogRepo, OrgCatalogResponse, OrgCatalogSyncParams,
-    OrgCatalogSyncResult, OrgProjectStatus, OrgRbacSettings, OrgRbacSettingsUpdated,
+    OrgCatalogRbacSettingsParams, OrgCatalogRepo, OrgCatalogResponse, OrgCatalogScanAndLinkParams,
+    OrgCatalogScanAndLinkResult, OrgCatalogSyncParams, OrgCatalogSyncResult, OrgProjectStatus,
+    OrgRbacSettings, OrgRbacSettingsUpdated, ScannedLinkedRepo, ScannedUncatalogedRepo,
     UpdateOrgRbacSettingsParams,
 };
 use sikemux_calls::project_roots::ScanParams;
@@ -842,6 +843,7 @@ pub async fn clone_repo(
             via_break_glass: false,
             vault_epoch: None,
             last_synced_at: Some(now_ms),
+            discoverable: false,
             paused: false,
         });
 
@@ -1073,6 +1075,374 @@ pub async fn link_repo(
         linked: false,
         candidates,
     })
+}
+
+/// Explicitly scans a user-chosen root folder (e.g. `~/proj`) for existing git checkouts,
+/// normalizes their `.git/config` remotes (including SSH host aliases and SCP syntax), links
+/// matching checkouts to cached org catalog repos without re-cloning, and reports uncataloged
+/// checkouts matching an org's advertised `orgVcsBoundaries`.
+pub async fn scan_and_link(
+    core: &Arc<Core>,
+    params: OrgCatalogScanAndLinkParams,
+) -> CoreResult<OrgCatalogScanAndLinkResult> {
+    let raw_root = params.root_dir.to_string_lossy().trim().to_owned();
+    if raw_root.is_empty() {
+        return Err(CoreError::from("rootDir is required"));
+    }
+    let expanded_root = sikemux_process::paths::expand_home(&raw_root);
+    let max_depth = params.max_depth.unwrap_or(3).min(6) as usize;
+    let org_filter = match params
+        .org_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(org_id) => Some(resolve_org_server(core, org_id)?.2),
+        None => None,
+    };
+
+    let (canonical_root, discovered) = blocking(move || {
+        let root = sikemux_process::files::real_path(&expanded_root).unwrap_or(expanded_root);
+        if !root.is_dir() {
+            return Err(CoreError::from(format!(
+                "{} is not a directory",
+                root.display()
+            )));
+        }
+        let repos = scan_git_repos_under(&root, max_depth);
+        Ok((root, repos))
+    })
+    .await?;
+
+    let _run_guard = core.org_catalog_sync().lock_run().await;
+    let all_catalogs: Vec<(String, OrgCatalogResponse)> = core
+        .org_catalog_sync()
+        .cached_orgs_snapshot()
+        .into_iter()
+        .filter(|(org_id, _)| {
+            org_filter
+                .as_deref()
+                .is_none_or(|want| sync::org_ids_match(org_id, want))
+        })
+        .collect();
+
+    // Build lookup: normalized remote identity -> list of matching (org_id, org_project_id, org_repo_id, repo_alias)
+    let mut catalog_repo_by_identity: std::collections::HashMap<
+        String,
+        Vec<(String, String, String, String)>,
+    > = std::collections::HashMap::new();
+    for (org_id, catalog) in &all_catalogs {
+        for cproj in &catalog.projects {
+            if cproj.status != OrgProjectStatus::Active {
+                continue;
+            }
+            for crepo in &cproj.repos {
+                let norm = normalize_remote_with_ssh_fallback(&crepo.remote_url);
+                if norm.is_empty() {
+                    continue;
+                }
+                let alias = if !crepo.alias.trim().is_empty() {
+                    crepo.alias.trim().to_owned()
+                } else {
+                    crepo
+                        .repo_slug
+                        .rsplit('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&crepo.id)
+                        .to_owned()
+                };
+                catalog_repo_by_identity.entry(norm).or_default().push((
+                    org_id.clone(),
+                    cproj.id.clone(),
+                    crepo.id.clone(),
+                    alias,
+                ));
+            }
+        }
+    }
+
+    let scanned_repos = discovered.len();
+    let mut linked = Vec::new();
+    let mut uncataloged = Vec::new();
+    let mut mutated = false;
+
+    let workspaces = core.workspaces();
+    let org_meta = |org_id: &str| {
+        super::shares::known_org(core, org_id)
+            .map(|org| (Some(org.name), org.logo))
+            .unwrap_or((None, None))
+    };
+
+    workspaces.mutate_projects(|projects, _, _| {
+        for repo in &discovered {
+            let mut matched_any_catalog = false;
+            for (_raw_url, norm_id) in &repo.remotes {
+                let Some(targets) = catalog_repo_by_identity.get(norm_id) else {
+                    continue;
+                };
+                for (org_id, org_project_id, org_repo_id, repo_alias) in targets {
+                    let Some(local_project) = projects.iter_mut().find(|p| {
+                        p.org_project.as_ref().is_some_and(|link| {
+                            link.is_active()
+                                && sync::org_ids_match(&link.org_id, org_id)
+                                && link.org_project_id == *org_project_id
+                        })
+                    }) else {
+                        continue;
+                    };
+                    let Some(attached) = local_project.repos.iter_mut().find(|r| {
+                        r.org_repo_id.as_deref() == Some(org_repo_id.as_str())
+                            || r.identity
+                                .as_deref()
+                                .is_some_and(|id| id.eq_ignore_ascii_case(norm_id))
+                            || r.remote_url.as_deref().is_some_and(|u| {
+                                normalize_remote_with_ssh_fallback(u).eq_ignore_ascii_case(norm_id)
+                            })
+                    }) else {
+                        continue;
+                    };
+                    matched_any_catalog = true;
+                    let already_linked = attached.path.is_some();
+                    if !already_linked && !params.dry_run {
+                        attached.path = Some(repo.path.clone());
+                        if attached.identity.is_none() {
+                            attached.identity = Some(norm_id.clone());
+                        }
+                        mutated = true;
+                    }
+                    linked.push(ScannedLinkedRepo {
+                        project_id: local_project.id.clone(),
+                        project_name: local_project.name.clone(),
+                        org_id: org_id.clone(),
+                        org_project_id: org_project_id.clone(),
+                        org_repo_id: org_repo_id.clone(),
+                        repo_alias: repo_alias.clone(),
+                        path: attached.path.clone().unwrap_or_else(|| repo.path.clone()),
+                        remote_identity: norm_id.clone(),
+                        already_linked,
+                    });
+                }
+            }
+
+            if !matched_any_catalog {
+                for (raw_url, norm_id) in &repo.remotes {
+                    let mut matched_affinity = None;
+                    for (org_id, catalog) in &all_catalogs {
+                        if let Some(boundary) =
+                            sync::match_vcs_boundary(norm_id, &catalog.org_vcs_boundaries)
+                        {
+                            let (org_name, org_logo) = org_meta(org_id);
+                            matched_affinity = Some(sikemux_view::org_catalog::OrgAffinity {
+                                org_id: org_id.clone(),
+                                org_name,
+                                org_logo,
+                                matched_boundary: sync::format_vcs_boundary(boundary),
+                                matched_remote: Some(norm_id.clone()),
+                                can_create_projects: catalog.can_create_projects,
+                            });
+                            break;
+                        }
+                    }
+                    if let Some(affinity) = matched_affinity {
+                        let name = repo
+                            .path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| repo.path.to_string_lossy().into_owned());
+                        uncataloged.push(ScannedUncatalogedRepo {
+                            path: repo.path.clone(),
+                            name,
+                            remote_url: raw_url.clone(),
+                            remote_identity: norm_id.clone(),
+                            org_affinity: Some(affinity),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+
+    if mutated {
+        super::git::follow_projects(core);
+        core.changed(What::View);
+    }
+
+    Ok(OrgCatalogScanAndLinkResult {
+        root_dir: canonical_root,
+        scanned_repos,
+        linked,
+        uncataloged,
+    })
+}
+
+struct ScannedGitRepo {
+    path: PathBuf,
+    remotes: Vec<(String, String)>,
+}
+
+fn scan_git_repos_under(root: &Path, max_depth: usize) -> Vec<ScannedGitRepo> {
+    let mut visited = HashSet::new();
+    let mut found = Vec::new();
+    scan_git_repos_rec(root, 0, max_depth, &mut visited, &mut found);
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found
+}
+
+fn should_skip_scan_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules" | "target" | "dist" | "build" | "vendor" | "Pods" | "__pycache__"
+        )
+        || name.ends_with(".worktrees")
+}
+
+fn scan_git_repos_rec(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<ScannedGitRepo>,
+) {
+    let canonical = sikemux_process::files::real_path(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(canonical.clone()) {
+        return;
+    }
+
+    // Standalone git checkouts have a `.git` directory (skip linked worktrees/submodules where
+    // `.git` is a file so we bind primary working copies rather than ephemeral worktrees).
+    if canonical.join(".git").is_dir() {
+        let remotes = collect_repo_normalized_remotes(&canonical);
+        out.push(ScannedGitRepo {
+            path: canonical,
+            remotes,
+        });
+        return;
+    }
+
+    if depth >= max_depth {
+        return;
+    }
+
+    let Ok(entries) = std::fs::read_dir(&canonical) else {
+        return;
+    };
+    let mut subdirs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let file_type = entry.file_type().ok()?;
+            if !file_type.is_dir() {
+                return None;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if should_skip_scan_dir(&name_str) {
+                return None;
+            }
+            Some(entry.path())
+        })
+        .collect();
+    subdirs.sort();
+    for subdir in subdirs {
+        scan_git_repos_rec(&subdir, depth + 1, max_depth, visited, out);
+    }
+}
+
+fn collect_repo_normalized_remotes(repo_path: &Path) -> Vec<(String, String)> {
+    let config_path = repo_path.join(".git").join("config");
+    let Ok(contents) = std::fs::read_to_string(&config_path) else {
+        return Vec::new();
+    };
+    let mut section: Option<String> = None;
+    let mut current_remote: Option<String> = None;
+    let mut is_bare = false;
+    let mut remotes: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+
+    for raw_line in contents.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(after_open) = trimmed.strip_prefix('[') {
+            section = None;
+            current_remote = None;
+            if let Some((raw_header, _)) = after_open.split_once(']') {
+                let header = raw_header.trim();
+                if header.eq_ignore_ascii_case("core") {
+                    section = Some("core".to_owned());
+                } else if let Some(rest) = header
+                    .strip_prefix("remote ")
+                    .or_else(|| header.strip_prefix("REMOTE "))
+                {
+                    let name = rest.trim().trim_matches('"').trim();
+                    if !name.is_empty() {
+                        current_remote = Some(name.to_owned());
+                    }
+                }
+            }
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val
+            .split(['#', ';'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
+        if section.as_deref() == Some("core")
+            && key.eq_ignore_ascii_case("bare")
+            && val.eq_ignore_ascii_case("true")
+        {
+            is_bare = true;
+        } else if let Some(ref remote_name) = current_remote {
+            if key.eq_ignore_ascii_case("url") && !val.is_empty() {
+                remotes
+                    .entry(remote_name.clone())
+                    .or_default()
+                    .push(val.to_owned());
+            }
+        }
+    }
+
+    if is_bare {
+        return Vec::new();
+    }
+
+    let mut ordered_names: Vec<String> = Vec::new();
+    for preferred in ["origin", "upstream"] {
+        if remotes.contains_key(preferred) {
+            ordered_names.push(preferred.to_owned());
+        }
+    }
+    let mut extras: Vec<String> = remotes
+        .keys()
+        .filter(|name| !ordered_names.iter().any(|existing| existing == *name))
+        .cloned()
+        .collect();
+    extras.sort();
+    ordered_names.extend(extras);
+
+    let mut seen_norm = HashSet::new();
+    let mut out = Vec::new();
+    for name in ordered_names {
+        let Some(urls) = remotes.get(&name) else {
+            continue;
+        };
+        for url in urls {
+            let norm = normalize_remote_with_ssh_fallback(url);
+            if !norm.is_empty() && seen_norm.insert(norm.clone()) {
+                out.push((url.clone(), norm));
+            }
+        }
+    }
+    out
 }
 
 /// Reconciles a newly attached org repository immediately into both the cached catalog and
@@ -2492,6 +2862,7 @@ mod tests {
                     vault_epoch: Some(1),
                     last_synced_at: None,
                     paused: false,
+                    discoverable: false,
                 }
             };
 
@@ -2533,6 +2904,7 @@ mod tests {
             repo_slug: "benplat/studio-api".into(),
             remote_url: "https://bitbucket.org/benplat/studio-api.git".into(),
             default_branch: Some("main".into()),
+            is_primary: false,
             project_hash: None,
             created_at: "2026-12-26T00:00:00Z".into(),
         }];

@@ -142,6 +142,8 @@ pub struct OrgProjectLink {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_synced_at: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discoverable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
 }
 
@@ -171,4 +173,36 @@ pub struct OrgMatchHint {
     pub org_project_slug: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_repo_identity: Option<String>,
+}
+
+/// A VCS host/namespace boundary advertised by an org catalog (derived from
+/// `org_repo_rules` and active org git connections).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgVcsBoundary {
+    pub host: String,
+    pub owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<GitProvider>,
+}
+
+/// In-memory VCS affinity for an uncataloged local project whose Git remote matches an org's
+/// advertised `orgVcsBoundaries`. Never persisted, never shadow-shared, never wears the org mark.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgAffinity {
+    pub org_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_logo: Option<String>,
+    pub matched_boundary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_remote: Option<String>,
+    #[serde(default)]
+    pub can_create_projects: bool,
 }

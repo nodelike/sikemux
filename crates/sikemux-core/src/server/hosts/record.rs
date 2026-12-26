@@ -28,7 +28,7 @@ use super::outbox::Post;
 use super::{ask, name_of, Failed, ASK_WAIT};
 
 /// The calls from the app that change a project's record.
-pub(crate) const APP_WRITES: [&str; 11] = [
+pub(crate) const APP_WRITES: [&str; 12] = [
     "boardUpdate",
     "boardSettings",
     "overruleDecision",
@@ -37,6 +37,7 @@ pub(crate) const APP_WRITES: [&str; 11] = [
     "org_catalog.link_repo",
     "org_catalog.connect_project",
     "org_catalog.keep_local",
+    "org_catalog.scan_and_link",
     "org_catalog.sync",
     "org_catalog.break_glass",
     "org_catalog.update_rbac_settings",

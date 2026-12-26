@@ -261,6 +261,7 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
                 work_badge: None,
                 org_project: None,
                 org_match_hint: None,
+                org_affinity: None,
                 kept_separate: Vec::new(),
             })
         })

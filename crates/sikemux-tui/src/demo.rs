@@ -210,6 +210,7 @@ fn org_link(slug: &str, org_sync_state: OrgSyncState) -> OrgProjectLink {
         via_break_glass: false,
         vault_epoch: None,
         last_synced_at: None,
+        discoverable: false,
         paused: false,
     }
 }
@@ -277,6 +278,7 @@ fn sample_device_view() -> DeviceView {
             work_badge: None,
             org_project: Some(org_link("sikemux", OrgSyncState::Active)),
             org_match_hint: None,
+            org_affinity: None,
             kept_separate: Vec::new(),
         },
         ProjectInfo {
@@ -321,6 +323,7 @@ fn sample_device_view() -> DeviceView {
             work_badge: None,
             org_project: None,
             org_match_hint: None,
+            org_affinity: None,
             kept_separate: Vec::new(),
         },
         ProjectInfo {
@@ -365,6 +368,7 @@ fn sample_device_view() -> DeviceView {
             work_badge: None,
             org_project: Some(org_link("benchnode", OrgSyncState::Archived)),
             org_match_hint: None,
+            org_affinity: None,
             kept_separate: Vec::new(),
         },
     ];

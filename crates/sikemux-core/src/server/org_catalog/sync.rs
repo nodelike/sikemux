@@ -18,7 +18,9 @@ use sikemux_git::remote::ProjectIdentities;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::command::Stdio;
 use sikemux_process::sync::Locked;
-use sikemux_view::org_catalog::{OrgMatchHint, OrgProjectLink, OrgSyncState};
+use sikemux_view::org_catalog::{
+    OrgAffinity, OrgMatchHint, OrgProjectLink, OrgSyncState, OrgVcsBoundary,
+};
 use sikemux_view::workspace::{org_project_identity, AttachedRepo, ProjectInfo};
 use tokio::sync::{Mutex, MutexGuard, Notify};
 
@@ -247,7 +249,7 @@ impl CatalogSync {
             .collect()
     }
 
-    fn cached_orgs_snapshot(&self) -> Vec<(String, OrgCatalogResponse)> {
+    pub(crate) fn cached_orgs_snapshot(&self) -> Vec<(String, OrgCatalogResponse)> {
         self.catalogs
             .locked()
             .iter()
@@ -548,6 +550,7 @@ pub(crate) fn build_org_link(
         via_break_glass: cproj.via_break_glass,
         vault_epoch: Some(cproj.vault_epoch),
         last_synced_at: Some(now_ms),
+        discoverable: cproj.discoverable,
         paused: false,
     }
 }
@@ -607,6 +610,13 @@ fn merge_catalog_repos(
     let mut matched_count = 0usize;
     let mut seen_org_repo_ids: HashSet<&str> = HashSet::new();
 
+    let any_catalog_primary = catalog_repos.iter().any(|repo| repo.is_primary);
+    if any_catalog_primary {
+        for repo in existing_repos.iter_mut() {
+            repo.primary = false;
+        }
+    }
+
     for (idx, crepo) in catalog_repos.iter().enumerate() {
         seen_org_repo_ids.insert(crepo.id.as_str());
         let norm_id = catalog_repo_identity(crepo);
@@ -662,6 +672,9 @@ fn merge_catalog_repos(
             repo.repo_slug = Some(crepo.repo_slug.clone());
             repo.provider = Some(crepo.provider);
             repo.default_branch = crepo.default_branch.clone();
+            if any_catalog_primary {
+                repo.primary = crepo.is_primary;
+            }
         } else {
             let resolved_path = norm_id
                 .as_deref()
@@ -679,7 +692,11 @@ fn merge_catalog_repos(
             if resolved_path.is_some() {
                 matched_count += 1;
             }
-            let primary = existing_repos.is_empty() && idx == 0;
+            let primary = if any_catalog_primary {
+                crepo.is_primary
+            } else {
+                existing_repos.is_empty() && idx == 0
+            };
             existing_repos.push(AttachedRepo {
                 id: format!("org-repo-{}", crepo.id),
                 name: label,
@@ -747,6 +764,12 @@ pub(crate) fn merge_single_org_repo(
             .to_owned()
     };
 
+    if crepo.is_primary {
+        for repo in project.repos.iter_mut() {
+            repo.primary = false;
+        }
+    }
+
     let existing = project.repos.iter_mut().find(|repo| {
         repo.org_repo_id.as_deref() == Some(crepo.id.as_str())
             || norm_id.as_deref().is_some_and(|want| {
@@ -782,12 +805,15 @@ pub(crate) fn merge_single_org_repo(
         repo.repo_slug = Some(crepo.repo_slug.clone());
         repo.provider = Some(crepo.provider);
         repo.default_branch = crepo.default_branch.clone();
+        if crepo.is_primary {
+            repo.primary = true;
+        }
     } else {
         let resolved_path = norm_id
             .as_deref()
             .and_then(|id| identity_to_path.get(id))
             .cloned();
-        let primary = project.repos.is_empty();
+        let primary = crepo.is_primary || project.repos.is_empty();
         project.repos.push(AttachedRepo {
             id: format!("org-repo-{}", crepo.id),
             name: label,
@@ -1587,6 +1613,152 @@ pub(crate) fn keep_project_local(
     Ok((project.clone(), revoked))
 }
 
+/// Formats an [`OrgVcsBoundary`] into a canonical `host/owner` or `host/owner/repo` string.
+pub(crate) fn format_vcs_boundary(boundary: &OrgVcsBoundary) -> String {
+    let host = boundary.host.trim().to_ascii_lowercase();
+    let owner = boundary.owner.trim().trim_matches('/').to_ascii_lowercase();
+    match boundary
+        .repo
+        .as_deref()
+        .map(|s| s.trim().trim_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        Some(repo) => format!("{host}/{owner}/{}", repo.to_ascii_lowercase()),
+        None => format!("{host}/{owner}"),
+    }
+}
+
+/// Matches a normalized remote identity (e.g. `github.com/swishx/columbus` or
+/// `gitlab.com/swishx/platform/columbus`) against advertised org VCS boundaries,
+/// preferring exact repo rules over namespace-wide rules.
+pub(crate) fn match_vcs_boundary<'a>(
+    remote_identity: &str,
+    boundaries: &'a [OrgVcsBoundary],
+) -> Option<&'a OrgVcsBoundary> {
+    let trimmed = remote_identity.trim();
+    if trimmed.is_empty() || shares::is_non_git_identity(trimmed) {
+        return None;
+    }
+    let repo_part = trimmed
+        .split("//")
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let (host, rest) = repo_part.split_once('/')?;
+    if host.is_empty() || rest.is_empty() || !host.contains('.') {
+        return None;
+    }
+
+    let mut namespace_match: Option<&'a OrgVcsBoundary> = None;
+    for boundary in boundaries {
+        let b_host = boundary.host.trim().to_ascii_lowercase();
+        let b_owner = boundary.owner.trim().trim_matches('/').to_ascii_lowercase();
+        if b_host.is_empty() || b_owner.is_empty() || b_host != host {
+            continue;
+        }
+        if let Some(b_repo) = boundary
+            .repo
+            .as_deref()
+            .map(|s| s.trim().trim_matches('/'))
+            .filter(|s| !s.is_empty())
+        {
+            let exact = format!("{b_owner}/{}", b_repo.to_ascii_lowercase());
+            if rest == exact {
+                return Some(boundary);
+            }
+        } else if namespace_match.is_none()
+            && rest
+                .strip_prefix(&b_owner)
+                .is_some_and(|after| after.starts_with('/') && after.len() > 1)
+        {
+            namespace_match = Some(boundary);
+        }
+    }
+    namespace_match
+}
+
+/// Pure in-memory VCS affinity lookup for an uncataloged local project (`org_project == None`).
+/// Never persists to disk, never sets `org_project`, and never shadow-shares.
+pub(crate) fn compute_org_affinity_from_catalogs(
+    project: &ProjectInfo,
+    known_identities: &HashMap<PathBuf, Vec<String>>,
+    catalogs: &[(String, OrgCatalogResponse)],
+    preferred_org_id: Option<&str>,
+    is_managed: &impl Fn(&Path) -> bool,
+    org_meta: &impl Fn(&str) -> (Option<String>, Option<String>),
+) -> Option<OrgAffinity> {
+    if project.org_project.is_some() || project.space_home || catalogs.is_empty() {
+        return None;
+    }
+    let mut remotes: Vec<String> =
+        project_identities_in_memory(project, known_identities, is_managed)
+            .into_iter()
+            .filter(|id| !shares::is_non_git_identity(id))
+            .collect();
+    if remotes.is_empty() {
+        return None;
+    }
+    remotes.sort();
+
+    let mut ordered: Vec<&(String, OrgCatalogResponse)> = catalogs.iter().collect();
+    if let Some(pref) = preferred_org_id {
+        ordered.sort_by_key(|(org_id, _)| (!org_ids_match(org_id, pref), org_id.as_str()));
+    } else {
+        ordered.sort_by_key(|(org_id, _)| org_id.as_str());
+    }
+
+    for (org_id, catalog) in ordered {
+        if catalog.org_vcs_boundaries.is_empty() {
+            continue;
+        }
+        for remote in &remotes {
+            if let Some(boundary) = match_vcs_boundary(remote, &catalog.org_vcs_boundaries) {
+                let (org_name, org_logo) = org_meta(org_id);
+                return Some(OrgAffinity {
+                    org_id: org_id.clone(),
+                    org_name,
+                    org_logo,
+                    matched_boundary: format_vcs_boundary(boundary),
+                    matched_remote: Some(remote.clone()),
+                    can_create_projects: catalog.can_create_projects,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Computes in-memory [`OrgAffinity`] for `project` against cached org catalogs.
+pub(crate) fn compute_org_affinity(core: &Core, project: &ProjectInfo) -> Option<OrgAffinity> {
+    if project.org_project.is_some() || project.space_home {
+        return None;
+    }
+    let catalogs = core.org_catalog_sync().cached_orgs_snapshot();
+    if catalogs.is_empty() {
+        return None;
+    }
+    let known_identities = collect_in_memory_identities(core);
+    let preferred_org = project
+        .space
+        .as_deref()
+        .and_then(|space_id| core.workspaces().space_info(space_id))
+        .and_then(|space| space.org_id);
+    let workspaces = core.workspaces();
+    compute_org_affinity_from_catalogs(
+        project,
+        &known_identities,
+        &catalogs,
+        preferred_org.as_deref(),
+        &|path| workspaces.is_managed_project(path),
+        &|org_id| {
+            shares::known_org(core, org_id)
+                .map(|org| (Some(org.name), org.logo))
+                .unwrap_or((None, None))
+        },
+    )
+}
+
 /// Atomically purges every local org artifact for a revoked/archived/disconnected org project
 /// while leaving all local disk files, branches, and commits untouched:
 /// 1. Org memory (RAM + SQLite + local markdown mirror)
@@ -2213,6 +2385,7 @@ mod tests {
             default_project_role: ProjectRole::Contributor,
             execution_policy: ProjectExecutionPolicy::Any,
             production_approval_quorum: 1,
+            discoverable: false,
             status,
             created_by: "member-1".into(),
             created_at: "2026-12-25T00:00:00Z".into(),
@@ -2239,6 +2412,7 @@ mod tests {
                     repo_slug: slug.into(),
                     remote_url: url.into(),
                     default_branch: Some("main".into()),
+                    is_primary: false,
                     project_hash: None,
                     created_at: "2026-12-25T00:00:00Z".into(),
                 })
@@ -2257,6 +2431,7 @@ mod tests {
             can_create_projects: true,
             revocation_epoch,
             bitbucket_local_mode: BitbucketLocalMode::Proxy,
+            org_vcs_boundaries: Vec::new(),
             projects,
         }
     }
@@ -3149,5 +3324,303 @@ mod tests {
             String::from_utf8_lossy(&remote_check.stdout).trim(),
             "https://github.com/acme/revoked.git"
         );
+    }
+
+    #[tokio::test]
+    async fn org_affinity_computed_in_memory_without_persisting_or_shadow_sharing() {
+        use sikemux_calls::workspace::{AddProjectParams, SpacesParams};
+        use sikemux_view::workspace::SpaceInfo;
+
+        use crate::server::workspace::{add_project, set_spaces};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let columbus_dir = dir.path().join("columbus");
+        let personal_dir = dir.path().join("personal-app");
+        for p in [&data, &columbus_dir, &personal_dir] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![SpaceInfo {
+                    id: "space-acme".into(),
+                    name: "Acme".into(),
+                    icon: "briefcase".into(),
+                    browser_profile: None,
+                    org_id: Some("org-acme".into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let mut catalog = catalog_response(
+            1,
+            vec![catalog_project(
+                "op-studio",
+                "studio",
+                "Studio",
+                OrgProjectStatus::Active,
+                ProjectRole::Lead,
+                ProjectAccessSource::Direct,
+                vec![(
+                    "r-web",
+                    "acme/studio-web",
+                    "https://github.com/acme/studio-web.git",
+                )],
+            )],
+        );
+        catalog.org_vcs_boundaries = vec![OrgVcsBoundary {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            repo: None,
+            source: Some("repo_rule".into()),
+            provider: Some(GitProvider::Github),
+        }];
+        core.org_catalog_sync()
+            .store_cached("org-acme".into(), catalog, None, 1_000);
+
+        let columbus = add_project(
+            &core,
+            AddProjectParams {
+                path: columbus_dir.clone(),
+                name: Some("Columbus".into()),
+                id: None,
+                space: None,
+            },
+        )
+        .await
+        .unwrap();
+        let personal = add_project(
+            &core,
+            AddProjectParams {
+                path: personal_dir.clone(),
+                name: Some("Personal".into()),
+                id: None,
+                space: None,
+            },
+        )
+        .await
+        .unwrap();
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                for p in projects.iter_mut() {
+                    if p.id == columbus.id {
+                        p.identity = Some("github.com/acme/columbus".into());
+                    } else if p.id == personal.id {
+                        p.identity = Some("github.com/other/personal-app".into());
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        reconcile_cached_local(&core, Some("org-acme"))
+            .await
+            .unwrap();
+
+        // Stored ProjectInfo must remain unlinked (never shadow-shared) and not persist org_affinity.
+        let stored_columbus = core.workspaces().project_info(&columbus.id).unwrap();
+        assert!(
+            stored_columbus.org_project.is_none(),
+            "uncataloged org-affinity repo must never be shadow-shared"
+        );
+        assert!(
+            stored_columbus.org_affinity.is_none(),
+            "org_affinity must remain in-memory only, never persisted on workspace store"
+        );
+
+        // In-memory computation matches Acme VCS boundary for columbus and None for personal-app.
+        let affinity = compute_org_affinity(&core, &stored_columbus)
+            .expect("columbus must match github.com/acme boundary");
+        assert_eq!(affinity.org_id, "org-acme");
+        assert_eq!(affinity.matched_boundary, "github.com/acme");
+        assert_eq!(
+            affinity.matched_remote.as_deref(),
+            Some("github.com/acme/columbus")
+        );
+        assert!(affinity.can_create_projects);
+
+        let stored_personal = core.workspaces().project_info(&personal.id).unwrap();
+        assert!(compute_org_affinity(&core, &stored_personal).is_none());
+    }
+
+    #[tokio::test]
+    async fn scan_and_link_binds_ssh_checkouts_supports_dry_run_and_reports_uncataloged_affinity() {
+        use sikemux_calls::org_catalog::OrgCatalogScanAndLinkParams;
+        use sikemux_calls::workspace::SpacesParams;
+        use sikemux_view::workspace::SpaceInfo;
+
+        use crate::server::org_catalog::scan_and_link;
+        use crate::server::workspace::set_spaces;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let root = dir.path().join("proj");
+        let studio_repo = root.join("studio-web");
+        let columbus_repo = root.join("columbus");
+        for p in [&data, &studio_repo, &columbus_repo] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+
+        // Initialize real git repos: studio-web with SSH SCP syntax, columbus with HTTPS.
+        for (repo, remote) in [
+            (&studio_repo, "git@github.com:Acme/Studio-Web.git"),
+            (&columbus_repo, "https://github.com/acme/columbus.git"),
+        ] {
+            assert!(sikemux_process::user_environment::command("git")
+                .args(["init", "-q"])
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success());
+            assert!(sikemux_process::user_environment::command("git")
+                .args(["remote", "add", "origin", remote])
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![SpaceInfo {
+                    id: "space-acme".into(),
+                    name: "Acme".into(),
+                    icon: "briefcase".into(),
+                    browser_profile: None,
+                    org_id: Some("org-acme".into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let mut studio_cat = catalog_project(
+            "op-studio",
+            "studio",
+            "Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Lead,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-web",
+                "studio-web",
+                "https://github.com/acme/studio-web.git",
+            )],
+        );
+        studio_cat.discoverable = true;
+        studio_cat.repos[0].is_primary = true;
+        let mut catalog = catalog_response(1, vec![studio_cat]);
+        catalog.org_vcs_boundaries = vec![OrgVcsBoundary {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            repo: None,
+            source: Some("git_connection".into()),
+            provider: Some(GitProvider::Github),
+        }];
+        core.org_catalog_sync()
+            .store_cached("org-acme".into(), catalog, None, 1_000);
+        reconcile_cached_local(&core, Some("org-acme"))
+            .await
+            .unwrap();
+
+        // 1. Dry run previews the match + uncataloged affinity repo without mutating workspace.
+        let dry = scan_and_link(
+            &core,
+            OrgCatalogScanAndLinkParams {
+                root_dir: root.clone(),
+                org_id: Some("org-acme".into()),
+                max_depth: Some(3),
+                dry_run: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(dry.scanned_repos, 2);
+        assert_eq!(dry.linked.len(), 1);
+        assert!(!dry.linked[0].already_linked);
+        assert_eq!(dry.linked[0].org_project_id, "op-studio");
+        assert_eq!(dry.linked[0].org_repo_id, "r-web");
+        assert_eq!(dry.uncataloged.len(), 1);
+        assert_eq!(
+            dry.uncataloged[0].remote_identity,
+            "github.com/acme/columbus"
+        );
+        assert_eq!(
+            dry.uncataloged[0]
+                .org_affinity
+                .as_ref()
+                .map(|a| a.org_id.as_str()),
+            Some("org-acme")
+        );
+        let before_apply = core
+            .workspaces()
+            .projects()
+            .into_iter()
+            .find(|p| {
+                p.org_project
+                    .as_ref()
+                    .is_some_and(|l| l.org_project_id == "op-studio")
+            })
+            .unwrap();
+        assert!(
+            before_apply.repos[0].path.is_none(),
+            "dry_run must not mutate local repo paths"
+        );
+
+        // 2. Real run binds studio-web into Studio.repos without re-cloning.
+        let real_studio_repo =
+            sikemux_process::files::real_path(&studio_repo).unwrap_or(studio_repo.clone());
+        let applied = scan_and_link(
+            &core,
+            OrgCatalogScanAndLinkParams {
+                root_dir: root.clone(),
+                org_id: Some("org-acme".into()),
+                max_depth: Some(3),
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.scanned_repos, 2);
+        assert_eq!(applied.linked.len(), 1);
+        assert!(!applied.linked[0].already_linked);
+        let after_apply = core
+            .workspaces()
+            .projects()
+            .into_iter()
+            .find(|p| {
+                p.org_project
+                    .as_ref()
+                    .is_some_and(|l| l.org_project_id == "op-studio")
+            })
+            .unwrap();
+        assert_eq!(
+            after_apply.repos[0].path.as_deref(),
+            Some(real_studio_repo.as_path())
+        );
+        assert!(after_apply.repos[0].primary);
+
+        // 3. Re-running scan_and_link is idempotent and reports already_linked: true.
+        let second = scan_and_link(
+            &core,
+            OrgCatalogScanAndLinkParams {
+                root_dir: root,
+                org_id: Some("org-acme".into()),
+                max_depth: Some(3),
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.linked.len(), 1);
+        assert!(second.linked[0].already_linked);
     }
 }

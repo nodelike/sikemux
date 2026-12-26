@@ -93,6 +93,7 @@ async fn project(core: &Arc<Core>, root: &Path, name: &str, org: Option<&str>) -
                         vault_epoch: Some(1),
                         last_synced_at: Some(1),
                         paused: false,
+                        discoverable: false,
                     });
                 }
                 Ok(())
@@ -392,6 +393,7 @@ async fn unshared_polyrepo_with_teammate_child_share_connects_presence_and_org_s
                     vault_epoch: Some(1),
                     last_synced_at: Some(1),
                     paused: false,
+                    discoverable: false,
                 });
             }
             Ok(())

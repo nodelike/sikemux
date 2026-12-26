@@ -459,6 +459,7 @@ mod tests {
                         vault_epoch: Some(1),
                         last_synced_at: Some(1),
                         paused: false,
+                        discoverable: false,
                     });
                 }
                 Ok(())

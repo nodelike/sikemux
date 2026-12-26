@@ -171,6 +171,8 @@ struct OrgRepoInput {
     alias: Option<String>,
     #[serde(default)]
     default_branch: Option<String>,
+    #[serde(default)]
+    is_primary: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -202,6 +204,8 @@ struct RawOperation {
     #[serde(default)]
     default_access: Option<String>,
     #[serde(default)]
+    discoverable: Option<bool>,
+    #[serde(default)]
     folder: Option<String>,
     #[serde(default)]
     init_git: Option<bool>,
@@ -219,6 +223,8 @@ struct RawOperation {
     repo_slug: Option<String>,
     #[serde(default)]
     default_branch: Option<String>,
+    #[serde(default)]
+    is_primary: Option<bool>,
     #[serde(default)]
     repos: Vec<OrgRepoInput>,
     #[serde(default)]
@@ -443,7 +449,7 @@ fn scoped_projects_from(
 }
 
 /// Projects visible within `space` (strict Space/Org isolation).
-fn scoped_projects_for_space(core: &Core, space: &SpaceInfo) -> Vec<ProjectInfo> {
+pub(crate) fn scoped_projects_for_space(core: &Core, space: &SpaceInfo) -> Vec<ProjectInfo> {
     let all_projects = resolved_workspace_projects(core);
     scoped_projects_from(core, space, &all_projects)
 }
@@ -684,6 +690,9 @@ fn serialize_org_repo_input(input: &OrgRepoInput, used_aliases: &mut HashSet<Str
         .filter(|s| !s.is_empty())
     {
         obj.insert("defaultBranch".to_owned(), Value::String(branch.to_owned()));
+    }
+    if let Some(is_primary) = input.is_primary {
+        obj.insert("isPrimary".to_owned(), Value::Bool(is_primary));
     }
     Value::Object(obj)
 }
@@ -1439,6 +1448,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                 "discoveredRepos": discovered_repos,
                 "orgProject": project.org_project,
                 "orgMatchHint": project.org_match_hint,
+                "orgAffinity": org_catalog::sync::compute_org_affinity(core, project),
                 "capabilities": project_capabilities(core, project, &space, org_caps_opt.as_ref()),
                 "activity": project_activity(core, project),
             })
@@ -1460,6 +1470,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             "slug": cp.slug,
             "name": cp.name,
             "description": cp.description,
+            "discoverable": cp.discoverable,
             "status": cp.status,
             "repos": cp.repos,
             "effectiveRole": cp.effective_role,
@@ -1490,6 +1501,7 @@ fn phase_of(op: &str, scope: OpScope) -> u8 {
         ("attach_repo" | "detach_repo" | "set_primary_repo", OpScope::Local) => 30,
         ("merge", OpScope::Local) => 40,
         ("connect_org", _) => 50,
+        ("keep_local", _) => 55,
         ("create", OpScope::Org) | ("publish_org", _) => 60,
         ("rename", OpScope::Org) | ("org_update", _) => 70,
         ("org_attach_repo" | "org_detach_repo", _) => 80,
@@ -2725,6 +2737,60 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     cat_project.name
                 )
             }
+            ("keep_local", _) => {
+                has_merge_or_connect = true;
+                let Some(pid) = raw
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`keep_local` requires `projectId`.".to_owned(),
+                    });
+                    continue;
+                };
+                let Some(project) = find_scoped_project(&scoped, pid) else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_in_space",
+                        reason: format!("Local project `{pid}` is not in this Space."),
+                    });
+                    continue;
+                };
+                let Some(link) = project.org_project.as_ref() else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_org_project",
+                        reason: format!(
+                            "Project `{}` is not linked to an org project.",
+                            project.name
+                        ),
+                    });
+                    continue;
+                };
+                if link.is_active() {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "org_project_still_active",
+                        reason: format!(
+                            "Project `{}` is still active in its org; only archived or revoked org projects can be kept as personal local.",
+                            project.name
+                        ),
+                    });
+                    continue;
+                }
+                let local_label = effective_local_project_name(
+                    &project.id,
+                    &project.name,
+                    &planned_local_renames,
+                );
+                format!(
+                    "Keep `{local_label}` as a personal local project (purge org memory/keys and exit org Space)"
+                )
+            }
             ("publish_org", _) => {
                 let org_id = match resolve_target_org_id(&space, raw.org_id.as_deref()) {
                     Ok(id) => id,
@@ -3930,6 +3996,22 @@ async fn execute_single_op(
                 "orgProject": connected.project.org_project,
             }))
         }
+        ("keep_local", _) => {
+            let pid_raw = raw
+                .project_id
+                .as_deref()
+                .ok_or_else(|| "`keep_local` requires `projectId`.".to_owned())?;
+            let local_project_id = resolve_ref_or_id(pid_raw, ref_ids)?;
+            let kept = org_catalog::keep_local(core, &local_project_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "projectId": kept.id,
+                "identity": kept.identity,
+                "space": kept.space,
+                "orgProject": kept.org_project,
+            }))
+        }
         ("create", OpScope::Org) => {
             let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
             let name = raw
@@ -3951,6 +4033,11 @@ async fn execute_single_op(
                 "description": raw.description.clone().unwrap_or_default(),
                 "defaultAccess": raw.default_access.as_deref().unwrap_or("all_members"),
             });
+            if let Some(discoverable) = raw.discoverable {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("discoverable".to_owned(), Value::Bool(discoverable));
+                }
+            }
             if !raw.repos.is_empty() {
                 if let Some(obj) = body.as_object_mut() {
                     let mut used_aliases = HashSet::new();
@@ -4080,6 +4167,11 @@ async fn execute_single_op(
                 "description": raw.description.clone().unwrap_or_default(),
                 "defaultAccess": raw.default_access.as_deref().unwrap_or("all_members"),
             });
+            if let Some(discoverable) = raw.discoverable {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("discoverable".to_owned(), Value::Bool(discoverable));
+                }
+            }
             let repos_payload = build_publish_org_repos_payload(&raw.repos, &combined_resolved);
             if !repos_payload.is_empty() {
                 if let Some(obj) = body.as_object_mut() {
@@ -4206,6 +4298,9 @@ async fn execute_single_op(
             if let Some(access) = raw.default_access.as_ref() {
                 patch.insert("defaultAccess".to_owned(), Value::String(access.clone()));
             }
+            if let Some(discoverable) = raw.discoverable {
+                patch.insert("discoverable".to_owned(), Value::Bool(discoverable));
+            }
             let updated = org_catalog::update_org_project(
                 core,
                 &org_id,
@@ -4250,6 +4345,9 @@ async fn execute_single_op(
                     .filter(|s| !s.is_empty())
                 {
                     obj.insert("defaultBranch".to_owned(), Value::String(branch.to_owned()));
+                }
+                if let Some(is_primary) = raw.is_primary {
+                    obj.insert("isPrimary".to_owned(), Value::Bool(is_primary));
                 }
             }
             let attached = org_catalog::attach_org_repo(core, &org_id, &org_project_id, body)
