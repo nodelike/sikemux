@@ -601,6 +601,31 @@ fn build_identity_to_path(
     lookup
 }
 
+/// A folder attached before its remote was known sits beside the org's own row for it; once both
+/// point at that folder, only the org's row stays.
+fn fold_repos_sharing_a_folder(repos: &mut Vec<AttachedRepo>) {
+    let mut org_rows: HashMap<PathBuf, bool> = repos
+        .iter()
+        .filter(|repo| repo.org_repo_id.is_some())
+        .filter_map(|repo| Some((repo.path.clone()?, false)))
+        .collect();
+    repos.retain(|repo| {
+        let org_row = (repo.org_repo_id.is_none())
+            .then_some(repo.path.as_ref())
+            .flatten()
+            .and_then(|path| org_rows.get_mut(path));
+        let Some(primary) = org_row else {
+            return true;
+        };
+        *primary |= repo.primary;
+        false
+    });
+    for repo in repos {
+        let took_primary = (repo.path.as_ref()).and_then(|path| org_rows.remove(path));
+        repo.primary |= took_primary.unwrap_or(false);
+    }
+}
+
 fn merge_catalog_repos(
     existing_repos: &mut Vec<AttachedRepo>,
     catalog_repos: &[OrgCatalogRepo],
@@ -730,6 +755,7 @@ fn merge_catalog_repos(
         repo.org_repo_id = None;
         true
     });
+    fold_repos_sharing_a_folder(existing_repos);
 
     if !existing_repos.is_empty() && !existing_repos.iter().any(|r| r.primary) {
         if let Some(first) = existing_repos.first_mut() {
@@ -831,6 +857,7 @@ pub(crate) fn merge_single_org_repo(
             existing_project: None,
         });
     }
+    fold_repos_sharing_a_folder(&mut project.repos);
     if !project.repos.is_empty() && !project.repos.iter().any(|r| r.primary) {
         if let Some(first) = project.repos.first_mut() {
             first.primary = true;
@@ -2434,6 +2461,46 @@ mod tests {
             org_vcs_boundaries: Vec::new(),
             projects,
         }
+    }
+
+    #[test]
+    fn a_folder_attached_before_its_remote_was_known_is_listed_once() {
+        let payments = PathBuf::from("/code/payments");
+        let project = catalog_project(
+            "op-shop",
+            "storefront",
+            "Storefront",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-pay",
+                "acme/payments",
+                "https://acme.invalid/payments.git",
+            )],
+        );
+        let mut repos = Vec::new();
+        merge_catalog_repos(&mut repos, &project.repos, &HashMap::new(), None);
+        repos[0].primary = false;
+        repos.push(AttachedRepo {
+            id: "attached".into(),
+            path: Some(payments.clone()),
+            primary: true,
+            identity: None,
+            org_repo_id: None,
+            ..repos[0].clone()
+        });
+
+        let known = HashMap::from([(
+            catalog_repo_identity(&project.repos[0]).unwrap(),
+            payments.clone(),
+        )]);
+        merge_catalog_repos(&mut repos, &project.repos, &known, None);
+
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].org_repo_id.as_deref(), Some("r-pay"));
+        assert_eq!(repos[0].path.as_ref(), Some(&payments));
+        assert!(repos[0].primary);
     }
 
     #[test]
