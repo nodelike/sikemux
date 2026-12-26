@@ -736,8 +736,8 @@ impl Workbench {
                         cx.refresh_windows();
                     }
                     crate::see_through::set(&preferences, cx);
-                    crate::screens::experience::preferences_read(self, &preferences, cx);
                     self.preferences = Some(preferences.clone());
+                    crate::screens::experience::preferences_read(self, &preferences, cx);
                     let store = self.store.clone();
                     store.update(cx, |store, _| {
                         store.preferences = Some(preferences);

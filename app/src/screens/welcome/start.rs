@@ -31,7 +31,7 @@ fn choices() -> [Choice; 2] {
             at: TEAM,
             icon: Icon::Users,
             title: t!("Sign in to your team"),
-            words: t!("Your team's projects are waiting. No folders to set up."),
+            words: t!("Open the projects your team shares. No folders to set up."),
             action: t!("Sign in"),
         },
         Choice {
