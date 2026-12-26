@@ -4,10 +4,13 @@
 //! (`install`, `status`, `restart`).
 
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+#[cfg(any(target_os = "linux", test))]
 use sha2::{Digest, Sha256};
 use sikemux_client::client::CoreClient;
 use sikemux_core::client::{probe, ProbeError};
@@ -23,7 +26,9 @@ use crate::style;
 
 const CORE_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const BROWSER_RESTART_TIMEOUT: Duration = Duration::from_secs(25);
+#[cfg(target_os = "linux")]
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(target_os = "linux")]
 const RELEASE_REPO: &str = "https://github.com/nodelike/sikemux";
 
 pub(super) fn host(args: &[String]) -> Result<i32, String> {
@@ -937,6 +942,7 @@ fn browser_restart(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BrowserInstallArgs {
     yes: bool,
@@ -945,6 +951,7 @@ struct BrowserInstallArgs {
     version: Option<String>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_browser_install_args(args: &[String]) -> Result<BrowserInstallArgs, String> {
     let mut yes = false;
     let mut dry_run = false;
@@ -995,6 +1002,7 @@ fn parse_browser_install_args(args: &[String]) -> Result<BrowserInstallArgs, Str
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn browserd_asset_arch(arch: &str) -> Result<&'static str, String> {
     match arch {
         "x86_64" | "amd64" => Ok("x86_64"),
@@ -1005,6 +1013,7 @@ fn browserd_asset_arch(arch: &str) -> Result<&'static str, String> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_sha256_manifest(manifest: &str, expected_file: &str) -> Result<String, String> {
     for line in manifest.lines() {
         let trimmed = line.trim();
@@ -1032,6 +1041,7 @@ fn parse_sha256_manifest(manifest: &str, expected_file: &str) -> Result<String, 
     ))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn verify_sha256_bytes(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
     let actual = hex::encode(Sha256::digest(bytes));
     if actual != expected_hex.to_ascii_lowercase() {
@@ -1043,22 +1053,18 @@ fn verify_sha256_bytes(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
 }
 
 fn browser_install(args: &[String]) -> Result<i32, String> {
-    let opts = parse_browser_install_args(args)?;
-    if !cfg!(target_os = "linux") {
-        return Err(
-            "`sikemux host browser install` is only supported on Linux hosts (macOS already includes the built-in browser)"
-                .into(),
-        );
-    }
-
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = opts;
-        unreachable!()
+        let _ = args;
+        Err(
+            "`sikemux host browser install` is only supported on Linux hosts (macOS already includes the built-in browser)"
+                .into(),
+        )
     }
 
     #[cfg(target_os = "linux")]
     {
+        let opts = parse_browser_install_args(args)?;
         crate::install_tls_crypto();
         let rt = headless::runtime()?;
         rt.block_on(run_linux_browser_install(opts))

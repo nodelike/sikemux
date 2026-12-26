@@ -169,9 +169,7 @@ impl HeadlessBrowser {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = core;
-            return Err(
-                "standalone headless browser fallback is only supported on Linux hosts".into(),
-            );
+            Err("standalone headless browser fallback is only supported on Linux hosts".into())
         }
 
         #[cfg(target_os = "linux")]
