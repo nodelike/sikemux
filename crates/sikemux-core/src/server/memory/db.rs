@@ -906,6 +906,11 @@ fn archive_for(folder: &Path) -> PathBuf {
     folder.with_extension(format!("migrated-{at}"))
 }
 
+#[cfg(test)]
+pub(super) fn test_connection() -> Connection {
+    in_memory()
+}
+
 #[expect(
     clippy::panic,
     reason = "an in-memory sqlite fails only when the process is broken"

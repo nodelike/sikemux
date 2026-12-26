@@ -999,3 +999,198 @@ fn v8_to_v9_migration_adds_derived_from_json_and_preserves_provenance_across_rev
         vec!["src:src-1@[00:12:04]", "signal:42"]
     );
 }
+
+#[test]
+fn provenance_ref_enforces_uuid_and_rejects_local_paths_and_rowids() {
+    use serde_json::json;
+    use uuid::Uuid;
+
+    let card_id = format!("card-{}", Uuid::now_v7());
+    let src_id = format!("src-{}", Uuid::now_v7());
+
+    // Structured JSON objects & compact canonical strings succeed.
+    let parsed_card = ProvenanceRef::parse_value(&json!({
+        "cardId": card_id,
+        "version": 3,
+        "updatedAtMs": 55_000
+    }))
+    .expect("structured card ref");
+    assert_eq!(
+        parsed_card,
+        ProvenanceRef::Card {
+            card_id: card_id.clone(),
+            version: 3,
+            updated_at_ms: Some(55_000),
+        }
+    );
+
+    let parsed_src = ProvenanceRef::parse_value(&json!({
+        "sourceId": src_id,
+        "anchor": "00:12:04"
+    }))
+    .expect("structured source ref");
+    assert_eq!(
+        parsed_src,
+        ProvenanceRef::Source {
+            source_id: src_id.clone(),
+            anchor: Some("00:12:04".to_owned()),
+        }
+    );
+
+    let compact_card =
+        ProvenanceRef::parse_str(&format!("card:{card_id}@v2")).expect("compact card ref");
+    assert_eq!(
+        compact_card,
+        ProvenanceRef::Card {
+            card_id: card_id.clone(),
+            version: 2,
+            updated_at_ms: None,
+        }
+    );
+
+    let compact_src =
+        ProvenanceRef::parse_str(&format!("src:{src_id}@chunk:4")).expect("compact source ref");
+    assert_eq!(
+        compact_src,
+        ProvenanceRef::Source {
+            source_id: src_id.clone(),
+            anchor: Some("chunk:4".to_owned()),
+        }
+    );
+
+    // Local paths and integer rowids are strictly rejected.
+    for bad in [
+        "/Users/alice/notes/research.md",
+        "./docs/plan.md",
+        "~/Desktop/memo.md",
+        "file:///tmp/spec.html",
+        "C:\\Users\\alice\\spec.md",
+        "42",
+        "#42",
+        "sig:42",
+        "card:42",
+        "src:99",
+        "card-not-a-uuid@v1",
+    ] {
+        assert!(
+            ProvenanceRef::parse_str(bad).is_err(),
+            "expected `{bad}` to be rejected"
+        );
+    }
+}
+
+#[test]
+fn artifact_staleness_tracks_topic_card_version_bumps_and_retirements() {
+    use crate::server::harness::pages::compute_artifact_staleness_from_versions;
+    use crate::server::memory::research::{
+        lookup_topic_card_versions_conn, upsert_topic_card_conn, PatchCardRequest, TopicCardOp,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let index = PageIndex::new(Some(dir.path()));
+    let page_id = "cccccccccccccccccccccccccccccccc";
+    index
+        .add(&Shown {
+            id: page_id.to_owned(),
+            title: "Architecture Brief".to_owned(),
+            project: "/proj/org".to_owned(),
+            agent: "agent-1".to_owned(),
+            name: "Analyst".to_owned(),
+            ask: None,
+        })
+        .unwrap();
+
+    let mut conn_owned = crate::server::memory::test_connection();
+    let conn = &mut conn_owned;
+    let store_key = "repo:nodelike/sikemux";
+
+    let v1 = upsert_topic_card_conn(
+        conn,
+        &PatchCardRequest {
+            store_key: store_key.to_owned(),
+            topic_key: Some("artifact-staleness-topic".to_owned()),
+            title: Some("Artifact Staleness Topic".to_owned()),
+            ops: vec![TopicCardOp::AddClaim {
+                text: "Initial v1 claim.".to_owned(),
+                evidence: vec![],
+            }],
+            created_by: "agent-1".to_owned(),
+            ..Default::default()
+        },
+        10_000,
+    )
+    .unwrap();
+
+    let src_id = format!("src-{}", uuid::Uuid::now_v7());
+    let refs = vec![
+        ProvenanceRef::Card {
+            card_id: v1.card.card_id.clone(),
+            version: v1.card.version,
+            updated_at_ms: Some(v1.card.updated_at_ms),
+        },
+        ProvenanceRef::Source {
+            source_id: src_id,
+            anchor: Some("00:05:00".to_owned()),
+        },
+    ];
+    index.set_provenance(page_id, &refs).unwrap();
+
+    // Batch provenance_map returns the structured refs and staleness is false at v1.
+    let prov_map = index.provenance_map(&[page_id.to_owned()]).unwrap();
+    let stored = prov_map.get(page_id).expect("stored provenance");
+    assert_eq!(stored.len(), 2);
+    let live_v1 =
+        lookup_topic_card_versions_conn(conn, std::slice::from_ref(&v1.card.card_id)).unwrap();
+    let s1 = compute_artifact_staleness_from_versions(stored, &live_v1);
+    assert!(!s1.is_stale);
+    assert!(s1.stale_cards.is_empty());
+
+    // Patch Topic Card to v2 -> artifact immediately computes as stale.
+    let _v2 = upsert_topic_card_conn(
+        conn,
+        &PatchCardRequest {
+            store_key: store_key.to_owned(),
+            card_id: Some(v1.card.card_id.clone()),
+            ops: vec![TopicCardOp::AddClaim {
+                text: "Second claim advances version to v2.".to_owned(),
+                evidence: vec![],
+            }],
+            created_by: "agent-1".to_owned(),
+            ..Default::default()
+        },
+        20_000,
+    )
+    .unwrap();
+
+    let live_v2 =
+        lookup_topic_card_versions_conn(conn, std::slice::from_ref(&v1.card.card_id)).unwrap();
+    let s2 = compute_artifact_staleness_from_versions(stored, &live_v2);
+    assert!(s2.is_stale);
+    assert_eq!(s2.stale_cards.len(), 1);
+    assert_eq!(s2.stale_cards[0].card_id, v1.card.card_id);
+    assert_eq!(s2.stale_cards[0].artifact_version, 1);
+    assert_eq!(s2.stale_cards[0].current_version, 2);
+    assert!(!s2.stale_cards[0].retired);
+
+    // Retire Topic Card (soft-delete tombstone) -> artifact reports retired: true.
+    let _v3 = upsert_topic_card_conn(
+        conn,
+        &PatchCardRequest {
+            store_key: store_key.to_owned(),
+            card_id: Some(v1.card.card_id.clone()),
+            retire: true,
+            created_by: "agent-1".to_owned(),
+            ..Default::default()
+        },
+        30_000,
+    )
+    .unwrap();
+
+    let live_v3 =
+        lookup_topic_card_versions_conn(conn, std::slice::from_ref(&v1.card.card_id)).unwrap();
+    let s3 = compute_artifact_staleness_from_versions(stored, &live_v3);
+    assert!(s3.is_stale);
+    assert_eq!(s3.stale_cards.len(), 1);
+    assert!(s3.stale_cards[0].retired);
+    assert_eq!(s3.stale_cards[0].current_version, 3);
+}

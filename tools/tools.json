@@ -920,7 +920,13 @@
           "items": {"type": "string", "minLength": 1, "maxLength": 4096}
         },
         "title": {"type": "string", "minLength": 1, "maxLength": 120},
-        "id": {"description": "Reopen or overwrite artifact id", "type": "string", "minLength": 32, "maxLength": 32}
+        "id": {"description": "Reopen or overwrite artifact id", "type": "string", "minLength": 32, "maxLength": 32},
+        "derivedFrom": {
+          "description": "Provenance refs: {cardId, version} or {sourceId, anchor}",
+          "type": "array",
+          "maxItems": 32,
+          "items": {}
+        }
       },
       "required": []
     },
@@ -1600,6 +1606,39 @@
           }
         },
         "sourceRefs": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 200}},
+        "ops": {
+          "description": "Atomic delta ops (add_claim, refine_claim, supersede_claim, add_constraint, remove_constraint, add_dead_end, link_source, add_triggers)",
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "type": "string",
+                "enum": [
+                  "add_claim",
+                  "refine_claim",
+                  "supersede_claim",
+                  "add_constraint",
+                  "remove_constraint",
+                  "add_dead_end",
+                  "link_source",
+                  "add_triggers"
+                ]
+              },
+              "claimId": {"type": "string", "maxLength": 128},
+              "text": {"type": "string", "maxLength": 500},
+              "evidence": {"type": "array", "maxItems": 16, "items": {"type": "string", "maxLength": 200}},
+              "approach": {"type": "string", "maxLength": 200},
+              "reason": {"type": "string", "maxLength": 360},
+              "sourceRef": {"type": "string", "maxLength": 200},
+              "relation": {"type": "string", "enum": ["derived_from", "supports", "contradicts"]},
+              "triggers": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 120}}
+            },
+            "required": ["op"]
+          }
+        },
         "retire": {"description": "Soft-delete tombstone (preserves row for sync)", "type": "boolean"},
         "opId": {"description": "Idempotent mutation ID", "type": "string", "maxLength": 128}
       },

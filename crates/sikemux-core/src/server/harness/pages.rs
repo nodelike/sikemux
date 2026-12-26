@@ -1,16 +1,19 @@
 //! Pages an agent shows: writing one down, where it shows, and reading it back.
 
 use super::page_index;
+use super::page_index::ProvenanceRef;
 pub use super::page_index::{
     AssetQuery, GeneratedAssetInput, NewAnchorNote, NewAnchorThread, PageIndex,
 };
 use super::*;
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::chat_state::ChatParts;
+use crate::server::memory::research::{lookup_topic_card_versions, TopicCardVersionState};
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeParts;
 use crate::server::share::page::{PutError, Sharing, SIGNED_OUT_PROBLEM};
+use serde::{Deserialize, Serialize};
 pub use sikemux_calls::harness::{
     ListedPage, PageAsset, PageAssetParams, PageHtml, PageParams, PageVersion, PageVersions,
     PageVersionsParams, PagesParams, PinPageParams,
@@ -544,20 +547,148 @@ async fn index_deliverable_items(
     }
 }
 
-fn parse_derived_from(params: &Value) -> Vec<String> {
-    let Some(items) = params.get("derivedFrom").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in items {
-        if let Some(raw) = item.as_str() {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
-                out.push(trimmed.to_owned());
-            }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StaleCardRef {
+    pub(crate) card_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) topic_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) title: Option<String>,
+    pub(crate) artifact_version: u64,
+    pub(crate) current_version: u64,
+    pub(crate) current_updated_at_ms: u64,
+    pub(crate) retired: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ArtifactStaleness {
+    pub(crate) is_stale: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) stale_cards: Vec<StaleCardRef>,
+}
+
+pub(crate) fn compute_artifact_staleness_from_versions(
+    provenance: &[ProvenanceRef],
+    live_versions: &HashMap<String, TopicCardVersionState>,
+) -> ArtifactStaleness {
+    let mut stale_cards = Vec::new();
+    for entry in provenance {
+        let ProvenanceRef::Card {
+            card_id,
+            version,
+            updated_at_ms,
+        } = entry
+        else {
+            continue;
+        };
+        let Some(live) = live_versions.get(card_id) else {
+            continue;
+        };
+        let version_advanced = live.version > *version;
+        let hlc_advanced = updated_at_ms.is_some_and(|ts| live.updated_at_ms > ts);
+        if live.retired || version_advanced || hlc_advanced {
+            stale_cards.push(StaleCardRef {
+                card_id: card_id.clone(),
+                topic_key: Some(live.topic_key.clone()),
+                title: Some(live.title.clone()),
+                artifact_version: *version,
+                current_version: live.version,
+                current_updated_at_ms: live.updated_at_ms,
+                retired: live.retired,
+            });
         }
     }
-    out
+    ArtifactStaleness {
+        is_stale: !stale_cards.is_empty(),
+        stale_cards,
+    }
+}
+
+fn parse_derived_from(params: &Value) -> Result<Vec<ProvenanceRef>, String> {
+    let Some(raw) = params.get("derivedFrom") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = raw.as_array() else {
+        return Err("derivedFrom must be an array of provenance refs".to_owned());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items.iter().take(32) {
+        out.push(ProvenanceRef::parse_value(item)?);
+    }
+    Ok(out)
+}
+
+fn resolve_provenance_versions(
+    core: &Core,
+    refs: Vec<ProvenanceRef>,
+) -> Result<Vec<ProvenanceRef>, String> {
+    let card_ids: Vec<String> = refs
+        .iter()
+        .filter_map(|r| match r {
+            ProvenanceRef::Card { card_id, .. } => Some(card_id.clone()),
+            ProvenanceRef::Source { .. } => None,
+        })
+        .collect();
+    if card_ids.is_empty() {
+        return Ok(refs);
+    }
+    let live = lookup_topic_card_versions(core, &card_ids);
+    let mut resolved = Vec::with_capacity(refs.len());
+    for entry in refs {
+        match entry {
+            ProvenanceRef::Card {
+                card_id,
+                version,
+                updated_at_ms,
+            } => {
+                if version == 0 {
+                    let state = live.get(&card_id).ok_or_else(|| {
+                        format!(
+                            "derivedFrom card `{card_id}` was not found in memory; pass an explicit `version` or patch the card first"
+                        )
+                    })?;
+                    resolved.push(ProvenanceRef::Card {
+                        card_id,
+                        version: state.version,
+                        updated_at_ms: updated_at_ms.or(Some(state.updated_at_ms)),
+                    });
+                } else {
+                    let stamped_ts = updated_at_ms.or_else(|| {
+                        live.get(&card_id)
+                            .filter(|s| s.version == version)
+                            .map(|s| s.updated_at_ms)
+                    });
+                    resolved.push(ProvenanceRef::Card {
+                        card_id,
+                        version,
+                        updated_at_ms: stamped_ts,
+                    });
+                }
+            }
+            other => resolved.push(other),
+        }
+    }
+    Ok(resolved)
+}
+
+fn staleness_for_provenance(core: &Core, provenance: &[ProvenanceRef]) -> ArtifactStaleness {
+    let card_ids: Vec<String> = provenance
+        .iter()
+        .filter_map(|r| match r {
+            ProvenanceRef::Card { card_id, .. } => Some(card_id.clone()),
+            ProvenanceRef::Source { .. } => None,
+        })
+        .collect();
+    if card_ids.is_empty() {
+        return ArtifactStaleness::default();
+    }
+    let live = lookup_topic_card_versions(core, &card_ids);
+    compute_artifact_staleness_from_versions(provenance, &live)
 }
 
 /// Keeps the page an agent wrote, or takes one already kept by its id, and opens it in a tab on
@@ -640,7 +771,17 @@ pub(crate) async fn show_page(
     let asker = request.agent_id.clone();
     let project = crate::server::caller::project_of(core, &request);
     let ask = (asker.as_deref()).and_then(|agent_id| core.chats().get(agent_id)?.answering());
-    let derived_from_param = parse_derived_from(&request.params);
+    let derived_from_param = {
+        let parsed = parse_derived_from(&request.params)?;
+        if parsed.is_empty() {
+            parsed
+        } else {
+            let owner = core.clone();
+            blocking(move || Ok(resolve_provenance_versions(&owner, parsed)))
+                .await
+                .map_err(|error| error.to_string())??
+        }
+    };
     let roster_names = super::project_roster_names(core, &project);
     let (page, owner_agent, content_changed, should_sync, archived_id, lint_warnings) =
         match requested_id {
@@ -778,7 +919,7 @@ pub(crate) async fn show_page(
                         .flatten()
                 };
                 if !derived_from_update.is_empty() {
-                    if let Err(error) = index.set_derived_from(&id, &derived_from_update) {
+                    if let Err(error) = index.set_provenance(&id, &derived_from_update) {
                         eprintln!(
                             "sikemux core: derived_from for page {id} was not stored: {error}"
                         );
@@ -860,8 +1001,7 @@ pub(crate) async fn show_page(
                             eprintln!("sikemux core: page {} was not indexed: {error}", page.id);
                         }
                         if !derived_from_new.is_empty() {
-                            if let Err(error) = index.set_derived_from(&page.id, &derived_from_new)
-                            {
+                            if let Err(error) = index.set_provenance(&page.id, &derived_from_new) {
                                 eprintln!(
                                 "sikemux core: derived_from for page {} was not stored: {error}",
                                 page.id
@@ -975,26 +1115,28 @@ pub(crate) async fn show_page(
             uri = sikemux_view::chat::ARTIFACT_URI,
         )
     };
-    let (existing_share, stored_derived_from) = {
+    let (existing_share, stored_provenance, staleness) = {
         let index = core.harness().page_index.clone();
+        let owner = core.clone();
         let id = page.id.clone();
         blocking(move || {
             let shared = index.share_status(&id).ok().flatten();
-            let derived = index.derived_from(&id).unwrap_or_default();
-            Ok((shared, derived))
+            let provenance = index.provenance(&id).unwrap_or_default();
+            let staleness = staleness_for_provenance(&owner, &provenance);
+            Ok((shared, provenance, staleness))
         })
         .await
         .ok()
-        .map(|(shared, derived)| {
+        .map(|(shared, provenance, staleness)| {
             let share = shared.map(|(link, problem)| PageShare {
                 url: crate::server::share::page::url(&link.id, &link.key),
                 expires_at: 0,
                 anyone: true,
                 problem,
             });
-            (share, derived)
+            (share, provenance, staleness)
         })
-        .unwrap_or((None, Vec::new()))
+        .unwrap_or((None, Vec::new(), ArtifactStaleness::default()))
     };
     let mut answer = json!({ "page": page, "note": format!("{note} {kept}") });
     if let (Some(shared), Some(object)) = (existing_share, answer.as_object_mut()) {
@@ -1003,9 +1145,13 @@ pub(crate) async fn show_page(
             serde_json::to_value(shared).unwrap_or_default(),
         );
     }
-    if !stored_derived_from.is_empty() {
+    if !stored_provenance.is_empty() {
         if let Some(object) = answer.as_object_mut() {
-            object.insert("derivedFrom".into(), json!(stored_derived_from));
+            object.insert("derivedFrom".into(), json!(stored_provenance));
+            object.insert("isStale".into(), json!(staleness.is_stale));
+            if !staleness.stale_cards.is_empty() {
+                object.insert("staleCards".into(), json!(staleness.stale_cards));
+            }
         }
     }
     if !lint_warnings.is_empty() {
@@ -1044,6 +1190,7 @@ pub(crate) async fn list_pages(
         }
         let id_read = id.clone();
         let index_read = index.clone();
+        let owner_read = core.clone();
         let (mut meta, needs_remote_share, lookup_agent, lookup_title) = blocking(move || {
             let Some(page_path) = crate::pages::page_file(&dir, &id_read) else {
                 return Ok(Err(format!(
@@ -1087,14 +1234,27 @@ pub(crate) async fn list_pages(
                         (value, true, None, Some(title))
                     }
                 };
-            let derived_from = index_read.derived_from(&id_read).unwrap_or_default();
+            let provenance = index_read.provenance(&id_read).unwrap_or_default();
+            let legacy_derived = if provenance.is_empty() {
+                index_read.derived_from(&id_read).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let staleness = staleness_for_provenance(&owner_read, &provenance);
             if let Some(object) = meta.as_object_mut() {
                 object.insert("path".into(), json!(page_path.to_string_lossy()));
                 if let Some(source) = source_path {
                     object.insert("sourcePath".into(), json!(source));
                 }
-                if !derived_from.is_empty() {
-                    object.insert("derivedFrom".into(), json!(derived_from));
+                if !provenance.is_empty() {
+                    object.insert("derivedFrom".into(), json!(provenance));
+                    object.insert("isStale".into(), json!(staleness.is_stale));
+                    if !staleness.stale_cards.is_empty() {
+                        object.insert("staleCards".into(), json!(staleness.stale_cards));
+                    }
+                } else if !legacy_derived.is_empty() {
+                    object.insert("derivedFrom".into(), json!(legacy_derived));
+                    object.insert("isStale".into(), json!(false));
                 }
                 object.insert("excerpt".into(), json!(excerpt));
                 object.insert("truncated".into(), json!(truncated));
@@ -1184,11 +1344,48 @@ pub(crate) async fn list_pages(
             page
         })
         .collect();
+    let (provenance_by_page, live_card_versions) = {
+        let index_prov = core.harness().page_index.clone();
+        let owner_prov = core.clone();
+        let ids: Vec<String> = pages.iter().map(|p| p.id.clone()).collect();
+        blocking(move || {
+            let prov_map = index_prov.provenance_map(&ids).unwrap_or_default();
+            let card_ids: Vec<String> = prov_map
+                .values()
+                .flat_map(|refs| refs.iter())
+                .filter_map(|r| match r {
+                    ProvenanceRef::Card { card_id, .. } => Some(card_id.clone()),
+                    ProvenanceRef::Source { .. } => None,
+                })
+                .collect();
+            let live = lookup_topic_card_versions(&owner_prov, &card_ids);
+            Ok((prov_map, live))
+        })
+        .await
+        .unwrap_or_else(|_| (HashMap::new(), HashMap::new()))
+    };
+    let enriched_pages: Vec<Value> = pages
+        .into_iter()
+        .map(|page| {
+            let page_id = page.id.clone();
+            let mut val = serde_json::to_value(&page).unwrap_or_else(|_| json!({}));
+            if let (Some(refs), Some(obj)) = (provenance_by_page.get(&page_id), val.as_object_mut())
+            {
+                let staleness = compute_artifact_staleness_from_versions(refs, &live_card_versions);
+                obj.insert("derivedFrom".into(), json!(refs));
+                obj.insert("isStale".into(), json!(staleness.is_stale));
+                if !staleness.stale_cards.is_empty() {
+                    obj.insert("staleCards".into(), json!(staleness.stale_cards));
+                }
+            }
+            val
+        })
+        .collect();
     if every {
-        return Ok(json!({ "pages": pages }));
+        return Ok(json!({ "pages": enriched_pages }));
     }
     Ok(json!({
-        "pages": pages,
+        "pages": enriched_pages,
         "note": "Only this project's. allProjects: true lists every project's too, and the pages shown before Sikemux kept a list of them.",
     }))
 }

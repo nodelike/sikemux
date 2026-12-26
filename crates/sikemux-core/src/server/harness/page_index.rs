@@ -3,18 +3,21 @@
 //! project (even from another worker or worktree) makes a new version of that page. Promoted pages
 //! stay permanently until deleted, and pinned pages surface at the top of lists.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sikemux_calls::harness::{
     ListedPage, PageLife, PageSender, PageShare, PageVersion, PageVersions,
 };
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::assets::AssetKind;
+use uuid::Uuid;
 
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::parts::Parts;
@@ -72,6 +75,255 @@ pub(crate) struct PageVersionInfo {
     pub version: u64,
     pub versions: u64,
     pub latest_id: String,
+}
+
+/// Cloud-ready artifact projection provenance reference stored in `pages.derived_from_json`.
+/// Always identifies Living Topic Cards by `(cardId UUID, version/updatedAtMs)` or immutable
+/// primary sources by `(sourceId UUID, anchor)` — never local file paths or SQLite integer rowids.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum ProvenanceRef {
+    Card {
+        #[serde(rename = "cardId")]
+        card_id: String,
+        version: u64,
+        #[serde(
+            rename = "updatedAtMs",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        updated_at_ms: Option<u64>,
+    },
+    Source {
+        #[serde(rename = "sourceId")]
+        source_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<String>,
+    },
+}
+
+fn looks_like_local_path(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.starts_with('/')
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with("~/")
+        || s.starts_with("file://")
+        || s.starts_with('\\')
+    {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    matches!(
+        (bytes.first(), bytes.get(1), bytes.get(2)),
+        (Some(b'A'..=b'Z' | b'a'..=b'z'), Some(b':'), Some(b'\\' | b'/'))
+    )
+}
+
+fn looks_like_integer_rowid(raw: &str) -> bool {
+    let s = raw.trim().trim_start_matches('#');
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some((_, rest)) = s.split_once(':') {
+        let rest = rest.trim().trim_start_matches('#');
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_uuid_prefixed_id(raw: &str, prefix: &str, scheme: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{scheme} id cannot be empty"));
+    }
+    if looks_like_local_path(trimmed) || trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(format!(
+            "derivedFrom cannot reference local file paths (`{trimmed}`)"
+        ));
+    }
+    if looks_like_integer_rowid(trimmed) {
+        return Err(format!(
+            "derivedFrom cannot reference integer rowids (`{trimmed}`); use UUID `{prefix}<uuid>`"
+        ));
+    }
+    let without_scheme = trimmed.strip_prefix(scheme).unwrap_or(trimmed);
+    let uuid_part = without_scheme
+        .strip_prefix(prefix)
+        .unwrap_or(without_scheme);
+    if Uuid::parse_str(uuid_part).is_err() {
+        return Err(format!(
+            "derivedFrom id `{trimmed}` must be a valid UUID (`{prefix}<uuid>`)"
+        ));
+    }
+    Ok(format!("{prefix}{uuid_part}"))
+}
+
+impl ProvenanceRef {
+    pub(crate) fn canonical_string(&self) -> String {
+        match self {
+            Self::Card {
+                card_id, version, ..
+            } => format!("card:{card_id}@v{version}"),
+            Self::Source { source_id, anchor } => match anchor.as_deref() {
+                Some(anchor) if !anchor.is_empty() => format!("src:{source_id}@{anchor}"),
+                _ => format!("src:{source_id}"),
+            },
+        }
+    }
+
+    pub(crate) fn parse_str(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("derivedFrom entry cannot be empty".to_owned());
+        }
+        if looks_like_local_path(trimmed) {
+            return Err(format!(
+                "derivedFrom cannot reference local file paths (`{trimmed}`)"
+            ));
+        }
+        if looks_like_integer_rowid(trimmed) {
+            return Err(format!(
+                "derivedFrom cannot reference integer rowids (`{trimmed}`); use UUID cardId or sourceId"
+            ));
+        }
+        if trimmed.starts_with("card:") || trimmed.starts_with("card-") {
+            let (id_part, version) = match trimmed.split_once('@') {
+                Some((id, ver)) => {
+                    let ver_str = ver.trim().trim_start_matches('v').trim_start_matches('V');
+                    let parsed = ver_str.parse::<u64>().map_err(|_| {
+                        format!(
+                            "derivedFrom card ref `{trimmed}` has invalid version `{ver}` (expected @v<number>)"
+                        )
+                    })?;
+                    (id, parsed)
+                }
+                None => (trimmed, 0),
+            };
+            let card_id = normalize_uuid_prefixed_id(id_part, "card-", "card:")?;
+            return Ok(Self::Card {
+                card_id,
+                version,
+                updated_at_ms: None,
+            });
+        }
+        if trimmed.starts_with("src:") || trimmed.starts_with("src-") {
+            let (id_part, anchor) = match trimmed.split_once('@') {
+                Some((id, anc)) => {
+                    let anc = anc.trim();
+                    (
+                        id,
+                        (!anc.is_empty()).then(|| anc.chars().take(120).collect()),
+                    )
+                }
+                None => (trimmed, None),
+            };
+            let source_id = normalize_uuid_prefixed_id(id_part, "src-", "src:")?;
+            return Ok(Self::Source { source_id, anchor });
+        }
+        Err(format!(
+            "derivedFrom ref `{trimmed}` must reference a Living Topic Card (`card-<uuid>@v<N>`) or primary source (`src-<uuid>[@<anchor>]`)"
+        ))
+    }
+
+    pub(crate) fn parse_value(val: &Value) -> Result<Self, String> {
+        if let Some(raw) = val.as_str() {
+            return Self::parse_str(raw);
+        }
+        let Some(obj) = val.as_object() else {
+            return Err("derivedFrom items must be objects ({cardId, version} / {sourceId, anchor}) or canonical strings".to_owned());
+        };
+        let raw_card = obj
+            .get("cardId")
+            .or_else(|| obj.get("card_id"))
+            .and_then(Value::as_str);
+        let raw_source = obj
+            .get("sourceId")
+            .or_else(|| obj.get("source_id"))
+            .or_else(|| obj.get("sourceRef"))
+            .or_else(|| obj.get("source_ref"))
+            .and_then(Value::as_str);
+        if let Some(card_raw) = raw_card {
+            let card_id = normalize_uuid_prefixed_id(card_raw, "card-", "card:")?;
+            let version = match obj.get("version") {
+                Some(v) => v.as_u64().ok_or_else(|| {
+                    format!("derivedFrom card `{card_id}` version must be a non-negative integer")
+                })?,
+                None => 0,
+            };
+            let updated_at_ms = obj
+                .get("updatedAtMs")
+                .or_else(|| obj.get("updated_at_ms"))
+                .or_else(|| obj.get("hlc"))
+                .and_then(Value::as_u64);
+            return Ok(Self::Card {
+                card_id,
+                version,
+                updated_at_ms,
+            });
+        }
+        if let Some(src_raw) = raw_source {
+            let (id_part, embedded_anchor) = match src_raw.trim().split_once('@') {
+                Some((id, anc)) => {
+                    let anc = anc.trim();
+                    (id, (!anc.is_empty()).then(|| anc.to_owned()))
+                }
+                None => (src_raw.trim(), None),
+            };
+            let source_id = normalize_uuid_prefixed_id(id_part, "src-", "src:")?;
+            let explicit_anchor = obj
+                .get("anchor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(120).collect::<String>());
+            let anchor =
+                explicit_anchor.or_else(|| embedded_anchor.map(|s| s.chars().take(120).collect()));
+            return Ok(Self::Source { source_id, anchor });
+        }
+        Err("derivedFrom object must provide `cardId` (with optional `version`) or `sourceId` (with optional `anchor`)".to_owned())
+    }
+}
+
+fn decode_provenance_json(raw: &str) -> Vec<ProvenanceRef> {
+    if let Ok(structured) = serde_json::from_str::<Vec<ProvenanceRef>>(raw) {
+        return structured;
+    }
+    if let Ok(legacy) = serde_json::from_str::<Vec<String>>(raw) {
+        return legacy
+            .iter()
+            .filter_map(|item| ProvenanceRef::parse_str(item).ok())
+            .collect();
+    }
+    Vec::new()
+}
+
+fn dedupe_provenance(refs: &[ProvenanceRef]) -> Vec<ProvenanceRef> {
+    let mut clean: Vec<ProvenanceRef> = Vec::new();
+    for item in refs {
+        let duplicate = clean.iter().any(|existing| match (existing, item) {
+            (ProvenanceRef::Card { card_id: a, .. }, ProvenanceRef::Card { card_id: b, .. }) => {
+                a == b
+            }
+            (
+                ProvenanceRef::Source {
+                    source_id: a_id,
+                    anchor: a_anc,
+                },
+                ProvenanceRef::Source {
+                    source_id: b_id,
+                    anchor: b_anc,
+                },
+            ) => a_id == b_id && a_anc == b_anc,
+            _ => false,
+        });
+        if !duplicate {
+            clean.push(item.clone());
+        }
+    }
+    clean
 }
 
 /// The link page `id` is shared through, while it works.
@@ -1137,8 +1389,93 @@ impl PageIndex {
         });
     }
 
+    /// Stores structured cloud-ready provenance references (`(cardId UUID, version)` and
+    /// `(sourceId UUID, anchor)`) in `pages.derived_from_json`. Passing an empty slice clears it.
+    pub(crate) fn set_provenance(&self, id: &str, refs: &[ProvenanceRef]) -> Result<(), String> {
+        let clean = dedupe_provenance(refs);
+        let encoded = if clean.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&clean).map_err(|error| error.to_string())?)
+        };
+        self.with(|connection| {
+            connection
+                .execute(
+                    "UPDATE pages SET derived_from_json = ?2 WHERE id = ?1",
+                    params![id, encoded],
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })
+    }
+
+    /// Reads structured provenance references attached to page `id`.
+    pub(crate) fn provenance(&self, id: &str) -> Result<Vec<ProvenanceRef>, String> {
+        self.with(|connection| {
+            let raw: Option<String> = connection
+                .query_row(
+                    "SELECT derived_from_json FROM pages WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?
+                .flatten();
+            Ok(raw
+                .as_deref()
+                .map(decode_provenance_json)
+                .unwrap_or_default())
+        })
+    }
+
+    /// Batch-reads structured provenance references for a set of page IDs in one SQL query.
+    pub(crate) fn provenance_map(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, Vec<ProvenanceRef>>, String> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut unique: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for id in ids {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                unique.push(trimmed);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let places = vec!["?"; unique.len()].join(", ");
+        let sql = format!(
+            "SELECT id, derived_from_json FROM pages
+             WHERE id IN ({places}) AND derived_from_json IS NOT NULL"
+        );
+        self.with(|connection| {
+            let mut stmt = connection
+                .prepare(&sql)
+                .map_err(|error| error.to_string())?;
+            let rows = stmt
+                .query_map(params_from_iter(unique.iter().copied()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|error| error.to_string())?;
+            let mut map = HashMap::new();
+            for row in rows {
+                let (page_id, raw) = row.map_err(|error| error.to_string())?;
+                let parsed = decode_provenance_json(&raw);
+                if !parsed.is_empty() {
+                    map.insert(page_id, parsed);
+                }
+            }
+            Ok(map)
+        })
+    }
+
     /// Stores optional Layer 3 provenance references (`src:<id>@<anchor>`, signal IDs, etc.)
     /// on page `id`. Passing an empty slice clears the stored provenance list.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_derived_from(&self, id: &str, derived_from: &[String]) -> Result<(), String> {
         let mut clean = Vec::new();
         for raw in derived_from {
@@ -1163,7 +1500,8 @@ impl PageIndex {
         })
     }
 
-    /// Reads optional Layer 3 provenance references attached to page `id`.
+    /// Reads optional Layer 3 provenance references attached to page `id` as strings.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn derived_from(&self, id: &str) -> Result<Vec<String>, String> {
         self.with(|connection| {
             let raw: Option<String> = connection
@@ -1175,9 +1513,16 @@ impl PageIndex {
                 .optional()
                 .map_err(|error| error.to_string())?
                 .flatten();
-            Ok(raw
-                .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
-                .unwrap_or_default())
+            let Some(json) = raw else {
+                return Ok(Vec::new());
+            };
+            if let Ok(structured) = serde_json::from_str::<Vec<ProvenanceRef>>(&json) {
+                return Ok(structured
+                    .iter()
+                    .map(ProvenanceRef::canonical_string)
+                    .collect());
+            }
+            Ok(serde_json::from_str::<Vec<String>>(&json).unwrap_or_default())
         })
     }
 
