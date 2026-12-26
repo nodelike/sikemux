@@ -15,6 +15,7 @@
   "app/src/chat/model_picker.rs": 1,
   "app/src/chat/schema.rs": 1,
   "app/src/chat/workbench.rs": 1,
+  "app/src/chat/working.rs": 1,
   "app/src/core.rs": 3,
   "app/src/core/streams.rs": 1,
   "app/src/desk/actions.rs": 4,
