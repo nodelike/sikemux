@@ -16,7 +16,7 @@ use sikemux_view::prefs::{PreferenceChange, ProjectSort};
 use sikemux_view::workspace::{ProjectInfo, ProjectStanding};
 use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
-use super::mark::PlaceMark;
+use super::mark::{local_tip, PlaceMark};
 use super::Rail;
 use crate::agents::rows::AgentRow;
 use crate::copies::{CopyRows, Folded, HostCopy};
@@ -219,6 +219,11 @@ pub(super) fn project_tree(
     let copy_note = crate::copies::copy_note(bench, folded, cx);
     let clone_note = crate::copies::clone_note(bench, folded, cx);
     let (held_tip, where_held) = crate::copies::where_held(bench, folded, named_alike, cx);
+    let local = project.and_then(|project| local_tip(bench, project, bench.space_of(folded)));
+    let tip = match (local, held_tip) {
+        (Some(local), Some(held)) => Some(SharedString::from(format!("{local}\n{held}"))),
+        (local, held) => local.or(held),
+    };
     let ring = if offline.is_some() { 21. } else { 0. };
     let faces_budget = project_faces_budget(
         bench.rail_width(Rail::Side),
@@ -260,7 +265,7 @@ pub(super) fn project_tree(
     .chosen(active)
     .padding_right(4.)
     .when(close.is_some(), |row| row.hover_padding(PROJECT_ROW, 28.))
-    .tip(held_tip.filter(|_| menu_open.borrow().as_ref() != Some(&key)))
+    .tip(tip.filter(|_| menu_open.borrow().as_ref() != Some(&key)))
     .on_click(go)
     .children(in_window)
     .children(faces(&agents, faces_budget, cx))

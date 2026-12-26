@@ -1408,6 +1408,8 @@
   "Loading the notes for v{version}…": "v{version} 릴리스 노트 불러오는 중…",
   "Loading the speech model. Try again in a moment.": "음성 모델을 불러오는 중입니다. 잠시 후 다시 시도하세요.",
   "Loading…": "불러오는 중…",
+  "Local project — not shared with {org}": "로컬 프로젝트 — {org}와(과) 공유되지 않음",
+  "Local project — only its board is shared with {org}": "로컬 프로젝트 — 보드만 {org}와(과) 공유됨",
   "Lock": "잠금",
   "Locked on this host": "이 호스트에 고정됨",
   "Looking for agents…": "에이전트 찾는 중…",

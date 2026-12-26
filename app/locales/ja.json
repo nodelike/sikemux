@@ -1408,6 +1408,8 @@
   "Loading the notes for v{version}…": "v{version} のノートを読み込み中…",
   "Loading the speech model. Try again in a moment.": "音声モデルを読み込み中です。少し待ってからもう一度お試しください。",
   "Loading…": "読み込み中…",
+  "Local project — not shared with {org}": "ローカルプロジェクト — {org} とは共有していません",
+  "Local project — only its board is shared with {org}": "ローカルプロジェクト — {org} と共有しているのはボードのみです",
   "Lock": "ロック",
   "Locked on this host": "このホストに固定",
   "Looking for agents…": "エージェントを探しています…",

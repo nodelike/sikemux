@@ -1408,6 +1408,8 @@
   "Loading the notes for v{version}…": "Notizen für v{version} werden geladen …",
   "Loading the speech model. Try again in a moment.": "Sprachmodell wird geladen. Versuch es gleich noch einmal.",
   "Loading…": "Wird geladen…",
+  "Local project — not shared with {org}": "Lokales Projekt – nicht mit {org} geteilt",
+  "Local project — only its board is shared with {org}": "Lokales Projekt – nur sein Board ist mit {org} geteilt",
   "Lock": "Sperren",
   "Locked on this host": "An diesen Host gebunden",
   "Looking for agents…": "Suche nach Agents …",

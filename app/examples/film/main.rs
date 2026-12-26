@@ -439,6 +439,7 @@ fn main() -> anyhow::Result<()> {
         servers: Vec::new(),
         logos: Vec::new(),
         shares: Vec::new(),
+        published: Vec::new(),
         #[cfg(feature = "drive")]
         limits: None,
         scenes: (scene_dir, args.scenes_dir.clone()),
