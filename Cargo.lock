@@ -10699,6 +10699,7 @@ dependencies = [
  "sikemux-chat",
  "sikemux-client",
  "sikemux-corekit",
+ "sikemux-crypto",
  "sikemux-drivers",
  "sikemux-fold",
  "sikemux-git",

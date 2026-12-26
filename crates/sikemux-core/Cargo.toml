@@ -46,6 +46,7 @@ uuid = { version = "1", features = ["v4", "v7"] }
 
 base64.workspace = true
 sikemux-client = { path = "../sikemux-client" }
+sikemux-crypto = { path = "../sikemux-crypto" }
 sikemux-git = { path = "../sikemux-git" }
 sikemux-kernel = { path = "../sikemux-kernel" }
 sikemux-serve = { path = "../sikemux-serve" }
