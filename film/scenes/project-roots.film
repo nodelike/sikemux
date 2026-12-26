@@ -21,10 +21,8 @@ git add src
 git commit -q -m "Reserve stock"
 patch repos/warehouse-changes.patch
 core attachProjectRepo {"projectId":"storefront","path":"$project"}
-core removeProject {"path":"$project"}
 project payments line-shop https://acme.invalid/payments.git
 core attachProjectRepo {"projectId":"storefront","path":"$project"}
-core removeProject {"path":"$project"}
 project handbook shop-site
 git checkout-index -a --prefix=../../team-handbook/
 core removeProject {"path":"$project"}
@@ -32,7 +30,7 @@ core attachProjectFolder {"projectId":"storefront","path":"$project/../../team-h
 settle 5
 org-catalog org-projects.json
 settle 5
-click "storefront"
+click 110,176
 settle 3
 click 92,305
 settle 6
