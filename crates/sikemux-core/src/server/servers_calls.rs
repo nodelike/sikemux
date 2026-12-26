@@ -230,6 +230,7 @@ pub(crate) async fn sign_out(
     share::stop_all_on(core, &server);
     account::sign_out_on(core, &server, peer).await?;
     core.vault().orgs().clear_server(&server.server_id);
+    super::memory::mirror::wipe_server(core, server.server_id.as_str());
     core.changed(What::Read(Topic::Account));
     Ok(())
 }
@@ -254,6 +255,7 @@ pub(crate) async fn remove(
 
     remote::teardown_server(core, &server).await;
     core.vault().orgs().clear_server(&server_id);
+    super::memory::mirror::wipe_server(core, server_id.as_str());
 
     if let Some(root_dir) = &server.root_dir {
         let _ = tokio::fs::remove_dir_all(root_dir).await;

@@ -3,7 +3,7 @@
 
 use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 use sikemux_process::clock::epoch_ms;
@@ -42,8 +42,6 @@ const MAX_PINNED_KNOWLEDGE: usize = 6;
 const MAX_PINNED_KNOWLEDGE_CHARS: usize = 1_600;
 const MAX_ACTIVE_THESIS: usize = 5;
 const MAX_ACTIVE_THESIS_CHARS: usize = 1_200;
-const TOPIC_CATALOG_MIN_ENTRIES: usize = 100;
-const MAX_TOPIC_CATALOG_CHARS: usize = 1_200;
 const MAX_FTS_KNOWLEDGE: usize = 4;
 const MAX_AGENT_NOTES: usize = 42;
 const MAX_NOTE_CHARS: usize = 180;
@@ -56,9 +54,6 @@ const MAX_AFTER_COMPACT_NOTES_CHARS: usize = 1_200;
 const MAX_JIT_ITEMS: usize = 6;
 const MAX_JIT_STALE: usize = 2;
 const MAX_JIT_CHARS: usize = 2_000;
-const MAX_TOPIC_JIT_SIGNALS: usize = 3;
-const MAX_TOPIC_JIT_SOURCES: usize = 3;
-const MAX_TOPIC_JIT_CHARS: usize = 1_400;
 const MAX_DYNAMIC_TAIL_CHARS_WORKER: usize = 3_600;
 const MAX_DYNAMIC_TAIL_CHARS_CHIEF: usize = 4_800;
 /// The non-pinned decisions a brief carries that its task names; memory_list shows the rest.
@@ -608,30 +603,6 @@ fn more_decisions_hint(_omitted: usize) -> String {
     "- Additional decisions omitted; see more in memory_list (pass query for decisions & rationales).".to_owned()
 }
 
-fn more_topics_hint(_omitted: usize) -> String {
-    "- (more topics; pass query or about to memory_list)".to_owned()
-}
-
-fn topic_bucket(raw: &str) -> Option<String> {
-    let clean = raw
-        .trim()
-        .trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '/'))
-        .to_ascii_lowercase();
-    if clean.is_empty() {
-        return None;
-    }
-    if clean.contains('/') {
-        let mut parts = clean.split('/').filter(|part| !part.is_empty());
-        let first = parts.next()?;
-        let bucket = match parts.next() {
-            Some(second) => format!("{first}/{second}"),
-            None => first.to_owned(),
-        };
-        return (bucket.chars().count() <= 48).then_some(bucket);
-    }
-    (clean.chars().count() <= 40).then_some(clean)
-}
-
 struct StaticSection {
     header: String,
     lines: Vec<String>,
@@ -844,99 +815,23 @@ fn collect_pinned_knowledge(
     }
 }
 
-/// Emits a compact 1-line-per-topic catalog when project/space/org active memory exceeds
-/// `TOPIC_CATALOG_MIN_ENTRIES`, giving agents a deterministic retrieval map in <= 1,200 chars.
-fn collect_topic_catalog(
-    state: &State,
-    project: &str,
-    standing_decisions: &[Decision],
-) -> Option<Vec<String>> {
-    let mut active_total = standing_decisions.len();
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut scope_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-
-    for held in state.applying(project) {
-        if held.store == Store::Personal {
-            continue;
-        }
-        let scope_label = match held.store {
-            Store::Project => "project",
-            Store::Space => "space",
-            Store::Org => "org",
-            Store::Personal => continue,
-        };
-        for rule in &held.rules {
-            if rule.superseded_by.is_some()
-                || (rule.learned.agent.is_some() && !rule.pinned && rule.stale.is_some())
-            {
-                continue;
-            }
-            active_total += 1;
-            *scope_counts.entry(scope_label).or_default() += 1;
-            if let Some(bucket) = rule.anchored_paths.first().and_then(|p| topic_bucket(p)) {
-                *counts.entry(bucket).or_default() += 1;
-            }
-        }
-        for known in &held.knowledge {
-            if known.superseded_by.is_some() || known.stale.is_some() {
-                continue;
-            }
-            active_total += 1;
-            *scope_counts.entry(scope_label).or_default() += 1;
-            let mut tagged = false;
-            let mut seen_entry_topics = HashSet::new();
-            for tag in &known.about {
-                if let Some(bucket) = topic_bucket(tag) {
-                    if seen_entry_topics.insert(bucket.clone()) {
-                        *counts.entry(bucket).or_default() += 1;
-                        tagged = true;
-                    }
-                }
-            }
-            if !tagged {
-                if let Some(bucket) = known.anchored_paths.first().and_then(|p| topic_bucket(p)) {
-                    *counts.entry(bucket).or_default() += 1;
-                }
-            }
-        }
-    }
-    for decision in standing_decisions {
-        if let Some(bucket) = decision
-            .anchored_paths
-            .first()
-            .and_then(|p| topic_bucket(p))
-        {
-            *counts.entry(bucket).or_default() += 1;
-        }
-    }
-    if active_total <= TOPIC_CATALOG_MIN_ENTRIES {
+/// Frozen 2-line static mirror pointer (deterministic per scope -> zero KV cache invalidation).
+fn collect_research_mirror_pointer(core: &Core, project: &str) -> Option<StaticSection> {
+    let dirs = super::mirror::permitted_scope_dirs_for_project(core, project);
+    if dirs.is_empty() {
         return None;
     }
-
-    let mut ranked: Vec<(String, usize)> = if !counts.is_empty() {
-        counts.into_iter().collect()
-    } else {
-        scope_counts
-            .into_iter()
-            .map(|(scope, count)| (scope.to_owned(), count))
-            .collect()
-    };
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    let raw_lines: Vec<String> = ranked
-        .into_iter()
-        .map(|(topic, count)| {
-            let noun = if count == 1 { "entry" } else { "entries" };
-            format!("- {topic} ({count} {noun})")
-        })
-        .collect();
-    let (lines, _) = cap_lines(
-        raw_lines,
-        usize::MAX,
-        MAX_TOPIC_CATALOG_CHARS,
-        more_topics_hint,
-    );
-    (!lines.is_empty()).then_some(lines)
+    let paths: Vec<String> = dirs.iter().map(|p| p.display().to_string()).collect();
+    Some(StaticSection {
+        header: format!(
+            "Research mirror (read-only): {} ($SIKEMUX_RESEARCH_DIR)",
+            paths.join(", ")
+        ),
+        lines: vec![
+            "Check INDEX.md & rg first, read topics/ & sources/trusted/, and cite frontmatter card-<uuid>@v<N> or src-<uuid>@<anchor> in page(show, derivedFrom).".to_owned(),
+        ],
+        priority: 5,
+    })
 }
 
 fn collect_pinned_decisions(
@@ -1344,6 +1239,9 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
             priority: 5,
         });
     }
+    if let Some(mirror_pointer) = collect_research_mirror_pointer(core, &project) {
+        static_sections.push(mirror_pointer);
+    }
     let (mut sections, prefix_dropped) = cap_static_prefix(static_sections);
     dropped_items += prefix_dropped;
 
@@ -1746,262 +1644,6 @@ fn collect_active_thesis(core: &Core, project: &str) -> (Vec<String>, HashSet<u6
     (lines, ids)
 }
 
-fn topic_query_terms(text: &str) -> String {
-    const STOP: &[&str] = &[
-        "the", "and", "for", "with", "that", "this", "from", "have", "what", "when", "where",
-        "which", "into", "about", "there", "their", "they", "will", "would", "could", "should",
-        "your", "our", "are", "was", "were", "been", "being", "not", "but", "can", "all", "any",
-        "use", "using", "need", "needs", "make", "please", "check", "update", "review",
-    ];
-    let mut seen = HashSet::new();
-    let mut terms = Vec::new();
-    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
-        let tok = raw.trim_matches(|c: char| c == '_' || c == '-');
-        if tok.len() < 3 {
-            continue;
-        }
-        let lower = tok.to_ascii_lowercase();
-        if STOP.contains(&lower.as_str()) || !seen.insert(lower.clone()) {
-            continue;
-        }
-        terms.push(lower);
-        if terms.len() >= 10 {
-            break;
-        }
-    }
-    terms.join(" ")
-}
-
-fn jit_for_topics_and_sources(
-    core: &Core,
-    agent_id: &str,
-    project: &str,
-    text: &str,
-) -> Option<String> {
-    let lower_text = text.to_lowercase();
-    let query = topic_query_terms(text);
-    if query.is_empty() {
-        return None;
-    }
-
-    let (store_keys, delivered_ids, delivered_sources, about_candidates) = {
-        let state = core.memory().state.locked();
-        let delivered_ids = state
-            .jit_delivered
-            .get(agent_id)
-            .cloned()
-            .unwrap_or_default();
-        let delivered_sources = state
-            .jit_delivered_sources
-            .get(agent_id)
-            .cloned()
-            .unwrap_or_default();
-        let mut store_keys = Vec::new();
-        let mut about_candidates: Vec<(u64, u64, String)> = Vec::new();
-        for held in state.applying(project) {
-            store_keys.push(held.key.clone());
-            for known in &held.knowledge {
-                if known.superseded_by.is_some()
-                    || known.stale.is_some()
-                    || known.pinned
-                    || delivered_ids.contains(&known.id)
-                {
-                    continue;
-                }
-                let matched_topic = known.about.iter().any(|tag| {
-                    !tag.contains('/') && tag.len() >= 3 && names(&lower_text, &tag.to_lowercase())
-                });
-                if matched_topic {
-                    let recency = known.updated_at.unwrap_or(known.learned.at);
-                    let line = format!(
-                        "- #{} {}",
-                        known.id,
-                        crate::text::clipped(&crate::text::one_line(&known.text), 160)
-                    );
-                    about_candidates.push((recency, known.id, line));
-                }
-            }
-        }
-        (
-            store_keys,
-            delivered_ids,
-            delivered_sources,
-            about_candidates,
-        )
-    };
-
-    // Match explicit Layer 2 `topics_json` entries in SQLite (strictly org-isolated via store_keys).
-    let topic_rows = {
-        let db = core.memory().db.locked();
-        db.list_entries_with_topics(&store_keys)
-    };
-    let mut signal_candidates = about_candidates;
-    let mut seen_signal_ids: HashSet<u64> =
-        signal_candidates.iter().map(|(_, id, _)| *id).collect();
-    for row in topic_rows {
-        if delivered_ids.contains(&row.id) || !seen_signal_ids.insert(row.id) {
-            continue;
-        }
-        if !row
-            .meta
-            .topics
-            .iter()
-            .any(|topic| topic.len() >= 3 && names(&lower_text, &topic.to_lowercase()))
-        {
-            continue;
-        }
-        if row.kind != EntryKind::Knowledge {
-            continue;
-        }
-        let Ok(known) = serde_json::from_str::<serde_json::Value>(&row.body)
-            .and_then(serde_json::from_value::<sikemux_view::memory::Knowledge>)
-        else {
-            continue;
-        };
-        if known.superseded_by.is_some() || known.stale.is_some() || known.pinned {
-            continue;
-        }
-        let recency = known.updated_at.unwrap_or(known.learned.at);
-        let refs = match row.meta.source_refs.first() {
-            Some(first) => format!(" [{first}]"),
-            None => String::new(),
-        };
-        let line = format!(
-            "- #{} {}{refs}",
-            known.id,
-            crate::text::clipped(&crate::text::one_line(&known.text), 140)
-        );
-        signal_candidates.push((recency, known.id, line));
-    }
-    signal_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-
-    // Query Living Topic Cards (`entries.kind = 'topic_card'`) via FTS5/BM25 (<10ms).
-    let card_hits = super::research::search_topic_cards_for_project(
-        core,
-        project,
-        &query,
-        MAX_TOPIC_JIT_SIGNALS,
-    );
-
-    // Query Layer 1 `source_chunks_fts` across org-isolated Project + Space + Org scopes.
-    let source_hits = super::sources::search_sources_for_project(
-        core,
-        project,
-        &query,
-        MAX_TOPIC_JIT_SOURCES + 2,
-        Some(agent_id),
-    );
-
-    let header = "Topic & source context:";
-    let mut used_chars = header.chars().count();
-    let mut out = Vec::new();
-    let mut newly_delivered_ids = Vec::new();
-    let mut newly_delivered_sources = Vec::new();
-    let mut emitted_cards_and_signals = 0usize;
-
-    for hit in card_hits {
-        if emitted_cards_and_signals >= MAX_TOPIC_JIT_SIGNALS {
-            break;
-        }
-        let card = hit.card;
-        let versioned_key = format!("{}@v{}", card.card_id, card.version);
-        if delivered_sources.contains(&versioned_key) {
-            continue;
-        }
-        let latest_claim = card
-            .claims
-            .iter()
-            .filter(|c| c.status == super::research::ClaimStatus::Active)
-            .max_by_key(|c| c.updated_at_ms);
-        let top_claim = latest_claim
-            .map(|c| crate::text::clipped(&crate::text::one_line(&c.text), 150))
-            .unwrap_or_else(|| crate::text::clipped(&crate::text::one_line(&card.title), 120));
-        let anchor = latest_claim
-            .and_then(|c| c.evidence.first())
-            .or_else(|| card.source_refs.first())
-            .map(|r| format!(" [{r}]"))
-            .unwrap_or_default();
-        let line = format!(
-            "- [{} v{}] {}: {top_claim}{anchor}",
-            card.card_id,
-            card.version,
-            crate::text::clipped(&crate::text::one_line(&card.title), 64),
-        );
-        let add = 1 + line.chars().count();
-        if used_chars + add > MAX_TOPIC_JIT_CHARS {
-            break;
-        }
-        used_chars += add;
-        emitted_cards_and_signals += 1;
-        newly_delivered_sources.push(versioned_key);
-        out.push(line);
-    }
-
-    for (_, id, line) in signal_candidates {
-        if emitted_cards_and_signals >= MAX_TOPIC_JIT_SIGNALS {
-            break;
-        }
-        let add = 1 + line.chars().count();
-        if used_chars + add > MAX_TOPIC_JIT_CHARS {
-            break;
-        }
-        used_chars += add;
-        emitted_cards_and_signals += 1;
-        newly_delivered_ids.push(id);
-        out.push(line);
-    }
-
-    let mut emitted_sources = 0usize;
-    for hit in source_hits {
-        if emitted_sources >= MAX_TOPIC_JIT_SOURCES {
-            break;
-        }
-        if delivered_sources.contains(&hit.source_ref) {
-            continue;
-        }
-        let excerpt = crate::text::clipped(&crate::text::one_line(&hit.body), 140);
-        let line = if hit.trust_class.is_untrusted() {
-            format!(
-                "- {}",
-                super::sources::format_untrusted_excerpt(&hit.source_ref, &excerpt)
-            )
-        } else {
-            format!(
-                "- [{}] {}: {excerpt}",
-                hit.source_ref,
-                crate::text::clipped(&crate::text::one_line(&hit.title), 60)
-            )
-        };
-        let add = 1 + line.chars().count();
-        if used_chars + add > MAX_TOPIC_JIT_CHARS {
-            break;
-        }
-        used_chars += add;
-        emitted_sources += 1;
-        newly_delivered_sources.push(hit.source_ref);
-        out.push(line);
-    }
-
-    if out.is_empty() {
-        return None;
-    }
-    {
-        let mut state = core.memory().state.locked();
-        if !newly_delivered_ids.is_empty() {
-            let delivered = state.jit_delivered.entry(agent_id.to_owned()).or_default();
-            delivered.extend(newly_delivered_ids);
-        }
-        if !newly_delivered_sources.is_empty() {
-            let delivered = state
-                .jit_delivered_sources
-                .entry(agent_id.to_owned())
-                .or_default();
-            delivered.extend(newly_delivered_sources);
-        }
-    }
-    Some(format!("{header}\n{}", out.join("\n")))
-}
-
 pub(crate) fn jit_for_text(
     core: &Core,
     agent_id: &str,
@@ -2009,16 +1651,9 @@ pub(crate) fn jit_for_text(
     text: &str,
 ) -> Option<String> {
     let paths = extract_text_paths(text);
-    let path_block = (!paths.is_empty())
+    (!paths.is_empty())
         .then(|| jit_for_paths(core, agent_id, project, &paths))
-        .flatten();
-    let topic_block = jit_for_topics_and_sources(core, agent_id, project, text);
-    match (path_block, topic_block) {
-        (Some(p), Some(t)) => Some(format!("{p}\n\n{t}")),
-        (Some(p), None) => Some(p),
-        (None, Some(t)) => Some(t),
-        (None, None) => None,
-    }
+        .flatten()
 }
 
 /// What a chat the person starts in `cwd` is handed as it begins: the
@@ -2104,7 +1739,6 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         overlap_sections,
         rules,
         pinned_knowledge_lines,
-        topic_catalog,
         mut knowledge,
         prev_knowledge_dropped,
     ) = {
@@ -2273,14 +1907,12 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         dropped_items += knowledge_block.dropped;
         priority_notes.extend(knowledge_block.agent_notes);
         testing.extend(knowledge_block.testing);
-        let topic_catalog = collect_topic_catalog(&state, &project, &standing);
         (
             personal.lines,
             space_section,
             overlap_sections,
             binding.lines,
             pinned_knowledge.lines,
-            topic_catalog,
             knowledge_block.lines,
             knowledge_block.dropped,
         )
@@ -2357,12 +1989,8 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
             priority: 5,
         });
     }
-    if let Some(catalog_lines) = topic_catalog {
-        static_sections.push(StaticSection {
-            header: "Topics (pull details via memory_list):".to_owned(),
-            lines: catalog_lines,
-            priority: 0,
-        });
+    if let Some(mirror_pointer) = collect_research_mirror_pointer(core, &project) {
+        static_sections.push(mirror_pointer);
     }
     let (mut sections, prefix_dropped) = cap_static_prefix(static_sections);
     dropped_items += prefix_dropped;

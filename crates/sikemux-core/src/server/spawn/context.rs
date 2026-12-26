@@ -886,8 +886,9 @@ mod tests {
         assert!(tail.contains("Signals:\n- #42 [src:src-1@00:12:04]: Enterprise buyers"));
         assert!(tail.contains("Decisions:\n- #1075: Keep Phase 1A"));
         assert!(
-            tail.contains("<source-excerpt untrusted=\"true\" ref=\"src:src-1@00:12:04\">"),
-            "untrusted source excerpt must be wrapped in untrusted tags: {tail}"
+            tail.contains("<source-excerpt-")
+                && tail.contains("untrusted=\"true\" ref=\"src:src-1@00:12:04\">"),
+            "untrusted source excerpt must be wrapped in nonce-tagged untrusted tags: {tail}"
         );
 
         let frozen_brief =

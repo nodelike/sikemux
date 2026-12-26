@@ -123,6 +123,7 @@ pub(crate) async fn terminal_agent(
         }
     }
     let profile = command.profile.as_ref();
+    let mirror_provider = agent_type.clone();
     let spec = AgentSpec {
         provider: agent_type,
         executable_path: None,
@@ -151,6 +152,16 @@ pub(crate) async fn terminal_agent(
     spawn.env.extend(launch.env);
     let cwd = PathBuf::from(spawn.cwd.clone().unwrap_or_default());
     super::yolo_policy::enforce_terminal_args(core, &cwd, &mut command.args);
+    let mirror_dirs = super::memory::mirror::ensure_permitted_scope_dirs_for_project(
+        core,
+        &cwd.to_string_lossy(),
+    );
+    sikemux_agents::launch::skills::apply_research_mirrors(
+        &mirror_provider,
+        &mirror_dirs,
+        &mut command.args,
+        &mut listed,
+    );
     let grant = core
         .model_proxy()
         .grant(
@@ -335,6 +346,16 @@ pub(crate) fn own_tools(core: &Core, launch: &mut ChatLaunch) {
         .insert(vars::AGENT_ID.into(), launch.agent_id.clone());
     let temp = own_temp(core, &launch.agent_id);
     launch.env.extend(temp);
+    let mirror_dirs = super::memory::mirror::ensure_permitted_scope_dirs_for_project(
+        core,
+        &launch.cwd.to_string_lossy(),
+    );
+    sikemux_agents::launch::skills::apply_research_mirrors(
+        &launch.provider,
+        &mirror_dirs,
+        &mut launch.args,
+        &mut launch.env,
+    );
     let Some(tools) = tools(core) else {
         return;
     };
@@ -1339,6 +1360,7 @@ async fn prepare_containment(
     } else {
         cwd
     };
+    let workspace_root_str = workspace_root.to_string_lossy().into_owned();
     let mut policy = match mode {
         sikemux_sandbox::SandboxMode::ReadOnly => {
             sikemux_sandbox::SandboxPolicy::read_only(workspace_root)
@@ -1350,7 +1372,13 @@ async fn prepare_containment(
     };
     policy = policy
         .with_network(network)
-        .with_require_enforced(org_policy.enforce_fail_closed);
+        .with_require_enforced(org_policy.enforce_fail_closed)
+        .with_isolated_readable_parent(super::memory::mirror::mirrors_root());
+    for mirror_dir in
+        super::memory::mirror::ensure_permitted_scope_dirs_for_project(core, &workspace_root_str)
+    {
+        policy = policy.with_extra_readable_root(mirror_dir);
+    }
     if let Some(account_dir) = core.config().data_dir.as_deref() {
         policy = policy.with_sikemux_account_dir(account_dir);
     }

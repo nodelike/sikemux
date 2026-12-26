@@ -36,7 +36,13 @@ pub fn is_forbidden_cloud_path(path: &Path) -> bool {
         let lower = name.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            ".git" | "target" | "node_modules" | "pty-logs" | "terminals"
+            ".git"
+                | "target"
+                | "node_modules"
+                | "pty-logs"
+                | "terminals"
+                | "mirrors"
+                | "mirrors.noindex"
         ) {
             return true;
         }
@@ -438,6 +444,9 @@ fn read_memory_snapshot(
             })
             .map_err(|e| format!("read stores: {e}"))?;
         for row in rows.flatten() {
+            if row.key == crate::server::memory::mirror::MIRROR_HOST_SALT_KEY {
+                continue;
+            }
             snap.stores.push(row);
         }
     }

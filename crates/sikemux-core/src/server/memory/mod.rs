@@ -44,6 +44,7 @@ pub(crate) fn test_connection() -> rusqlite::Connection {
 mod hygiene;
 pub(crate) mod index;
 pub(crate) mod merging;
+pub(crate) mod mirror;
 pub(crate) mod moving;
 mod now_check;
 mod offer_match;
@@ -73,7 +74,7 @@ pub(crate) use org::{has_org_store_for_test, seed_org_store_for_test};
 pub(crate) use personal_sync::{sync_personal, COLLECTION as PERSONAL_SYNC_COLLECTION};
 pub(crate) use promote::promote_all;
 pub(crate) use record::{
-    free_elsewhere, free_here, is_copy, kept_here, merge_in, mirror, moving_to,
+    free_elsewhere, free_here, is_copy, kept_here, merge_in, mirror as mirror_host, moving_to,
     personal as writes_personal, record, record_at, written_at_home,
     APP_WRITES as APP_RECORD_WRITES,
 };
@@ -982,9 +983,18 @@ pub(crate) fn rekey(core: &Core, renamed: &[(String, String)]) {
 
 impl crate::server::part::Part for Memory {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
+        let mirror_core = core.clone();
+        let mirror_startup = tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                mirror::reap_tombstones();
+                mirror::sync_all_scopes_for_core(&mirror_core);
+            })
+            .await;
+        });
         vec![
             crate::server::part::on_wake(core, |core| &core.memory().wake, woke),
             tokio::spawn(org::serve(core.clone())),
+            mirror_startup,
         ]
     }
 }

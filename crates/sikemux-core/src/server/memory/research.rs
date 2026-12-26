@@ -1744,6 +1744,7 @@ pub(crate) async fn tool_patch(
             target,
         )?;
         let origin_host_id = core.remote().core_id();
+        let mirror_org_id = org_id.clone();
         let req = PatchCardRequest {
             store_key: store_key.clone(),
             project_key,
@@ -1767,6 +1768,7 @@ pub(crate) async fn tool_patch(
             upsert_topic_card_conn(db.connection_mut(), &req, epoch_ms())?
         };
         if !result.idempotent_replay {
+            super::mirror::sync_scope_for_core(&core, &store_key, mirror_org_id.as_deref());
             let change_owner = (store_key != PERSONAL).then_some(store_key);
             core.memory().record_change(
                 change_owner,

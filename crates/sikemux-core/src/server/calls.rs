@@ -432,7 +432,11 @@ calls! { core, client, method, params;
     "orgLogo" = OrgLogo: Watch => super::account::org_logo(&core, &params.logo).await,
     "accountSignInByCode" = AccountSignInByCode: NoDevice, until(signed), signs("Sign this computer in to your Sikemux account.") => super::account::sign_in_by_code(&core, client.peer.clone()).await?,
     "accountSignInFinish" = AccountSignInFinish: Owner, until(signed) => super::account::sign_in_finished(&core).await?,
-    "accountSignOut" = AccountSignOut: Owner => super::account::sign_out(&core, &client.peer).await?,
+    "accountSignOut" = AccountSignOut: Owner => {
+        super::account::sign_out(&core, &client.peer).await?;
+        let primary_id = core.servers().primary().server_id.clone();
+        super::memory::mirror::wipe_server(&core, primary_id.as_str());
+    },
     "accountBringSeat" = AccountBringSeat: Owner => super::account::start_seat_fold(&core).await?,
     "accountJoinOrg" = AccountJoinOrg: Owner => super::account::join_org(&core, params.token).await?,
     "sshHosts" = SshHosts: Watch, any_program => {
