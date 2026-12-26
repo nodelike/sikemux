@@ -1101,16 +1101,24 @@ impl Workbench {
                     return;
                 }
                 let was = bench.git_repo();
-                bench.feeds.at_mut(&place).git_project_repo = Some(found);
-                bench.follow_git_repo(was, cx);
+                let slot = &mut bench.feeds.at_mut(&place).git_project_repo;
+                let changed = slot.as_ref() != Some(&found);
+                *slot = Some(found);
+                bench.follow_git_repo(was, changed, cx);
             });
         })
         .detach();
     }
 
     /// Points the git status watch at the repository shown, when it moved from `was`.
-    pub(crate) fn follow_git_repo(&mut self, was: Option<String>, cx: &mut Context<Self>) {
+    pub(crate) fn follow_git_repo(
+        &mut self,
+        was: Option<String>,
+        changed: bool,
+        cx: &mut Context<Self>,
+    ) {
         let repo = self.git_repo();
+        let repo_moved = repo != was;
         if let Some(repo) = repo.as_ref().filter(|repo| {
             Some(*repo) != was.as_ref() || self.feeds.in_front().git_status.as_ref().is_none()
         }) {
@@ -1121,7 +1129,9 @@ impl Workbench {
                 repo.clone(),
             );
         }
-        self.parts.redraw_stage(cx);
+        if repo_moved || changed {
+            self.parts.redraw_stage(cx);
+        }
     }
 
     pub(crate) fn git_in_front(&self) -> bool {

@@ -63,6 +63,8 @@ pub struct Workbench {
     pub is_primary: bool,
     pub scope: crate::store::WindowScope,
     pub local_front: crate::store::LocalFront,
+    /// Front optimistically applied locally while waiting for the core's `DeviceView` to confirm.
+    pub(crate) optimistic_front: Option<crate::fronts::Front>,
     /// The window the tab in front is live in, when that is not this one.
     pub(crate) stage_elsewhere: Option<WindowId>,
     /// Until this window has first shown a tab.
@@ -471,6 +473,7 @@ impl Workbench {
             is_primary,
             scope,
             local_front,
+            optimistic_front: None,
             stage_elsewhere: None,
             fresh: true,
             titled: String::new(),
@@ -897,11 +900,55 @@ impl Workbench {
         crate::settings::open(self, page, window, cx);
     }
 
-    pub fn activate_project(&self, id: &str) {
+    pub(crate) fn activate_project_rpc(&self, id: &str) {
         self.target()
             .call_typed::<call::ActivateProject>(ActivateProjectParams {
                 project: id.to_owned(),
             });
+    }
+
+    pub fn activate_project(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.activate_project_impl(id, false, cx);
+    }
+
+    pub(crate) fn activate_project_impl(
+        &mut self,
+        id: &str,
+        force_front: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let place = self.place();
+        let strip = Strip::Project(id.to_owned());
+        let known = self.projects().iter().any(|project| project.id == id);
+        let tab = known
+            .then(|| self.front_tab(&strip).map(|tab| tab.id.clone()))
+            .flatten();
+        let wanted = crate::fronts::Front::new(place.clone(), strip.clone(), tab.clone());
+        let same_as_core = self
+            .shown()
+            .and_then(|view| crate::fronts::front_of(&place, view))
+            .as_ref()
+            == Some(&wanted);
+        let pending_front = self.has_pending_front_push(&place, cx);
+        if !same_as_core || pending_front {
+            if known {
+                self.note_front_push(wanted.clone(), cx);
+            }
+            self.activate_project_rpc(id);
+        }
+        let already_shown = self.strip().as_ref() == Some(&strip);
+        if known {
+            self.pin_strip(self.chosen_host(), strip, tab);
+            self.optimistic_front = Some(wanted);
+        }
+        if (known && !already_shown) || force_front {
+            self.view_rev = self.view_rev.wrapping_add(1);
+            self.show_front(cx);
+            self.redraw(
+                PartSet::SIDE | PartSet::BAR | PartSet::AGENTS | PartSet::STAGE,
+                cx,
+            );
+        }
     }
 
     /// Tells this host's core which of its agents the person is looking at, deduplicated across
@@ -931,9 +978,23 @@ impl Workbench {
     }
 
     pub fn redraw(&self, set: PartSet, cx: &mut Context<Self>) {
+        if self.parts.defer_redraw(set) {
+            return;
+        }
         self.parts.redraw_set(set, cx);
         if set.contains(PartSet::SHELL) {
             cx.notify();
+        }
+    }
+
+    pub(crate) fn begin_redraw_batch(&self) {
+        self.parts.begin_batch();
+    }
+
+    pub(crate) fn finish_redraw_batch(&self, cx: &mut Context<Self>) {
+        let dirty = self.parts.finish_batch();
+        if !dirty.is_empty() {
+            self.redraw(dirty, cx);
         }
     }
 
@@ -1028,6 +1089,7 @@ pub struct Parts {
     pub finder: Entity<Part>,
     /// The welcome or the release notes over the whole window.
     pub over: Entity<Part>,
+    batch: Rc<Cell<Option<PartSet>>>,
 }
 
 impl Parts {
@@ -1130,16 +1192,63 @@ impl Parts {
                 },
                 true,
             ),
+            batch: Rc::new(Cell::new(None)),
+        }
+    }
+
+    fn begin_batch(&self) {
+        if self.batch.get().is_none() {
+            self.batch.set(Some(PartSet::NONE));
+        }
+    }
+
+    fn finish_batch(&self) -> PartSet {
+        self.batch.take().unwrap_or(PartSet::NONE)
+    }
+
+    fn defer_redraw(&self, set: PartSet) -> bool {
+        let Some(mut pending) = self.batch.get() else {
+            return false;
+        };
+        pending |= set;
+        self.batch.set(Some(pending));
+        true
+    }
+
+    fn bit_of(&self, part: &Entity<Part>) -> Option<PartSet> {
+        let id = part.entity_id();
+        if id == self.bar.entity_id() {
+            Some(PartSet::BAR)
+        } else if id == self.side.entity_id() {
+            Some(PartSet::SIDE)
+        } else if id == self.agents.entity_id() {
+            Some(PartSet::AGENTS)
+        } else if id == self.stage.entity_id() {
+            Some(PartSet::STAGE)
+        } else if id == self.finder.entity_id() {
+            Some(PartSet::FINDER)
+        } else if id == self.over.entity_id() {
+            Some(PartSet::OVER)
+        } else {
+            None
         }
     }
 
     /// Notifies without updating the part, since a part drawing itself can ask to be drawn
     /// again, and GPUI aborts on an update of an entity it is already updating.
     pub fn redraw(&self, part: &Entity<Part>, cx: &mut App) {
+        if let Some(bit) = self.bit_of(part) {
+            if self.defer_redraw(bit) {
+                return;
+            }
+        }
         cx.notify(part.entity_id());
     }
 
     pub fn redraw_set(&self, set: PartSet, cx: &mut App) {
+        if self.defer_redraw(set) {
+            return;
+        }
         if set.contains(PartSet::BAR) {
             self.redraw(&self.bar, cx);
         }

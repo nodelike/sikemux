@@ -1,7 +1,6 @@
 //! What a core sent: one path per update, whichever core it came from, and what follows it.
 
 use sikemux_calls::account::OrgLogoParams;
-use sikemux_calls::activity_log::ActivitySummaryParams;
 use sikemux_calls::call;
 use sikemux_calls::drafts::DraftsParams;
 use sikemux_calls::git::call as git_call;
@@ -17,7 +16,7 @@ use sikemux_view::inbox::Celebration;
 use sikemux_view::layout::PaneKind;
 
 use crate::chat::Chat;
-use crate::core::{utc_offset_minutes, ChatAsk, ChatNews, Target, Update};
+use crate::core::{ChatAsk, ChatNews, Target, Update};
 use crate::hosts::Place;
 use crate::notifications::Opens;
 use crate::reads::Read;
@@ -25,6 +24,17 @@ use crate::toast;
 use crate::workbench::PartSet;
 use crate::workbench::{Strip, Workbench};
 use sikemux_calls::layout::HostParams;
+
+fn layout_only_front_changed(
+    prev: &sikemux_view::layout::Layout,
+    next: &sikemux_view::layout::Layout,
+) -> bool {
+    prev.projects == next.projects
+        && prev.terminals == next.terminals
+        && prev.chosen_host == next.chosen_host
+        && prev.mods == next.mods
+        && prev.desk_terminals == next.desk_terminals
+}
 
 fn shown_agent<'a>(view: &'a DeviceView, id: &str) -> Option<&'a sikemux_view::inbox::AgentShown> {
     crate::agents::rows::rows_of(view)
@@ -342,18 +352,22 @@ impl Workbench {
             agents_dirty = true;
         }
         if prev.layout != next.layout {
+            let optimistic_confirmed = in_front
+                && self.optimistic_front.as_ref().is_some_and(|opt| {
+                    crate::fronts::front_of(place, next).as_ref() == Some(opt)
+                        && layout_only_front_changed(&prev.layout, &next.layout)
+                });
             if in_front {
-                dirty |= PartSet::BAR | PartSet::SIDE | PartSet::AGENTS | PartSet::STAGE;
+                if !optimistic_confirmed {
+                    dirty |= PartSet::BAR | PartSet::SIDE | PartSet::AGENTS | PartSet::STAGE;
+                }
                 if finder_open {
                     dirty |= PartSet::FINDER;
                 }
-                if !self.feeds.this.questions.is_empty()
-                    || !self.feeds.in_front().questions.is_empty()
-                {
-                    dirty |= PartSet::SHELL;
-                }
             }
-            agents_dirty = true;
+            if !optimistic_confirmed {
+                agents_dirty = true;
+            }
         }
         if prev.sessions != next.sessions && in_front {
             dirty |= PartSet::BAR | PartSet::AGENTS | PartSet::STAGE;
@@ -455,6 +469,7 @@ impl Workbench {
         if self.view_at(&place) == Some(view.as_ref()) {
             return;
         }
+        let front_asks_before = self.front_asks();
         self.mods_follow(&place, crate::mod_pane::Moved::View, cx);
         let calls_moved = self
             .view_at(&place)
@@ -467,7 +482,7 @@ impl Workbench {
                     || shown.layout.active_project != view.layout.active_project
                     || shown.workspace.spaces != view.workspace.spaces
             });
-        let (dirty, agents_dirty) = self.diff_view(&place, &view, cx);
+        let (mut dirty, agents_dirty) = self.diff_view(&place, &view, cx);
         if agents_dirty {
             self.view_rev = self.view_rev.wrapping_add(1);
         }
@@ -499,6 +514,14 @@ impl Workbench {
             Place::Account(host) => {
                 self.feeds.host_mut(host).view = Some(Arc::clone(&view));
             }
+        }
+        if self.place() == place
+            && self.optimistic_front.as_ref().is_some_and(|opt| {
+                crate::fronts::front_of(&place, &view).as_ref() == Some(opt)
+                    || !self.is_front_pinned()
+            })
+        {
+            self.optimistic_front = None;
         }
         if repos_moved {
             self.follow_attached(cx);
@@ -542,6 +565,9 @@ impl Workbench {
         // This host's view says which host is in front, so it can move what the front shows.
         if here || self.place() == place {
             self.front_shown(calls_moved, cx);
+        }
+        if self.front_asks() != front_asks_before {
+            dirty |= PartSet::SHELL;
         }
         self.settle_view(cx);
         if !dirty.is_empty() {
@@ -742,27 +768,27 @@ impl Workbench {
         if path == self.watched.project && place == self.watched.place {
             return;
         }
-        if place != self.watched.place {
+        if let Some(prev_project) = self.watched.project.as_deref() {
+            self.feeds.save_project(&self.watched.place, prev_project);
+        }
+        let place_changed = place != self.watched.place;
+        if place_changed {
             self.leave_place(&place);
         }
         let target = Target::new(&self.asks, place.clone());
-        target.watch::<call::ActivitySummary>(
-            Read::Activity,
-            ActivitySummaryParams {
-                utc_offset_minutes: i64::from(utc_offset_minutes()),
-                project: path.clone(),
-                since_ms: None,
-            },
-        );
-        target.watch_plain(Read::Mods);
+        if place_changed || self.feeds.at(&place).is_none_or(|feed| feed.mods.is_none()) {
+            target.watch_plain(Read::Mods);
+        }
         if self.rails.page == sikemux_view::prefs::TabRailPage::Terminals {
             self.read_ssh_hosts();
         }
-        let feed = self.feeds.at_mut(&place);
-        feed.git_project_repo = None;
         self.git.repos_behind = false;
         match &path {
             Some(path) => {
+                let restored = self.feeds.restore_project(&place, path);
+                if !restored {
+                    self.feeds.at_mut(&place).clear_project();
+                }
                 let of_project = || ProjectParams {
                     project: path.clone(),
                 };
@@ -778,6 +804,15 @@ impl Workbench {
                     },
                     path.clone(),
                 );
+                if restored {
+                    if let Some(repo) = self.git_repo() {
+                        target.watch_folder::<git_call::Status>(
+                            Read::GitStatus,
+                            git_call::Status { repo: repo.clone() },
+                            repo,
+                        );
+                    }
+                }
             }
             None => {
                 for read in [
@@ -788,15 +823,11 @@ impl Workbench {
                     Read::Runs,
                     Read::ProjectConfig,
                     Read::GitProjectRepo,
+                    Read::GitStatus,
                 ] {
                     target.unwatch(read);
                 }
-                let feed = self.feeds.at_mut(&place);
-                feed.tasks = None;
-                feed.task_list = None;
-                feed.sharing = None;
-                feed.batons.clear();
-                feed.runs.clear();
+                self.feeds.at_mut(&place).clear_project();
             }
         }
         self.watched.project = path;

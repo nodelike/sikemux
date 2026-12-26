@@ -567,6 +567,19 @@ impl Palette {
         }
     }
 
+    /// Re-runs the current query filter without replacing the base rows, keeping the
+    /// highlighted row when it still matches.
+    pub fn refilter(&mut self, cx: &App) {
+        let query = self.input.read(cx).value().to_string();
+        let reached = (self.selected != self.opening_line(&query))
+            .then(|| self.highlighted())
+            .flatten();
+        self.filter(&query);
+        if let Some(line) = reached.and_then(|key| self.line_of(&key)) {
+            self.select(Some(line));
+        }
+    }
+
     fn choosable(&self, line: usize) -> bool {
         matches!(self.lines.get(line), Some(Line::Row(place)) if self.spec.rows.get(*place).is_some_and(|row| !row.disabled))
     }

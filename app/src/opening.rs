@@ -1248,7 +1248,7 @@ impl Workbench {
                 });
                 match shown {
                     Some((tab, view)) => {
-                        self.activate_project(&project);
+                        self.activate_project(&project, cx);
                         self.activate_tab(&strip, &tab);
                         self.focus_pane(view, cx);
                     }

@@ -110,8 +110,8 @@ impl Workbench {
                 cx.notify();
             }
             None => {
-                if let Some(place) = places.get(at) {
-                    self.show_strip(place);
+                if let Some(place) = places.get(at).cloned() {
+                    self.show_strip(&place, cx);
                 }
             }
         }
@@ -143,16 +143,16 @@ impl Workbench {
             return;
         };
         if let Some(place) = switcher.places.get(switcher.at).filter(|_| open) {
-            self.show_strip(place);
+            self.show_strip(place, cx);
         }
         self.parts.redraw(&self.parts.finder, cx);
         cx.notify();
     }
 
     /// Brings a project, or the terminals of no project, to the front.
-    pub fn show_strip(&self, strip: &Strip) {
+    pub fn show_strip(&mut self, strip: &Strip, cx: &mut Context<Self>) {
         match strip {
-            Strip::Project(project) => self.activate_project(project),
+            Strip::Project(project) => self.activate_project(project, cx),
             Strip::Terminals => self.target().call_typed::<call::ShowTerminals>(NoParams {}),
         }
     }

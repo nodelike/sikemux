@@ -524,8 +524,21 @@ impl AppStore {
                 }
                 let batch = coalesce_updates(batch);
                 cx.update(|cx| {
+                    let batching = batch.len() > 1;
+                    if batching {
+                        let benches = store_for_updates.read(cx).windows.all_benches();
+                        for (_, bench) in &benches {
+                            let _ = bench.update(cx, |bench, _| bench.begin_redraw_batch());
+                        }
+                    }
                     for update in batch {
                         dispatch_update(&store_for_updates, update, cx);
+                    }
+                    if batching {
+                        let benches = store_for_updates.read(cx).windows.all_benches();
+                        for (_, bench) in &benches {
+                            let _ = bench.update(cx, |bench, cx| bench.finish_redraw_batch(cx));
+                        }
                     }
                 });
             }
@@ -675,20 +688,40 @@ impl AppStore {
     }
 }
 
-/// Drops earlier `Update::View` frames for the same `Place` within one drained batch.
+/// Drops earlier `Update::View` frames for the same `Place` and earlier idempotent
+/// `Update::Read` replies for the same `(window, Place, Read)` within one drained batch.
 fn coalesce_updates(batch: Vec<Update>) -> Vec<Update> {
     if batch.len() < 2 {
         return batch;
     }
+    let read_key = |update: &Update| -> Option<(Option<u64>, Place, Read)> {
+        match update {
+            Update::Read(place, read, _) if *read != Read::FilesList => {
+                Some((None, place.clone(), *read))
+            }
+            Update::ForWindow(window, inner) => match inner.as_ref() {
+                Update::Read(place, read, _) if *read != Read::FilesList => {
+                    Some((Some(*window), place.clone(), *read))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    };
     let mut last_view: HashMap<Place, usize> = HashMap::new();
+    let mut last_read: HashMap<(Option<u64>, Place, Read), usize> = HashMap::new();
     let mut view_count = 0usize;
+    let mut read_count = 0usize;
     for (index, update) in batch.iter().enumerate() {
         if let Update::View(place, _) = update {
             view_count += 1;
             last_view.insert(place.clone(), index);
+        } else if let Some(key) = read_key(update) {
+            read_count += 1;
+            last_read.insert(key, index);
         }
     }
-    if view_count == last_view.len() {
+    if view_count == last_view.len() && read_count == last_read.len() {
         return batch;
     }
     batch
@@ -696,7 +729,10 @@ fn coalesce_updates(batch: Vec<Update>) -> Vec<Update> {
         .enumerate()
         .filter(|(index, update)| match update {
             Update::View(place, _) => last_view.get(place) == Some(index),
-            _ => true,
+            _ => match read_key(update) {
+                Some(key) => last_read.get(&key) == Some(index),
+                None => true,
+            },
         })
         .map(|(_, update)| update)
         .collect()

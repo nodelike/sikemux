@@ -117,6 +117,8 @@ pub(crate) struct AgentBrowser {
     pub(crate) scroll_y: HashMap<String, f64>,
     /// Projected tab from another agent currently shown in front on this desk.
     pub(crate) active_projected: Option<String>,
+    /// Unloaded tabs whose `restore` is already scheduled asynchronously off GPUI paint.
+    pub(crate) restoring: HashSet<String>,
 }
 
 pub struct ArtifactOpen<'a> {

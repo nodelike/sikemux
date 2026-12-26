@@ -133,6 +133,7 @@ pub(crate) use rows::ROW_SIDE;
 
 const LONG_TEXT: usize = 20_000;
 const CHAT_RESTS_AFTER: Duration = Duration::from_secs(60);
+const WARM_CHAT_LIMIT: usize = 16;
 const MOST_ARRIVING: usize = 64;
 
 actions!(
@@ -236,6 +237,9 @@ pub struct Chats {
     pub(crate) replies: HashMap<String, Composing>,
     pub(crate) pictures_for_new_chat: Option<Vec<attach::Made>>,
     pub(crate) resting: Option<(Vec<String>, gpui_kit::Task<()>)>,
+    /// Recently visited chats ordered oldest-to-newest; the newest `WARM_CHAT_LIMIT` stay
+    /// attached across project switches instead of detaching after `CHAT_RESTS_AFTER`.
+    pub(crate) warm_lru: Vec<String>,
 }
 
 impl Chats {
@@ -243,6 +247,29 @@ impl Chats {
     pub(crate) fn hears(&self, agent: &str) -> bool {
         (self.open.get(agent)).is_some_and(|chat| !chat.resting)
             || (self.arriving.as_ref()).is_some_and(|(arriving, _)| arriving == agent)
+    }
+
+    pub(crate) fn touch(&mut self, agent: &str) {
+        if self.warm_lru.last().map(String::as_str) == Some(agent) {
+            return;
+        }
+        self.warm_lru.retain(|id| id != agent);
+        self.warm_lru.push(agent.to_owned());
+    }
+
+    pub(crate) fn forget(&mut self, agent: &str) {
+        self.warm_lru.retain(|id| id != agent);
+    }
+
+    /// Up to `WARM_CHAT_LIMIT` most recently visited open chats that stay attached off-stage.
+    pub(crate) fn warm_set(&self) -> HashSet<&str> {
+        self.warm_lru
+            .iter()
+            .rev()
+            .filter(|id| self.open.contains_key(id.as_str()))
+            .take(WARM_CHAT_LIMIT)
+            .map(String::as_str)
+            .collect()
     }
 }
 
