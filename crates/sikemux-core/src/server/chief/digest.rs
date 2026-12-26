@@ -307,7 +307,7 @@ pub(crate) fn format_workspace_directory(
             }
             for member in core.workspaces().projects_in_space(&other.id) {
                 let member_path = member.path.to_string_lossy();
-                if super::super::shares::effective_shared_org(core, &member_path).is_some() {
+                if super::super::shares::boundary_org_id(core, &member_path).is_some() {
                     continue;
                 }
                 if exclude_id == Some(member.id.as_str()) || !seen_paths.insert(member.path.clone())

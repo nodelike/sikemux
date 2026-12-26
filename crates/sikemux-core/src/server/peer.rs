@@ -104,6 +104,21 @@ impl Peer {
         }
     }
 
+    pub(crate) fn registry_member_ids(&self, core: &Core, org_id: &str) -> Vec<String> {
+        self.registry
+            .locked()
+            .as_ref()
+            .map(|registry| {
+                registry
+                    .orgs
+                    .iter()
+                    .filter(|list| shares::orgs_equal(core, &list.org, org_id))
+                    .flat_map(|list| list.members.iter().map(|m| m.id.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     #[cfg(test)]
     pub(crate) fn save_soon_for_test(&self) {
         let copies = self.copies.locked();
@@ -113,6 +128,15 @@ impl Peer {
     #[cfg(test)]
     pub(crate) fn set_registry_for_test(&self, registry: ShareRegistry) {
         *self.registry.locked() = Some(registry);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_board_for_test(&self, org: &str, project_key: &str) -> bool {
+        self.copies
+            .locked()
+            .boards
+            .iter()
+            .any(|copy| copy.org == org && copy.project == project_key)
     }
 
     #[cfg(test)]
@@ -283,6 +307,62 @@ pub(crate) fn heard(core: &Arc<Core>) {
     tokio::spawn(async move { read::read_teammates(&core).await });
 }
 
+/// Immediately purges cached teammate boards, active peer reading sessions, and A2A bindings
+/// for a revoked/archived/disconnected org project.
+pub(crate) fn purge_org_project(
+    core: &Core,
+    org_id: &str,
+    org_project_id: &str,
+    project_folder: &str,
+) {
+    let canonical = shares::canonical_org_id(core, org_id);
+    let mut keys = vec![shares::org_project_key(&canonical, org_project_id)];
+    if canonical != org_id {
+        keys.push(shares::org_project_key(org_id, org_project_id));
+    }
+
+    let mut aborted = false;
+    {
+        let mut reading = core.peer().reading.locked();
+        reading.retain(|open, session| {
+            let matches = shares::orgs_equal(core, &open.org, org_id)
+                && keys.iter().any(|k| k == &open.project);
+            if matches {
+                session.task.abort();
+                aborted = true;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    let forgot_copies = {
+        let mut copies = core.peer().copies.locked();
+        let before = copies.boards.len();
+        copies.boards.retain(|copy| {
+            !(shares::orgs_equal(core, &copy.org, org_id)
+                && keys.iter().any(|k| k == &copy.project))
+        });
+        let removed = copies.boards.len() != before;
+        if removed {
+            core.peer().kept.save_soon(&*copies);
+        }
+        removed
+    };
+
+    let purged_a2a =
+        core.peer()
+            .a2a
+            .purge_org_project(core, org_id, org_project_id, &keys, project_folder);
+
+    if aborted || forgot_copies || purged_a2a {
+        changed(core);
+        core.changed(What::Read(Topic::Boards));
+        core.changed(What::Read(Topic::Batons));
+    }
+}
+
 fn has_left(core: &Core, org: &str, member: &str) -> bool {
     let members = core.peer().members.locked();
     members.left.contains(&(org.to_owned(), member.to_owned()))
@@ -307,6 +387,11 @@ fn note_members(core: &Core, registry: &ShareRegistry) {
 
 fn now() -> i64 {
     i64::try_from(epoch_secs()).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+pub(crate) fn serve_folder_for_test(core: &Core, org: &str, project_key: &str) -> Option<String> {
+    serve::shared_folder(core, org, project_key).map(|(folder, _)| folder)
 }
 
 #[cfg(test)]

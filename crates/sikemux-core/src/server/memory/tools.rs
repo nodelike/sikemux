@@ -1,7 +1,6 @@
 //! Agent MCP tool handlers for memory_add, memory_update, and memory_list.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -14,7 +13,6 @@ use super::super::board;
 use super::super::board::goal::{self, learned};
 use super::super::chat_state::ChatParts;
 use super::super::parts::Parts;
-use super::super::workspace_state::WorkspaceParts;
 use super::super::Core;
 use super::mutate::{add, amend, keep};
 use super::person::run;
@@ -777,11 +775,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             }
         };
         type RankedEntry = (usize, bool, u64, Value, ListTaint);
-        let workspace_in_org = core
-            .workspaces()
-            .space_of_path(Path::new(&project))
-            .is_some_and(|space| space.org_id.is_some())
-            || crate::server::shares::effective_shared_org(core, &project).is_some();
+        let workspace_in_org = crate::server::shares::boundary_org_id(core, &project).is_some();
         let state = core.memory().state.locked();
         let in_org_context = workspace_in_org
             || state

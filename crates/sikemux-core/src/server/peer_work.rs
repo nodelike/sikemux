@@ -981,7 +981,7 @@ pub(crate) fn resolve_agent_teammate(
     }
     let query_lower = query.to_lowercase();
 
-    let preferred_org = shares::effective_shared_org(core, project_folder)
+    let preferred_org = shares::project_shared_org(core, project_folder)
         .map(|s| s.org)
         .or_else(|| shares::space_org_of_folder(core, project_folder));
 

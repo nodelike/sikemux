@@ -426,18 +426,42 @@ mod tests {
         )
         .unwrap();
 
-        // Bind a board-shared project via canonical path, look up via symlink path.
-        let _shared_info =
+        use crate::server::workspace_state::WorkspaceParts;
+        // Bind an active org-catalog project via canonical path, look up via symlink path.
+        let shared_info =
             workspace::add_project(&core, AddProjectParams::at(ee_shared_proj.clone()))
                 .await
                 .unwrap();
-        crate::server::board::person_share(
-            &core,
-            ee_shared_proj.to_string_lossy().into_owned(),
-            Some(ee_org),
-        )
-        .await
-        .unwrap();
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == shared_info.id) {
+                    p.identity = Some(sikemux_view::workspace::org_project_identity(
+                        &ee_org,
+                        "op-shared",
+                    ));
+                    p.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
+                        org_id: ee_org.clone(),
+                        org_project_id: "op-shared".into(),
+                        slug: "shared".into(),
+                        role: sikemux_calls::org_catalog::ProjectRole::Contributor,
+                        can_write: true,
+                        can_manage: false,
+                        can_approve_production: false,
+                        git_permission: sikemux_calls::org_catalog::GitPermission::Write,
+                        org_sync_state: sikemux_view::org_catalog::OrgSyncState::Active,
+                        execution_policy: None,
+                        access_source: Some(
+                            sikemux_calls::org_catalog::ProjectAccessSource::Direct,
+                        ),
+                        via_break_glass: false,
+                        vault_epoch: Some(1),
+                        last_synced_at: Some(1),
+                        paused: false,
+                    });
+                }
+                Ok(())
+            })
+            .unwrap();
 
         for path in [
             ee_space_proj.as_path(),

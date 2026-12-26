@@ -26,8 +26,8 @@ use sikemux_calls::org_catalog::{
 };
 use sikemux_calls::project_roots::ScanParams;
 use sikemux_git::git_command;
-use sikemux_git::remote::normalized_remote;
-use sikemux_view::org_catalog::OrgProjectLink;
+pub(crate) use sikemux_git::remote::normalized_remote;
+use sikemux_view::org_catalog::{OrgProjectLink, OrgSyncState};
 use sikemux_view::workspace::{org_project_identity, AttachedRepo, ProjectInfo};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -798,14 +798,50 @@ pub async fn clone_repo(
         return Err(error);
     }
 
+    let _run_guard = core.org_catalog_sync().lock_run().await;
     let norm_identity = normalized_remote(&minted.remote_url);
     let org_space_id = params.space.clone().or_else(|| {
         core.workspaces()
             .spaces()
             .into_iter()
-            .find(|space| space.org_id.as_deref() == Some(canonical_org.as_str()))
+            .find(|space| {
+                space
+                    .org_id
+                    .as_deref()
+                    .is_some_and(|oid| super::shares::orgs_equal(core, oid, &canonical_org))
+            })
             .map(|space| space.id)
     });
+    let cached_project = core
+        .org_catalog_sync()
+        .cached_projects(&canonical_org)
+        .into_iter()
+        .find(|p| p.id == org_project_id);
+    let now_ms = sikemux_process::clock::epoch_ms();
+    let cloned_link = cached_project
+        .as_ref()
+        .map(|cproj| sync::build_org_link(&canonical_org, cproj, now_ms))
+        .unwrap_or_else(|| OrgProjectLink {
+            org_id: canonical_org.clone(),
+            org_project_id: org_project_id.clone(),
+            slug: repo_label.to_ascii_lowercase(),
+            role: if minted.permission == GitPermission::Write {
+                sikemux_calls::org_catalog::ProjectRole::Contributor
+            } else {
+                sikemux_calls::org_catalog::ProjectRole::Viewer
+            },
+            can_write: minted.permission == GitPermission::Write,
+            can_manage: false,
+            can_approve_production: false,
+            git_permission: minted.permission,
+            org_sync_state: OrgSyncState::Active,
+            execution_policy: None,
+            access_source: None,
+            via_break_glass: false,
+            vault_epoch: None,
+            last_synced_at: Some(now_ms),
+            paused: false,
+        });
 
     let attached = core.workspaces().mutate_projects(|projects, _, _| {
         let target_idx = params
@@ -815,16 +851,24 @@ pub async fn clone_repo(
             .or_else(|| {
                 projects.iter().position(|p| {
                     p.org_project.as_ref().is_some_and(|link| {
-                        (link.org_id == canonical_org || link.org_id == raw_org)
+                        sync::org_ids_match(&link.org_id, &canonical_org)
                             && link.org_project_id == org_project_id
                     })
                 })
             });
 
         let project = if let Some(idx) = target_idx {
-            projects
+            let existing = projects
                 .get_mut(idx)
-                .ok_or_else(|| CoreError::from("target project vanished during clone"))?
+                .ok_or_else(|| CoreError::from("target project vanished during clone"))?;
+            if existing.org_project.is_none() {
+                existing.org_project = Some(cloned_link.clone());
+                existing.identity = Some(org_project_identity(&canonical_org, &org_project_id));
+            }
+            if let Some(space_id) = org_space_id.as_ref() {
+                existing.space = Some(space_id.clone());
+            }
+            existing
         } else {
             let new_id = uuid::Uuid::new_v4().to_string();
             let managed_path = core.workspaces().project_dir(&new_id);
@@ -832,9 +876,13 @@ pub async fn clone_repo(
             projects.push(ProjectInfo {
                 id: new_id,
                 path: managed_path,
-                name: repo_label.clone(),
+                name: cached_project
+                    .as_ref()
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| repo_label.clone()),
                 space: org_space_id.clone(),
                 identity: Some(org_project_identity(&canonical_org, &org_project_id)),
+                org_project: Some(cloned_link.clone()),
                 ..ProjectInfo::default()
             });
             projects
@@ -1043,7 +1091,8 @@ pub(crate) fn reconcile_attached_org_repo(
     let _ = workspaces.mutate_projects(|projects, _, _| {
         if let Some(project) = projects.iter_mut().find(|p| {
             p.org_project.as_ref().is_some_and(|link| {
-                link.org_id == canonical_org && link.org_project_id == org_project_id
+                sync::org_ids_match(&link.org_id, &canonical_org)
+                    && link.org_project_id == org_project_id
             })
         }) {
             sync::merge_single_org_repo(project, &repo, &known, &|path| {
@@ -1061,6 +1110,7 @@ pub async fn connect_project(
     core: &Arc<Core>,
     params: OrgCatalogConnectProjectParams,
 ) -> CoreResult<OrgCatalogConnectProjectResult> {
+    let _run_guard = core.org_catalog_sync().lock_run().await;
     let (_, _, canonical_org) = resolve_org_server(core, &params.org_id)?;
     let catalog = list(
         core,
@@ -1090,7 +1140,12 @@ pub async fn connect_project(
         .workspaces()
         .spaces()
         .into_iter()
-        .find(|space| space.org_id.as_deref() == Some(canonical_org.as_str()))
+        .find(|space| {
+            space
+                .org_id
+                .as_deref()
+                .is_some_and(|oid| super::shares::orgs_equal(core, oid, &canonical_org))
+        })
         .map(|space| space.id);
     let known = sync::collect_in_memory_identities(core);
 
@@ -1121,6 +1176,10 @@ pub async fn connect_project(
     super::memory::rekey(core, &renamed);
     drop(still);
 
+    // Clear any leftover legacy `board.settings.shared_with` metadata cleanly on promotion.
+    let _ =
+        super::board::clear_legacy_share(core, updated.path.to_string_lossy().into_owned()).await;
+
     for dir in absorbed_dirs {
         let _ = std::fs::remove_dir(dir);
     }
@@ -1128,6 +1187,7 @@ pub async fn connect_project(
     super::git::follow_projects(core);
     super::memory::shares_changed(core);
     core.changed(What::View);
+    drop(_run_guard);
 
     // If the caller has write access on this active org project and the local project carries
     // repos that are not yet registered in EE, reconcile them up immediately to prevent 0-repo drift.
@@ -1700,19 +1760,66 @@ pub(crate) async fn reconcile_local_repos_to_ee(
 }
 
 /// Keeps a project its org archived, or closed to the person, as a project of this computer.
-pub fn keep_local(core: &Arc<Core>, project_id: &str) -> CoreResult<ProjectInfo> {
+pub async fn keep_local(core: &Arc<Core>, project_id: &str) -> CoreResult<ProjectInfo> {
+    keep_local_inner(core, project_id, false).await
+}
+
+/// Phone/legacy `UnshareProject` delegate: detaches an org project locally (even while active)
+/// and runs the same atomic revocation purge and identity restoration as `keep_local`.
+pub(crate) async fn detach_local(core: &Arc<Core>, project_id: &str) -> CoreResult<ProjectInfo> {
+    keep_local_inner(core, project_id, true).await
+}
+
+async fn keep_local_inner(
+    core: &Arc<Core>,
+    project_id: &str,
+    allow_active: bool,
+) -> CoreResult<ProjectInfo> {
+    let _run_guard = core.org_catalog_sync().lock_run().await;
     let still = core.workspaces().standing_still()?;
-    let before = core
-        .workspaces()
-        .project_info(project_id)
-        .and_then(|project| project.identity);
-    let project = core
-        .workspaces()
-        .mutate_projects(|projects, _, _| sync::keep_project_local(projects, project_id))?;
-    let renamed: Vec<(String, String)> = before.zip(project.identity.clone()).into_iter().collect();
+    let existing = core.workspaces().project_info(project_id);
+    let before = existing
+        .as_ref()
+        .and_then(|project| project.identity.clone());
+    let org_space_id = existing
+        .as_ref()
+        .and_then(|project| project.org_project.as_ref())
+        .and_then(|link| {
+            core.workspaces()
+                .spaces()
+                .into_iter()
+                .find(|space| {
+                    space
+                        .org_id
+                        .as_deref()
+                        .is_some_and(|oid| super::shares::orgs_equal(core, oid, &link.org_id))
+                })
+                .map(|space| space.id)
+        });
+    let known = sync::collect_in_memory_identities(core);
+    let workspaces = core.workspaces();
+    let (project, revoked) = workspaces.mutate_projects(|projects, _, _| {
+        sync::keep_project_local(
+            projects,
+            project_id,
+            &known,
+            org_space_id.as_deref(),
+            allow_active,
+            |path| workspaces.is_managed_project(path),
+        )
+    })?;
+    let renamed: Vec<(String, String)> = before
+        .zip(project.identity.clone())
+        .filter(|(old, new)| old != new)
+        .into_iter()
+        .collect();
     super::board::rekey(core);
     super::memory::rekey(core, &renamed);
     drop(still);
+
+    sync::purge_revoked_org_project(core, &revoked).await;
+    let _ =
+        super::board::clear_legacy_share(core, project.path.to_string_lossy().into_owned()).await;
     super::git::follow_projects(core);
     super::memory::shares_changed(core);
     core.changed(What::View);
@@ -2380,6 +2487,7 @@ mod tests {
                     via_break_glass: false,
                     vault_epoch: Some(1),
                     last_synced_at: None,
+                    paused: false,
                 }
             };
 

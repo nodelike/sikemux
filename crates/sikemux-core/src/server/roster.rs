@@ -411,7 +411,7 @@ fn line(row: &Value) -> String {
 }
 
 fn shared_org_summary(core: &Core, project: &str) -> Option<Value> {
-    let shared = super::shares::effective_shared_org(core, project)?;
+    let shared = super::shares::project_shared_org(core, project)?;
     let mut out = json!({ "id": shared.org, "name": shared.name });
     if super::shares::paused(core, project) {
         if let Some(fields) = out.as_object_mut() {
@@ -1080,14 +1080,8 @@ pub(crate) fn check_space_access(
     let target_space = core
         .workspaces()
         .space_of_path(std::path::Path::new(target_project));
-    let caller_org = caller_space
-        .as_ref()
-        .and_then(|space| space.org_id.clone())
-        .or_else(|| super::shares::effective_shared_org(core, caller_project).map(|org| org.org));
-    let target_org = target_space
-        .as_ref()
-        .and_then(|space| space.org_id.clone())
-        .or_else(|| super::shares::effective_shared_org(core, target_project).map(|org| org.org));
+    let caller_org = super::shares::boundary_org_id(core, caller_project);
+    let target_org = super::shares::boundary_org_id(core, target_project);
 
     if caller_org != target_org {
         return Err(

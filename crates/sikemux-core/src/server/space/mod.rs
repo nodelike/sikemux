@@ -126,16 +126,26 @@ pub(crate) fn repo_key_for_project(core: &Core, project: &str) -> String {
     } else {
         resolved
     };
+    if let Some(link) = shares::project_org_link(core, &folder) {
+        let canonical = shares::canonical_org_id(core, &link.org_id);
+        return shares::org_project_key(&canonical, &link.org_project_id);
+    }
+    let known_identity = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|known| known.path.to_string_lossy() == folder)
+        .and_then(|known| known.identity);
+    if let Some(id) = known_identity
+        .as_deref()
+        .filter(|id| sikemux_view::workspace::is_org_project_identity(id))
+    {
+        return shares::key(id);
+    }
     let remote = crate::git::is_git_repo(Path::new(&folder))
         .then(|| crate::git::remote::project_identity(&folder))
         .flatten()
-        .or_else(|| {
-            core.workspaces()
-                .projects()
-                .into_iter()
-                .find(|known| known.path.to_string_lossy() == folder)
-                .and_then(|known| known.identity)
-        });
+        .or(known_identity);
     shares::key(remote.as_deref().unwrap_or(&folder))
 }
 
@@ -143,10 +153,7 @@ fn caller_space_and_org(core: &Core, request: &HarnessRequest) -> (Option<String
     let project = crate::server::caller::project_of(core, request);
     let space = core.workspaces().space_of_path(Path::new(&project));
     let space_id = space.as_ref().map(|s| s.id.clone());
-    let org_id = space
-        .as_ref()
-        .and_then(|s| s.org_id.clone())
-        .or_else(|| shares::effective_shared_org(core, &project).map(|shared| shared.org));
+    let org_id = shares::boundary_org_id(core, &project);
     (space_id, org_id)
 }
 
@@ -194,9 +201,7 @@ fn check_boundary_for_scope(
         }
         Scope::Project { .. } => {
             let project = crate::server::caller::project_of(core, request);
-            let target_org = shares::effective_shared_org(core, &project)
-                .map(|shared| shared.org)
-                .or_else(|| caller_org.clone());
+            let target_org = shares::boundary_org_id(core, &project).or_else(|| caller_org.clone());
             core.space().taint().check_space_boundary_write(
                 caller_id,
                 caller_space.as_deref(),

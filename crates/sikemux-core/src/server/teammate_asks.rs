@@ -705,7 +705,9 @@ pub(crate) fn answer(
             "A question must be 1 to {MAX_QUESTION_CHARS} characters"
         ));
     }
-    if super::shares::shared_with(core, project).as_deref() != Some(asker.org.as_str()) {
+    if !super::shares::shared_with(core, project)
+        .is_some_and(|org| super::shares::orgs_equal(core, &org, &asker.org))
+    {
         return Err("This project is no longer connected to your org".into());
     }
     if super::shares::paused(core, project) {
@@ -905,7 +907,9 @@ fn answer_board(
             "A question must be 1 to {MAX_QUESTION_CHARS} characters"
         ));
     }
-    if super::shares::shared_with(core, project).as_deref() != Some(asker.org.as_str()) {
+    if !super::shares::shared_with(core, project)
+        .is_some_and(|org| super::shares::orgs_equal(core, &org, &asker.org))
+    {
         return Err("This project is no longer connected to your org".into());
     }
     if super::shares::paused(core, project) {

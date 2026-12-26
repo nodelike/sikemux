@@ -916,7 +916,7 @@ pub(crate) fn rekey(core: &Core, renamed: &[(String, String)]) {
                     held.store == Store::Project
                         && *old_key != new_key
                         && !active_keys.contains(old_key.as_str())
-                        && held.was.contains(folder)
+                        && (held.was.contains(folder) || held.was.contains(new_key))
                 })
                 .map(|(old_key, _)| (old_key.clone(), new_key.clone()))
                 .collect::<Vec<_>>()

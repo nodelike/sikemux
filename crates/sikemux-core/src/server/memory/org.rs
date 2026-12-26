@@ -378,6 +378,7 @@ async fn sync(core: &Arc<Core>) {
     };
     let Some(Sharing {
         shared,
+        promotions,
         admin_review,
         shut,
         aside,
@@ -395,6 +396,7 @@ async fn sync(core: &Arc<Core>) {
     {
         let memory = core.memory();
         let mut state = memory.state.locked();
+        let promoted = promote_legacy_org_stores(core, &mut state, &promotions);
         let open: Vec<Shared> = (active_admin_review.iter())
             .chain(wide.values())
             .cloned()
@@ -406,7 +408,7 @@ async fn sync(core: &Arc<Core>) {
         state.admin_review = admin_review.clone();
         state.shut = shut;
         state.wide = wide.clone();
-        if reshut || cleared {
+        if promoted || reshut || cleared {
             drop(state);
             tell_clients(core, false);
         }
@@ -462,10 +464,22 @@ async fn sync(core: &Arc<Core>) {
     super::waiting::withdraw_stale_calls(core, &managed_keys);
 }
 
+/// Legacy `org:<org>:<sha256(git_remote)>` store to merge into a promoted `orgproj:` store
+/// so teammates' org rules and knowledge are never dropped during legacy->unified promotion.
+#[derive(Clone)]
+pub(super) struct LegacyPromotion {
+    local_key: String,
+    legacy_org: String,
+    legacy_hash: String,
+    legacy_key: String,
+    target: Shared,
+}
+
 /// The projects open here that this account's person shares with one org, by their store's key.
 #[derive(Default)]
 struct Sharing {
     shared: HashMap<String, Vec<Shared>>,
+    promotions: Vec<LegacyPromotion>,
     /// Org-shared projects that teammates share and this owner/admin can review rules for,
     /// even when this host does not share them locally.
     admin_review: Vec<Shared>,
@@ -495,7 +509,9 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
     let orgs = core.servers().all_orgs();
     // Every active org gets a vault, so its own store syncs before any project is shared.
     for list in &registry.orgs {
-        let active = orgs.iter().any(|org| org.id == list.org && org.active);
+        let active = orgs
+            .iter()
+            .any(|org| crate::server::shares::orgs_equal(core, &org.id, &list.org) && org.active);
         if active && vault::manages_org(core, &list.org) {
             if let Err(error) = vault::make(core, &list.org).await {
                 eprintln!("sikemux core: an org's vault could not be made: {error}");
@@ -507,147 +523,93 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         HashMap::new(),
         HashSet::new(),
     );
+    let mut promotions: Vec<LegacyPromotion> = Vec::new();
     let mut shared_orgs = HashMap::new();
     let mut approves_cache: HashMap<String, bool> = HashMap::new();
     for known in core.workspaces().projects() {
         let folder = known.path.to_string_lossy().into_owned();
         let local_key = known.identity.clone().unwrap_or_else(|| folder.clone());
-        if let Some(link) = &known.org_project {
-            if !link.is_active() {
-                continue;
-            }
-            let Some(list) = registry.orgs.iter().find(|list| list.org == link.org_id) else {
-                continue;
-            };
-            shared_orgs
-                .entry(local_key.clone())
-                .or_insert_with(|| list.org.clone());
-            let (Some(me), Some(org)) = (
-                list.members.iter().find(|member| member.you),
-                orgs.iter().find(|org| org.id == list.org),
-            ) else {
-                continue;
-            };
-            if org.hidden {
-                aside.insert(list.org.clone());
-                continue;
-            }
-            match vault::holds_key(core, &list.org) {
-                Some(true) => {}
-                Some(false) => {
-                    shut.entry(local_key.clone())
-                        .or_insert_with(|| org.name.clone());
-                    continue;
-                }
-                None => {
-                    aside.insert(list.org.clone());
-                    continue;
-                }
-            }
-            let manages = vault::manages_org(core, &list.org);
-            let approves = match approves_cache.get(&list.org).copied() {
-                Some(value) => value,
-                None => {
-                    let value = crate::server::account::org_policy(core, &list.org)
-                        .await
-                        .admins_approve_rules;
-                    approves_cache.insert(list.org.clone(), value);
-                    value
-                }
-            };
-            let writes = org.active && !link.is_viewer() && (manages || !approves);
-            let identity =
-                sikemux_view::workspace::org_project_identity(&link.org_id, &link.org_project_id);
-            let project = crate::server::shares::key(&identity);
-            shared.insert(
-                local_key,
-                vec![Shared {
-                    org: list.org.clone(),
-                    name: org.name.clone(),
-                    project,
-                    member: me.id.clone(),
-                    active: org.active,
-                    writes,
-                    members: first_names(list),
-                    child_name: None,
-                    child_rel: None,
-                }],
-            );
+        let Some(link) = known.org_project.as_ref().filter(|l| l.is_active()) else {
+            continue;
+        };
+        let Some(list) = registry
+            .orgs
+            .iter()
+            .find(|list| crate::server::shares::orgs_equal(core, &list.org, &link.org_id))
+        else {
+            continue;
+        };
+        let canonical_org = crate::server::shares::canonical_org_id(core, &list.org);
+        shared_orgs
+            .entry(local_key.clone())
+            .or_insert_with(|| canonical_org.clone());
+        let (Some(me), Some(org)) = (
+            list.members.iter().find(|member| member.you),
+            orgs.iter()
+                .find(|org| crate::server::shares::orgs_equal(core, &org.id, &list.org)),
+        ) else {
+            continue;
+        };
+        if org.hidden {
+            aside.insert(canonical_org);
             continue;
         }
-        let targets = crate::server::shares::opted_in_identities(core, &known.path);
-        if targets.is_empty() {
-            continue;
-        }
-        let mut entries = Vec::new();
-        for target in targets {
-            let project = crate::server::shares::key(&target.identity);
-            let mut mine = (registry.orgs.iter())
-                .filter(|list| list.mine.iter().any(|share| share.project == project));
-            let (Some(list), None) = (mine.next(), mine.next()) else {
-                continue;
-            };
-            shared_orgs
-                .entry(local_key.clone())
-                .or_insert_with(|| list.org.clone());
-            let (Some(me), Some(org)) = (
-                list.members.iter().find(|member| member.you),
-                orgs.iter().find(|org| org.id == list.org),
-            ) else {
-                continue;
-            };
-            if org.hidden {
-                aside.insert(list.org.clone());
+        match vault::holds_key(core, &list.org) {
+            Some(true) => {}
+            Some(false) => {
+                shut.entry(local_key.clone())
+                    .or_insert_with(|| org.name.clone());
                 continue;
             }
-            match vault::holds_key(core, &list.org) {
-                Some(true) => {}
-                Some(false) => {
-                    shut.entry(local_key.clone())
-                        .or_insert_with(|| org.name.clone());
-                    continue;
-                }
-                None => {
-                    aside.insert(list.org.clone());
-                    continue;
+            None => {
+                aside.insert(canonical_org);
+                continue;
+            }
+        }
+        let manages = vault::manages_org(core, &list.org);
+        let approves = match approves_cache.get(&canonical_org).copied() {
+            Some(value) => value,
+            None => {
+                let value = crate::server::account::org_policy(core, &list.org)
+                    .await
+                    .admins_approve_rules;
+                approves_cache.insert(canonical_org.clone(), value);
+                value
+            }
+        };
+        let writes = org.active && !link.is_viewer() && (manages || !approves);
+        let project = crate::server::shares::org_project_key(&canonical_org, &link.org_project_id);
+        let unified = Shared {
+            org: canonical_org.clone(),
+            name: org.name.clone(),
+            project: project.clone(),
+            member: me.id.clone(),
+            active: org.active,
+            writes,
+            members: first_names(list),
+            child_name: None,
+            child_rel: None,
+        };
+        // Collect any legacy git-remote hash stores so promotion preserves teammates' rules/knowledge.
+        for git_id in crate::server::shares::project_git_identities(core, &known) {
+            let legacy_hash = crate::server::shares::key(&git_id);
+            if legacy_hash == project {
+                continue;
+            }
+            for legacy_org in [canonical_org.as_str(), link.org_id.as_str()] {
+                let legacy_key = format!("org:{legacy_org}:{legacy_hash}");
+                if !promotions.iter().any(|p| p.legacy_key == legacy_key) {
+                    promotions.push(LegacyPromotion {
+                        local_key: local_key.clone(),
+                        legacy_org: legacy_org.to_owned(),
+                        legacy_hash: legacy_hash.clone(),
+                        legacy_key,
+                        target: unified.clone(),
+                    });
                 }
             }
-            let manages = vault::manages_org(core, &list.org);
-            let approves = match approves_cache.get(&list.org).copied() {
-                Some(value) => value,
-                None => {
-                    let value = crate::server::account::org_policy(core, &list.org)
-                        .await
-                        .admins_approve_rules;
-                    approves_cache.insert(list.org.clone(), value);
-                    value
-                }
-            };
-            let writes = org.active && (manages || !approves);
-            let (child_name, child_rel) = match target.child {
-                Some(child) => (Some(child.name), Some(child.rel_path)),
-                None => (None, None),
-            };
-            entries.push(Shared {
-                org: list.org.clone(),
-                name: org.name.clone(),
-                project,
-                member: me.id.clone(),
-                active: org.active,
-                writes,
-                members: (list.members.iter())
-                    .map(|member| {
-                        let first = member.name.split_whitespace().next();
-                        (member.id.clone(), first.map(str::to_owned))
-                    })
-                    .collect(),
-                child_name,
-                child_rel,
-            });
         }
-        if !entries.is_empty() {
-            shared.insert(local_key, entries);
-        }
+        shared.insert(local_key, vec![unified]);
     }
     let local_shared_keys: HashSet<(String, String)> = shared
         .values()
@@ -662,14 +624,16 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
     for list in &registry.orgs {
         let (Some(me), Some(org)) = (
             list.members.iter().find(|member| member.you),
-            orgs.iter().find(|org| org.id == list.org),
+            orgs.iter()
+                .find(|org| crate::server::shares::orgs_equal(core, &org.id, &list.org)),
         ) else {
             continue;
         };
         if org.hidden || vault::holds_key(core, &list.org) != Some(true) {
             continue;
         }
-        let approves = match approves_cache.get(&list.org).copied() {
+        let canonical_org = crate::server::shares::canonical_org_id(core, &list.org);
+        let approves = match approves_cache.get(&canonical_org).copied() {
             Some(value) => value,
             None => {
                 (crate::server::account::org_policy(core, &list.org).await).admins_approve_rules
@@ -677,9 +641,15 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         };
         let manages = vault::manages_org(core, &list.org);
         let writes = org.active && (manages || !approves);
-        let shared = Shared::wide(&list.org, &org.name, &me.id, org.active, writes);
+        let shared_wide = Shared::wide(&canonical_org, &org.name, &me.id, org.active, writes);
         let members = first_names(list);
-        wide.insert(list.org.clone(), Shared { members, ..shared });
+        wide.insert(
+            canonical_org,
+            Shared {
+                members,
+                ..shared_wide
+            },
+        );
     }
     for list in &registry.orgs {
         if !vault::manages_org(core, &list.org) {
@@ -687,7 +657,8 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         }
         let (Some(me), Some(org)) = (
             list.members.iter().find(|member| member.you),
-            orgs.iter().find(|org| org.id == list.org),
+            orgs.iter()
+                .find(|org| crate::server::shares::orgs_equal(core, &org.id, &list.org)),
         ) else {
             continue;
         };
@@ -697,19 +668,24 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         if vault::holds_key(core, &list.org) != Some(true) {
             continue;
         }
+        let canonical_org = crate::server::shares::canonical_org_id(core, &list.org);
         let members = first_names(list);
         let mut seen_projects: HashSet<String> = HashSet::new();
-        for share in &list.shares {
-            if local_shared_keys.contains(&(list.org.clone(), share.project.clone())) {
+        for cproj in core.org_catalog_sync().cached_projects(&canonical_org) {
+            if cproj.status != sikemux_view::org_catalog::OrgProjectStatus::Active {
                 continue;
             }
-            if !seen_projects.insert(share.project.clone()) {
+            let project_key = crate::server::shares::org_project_key(&canonical_org, &cproj.id);
+            if local_shared_keys.contains(&(canonical_org.clone(), project_key.clone())) {
+                continue;
+            }
+            if !seen_projects.insert(project_key.clone()) {
                 continue;
             }
             admin_review.push(Shared {
-                org: list.org.clone(),
+                org: canonical_org.clone(),
                 name: org.name.clone(),
-                project: share.project.clone(),
+                project: project_key,
                 member: me.id.clone(),
                 active: org.active,
                 writes: true,
@@ -721,12 +697,134 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
     }
     Some(Sharing {
         shared,
+        promotions,
         admin_review,
         shut,
         aside,
         orgs: shared_orgs,
         wide,
     })
+}
+
+/// Migrates legacy `org:<org>:<sha256(git_remote)>` stores (both local cache and org vault docs)
+/// into the unified `org:<org>:<sha256("orgproj:<org>:<id>")>` store before `end()` runs,
+/// preserving EVERY teammate's rules, knowledge, and writer attribution.
+pub(super) fn promote_legacy_org_stores(
+    core: &Core,
+    state: &mut State,
+    promotions: &[LegacyPromotion],
+) -> bool {
+    let mut changed = false;
+    for promo in promotions {
+        let local_legacy = state.held.remove(&promo.legacy_key);
+        let vault_legacy = vault::read(
+            core,
+            &promo.legacy_org,
+            &vault::project_entry_id(PROJECT_MEMORY, &promo.legacy_hash),
+        )
+        .and_then(|read| read.entry)
+        .and_then(|entry| serde_json::from_value::<Body>(entry.body).ok());
+
+        let has_local = local_legacy
+            .as_ref()
+            .is_some_and(|h| !h.rules.is_empty() || !h.knowledge.is_empty());
+        let has_vault = vault_legacy
+            .as_ref()
+            .is_some_and(|b| !b.rules.is_empty() || !b.knowledge.is_empty());
+        if !has_local && !has_vault {
+            if local_legacy.is_some() {
+                core.memory().forget(&promo.legacy_key);
+                super::mirror::wipe_scope_for_store(
+                    core,
+                    &promo.legacy_key,
+                    Some(&promo.legacy_org),
+                );
+                changed = true;
+            }
+            continue;
+        }
+
+        let target_key = promo.target.key();
+        let Ok(target_held) = holding(state, &target_key, Store::Org) else {
+            continue;
+        };
+        if target_held.kept_for.is_none() {
+            target_held.kept_for = Some(KeptFor {
+                local: promo.local_key.clone(),
+                member: promo.target.member.clone(),
+            });
+        }
+        let mut used_ids: HashSet<u64> = target_held
+            .rules
+            .iter()
+            .map(|r| r.id)
+            .chain(target_held.knowledge.iter().map(|k| k.id))
+            .collect();
+        let mut next_id = target_held.next.max(1);
+        let mut alloc_id = |preferred: u64| {
+            let id = if preferred > 0 && used_ids.insert(preferred) {
+                preferred
+            } else {
+                while !used_ids.insert(next_id) {
+                    next_id += 1;
+                }
+                let picked = next_id;
+                next_id += 1;
+                picked
+            };
+            next_id = next_id.max(id + 1);
+            id
+        };
+
+        let mut merge_entries =
+            |rules: Vec<MemoryRule>, knowledge: Vec<Knowledge>, writers: BTreeMap<u64, String>| {
+                for mut rule in rules {
+                    if target_held
+                        .rules
+                        .iter()
+                        .any(|kept| kept.text.eq_ignore_ascii_case(&rule.text))
+                    {
+                        continue;
+                    }
+                    let old_id = rule.id;
+                    let id = alloc_id(old_id);
+                    rule.id = id;
+                    if let Some(writer) = writers.get(&old_id) {
+                        target_held.writers.insert(id, writer.clone());
+                    }
+                    target_held.rules.push(rule);
+                }
+                for mut known in knowledge {
+                    if target_held
+                        .knowledge
+                        .iter()
+                        .any(|kept| kept.text.eq_ignore_ascii_case(&known.text))
+                    {
+                        continue;
+                    }
+                    let old_id = known.id;
+                    let id = alloc_id(old_id);
+                    known.id = id;
+                    if let Some(writer) = writers.get(&old_id) {
+                        target_held.writers.insert(id, writer.clone());
+                    }
+                    target_held.knowledge.push(known);
+                }
+            };
+
+        if let Some(body) = vault_legacy {
+            merge_entries(body.rules, body.knowledge, body.writers);
+        }
+        if let Some(held) = local_legacy {
+            merge_entries(held.rules, held.knowledge, held.writers);
+        }
+        target_held.next = target_held.next.max(next_id);
+        core.memory().save(state, &target_key);
+        core.memory().forget(&promo.legacy_key);
+        super::mirror::wipe_scope_for_store(core, &promo.legacy_key, Some(&promo.legacy_org));
+        changed = true;
+    }
+    changed
 }
 
 /// The org's members by membership, each with their first name when the org's list has one.
@@ -823,24 +921,63 @@ fn forget_org(core: &Core, state: &mut State, key: &str, kept_for: Option<KeptFo
 /// Immediately purges any locally cached org-vault plaintext for a revoked/archived org project
 /// without copying org entries into the local project store.
 pub(crate) fn purge_cached_plaintext(core: &Core, org_id: &str, org_project_id: &str) {
-    let identity = sikemux_view::workspace::org_project_identity(org_id, org_project_id);
-    let project_hash = crate::server::shares::key(&identity);
-    let store_key = format!("org:{org_id}:{project_hash}");
+    let canonical = crate::server::shares::canonical_org_id(core, org_id);
+    let mut hashes = vec![crate::server::shares::org_project_key(
+        &canonical,
+        org_project_id,
+    )];
+    if canonical != org_id {
+        hashes.push(crate::server::shares::org_project_key(
+            org_id,
+            org_project_id,
+        ));
+    }
+    let mut keys_to_purge: Vec<String> = Vec::new();
     let changed = {
         let memory = core.memory();
         let mut state = memory.state.locked();
-        let removed_held = state.held.remove(&store_key).is_some();
+        for key in state.held.keys() {
+            if let Some(rest) = key.strip_prefix("org:") {
+                if let Some((stored_org, stored_hash)) = rest.rsplit_once(':') {
+                    if crate::server::shares::orgs_equal(core, stored_org, org_id)
+                        && hashes.iter().any(|h| h == stored_hash)
+                    {
+                        keys_to_purge.push(key.clone());
+                    }
+                }
+            }
+        }
+        for org_variant in [canonical.as_str(), org_id] {
+            for hash in &hashes {
+                let candidate = format!("org:{org_variant}:{hash}");
+                if !keys_to_purge.contains(&candidate) {
+                    keys_to_purge.push(candidate);
+                }
+            }
+        }
+        let mut removed_held = false;
+        for key in &keys_to_purge {
+            removed_held |= state.held.remove(key).is_some();
+        }
         let mut removed_shared = false;
         state.shared.retain(|_, entries| {
             let before = entries.len();
-            entries.retain(|entry| entry.key() != store_key);
+            entries.retain(|entry| {
+                !(crate::server::shares::orgs_equal(core, &entry.org, org_id)
+                    && hashes.iter().any(|h| h == &entry.project))
+            });
             removed_shared |= entries.len() != before;
             !entries.is_empty()
         });
         removed_held || removed_shared
     };
-    core.memory().forget(&store_key);
-    super::mirror::wipe_scope_for_store(core, &store_key, Some(org_id));
+    for key in &keys_to_purge {
+        core.memory().forget(key);
+        super::mirror::wipe_scope_for_store(core, key, Some(&canonical));
+        if canonical != org_id {
+            super::mirror::wipe_scope_for_store(core, key, Some(org_id));
+        }
+    }
     if changed {
         tell_clients(core, false);
     }
@@ -1347,4 +1484,156 @@ pub(super) fn refused(
             shared.name
         )
     })
+}
+
+#[cfg(test)]
+mod wave_a3_tests {
+    use super::*;
+    use crate::server::ServerCore;
+    use sikemux_view::memory::Learned;
+
+    fn test_learned() -> Learned {
+        Learned {
+            agent: None,
+            name: None,
+            feed: None,
+            turn: None,
+            at: 1_000,
+            with: None,
+            person: None,
+        }
+    }
+
+    fn test_rule(id: u64, text: &str) -> MemoryRule {
+        MemoryRule {
+            id,
+            text: text.into(),
+            sensitive: false,
+            learned: test_learned(),
+            was: None,
+            moved: None,
+            pinned: false,
+            supersedes: None,
+            superseded_by: None,
+            sync_id: None,
+            updated_at: None,
+            anchored_paths: Vec::new(),
+            anchored_sha: None,
+            stale: None,
+        }
+    }
+
+    fn test_knowledge(id: u64, text: &str) -> Knowledge {
+        Knowledge {
+            id,
+            text: text.into(),
+            about: Vec::new(),
+            sensitive: false,
+            check: None,
+            learned: test_learned(),
+            was: None,
+            checked: None,
+            stale: None,
+            moved: None,
+            pinned: false,
+            supersedes: None,
+            superseded_by: None,
+            sync_id: None,
+            updated_at: None,
+            anchored_paths: Vec::new(),
+            anchored_sha: None,
+        }
+    }
+
+    #[test]
+    fn promote_legacy_org_stores_preserves_teammates_rules_knowledge_and_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+
+        let org_id = "org-acme";
+        let op_id = "op-studio";
+        let legacy_hash = crate::server::shares::key("github.com/acme/studio");
+        let unified_hash = crate::server::shares::org_project_key(org_id, op_id);
+        let legacy_key = format!("org:{org_id}:{legacy_hash}");
+        let target_key = format!("org:{org_id}:{unified_hash}");
+
+        // Seed legacy org store with BOTH local user's rule AND a teammate's rule + knowledge.
+        {
+            let memory = core.memory();
+            let mut state = memory.state.locked();
+            let mut held = Held::new(&legacy_key, Store::Org);
+            held.next = 4;
+            held.rules
+                .push(test_rule(1, "My rule: run pnpm check before PR"));
+            held.rules
+                .push(test_rule(2, "Teammate rule: never force-push main"));
+            held.knowledge.push(test_knowledge(
+                3,
+                "Teammate knowledge: staging runs on eu-central-1",
+            ));
+            held.writers.insert(1, "member-me".into());
+            held.writers.insert(2, "member-teammate".into());
+            held.writers.insert(3, "member-teammate".into());
+            state.held.insert(legacy_key.clone(), held);
+            memory.save(&mut state, &legacy_key);
+        }
+
+        let target = Shared {
+            org: org_id.into(),
+            name: "Acme".into(),
+            project: unified_hash.clone(),
+            member: "member-me".into(),
+            writes: true,
+            active: true,
+            members: BTreeMap::from([
+                ("member-me".into(), Some("Kishore".into())),
+                ("member-teammate".into(), Some("Alex".into())),
+            ]),
+            child_name: None,
+            child_rel: None,
+        };
+        let promos = vec![LegacyPromotion {
+            local_key: "/code/studio".into(),
+            legacy_key: legacy_key.clone(),
+            legacy_org: org_id.into(),
+            legacy_hash,
+            target,
+        }];
+
+        let changed = {
+            let mut state = core.memory().state.locked();
+            promote_legacy_org_stores(&core, &mut state, &promos)
+        };
+        assert!(changed);
+
+        // Legacy key is gone; unified key preserves BOTH members' rules, knowledge, and writers.
+        let state = core.memory().state.locked();
+        assert!(!state.held.contains_key(&legacy_key));
+        let promoted = state
+            .held
+            .get(&target_key)
+            .expect("unified org store created");
+        assert_eq!(promoted.rules.len(), 2);
+        assert_eq!(promoted.knowledge.len(), 1);
+        let teammate_rule = promoted
+            .rules
+            .iter()
+            .find(|r| r.text.contains("Teammate rule"))
+            .expect("teammate rule preserved");
+        assert_eq!(
+            promoted.writers.get(&teammate_rule.id).map(String::as_str),
+            Some("member-teammate")
+        );
+        let teammate_known = promoted
+            .knowledge
+            .iter()
+            .find(|k| k.text.contains("eu-central-1"))
+            .expect("teammate knowledge preserved");
+        assert_eq!(
+            promoted.writers.get(&teammate_known.id).map(String::as_str),
+            Some("member-teammate")
+        );
+    }
 }

@@ -1,10 +1,35 @@
 use super::*;
 use crate::accounts::protocol::{OrgShareList, ShareMember, SharedProject};
 use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+use crate::server::workspace_state::WorkspaceParts;
 use crate::server::ServerCore;
-use sikemux_git::remote::ProjectIdentities;
 use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
 use sikemux_view::task_list::TaskSection;
+
+fn test_repo(
+    id: &str,
+    name: &str,
+    path: std::path::PathBuf,
+    primary: bool,
+    identity: &str,
+) -> sikemux_view::workspace::AttachedRepo {
+    sikemux_view::workspace::AttachedRepo {
+        id: id.into(),
+        name: name.into(),
+        path: Some(path),
+        primary,
+        identity: Some(identity.into()),
+        git: None,
+        code_host: None,
+        org_repo_id: None,
+        remote_url: None,
+        repo_slug: None,
+        provider: None,
+        default_branch: None,
+        suggested_local_path: None,
+        existing_project: None,
+    }
+}
 
 async fn setup_polyrepo_with_alex() -> (Arc<Core>, tempfile::TempDir, String, String, String) {
     let dir = tempfile::tempdir().unwrap();
@@ -44,31 +69,51 @@ async fn setup_polyrepo_with_alex() -> (Arc<Core>, tempfile::TempDir, String, St
             .await
             .unwrap();
     let folder = project.path.to_string_lossy().into_owned();
-    let web_identity = "bitbucket.org/acme/acme-web".to_owned();
-    let ai_identity = "bitbucket.org/acme/ai-service".to_owned();
-    let web_key = shares::key(&web_identity);
-    let ai_key = shares::key(&ai_identity);
+    let op_id = "op-acme".to_owned();
+    let project_key = shares::org_project_key(&org_id, &op_id);
 
-    shares::set_identities(
-        &core,
-        &[(
-            project.path.clone(),
-            Some(ProjectIdentities::Children(vec![
-                ChildRepo {
-                    name: "ai-service".into(),
-                    rel_path: "ai-service".into(),
-                    identity: ai_identity,
-                },
-                ChildRepo {
-                    name: "acme-web".into(),
-                    rel_path: "acme-web".into(),
-                    identity: web_identity,
-                },
-            ])),
-        )],
-    );
-    board::person_share(&core, folder.clone(), Some(org_id.clone()))
-        .await
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            if let Some(p) = projects.iter_mut().find(|p| p.id == project.id) {
+                p.identity = Some(sikemux_view::workspace::org_project_identity(
+                    &org_id, &op_id,
+                ));
+                p.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
+                    org_id: org_id.clone(),
+                    org_project_id: op_id.clone(),
+                    slug: "acme".into(),
+                    role: sikemux_calls::org_catalog::ProjectRole::Contributor,
+                    can_write: true,
+                    can_manage: false,
+                    can_approve_production: false,
+                    git_permission: sikemux_calls::org_catalog::GitPermission::Write,
+                    org_sync_state: sikemux_view::org_catalog::OrgSyncState::Active,
+                    execution_policy: None,
+                    access_source: Some(sikemux_calls::org_catalog::ProjectAccessSource::Direct),
+                    via_break_glass: false,
+                    vault_epoch: Some(1),
+                    last_synced_at: Some(1),
+                    paused: false,
+                });
+                p.repos = vec![
+                    test_repo(
+                        "r-ai",
+                        "ai-service",
+                        child_ai.clone(),
+                        false,
+                        "bitbucket.org/acme/ai-service",
+                    ),
+                    test_repo(
+                        "r-web",
+                        "acme-web",
+                        child_web.clone(),
+                        true,
+                        "bitbucket.org/acme/acme-web",
+                    ),
+                ];
+            }
+            Ok(())
+        })
         .unwrap();
 
     core.peer().set_registry_for_test(ShareRegistry {
@@ -90,25 +135,18 @@ async fn setup_polyrepo_with_alex() -> (Arc<Core>, tempfile::TempDir, String, St
                     online: None,
                 },
             ],
-            shares: vec![
-                SharedProject {
-                    project: web_key.clone(),
-                    member: "member-alex".into(),
-                    host: "a9d7cda84ff7710e77b54e15cc286eb171b38a55a57850be2827fb690a89755f".into(),
-                },
-                SharedProject {
-                    project: ai_key,
-                    member: "member-alex".into(),
-                    host: "a9d7cda84ff7710e77b54e15cc286eb171b38a55a57850be2827fb690a89755f".into(),
-                },
-            ],
+            shares: vec![SharedProject {
+                project: project_key.clone(),
+                member: "member-alex".into(),
+                host: "a9d7cda84ff7710e77b54e15cc286eb171b38a55a57850be2827fb690a89755f".into(),
+            }],
             mine: vec![],
             allowed_repos: None,
             pending_repo_requests: None,
         }],
     });
 
-    (core, dir, folder, org_id, web_key)
+    (core, dir, folder, org_id, project_key)
 }
 
 fn req(project: &str, method: &str, params: Value) -> HarnessRequest {
@@ -643,38 +681,60 @@ async fn setup_fernhill_polyrepo_with_vikas(
             .await
             .unwrap();
     let folder = project.path.to_string_lossy().into_owned();
-    let sales_id = "bitbucket.org/fernhill/sales-academy-web".to_owned();
-    let ai_id = "bitbucket.org/fernhill/ai-service".to_owned();
-    let miq_id = "bitbucket.org/fernhill/marketingiq-web".to_owned();
-    let sales_key = shares::key(&sales_id);
-    let ai_key = shares::key(&ai_id);
-    let miq_key = shares::key(&miq_id);
+    let op_id = format!("op-{parent_name}");
+    let proj_key = shares::org_project_key(&org_id, &op_id);
+    let sales_key = shares::org_project_key(&org_id, "op-sales");
+    let ai_key = shares::org_project_key(&org_id, "op-ai");
 
-    shares::set_identities(
-        &core,
-        &[(
-            project.path.clone(),
-            Some(ProjectIdentities::Children(vec![
-                ChildRepo {
-                    name: "sales-academy-web".into(),
-                    rel_path: "sales-academy-web".into(),
-                    identity: sales_id,
-                },
-                ChildRepo {
-                    name: "ai-service".into(),
-                    rel_path: "ai-service".into(),
-                    identity: ai_id,
-                },
-                ChildRepo {
-                    name: "marketingiq-web".into(),
-                    rel_path: "marketingiq-web".into(),
-                    identity: miq_id,
-                },
-            ])),
-        )],
-    );
-    board::person_share(&core, folder.clone(), Some(org_id.clone()))
-        .await
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            if let Some(p) = projects.iter_mut().find(|p| p.id == project.id) {
+                p.identity = Some(sikemux_view::workspace::org_project_identity(
+                    &org_id, &op_id,
+                ));
+                p.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
+                    org_id: org_id.clone(),
+                    org_project_id: op_id.clone(),
+                    slug: parent_name.into(),
+                    role: sikemux_calls::org_catalog::ProjectRole::Contributor,
+                    can_write: true,
+                    can_manage: false,
+                    can_approve_production: false,
+                    git_permission: sikemux_calls::org_catalog::GitPermission::Write,
+                    org_sync_state: sikemux_view::org_catalog::OrgSyncState::Active,
+                    execution_policy: None,
+                    access_source: Some(sikemux_calls::org_catalog::ProjectAccessSource::Direct),
+                    via_break_glass: false,
+                    vault_epoch: Some(1),
+                    last_synced_at: Some(1),
+                    paused: false,
+                });
+                p.repos = vec![
+                    test_repo(
+                        "r-sales",
+                        "sales-academy-web",
+                        sales_dir.clone(),
+                        false,
+                        "bitbucket.org/fernhill/sales-academy-web",
+                    ),
+                    test_repo(
+                        "r-ai",
+                        "ai-service",
+                        ai_dir.clone(),
+                        false,
+                        "bitbucket.org/fernhill/ai-service",
+                    ),
+                    test_repo(
+                        "r-miq",
+                        "marketingiq-web",
+                        miq_dir.clone(),
+                        true,
+                        "bitbucket.org/fernhill/marketingiq-web",
+                    ),
+                ];
+            }
+            Ok(())
+        })
         .unwrap();
 
     let host = "b9d7cda84ff7710e77b54e15cc286eb171b38a55a57850be2827fb690a89755f".to_owned();
@@ -699,17 +759,17 @@ async fn setup_fernhill_polyrepo_with_vikas(
             ],
             shares: vec![
                 SharedProject {
+                    project: proj_key.clone(),
+                    member: "member-vikas".into(),
+                    host: host.clone(),
+                },
+                SharedProject {
                     project: sales_key.clone(),
                     member: "member-vikas".into(),
                     host: host.clone(),
                 },
                 SharedProject {
                     project: ai_key.clone(),
-                    member: "member-vikas".into(),
-                    host: host.clone(),
-                },
-                SharedProject {
-                    project: miq_key.clone(),
                     member: "member-vikas".into(),
                     host: host.clone(),
                 },
@@ -721,7 +781,7 @@ async fn setup_fernhill_polyrepo_with_vikas(
     });
 
     (
-        core, dir, folder, project.id, org_id, sales_key, ai_key, miq_key,
+        core, dir, folder, project.id, org_id, sales_key, ai_key, proj_key,
     )
 }
 
@@ -760,12 +820,11 @@ async fn bare_teammate_ask_prefers_matching_workspace_project_over_earlier_unrel
     let (core, _dir, folder, _pid, org_id, sales_key, ai_key, miq_key) =
         setup_fernhill_polyrepo_with_vikas("marketingiq").await;
 
-    // Even before any cached board arrives, bare "Vikas" from workspace "marketingiq"
-    // must pick "marketingiq-web", not the lexicographically smallest SHA-256 key.
+    // Even before any cached board arrives, bare "Vikas" from this org project resolves
+    // directly to this project's canonical org_project_key.
     match resolve_teammate(&core, &folder, "Vikas") {
         TeammateLookup::Board(target) => {
             assert_eq!(target.project_key, miq_key);
-            assert_eq!(target.repo.as_deref(), Some("marketingiq-web"));
         }
         _ => panic!("expected board target before copies arrive"),
     }
@@ -777,8 +836,8 @@ async fn bare_teammate_ask_prefers_matching_workspace_project_over_earlier_unrel
         you: false,
     };
     let now = epoch_ms();
-    // Insert unrelated sales-academy-web FIRST with a newer timestamp so insertion order
-    // and recency alone would pick it if workspace relevance were ignored.
+    // Insert unrelated sales-academy-web FIRST with a newer timestamp; unified org_project_key
+    // isolation guarantees bare "Vikas" never routes to an unrelated org project.
     core.peer().keep_board_for_test(
         None,
         org_id.clone(),
@@ -851,59 +910,11 @@ async fn bare_teammate_ask_prefers_matching_workspace_project_over_earlier_unrel
         }
         _ => panic!("expected marketingiq-web board target for bare Vikas"),
     }
-
-    // In a generic parent workspace whose name matches no child repo, prefer an active
-    // project with @Chief over an earlier idle copy.
-    let (core2, _dir2, folder2, _pid2, org2, sales2, ai2, _miq2) =
-        setup_fernhill_polyrepo_with_vikas("fernhill-all").await;
-    let vikas2 = Teammate {
-        member: "member-vikas".into(),
-        name: "Vikas".into(),
-        picture: None,
-        you: false,
-    };
-    core2.peer().keep_board_for_test(
-        None,
-        org2.clone(),
-        vikas2.clone(),
-        sales2.clone(),
-        now + 5_000,
-        SharedBoard::default(),
-    );
-    core2.peer().keep_board_for_test(
-        None,
-        org2.clone(),
-        vikas2,
-        ai2.clone(),
-        now,
-        SharedBoard {
-            tasks: vec![],
-            decisions: vec![],
-            active: vec![SharedAgentIntent {
-                agent: "Chief".into(),
-                title: Some("AI service work".into()),
-                intent: Some("AI service work".into()),
-                paths: vec![],
-                repo: Some("ai-service".into()),
-            }],
-            batons: vec![],
-        },
-    );
-    attach_mock_session(&core2, &org2, host, &sales2, "member-vikas", true, |_| {});
-    attach_mock_session(&core2, &org2, host, &ai2, "member-vikas", true, |_| {});
-
-    match resolve_teammate(&core2, &folder2, "Vikas") {
-        TeammateLookup::Board(target) => {
-            assert_eq!(target.project_key, ai2);
-            assert_eq!(target.repo.as_deref(), Some("ai-service"));
-        }
-        _ => panic!("expected active ai-service board target over idle sales-academy-web"),
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn focused_teammate_ask_keeps_target_and_board_aligned_without_cross_project_fallback() {
-    let (core, _dir, folder, _pid, org_id, sales_key, ai_key, miq_key) =
+    let (core, _dir, folder, _pid, org_id, sales_key, _ai_key, miq_key) =
         setup_fernhill_polyrepo_with_vikas("marketingiq").await;
 
     let vikas = Teammate {
@@ -924,8 +935,8 @@ async fn focused_teammate_ask_keeps_target_and_board_aligned_without_cross_proje
     core.peer().keep_board_for_test(
         None,
         org_id.clone(),
-        vikas.clone(),
-        ai_key.clone(),
+        vikas,
+        miq_key.clone(),
         now,
         SharedBoard {
             tasks: vec![],
@@ -940,17 +951,9 @@ async fn focused_teammate_ask_keeps_target_and_board_aligned_without_cross_proje
             batons: vec![],
         },
     );
-    core.peer().keep_board_for_test(
-        None,
-        org_id.clone(),
-        vikas,
-        miq_key.clone(),
-        now,
-        SharedBoard::default(),
-    );
 
-    // Part A: @Shizuru is on ai-service, which is disconnected, while sales-academy-web is
-    // connected. ask_board must NOT silently reroute to sales-academy-web.
+    // Part A: This org project is disconnected, while an unrelated project (sales_key) is
+    // connected. ask_board must NOT silently reroute to sales_key.
     let host = "b9d7cda84ff7710e77b54e15cc286eb171b38a55a57850be2827fb690a89755f";
     attach_mock_session(
         &core,
@@ -1080,7 +1083,7 @@ async fn teammate_task_holder_stays_consistent_between_agent_list_and_agent_read
     use crate::server::board_state::BoardParts;
     use crate::server::workspace_state::WorkspaceParts;
 
-    let (core, _dir, folder, project_id, org_id, sales_key, _ai_key, _miq_key) =
+    let (core, _dir, folder, project_id, org_id, _sales_key, _ai_key, proj_key) =
         setup_fernhill_polyrepo_with_vikas("marketingiq").await;
 
     let shizuru_id = "agent-shizuru";
@@ -1163,7 +1166,7 @@ async fn teammate_task_holder_stays_consistent_between_agent_list_and_agent_read
     // While @Shizuru is OPEN: SharedBoard (agent_list) and told_to_teammate (agent_read)
     // must BOTH report @Shizuru as holding both tasks.
     let shared_open =
-        serve::shared_board_for_test(&core, &org_id, "member-kishore", &sales_key).unwrap();
+        serve::shared_board_for_test(&core, &org_id, "member-kishore", &proj_key).unwrap();
     for task_id in [asked_task_id, regular_task_id] {
         let row = shared_open
             .tasks
@@ -1203,7 +1206,7 @@ async fn teammate_task_holder_stays_consistent_between_agent_list_and_agent_read
         )
     };
     let shared_closed =
-        serve::shared_board_for_test(&core, &org_id, "member-kishore", &sales_key).unwrap();
+        serve::shared_board_for_test(&core, &org_id, "member-kishore", &proj_key).unwrap();
     core.peer().keep_board_for_test(
         None,
         org_id.clone(),
@@ -1213,7 +1216,7 @@ async fn teammate_task_holder_stays_consistent_between_agent_list_and_agent_read
             picture: None,
             you: false,
         },
-        sales_key,
+        proj_key,
         epoch_ms(),
         shared_closed.clone(),
     );
@@ -1263,7 +1266,7 @@ async fn teammate_task_holder_stays_consistent_between_agent_list_and_agent_read
 
 #[tokio::test]
 async fn shared_board_carries_safe_task_details_and_scrubs_secrets() {
-    let (core, _dir, folder, _project_id, org_id, sales_key, _ai_key, _miq_key) =
+    let (core, _dir, folder, _project_id, org_id, _sales_key, _ai_key, proj_key) =
         setup_fernhill_polyrepo_with_vikas("marketingiq").await;
 
     let (safe_id, _) = board::add_card(
@@ -1318,8 +1321,7 @@ async fn shared_board_carries_safe_task_details_and_scrubs_secrets() {
         },
     );
 
-    let shared =
-        serve::shared_board_for_test(&core, &org_id, "member-kishore", &sales_key).unwrap();
+    let shared = serve::shared_board_for_test(&core, &org_id, "member-kishore", &proj_key).unwrap();
     let safe_row = shared
         .tasks
         .iter()

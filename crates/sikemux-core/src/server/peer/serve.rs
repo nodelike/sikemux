@@ -550,22 +550,26 @@ pub(crate) fn shared_folder(
     org: &str,
     project: &str,
 ) -> Option<(String, Option<ChildRepo>)> {
-    let mut child_match = None;
     for known in core.workspaces().projects() {
         if core.hosts().copies.home_of(core, &known).is_some() {
             continue;
         }
         let folder = known.path.to_string_lossy().into_owned();
-        if shares::shared_with(core, &folder).as_deref() != Some(org) {
+        let org_matches = known
+            .org_project
+            .as_ref()
+            .filter(|link| link.is_active() && !link.paused)
+            .is_some_and(|link| shares::orgs_equal(core, &link.org_id, org))
+            || shares::space_home_org(core, &folder)
+                .is_some_and(|space_org| shares::orgs_equal(core, &space_org, org));
+        if !org_matches {
             continue;
         }
-        match shares::match_share_key(core, &known.path, project) {
-            Some(target) if target.child.is_none() => return Some((folder, None)),
-            Some(target) if child_match.is_none() => child_match = Some((folder, target.child)),
-            _ => {}
+        if shares::match_share_key(core, &known.path, project).is_some() {
+            return Some((folder, None));
         }
     }
-    child_match
+    None
 }
 
 fn crossing(core: &Core, mut row: TaskRow) -> Option<TaskRow> {

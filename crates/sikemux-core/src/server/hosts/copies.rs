@@ -476,7 +476,6 @@ fn held_here(core: &Core) -> Vec<Held> {
 /// Tells each linked host in reach this host's projects, when they changed since it was last
 /// told.
 pub(crate) fn share(core: &Arc<Core>) {
-    crate::server::shares::takeover_moved(core);
     let reached: Vec<String> = core
         .hosts()
         .state
@@ -554,7 +553,6 @@ pub(super) fn heard(core: &Core, host: &str, mut params: HeldParams) -> Answer {
     if changed {
         super::rehome::follow(core, host);
         stand_down(core);
-        crate::server::shares::takeover_moved(core);
         core.changed(What::View);
     }
     if let Some(core) = core.arc() {

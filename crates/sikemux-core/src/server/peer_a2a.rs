@@ -158,6 +158,55 @@ impl PeerA2A {
         self.file.flush();
     }
 
+    pub(crate) fn purge_org_project(
+        &self,
+        core: &Core,
+        org_id: &str,
+        org_project_id: &str,
+        project_keys: &[String],
+        project_folder: &str,
+    ) -> bool {
+        let norm_folder = normalize_folder_key(project_folder);
+        let mut stored = self.stored.locked();
+        let before_bindings = stored.project_bindings.len();
+        stored.project_bindings.retain(|k, folder| {
+            let folder_match =
+                !norm_folder.is_empty() && normalize_folder_key(folder) == norm_folder;
+            let key_match = k.split_once('|').is_some_and(|(scope, uid)| {
+                shares::orgs_equal(core, scope, org_id)
+                    && (uid == org_project_id || project_keys.iter().any(|pk| pk == uid))
+            });
+            !(folder_match || key_match)
+        });
+        let before_threads = stored.threads.len();
+        stored.threads.retain(|_, thread| {
+            let org_match = shares::orgs_equal(core, &thread.org_id, org_id)
+                || shares::orgs_equal(core, &thread.scope_id, org_id);
+            let proj_match = (!norm_folder.is_empty()
+                && normalize_folder_key(&thread.bound_folder) == norm_folder)
+                || thread.project_scope == org_project_id
+                || project_keys.iter().any(|pk| pk == &thread.project_scope);
+            !(org_match && proj_match)
+        });
+        let before_pull = stored.pull_queue.len();
+        stored.pull_queue.retain(|msg| {
+            let org_match = shares::orgs_equal(core, &msg.org_id, org_id)
+                || shares::orgs_equal(core, &msg.scope_id, org_id);
+            let proj_match = (!norm_folder.is_empty()
+                && normalize_folder_key(&msg.bound_folder) == norm_folder)
+                || msg.project_scope == org_project_id
+                || project_keys.iter().any(|pk| pk == &msg.project_scope);
+            !(org_match && proj_match)
+        });
+        let changed = stored.project_bindings.len() != before_bindings
+            || stored.threads.len() != before_threads
+            || stored.pull_queue.len() != before_pull;
+        if changed {
+            self.file.save_soon(&*stored);
+        }
+        changed
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn bind_project_uid(&self, scope_id: &str, project_uid: &str, local_folder: &str) {
         let mut stored = self.stored.locked();
