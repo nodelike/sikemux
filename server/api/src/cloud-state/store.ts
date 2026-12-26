@@ -14,6 +14,8 @@ import type {
   ScopeEpochWrap,
   ScopeEpochWrapInput,
   ScopeEpochWrapsPut,
+  ScopeMember,
+  ScopeMemberList,
   ScopeMemberRevoke,
   ScopeMemberRevokeResult,
   UserIdentityKey,
@@ -21,13 +23,14 @@ import type {
 } from "@sikemux/protocol";
 
 import type { Tables } from "../db.ts";
+import type { CloudStateScopeAction, ServerExtension } from "../extension.ts";
 import { ApiFailure } from "../http.ts";
 
 export const SCOPE_ID_RE =
   /^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$/;
 export const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const GENESIS_HASH = "0".repeat(64);
+export const GENESIS_HASH = "0".repeat(64);
 const KT_PAGE_LIMIT = 200;
 
 type Db = Kysely<Tables> | Transaction<Tables>;
@@ -174,7 +177,7 @@ export function computeKeyTransparencyHash(input: {
   return createHash("sha256").update(payload).digest("hex");
 }
 
-async function appendTransparencyEntry(
+export async function appendTransparencyEntry(
   tx: Transaction<Tables>,
   input: {
     scopeId: string | null;
@@ -599,6 +602,73 @@ export async function requireActiveScopeMember(
   return { role: member.role };
 }
 
+export async function authorizeScopeAccess(
+  db: Db,
+  scopeId: string,
+  userId: string,
+  action: CloudStateScopeAction,
+  extension?: ServerExtension,
+  wrapMemberUserIds?: readonly string[],
+): Promise<{
+  role: "owner" | "member";
+  viaExtension: boolean;
+  eligibleUserIds?: ReadonlySet<string>;
+}> {
+  assertScopeId(scopeId);
+  assertPersonalScopeOwnership(scopeId, userId);
+
+  if (extension?.cloudStateScope?.authorize) {
+    const decision = await extension.cloudStateScope.authorize(db, {
+      scopeId,
+      userId,
+      action,
+      ...(wrapMemberUserIds !== undefined ? { wrapMemberUserIds } : {}),
+    });
+    if (decision !== null) {
+      if (!decision.allowed) {
+        throw new ApiFailure(
+          403,
+          "forbidden",
+          decision.reason ??
+            "You do not have access to this cloud state scope.",
+        );
+      }
+      const eligible = decision.eligibleUserIds
+        ? new Set(decision.eligibleUserIds)
+        : undefined;
+      if (wrapMemberUserIds && eligible) {
+        for (const memberId of wrapMemberUserIds) {
+          if (!eligible.has(memberId)) {
+            throw new ApiFailure(
+              403,
+              "forbidden",
+              `Member ${memberId} is not authorized to receive keys for this scope.`,
+            );
+          }
+        }
+      }
+      return {
+        role: decision.role,
+        viaExtension: true,
+        ...(eligible !== undefined ? { eligibleUserIds: eligible } : {}),
+      };
+    }
+  }
+
+  if (action === "bootstrap") {
+    return { role: "owner", viaExtension: false };
+  }
+  const membership = await requireActiveScopeMember(db, scopeId, userId);
+  if (action === "manage" && membership.role !== "owner") {
+    throw new ApiFailure(
+      403,
+      "forbidden",
+      "Only the scope owner may manage this scope.",
+    );
+  }
+  return { role: membership.role, viaExtension: false };
+}
+
 function validateUniqueWrapMembers(wraps: ScopeEpochWrapInput[]): void {
   const seen = new Set<string>();
   for (const wrap of wraps) {
@@ -705,6 +775,7 @@ export async function createScopeEpoch(
   callerUserId: string,
   actor: string,
   body: ScopeEpochCreate,
+  extension?: ServerExtension,
 ): Promise<ScopeEpoch> {
   assertScopeId(scopeId);
   assertPersonalScopeOwnership(scopeId, callerUserId);
@@ -736,9 +807,21 @@ export async function createScopeEpoch(
       .executeTakeFirst();
 
     let ownerUserId = callerUserId;
-    let callerRole: "owner" | "member" = "owner";
+    let callerRole: "owner" | "member";
+    let viaExtension: boolean;
+    const wrapMemberIds = body.wraps.map((w) => w.memberUserId);
 
     if (!latest) {
+      const auth = await authorizeScopeAccess(
+        tx,
+        scopeId,
+        callerUserId,
+        "bootstrap",
+        extension,
+        wrapMemberIds,
+      );
+      callerRole = auth.role;
+      viaExtension = auth.viaExtension;
       if (body.epoch !== undefined && body.epoch !== 1) {
         throw new ApiFailure(
           409,
@@ -747,12 +830,16 @@ export async function createScopeEpoch(
         );
       }
     } else {
-      const membership = await requireActiveScopeMember(
+      const auth = await authorizeScopeAccess(
         tx,
         scopeId,
         callerUserId,
+        "write",
+        extension,
+        wrapMemberIds,
       );
-      callerRole = membership.role;
+      callerRole = auth.role;
+      viaExtension = auth.viaExtension;
       ownerUserId = latest.owner_user_id;
       const expectedNext = latest.epoch + 1;
       if (body.epoch !== undefined && body.epoch !== expectedNext) {
@@ -774,15 +861,17 @@ export async function createScopeEpoch(
       .execute();
     const memberByUser = new Map(existingMembers.map((m) => [m.user_id, m]));
 
-    for (const wrap of body.wraps) {
-      const prior = memberByUser.get(wrap.memberUserId);
-      if (prior?.revoked_at !== null && prior !== undefined) {
-        if (callerRole !== "owner") {
-          throw new ApiFailure(
-            403,
-            "forbidden",
-            "Only the scope owner may re-admit a previously revoked member.",
-          );
+    if (!viaExtension) {
+      for (const wrap of body.wraps) {
+        const prior = memberByUser.get(wrap.memberUserId);
+        if (prior?.revoked_at !== null && prior !== undefined) {
+          if (callerRole !== "owner") {
+            throw new ApiFailure(
+              403,
+              "forbidden",
+              "Only the scope owner may re-admit a previously revoked member.",
+            );
+          }
         }
       }
     }
@@ -899,9 +988,29 @@ export async function getLatestScopeEpoch(
   db: Db,
   scopeId: string,
   callerUserId: string,
+  extension?: ServerExtension,
 ): Promise<ScopeEpoch> {
   assertScopeId(scopeId);
   assertPersonalScopeOwnership(scopeId, callerUserId);
+  let authorizedByExtension = false;
+  if (extension?.cloudStateScope?.authorize) {
+    const decision = await extension.cloudStateScope.authorize(db, {
+      scopeId,
+      userId: callerUserId,
+      action: "read",
+    });
+    if (decision !== null) {
+      if (!decision.allowed) {
+        throw new ApiFailure(
+          403,
+          "forbidden",
+          decision.reason ??
+            "You do not have access to this cloud state scope.",
+        );
+      }
+      authorizedByExtension = true;
+    }
+  }
   const latest = await db
     .selectFrom("scope_epochs")
     .select("epoch")
@@ -912,7 +1021,9 @@ export async function getLatestScopeEpoch(
   if (!latest) {
     throw new ApiFailure(404, "not_found", "Scope epoch not found.");
   }
-  await requireActiveScopeMember(db, scopeId, callerUserId);
+  if (!authorizedByExtension) {
+    await requireActiveScopeMember(db, scopeId, callerUserId);
+  }
   const result = await buildScopeEpochResponse(
     db,
     scopeId,
@@ -928,9 +1039,29 @@ export async function getScopeEpoch(
   scopeId: string,
   epochNumber: number,
   callerUserId: string,
+  extension?: ServerExtension,
 ): Promise<ScopeEpoch> {
   assertScopeId(scopeId);
   assertPersonalScopeOwnership(scopeId, callerUserId);
+  let authorizedByExtension = false;
+  if (extension?.cloudStateScope?.authorize) {
+    const decision = await extension.cloudStateScope.authorize(db, {
+      scopeId,
+      userId: callerUserId,
+      action: "read",
+    });
+    if (decision !== null) {
+      if (!decision.allowed) {
+        throw new ApiFailure(
+          403,
+          "forbidden",
+          decision.reason ??
+            "You do not have access to this cloud state scope.",
+        );
+      }
+      authorizedByExtension = true;
+    }
+  }
   const exists = await db
     .selectFrom("scope_epochs")
     .select("epoch")
@@ -940,7 +1071,9 @@ export async function getScopeEpoch(
   if (!exists) {
     throw new ApiFailure(404, "not_found", "Scope epoch not found.");
   }
-  await requireActiveScopeMember(db, scopeId, callerUserId);
+  if (!authorizedByExtension) {
+    await requireActiveScopeMember(db, scopeId, callerUserId);
+  }
   const result = await buildScopeEpochResponse(
     db,
     scopeId,
@@ -958,6 +1091,7 @@ export async function putScopeEpochWraps(
   callerUserId: string,
   actor: string,
   body: ScopeEpochWrapsPut,
+  extension?: ServerExtension,
 ): Promise<ScopeEpoch> {
   assertScopeId(scopeId);
   assertPersonalScopeOwnership(scopeId, callerUserId);
@@ -979,7 +1113,15 @@ export async function putScopeEpochWraps(
     await sql`select pg_advisory_xact_lock(hashtext(${`scope:${scopeId}`}))`.execute(
       tx,
     );
-    await requireActiveScopeMember(tx, scopeId, callerUserId);
+    const wrapMemberIds = body.wraps.map((w) => w.memberUserId);
+    const auth = await authorizeScopeAccess(
+      tx,
+      scopeId,
+      callerUserId,
+      "write",
+      extension,
+      wrapMemberIds,
+    );
 
     const epoch = await tx
       .selectFrom("scope_epochs")
@@ -1001,7 +1143,7 @@ export async function putScopeEpochWraps(
 
     for (const wrap of body.wraps) {
       const prior = memberByUser.get(wrap.memberUserId);
-      if (prior && prior.revoked_at !== null) {
+      if (prior && prior.revoked_at !== null && !auth.viaExtension) {
         throw new ApiFailure(
           403,
           "forbidden",
@@ -1012,7 +1154,8 @@ export async function putScopeEpochWraps(
 
     const newlyBound: string[] = [];
     for (const wrap of body.wraps) {
-      if (!memberByUser.has(wrap.memberUserId)) {
+      const prior = memberByUser.get(wrap.memberUserId);
+      if (!prior) {
         await tx
           .insertInto("scope_members")
           .values({
@@ -1021,6 +1164,14 @@ export async function putScopeEpochWraps(
             role: "member",
             added_by: actor,
           })
+          .execute();
+        newlyBound.push(wrap.memberUserId);
+      } else if (prior.revoked_at !== null && auth.viaExtension) {
+        await tx
+          .updateTable("scope_members")
+          .set({ revoked_at: null, revoked_by: null })
+          .where("scope_id", "=", scopeId)
+          .where("user_id", "=", wrap.memberUserId)
           .execute();
         newlyBound.push(wrap.memberUserId);
       }
@@ -1078,6 +1229,7 @@ export async function revokeScopeMember(
   scopeId: string,
   callerUserId: string,
   body: ScopeMemberRevoke,
+  extension?: ServerExtension,
 ): Promise<ScopeMemberRevokeResult> {
   assertScopeId(scopeId);
   assertPersonalScopeOwnership(scopeId, callerUserId);
@@ -1086,7 +1238,13 @@ export async function revokeScopeMember(
     await sql`select pg_advisory_xact_lock(hashtext(${`scope:${scopeId}`}))`.execute(
       tx,
     );
-    const caller = await requireActiveScopeMember(tx, scopeId, callerUserId);
+    const caller = await authorizeScopeAccess(
+      tx,
+      scopeId,
+      callerUserId,
+      "manage",
+      extension,
+    );
     if (caller.role !== "owner") {
       throw new ApiFailure(
         403,
@@ -1178,30 +1336,137 @@ export async function revokeScopeMember(
   });
 }
 
+export async function listScopeMembers(
+  db: Kysely<Tables>,
+  scopeId: string,
+  callerUserId: string,
+  extension?: ServerExtension,
+): Promise<ScopeMemberList> {
+  assertScopeId(scopeId);
+  assertPersonalScopeOwnership(scopeId, callerUserId);
+
+  return db.transaction().execute(async (tx) => {
+    await authorizeScopeAccess(tx, scopeId, callerUserId, "read", extension);
+    if (extension?.cloudStateScope?.syncScopeMembership) {
+      await extension.cloudStateScope.syncScopeMembership(
+        tx,
+        scopeId,
+        callerUserId,
+      );
+    }
+
+    const fromExtension = extension?.cloudStateScope?.listAuthorizedMembers
+      ? await extension.cloudStateScope.listAuthorizedMembers(tx, scopeId)
+      : null;
+
+    const baseMembers =
+      fromExtension !== null
+        ? fromExtension
+        : (
+            await tx
+              .selectFrom("scope_members")
+              .select(["user_id", "role"])
+              .where("scope_id", "=", scopeId)
+              .where("revoked_at", "is", null)
+              .orderBy("user_id", "asc")
+              .execute()
+          ).map((row) => ({ userId: row.user_id, role: row.role }));
+
+    const latest = await tx
+      .selectFrom("scope_epochs")
+      .select("epoch")
+      .where("scope_id", "=", scopeId)
+      .orderBy("epoch", "desc")
+      .limit(1)
+      .executeTakeFirst();
+
+    const userIds = baseMembers.map((m) => m.userId);
+    const keyMap = new Map<string, UserIdentityKey>();
+    const wrappedUsers = new Set<string>();
+
+    if (userIds.length > 0) {
+      const keys = await tx
+        .selectFrom("user_identity_keys")
+        .selectAll()
+        .where("user_id", "in", userIds)
+        .execute();
+      for (const k of keys) keyMap.set(k.user_id, serializeIdentityKey(k));
+
+      if (latest) {
+        const wraps = await tx
+          .selectFrom("scope_epoch_wraps")
+          .select("member_user_id")
+          .where("scope_id", "=", scopeId)
+          .where("epoch", "=", latest.epoch)
+          .where("revoked_at", "is", null)
+          .where("member_user_id", "in", userIds)
+          .execute();
+        for (const w of wraps) wrappedUsers.add(w.member_user_id);
+      }
+    }
+
+    const members: ScopeMember[] = [...baseMembers]
+      .sort((a, b) => a.userId.localeCompare(b.userId))
+      .map((member) => {
+        const key = keyMap.get(member.userId);
+        return {
+          userId: member.userId,
+          role: member.role,
+          keyVersion: key?.keyVersion ?? null,
+          ed25519Pub: key?.ed25519Pub ?? null,
+          x25519Pub: key?.x25519Pub ?? null,
+          pqPub: key?.pqPub ?? null,
+          bindingSignature: key?.bindingSignature ?? null,
+          hasCurrentEpochWrap: latest ? wrappedUsers.has(member.userId) : false,
+        };
+      });
+
+    return {
+      scopeId,
+      latestEpoch: latest?.epoch ?? null,
+      members,
+    };
+  });
+}
+
 export async function getScopeTransparencyLog(
-  db: Db,
+  db: Kysely<Tables>,
   scopeId: string,
   callerUserId: string,
   afterId?: string,
+  extension?: ServerExtension,
 ): Promise<KeyTransparencyLog> {
-  await requireActiveScopeMember(db, scopeId, callerUserId);
-  let query = db
-    .selectFrom("key_transparency_log")
-    .selectAll()
-    .where("scope_id", "=", scopeId)
-    .orderBy("id", "asc")
-    .limit(KT_PAGE_LIMIT);
-
-  if (afterId !== undefined) {
-    if (!/^[0-9]{1,18}$/.test(afterId)) {
-      throw new ApiFailure(400, "bad_request", "Invalid afterId cursor.");
-    }
-    query = query.where("id", ">", afterId);
+  assertScopeId(scopeId);
+  assertPersonalScopeOwnership(scopeId, callerUserId);
+  if (afterId !== undefined && !/^[0-9]{1,18}$/.test(afterId)) {
+    throw new ApiFailure(400, "bad_request", "Invalid afterId cursor.");
   }
 
-  const rows = await query.execute();
-  return {
-    scopeId,
-    entries: rows.map(serializeKtEntry),
-  };
+  return db.transaction().execute(async (tx) => {
+    await authorizeScopeAccess(tx, scopeId, callerUserId, "read", extension);
+    if (extension?.cloudStateScope?.syncScopeMembership) {
+      await extension.cloudStateScope.syncScopeMembership(
+        tx,
+        scopeId,
+        callerUserId,
+      );
+    }
+
+    let query = tx
+      .selectFrom("key_transparency_log")
+      .selectAll()
+      .where("scope_id", "=", scopeId)
+      .orderBy("id", "asc")
+      .limit(KT_PAGE_LIMIT);
+
+    if (afterId !== undefined) {
+      query = query.where("id", ">", afterId);
+    }
+
+    const rows = await query.execute();
+    return {
+      scopeId,
+      entries: rows.map(serializeKtEntry),
+    };
+  });
 }

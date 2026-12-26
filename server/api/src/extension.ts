@@ -92,6 +92,54 @@ export interface AccountMergeExtensionResult {
   billingConflicts: AccountMergeConflict[];
 }
 
+export type CloudStateScopeAction = "read" | "write" | "manage" | "bootstrap";
+
+export interface CloudStateAuthorizedMember {
+  userId: string;
+  role: "owner" | "member";
+}
+
+export interface CloudStateScopeAccess {
+  allowed: boolean;
+  role: "owner" | "member";
+  reason?: string;
+  /** When set, restricts wrap recipients strictly to these currently authorized user IDs. */
+  eligibleUserIds?: readonly string[];
+}
+
+export interface CloudStateScopeExtension {
+  /**
+   * Authorizes `userId` for a Cloud State scope (`project:<orgId>:<projectId>`, `org:<orgId>`, etc.).
+   * Returning `null` falls back to the default MIT `scope_members` check.
+   */
+  authorize?: (
+    db: Kysely<Tables> | Transaction<Tables>,
+    params: {
+      scopeId: string;
+      userId: string;
+      action: CloudStateScopeAction;
+      wrapMemberUserIds?: readonly string[];
+    },
+  ) => Promise<CloudStateScopeAccess | null>;
+  /**
+   * Returns the authoritative active member list for a scope when managed by an extension
+   * (e.g. derived from `ee_org_project_grants`). Returning `null` falls back to `scope_members`.
+   */
+  listAuthorizedMembers?: (
+    db: Kysely<Tables> | Transaction<Tables>,
+    scopeId: string,
+  ) => Promise<CloudStateAuthorizedMember[] | null>;
+  /**
+   * Optional synchronization hook invoked inside a transaction when listing members or reading
+   * the Key Transparency log so newly authorized users are bound in `scope_members` and KT.
+   */
+  syncScopeMembership?: (
+    tx: Transaction<Tables>,
+    scopeId: string,
+    actorUserId: string,
+  ) => Promise<void>;
+}
+
 /**
  * Additive composition seam for extensions built on top of the MIT solo server.
  * Every hook is optional and falls back to solo behavior when omitted.
@@ -104,6 +152,8 @@ export interface ServerExtension {
 
   /** Extra CORS request headers allowed by the extension. */
   extraCorsHeaders?: readonly string[];
+  /** Optional Cloud State scope authorization and membership provider (e.g. EE project grants). */
+  cloudStateScope?: CloudStateScopeExtension;
   /** Mounted before the per-IP rate limiter (for external webhooks with their own limits). */
   registerPreLimitRoutes?: (app: Hono<Env>, services: Services) => void;
   /** Optional middleware hook mounted after CORS and before /v1 routes (e.g. license entitlement & seat-cap guards). */

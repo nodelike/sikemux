@@ -155,10 +155,10 @@ pub async fn enroll_first_host(
             slot_type: CloudStateSlotType::Device,
             slot_ref: Some(host_device.public_hex.clone()),
             wrapped_ark: device_slot.wrapped,
-            kdf_params: Some(CloudStateKdfParams {
+            kdf_params: CloudStateKdfParams {
                 algorithm: Some("x25519-mlkem768-v3".into()),
                 ..Default::default()
-            }),
+            },
             aad_context: slot_aad(generation, "device", &host_device.public_hex),
         },
         AccountKeySlotInput {
@@ -166,11 +166,11 @@ pub async fn enroll_first_host(
             slot_type: CloudStateSlotType::Recovery,
             slot_ref: Some(recovery_slot_id.clone()),
             wrapped_ark: recovery_slot.wrapped,
-            kdf_params: Some(CloudStateKdfParams {
+            kdf_params: CloudStateKdfParams {
                 algorithm: Some("hkdf-sha256".into()),
                 salt: Some(recovery_slot.salt),
                 ..Default::default()
-            }),
+            },
             aad_context: slot_aad(generation, "recovery", &recovery_slot_id),
         },
     ];
@@ -198,14 +198,14 @@ pub async fn enroll_first_host(
             slot_type: CloudStateSlotType::Passphrase,
             slot_ref: Some(pass_slot_id.clone()),
             wrapped_ark: pass_slot.wrapped,
-            kdf_params: Some(CloudStateKdfParams {
+            kdf_params: CloudStateKdfParams {
                 algorithm: Some("argon2id".into()),
                 salt: Some(pass_slot.salt),
                 memory_kib: Some(ARGON2_MEMORY_KIB),
                 iterations: Some(ARGON2_PASSES),
                 parallelism: Some(ARGON2_LANES),
                 prf_credential_id: None,
-            }),
+            },
             aad_context: slot_aad(generation, "passphrase", &pass_slot_id),
         });
     }
@@ -224,13 +224,15 @@ pub async fn enroll_first_host(
         .ok_or_else(|| CoreError::from("could not sign user identity public key"))?;
     let x25519_pub = x25519_public(&public_identity.signing_key)
         .ok_or_else(|| CoreError::from("could not derive x25519 public key"))?;
-    api.put_identity_key(&UserIdentityKeyPut {
-        ed25519_pub: public_identity.signing_key.clone(),
-        x25519_pub: hex::encode(x25519_pub.to_bytes()),
-        pq_pub: Some(public_identity.pq_key.clone()),
-        binding_signature: public_identity.signature.clone(),
-    })
-    .await?;
+    let identity_key = api
+        .put_identity_key(&UserIdentityKeyPut {
+            expected_version: None,
+            ed25519_pub: public_identity.signing_key.clone(),
+            x25519_pub: hex::encode(x25519_pub.to_bytes()),
+            pq_pub: Some(public_identity.pq_key.clone()),
+            binding_signature: public_identity.signature.clone(),
+        })
+        .await?;
 
     let personal_scope = format!("personal:{user_id}");
     let recipient = public_identity
@@ -255,13 +257,15 @@ pub async fn enroll_first_host(
         .into_iter()
         .map(|m| ScopeEpochWrapInput {
             member_user_id: m.user,
+            recipient_key_version: identity_key.key_version,
             wrapped_epoch_key: m.wrapped,
         })
         .collect();
     api.create_scope_epoch(
         &personal_scope,
         &ScopeEpochCreate {
-            epoch: 1,
+            epoch: Some(1),
+            share_history: false,
             org_recovery_slot: None,
             epoch_history_blob: None,
             wraps,
@@ -329,26 +333,22 @@ async fn upload_identity_bundle(
     let size_bytes = envelope.len() as u64;
     let ticket = api
         .upload_start(&CloudStateObjectUploadStart {
-            object_id: object_id.clone(),
+            object_id: Some(object_id.clone()),
             scope_id: scope_id.clone(),
             tier: CloudStateTier::Brain,
             epoch: generation,
             size_bytes,
-            expires_at: None,
+            ttl_seconds: None,
         })
         .await?;
     api.upload_blob(&ticket.upload_url, envelope).await?;
     api.upload_commit(
         &object_id,
         &CloudStateObjectUploadCommit {
-            scope_id,
-            tier: CloudStateTier::Brain,
-            epoch: generation,
+            upload_id: ticket.upload_id,
             wrapped_dek,
-            r2_key: ticket.r2_key,
-            size_bytes,
             content_hmac,
-            expires_at: None,
+            ttl_seconds: None,
             no_expiry: None,
         },
     )
@@ -443,10 +443,10 @@ async fn finalize_unlock(
                 slot_type: CloudStateSlotType::Device,
                 slot_ref: Some(device.public_hex.clone()),
                 wrapped_ark: device_slot.wrapped,
-                kdf_params: Some(CloudStateKdfParams {
+                kdf_params: CloudStateKdfParams {
                     algorithm: Some("x25519-mlkem768-v3".into()),
                     ..Default::default()
-                }),
+                },
                 aad_context: slot_aad(generation, "device", &device.public_hex),
             })
             .await?;
@@ -695,10 +695,10 @@ pub async fn approve_device_slot(
         slot_type: CloudStateSlotType::Device,
         slot_ref: Some(target_device_key_hex.to_owned()),
         wrapped_ark: slot.wrapped,
-        kdf_params: Some(CloudStateKdfParams {
+        kdf_params: CloudStateKdfParams {
             algorithm: Some("x25519-mlkem768-v3".into()),
             ..Default::default()
-        }),
+        },
         aad_context: slot_aad(session.generation, "device", target_device_key_hex),
     })
     .await

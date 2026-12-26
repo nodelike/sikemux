@@ -1386,6 +1386,13 @@ pub(crate) fn wipe_scope_by_data_dir_in(
     wipe_scope_matching_in(&conn, cache_base, effective_server, scope_id)
 }
 
+/// Atomically wipes all mirrored scopes matching `scope_id` in the host's default mirror cache.
+pub(crate) fn wipe_scope_by_data_dir(data_dir: &Path, server_id: &str, scope_id: &str) -> bool {
+    let cache_base = sikemux_process::paths::cache_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join("sikemux-cache"));
+    wipe_scope_by_data_dir_in(data_dir, &cache_base, server_id, scope_id)
+}
+
 fn wipe_scope_matching_in(
     conn: &Connection,
     cache_base: &Path,
@@ -1406,6 +1413,27 @@ fn wipe_scope_matching_in(
         for (store_key, org_id) in known {
             if org_id.is_none() && !store_key.starts_with("org:") {
                 keys.insert(store_key);
+            }
+        }
+    } else if let Some(rest) = scope_id.strip_prefix("project:") {
+        if let Some((org_id, org_project_id)) = rest
+            .split_once(':')
+            .filter(|(o, p)| !o.is_empty() && !p.is_empty())
+        {
+            let project_hash = crate::server::shares::org_project_key(org_id, org_project_id);
+            let canonical_store_key = format!("org:{org_id}:{project_hash}");
+            let hash_suffix = format!(":{project_hash}");
+            keys.insert(canonical_store_key.clone());
+            for (store_key, stored_org_id) in known {
+                let same_org = stored_org_id.as_deref() == Some(org_id)
+                    || store_key.starts_with(&format!("org:{org_id}:"))
+                    || store_key.contains(&format!("/{org_id}:"));
+                if store_key == scope_id
+                    || store_key == canonical_store_key
+                    || (same_org && store_key.ends_with(&hash_suffix))
+                {
+                    keys.insert(store_key);
+                }
             }
         }
     } else {
@@ -1717,5 +1745,54 @@ mod tests {
         let err = sync_scope_in(&conn, tmp.path(), "srv-primary", PERSONAL, None)
             .expect_err("must reject symlinked topics dir");
         assert!(err.contains("symlink") || err.contains("symlink-safe"));
+    }
+
+    #[test]
+    fn wipe_scope_matching_project_scope_wipes_only_that_org_project() {
+        let mut conn = test_connection();
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        let org_id = "org-acme";
+        let proj_a_hash = crate::server::shares::org_project_key(org_id, "proj-a");
+        let proj_b_hash = crate::server::shares::org_project_key(org_id, "proj-b");
+        let store_a = format!("org:{org_id}:{proj_a_hash}");
+        let store_b = format!("org:{org_id}:{proj_b_hash}");
+
+        for (store, org, title) in [
+            (store_a.as_str(), Some(org_id), "Project A Secret"),
+            (store_b.as_str(), Some(org_id), "Project B Note"),
+            (PERSONAL, None, "Personal Note"),
+        ] {
+            save_topic_card_conn(
+                &mut conn,
+                &SaveCardRequest {
+                    store_key: store.to_owned(),
+                    org_id: org.map(str::to_owned),
+                    topic_key: Some("note".to_owned()),
+                    title: Some(title.to_owned()),
+                    triggers: vec!["note".to_owned()],
+                    add_claims: vec![title.to_owned()],
+                    created_by: "test".to_owned(),
+                    ..Default::default()
+                },
+                1_700_003_000_000,
+            )
+            .expect("seed topic");
+        }
+
+        let dir_a = sync_scope_in(&conn, tmp.path(), "srv-primary", &store_a, Some(org_id))
+            .expect("sync A");
+        let dir_b = sync_scope_in(&conn, tmp.path(), "srv-primary", &store_b, Some(org_id))
+            .expect("sync B");
+        let dir_p =
+            sync_scope_in(&conn, tmp.path(), "srv-primary", PERSONAL, None).expect("sync personal");
+        assert!(dir_a.exists() && dir_b.exists() && dir_p.exists());
+
+        let wiped =
+            wipe_scope_matching_in(&conn, tmp.path(), "srv-primary", "project:org-acme:proj-a");
+        assert!(wiped, "Project A mirror should be wiped");
+        assert!(!dir_a.exists(), "Project A mirror must be removed");
+        assert!(dir_b.exists(), "Project B mirror must stay intact");
+        assert!(dir_p.exists(), "Personal mirror must stay intact");
     }
 }

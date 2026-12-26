@@ -12,9 +12,9 @@ pub mod types;
 pub use blob::{
     ark_fingerprint_hex, brain_object_id, chat_archive_object_id, chunked_envelope_cipher_range,
     compute_content_hmac, deterministic_object_id, identity_bundle_object_id, media_blob_object_id,
-    open_chunked_envelope, open_chunked_envelope_range, parse_chunked_envelope_header,
-    seal_chunked_envelope, source_blob_object_id, verify_content_hmac, ChunkedEnvelopeHeader,
-    ENVELOPE_HEADER_PROBE_BYTES,
+    open_chunked_envelope, open_chunked_envelope_range, org_project_scope_id, org_scope_id,
+    parse_chunked_envelope_header, project_memory_object_id, seal_chunked_envelope,
+    source_blob_object_id, verify_content_hmac, ChunkedEnvelopeHeader, ENVELOPE_HEADER_PROBE_BYTES,
 };
 pub use client::{CloudStateApi, HttpCloudStateClient};
 pub use keybag::{
@@ -199,7 +199,6 @@ mod tests {
                 scope,
                 &ScopeMemberRevoke {
                     member_user_id: "usr_bob".into(),
-                    reason: Some("offboarded".into()),
                 },
             )
             .await

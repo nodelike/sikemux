@@ -43,6 +43,7 @@ pub trait CloudStateApi: Send + Sync {
         body: &ScopeEpochCreate,
     ) -> BoxFuture<'_, CoreResult<ScopeEpoch>>;
     fn list_scope_epochs(&self, scope_id: &str) -> BoxFuture<'_, CoreResult<Vec<ScopeEpoch>>>;
+    fn list_scope_members(&self, scope_id: &str) -> BoxFuture<'_, CoreResult<ScopeMemberList>>;
     fn get_scope_epoch(
         &self,
         scope_id: &str,
@@ -291,13 +292,19 @@ impl CloudStateApi for HttpCloudStateClient {
     fn list_scope_epochs(&self, scope_id: &str) -> BoxFuture<'_, CoreResult<Vec<ScopeEpoch>>> {
         let path = format!("/v1/cloud-state/scopes/{}/epochs", encode_segment(scope_id));
         Box::pin(async move {
-            #[derive(serde::Deserialize)]
-            struct Resp {
-                epochs: Vec<ScopeEpoch>,
-            }
-            let resp: Resp = self.send_json::<(), _>(Method::GET, &path, None).await?;
-            Ok(resp.epochs)
+            // Server `GET /v1/cloud-state/scopes/:scopeId/epochs` returns the latest `ScopeEpoch`
+            // (or 404 when no epoch has been created yet).
+            let latest: Option<ScopeEpoch> = self.send_json_optional(Method::GET, &path).await?;
+            Ok(latest.into_iter().collect())
         })
+    }
+
+    fn list_scope_members(&self, scope_id: &str) -> BoxFuture<'_, CoreResult<ScopeMemberList>> {
+        let path = format!(
+            "/v1/cloud-state/scopes/{}/members",
+            encode_segment(scope_id)
+        );
+        Box::pin(async move { self.send_json::<(), _>(Method::GET, &path, None).await })
     }
 
     fn get_scope_epoch(
@@ -548,12 +555,13 @@ impl CloudStateApi for HttpCloudStateClient {
 /// Faithful in-memory implementation of `/v1/cloud-state/*` + R2 for cross-host & reinstall tests.
 #[cfg(any(test, feature = "testing"))]
 pub mod mock {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
 
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
     use sikemux_process::sync::Locked;
+    use uuid::Uuid;
 
     use super::*;
     use crate::server::cloud_state::kt::{compute_kt_entry_hash, GENESIS_HASH};
@@ -563,16 +571,30 @@ pub mod mock {
         state: Arc<Mutex<MockState>>,
     }
 
+    #[derive(Clone)]
+    struct PendingUpload {
+        object_id: String,
+        scope_id: String,
+        tier: CloudStateTier,
+        epoch: u32,
+        r2_key: String,
+        size_bytes: u64,
+    }
+
     #[derive(Default)]
     struct MockState {
         keybags: BTreeMap<String, AccountKeybag>,
         identities: BTreeMap<String, UserIdentityKey>,
         epochs: BTreeMap<(String, u32), StoredEpoch>,
+        /// Optional strict per-scope ACL (`scope_id -> (user_id -> role)`), mirroring EE
+        /// `ee_org_project_grants` enforcement via `cloudStateScope`.
+        scope_acls: BTreeMap<String, BTreeMap<String, ScopeMemberRole>>,
         kt_entries: Vec<KeyTransparencyEntry>,
         next_kt_id: i64,
         objects: BTreeMap<String, CloudStateObjectMeta>,
         object_no_expiry: BTreeMap<String, bool>,
         blobs: BTreeMap<String, Vec<u8>>,
+        pending_uploads: BTreeMap<String, PendingUpload>,
         deltas: BTreeMap<String, Vec<CloudStateDelta>>,
         revoked_members: std::collections::BTreeSet<(String, String)>,
         next_upload_seq: u64,
@@ -584,12 +606,34 @@ pub mod mock {
     struct StoredEpoch {
         scope_id: String,
         epoch: u32,
+        owner_user_id: String,
+        share_history: bool,
         created_by: String,
         created_at: String,
+        rotated_at: Option<String>,
         rotate_required: bool,
         org_recovery_slot: Option<String>,
         epoch_history_blob: Option<String>,
         wraps: BTreeMap<String, ScopeEpochWrap>,
+    }
+
+    impl StoredEpoch {
+        fn to_view(&self, caller_user_id: &str) -> ScopeEpoch {
+            ScopeEpoch {
+                scope_id: self.scope_id.clone(),
+                epoch: self.epoch,
+                owner_user_id: self.owner_user_id.clone(),
+                share_history: self.share_history,
+                created_by: self.created_by.clone(),
+                created_at: self.created_at.clone(),
+                rotated_at: self.rotated_at.clone(),
+                rotate_required: self.rotate_required,
+                org_recovery_slot: self.org_recovery_slot.clone(),
+                epoch_history_blob: self.epoch_history_blob.clone(),
+                my_wrap: self.wraps.get(caller_user_id).cloned(),
+                member_count: self.wraps.len() as u32,
+            }
+        }
     }
 
     impl MockCloudStateServer {
@@ -630,6 +674,88 @@ pub mod mock {
             (st.range_download_calls, st.range_download_bytes)
         }
 
+        /// Sets the exact authorized member set for `scope_id`, mirroring EE's
+        /// `syncScopeMembership` against `ee_org_project_grants`:
+        /// - Any newly authorized member with a published identity key gets a KT `bind` entry.
+        /// - Any previously authorized member removed from the set has their epoch wraps deleted,
+        ///   gets a KT `revoke` entry, and marks the latest epoch `rotate_required = true`.
+        pub fn set_scope_members(
+            &self,
+            scope_id: &str,
+            members: Vec<(String, ScopeMemberRole)>,
+            actor_user_id: &str,
+        ) {
+            let mut st = self.state.locked();
+            let prev: BTreeSet<String> = st
+                .scope_acls
+                .get(scope_id)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            let next_map: BTreeMap<String, ScopeMemberRole> = members.into_iter().collect();
+            let next_set: BTreeSet<String> = next_map.keys().cloned().collect();
+
+            let removed: Vec<String> = prev.difference(&next_set).cloned().collect();
+            let added: Vec<String> = next_set.difference(&prev).cloned().collect();
+
+            for user_id in &next_set {
+                st.revoked_members
+                    .remove(&(scope_id.to_owned(), user_id.clone()));
+            }
+            st.scope_acls.insert(scope_id.to_owned(), next_map);
+
+            for user_id in added {
+                if let Some(id_key) = st.identities.get(&user_id).cloned() {
+                    append_kt_entry(
+                        &mut st,
+                        Some(scope_id.to_owned()),
+                        user_id,
+                        KeyTransparencyEventType::Bind,
+                        id_key.key_version,
+                        id_key.ed25519_pub,
+                        id_key.x25519_pub,
+                        id_key.pq_pub,
+                        id_key.binding_signature,
+                        actor_user_id.to_owned(),
+                    );
+                }
+            }
+
+            if !removed.is_empty() {
+                let mut latest_epoch = 0u32;
+                for ((sid, ep_num), ep) in &mut st.epochs {
+                    if sid == scope_id {
+                        latest_epoch = latest_epoch.max(*ep_num);
+                        for user_id in &removed {
+                            ep.wraps.remove(user_id);
+                        }
+                    }
+                }
+                if latest_epoch > 0 {
+                    if let Some(ep) = st.epochs.get_mut(&(scope_id.to_owned(), latest_epoch)) {
+                        ep.rotate_required = true;
+                    }
+                }
+                for user_id in removed {
+                    st.revoked_members
+                        .insert((scope_id.to_owned(), user_id.clone()));
+                    if let Some(id_key) = st.identities.get(&user_id).cloned() {
+                        append_kt_entry(
+                            &mut st,
+                            Some(scope_id.to_owned()),
+                            user_id,
+                            KeyTransparencyEventType::Revoke,
+                            id_key.key_version,
+                            id_key.ed25519_pub,
+                            id_key.x25519_pub,
+                            id_key.pq_pub,
+                            id_key.binding_signature,
+                            actor_user_id.to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+
         /// Tampers with an entry's `ed25519_pub` without updating hashes (for KT verification tests).
         pub fn tamper_kt_entry_key(&self, entry_id: i64, forged_ed25519_pub: &str) {
             let mut st = self.state.locked();
@@ -662,6 +788,43 @@ pub mod mock {
 
     fn now_iso() -> String {
         "2026-12-26T00:00:00Z".into()
+    }
+
+    fn check_acl(st: &MockState, scope_id: &str, user_id: &str) -> CoreResult<()> {
+        if st
+            .revoked_members
+            .contains(&(scope_id.to_owned(), user_id.to_owned()))
+        {
+            return Err(CoreError::from(format!(
+                "cloud state error (403 Forbidden): member {user_id} revoked from {scope_id}"
+            )));
+        }
+        if let Some(acl) = st.scope_acls.get(scope_id) {
+            if !acl.contains_key(user_id) {
+                return Err(CoreError::from(format!(
+                    "cloud state 403 Forbidden: user {user_id} is not an active member of scope {scope_id}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_wrap_targets(
+        st: &MockState,
+        scope_id: &str,
+        wraps: &[ScopeEpochWrapInput],
+    ) -> CoreResult<()> {
+        if let Some(acl) = st.scope_acls.get(scope_id) {
+            for wrap in wraps {
+                if !acl.contains_key(&wrap.member_user_id) {
+                    return Err(CoreError::from(format!(
+                        "cloud state 403 Forbidden: user {} is not authorized for scope {scope_id}",
+                        wrap.member_user_id
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -743,9 +906,11 @@ pub mod mock {
                         slot_type: s.slot_type,
                         slot_ref: s.slot_ref,
                         wrapped_ark: s.wrapped_ark,
-                        kdf_params: s.kdf_params.unwrap_or_default(),
+                        kdf_params: s.kdf_params,
                         aad_context: s.aad_context,
+                        created_by: user_id.clone(),
                         created_at: now_iso(),
+                        updated_at: now_iso(),
                         revoked_at: None,
                     })
                     .collect();
@@ -753,6 +918,7 @@ pub mod mock {
                     user_id: user_id.clone(),
                     version: next_version,
                     ark_fingerprint: body.ark_fingerprint,
+                    created_at: now_iso(),
                     updated_at: now_iso(),
                     updated_by: user_id.clone(),
                     slots,
@@ -784,9 +950,11 @@ pub mod mock {
                     slot_type: body.slot_type,
                     slot_ref: body.slot_ref,
                     wrapped_ark: body.wrapped_ark,
-                    kdf_params: body.kdf_params.unwrap_or_default(),
+                    kdf_params: body.kdf_params,
                     aad_context: body.aad_context,
+                    created_by: user_id.clone(),
                     created_at: now_iso(),
+                    updated_at: now_iso(),
                     revoked_at: None,
                 });
                 bag.version += 1;
@@ -878,9 +1046,20 @@ pub mod mock {
             let body = body.clone();
             Box::pin(async move {
                 let mut st = self.server.state.locked();
-                let key = (scope_id.clone(), body.epoch);
+                check_acl(&st, &scope_id, &user_id)?;
+                check_wrap_targets(&st, &scope_id, &body.wraps)?;
+
+                let prev_max = st
+                    .epochs
+                    .keys()
+                    .filter(|(sid, _)| sid == &scope_id)
+                    .map(|(_, ep)| *ep)
+                    .max()
+                    .unwrap_or(0);
+                let target_epoch = body.epoch.unwrap_or(prev_max + 1);
+                let key = (scope_id.clone(), target_epoch);
                 if st.epochs.contains_key(&key) {
-                    return Err(CoreError::from("scope epoch already exists"));
+                    return Err(CoreError::from("409 Conflict: scope epoch already exists"));
                 }
                 let mut wraps = BTreeMap::new();
                 for w in body.wraps {
@@ -888,8 +1067,9 @@ pub mod mock {
                         w.member_user_id.clone(),
                         ScopeEpochWrap {
                             member_user_id: w.member_user_id,
+                            recipient_key_version: w.recipient_key_version,
                             wrapped_epoch_key: w.wrapped_epoch_key,
-                            wrapped_by_user_id: user_id.clone(),
+                            wrapped_by: user_id.clone(),
                             created_at: now_iso(),
                         },
                     );
@@ -898,28 +1078,23 @@ pub mod mock {
                 for ((sid, _), ep) in &mut st.epochs {
                     if sid == &scope_id {
                         ep.rotate_required = false;
+                        ep.rotated_at = Some(now_iso());
                     }
                 }
                 let stored = StoredEpoch {
                     scope_id: scope_id.clone(),
-                    epoch: body.epoch,
+                    epoch: target_epoch,
+                    owner_user_id: user_id.clone(),
+                    share_history: body.share_history,
                     created_by: user_id.clone(),
                     created_at: now_iso(),
+                    rotated_at: None,
                     rotate_required: false,
                     org_recovery_slot: body.org_recovery_slot,
                     epoch_history_blob: body.epoch_history_blob,
                     wraps,
                 };
-                let view = ScopeEpoch {
-                    scope_id: stored.scope_id.clone(),
-                    epoch: stored.epoch,
-                    created_by: stored.created_by.clone(),
-                    created_at: stored.created_at.clone(),
-                    rotate_required: stored.rotate_required,
-                    org_recovery_slot: stored.org_recovery_slot.clone(),
-                    epoch_history_blob: stored.epoch_history_blob.clone(),
-                    my_wrap: stored.wraps.get(&user_id).cloned(),
-                };
+                let view = stored.to_view(&user_id);
                 st.epochs.insert(key, stored);
                 Ok(view)
             })
@@ -930,30 +1105,86 @@ pub mod mock {
             let scope_id = scope_id.to_owned();
             Box::pin(async move {
                 let st = self.server.state.locked();
-                if st
-                    .revoked_members
-                    .contains(&(scope_id.clone(), user_id.clone()))
-                {
-                    return Err(CoreError::from(format!(
-                        "cloud state error (403 Forbidden): member {user_id} revoked from {scope_id}"
-                    )));
-                }
+                check_acl(&st, &scope_id, &user_id)?;
                 let epochs = st
                     .epochs
                     .iter()
                     .filter(|((sid, _), _)| sid == &scope_id)
-                    .map(|(_, stored)| ScopeEpoch {
-                        scope_id: stored.scope_id.clone(),
-                        epoch: stored.epoch,
-                        created_by: stored.created_by.clone(),
-                        created_at: stored.created_at.clone(),
-                        rotate_required: stored.rotate_required,
-                        org_recovery_slot: stored.org_recovery_slot.clone(),
-                        epoch_history_blob: stored.epoch_history_blob.clone(),
-                        my_wrap: stored.wraps.get(&user_id).cloned(),
-                    })
+                    .map(|(_, stored)| stored.to_view(&user_id))
                     .collect();
                 Ok(epochs)
+            })
+        }
+
+        fn list_scope_members(&self, scope_id: &str) -> BoxFuture<'_, CoreResult<ScopeMemberList>> {
+            let user_id = self.user_id.clone();
+            let scope_id = scope_id.to_owned();
+            Box::pin(async move {
+                let st = self.server.state.locked();
+                check_acl(&st, &scope_id, &user_id)?;
+                let latest = st
+                    .epochs
+                    .iter()
+                    .filter(|((sid, _), _)| sid == &scope_id)
+                    .max_by_key(|((_, ep), _)| *ep)
+                    .map(|(_, stored)| stored);
+                let latest_epoch = latest.map(|ep| ep.epoch);
+                let wrapped_users: BTreeSet<&str> = latest
+                    .map(|ep| ep.wraps.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+
+                let member_roles: BTreeMap<String, ScopeMemberRole> =
+                    if let Some(acl) = st.scope_acls.get(&scope_id) {
+                        acl.clone()
+                    } else {
+                        // Fall back to active KT members + existing wraps for tests without ACLs.
+                        let mut active = BTreeMap::new();
+                        for entry in &st.kt_entries {
+                            if entry.scope_id.as_deref() == Some(scope_id.as_str()) {
+                                match entry.event_type {
+                                    KeyTransparencyEventType::Bind
+                                    | KeyTransparencyEventType::Rotate => {
+                                        active
+                                            .entry(entry.user_id.clone())
+                                            .or_insert(ScopeMemberRole::Member);
+                                    }
+                                    KeyTransparencyEventType::Revoke => {
+                                        active.remove(&entry.user_id);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ep) = latest {
+                            for uid in ep.wraps.keys() {
+                                active.entry(uid.clone()).or_insert(ScopeMemberRole::Member);
+                            }
+                        }
+                        active
+                    };
+
+                let members = member_roles
+                    .into_iter()
+                    .map(|(uid, role)| {
+                        let id_key = st.identities.get(&uid);
+                        let has_current_epoch_wrap = wrapped_users.contains(uid.as_str());
+                        ScopeMember {
+                            user_id: uid,
+                            role,
+                            key_version: id_key.map(|k| k.key_version),
+                            ed25519_pub: id_key.map(|k| k.ed25519_pub.clone()),
+                            x25519_pub: id_key.map(|k| k.x25519_pub.clone()),
+                            pq_pub: id_key.and_then(|k| k.pq_pub.clone()),
+                            binding_signature: id_key.map(|k| k.binding_signature.clone()),
+                            has_current_epoch_wrap,
+                        }
+                    })
+                    .collect();
+
+                Ok(ScopeMemberList {
+                    scope_id,
+                    latest_epoch,
+                    members,
+                })
             })
         }
 
@@ -966,24 +1197,11 @@ pub mod mock {
             let scope_id = scope_id.to_owned();
             Box::pin(async move {
                 let st = self.server.state.locked();
-                if st
-                    .revoked_members
-                    .contains(&(scope_id.clone(), user_id.clone()))
-                {
-                    return Err(CoreError::from(format!(
-                        "cloud state error (403 Forbidden): member {user_id} revoked from {scope_id}"
-                    )));
-                }
-                Ok(st.epochs.get(&(scope_id, epoch)).map(|stored| ScopeEpoch {
-                    scope_id: stored.scope_id.clone(),
-                    epoch: stored.epoch,
-                    created_by: stored.created_by.clone(),
-                    created_at: stored.created_at.clone(),
-                    rotate_required: stored.rotate_required,
-                    org_recovery_slot: stored.org_recovery_slot.clone(),
-                    epoch_history_blob: stored.epoch_history_blob.clone(),
-                    my_wrap: stored.wraps.get(&user_id).cloned(),
-                }))
+                check_acl(&st, &scope_id, &user_id)?;
+                Ok(st
+                    .epochs
+                    .get(&(scope_id, epoch))
+                    .map(|stored| stored.to_view(&user_id)))
             })
         }
 
@@ -998,6 +1216,8 @@ pub mod mock {
             let body = body.clone();
             Box::pin(async move {
                 let mut st = self.server.state.locked();
+                check_acl(&st, &scope_id, &user_id)?;
+                check_wrap_targets(&st, &scope_id, &body.wraps)?;
                 let stored = st
                     .epochs
                     .get_mut(&(scope_id, epoch))
@@ -1007,8 +1227,9 @@ pub mod mock {
                         w.member_user_id.clone(),
                         ScopeEpochWrap {
                             member_user_id: w.member_user_id,
+                            recipient_key_version: w.recipient_key_version,
                             wrapped_epoch_key: w.wrapped_epoch_key,
-                            wrapped_by_user_id: user_id.clone(),
+                            wrapped_by: user_id.clone(),
                             created_at: now_iso(),
                         },
                     );
@@ -1027,16 +1248,17 @@ pub mod mock {
             let member = body.member_user_id.clone();
             Box::pin(async move {
                 let mut st = self.server.state.locked();
+                check_acl(&st, &scope_id, &actor)?;
                 st.revoked_members
                     .insert((scope_id.clone(), member.clone()));
-                let mut wraps_deleted = 0u32;
+                if let Some(acl) = st.scope_acls.get_mut(&scope_id) {
+                    acl.remove(&member);
+                }
                 let mut latest_epoch = 0u32;
                 for ((sid, ep_num), ep) in &mut st.epochs {
                     if sid == &scope_id {
                         latest_epoch = latest_epoch.max(*ep_num);
-                        if ep.wraps.remove(&member).is_some() {
-                            wraps_deleted += 1;
-                        }
+                        ep.wraps.remove(&member);
                     }
                 }
                 if latest_epoch > 0 {
@@ -1060,10 +1282,10 @@ pub mod mock {
                 }
                 Ok(ScopeMemberRevokeResult {
                     scope_id,
-                    revoked_user_id: member,
-                    wraps_deleted,
+                    member_user_id: member,
+                    epoch: latest_epoch.max(1),
                     rotate_required: latest_epoch > 0,
-                    latest_epoch,
+                    revoked_at: now_iso(),
                 })
             })
         }
@@ -1073,9 +1295,11 @@ pub mod mock {
             scope_id: &str,
             after_id: Option<i64>,
         ) -> BoxFuture<'_, CoreResult<KeyTransparencyLog>> {
+            let user_id = self.user_id.clone();
             let scope_id = scope_id.to_owned();
             Box::pin(async move {
                 let st = self.server.state.locked();
+                check_acl(&st, &scope_id, &user_id)?;
                 let entries = st
                     .kt_entries
                     .iter()
@@ -1090,23 +1314,29 @@ pub mod mock {
         }
 
         fn get_quota(&self) -> BoxFuture<'_, CoreResult<CloudStateQuota>> {
-            let user_id = self.user_id.clone();
             Box::pin(async move {
                 let st = self.server.state.locked();
-                let mut used = 0u64;
-                let mut count = 0u64;
+                let mut brain_bytes = 0u64;
+                let mut archive_bytes = 0u64;
+                let mut media_bytes = 0u64;
                 for obj in st.objects.values() {
                     if obj.deleted_at.is_none() {
-                        used += obj.size_bytes;
-                        count += 1;
+                        match obj.tier {
+                            CloudStateTier::Brain => brain_bytes += obj.size_bytes,
+                            CloudStateTier::Archive => archive_bytes += obj.size_bytes,
+                            CloudStateTier::Media => media_bytes += obj.size_bytes,
+                        }
                     }
                 }
                 Ok(CloudStateQuota {
-                    owner_type: "user".into(),
-                    owner_id: user_id,
-                    used_bytes: used,
-                    limit_bytes: 5 * 1024 * 1024 * 1024,
-                    object_count: count,
+                    plan: "pro".into(),
+                    brain_unlimited: true,
+                    brain_bytes,
+                    archive_bytes,
+                    media_bytes,
+                    tier2_used_bytes: archive_bytes + media_bytes,
+                    tier2_limit_bytes: 5 * 1024 * 1024 * 1024,
+                    tier2_default_ttl_days: Some(90),
                 })
             })
         }
@@ -1115,23 +1345,43 @@ pub mod mock {
             &self,
             body: &CloudStateObjectUploadStart,
         ) -> BoxFuture<'_, CoreResult<CloudStateObjectUploadTicket>> {
+            let user_id = self.user_id.clone();
             let body = body.clone();
             Box::pin(async move {
                 let mut st = self.server.state.locked();
+                check_acl(&st, &body.scope_id, &user_id)?;
                 st.next_upload_seq += 1;
+                let object_id = body
+                    .object_id
+                    .unwrap_or_else(|| Uuid::new_v4().hyphenated().to_string());
+                let upload_id = Uuid::new_v4().hyphenated().to_string();
                 let r2_key = format!(
                     "cloud-state/{}/{}/{}/{}.bin",
                     body.scope_id,
                     body.tier.as_str(),
-                    body.object_id,
+                    object_id,
                     st.next_upload_seq
                 );
+                st.pending_uploads.insert(
+                    upload_id.clone(),
+                    PendingUpload {
+                        object_id: object_id.clone(),
+                        scope_id: body.scope_id.clone(),
+                        tier: body.tier,
+                        epoch: body.epoch,
+                        r2_key: r2_key.clone(),
+                        size_bytes: body.size_bytes,
+                    },
+                );
                 Ok(CloudStateObjectUploadTicket {
-                    object_id: body.object_id,
+                    upload_id,
+                    object_id,
+                    scope_id: body.scope_id,
+                    tier: body.tier,
+                    epoch: body.epoch,
                     upload_url: format!("mock-r2://{r2_key}"),
                     r2_key,
-                    expires_in_seconds: 900,
-                    max_bytes: body.size_bytes.max(1024),
+                    expires_at: now_iso(),
                 })
             })
         }
@@ -1152,34 +1402,44 @@ pub mod mock {
             object_id: &str,
             body: &CloudStateObjectUploadCommit,
         ) -> BoxFuture<'_, CoreResult<CloudStateObjectMeta>> {
+            let user_id = self.user_id.clone();
             let object_id = object_id.to_owned();
             let body = body.clone();
             Box::pin(async move {
                 let mut st = self.server.state.locked();
-                if !st.blobs.contains_key(&body.r2_key) {
+                let pending = st
+                    .pending_uploads
+                    .remove(&body.upload_id)
+                    .ok_or_else(|| CoreError::from("upload ticket not found"))?;
+                if pending.object_id != object_id {
+                    return Err(CoreError::from("upload ticket objectId mismatch"));
+                }
+                check_acl(&st, &pending.scope_id, &user_id)?;
+                if !st.blobs.contains_key(&pending.r2_key) {
                     return Err(CoreError::from("uploaded blob missing from mock R2"));
                 }
-                let expires_at =
-                    if body.tier == CloudStateTier::Brain || body.no_expiry == Some(true) {
+                let ttl_expires_at =
+                    if pending.tier == CloudStateTier::Brain || body.no_expiry == Some(true) {
                         None
                     } else {
-                        body.expires_at
+                        body.ttl_seconds
+                            .map(|secs| format!("2026-12-26T00:00:00Z+{secs}s"))
                     };
                 if let Some(flag) = body.no_expiry {
                     st.object_no_expiry.insert(object_id.clone(), flag);
                 }
                 let meta = CloudStateObjectMeta {
                     object_id: object_id.clone(),
-                    scope_id: body.scope_id,
-                    tier: body.tier,
-                    epoch: body.epoch,
+                    scope_id: pending.scope_id,
+                    tier: pending.tier,
+                    epoch: pending.epoch,
                     wrapped_dek: Some(body.wrapped_dek),
-                    r2_key: body.r2_key,
-                    size_bytes: body.size_bytes,
+                    r2_key: pending.r2_key,
+                    size_bytes: pending.size_bytes,
                     content_hmac: body.content_hmac,
+                    ttl_expires_at,
                     created_at: now_iso(),
                     updated_at: now_iso(),
-                    expires_at,
                     deleted_at: None,
                 };
                 st.objects.insert(object_id, meta.clone());
@@ -1196,14 +1456,7 @@ pub mod mock {
             let scope_id = scope_id.to_owned();
             Box::pin(async move {
                 let st = self.server.state.locked();
-                if st
-                    .revoked_members
-                    .contains(&(scope_id.clone(), user_id.clone()))
-                {
-                    return Err(CoreError::from(format!(
-                        "cloud state error (403 Forbidden): member {user_id} revoked from {scope_id}"
-                    )));
-                }
+                check_acl(&st, &scope_id, &user_id)?;
                 let objects = st
                     .objects
                     .values()
@@ -1229,22 +1482,20 @@ pub mod mock {
                 let Some(obj) = st.objects.get(&object_id) else {
                     return Ok(None);
                 };
-                if st
-                    .revoked_members
-                    .contains(&(obj.scope_id.clone(), user_id.clone()))
-                {
-                    return Err(CoreError::from(format!(
-                        "cloud state error (403 Forbidden): member {user_id} revoked from {}",
-                        obj.scope_id
-                    )));
-                }
+                check_acl(&st, &obj.scope_id, &user_id)?;
                 if obj.deleted_at.is_some() || obj.wrapped_dek.is_none() {
                     return Ok(None);
                 }
+                let uncompacted_delta_count = st
+                    .deltas
+                    .get(&object_id)
+                    .map(|list| list.len() as u32)
+                    .unwrap_or(0);
                 Ok(Some(CloudStateObjectGet {
                     download_url: format!("mock-r2://{}", obj.r2_key),
                     object: obj.clone(),
-                    expires_in_seconds: 900,
+                    download_expires_at: now_iso(),
+                    uncompacted_delta_count,
                 }))
             })
         }
@@ -1298,12 +1549,16 @@ pub mod mock {
             &self,
             object_id: &str,
         ) -> BoxFuture<'_, CoreResult<CloudStateObjectDeleteResult>> {
+            let user_id = self.user_id.clone();
             let object_id = object_id.to_owned();
             Box::pin(async move {
                 let mut st = self.server.state.locked();
+                if let Some(obj) = st.objects.get(&object_id) {
+                    let scope_id = obj.scope_id.clone();
+                    check_acl(&st, &scope_id, &user_id)?;
+                }
                 let deleted_at = now_iso();
-                let shredded = if let Some(obj) = st.objects.get_mut(&object_id) {
-                    // Instant crypto-shredding: null out wrapped_dek + prune deltas.
+                let r2_deleted = if let Some(obj) = st.objects.get_mut(&object_id) {
                     obj.wrapped_dek = None;
                     obj.deleted_at = Some(deleted_at.clone());
                     true
@@ -1313,8 +1568,8 @@ pub mod mock {
                 st.deltas.remove(&object_id);
                 Ok(CloudStateObjectDeleteResult {
                     object_id,
-                    shredded,
-                    deleted_at,
+                    shredded_at: deleted_at,
+                    r2_deleted,
                 })
             })
         }
@@ -1324,26 +1579,35 @@ pub mod mock {
             object_id: &str,
             body: &CloudStateDeltaAppend,
         ) -> BoxFuture<'_, CoreResult<CloudStateDelta>> {
+            let user_id = self.user_id.clone();
             let object_id = object_id.to_owned();
             let body = body.clone();
             Box::pin(async move {
                 let mut st = self.server.state.locked();
+                let obj = st
+                    .objects
+                    .get(&object_id)
+                    .ok_or_else(|| CoreError::from("cloud state object not found"))?;
+                let scope_id = obj.scope_id.clone();
+                check_acl(&st, &scope_id, &user_id)?;
                 let size_bytes = STANDARD
-                    .decode(&body.ciphertext_b64)
+                    .decode(&body.sealed_delta)
                     .map(|b| b.len() as u64)
-                    .unwrap_or(body.ciphertext_b64.len() as u64);
+                    .unwrap_or(body.sealed_delta.len() as u64);
+                let list = st.deltas.entry(object_id).or_default();
+                let seq = body
+                    .seq
+                    .unwrap_or_else(|| list.iter().map(|d| d.seq).max().unwrap_or(0) + 1);
+                if list.iter().any(|d| d.seq == seq) {
+                    return Err(CoreError::from("duplicate cloud state delta seq"));
+                }
                 let delta = CloudStateDelta {
-                    object_id: object_id.clone(),
-                    scope_id: body.scope_id,
-                    seq: body.seq,
-                    ciphertext_b64: body.ciphertext_b64,
+                    seq,
+                    epoch: body.epoch,
+                    sealed_delta: body.sealed_delta,
                     size_bytes,
                     created_at: now_iso(),
                 };
-                let list = st.deltas.entry(object_id).or_default();
-                if list.iter().any(|d| d.seq == delta.seq) {
-                    return Err(CoreError::from("duplicate cloud state delta seq"));
-                }
                 list.push(delta.clone());
                 list.sort_by_key(|d| d.seq);
                 Ok(delta)
@@ -1355,9 +1619,18 @@ pub mod mock {
             object_id: &str,
             after_seq: Option<u64>,
         ) -> BoxFuture<'_, CoreResult<CloudStateDeltaList>> {
+            let user_id = self.user_id.clone();
             let object_id = object_id.to_owned();
             Box::pin(async move {
                 let st = self.server.state.locked();
+                let scope_id = st
+                    .objects
+                    .get(&object_id)
+                    .map(|o| o.scope_id.clone())
+                    .unwrap_or_default();
+                if !scope_id.is_empty() {
+                    check_acl(&st, &scope_id, &user_id)?;
+                }
                 let deltas = st
                     .deltas
                     .get(&object_id)
@@ -1368,7 +1641,11 @@ pub mod mock {
                             .collect()
                     })
                     .unwrap_or_default();
-                Ok(CloudStateDeltaList { object_id, deltas })
+                Ok(CloudStateDeltaList {
+                    object_id,
+                    scope_id,
+                    deltas,
+                })
             })
         }
 
@@ -1377,37 +1654,50 @@ pub mod mock {
             object_id: &str,
             body: &CloudStateCompactRequest,
         ) -> BoxFuture<'_, CoreResult<CloudStateCompactResult>> {
+            let user_id = self.user_id.clone();
             let object_id = object_id.to_owned();
             let body = body.clone();
             Box::pin(async move {
                 let mut st = self.server.state.locked();
-                if !st.blobs.contains_key(&body.r2_key) {
+                let pending = st
+                    .pending_uploads
+                    .remove(&body.upload_id)
+                    .ok_or_else(|| CoreError::from("compaction upload ticket not found"))?;
+                if pending.object_id != object_id {
+                    return Err(CoreError::from(
+                        "compaction upload ticket objectId mismatch",
+                    ));
+                }
+                check_acl(&st, &pending.scope_id, &user_id)?;
+                if !st.blobs.contains_key(&pending.r2_key) {
                     return Err(CoreError::from("compacted blob missing from mock R2"));
                 }
+                let previous_r2_deleted = st.objects.contains_key(&object_id);
                 let meta = CloudStateObjectMeta {
                     object_id: object_id.clone(),
-                    scope_id: body.scope_id,
-                    tier: CloudStateTier::Archive,
+                    scope_id: pending.scope_id,
+                    tier: pending.tier,
                     epoch: body.epoch,
                     wrapped_dek: Some(body.wrapped_dek),
-                    r2_key: body.r2_key,
-                    size_bytes: body.size_bytes,
+                    r2_key: pending.r2_key,
+                    size_bytes: pending.size_bytes,
                     content_hmac: body.content_hmac,
+                    ttl_expires_at: None,
                     created_at: now_iso(),
                     updated_at: now_iso(),
-                    expires_at: None,
                     deleted_at: None,
                 };
                 st.objects.insert(object_id.clone(), meta.clone());
                 let mut pruned = 0u64;
                 if let Some(list) = st.deltas.get_mut(&object_id) {
                     let before = list.len();
-                    list.retain(|d| d.seq > body.compacted_up_to_seq);
+                    list.retain(|d| d.seq > body.up_to_seq);
                     pruned = (before - list.len()) as u64;
                 }
                 Ok(CloudStateCompactResult {
                     object: meta,
-                    deltas_pruned: pruned,
+                    compacted_deltas: pruned,
+                    previous_r2_deleted,
                 })
             })
         }

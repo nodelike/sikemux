@@ -85,12 +85,24 @@ pub fn deterministic_object_id(domain: &str, scope_id: &str, logical_key: &str) 
     uuid::Uuid::from_bytes(bytes).hyphenated().to_string()
 }
 
+pub fn org_scope_id(org_id: &str) -> String {
+    format!("org:{org_id}")
+}
+
+pub fn org_project_scope_id(org_id: &str, org_project_id: &str) -> String {
+    format!("project:{org_id}:{org_project_id}")
+}
+
 pub fn identity_bundle_object_id(user_id: &str) -> String {
     deterministic_object_id("identity-bundle", &format!("personal:{user_id}"), user_id)
 }
 
 pub fn brain_object_id(scope_id: &str) -> String {
     deterministic_object_id("tier1-brain", scope_id, "latest")
+}
+
+pub fn project_memory_object_id(scope_id: &str) -> String {
+    deterministic_object_id("org-project-memory", scope_id, "latest")
 }
 
 pub fn chat_archive_object_id(scope_id: &str, chat_id: &str) -> String {

@@ -719,7 +719,8 @@ async fn two_host_brain_archive_deltas_compaction_unified_diff_redaction_and_cry
         .delete_chat_archive(&scope_id, "chat-42")
         .await
         .expect("delete chat archive");
-    assert!(del.shredded);
+    assert!(del.r2_deleted);
+    assert!(!del.shredded_at.is_empty());
     let obj_id = chat_archive_object_id(&scope_id, "chat-42");
     assert!(server
         .raw_object_meta(&obj_id)
@@ -1060,7 +1061,6 @@ async fn shared_org_scope_sync_filters_sensitive_entries_and_rotates_on_revoke()
             "org:acme",
             &sikemux_remote::server::cloud_state::ScopeMemberRevoke {
                 member_user_id: "usr_bob".to_owned(),
-                reason: Some("left team".to_owned()),
             },
         )
         .await
@@ -1598,7 +1598,6 @@ async fn scope_revocation_403_evicts_source_blob_cache_and_mirror() {
             "org:acme",
             &sikemux_remote::server::cloud_state::ScopeMemberRevoke {
                 member_user_id: "usr_bob".to_owned(),
-                reason: Some("revoked".to_owned()),
             },
         )
         .await

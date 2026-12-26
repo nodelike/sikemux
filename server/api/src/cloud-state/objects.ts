@@ -23,11 +23,7 @@ import type { ServerExtension } from "../extension.ts";
 import { ApiFailure } from "../http.ts";
 import type { Logger } from "../log.ts";
 import type { R2Client } from "../storage/r2.ts";
-import {
-  assertScopeId,
-  assertUuid,
-  requireActiveScopeMember,
-} from "./store.ts";
+import { assertScopeId, assertUuid, authorizeScopeAccess } from "./store.ts";
 
 const CLOUD_STATE_PREFIX = "cloud-state/";
 const UPLOAD_TICKET_SECONDS = 900;
@@ -239,7 +235,7 @@ export async function startObjectUpload(
 ): Promise<CloudStateObjectUploadTicket> {
   const store = requireR2(r2);
   assertScopeId(body.scopeId);
-  await requireActiveScopeMember(db, body.scopeId, userId);
+  await authorizeScopeAccess(db, body.scopeId, userId, "write", extension);
 
   const epochRow = await db
     .selectFrom("scope_epochs")
@@ -359,7 +355,7 @@ export async function commitObjectUpload(
     );
   }
 
-  await requireActiveScopeMember(db, upload.scope_id, userId);
+  await authorizeScopeAccess(db, upload.scope_id, userId, "write", extension);
 
   const head = await store.head(upload.r2_key);
   if (!head) {
@@ -493,8 +489,9 @@ export async function listScopeObjects(
   scopeId: string,
   userId: string,
   tier?: CloudStateTier,
+  extension?: ServerExtension,
 ): Promise<CloudStateObjectList> {
-  await requireActiveScopeMember(db, scopeId, userId);
+  await authorizeScopeAccess(db, scopeId, userId, "read", extension);
   const now = new Date();
   let query = db
     .selectFrom("cloud_state_objects")
@@ -521,6 +518,7 @@ export async function getCloudStateObject(
   r2: R2Client | null,
   objectId: string,
   userId: string,
+  extension?: ServerExtension,
 ): Promise<CloudStateObjectGet> {
   const store = requireR2(r2);
   assertUuid(objectId, "objectId");
@@ -539,7 +537,7 @@ export async function getCloudStateObject(
     throw new ApiFailure(404, "not_found", "Cloud state object not found.");
   }
 
-  await requireActiveScopeMember(db, row.scope_id, userId);
+  await authorizeScopeAccess(db, row.scope_id, userId, "read", extension);
 
   const countRow = await db
     .selectFrom("cloud_state_deltas")
@@ -570,6 +568,7 @@ export async function deleteObjectCryptoShred(
   objectId: string,
   userId: string,
   log?: Logger,
+  extension?: ServerExtension,
 ): Promise<CloudStateObjectDeleteResult> {
   assertUuid(objectId, "objectId");
 
@@ -586,7 +585,13 @@ export async function deleteObjectCryptoShred(
       throw new ApiFailure(404, "not_found", "Cloud state object not found.");
     }
 
-    const membership = await requireActiveScopeMember(tx, row.scope_id, userId);
+    const membership = await authorizeScopeAccess(
+      tx,
+      row.scope_id,
+      userId,
+      "write",
+      extension,
+    );
     if (row.owner_user_id !== userId && membership.role !== "owner") {
       throw new ApiFailure(
         403,
@@ -649,6 +654,7 @@ export async function appendObjectDelta(
   objectId: string,
   userId: string,
   body: CloudStateDeltaAppend,
+  extension?: ServerExtension,
 ): Promise<CloudStateDelta> {
   assertUuid(objectId, "objectId");
 
@@ -665,7 +671,7 @@ export async function appendObjectDelta(
       throw new ApiFailure(404, "not_found", "Cloud state object not found.");
     }
 
-    await requireActiveScopeMember(tx, obj.scope_id, userId);
+    await authorizeScopeAccess(tx, obj.scope_id, userId, "write", extension);
 
     const stats = await tx
       .selectFrom("cloud_state_deltas")
@@ -734,6 +740,7 @@ export async function listObjectDeltas(
   objectId: string,
   userId: string,
   afterSeq?: string,
+  extension?: ServerExtension,
 ): Promise<CloudStateDeltaList> {
   assertUuid(objectId, "objectId");
   const now = new Date();
@@ -750,7 +757,7 @@ export async function listObjectDeltas(
     throw new ApiFailure(404, "not_found", "Cloud state object not found.");
   }
 
-  await requireActiveScopeMember(db, obj.scope_id, userId);
+  await authorizeScopeAccess(db, obj.scope_id, userId, "read", extension);
 
   let query = db
     .selectFrom("cloud_state_deltas")
@@ -851,7 +858,7 @@ export async function compactObjectDeltas(
           "Upload scope does not match target object scope.",
         );
       }
-      await requireActiveScopeMember(tx, obj.scope_id, userId);
+      await authorizeScopeAccess(tx, obj.scope_id, userId, "write", extension);
 
       const usage = await computeTierUsage(tx, userId);
       const replacingBytes = obj.tier !== "brain" ? Number(obj.size_bytes) : 0;
