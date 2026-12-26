@@ -1,4 +1,12 @@
-import type { AccountEvent, Org, OrgRole, TeamAccess } from "@sikemux/protocol";
+import type {
+  AccountEvent,
+  Org,
+  OrgAuditEntry,
+  OrgMember,
+  OrgRole,
+  OrgTeam,
+  TeamAccess,
+} from "@sikemux/protocol";
 import type { ComponentType, ReactNode } from "react";
 
 import type { Follow } from "./kit/index.ts";
@@ -7,6 +15,7 @@ import type { Follow } from "./kit/index.ts";
 export type OrgPart = {
   org: Org;
   team: TeamAccess;
+  access: OrgAccess;
   /** The parts of the address under the page. */
   under: string[];
   follow: Follow;
@@ -44,6 +53,13 @@ export type OrgAccess = {
   sees: (page: string) => boolean | "pending" | undefined;
   /** How much on a page waits for the person, said beside its name. */
   count: (page: string) => number | undefined;
+  /** What seats come from when the org doesn't buy a Team plan here. */
+  plan?: {
+    /** Said after the person's role. */
+    word: string;
+    /** The org page that tells of it. */
+    page: string;
+  };
 };
 
 const PLAIN: OrgAccess = { sees: () => undefined, count: () => undefined };
@@ -69,18 +85,77 @@ type Slot = ComponentType<SlotPart>;
 export const slots: {
   policyTop: Slot[];
   policyEnd: Slot[];
-  settingsEnd: Slot[];
   /** Drawn in place of the repository approvals and sources on Policies. */
   policyRepos?: Slot;
 } = {
   policyTop: [],
   policyEnd: [],
-  settingsEnd: [],
 };
 
 export function Slots({
   at,
   ...part
-}: SlotPart & { at: "policyTop" | "policyEnd" | "settingsEnd" }) {
+}: SlotPart & { at: "policyTop" | "policyEnd" }) {
   return slots[at].map((Part, index) => <Part key={index} {...part} />);
+}
+
+/** A tab beside a core page's own, one step further down its address. */
+export type ExtraTab = {
+  path: string;
+  name: string;
+  /** `null` while it is being counted. */
+  count?: number | null;
+  body: ReactNode;
+};
+
+const NO_TABS: ExtraTab[] = [];
+
+export function useSettingsTabs(_part: SlotPart): ExtraTab[] {
+  return NO_TABS;
+}
+
+/** The group is unset while it loads. */
+export function useGroupTabs(_part: SlotPart, _group?: OrgTeam): ExtraTab[] {
+  return NO_TABS;
+}
+
+/** The member is unset while they load. */
+export function useMemberTabs(
+  _part: SlotPart,
+  _member?: OrgMember,
+): ExtraTab[] {
+  return NO_TABS;
+}
+
+/** What this edition knows about groups that the core doesn't, by the group's id. */
+export type GroupNotes = {
+  badge?: (group: string) => ReactNode;
+  /** Said over the group's page. */
+  notice?: (group: string) => ReactNode;
+  /** How someone came to be in a group, and why they can't be taken out here when they can't. */
+  source?: (group: string, member: string) => { from: string; held?: string };
+  /** What else deleting it does. */
+  deleting?: (group: string) => ReactNode;
+};
+
+const NO_NOTES: GroupNotes = {};
+
+export function useGroupNotes(_part: SlotPart): GroupNotes {
+  return NO_NOTES;
+}
+
+export type AuditPart = string | { b: string };
+
+/** An entry of the audit log in this edition's words, read after the name of who did it. */
+export type AuditWords = {
+  words: AuditPart[];
+  icon?: ReactNode;
+  badge?: ReactNode;
+};
+
+const CORE_WORDS = (_entry: OrgAuditEntry): AuditWords | undefined => undefined;
+
+/** Words an entry, or leaves it to the core. */
+export function useAuditWords(_org: Org): typeof CORE_WORDS {
+  return CORE_WORDS;
 }

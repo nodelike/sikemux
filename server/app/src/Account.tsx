@@ -255,6 +255,7 @@ export function Account({
     org: current.org,
     team,
     under: route?.under ?? [],
+    access,
     follow,
     go,
   };

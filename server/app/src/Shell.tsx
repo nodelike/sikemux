@@ -114,7 +114,7 @@ export function ConsoleShell({
   const items = current ? pagesOf(current, billed, access, asks) : you;
   const own = user?.fullName || user?.username || "Personal";
   const name = current?.name ?? own;
-  const under = current ? standing(current, team) : OWN_ACCOUNT;
+  const under = current ? standing(current, team, access) : OWN_ACCOUNT;
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (
@@ -239,8 +239,8 @@ const planWord = (org: Org, team: TeamAccess) =>
         ? "Frozen"
         : "Paused";
 
-const standing = (org: Org, team: TeamAccess) =>
-  `${ROLE_WORDS[org.role]}, ${planWord(org, team)}`;
+const standing = (org: Org, team: TeamAccess, access: OrgAccess) =>
+  `${ROLE_WORDS[org.role]}, ${access.plan?.word ?? planWord(org, team)}`;
 
 function pagesOf(
   org: Org,

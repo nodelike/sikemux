@@ -8,7 +8,7 @@ import { IconPlus, IconRefresh, IconUsers } from "@shared/ui/Icons";
 import { useState } from "react";
 
 import { useClient } from "./client.ts";
-import type { OrgPart } from "./extensions.tsx";
+import { useGroupNotes, type OrgPart } from "./extensions.tsx";
 import { GroupName, GroupPage, GroupTable } from "./Groups.tsx";
 import { InviteDialog, InviteTable } from "./Invites.tsx";
 import { MemberPage } from "./Member.tsx";
@@ -43,19 +43,16 @@ import {
 
 /** Everyone in the org, its open invites and its groups, with a page for each person and group. */
 export function PeoplePage({
-  org,
-  team,
   version,
-  under,
-  follow,
-  go,
   reload,
   onLeft,
+  ...place
 }: OrgPart & {
   version: number;
   reload: () => Promise<void>;
   onLeft: () => Promise<void>;
 }) {
+  const { org, team, access, under, follow, go } = place;
   const client = useClient();
   const say = useToast();
   const [dialog, setDialog] = useState<"invite" | "group">();
@@ -88,8 +85,10 @@ export function PeoplePage({
       : loaded.data?.teams;
   const open = changeable(org, team);
   const editable = manager && open;
+  const part = { ...place, editable };
+  const notes = useGroupNotes(part);
   const free = freeSeats(org);
-  const [part, id] = under;
+  const [kind, id] = under;
   const list = orgPath(org.id);
   const invitesAt = orgPath(org.id, "people", "invites");
   const groupsAt = orgPath(org.id, "people", "groups");
@@ -119,11 +118,11 @@ export function PeoplePage({
       </Page>
     );
 
-  if (id && (part === "m" || part === "groups")) {
+  if (id && (kind === "m" || kind === "groups")) {
     const member =
-      part === "m" ? members?.find((each) => each.id === id) : undefined;
+      kind === "m" ? members?.find((each) => each.id === id) : undefined;
     const group =
-      part === "groups" ? teams?.find((each) => each.id === id) : undefined;
+      kind === "groups" ? teams?.find((each) => each.id === id) : undefined;
     if (loaded.data && !member && !group)
       return (
         <Page
@@ -131,56 +130,53 @@ export function PeoplePage({
             <Crumbs
               follow={follow}
               above={[{ name: "People & groups", to: list }]}
-              here={part === "m" ? "Member" : "Group"}
+              here={kind === "m" ? "Member" : "Group"}
             />
           }
-          title={part === "m" ? "Nobody here" : "No such group"}
+          title={kind === "m" ? "Nobody here" : "No such group"}
           sub={
-            part === "m"
+            kind === "m"
               ? `They may have left ${org.name}.`
               : "It may have been deleted."
           }
         />
       );
-    return part === "m" ? (
+    return kind === "m" ? (
       <MemberPage
         key={id}
-        org={org}
+        part={part}
         member={member}
         soleOwner={
           member?.role === "owner" &&
           members?.filter(({ role }) => role === "owner").length === 1
         }
         groups={teams}
+        notes={notes}
         open={open}
-        editable={editable}
-        follow={follow}
-        go={go}
         onChanged={changed}
         onLeft={onLeft}
       />
     ) : (
       <GroupPage
         key={id}
-        org={org}
+        part={part}
         group={group}
         members={members}
-        editable={editable}
-        follow={follow}
-        go={go}
+        notes={notes}
         onChanged={changed}
       />
     );
   }
 
   const tab =
-    part === "groups"
+    kind === "groups"
       ? groupsAt
-      : part === "invites" && manager
+      : kind === "invites" && manager
         ? invitesAt
         : list;
   const boss = members?.find(({ role }) => role === "owner")?.name;
   const billing = orgPath(org.id, "billing");
+  const bought = !access.plan && !org.preview;
   const full = editable && free === 0;
   const invite = () => {
     setMade(undefined);
@@ -192,7 +188,7 @@ export function PeoplePage({
       <IconPlus size={14} />
       New group
     </Btn>
-  ) : full && !org.preview && org.role === "owner" ? (
+  ) : full && bought && org.role === "owner" ? (
     <a
       className={btnClass({ primary: true })}
       href={billing}
@@ -239,12 +235,12 @@ export function PeoplePage({
             <Notice
               icon={<IconUsers size={16} />}
               title={
-                org.preview
+                org.preview && !access.plan
                   ? `The preview holds ${org.seats.limit} people`
                   : "Every seat is taken"
               }
             >
-              {org.preview
+              {!bought
                 ? "Revoke an invite or remove someone to free a seat."
                 : org.role === "owner"
                   ? "Add seats, or revoke an invite to free one."
@@ -266,6 +262,7 @@ export function PeoplePage({
           org={org}
           members={members}
           groups={teams}
+          access={access}
           follow={follow}
           onInvite={editable && free > 0 ? invite : undefined}
           asks={manager ? undefined : (boss ?? "an owner")}
@@ -276,7 +273,12 @@ export function PeoplePage({
             <span className="dim">
               Each open invite holds a seat for 7 days.
             </span>
-            <SeatCount org={org} members={members?.length} follow={follow} />
+            <SeatCount
+              org={org}
+              members={members?.length}
+              access={access}
+              follow={follow}
+            />
           </Toolbar>
           <InviteTable
             org={org}
@@ -298,6 +300,7 @@ export function PeoplePage({
           org={org}
           groups={teams}
           members={members}
+          notes={notes}
           editable={editable}
           follow={follow}
           onNew={() => setDialog("group")}
@@ -353,6 +356,7 @@ function MemberTable({
   org,
   members,
   groups,
+  access,
   follow,
   onInvite,
   asks,
@@ -361,6 +365,7 @@ function MemberTable({
   /** Unset while loading. */
   members?: OrgMember[];
   groups?: OrgTeam[];
+  access: OrgPart["access"];
   follow: OrgPart["follow"];
   /** Offered while you are alone here and there is a seat free. */
   onInvite?: () => void;
@@ -414,7 +419,12 @@ function MemberTable({
             ))}
           </div>
         ) : null}
-        <SeatCount org={org} members={members?.length} follow={follow} />
+        <SeatCount
+          org={org}
+          members={members?.length}
+          access={access}
+          follow={follow}
+        />
       </Toolbar>
       {!shown ? (
         <SkeletonTable

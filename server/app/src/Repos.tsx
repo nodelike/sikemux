@@ -166,10 +166,15 @@ export function RequestRow({
   );
 }
 
+export type FixedSource = { host: string; name: string; detail: string };
+
+const NO_SOURCES: FixedSource[] = [];
+
 /** Where repositories may come from without anyone approving them. */
 export function RepoSources({
   org,
   rules,
+  also = NO_SOURCES,
   manager,
   editable,
   onChanged,
@@ -177,6 +182,8 @@ export function RepoSources({
   org: Org;
   /** Unset while loading. */
   rules?: OrgRepoRule[];
+  /** Sources an edition's own settings add, which can't be removed here. */
+  also?: FixedSource[];
   /** Whether they are an owner or admin, who can remove one even while the org is frozen. */
   manager: boolean;
   /** Whether one can be added now. */
@@ -186,12 +193,13 @@ export function RepoSources({
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<OrgRepoRule>();
   const add = () => setAdding(true);
+  const total = rules ? rules.length + also.length : 0;
   return (
     <Section
       label="Approved repository sources"
-      count={rules?.length || undefined}
+      count={total || undefined}
       aside={
-        editable && rules?.length ? (
+        editable && total ? (
           <Btn small onClick={add}>
             <IconPlus size={14} />
             Add source
@@ -199,14 +207,14 @@ export function RepoSources({
         ) : undefined
       }
       foot={
-        rules?.length
+        total
           ? "Repositories from these connect right away. Any others wait for an admin. Source code and local paths never leave anyone's hosts."
           : undefined
       }
     >
       {!rules ? (
         <SkeletonRows rows={2} lead="squircle" />
-      ) : rules.length === 0 ? (
+      ) : total === 0 ? (
         <Card>
           <EmptyState
             title="Any repository can be connected"
@@ -246,6 +254,14 @@ export function RepoSources({
               }
             />
           ))}
+          {also.map(({ host, name, detail }) => (
+            <Row
+              key={`${name} ${detail}`}
+              lead={<ForgeTile host={host} />}
+              name={name}
+              detail={detail}
+            />
+          ))}
         </Rows>
       )}
       {adding ? (
@@ -262,7 +278,7 @@ export function RepoSources({
         <RemoveSource
           org={org}
           rule={removing}
-          last={rules?.length === 1}
+          last={total === 1}
           onRemoved={(text) => {
             setRemoving(undefined);
             onChanged(text);

@@ -1,9 +1,17 @@
 import type { Org, OrgMember, OrgTeam } from "@sikemux/protocol";
-import { IconPencil, IconPlus, IconTrash, IconUsers } from "@shared/ui/Icons";
-import { useState } from "react";
+import {
+  IconLock,
+  IconPencil,
+  IconPlus,
+  IconTrash,
+  IconUsers,
+} from "@shared/ui/Icons";
+import { useState, type ReactNode } from "react";
 
 import { problemText } from "./api.ts";
 import { useClient } from "./client.ts";
+import { useGroupTabs, type GroupNotes, type SlotPart } from "./extensions.tsx";
+import { withTabs } from "./ExtraTabs.tsx";
 import { orgPath } from "./navigation.ts";
 import { ROLE_WORDS } from "./orgs.ts";
 import { Picker } from "./Picker.tsx";
@@ -47,6 +55,7 @@ export function GroupTable({
   org,
   groups,
   members,
+  notes,
   editable,
   follow,
   onNew,
@@ -55,6 +64,7 @@ export function GroupTable({
   /** Unset while loading. */
   groups?: OrgTeam[];
   members?: OrgMember[];
+  notes: GroupNotes;
   editable: boolean;
   follow: Follow;
   onNew: () => void;
@@ -91,9 +101,12 @@ export function GroupTable({
                       </Tile>
                     }
                     name={
-                      <a className="go" href={to} onClick={follow(to)}>
-                        {group.name}
-                      </a>
+                      <>
+                        <a className="go" href={to} onClick={follow(to)}>
+                          {group.name}
+                        </a>
+                        {notes.badge?.(group.id)}
+                      </>
                     }
                   />
                 </Td>
@@ -150,31 +163,40 @@ export function GroupTable({
   );
 }
 
-const PEOPLE: Column[] = [
+const people = (sourced: boolean): Column[] => [
   { name: "Name", width: "minmax(0, 1.6fr)" },
   { name: "Role", width: "minmax(130px, 0.7fr)", from: "mid" },
+  ...(sourced
+    ? [{ name: "Source", width: "minmax(0, 1fr)", from: "mid" as const }]
+    : []),
   { name: "Joined", width: "112px", from: "wide" },
   { width: "88px" },
 ];
 
+/** Stands where Remove would, saying why there is none. */
+export function Held({ why }: { why: string }) {
+  return (
+    <span className="dim" role="img" aria-label={why} title={why}>
+      <IconLock size={14} />
+    </span>
+  );
+}
+
 export function GroupPage({
-  org,
+  part,
   group,
   members,
-  editable,
-  follow,
-  go,
+  notes,
   onChanged,
 }: {
-  org: Org;
+  part: SlotPart;
   /** Unset while loading. */
   group?: OrgTeam;
   members?: OrgMember[];
-  editable: boolean;
-  follow: Follow;
-  go: (to: string) => void;
+  notes: GroupNotes;
   onChanged: (text: string, undo?: () => Promise<void>) => void;
 }) {
+  const { org, editable, follow, go } = part;
   const client = useClient();
   const [query, setQuery] = useState("");
   const [dialog, setDialog] = useState<"add" | "rename" | "delete">();
@@ -189,6 +211,20 @@ export function GroupPage({
     nameOf(member).toLowerCase().includes(wanted),
   );
   const close = () => setDialog(undefined);
+  const { source } = notes;
+  const extra = useGroupTabs(part, group);
+  const [, id = ""] = part.under;
+  const { tabs, body } = withTabs({
+    label: "Group",
+    home: {
+      to: `${list}/${id}`,
+      name: "Members",
+      count: inside?.length ?? null,
+    },
+    extra,
+    at: part.under[2],
+    follow,
+  });
 
   const put = async (id: string, member: OrgMember, on: boolean) => {
     const routes = await client("change a group");
@@ -236,7 +272,18 @@ export function GroupPage({
           <IconUsers size={16} />
         </Tile>
       }
-      title={group?.name ?? <Skeleton size={150} />}
+      title={
+        group ? (
+          <>
+            {group.name}
+            {notes.badge?.(group.id)}
+          </>
+        ) : (
+          <Skeleton size={150} />
+        )
+      }
+      tabs={tabs}
+      notice={group && !body ? notes.notice?.(group.id) : undefined}
       sub={
         group ? (
           `Created ${formatDay(group.createdAt, "long")}`
@@ -268,24 +315,37 @@ export function GroupPage({
         ) : undefined
       }
     >
-      <Toolbar>
-        <SearchBar label="Find a member" value={query} onChange={setQuery} />
-        <span className="grow" />
-        {group && editable ? addPeople : null}
-      </Toolbar>
+      {body ? null : (
+        <Toolbar>
+          <SearchBar label="Find a member" value={query} onChange={setQuery} />
+          <span className="grow" />
+          {group && editable ? addPeople : null}
+        </Toolbar>
+      )}
       <Problem>{problem}</Problem>
-      {!group || !shown ? (
+      {body ? (
+        body
+      ) : !group || !shown ? (
         <SkeletonTable
           label="Members"
-          cols={PEOPLE}
+          cols={people(Boolean(source))}
           rows={5}
           lead="circle"
-          cells={[{ shape: "pill", size: 62 }, { size: 62 }, null]}
+          cells={[
+            { shape: "pill", size: 62 },
+            ...(source ? [{ size: 90 }] : []),
+            { size: 62 },
+            null,
+          ]}
         />
       ) : (
-        <DataTable label={`Members of ${group.name}`} cols={PEOPLE}>
+        <DataTable
+          label={`Members of ${group.name}`}
+          cols={people(Boolean(source))}
+        >
           {shown.map((member) => {
             const to = orgPath(org.id, "people", "m", member.id);
+            const came = source?.(group.id, member.id);
             return (
               <Tr key={member.id}>
                 <Td>
@@ -304,9 +364,12 @@ export function GroupPage({
                 <Td from="mid">
                   <Badge>{ROLE_WORDS[member.role]}</Badge>
                 </Td>
+                {came ? <Td from="mid">{came.from}</Td> : null}
                 <Td from="wide">{formatDay(member.joinedAt, "short")}</Td>
                 <Td end>
-                  {editable ? (
+                  {came?.held ? (
+                    <Held why={came.held} />
+                  ) : editable ? (
                     <Btn
                       quiet
                       small
@@ -369,6 +432,7 @@ export function GroupPage({
         <DeleteGroup
           org={org}
           group={group}
+          also={notes.deleting?.(group.id)}
           onDeleted={() => {
             go(list);
             onChanged(`Deleted ${group.name}`);
@@ -445,11 +509,13 @@ export function GroupName({
 function DeleteGroup({
   org,
   group,
+  also,
   onDeleted,
   onClose,
 }: {
   org: Org;
   group: OrgTeam;
+  also: ReactNode;
   onDeleted: () => void;
   onClose: () => void;
 }) {
@@ -475,6 +541,7 @@ function DeleteGroup({
         )
       }
     >
+      {also}
       <p>The people in it stay in {org.name}.</p>
     </Confirm>
   );
