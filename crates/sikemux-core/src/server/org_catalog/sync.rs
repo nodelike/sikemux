@@ -44,6 +44,7 @@ pub(crate) struct CatalogSync {
     run_lock: Arc<Mutex<()>>,
     etags: std::sync::Mutex<HashMap<String, String>>,
     catalogs: std::sync::Mutex<HashMap<String, CachedOrgCatalog>>,
+    in_flight_publishes: std::sync::Mutex<HashMap<(String, String), usize>>,
 }
 
 impl Default for CatalogSync {
@@ -53,13 +54,85 @@ impl Default for CatalogSync {
             run_lock: Arc::new(Mutex::new(())),
             etags: std::sync::Mutex::new(HashMap::new()),
             catalogs: std::sync::Mutex::new(HashMap::new()),
+            in_flight_publishes: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+}
+
+/// RAII guard suppressing auto-materialization of a newly published org project while
+/// `publish_org` creates it on the server and binds the real local project.
+pub(crate) struct PublishGuard {
+    core: Arc<Core>,
+    key: (String, String),
+}
+
+impl Drop for PublishGuard {
+    fn drop(&mut self) {
+        let mut inflight = self.core.org_catalog_sync().in_flight_publishes.locked();
+        if let Some(count) = inflight.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inflight.remove(&self.key);
+            }
+        }
+        drop(inflight);
+        wake(&self.core);
+    }
+}
+
+/// Marks `(canonical_org, slug)` as actively being published so an immediate `catalog.changed`
+/// SSE event cannot spawn an empty managed stub before `connect_project` binds the real project.
+pub(crate) fn begin_publish(core: &Arc<Core>, canonical_org: &str, slug: &str) -> PublishGuard {
+    let key = (canonical_org.to_owned(), slug_key(slug));
+    *core
+        .org_catalog_sync()
+        .in_flight_publishes
+        .locked()
+        .entry(key.clone())
+        .or_insert(0) += 1;
+    PublishGuard {
+        core: Arc::clone(core),
+        key,
     }
 }
 
 impl CatalogSync {
     pub(crate) fn cached(&self, canonical_org: &str) -> Option<CachedOrgCatalog> {
         self.catalogs.locked().get(canonical_org).cloned()
+    }
+
+    pub(crate) fn in_flight_slugs_for(&self, canonical_org: &str) -> HashSet<String> {
+        self.in_flight_publishes
+            .locked()
+            .iter()
+            .filter(|((org, _), count)| org == canonical_org && **count > 0)
+            .map(|((_, slug), _)| slug.clone())
+            .collect()
+    }
+
+    pub(crate) fn upsert_cached_repo(
+        &self,
+        canonical_org: &str,
+        org_project_id: &str,
+        repo: OrgCatalogRepo,
+    ) {
+        let mut catalogs = self.catalogs.locked();
+        let Some(cached) = catalogs.get_mut(canonical_org) else {
+            return;
+        };
+        let Some(project) = cached
+            .catalog
+            .projects
+            .iter_mut()
+            .find(|p| p.id == org_project_id)
+        else {
+            return;
+        };
+        if let Some(existing) = project.repos.iter_mut().find(|r| r.id == repo.id) {
+            *existing = repo;
+        } else {
+            project.repos.push(repo);
+        }
     }
 
     pub(crate) fn store_cached(
@@ -147,7 +220,7 @@ pub(crate) fn fast_normalized_remote(url: &str) -> String {
     };
     let canonical_host = match host.as_str() {
         "ssh.github.com" => "github.com".to_owned(),
-        "altssh.bitbucket.org" => "bitbucket.org".to_owned(),
+        "ssh.bitbucket.org" | "altssh.bitbucket.org" => "bitbucket.org".to_owned(),
         "altssh.gitlab.com" => "gitlab.com".to_owned(),
         _ => host,
     };
@@ -240,7 +313,14 @@ pub(crate) struct ReconcileOutcome {
     pub repos_matched_in_memory: usize,
     pub created_dirs: Vec<PathBuf>,
     pub revoked_projects: Vec<(String, String)>,
+    pub renamed_identities: Vec<(String, String)>,
     pub changed: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ReconcileHints<'a> {
+    pub resolved_spaces: Option<&'a HashMap<String, String>>,
+    pub suppressed_slugs: Option<&'a HashSet<String>>,
 }
 
 fn build_org_link(canonical_org: &str, cproj: &OrgCatalogProject, now_ms: u64) -> OrgProjectLink {
@@ -441,6 +521,95 @@ fn merge_catalog_repos(
     matched_count
 }
 
+/// Immediately merges a single newly attached org repository into a linked local project's
+/// `repos` list so `project.list` sees `orgRepoId`, `remoteUrl`, `repoSlug`, `provider`, and
+/// `defaultBranch` without waiting on background sync.
+pub(crate) fn merge_single_org_repo(
+    project: &mut ProjectInfo,
+    crepo: &OrgCatalogRepo,
+    known_identities: &HashMap<PathBuf, Vec<String>>,
+    is_managed: &impl Fn(&Path) -> bool,
+) {
+    let identity_to_path =
+        build_identity_to_path(std::slice::from_ref(project), known_identities, is_managed);
+    let norm_id = catalog_repo_identity(crepo);
+    let label = if !crepo.alias.trim().is_empty() {
+        crepo.alias.trim().to_owned()
+    } else {
+        crepo
+            .repo_slug
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&crepo.id)
+            .to_owned()
+    };
+
+    let existing = project.repos.iter_mut().find(|repo| {
+        repo.org_repo_id.as_deref() == Some(crepo.id.as_str())
+            || norm_id.as_deref().is_some_and(|want| {
+                repo.identity
+                    .as_deref()
+                    .is_some_and(|have| have.eq_ignore_ascii_case(want))
+                    || repo
+                        .remote_url
+                        .as_deref()
+                        .is_some_and(|u| fast_normalized_remote(u).eq_ignore_ascii_case(want))
+                    || repo.path.as_ref().is_some_and(|p| {
+                        known_identities
+                            .get(p)
+                            .is_some_and(|ids| ids.iter().any(|id| id.eq_ignore_ascii_case(want)))
+                    })
+            })
+    });
+
+    if let Some(repo) = existing {
+        if repo.path.is_none() {
+            if let Some(found) = norm_id
+                .as_deref()
+                .and_then(|id| identity_to_path.get(id))
+                .cloned()
+            {
+                repo.path = Some(found);
+            }
+        }
+        repo.name = label;
+        repo.org_repo_id = Some(crepo.id.clone());
+        repo.identity = norm_id.or(repo.identity.clone());
+        repo.remote_url = Some(crepo.remote_url.clone());
+        repo.repo_slug = Some(crepo.repo_slug.clone());
+        repo.provider = Some(crepo.provider);
+        repo.default_branch = crepo.default_branch.clone();
+    } else {
+        let resolved_path = norm_id
+            .as_deref()
+            .and_then(|id| identity_to_path.get(id))
+            .cloned();
+        let primary = project.repos.is_empty();
+        project.repos.push(AttachedRepo {
+            id: format!("org-repo-{}", crepo.id),
+            name: label,
+            path: resolved_path,
+            primary,
+            identity: norm_id,
+            git: None,
+            code_host: None,
+            org_repo_id: Some(crepo.id.clone()),
+            remote_url: Some(crepo.remote_url.clone()),
+            repo_slug: Some(crepo.repo_slug.clone()),
+            provider: Some(crepo.provider),
+            default_branch: crepo.default_branch.clone(),
+            suggested_local_path: None,
+            existing_project: None,
+        });
+    }
+    if !project.repos.is_empty() && !project.repos.iter().any(|r| r.primary) {
+        if let Some(first) = project.repos.first_mut() {
+            first.primary = true;
+        }
+    }
+}
+
 fn project_identities_in_memory(
     project: &ProjectInfo,
     known_identities: &HashMap<PathBuf, Vec<String>>,
@@ -483,6 +652,7 @@ fn project_identities_in_memory(
 /// Pure, synchronous reconciliation of a single org's catalog against workspace projects.
 /// Performs ZERO disk I/O and ZERO git subprocesses; callers create `outcome.created_dirs`
 /// and purge plaintext vault cache for `outcome.revoked_projects`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reconcile_org_catalog(
     projects: &mut Vec<ProjectInfo>,
@@ -494,6 +664,40 @@ pub(crate) fn reconcile_org_catalog(
     is_managed: impl Fn(&Path) -> bool,
     managed_dir_for: impl Fn(&str) -> PathBuf,
 ) -> ReconcileOutcome {
+    reconcile_org_catalog_with_hints(
+        projects,
+        known_identities,
+        canonical_org,
+        org_space_id,
+        catalog,
+        now_ms,
+        &ReconcileHints::default(),
+        is_managed,
+        managed_dir_for,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconcile_org_catalog_with_hints(
+    projects: &mut Vec<ProjectInfo>,
+    known_identities: &HashMap<PathBuf, Vec<String>>,
+    canonical_org: &str,
+    org_space_id: Option<&str>,
+    catalog: &OrgCatalogResponse,
+    now_ms: u64,
+    hints: &ReconcileHints<'_>,
+    is_managed: impl Fn(&Path) -> bool,
+    managed_dir_for: impl Fn(&str) -> PathBuf,
+) -> ReconcileOutcome {
+    let is_in_space = |project: &ProjectInfo, space_id: &str| -> bool {
+        project.space.as_deref() == Some(space_id)
+            || (project.space.is_none()
+                && hints
+                    .resolved_spaces
+                    .and_then(|map| map.get(&project.id))
+                    .map(String::as_str)
+                    == Some(space_id))
+    };
     let mut outcome = ReconcileOutcome::default();
     let identity_to_path = build_identity_to_path(projects, known_identities, &is_managed);
     let mut seen_ids: HashSet<&str> = HashSet::new();
@@ -511,6 +715,7 @@ pub(crate) fn reconcile_org_catalog(
             })
         }) {
             let prev_sync_state = existing.org_project.as_ref().map(|l| l.org_sync_state);
+            let prev_identity = existing.identity.clone();
             let fallback_id = (!is_managed(&existing.path))
                 .then(|| {
                     existing
@@ -536,6 +741,11 @@ pub(crate) fn reconcile_org_catalog(
             );
             outcome.repos_matched_in_memory += matched;
             existing.name = cproj.name.clone();
+            if let Some(old) = prev_identity.filter(|old| *old != stable_identity) {
+                outcome
+                    .renamed_identities
+                    .push((old, stable_identity.clone()));
+            }
             existing.identity = Some(stable_identity);
             existing.org_project = Some(link);
             existing.org_match_hint = None;
@@ -591,9 +801,7 @@ pub(crate) fn reconcile_org_catalog(
                     let in_org_space: Vec<(usize, String)> = repo_matches
                         .iter()
                         .filter(|(idx, _)| {
-                            projects
-                                .get(*idx)
-                                .is_some_and(|p| p.space.as_deref() == Some(space_id))
+                            projects.get(*idx).is_some_and(|p| is_in_space(p, space_id))
                         })
                         .cloned()
                         .collect();
@@ -619,7 +827,7 @@ pub(crate) fn reconcile_org_catalog(
                     project.org_project.is_none()
                         && !project.space_home
                         && !project.kept_separate.contains(&stable_identity)
-                        && project.space.as_deref() == Some(space_id)
+                        && is_in_space(project, space_id)
                 })
                 .filter(|(_, project)| {
                     let p_name = slug_key(&project.name);
@@ -640,6 +848,7 @@ pub(crate) fn reconcile_org_catalog(
         if let [(idx, _)] = candidates.as_slice() {
             // Unambiguous match: link in place without duplicating the rail entry.
             if let Some(existing) = projects.get_mut(*idx) {
+                let prev_identity = existing.identity.clone();
                 let fallback_id = (!is_managed(&existing.path))
                     .then(|| {
                         existing
@@ -665,6 +874,11 @@ pub(crate) fn reconcile_org_catalog(
                 );
                 outcome.repos_matched_in_memory += matched;
                 existing.name = cproj.name.clone();
+                if let Some(old) = prev_identity.filter(|old| *old != stable_identity) {
+                    outcome
+                        .renamed_identities
+                        .push((old, stable_identity.clone()));
+                }
                 existing.identity = Some(stable_identity);
                 existing.org_project = Some(link);
                 existing.org_match_hint = None;
@@ -691,6 +905,14 @@ pub(crate) fn reconcile_org_catalog(
                     },
                 );
             }
+            continue;
+        }
+
+        // Skip auto-materializing while `publish_org` is actively creating & binding this slug.
+        if hints
+            .suppressed_slugs
+            .is_some_and(|set| set.contains(&slug_key(&cproj.slug)))
+        {
             continue;
         }
 
@@ -793,30 +1015,65 @@ pub(crate) fn revoke_removed_orgs(
     revoked
 }
 
+/// Whether `project` is an untouched auto-materialized managed stub with no local repos or
+/// chats, safe to absorb if it raced ahead of `publish_org` / `connect_project`.
+pub(crate) fn is_empty_managed_stub(
+    project: &ProjectInfo,
+    is_managed: impl Fn(&Path) -> bool,
+) -> bool {
+    is_managed(&project.path)
+        && !project.space_home
+        && project.chief.is_none()
+        && project.saved_chats.is_empty()
+        && project.agents == 0
+        && project.repos.iter().all(|repo| repo.path.is_none())
+}
+
 /// Connects an existing local project to an org catalog project in place, keeping its local
-/// chats, folder, and attached repos intact.
+/// chats, folder, and attached repos intact. If an empty auto-materialized managed stub already
+/// stole the org link, absorbs and removes the stub so binding succeeds cleanly.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn connect_local_project(
-    projects: &mut [ProjectInfo],
+    projects: &mut Vec<ProjectInfo>,
     known_identities: &HashMap<PathBuf, Vec<String>>,
     local_project_id: &str,
     canonical_org: &str,
     org_space_id: Option<&str>,
     cproj: &OrgCatalogProject,
     _revocation_epoch: u64,
-) -> CoreResult<ProjectInfo> {
-    if projects.iter().any(|p| {
-        p.id != local_project_id
-            && p.org_project
-                .as_ref()
-                .is_some_and(|link| link.org_id == canonical_org && link.org_project_id == cproj.id)
-    }) {
-        return Err(CoreError::from(format!(
-            "org project {} is already connected to another local project",
-            cproj.slug
-        )));
+    is_managed: impl Fn(&Path) -> bool,
+) -> CoreResult<(ProjectInfo, Vec<PathBuf>)> {
+    let mut absorbed_dirs = Vec::new();
+    let conflicting: Vec<usize> = projects
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            p.id != local_project_id
+                && p.org_project.as_ref().is_some_and(|link| {
+                    link.org_id == canonical_org && link.org_project_id == cproj.id
+                })
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if !conflicting.is_empty() {
+        let all_stubs = conflicting.iter().all(|idx| {
+            projects
+                .get(*idx)
+                .is_some_and(|p| is_empty_managed_stub(p, &is_managed))
+        });
+        if !all_stubs {
+            return Err(CoreError::from(format!(
+                "org project {} is already connected to another local project",
+                cproj.slug
+            )));
+        }
+        for idx in conflicting.into_iter().rev() {
+            let removed = projects.remove(idx);
+            absorbed_dirs.push(removed.path);
+        }
     }
 
-    let identity_to_path = build_identity_to_path(projects, known_identities, &|_| false);
+    let identity_to_path = build_identity_to_path(projects, known_identities, &is_managed);
     let Some(target) = projects.iter_mut().find(|p| p.id == local_project_id) else {
         return Err(CoreError::from(format!(
             "local project {local_project_id} not found"
@@ -850,7 +1107,7 @@ pub(crate) fn connect_local_project(
         target.space = org_space_id.map(str::to_owned);
     }
 
-    Ok(target.clone())
+    Ok((target.clone(), absorbed_dirs))
 }
 
 /// Turns a project whose org project is archived, or no longer open to the person, into one of
@@ -910,6 +1167,7 @@ pub(crate) async fn sync_all(
     let mut summary = OrgCatalogSyncResult::default();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
     let mut revoked_projects: Vec<(String, String)> = Vec::new();
+    let mut renamed_identities: Vec<(String, String)> = Vec::new();
     let mut any_changed = false;
 
     if !target_orgs.is_empty() {
@@ -961,16 +1219,28 @@ pub(crate) async fn sync_all(
             Err(error) if only_org.is_some() => return Err(error),
             Err(_) => continue,
         };
+        let mut resolved_list = workspaces.projects();
+        workspaces.reaches.follow(&mut resolved_list);
+        let resolved_spaces: HashMap<String, String> = resolved_list
+            .into_iter()
+            .filter_map(|p| p.space.map(|sp| (p.id, sp)))
+            .collect();
+        let suppressed_slugs = core.org_catalog_sync().in_flight_slugs_for(&canonical_org);
+        let hints = ReconcileHints {
+            resolved_spaces: Some(&resolved_spaces),
+            suppressed_slugs: (!suppressed_slugs.is_empty()).then_some(&suppressed_slugs),
+        };
         core.org_catalog_sync()
             .store_cached(canonical_org.clone(), catalog.clone(), etag, now_ms);
         let outcome = workspaces.mutate_projects(|projects, _, _| {
-            Ok(reconcile_org_catalog(
+            Ok(reconcile_org_catalog_with_hints(
                 projects,
                 &known_identities,
                 &canonical_org,
                 org_space_id.as_deref(),
                 &catalog,
                 now_ms,
+                &hints,
                 |path| workspaces.is_managed_project(path),
                 |id| workspaces.project_dir(id),
             ))
@@ -983,6 +1253,7 @@ pub(crate) async fn sync_all(
         summary.repos_matched_in_memory += outcome.repos_matched_in_memory;
         created_dirs.extend(outcome.created_dirs);
         revoked_projects.extend(outcome.revoked_projects);
+        renamed_identities.extend(outcome.renamed_identities);
         any_changed |= outcome.changed;
     }
 
@@ -1022,6 +1293,8 @@ pub(crate) async fn sync_all(
     }
 
     if any_changed {
+        super::super::board::rekey(core);
+        super::super::memory::rekey(core, &renamed_identities);
         super::super::git::follow_projects(core);
         super::super::memory::shares_changed(core);
         core.changed(What::View);
@@ -1033,6 +1306,7 @@ pub(crate) async fn sync_all(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::ServerCore;
     use sikemux_calls::org_catalog::{
         BitbucketLocalMode, GitProvider, OrgCatalogRepo, ProjectAccessSource,
         ProjectCreationPolicy, ProjectDefaultAccess, ProjectExecutionPolicy, ProjectRole,
@@ -1254,7 +1528,7 @@ mod tests {
         }
 
         // Manual connect_local_project links local-dup-a in place and rejects a second link to op-shared.
-        let connected = connect_local_project(
+        let (connected, absorbed) = connect_local_project(
             &mut projects,
             &known_identities,
             "local-dup-a",
@@ -1262,8 +1536,10 @@ mod tests {
             Some("space-acme"),
             &catalog.projects[2],
             1,
+            |p| p.starts_with(&managed_root),
         )
         .unwrap();
+        assert!(absorbed.is_empty());
         assert_eq!(connected.id, "local-dup-a");
         assert_eq!(
             connected.identity.as_deref(),
@@ -1277,6 +1553,7 @@ mod tests {
             Some("space-acme"),
             &catalog.projects[2],
             1,
+            |p| p.starts_with(&managed_root),
         )
         .is_err());
 
@@ -1318,5 +1595,223 @@ mod tests {
         assert!(revoke_removed_orgs(&mut projects, &active_empty, |_| false, 3_000).is_empty());
         let org_revoked = revoke_removed_orgs(&mut projects, &active_empty, |_| true, 3_000);
         assert_eq!(org_revoked.len(), 2);
+    }
+
+    #[test]
+    fn fast_normalized_remote_maps_ssh_bitbucket_org_to_bitbucket_cloud() {
+        for url in [
+            "git@ssh.bitbucket.org:benplat/academy-mobile.git",
+            "ssh://git@ssh.bitbucket.org/benplat/academy-mobile.git",
+            "ssh://git@ssh.bitbucket.org:22/benplat/academy-mobile.git",
+            "git@altssh.bitbucket.org:benplat/academy-mobile.git",
+            "git@bitbucket.org:benplat/academy-mobile.git",
+            "https://bitbucket.org/benplat/academy-mobile.git",
+        ] {
+            assert_eq!(
+                fast_normalized_remote(url),
+                "bitbucket.org/benplat/academy-mobile",
+                "failed to normalize {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_suppresses_in_flight_publish_matches_inherited_space_and_absorbs_empty_stub() {
+        let managed_root = PathBuf::from("/data/projects");
+        let academy_dir = PathBuf::from("/code/swishx/academy");
+        let academy_mobile = academy_dir.join("academy-mobile");
+
+        let cproj = catalog_project(
+            "op-academy",
+            "academy",
+            "Academy",
+            OrgProjectStatus::Active,
+            ProjectRole::Lead,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-acad-mob",
+                "benplat/academy-mobile",
+                "git@ssh.bitbucket.org:benplat/academy-mobile.git",
+            )],
+        );
+        let catalog = catalog_response(1, vec![cproj.clone()]);
+
+        // 1. In-flight publish guard suppresses SSE auto-materialization of a duplicate stub.
+        let core = Core::new(Default::default(), None).expect("core");
+        let guard = begin_publish(&core, "org-acme", "Academy");
+        let suppressed = core.org_catalog_sync().in_flight_slugs_for("org-acme");
+        assert!(suppressed.contains("academy"));
+
+        let mut projects_during_publish = vec![ProjectInfo {
+            id: "local-academy".into(),
+            name: "academy".into(),
+            path: academy_dir.clone(),
+            space: None,
+            identity: Some("ws:acad-1".into()),
+            ..ProjectInfo::default()
+        }];
+        let hints = ReconcileHints {
+            resolved_spaces: None,
+            suppressed_slugs: Some(&suppressed),
+        };
+        let suppressed_out = reconcile_org_catalog_with_hints(
+            &mut projects_during_publish,
+            &HashMap::new(),
+            "org-acme",
+            Some("space-acme"),
+            &catalog,
+            1_000,
+            &hints,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(suppressed_out.projects_materialized, 0);
+        assert_eq!(projects_during_publish.len(), 1);
+        drop(guard);
+        assert!(core
+            .org_catalog_sync()
+            .in_flight_slugs_for("org-acme")
+            .is_empty());
+
+        // 2. Inherited-space local project (`space: None`, resolved via `resolved_spaces`)
+        //    matches by slug/name in place and records `renamed_identities` (`ws:... -> orgproj:...`).
+        let mut resolved_spaces = HashMap::new();
+        resolved_spaces.insert("local-academy".into(), "space-acme".into());
+        let inherited_hints = ReconcileHints {
+            resolved_spaces: Some(&resolved_spaces),
+            suppressed_slugs: None,
+        };
+        let mut inherited_projects = vec![ProjectInfo {
+            id: "local-academy".into(),
+            name: "academy".into(),
+            path: academy_dir.clone(),
+            space: None,
+            identity: Some("ws:acad-1".into()),
+            ..ProjectInfo::default()
+        }];
+        let inherited_out = reconcile_org_catalog_with_hints(
+            &mut inherited_projects,
+            &HashMap::new(),
+            "org-acme",
+            Some("space-acme"),
+            &catalog,
+            1_000,
+            &inherited_hints,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(inherited_out.projects_materialized, 0);
+        assert_eq!(inherited_out.projects_updated, 1);
+        assert_eq!(inherited_projects.len(), 1);
+        assert_eq!(
+            inherited_out.renamed_identities,
+            vec![(
+                "ws:acad-1".to_owned(),
+                "orgproj:org-acme:op-academy".to_owned()
+            )]
+        );
+        assert_eq!(
+            inherited_projects[0].identity.as_deref(),
+            Some("orgproj:org-acme:op-academy")
+        );
+
+        // 3. Even if an empty auto-materialized managed stub already stole the org link,
+        //    `connect_local_project` absorbs it cleanly and binds the real local project.
+        let stub_path = managed_root.join("stub-uuid");
+        let mut split_projects = vec![
+            ProjectInfo {
+                id: "stub-uuid".into(),
+                name: "Academy".into(),
+                path: stub_path.clone(),
+                space: Some("space-acme".into()),
+                identity: Some("orgproj:org-acme:op-academy".into()),
+                org_project: Some(build_org_link("org-acme", &cproj, 1_000)),
+                repos: vec![AttachedRepo {
+                    id: "stub-repo".into(),
+                    name: "academy-mobile".into(),
+                    path: None,
+                    primary: true,
+                    identity: Some("bitbucket.org/benplat/academy-mobile".into()),
+                    git: None,
+                    code_host: None,
+                    org_repo_id: Some("r-acad-mob".into()),
+                    remote_url: Some("git@ssh.bitbucket.org:benplat/academy-mobile.git".into()),
+                    repo_slug: Some("benplat/academy-mobile".into()),
+                    provider: Some(GitProvider::BitbucketCloud),
+                    default_branch: Some("main".into()),
+                    suggested_local_path: None,
+                    existing_project: None,
+                }],
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "local-academy".into(),
+                name: "Academy".into(),
+                path: academy_dir.clone(),
+                space: Some("space-acme".into()),
+                identity: Some("ws:acad-1".into()),
+                repos: vec![AttachedRepo {
+                    id: "local-repo-1".into(),
+                    name: "academy-mobile".into(),
+                    path: Some(academy_mobile.clone()),
+                    primary: true,
+                    identity: Some("bitbucket.org/benplat/academy-mobile".into()),
+                    git: None,
+                    code_host: None,
+                    org_repo_id: None,
+                    remote_url: Some("git@ssh.bitbucket.org:benplat/academy-mobile.git".into()),
+                    repo_slug: Some("benplat/academy-mobile".into()),
+                    provider: Some(GitProvider::BitbucketCloud),
+                    default_branch: Some("main".into()),
+                    suggested_local_path: None,
+                    existing_project: None,
+                }],
+                ..ProjectInfo::default()
+            },
+        ];
+
+        let (connected, absorbed) = connect_local_project(
+            &mut split_projects,
+            &HashMap::new(),
+            "local-academy",
+            "org-acme",
+            Some("space-acme"),
+            &cproj,
+            1,
+            |p| p.starts_with(&managed_root),
+        )
+        .expect("connect absorbs empty managed stub");
+        assert_eq!(absorbed, vec![stub_path]);
+        assert_eq!(split_projects.len(), 1);
+        assert_eq!(connected.id, "local-academy");
+        assert_eq!(connected.repos.len(), 1);
+        assert_eq!(
+            connected.repos[0].path.as_deref(),
+            Some(academy_mobile.as_path())
+        );
+        assert_eq!(
+            connected.repos[0].org_repo_id.as_deref(),
+            Some("r-acad-mob")
+        );
+
+        // Connecting a second REAL local project to the same org project still fails.
+        split_projects.push(ProjectInfo {
+            id: "other-real".into(),
+            name: "Other Academy".into(),
+            path: PathBuf::from("/code/other/academy"),
+            space: Some("space-acme".into()),
+            ..ProjectInfo::default()
+        });
+        assert!(connect_local_project(
+            &mut split_projects,
+            &HashMap::new(),
+            "other-real",
+            "org-acme",
+            Some("space-acme"),
+            &cproj,
+            1,
+            |p| p.starts_with(&managed_root),
+        )
+        .is_err());
     }
 }

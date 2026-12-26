@@ -523,8 +523,19 @@ pub(crate) async fn create_org_project(
     org_id: &str,
     body: Value,
 ) -> CoreResult<Value> {
+    create_org_project_with_wake(core, org_id, body, true).await
+}
+
+pub(crate) async fn create_org_project_with_wake(
+    core: &Core,
+    org_id: &str,
+    body: Value,
+    should_wake: bool,
+) -> CoreResult<Value> {
     let result = as_host_json_for_org(core, org_id, Method::POST, "/projects", Some(body)).await?;
-    sync::wake(core);
+    if should_wake {
+        sync::wake(core);
+    }
     Ok(result)
 }
 
@@ -1011,6 +1022,36 @@ pub async fn link_repo(
     })
 }
 
+/// Reconciles a newly attached org repository immediately into both the cached catalog and
+/// the linked local project's `repos` list.
+pub(crate) fn reconcile_attached_org_repo(
+    core: &Core,
+    org_id: &str,
+    org_project_id: &str,
+    repo: sikemux_calls::org_catalog::OrgCatalogRepo,
+) {
+    let canonical_org = resolve_org_server(core, org_id)
+        .map(|(_, _, canonical)| canonical)
+        .unwrap_or_else(|_| org_id.to_owned());
+    core.org_catalog_sync()
+        .upsert_cached_repo(&canonical_org, org_project_id, repo.clone());
+    let known = sync::collect_in_memory_identities(core);
+    let workspaces = core.workspaces();
+    let _ = workspaces.mutate_projects(|projects, _, _| {
+        if let Some(project) = projects.iter_mut().find(|p| {
+            p.org_project.as_ref().is_some_and(|link| {
+                link.org_id == canonical_org && link.org_project_id == org_project_id
+            })
+        }) {
+            sync::merge_single_org_repo(project, &repo, &known, &|path| {
+                workspaces.is_managed_project(path)
+            });
+        }
+        Ok(())
+    });
+    core.changed(What::View);
+}
+
 /// Connects an existing local project to an org project in place, keeping its local chats,
 /// folder, and repos intact without creating a duplicate rail entry.
 pub async fn connect_project(
@@ -1029,12 +1070,17 @@ pub async fn connect_project(
         .projects
         .iter()
         .find(|project| project.id == params.org_project_id)
+        .cloned()
         .ok_or_else(|| {
             CoreError::from(format!(
                 "org project {} not found in catalog for {}",
                 params.org_project_id, params.org_id
             ))
         })?;
+
+    let now_ms = sikemux_process::clock::epoch_ms();
+    core.org_catalog_sync()
+        .store_cached(canonical_org.clone(), catalog.clone(), None, now_ms);
 
     super::org_spaces::link(core);
     let org_space_id = core
@@ -1046,18 +1092,35 @@ pub async fn connect_project(
     let known = sync::collect_in_memory_identities(core);
 
     let still = core.workspaces().standing_still()?;
-    let updated = core.workspaces().mutate_projects(|projects, _, _| {
+    let before = core
+        .workspaces()
+        .project_info(&params.local_project_id)
+        .and_then(|project| project.identity);
+    let workspaces = core.workspaces();
+    let (updated, absorbed_dirs) = workspaces.mutate_projects(|projects, _, _| {
         sync::connect_local_project(
             projects,
             &known,
             &params.local_project_id,
             &canonical_org,
             org_space_id.as_deref(),
-            cproj,
+            &cproj,
             catalog.revocation_epoch,
+            |path| workspaces.is_managed_project(path),
         )
     })?;
+    let renamed: Vec<(String, String)> = before
+        .zip(updated.identity.clone())
+        .filter(|(old, new)| old != new)
+        .into_iter()
+        .collect();
+    super::board::rekey(core);
+    super::memory::rekey(core, &renamed);
     drop(still);
+
+    for dir in absorbed_dirs {
+        let _ = std::fs::remove_dir(dir);
+    }
 
     super::git::follow_projects(core);
     super::memory::shares_changed(core);

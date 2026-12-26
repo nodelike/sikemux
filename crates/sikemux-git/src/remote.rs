@@ -204,6 +204,36 @@ pub fn fast_repo_remote_url(repo_path: &Path) -> Option<Option<String>> {
     Some(None)
 }
 
+/// Fast, zero-subprocess lookup of a non-bare git repository's default branch name from
+/// `refs/remotes/origin/HEAD`, `refs/remotes/upstream/HEAD`, or the current local branch.
+pub fn fast_repo_default_branch(repo_path: &Path) -> Option<String> {
+    let repo = git2::Repository::open(repo_path).ok()?;
+    if repo.is_bare() {
+        return None;
+    }
+    for (ref_name, prefix) in [
+        ("refs/remotes/origin/HEAD", "refs/remotes/origin/"),
+        ("refs/remotes/upstream/HEAD", "refs/remotes/upstream/"),
+        ("HEAD", "refs/heads/"),
+    ] {
+        if let Ok(reference) = repo.find_reference(ref_name) {
+            if let Ok(Some(target)) = reference.symbolic_target() {
+                if let Some(branch) = target.strip_prefix(prefix).filter(|b| !b.is_empty()) {
+                    return Some(branch.to_owned());
+                }
+            }
+        }
+    }
+    if let Ok(head) = repo.head() {
+        if head.is_branch() {
+            if let Some(branch) = head.shorthand().ok().filter(|b| !b.is_empty()) {
+                return Some(branch.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// The earliest root commit of the repository at `path`, shared across clones regardless of
 /// remote URL spelling.
 pub fn root_commit(path: &str) -> Option<String> {
