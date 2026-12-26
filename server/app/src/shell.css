@@ -192,6 +192,9 @@
   color: var(--text-tertiary);
   font-size: 12px;
 }
+.nv .n.waiting {
+  color: var(--accent-ink);
+}
 .nv.find {
   margin-bottom: 1px;
 }
@@ -231,6 +234,18 @@
 }
 .folded .rail .nv .n {
   display: none;
+}
+.folded .rail .nv .n.waiting,
+.tabbar i {
+  position: absolute;
+  top: 6px;
+  left: calc(50% + 5px);
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  font-size: 0;
 }
 .folded .rail nav .cap {
   padding: 10px 8px;
@@ -292,8 +307,9 @@
   color: var(--text-tertiary);
 }
 .palette .hits {
-  max-height: 340px;
-  padding: 6px;
+  max-height: 360px;
+  padding: 6px 6px 12px;
+  scroll-padding-bottom: 12px;
   overflow-y: auto;
 }
 .palette .hits button {
@@ -395,6 +411,7 @@
     background: var(--surface-strip);
   }
   .tabbar > * {
+    position: relative;
     display: grid;
     align-content: center;
     justify-items: center;

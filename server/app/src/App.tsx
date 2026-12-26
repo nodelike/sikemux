@@ -108,7 +108,7 @@ export function App() {
             : path === CONSENT || path === SIGNED_IN
               ? "Sign in on your computer · Sikemux"
               : path === HOST
-                ? "Add a host · Sikemux"
+                ? "Approve a host · Sikemux"
                 : "Sign in · Sikemux";
   }, [path, showDeleted, shellShown]);
 

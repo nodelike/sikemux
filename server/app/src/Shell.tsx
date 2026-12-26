@@ -35,6 +35,8 @@ export type NavItem = {
   short?: string;
   icon: ReactNode;
   count?: number;
+  /** How much on it waits for the person, said in the accent. */
+  waiting?: number;
   /** Starts a labelled group of the sidebar. */
   cap?: string;
 };
@@ -84,6 +86,7 @@ export function ConsoleShell({
   team,
   billed,
   access,
+  asks,
   canStart,
   offered,
   children,
@@ -97,6 +100,8 @@ export function ConsoleShell({
   team: TeamAccess;
   billed: boolean;
   access: OrgAccess;
+  /** How many approvals wait on the org's policy page. */
+  asks?: number;
   canStart: boolean;
   offered: boolean;
   children: ReactNode;
@@ -106,9 +111,9 @@ export function ConsoleShell({
   const [finding, setFinding] = useState(false);
   const [more, setMore] = useState(false);
   const starting = path === START;
-  const items = current ? pagesOf(current, billed, access) : you;
-  const name =
-    current?.name ?? (user?.fullName || user?.username || "Personal");
+  const items = current ? pagesOf(current, billed, access, asks) : you;
+  const own = user?.fullName || user?.username || "Personal";
+  const name = current?.name ?? own;
   const under = current ? standing(current, team) : OWN_ACCOUNT;
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -142,7 +147,7 @@ export function ConsoleShell({
     <div className={folded ? "shell folded" : "shell"}>
       <Strip
         at={starting ? START : (current?.id ?? "you")}
-        you={name}
+        you={own}
         orgs={orgs}
         team={team}
         canStart={canStart}
@@ -176,10 +181,12 @@ export function ConsoleShell({
             key={item.path}
             href={item.path}
             onClick={follow(item.path)}
+            aria-label={waits(item)}
             aria-current={item.path === path ? "page" : undefined}
           >
             {item.icon}
             <span>{item.short ?? item.name}</span>
+            {item.waiting ? <i /> : null}
           </a>
         ))}
         <button
@@ -235,23 +242,32 @@ const planWord = (org: Org, team: TeamAccess) =>
 const standing = (org: Org, team: TeamAccess) =>
   `${ROLE_WORDS[org.role]}, ${planWord(org, team)}`;
 
-function pagesOf(org: Org, billed: boolean, access: OrgAccess): NavItem[] {
+function pagesOf(
+  org: Org,
+  billed: boolean,
+  access: OrgAccess,
+  asks?: number,
+): NavItem[] {
   const extra = ({ page, name, short, icon }: ExtraPage) => ({
     page,
     name,
     short,
     icon,
   });
+  const last = extraPages.filter(
+    ({ before }) => !before || !(before in ORG_PAGES),
+  );
   return (Object.entries(ORG_PAGES) as [OrgPage, string][])
     .flatMap(([page, name]) => [
       ...extraPages.filter((each) => each.before === page).map(extra),
       { page, name, ...ORG_NAV[page] },
     ])
+    .concat(last.map(extra))
     .filter(({ page }) => seesPage(org, page, billed, access))
     .map(({ page, ...item }) => ({
       ...item,
       path: orgPath(org.id, page),
-      count: access.count(page),
+      waiting: access.count(page) ?? (page === "policy" ? asks : undefined),
       cap: page === "policy" ? "Org" : undefined,
     }));
 }
@@ -266,23 +282,24 @@ function SearchLink({ onClick }: { onClick: () => void }) {
   );
 }
 
+const waits = ({ name, waiting }: NavItem) =>
+  waiting ? `${name}, ${waiting} waiting` : undefined;
+
 function NavLink({
-  path,
-  name,
-  icon,
-  count,
-  cap,
   at,
   follow,
   onFollow,
+  ...item
 }: NavItem & { at: string; follow: Follow; onFollow?: () => void }) {
+  const { path, name, icon, count, waiting, cap } = item;
   return (
     <>
       {cap ? <span className="cap">{cap}</span> : null}
       <a
         className="nv"
         href={path}
-        title={name}
+        title={waits(item) ?? name}
+        aria-label={waits(item)}
         onClick={(event) => {
           follow(path)(event);
           onFollow?.();
@@ -291,7 +308,11 @@ function NavLink({
       >
         {icon}
         <span className="lb cut">{name}</span>
-        {count ? <span className="n">{count}</span> : null}
+        {waiting ? (
+          <span className="n waiting">{waiting}</span>
+        ) : count ? (
+          <span className="n">{count}</span>
+        ) : null}
       </a>
     </>
   );

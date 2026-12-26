@@ -216,7 +216,7 @@ export function HostApproval() {
   return (
     <Gate
       key="enter"
-      title="Add a host"
+      title="Approve a host"
       lede={
         <>
           Enter the code that <code>sikemux login</code> shows on the computer.

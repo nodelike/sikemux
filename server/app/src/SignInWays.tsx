@@ -169,7 +169,7 @@ export function SignInWaysCard() {
         aside={
           <Btn small disabled={action.busy} onClick={() => setAdding(true)}>
             <IconPlus size={14} />
-            Add an address
+            Add an email address
           </Btn>
         }
       >
@@ -325,7 +325,7 @@ function AddAddressDialog({
 
   return (
     <Modal
-      title={sent ? "Check your email" : "Add an address"}
+      title={sent ? "Check your email" : "Add an email address"}
       busy={action.busy}
       onClose={() => onDone()}
       onSubmit={sent ? verify : send}

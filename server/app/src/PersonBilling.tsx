@@ -68,6 +68,7 @@ export function BillingPage({
         load={load}
         reload={reload}
         sub={SUB}
+        planRows={1}
         failBody="Your hosts and agents keep working."
       />
     );
@@ -124,11 +125,10 @@ function PersonBill({
   const shedRefunds = shedSubs.filter(
     (sub) => sub.refundRequestedAt || isRefundable(sub, readAt),
   );
-  const freeFeatures =
-    catalog.plans.find((plan) => plan.id === "free")?.features ?? [];
 
   return (
     <Page
+      narrow
       title={
         <>
           Billing <TestMode live={live} />
@@ -242,12 +242,6 @@ function PersonBill({
           <PaymentMethod card={overview.card} query={{}} />
           <Invoices invoices={invoices} catalog={catalog} />
         </>
-      ) : null}
-
-      {freeFeatures.length > 0 ? (
-        <Section label="In every account">
-          <FeatureList features={freeFeatures} />
-        </Section>
       ) : null}
 
       {refundSub ? (

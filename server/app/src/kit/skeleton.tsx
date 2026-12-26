@@ -72,10 +72,14 @@ export function SkeletonTable({
               under={under ? 84 : undefined}
             />
           </Td>
-          {cols.slice(1).map(({ from }, at) => {
+          {cols.slice(1).map(({ from, end }, at) => {
             const cell = cells[at];
             return (
-              <Td key={at} from={from} end={at === cols.length - 2 && !cell}>
+              <Td
+                key={at}
+                from={from}
+                end={end || (at === cols.length - 2 && !cell)}
+              >
                 {cell ? <Skeleton {...cell} /> : null}
               </Td>
             );

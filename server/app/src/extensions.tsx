@@ -25,8 +25,8 @@ export type ExtraPage = {
   /** What a phone's tab bar calls it. */
   short: string;
   icon: ReactNode;
-  /** The built-in page it comes before in the sidebar. */
-  before: string;
+  /** The built-in page it comes before in the sidebar; last when left out. */
+  before?: string;
   Body: ComponentType<OrgPart>;
 };
 
@@ -42,7 +42,7 @@ export const extraPages: ExtraPage[] = [];
 export type OrgAccess = {
   /** Whether the person sees a page; `pending` until that is known, `undefined` to leave it to `seesPage`. */
   sees: (page: string) => boolean | "pending" | undefined;
-  /** The number beside a page's name. */
+  /** How much on a page waits for the person, said beside its name. */
   count: (page: string) => number | undefined;
 };
 

@@ -196,7 +196,7 @@ function InviteRow({
           }
           name={<span className="cut">{label}</span>}
           detail={`${invite.sentAt ? "Sent" : "Made"} ${formatDay(sent, "short")}`}
-          phone={`${ROLE_WORDS[invite.role]}, ${invite.sentAt ? "sent" : "made"} ${new Date(sent).toLocaleDateString(undefined, { day: "numeric", month: "short" })}`}
+          phone={`${ROLE_WORDS[invite.role]}, ${invite.sentAt ? "sent" : "made"} ${formatDay(sent, "short")}`}
         />
       </Td>
       <Td from="mid">

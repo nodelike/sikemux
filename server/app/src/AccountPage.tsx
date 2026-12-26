@@ -80,7 +80,7 @@ export function AccountPage({
   const oidc = authConfig.provider === "oidc" ? authConfig.oidc : undefined;
 
   return (
-    <Page title="Account" sub="How you sign in, and how Sikemux looks.">
+    <Page narrow title="Account" sub="How you sign in, and how Sikemux looks.">
       {oidc ? (
         <Section label="Sign-in">
           <Rows>
@@ -187,7 +187,7 @@ function SignOutAndAccount({
     signOut({ redirectUrl: "/" }).catch(() => setLeaving(false));
   };
   return (
-    <Section label="Sign out & account">
+    <Section label="Account actions">
       <Rows>
         <Row
           name="Sign out"

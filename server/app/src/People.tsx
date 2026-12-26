@@ -30,6 +30,7 @@ import {
   Notice,
   Page,
   SearchBar,
+  Skeleton,
   SkeletonTable,
   Tabs,
   Td,
@@ -275,7 +276,7 @@ export function PeoplePage({
             <span className="dim">
               Each open invite holds a seat for 7 days.
             </span>
-            <SeatCount org={org} follow={follow} />
+            <SeatCount org={org} members={members?.length} follow={follow} />
           </Toolbar>
           <InviteTable
             org={org}
@@ -404,8 +405,16 @@ function MemberTable({
             value={filter}
             onChange={setFilter}
           />
+        ) : !members && org.seats.held > 1 ? (
+          <div className="filters" aria-hidden="true">
+            {[62, 56, 58, 66].map((size) => (
+              <span key={size} className="waiting">
+                <Skeleton size={size} />
+              </span>
+            ))}
+          </div>
         ) : null}
-        <SeatCount org={org} follow={follow} />
+        <SeatCount org={org} members={members?.length} follow={follow} />
       </Toolbar>
       {!shown ? (
         <SkeletonTable

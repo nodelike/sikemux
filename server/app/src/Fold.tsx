@@ -585,14 +585,14 @@ function ConfirmFold({
   );
 }
 
-/** "Bring it here" where an org is started: a seat another of the person's accounts holds. */
+/** "Move it here" where an org is started: a seat another of the person's accounts holds. */
 export function BringSeat() {
   const { start, busy, problem, confirm } = useStartFold();
   return (
     <>
       {confirm}
       <Txt disabled={busy} onClick={() => void start("seat")}>
-        Bring it here
+        Move it here.
       </Txt>
       <Problem>{problem}</Problem>
     </>

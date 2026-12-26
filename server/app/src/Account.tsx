@@ -25,6 +25,7 @@ import { useLive } from "./live.ts";
 import {
   extraPages,
   heard,
+  slots,
   useOrgAccess,
   type OrgPart,
 } from "./extensions.tsx";
@@ -43,7 +44,14 @@ import {
   TEAM,
   type OrgPage,
 } from "./navigation.ts";
-import { keepLastOrg, lastOrg, seesPage, useOffers, useOrgs } from "./orgs.ts";
+import {
+  keepLastOrg,
+  lastOrg,
+  seesPage,
+  useAsks,
+  useOffers,
+  useOrgs,
+} from "./orgs.ts";
 import {
   AuditLogPage,
   BillingPage,
@@ -104,6 +112,10 @@ export function Account({
   const list = teamShown ? (orgs.list ?? []) : [];
   const org = list.find((each) => each.id === route?.id);
   const access = useOrgAccess(org);
+  const asks = useAsks(
+    slots.policyRepos ? undefined : org,
+    `${route?.page} ${planVersion}`,
+  );
   const current =
     route && org
       ? {
@@ -253,7 +265,7 @@ export function Account({
 
   const body =
     part && access.sees(current.page) === "pending" ? (
-      <Opening title={pageName(current.page)} />
+      <Opening page={current.page} />
     ) : part ? (
       <OrgPageBody
         key={part.org.id}
@@ -261,6 +273,7 @@ export function Account({
         part={part}
         version={planVersion}
         reload={orgs.reload}
+        onSettled={asks.again}
         onLeft={onLeft}
       />
     ) : named ? (
@@ -281,10 +294,10 @@ export function Account({
           </Card>
         </Page>
       ) : (
-        <Opening title={route ? pageName(route.page) : "People & groups"} />
+        <Opening page={route?.page ?? "people"} />
       )
     ) : waiting && page !== BILLING ? (
-      <Opening title={TITLES[page] ?? ""} />
+      <Opening page={page} />
     ) : page === START ? (
       <StartPage
         team={team}
@@ -338,16 +351,11 @@ export function Account({
       team={team}
       billed={billingShown === true}
       access={access}
+      asks={asks.count}
       canStart={canStart}
       offered={offers.offers.length > 0}
     >
-      <Suspense
-        fallback={
-          <Opening
-            title={current ? pageName(current.page) : (TITLES[page] ?? "")}
-          />
-        }
-      >
+      <Suspense fallback={<Opening page={current?.page ?? page} />}>
         {body}
       </Suspense>
     </ConsoleShell>
@@ -362,9 +370,14 @@ function pageName(page: string): string {
 }
 
 /** A page whose code or org is still on its way. */
-function Opening({ title }: { title: string }) {
+function Opening({ page }: { page: string }) {
   return (
-    <Page title={title}>
+    <Page
+      title={TITLES[page] ?? pageName(page)}
+      narrow={["/", BILLING, START, "policy", "billing", "settings"].includes(
+        page,
+      )}
+    >
       <SkeletonRows rows={4} />
     </Page>
   );
@@ -375,19 +388,21 @@ function OrgPageBody({
   part,
   version,
   reload,
+  onSettled,
   onLeft,
 }: {
   page: string;
   part: OrgPart;
   version: number;
   reload: () => Promise<void>;
+  onSettled: () => void;
   onLeft: () => Promise<void>;
 }) {
   const Extra = extraPages.find((extra) => extra.page === page)?.Body;
   if (Extra) return <Extra {...part} />;
   switch (page) {
     case "policy":
-      return <PolicyPage {...part} />;
+      return <PolicyPage {...part} onSettled={onSettled} />;
     case "billing":
       return <OrgBillingPage {...part} version={version} />;
     case "audit-log":

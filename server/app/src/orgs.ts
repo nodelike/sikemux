@@ -146,6 +146,18 @@ export function useLoad<T>(load: () => Promise<T>, key: string) {
   return { ...state, again };
 }
 
+/** How many repository requests wait for the person to settle. The API sends no event for them, so they are read again whenever `key` changes. */
+export function useAsks(org: Org | undefined, key: string) {
+  const client = useClient();
+  const id = org && runs(org) && !frozen(org) ? org.id : undefined;
+  const { data, again } = useLoad(async () => {
+    if (!id) return undefined;
+    const api = await client("see what waits for you");
+    return { id, count: (await api.listOrgRepoRequests(id)).requests.length };
+  }, `${id} ${key}`);
+  return { count: data?.id === id ? data?.count : undefined, again };
+}
+
 export const JOINING_WORDS: Record<OrgDomainJoining, string> = {
   open: "Join on their own",
   offered: "Offered at sign-in",

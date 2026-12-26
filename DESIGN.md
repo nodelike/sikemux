@@ -271,9 +271,11 @@ those parts and has no colours or sizes of its own.
 
 - **Frame.** A 56px strip of workspaces on `--surface-strip` (the mark, you, a hairline, your orgs,
   add), a 232px sidebar on `--surface-side`, then one 1040px column centred on `--surface`, so a
-  title keeps its left edge from page to page. The sidebar folds to icons, on its own from 701 to
+  title keeps its left edge from page to page. On account, settings, policy and billing pages
+  the cards stop at 820px, from that same edge. The sidebar folds to icons, on its own from 701 to
   900px. At 700px and under the strip lies along the top with add always in view, and pages move to
-  a bar along the bottom, the rest behind More.
+  a bar along the bottom, the rest behind More. What waits for the person is counted in the accent
+  beside the page's name, and is a dot where there's no room for the name.
 - **Ground.** Flat surfaces and hairlines, sign-in included. No canvas, grain or picture.
 - **Tables** are cards that open on their column headers. Search, filters and counts sit above the
   card, never in it. A narrow table folds columns into the line under the name rather than scroll.

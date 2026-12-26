@@ -6,6 +6,8 @@ export type Column = {
   name?: ReactNode;
   width: string;
   from?: "wide" | "mid";
+  /** Lines it up on the right, for amounts. */
+  end?: boolean;
 };
 
 const widths = (cols: Column[]) => cols.map(({ width }) => width).join(" ");
@@ -38,8 +40,12 @@ export function DataTable({
       style={style}
     >
       <div className="tr th" role="row">
-        {cols.map(({ name, from }, at) => (
-          <span key={at} role="columnheader" className={from}>
+        {cols.map(({ name, from, end }, at) => (
+          <span
+            key={at}
+            role="columnheader"
+            className={[from, end && "end"].filter(Boolean).join(" ")}
+          >
             {name}
           </span>
         ))}

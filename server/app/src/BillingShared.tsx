@@ -56,6 +56,7 @@ import {
   FEATURE_WORDS,
   money,
   priceOf,
+  priceText,
   productOf,
   SHED_WORDS,
 } from "./money.ts";
@@ -229,18 +230,24 @@ export function BillNotLoaded({
   load,
   reload,
   sub,
+  planRows,
   failBody,
 }: {
   load: Exclude<BillLoad, { state: "loaded" }>;
   reload: () => void;
   sub: string;
+  /** How many rows the plan takes once loaded. */
+  planRows: number;
   failBody: string;
 }) {
   if (load.state === "loading")
     return (
-      <Page title="Billing" sub={sub}>
+      <Page narrow title="Billing" sub={sub}>
         <Section label="Plan">
-          <SkeletonRows rows={3} end={<Skeleton shape="line" size={96} />} />
+          <SkeletonRows
+            rows={planRows}
+            end={<Skeleton shape="line" size={96} />}
+          />
         </Section>
         <Section label="Payment method">
           <SkeletonRows rows={1} lead="squircle" />
@@ -256,7 +263,7 @@ export function BillNotLoaded({
       </Page>
     );
   return (
-    <Page title="Billing" sub={sub}>
+    <Page narrow title="Billing" sub={sub}>
       <Card>
         <EmptyState
           title="Billing didn't load"
@@ -536,7 +543,7 @@ const INVOICE_COLS: Column[] = [
   { name: "Date", width: "minmax(108px, 0.8fr)" },
   { name: "Description", width: "minmax(0, 1.8fr)", from: "mid" },
   { name: "Status", width: "minmax(92px, 0.7fr)", from: "mid" },
-  { name: "Amount", width: "minmax(84px, 0.6fr)" },
+  { name: "Amount", width: "minmax(84px, 0.6fr)", end: true },
   { width: "104px" },
 ];
 
@@ -608,7 +615,7 @@ export function Invoices({
                   <span className="cut">{what}</span>
                 </Td>
                 <Td from="mid">{status}</Td>
-                <Td>{money(invoice.total)}</Td>
+                <Td end>{money(invoice.total)}</Td>
                 <Td end>
                   <Btn
                     quiet
@@ -654,11 +661,11 @@ export function CancelPlanConfirm({
 
   return (
     <Confirm
-      title={`Cancel ${name}?`}
+      title="Cancel plan?"
       problem={action.problem}
       busy={action.busy}
-      label={`Cancel ${name}`}
-      keep={`Keep ${name}`}
+      label="Cancel plan"
+      keep="Keep plan"
       danger
       onCancel={onClose}
       onConfirm={() =>
@@ -826,7 +833,9 @@ export function ChangePlanDialog({
           options={sizes.map((size) => ({
             value: size.id,
             name: size.name,
-            detail: SHED_WORDS[size.id]?.line,
+            detail: [priceText(size, sub.interval), SHED_WORDS[size.id]?.line]
+              .filter(Boolean)
+              .join(" · "),
           }))}
         />
       ) : null}
