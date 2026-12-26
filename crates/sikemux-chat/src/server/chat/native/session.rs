@@ -1378,6 +1378,20 @@ impl<B: Backend> Running<'_, B> {
                         .context
                         .extend(cap::after_compaction_context(&core, &self.chat));
                 }
+                // Attach the frozen PinnedBrief before any dynamic per-turn sideband (`memory-delta`,
+                // `memory-jit`, `turn_digest`) so the prompt cache prefix stays 100% hot on Turn 1.
+                let carries = !B::supports_instructions(self.launch)
+                    && replay.context.len() < MAX_CONTEXT_ITEMS
+                    && !replay.context.iter().any(rotation::is_brief);
+                if carries {
+                    if let Some(brief) = self.chat.take_brief() {
+                        let now_rev = (core.chat_above().memory_revision)(&core);
+                        if self.chat.seen_mem_rev() == 0 {
+                            self.chat.set_seen_mem_rev(now_rev);
+                        }
+                        replay.context.push(brief_context(brief));
+                    }
+                }
                 let project = core.workspaces().project_of(&self.chat.launch.cwd);
                 let seen = self.chat.seen_mem_rev();
                 if seen > 0 {
@@ -1395,42 +1409,36 @@ impl<B: Backend> Running<'_, B> {
                         self.chat.set_seen_mem_rev(now_rev);
                     }
                 }
-                if let Some(jit) = (core.chat_above().memory_jit)(
-                    &core,
-                    self.chat.agent_id(),
-                    &project,
-                    &replay.text,
-                ) {
-                    replay
-                        .context
-                        .push(crate::sessions::for_agent::sikemux_context(
-                            "memory-jit",
-                            "Path-scoped context",
-                            &jit,
-                        ));
+                if is_raw_user_message(&replay) {
+                    if let Some(jit) = (core.chat_above().memory_jit)(
+                        &core,
+                        self.chat.agent_id(),
+                        &project,
+                        &replay.text,
+                    ) {
+                        replay
+                            .context
+                            .push(crate::sessions::for_agent::sikemux_context(
+                                "memory-jit",
+                                "Path-scoped context",
+                                &jit,
+                            ));
+                    }
                 }
                 let carries_carryover = replay.context.iter().any(rotation::is_brief);
                 replay.context.extend(
                     (core.chat_above().turn_digest)(&core, self.chat.agent_id(), carries_carryover)
                         .await,
                 );
-            }
-        }
-        // A slash command takes what follows it as its arguments, so the brief waits for
-        // the next message. Kept on the replay, it goes again with the message.
-        let carries = !B::supports_instructions(self.launch)
-            && replay.context.len() < MAX_CONTEXT_ITEMS
-            && !crate::server::chat::prompt::is_command(&replay.text)
-            && !replay.context.iter().any(rotation::is_brief);
-        if carries {
-            if let Some(brief) = self.chat.take_brief() {
-                if let Some(core) = self.chat.core.upgrade() {
-                    let now_rev = (core.chat_above().memory_revision)(&core);
-                    if self.chat.seen_mem_rev() == 0 {
-                        self.chat.set_seen_mem_rev(now_rev);
+            } else {
+                let carries = !B::supports_instructions(self.launch)
+                    && replay.context.len() < MAX_CONTEXT_ITEMS
+                    && !replay.context.iter().any(rotation::is_brief);
+                if carries {
+                    if let Some(brief) = self.chat.take_brief() {
+                        replay.context.push(brief_context(brief));
                     }
                 }
-                replay.context.push(brief_context(brief));
             }
         }
         let prompt_res = self
@@ -2786,6 +2794,30 @@ fn offers_sign_in(capabilities: &Value, method_id: &str) -> bool {
     methods
         .iter()
         .any(|method| matches!(method, SignInMethod::Agent { id, .. } if id == method_id))
+}
+
+/// Whether `replay` is a raw message typed by the person (not a slash command,
+/// agent-message envelope, system prompt, trigger, or wrapped tool output).
+pub(crate) fn is_raw_user_message(replay: &Replay) -> bool {
+    if !replay.person {
+        return false;
+    }
+    let trimmed = replay.text.trim_start();
+    if trimmed.is_empty() || crate::server::chat::prompt::is_command(trimmed) {
+        return false;
+    }
+    const ENVELOPE_PREFIXES: &[&str] = &[
+        "<agent-message",
+        "<question-answer",
+        "<system",
+        "<sikemux-",
+        "<carry-on",
+        "<trigger-",
+        "Content of sikemux://",
+    ];
+    !ENVELOPE_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
 }
 
 #[cfg(test)]

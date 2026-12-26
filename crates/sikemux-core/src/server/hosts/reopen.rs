@@ -94,6 +94,25 @@ pub(crate) async fn reopen(
         ..closed.clone()
     });
     pin(core);
+    let spawn_pack = {
+        let (core, project, agent_id, prompt_str) = (
+            core.clone(),
+            request.project.clone(),
+            closed.agent_id.clone(),
+            prompt.clone(),
+        );
+        blocking(move || {
+            Ok(local::compute_spawn_context_sync(
+                &core,
+                &project,
+                &agent_id,
+                "",
+                &prompt_str,
+            ))
+        })
+        .await
+        .unwrap_or_default()
+    };
     let params = params_of::<asks::Reopen>(&ReopenParams {
         agent_id: closed.agent_id.clone(),
         name: named.name.clone(),
@@ -105,6 +124,7 @@ pub(crate) async fn reopen(
         },
         reports,
         prompt,
+        dynamic_tail: spawn_pack.dynamic_tail.clone(),
     });
     let handle = |name: &str| crate::server::names::at_name(name);
     match call(
@@ -120,7 +140,7 @@ pub(crate) async fn reopen(
     {
         Ok(answer) => {
             let name = remote::started_as(core, &closed.agent_id, &named.name, &answer);
-            Ok(json!({
+            let mut out = json!({
                 "name": handle(&name),
                 "agentId": closed.agent_id,
                 "host": link.name,
@@ -133,7 +153,9 @@ pub(crate) async fn reopen(
                     link.name,
                     if reports { " and its final answer comes to you as a message, unless it ends on something set to wake it and asks nothing" } else { "" },
                 ),
-            }))
+            });
+            let _ = local::attach_related_context(&mut out, spawn_pack);
+            Ok(out)
         }
         Err(Failed::Unknown(_) | Failed::Retry(_)) => {
             remote::settle_later(core, &link.id, &closed.agent_id);
@@ -164,6 +186,8 @@ pub(super) struct ReopenParams {
     lead: LeadParams,
     reports: bool,
     prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dynamic_tail: Option<String>,
 }
 
 /// A linked host asks this one to take up again the session of a worker of its agent that
@@ -245,6 +269,7 @@ pub(super) async fn reopen_here(
         launcher: (ran.profile.as_deref())
             .map(|profile| LauncherId::on(&ran.provider, profile).to_string()),
         resume: Some(saved),
+        dynamic_tail: params.dynamic_tail,
     };
     let core = core.clone();
     let mut answer = blocking(move || {

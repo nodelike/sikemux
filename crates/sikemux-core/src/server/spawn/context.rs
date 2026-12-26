@@ -12,14 +12,114 @@ use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
 
+const MAX_RELATED_CARDS: usize = 3;
 const MAX_RELATED_RESEARCH: usize = 3;
 const MAX_RELATED_SIGNALS: usize = 3;
 const MAX_RELATED_SOURCES: usize = 3;
 const MAX_RELATED_DECISIONS: usize = 4;
-const MAX_SPAWN_TAIL_CHARS: usize = 1_000;
+const MAX_SPAWN_TAIL_CHARS: usize = 2_200;
 const MAX_QUERY_CHARS: usize = 800;
 const MAX_TEAM_IDLE_WARM: usize = 5;
 const TEAM_WARM_TITLE_CHARS: usize = 40;
+
+#[derive(Default)]
+pub(crate) struct SpawnContextPack {
+    pub(crate) cards: Vec<Value>,
+    pub(crate) research: Vec<Value>,
+    pub(crate) signals: Vec<Value>,
+    pub(crate) sources: Vec<Value>,
+    pub(crate) decisions: Vec<Value>,
+    pub(crate) dynamic_tail: Option<String>,
+}
+
+pub(crate) fn compute_spawn_context_sync(
+    core: &Core,
+    project: &str,
+    started_agent_id: &str,
+    title: &str,
+    prompt: &str,
+) -> SpawnContextPack {
+    let query = build_spawn_query(title, prompt);
+    if query.is_empty() {
+        return SpawnContextPack::default();
+    }
+    let project_root = core.workspaces().project_of(Path::new(project));
+    let resolved_project = if project_root.is_empty() {
+        project
+    } else {
+        project_root.as_str()
+    };
+    let card_hits = super::super::memory::search_topic_cards_for_project(
+        core,
+        resolved_project,
+        &query,
+        MAX_RELATED_CARDS,
+    );
+    let cards: Vec<Value> = card_hits
+        .iter()
+        .map(|hit| super::super::memory::research::format_topic_card_compact(&hit.card, 2))
+        .collect();
+    let research = related_research(core, resolved_project, &query, MAX_RELATED_RESEARCH);
+    let (signals, decisions) = super::super::memory::related_signals_and_decisions_for_spawn(
+        core,
+        resolved_project,
+        &query,
+        MAX_RELATED_DECISIONS,
+    );
+    let signals: Vec<Value> = signals.into_iter().take(MAX_RELATED_SIGNALS).collect();
+    let source_hits = super::super::memory::search_sources_for_project(
+        core,
+        resolved_project,
+        &query,
+        MAX_RELATED_SOURCES,
+        Some(started_agent_id),
+    );
+    let sources: Vec<Value> = source_hits
+        .iter()
+        .map(|hit| {
+            json!({
+                "sourceId": hit.source_id,
+                "sourceRef": hit.source_ref,
+                "title": trim_summary(&hit.title, 80),
+                "kind": hit.kind,
+                "trustClass": hit.trust_class.as_str(),
+                "anchor": hit.anchor_label,
+                "excerpt": trim_summary(&hit.body, 160),
+            })
+        })
+        .collect();
+    let dynamic_tail =
+        format_spawn_dynamic_tail(&cards, &research, &signals, &source_hits, &decisions);
+    SpawnContextPack {
+        cards,
+        research,
+        signals,
+        sources,
+        decisions,
+        dynamic_tail,
+    }
+}
+
+pub(crate) fn attach_related_context(answer: &mut Value, pack: SpawnContextPack) -> Option<String> {
+    if let Some(object) = answer.as_object_mut() {
+        if !pack.cards.is_empty() {
+            object.insert("relatedCards".to_owned(), Value::Array(pack.cards));
+        }
+        if !pack.research.is_empty() {
+            object.insert("relatedResearch".to_owned(), Value::Array(pack.research));
+        }
+        if !pack.signals.is_empty() {
+            object.insert("relatedSignals".to_owned(), Value::Array(pack.signals));
+        }
+        if !pack.sources.is_empty() {
+            object.insert("relatedSources".to_owned(), Value::Array(pack.sources));
+        }
+        if !pack.decisions.is_empty() {
+            object.insert("relatedDecisions".to_owned(), Value::Array(pack.decisions));
+        }
+    }
+    pack.dynamic_tail
+}
 
 pub(super) async fn with_overlap(
     core: &Arc<Core>,
@@ -43,7 +143,7 @@ pub(super) async fn with_overlap(
     answer
 }
 
-pub(super) async fn with_related_context(
+pub(crate) async fn with_related_context(
     core: &Arc<Core>,
     project: &str,
     started_agent_id: &str,
@@ -51,83 +151,39 @@ pub(super) async fn with_related_context(
     prompt: &str,
     mut answer: Value,
 ) -> (Value, Option<String>) {
-    let query = build_spawn_query(title, prompt);
-    if query.is_empty() {
-        return (answer, None);
-    }
-    let (owner, project, agent_id) = (
+    let (owner, project, agent_id, title, prompt) = (
         core.clone(),
         project.to_owned(),
         started_agent_id.to_owned(),
+        title.to_owned(),
+        prompt.to_owned(),
     );
     let found = blocking(move || {
-        let project_root = owner.workspaces().project_of(Path::new(&project));
-        let resolved_project = if project_root.is_empty() {
-            project.as_str()
-        } else {
-            project_root.as_str()
-        };
-        let research = related_research(&owner, resolved_project, &query, MAX_RELATED_RESEARCH);
-        let (signals, decisions) = super::super::memory::related_signals_and_decisions_for_spawn(
-            &owner,
-            resolved_project,
-            &query,
-            MAX_RELATED_DECISIONS,
-        );
-        let signals: Vec<Value> = signals.into_iter().take(MAX_RELATED_SIGNALS).collect();
-        let source_hits = super::super::memory::search_sources_for_project(
-            &owner,
-            resolved_project,
-            &query,
-            MAX_RELATED_SOURCES,
-            Some(&agent_id),
-        );
-        let sources: Vec<Value> = source_hits
-            .iter()
-            .map(|hit| {
-                json!({
-                    "sourceId": hit.source_id,
-                    "sourceRef": hit.source_ref,
-                    "title": trim_summary(&hit.title, 80),
-                    "kind": hit.kind,
-                    "trustClass": hit.trust_class.as_str(),
-                    "anchor": hit.anchor_label,
-                    "excerpt": trim_summary(&hit.body, 160),
-                })
-            })
-            .collect();
-        let tail = format_spawn_dynamic_tail(&research, &signals, &source_hits, &decisions);
-        Ok((research, signals, sources, decisions, tail))
+        Ok(compute_spawn_context_sync(
+            &owner, &project, &agent_id, &title, &prompt,
+        ))
     })
     .await;
-    let mut dynamic_tail = None;
-    if let Ok((research, signals, sources, decisions, tail)) = found {
-        dynamic_tail = tail;
-        if let Some(object) = answer.as_object_mut() {
-            if !research.is_empty() {
-                object.insert("relatedResearch".to_owned(), Value::Array(research));
-            }
-            if !signals.is_empty() {
-                object.insert("relatedSignals".to_owned(), Value::Array(signals));
-            }
-            if !sources.is_empty() {
-                object.insert("relatedSources".to_owned(), Value::Array(sources));
-            }
-            if !decisions.is_empty() {
-                object.insert("relatedDecisions".to_owned(), Value::Array(decisions));
-            }
-        }
-    }
+    let dynamic_tail = match found {
+        Ok(pack) => attach_related_context(&mut answer, pack),
+        Err(_) => None,
+    };
     (answer, dynamic_tail)
 }
 
 pub(crate) fn format_spawn_dynamic_tail(
+    cards: &[Value],
     research: &[Value],
     signals: &[Value],
     sources: &[super::super::memory::sources::SourceChunkHit],
     decisions: &[Value],
 ) -> Option<String> {
-    if research.is_empty() && signals.is_empty() && sources.is_empty() && decisions.is_empty() {
+    if cards.is_empty()
+        && research.is_empty()
+        && signals.is_empty()
+        && sources.is_empty()
+        && decisions.is_empty()
+    {
         return None;
     }
     let mut out = String::from("Related context for this work (retrieved at spawn):");
@@ -141,15 +197,70 @@ pub(crate) fn format_spawn_dynamic_tail(
         true
     };
 
+    if !cards.is_empty() && append_line("Topic Cards:") {
+        for card in cards {
+            let card_id = card.get("cardId").and_then(Value::as_str).unwrap_or("");
+            let version = card.get("version").and_then(Value::as_u64).unwrap_or(1);
+            let title = card.get("title").and_then(Value::as_str).unwrap_or("card");
+            let claim = card
+                .get("claims")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let refs = card
+                .get("sourceRefs")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let refs_tag = if refs.is_empty() {
+                String::new()
+            } else {
+                format!(" [{refs}]")
+            };
+            let line = if claim.is_empty() {
+                format!(
+                    "- [{card_id} v{version}] {}{refs_tag}",
+                    trim_summary(title, 70)
+                )
+            } else {
+                format!(
+                    "- [{card_id} v{version}] {}: {}{refs_tag}",
+                    trim_summary(title, 60),
+                    trim_summary(claim, 130)
+                )
+            };
+            if !append_line(&line) {
+                break;
+            }
+        }
+    }
+
     if !research.is_empty() && append_line("Research:") {
         for item in research {
             let title = item.get("title").and_then(Value::as_str).unwrap_or("note");
             let space = item.get("space").and_then(Value::as_str).unwrap_or("");
             let summary = item.get("summary").and_then(Value::as_str).unwrap_or("");
-            let line = if summary.is_empty() {
-                format!("- {title} ({space})")
+            let ids = format_research_ids(item);
+            let id_tag = if ids.is_empty() {
+                String::new()
             } else {
-                format!("- {title} ({space}): {}", trim_summary(summary, 110))
+                format!(" [{ids}]")
+            };
+            let line = if summary.is_empty() {
+                format!("- {title} ({space}){id_tag}")
+            } else {
+                format!(
+                    "- {title} ({space}){id_tag}: {}",
+                    trim_summary(summary, 110)
+                )
             };
             if !append_line(&line) {
                 break;
@@ -311,6 +422,229 @@ fn research_namespaces_for_project(core: &Core, project: &str) -> Vec<String> {
     namespaces
 }
 
+fn preserve_research_ids(
+    src: &serde_json::Map<String, Value>,
+    dst: &mut serde_json::Map<String, Value>,
+) {
+    for key in ["id", "artifactId", "cardId", "sourceId"] {
+        if let Some(val) = src
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            dst.insert(key.into(), json!(val));
+        }
+    }
+    for arr_key in ["artifactIds", "sourceRefs"] {
+        if let Some(arr) = src.get(arr_key).and_then(Value::as_array) {
+            let vals: Vec<Value> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(6)
+                .map(|s| json!(s))
+                .collect();
+            if !vals.is_empty() {
+                dst.insert(arr_key.into(), Value::Array(vals));
+            }
+        }
+    }
+    if let Some(decision) = src.get("decision").and_then(Value::as_u64) {
+        dst.insert("decision".into(), json!(decision));
+    }
+}
+
+fn format_research_ids(item: &Value) -> String {
+    let mut parts = Vec::new();
+    for (field, prefix) in [
+        ("cardId", ""),
+        ("artifactId", "artifact:"),
+        ("sourceId", "source:"),
+        ("id", "id:"),
+    ] {
+        if let Some(v) = item.get(field).and_then(Value::as_str) {
+            if !v.is_empty() {
+                parts.push(format!("{prefix}{v}"));
+            }
+        }
+    }
+    for (field, prefix) in [("artifactIds", "artifact:"), ("sourceRefs", "")] {
+        if let Some(arr) = item.get(field).and_then(Value::as_array) {
+            for v in arr.iter().filter_map(Value::as_str).take(2) {
+                if !v.is_empty() {
+                    let formatted = format!("{prefix}{v}");
+                    if !parts.contains(&formatted) {
+                        parts.push(formatted);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(dec) = item.get("decision").and_then(Value::as_u64) {
+        parts.push(format!("decision:#{dec}"));
+    }
+    parts.into_iter().take(3).collect::<Vec<_>>().join(", ")
+}
+
+fn collect_searchable_values(val: &Value, out: &mut String) {
+    match val {
+        Value::String(s) => {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(s);
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_searchable_values(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "id" | "artifactId"
+                        | "artifactIds"
+                        | "cardId"
+                        | "sourceId"
+                        | "sourceRefs"
+                        | "decision"
+                        | "updated"
+                        | "updatedAt"
+                        | "updated_at"
+                ) {
+                    continue;
+                }
+                collect_searchable_values(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn score_research_object(
+    space_key: &str,
+    fallback_title: &str,
+    obj: &serde_json::Map<String, Value>,
+    tokens: &HashSet<String>,
+    min_hits: usize,
+    seen: &mut HashSet<(String, String)>,
+    ranked: &mut Vec<(usize, Value)>,
+) {
+    let title = obj
+        .get("artifactTitle")
+        .or_else(|| obj.get("title"))
+        .or_else(|| obj.get("topic"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_title);
+    let summary = obj
+        .get("summary")
+        .or_else(|| obj.get("note"))
+        .or_else(|| obj.get("thesis"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut searchable = String::new();
+    collect_searchable_values(&Value::Object(obj.clone()), &mut searchable);
+    let title_hits = token_hits(tokens, title);
+    let body_hits = token_hits(tokens, &format!("{title} {summary} {searchable}"));
+    if body_hits < min_hits {
+        return;
+    }
+    let dedupe_key = obj
+        .get("artifactId")
+        .or_else(|| obj.get("cardId"))
+        .or_else(|| obj.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(title);
+    if !seen.insert((space_key.to_owned(), dedupe_key.to_owned())) {
+        return;
+    }
+    let mut item = serde_json::Map::new();
+    item.insert("space".into(), json!(space_key));
+    if !title.is_empty() {
+        item.insert("title".into(), json!(trim_summary(title, 80)));
+    }
+    preserve_research_ids(obj, &mut item);
+    if !summary.is_empty() {
+        item.insert("summary".into(), json!(trim_summary(summary, 160)));
+    }
+    ranked.push((body_hits + title_hits, Value::Object(item)));
+}
+
+fn extract_related_research_from_doc(
+    space_key: &str,
+    entry_id: &str,
+    doc: &Value,
+    tokens: &HashSet<String>,
+    min_hits: usize,
+    seen: &mut HashSet<(String, String)>,
+    ranked: &mut Vec<(usize, Value)>,
+) {
+    let mut had_structured_children = false;
+
+    if let Some(tracks) = doc.get("tracks").and_then(Value::as_array) {
+        had_structured_children = true;
+        for track in tracks {
+            if let Some(obj) = track.as_object() {
+                score_research_object(space_key, entry_id, obj, tokens, min_hits, seen, ranked);
+            }
+        }
+    }
+
+    // Walk sibling top-level keys even when `tracks` is present (fixes the early `continue` bug
+    // where sibling keys in `research/active-map` were silently dropped).
+    if let Some(root) = doc.as_object() {
+        const META_KEYS: &[&str] = &[
+            "tracks",
+            "updated",
+            "updatedAt",
+            "updated_at",
+            "schema",
+            "version",
+            "owner",
+            "note",
+            "description",
+        ];
+        for (key, value) in root {
+            if META_KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            match value {
+                Value::Object(obj) => {
+                    had_structured_children = true;
+                    let sub_space = format!("{space_key}#{key}");
+                    score_research_object(&sub_space, key, obj, tokens, min_hits, seen, ranked);
+                }
+                Value::Array(items) => {
+                    let has_objects = items.iter().any(Value::is_object);
+                    if has_objects {
+                        had_structured_children = true;
+                        let sub_space = format!("{space_key}#{key}");
+                        for child in items {
+                            if let Some(obj) = child.as_object() {
+                                score_research_object(
+                                    &sub_space, key, obj, tokens, min_hits, seen, ranked,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !had_structured_children {
+        if let Some(root) = doc.as_object() {
+            score_research_object(space_key, entry_id, root, tokens, min_hits, seen, ranked);
+        }
+    }
+}
+
 fn related_research(core: &Core, project: &str, query: &str, limit: usize) -> Vec<Value> {
     let tokens = query_tokens(query);
     if tokens.is_empty() || limit == 0 {
@@ -331,81 +665,15 @@ fn related_research(core: &Core, project: &str, query: &str, limit: usize) -> Ve
         };
         for entry in docs {
             let space_key = format!("research/{}", entry.id);
-            if let Some(tracks) = entry.doc.get("tracks").and_then(Value::as_array) {
-                for track in tracks {
-                    let Some(obj) = track.as_object() else {
-                        continue;
-                    };
-                    let title = obj
-                        .get("artifactTitle")
-                        .or_else(|| obj.get("title"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let summary = obj.get("summary").and_then(Value::as_str).unwrap_or("");
-                    let touches = obj
-                        .get("touches")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        })
-                        .unwrap_or_default();
-                    let title_hits = token_hits(&tokens, title);
-                    let body_hits = token_hits(&tokens, &format!("{title} {summary} {touches}"));
-                    if body_hits < min_hits {
-                        continue;
-                    }
-                    if !seen.insert((space_key.clone(), title.to_owned())) {
-                        continue;
-                    }
-                    let mut item = serde_json::Map::new();
-                    item.insert("space".into(), json!(space_key));
-                    if !title.is_empty() {
-                        item.insert("title".into(), json!(trim_summary(title, 80)));
-                    }
-                    if let Some(decision) = obj.get("decision").and_then(Value::as_u64) {
-                        item.insert("decision".into(), json!(decision));
-                    }
-                    if !summary.is_empty() {
-                        item.insert("summary".into(), json!(trim_summary(summary, 160)));
-                    }
-                    ranked.push((body_hits + title_hits, Value::Object(item)));
-                }
-                continue;
-            }
-            let title = entry
-                .doc
-                .get("title")
-                .or_else(|| entry.doc.get("artifactTitle"))
-                .and_then(Value::as_str)
-                .unwrap_or(&entry.id);
-            let summary = entry
-                .doc
-                .get("summary")
-                .or_else(|| entry.doc.get("note"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let serialized = serde_json::to_string(&entry.doc).unwrap_or_default();
-            let title_hits = token_hits(&tokens, title);
-            let body_hits = token_hits(&tokens, &format!("{title} {serialized}"));
-            if body_hits < min_hits {
-                continue;
-            }
-            if !seen.insert((space_key.clone(), title.to_owned())) {
-                continue;
-            }
-            let mut item = serde_json::Map::new();
-            item.insert("space".into(), json!(space_key));
-            item.insert("title".into(), json!(trim_summary(title, 80)));
-            if let Some(decision) = entry.doc.get("decision").and_then(Value::as_u64) {
-                item.insert("decision".into(), json!(decision));
-            }
-            if !summary.is_empty() {
-                item.insert("summary".into(), json!(trim_summary(summary, 160)));
-            }
-            ranked.push((body_hits + title_hits, Value::Object(item)));
+            extract_related_research_from_doc(
+                &space_key,
+                &entry.id,
+                &entry.doc,
+                &tokens,
+                min_hits,
+                &mut seen,
+                &mut ranked,
+            );
         }
     }
     ranked.sort_by_key(|entry| std::cmp::Reverse(entry.0));
@@ -528,9 +796,20 @@ mod tests {
 
     #[test]
     fn spawn_dynamic_tail_injects_after_frozen_brief_and_wraps_untrusted_sources() {
+        let cards = vec![json!({
+            "cardId": "card-01941234",
+            "version": 3,
+            "title": "Prompt Cache Prefix Discipline",
+            "claims": [{
+                "claimId": "clm-1",
+                "text": "Keep PinnedBrief before memory-jit"
+            }],
+            "sourceRefs": ["src:src-1@00:12:04"]
+        })];
         let research = vec![json!({
             "space": "research/active-map",
             "title": "Strategic Signal Memory Spec",
+            "artifactId": "52ee10b5066e4323873c0450ec0bf5ee",
             "summary": "Three-layer memory with immutable Layer 1 sources"
         })];
         let signals = vec![json!({
@@ -563,14 +842,16 @@ mod tests {
             "summary": "Keep Phase 1A strictly MIT Core with zero new crates"
         })];
 
-        let tail = format_spawn_dynamic_tail(&research, &signals, &sources, &decisions)
+        let tail = format_spawn_dynamic_tail(&cards, &research, &signals, &sources, &decisions)
             .expect("non-empty dynamic tail");
         assert!(
             tail.chars().count() <= MAX_SPAWN_TAIL_CHARS,
             "dynamic tail exceeded cap: {} chars",
             tail.chars().count()
         );
+        assert!(tail.contains("Topic Cards:\n- [card-01941234 v3] Prompt Cache Prefix Discipline"));
         assert!(tail.contains("Strategic Signal Memory Spec"));
+        assert!(tail.contains("artifact:52ee10b5066e4323873c0450ec0bf5ee"));
         assert!(tail.contains("Signals:\n- #42 [src:src-1@00:12:04]: Enterprise buyers"));
         assert!(tail.contains("Decisions:\n- #1075: Keep Phase 1A"));
         assert!(
@@ -602,5 +883,66 @@ mod tests {
             rendered_other.get(..brief_pos + frozen_brief.len()),
             "Turn-1 prefix must stay byte-identical across dynamic tail variations"
         );
+    }
+
+    #[test]
+    fn active_map_with_tracks_does_not_drop_sibling_keys_and_preserves_ids() {
+        let doc = json!({
+            "tracks": [
+                {
+                    "title": "Legacy Track Entry",
+                    "artifactId": "art-legacy-001",
+                    "summary": "Legacy research track on billing workflows"
+                }
+            ],
+            "compounding_research": {
+                "title": "Compounding Research & Org-Wide Context",
+                "artifactId": "52ee10b5066e4323873c0450ec0bf5ee",
+                "artifactIds": ["art-sibling-a", "art-sibling-b"],
+                "cardId": "card-01949999",
+                "sourceRefs": ["src:src-9@00:05:10"],
+                "decision": 1278,
+                "summary": "Separate dense agent research memory from disposable human artifacts"
+            },
+            "updated": "2026-12-26"
+        });
+        let tokens = query_tokens("compounding research agent memory artifacts");
+        let mut seen = HashSet::new();
+        let mut ranked = Vec::new();
+        extract_related_research_from_doc(
+            "research/active-map",
+            "active-map",
+            &doc,
+            &tokens,
+            2,
+            &mut seen,
+            &mut ranked,
+        );
+        assert_eq!(
+            ranked.len(),
+            1,
+            "sibling key must not be dropped when tracks exists"
+        );
+        let item = &ranked[0].1;
+        assert_eq!(
+            item.get("artifactId").and_then(Value::as_str),
+            Some("52ee10b5066e4323873c0450ec0bf5ee")
+        );
+        assert_eq!(
+            item.get("cardId").and_then(Value::as_str),
+            Some("card-01949999")
+        );
+        assert_eq!(item.get("decision").and_then(Value::as_u64), Some(1278));
+        assert_eq!(
+            item.get("sourceRefs")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str),
+            Some("src:src-9@00:05:10")
+        );
+        let tail =
+            format_spawn_dynamic_tail(&[], &[item.clone()], &[], &[], &[]).expect("rendered tail");
+        assert!(tail.contains("card-01949999"));
+        assert!(tail.contains("artifact:52ee10b5066e4323873c0450ec0bf5ee"));
     }
 }

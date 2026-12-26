@@ -240,6 +240,7 @@ pub(crate) struct ForHost {
     pub prompt: String,
     pub launcher: Option<String>,
     pub resume: Option<Saved>,
+    pub dynamic_tail: Option<String>,
 }
 
 pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, String> {
@@ -294,6 +295,16 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
     {
         launch.permission_mode = PermissionMode::WorkspaceWrite;
     }
+    let dynamic_tail = plan.dynamic_tail.or_else(|| {
+        super::context::compute_spawn_context_sync(
+            core,
+            &project,
+            &plan.agent_id,
+            plan.title.as_deref().unwrap_or(""),
+            &plan.prompt,
+        )
+        .dynamic_tail
+    });
     let named = core.names().adopt(
         Adopted {
             agent_id: &plan.agent_id,
@@ -344,7 +355,7 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
     };
     let reports = started.reports;
     let core = core.clone();
-    tokio::spawn(async move { hand_task(&core, started, plan.prompt, None).await });
+    tokio::spawn(async move { hand_task(&core, started, plan.prompt, dynamic_tail).await });
     Ok(woken_by_answers(answer, reports))
 }
 

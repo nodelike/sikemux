@@ -2715,3 +2715,50 @@ async fn urgent_non_person_letter_interrupts_handoff_and_clears_compacted() {
 
     handle.abort();
 }
+
+#[test]
+fn pre_turn_radar_runs_only_on_raw_user_messages() {
+    let make = |person: bool, text: &str| Replay {
+        announce: true,
+        message_id: None,
+        text: text.to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        person,
+        brief_for: None,
+    };
+
+    assert!(is_raw_user_message(&make(
+        true,
+        "Why is prompt caching dropping on turn one?"
+    )));
+    assert!(is_raw_user_message(&make(
+        true,
+        "  Check crates/sikemux-core/src/server/spawn/context.rs"
+    )));
+
+    // Non-person letters (agent-to-agent, triggers, mailbox wakeups) must never fire radar.
+    assert!(!is_raw_user_message(&make(
+        false,
+        "Worker @Builder finished PR #570"
+    )));
+    // Wrapped envelopes, commands, system boilerplate, and empty text must be excluded.
+    assert!(!is_raw_user_message(&make(
+        true,
+        "<agent-message from=\"@Chief\">Do Wave 1</agent-message>"
+    )));
+    assert!(!is_raw_user_message(&make(
+        true,
+        "<question-answer id=\"q1\">Approved</question-answer>"
+    )));
+    assert!(!is_raw_user_message(&make(
+        true,
+        "<system-reminder>Internal context</system-reminder>"
+    )));
+    assert!(!is_raw_user_message(&make(
+        true,
+        "Content of sikemux://for-agent/memory-jit:\n..."
+    )));
+    assert!(!is_raw_user_message(&make(true, "/compact")));
+    assert!(!is_raw_user_message(&make(true, "   ")));
+}

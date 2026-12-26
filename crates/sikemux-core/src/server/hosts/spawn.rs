@@ -340,6 +340,28 @@ pub(crate) async fn spawn_on(
         .names()
         .name(&lead_id)
         .unwrap_or_else(|| lead_id.clone());
+    let title = text(params, "title").map(str::to_owned);
+    let spawn_pack = {
+        let (core, project, agent_id, title_str, prompt_str) = (
+            core.clone(),
+            request.project.clone(),
+            agent_id.clone(),
+            title.clone().unwrap_or_default(),
+            prompt.clone(),
+        );
+        blocking(move || {
+            Ok(local::compute_spawn_context_sync(
+                &core,
+                &project,
+                &agent_id,
+                &title_str,
+                &prompt_str,
+            ))
+        })
+        .await
+        .unwrap_or_default()
+    };
+    let dynamic_tail = spawn_pack.dynamic_tail.clone();
     let cli_for_card = provider.clone();
     let lead_for_card = lead_id.clone();
     let Handed {
@@ -362,12 +384,13 @@ pub(crate) async fn spawn_on(
             },
             model,
             effort,
-            title: text(params, "title").map(str::to_owned),
+            title,
             reports,
             prompt,
             branch: text(params, "branch").map(str::to_owned),
             packed,
             wait: SPAWN_WAIT,
+            dynamic_tail,
         },
     )
     .await
@@ -404,6 +427,7 @@ pub(crate) async fn spawn_on(
                 fields.insert("placedBecause".into(), reason.into());
             }
         }
+        let _ = local::attach_related_context(&mut out, spawn_pack);
         return Ok(out);
     }
     let branch = answer
@@ -436,6 +460,7 @@ pub(crate) async fn spawn_on(
             fields.insert("placedBecause".into(), reason.into());
         }
     }
+    let _ = local::attach_related_context(&mut out, spawn_pack);
     Ok(out)
 }
 
@@ -454,6 +479,7 @@ pub(crate) struct Handing {
     pub branch: Option<String>,
     pub packed: Packed,
     pub wait: Duration,
+    pub dynamic_tail: Option<String>,
 }
 
 pub(crate) struct Handed {
@@ -484,6 +510,7 @@ pub(crate) async fn hand_over(
         branch,
         packed,
         wait,
+        dynamic_tail,
     } = handing;
     let id = super::call_id();
     let now = epoch_ms();
@@ -518,6 +545,7 @@ pub(crate) async fn hand_over(
         prompt,
         branch,
         code: packed.code.clone(),
+        dynamic_tail,
     };
     let task = params_of::<asks::Spawn>(&spawn_params);
     let started = match call(core, &link.id, asks::Spawn::METHOD, task, None, wait, &id).await {
@@ -795,6 +823,8 @@ pub(super) struct SpawnParams {
     #[serde(default)]
     branch: Option<String>,
     code: Code,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dynamic_tail: Option<String>,
 }
 
 /// A linked host asks this one to start a worker for its agent.
@@ -913,6 +943,7 @@ pub(super) async fn start_here(
         prompt: params.prompt.clone(),
         launcher,
         resume: None,
+        dynamic_tail: params.dynamic_tail.clone(),
     };
     let started = {
         let core = core.clone();

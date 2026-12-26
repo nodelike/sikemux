@@ -57,8 +57,8 @@ const MAX_JIT_ITEMS: usize = 6;
 const MAX_JIT_STALE: usize = 2;
 const MAX_JIT_CHARS: usize = 2_000;
 const MAX_TOPIC_JIT_SIGNALS: usize = 3;
-const MAX_TOPIC_JIT_SOURCES: usize = 2;
-const MAX_TOPIC_JIT_CHARS: usize = 600;
+const MAX_TOPIC_JIT_SOURCES: usize = 3;
+const MAX_TOPIC_JIT_CHARS: usize = 1_400;
 const MAX_DYNAMIC_TAIL_CHARS_WORKER: usize = 3_600;
 const MAX_DYNAMIC_TAIL_CHARS_CHIEF: usize = 4_800;
 /// The non-pinned decisions a brief carries that its task names; memory_list shows the rest.
@@ -1875,6 +1875,14 @@ fn jit_for_topics_and_sources(
     }
     signal_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
+    // Query Living Topic Cards (`entries.kind = 'topic_card'`) via FTS5/BM25 (<10ms).
+    let card_hits = super::research::search_topic_cards_for_project(
+        core,
+        project,
+        &query,
+        MAX_TOPIC_JIT_SIGNALS,
+    );
+
     // Query Layer 1 `source_chunks_fts` across org-isolated Project + Space + Org scopes.
     let source_hits = super::sources::search_sources_for_project(
         core,
@@ -1889,13 +1897,54 @@ fn jit_for_topics_and_sources(
     let mut out = Vec::new();
     let mut newly_delivered_ids = Vec::new();
     let mut newly_delivered_sources = Vec::new();
+    let mut emitted_cards_and_signals = 0usize;
 
-    for (_, id, line) in signal_candidates.into_iter().take(MAX_TOPIC_JIT_SIGNALS) {
+    for hit in card_hits {
+        if emitted_cards_and_signals >= MAX_TOPIC_JIT_SIGNALS {
+            break;
+        }
+        let card = hit.card;
+        let versioned_key = format!("{}@v{}", card.card_id, card.version);
+        if delivered_sources.contains(&versioned_key) {
+            continue;
+        }
+        let top_claim = card
+            .claims
+            .iter()
+            .find(|c| c.status == super::research::ClaimStatus::Active)
+            .map(|c| crate::text::clipped(&crate::text::one_line(&c.text), 150))
+            .unwrap_or_else(|| crate::text::clipped(&crate::text::one_line(&card.title), 120));
+        let anchor = card
+            .source_refs
+            .first()
+            .map(|r| format!(" [{r}]"))
+            .unwrap_or_default();
+        let line = format!(
+            "- [{} v{}] {}: {top_claim}{anchor}",
+            card.card_id,
+            card.version,
+            crate::text::clipped(&crate::text::one_line(&card.title), 64),
+        );
         let add = 1 + line.chars().count();
         if used_chars + add > MAX_TOPIC_JIT_CHARS {
             break;
         }
         used_chars += add;
+        emitted_cards_and_signals += 1;
+        newly_delivered_sources.push(versioned_key);
+        out.push(line);
+    }
+
+    for (_, id, line) in signal_candidates {
+        if emitted_cards_and_signals >= MAX_TOPIC_JIT_SIGNALS {
+            break;
+        }
+        let add = 1 + line.chars().count();
+        if used_chars + add > MAX_TOPIC_JIT_CHARS {
+            break;
+        }
+        used_chars += add;
+        emitted_cards_and_signals += 1;
         newly_delivered_ids.push(id);
         out.push(line);
     }
