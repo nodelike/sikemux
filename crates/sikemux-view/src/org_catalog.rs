@@ -64,6 +64,8 @@ pub enum GitProvider {
     BitbucketCloud,
     BitbucketDc,
     Gitlab,
+    #[serde(other)]
+    Generic,
 }
 
 /// Effective repository permission granted to the member.

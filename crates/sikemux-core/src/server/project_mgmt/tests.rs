@@ -2473,3 +2473,332 @@ async fn approval_card_resolves_human_repo_and_project_names_instead_of_uuids() 
         );
     }
 }
+
+#[tokio::test]
+async fn publish_org_plan_and_payload_surface_discovered_child_repos_with_generic_provider_and_sanitized_aliases(
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core =
+        Core::new(Default::default(), Some(&dir.path().join("data"))).expect("core with data_dir");
+
+    setup_space_chief(
+        &core,
+        "space-work",
+        "Work",
+        Some("org_swishx"),
+        "chief-work",
+    );
+    seed_org_catalog(&core, "org_swishx", OrgRole::Admin, true, Vec::new());
+
+    // Plain container folder (0 attached repos), mirroring Studio/Academy layout.
+    let studio_root = dir.path().join("studio");
+    std::fs::create_dir_all(studio_root.join("services")).expect("mkdir services");
+    let _gitea_repo = make_git_dir_with_remote(
+        &studio_root.join("services"),
+        "auth-api",
+        Some("https://git.company.internal/team/auth-api.git"),
+    );
+    let _bb_repo = make_git_dir_with_remote(
+        &studio_root,
+        "Studio Web (v2)",
+        Some("https://bitbucket.org/benplat/studio-web.git"),
+    );
+    let already_opened_repo = make_git_dir_with_remote(
+        &studio_root,
+        "standalone-tool",
+        Some("https://github.com/benplat/standalone-tool.git"),
+    );
+
+    let studio = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: studio_root.clone(),
+            name: Some("Studio".into()),
+            id: Some("proj-studio".into()),
+            space: Some("space-work".into()),
+        },
+    )
+    .await
+    .expect("add studio container");
+    assert!(
+        studio.repos.is_empty(),
+        "container starts with 0 attached repos"
+    );
+
+    workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: already_opened_repo,
+            name: Some("Standalone Tool".into()),
+            id: Some("proj-standalone".into()),
+            space: Some("space-work".into()),
+        },
+    )
+    .await
+    .expect("add standalone project");
+
+    // 1. `project.plan` with `publish_org` must surface the 2 unattached discovered child repos
+    //    and warn about the 1 already-opened nested repo instead of silently publishing 0 repos.
+    let plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.plan",
+            json!({
+                "summary": "Publish Studio to Work org",
+                "operations": [
+                    { "op": "publish_org", "projectId": "proj-studio" }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("publish_org plan");
+    assert_eq!(plan["valid"], true, "plan={plan}");
+    let desc = plan["orderedOps"][0]["description"]
+        .as_str()
+        .expect("description");
+    assert!(
+        desc.contains("2 repo(s)") && desc.contains("auto-attaching 2 discovered child repo(s)"),
+        "expected discovered child repos in plan description, got: {desc}"
+    );
+    assert!(desc.contains("Studio Web (v2)") && desc.contains("services/auth-api"));
+    let warnings = plan["warnings"].as_array().expect("warnings array");
+    assert!(
+        warnings
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|w| w.contains("already opened as separate projects")),
+        "expected warning for already-opened nested repo, got: {warnings:?}"
+    );
+
+    // 2. Building the EE `publish_org` repo payload from discovered children produces both repos
+    //    with `generic` & `bitbucket_cloud` providers and sanitized EE `ALIAS_RE` slugs.
+    let all_projects = resolved_workspace_projects(&core);
+    let space = core
+        .workspaces()
+        .spaces()
+        .into_iter()
+        .find(|s| s.id == "space-work")
+        .expect("space-work");
+    let scoped = scoped_projects_from(&core, &space, &all_projects);
+    let scope = SpacePathScope::build(&core, &space, &all_projects, &scoped);
+    let local = core
+        .workspaces()
+        .project_info("proj-studio")
+        .expect("proj-studio");
+    let input = build_single_project_discovery_input(&core, &local, &[]);
+    let discovered: Vec<DiscoveredChildRepo> = discover_child_repos_sync(vec![input], scope)
+        .remove("proj-studio")
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.already_opened_project_id.is_none())
+        .collect();
+    assert_eq!(discovered.len(), 2);
+
+    let resolved = inspect_child_repos_for_publish(&discovered);
+    let payload = build_publish_org_repos_payload(&[], &resolved);
+    assert_eq!(payload.len(), 2, "payload={payload:?}");
+
+    let gitea = payload
+        .iter()
+        .find(|r| r["remoteUrl"] == "https://git.company.internal/team/auth-api.git")
+        .expect("gitea repo in payload");
+    assert_eq!(gitea["alias"], "services-auth-api");
+    assert_eq!(gitea["provider"], "generic");
+    assert_eq!(gitea["repoSlug"], "team/auth-api");
+
+    let bb = payload
+        .iter()
+        .find(|r| r["remoteUrl"] == "https://bitbucket.org/benplat/studio-web.git")
+        .expect("bitbucket repo in payload");
+    assert_eq!(bb["alias"], "studio-web-v2");
+    assert_eq!(bb["provider"], "bitbucket_cloud");
+    assert_eq!(bb["repoSlug"], "benplat/studio-web");
+}
+
+#[tokio::test]
+async fn publish_org_guards_against_org_match_hint_duplicates_and_allows_stale_or_other_org_hints()
+{
+    use sikemux_view::org_catalog::OrgMatchHint;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core =
+        Core::new(Default::default(), Some(&dir.path().join("data"))).expect("core with data_dir");
+
+    setup_space_chief(
+        &core,
+        "space-work",
+        "Work",
+        Some("org_swishx"),
+        "chief-work",
+    );
+
+    let active_proj = sample_org_project(
+        "org_swishx",
+        "op-studio-active",
+        "Studio",
+        ProjectRole::Lead,
+        true,
+        true,
+        OrgProjectStatus::Active,
+    );
+    let archived_proj = sample_org_project(
+        "org_swishx",
+        "op-studio-archived",
+        "Studio Legacy",
+        ProjectRole::Lead,
+        true,
+        true,
+        OrgProjectStatus::Archived,
+    );
+    seed_org_catalog(
+        &core,
+        "org_swishx",
+        OrgRole::Admin,
+        true,
+        vec![active_proj, archived_proj],
+    );
+
+    let studio_dir = make_git_dir_with_remote(
+        dir.path(),
+        "studio",
+        Some("https://bitbucket.org/benplat/studio.git"),
+    );
+    workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: studio_dir,
+            name: Some("Studio".into()),
+            id: Some("proj-studio".into()),
+            space: Some("space-work".into()),
+        },
+    )
+    .await
+    .expect("add studio");
+
+    let set_hint = |hint: Option<OrgMatchHint>| {
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == "proj-studio") {
+                    p.org_match_hint = hint.clone();
+                }
+                Ok(())
+            })
+            .expect("set org_match_hint");
+    };
+
+    // 1. Active matching hint in same org -> refused with `org_match_hint_exists` + `connect_org` guidance.
+    set_hint(Some(OrgMatchHint {
+        org_id: canonical_org_key("org_swishx"),
+        org_project_id: "op-studio-active".into(),
+        org_project_name: "Studio".into(),
+        org_project_slug: "studio".into(),
+        matched_repo_identity: Some("bitbucket.org/benplat/studio".into()),
+    }));
+    let refused_active = tool_plan(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.plan",
+            json!({
+                "summary": "Try duplicate publish",
+                "operations": [{ "op": "publish_org", "projectId": "proj-studio" }]
+            }),
+        ),
+    )
+    .await
+    .expect("plan refused active");
+    assert_eq!(refused_active["valid"], false);
+    assert_eq!(
+        refused_active["refusals"][0]["code"],
+        "org_match_hint_exists"
+    );
+    let reason = refused_active["refusals"][0]["reason"]
+        .as_str()
+        .expect("reason");
+    assert!(reason.contains("connect_org") && reason.contains("op-studio-active"));
+
+    // 2. Archived matching hint in same org -> refused with `org_restore` + `connect_org` guidance.
+    set_hint(Some(OrgMatchHint {
+        org_id: canonical_org_key("org_swishx"),
+        org_project_id: "op-studio-archived".into(),
+        org_project_name: "Studio Legacy".into(),
+        org_project_slug: "studio-legacy".into(),
+        matched_repo_identity: None,
+    }));
+    let refused_archived = tool_plan(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.plan",
+            json!({
+                "summary": "Try duplicate publish on archived match",
+                "operations": [{ "op": "publish_org", "projectId": "proj-studio" }]
+            }),
+        ),
+    )
+    .await
+    .expect("plan refused archived");
+    assert_eq!(refused_archived["valid"], false);
+    assert_eq!(
+        refused_archived["refusals"][0]["code"],
+        "org_match_hint_exists"
+    );
+    let archived_reason = refused_archived["refusals"][0]["reason"]
+        .as_str()
+        .expect("reason");
+    assert!(archived_reason.contains("org_restore") && archived_reason.contains("connect_org"));
+
+    // 3. Stale hint (project no longer exists in catalog) -> allowed.
+    set_hint(Some(OrgMatchHint {
+        org_id: canonical_org_key("org_swishx"),
+        org_project_id: "op-deleted".into(),
+        org_project_name: "Deleted Studio".into(),
+        org_project_slug: "deleted-studio".into(),
+        matched_repo_identity: None,
+    }));
+    let allowed_stale = tool_plan(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.plan",
+            json!({
+                "summary": "Publish after stale hint",
+                "operations": [{ "op": "publish_org", "projectId": "proj-studio" }]
+            }),
+        ),
+    )
+    .await
+    .expect("plan allowed stale");
+    assert_eq!(
+        allowed_stale["valid"], true,
+        "allowed_stale={allowed_stale}"
+    );
+
+    // 4. Hint belonging to another org -> allowed.
+    set_hint(Some(OrgMatchHint {
+        org_id: canonical_org_key("org_other"),
+        org_project_id: "op-studio-active".into(),
+        org_project_name: "Studio".into(),
+        org_project_slug: "studio".into(),
+        matched_repo_identity: None,
+    }));
+    let allowed_other_org = tool_plan(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.plan",
+            json!({
+                "summary": "Publish when hint is in another org",
+                "operations": [{ "op": "publish_org", "projectId": "proj-studio" }]
+            }),
+        ),
+    )
+    .await
+    .expect("plan allowed other org");
+    assert_eq!(
+        allowed_other_org["valid"], true,
+        "allowed_other_org={allowed_other_org}"
+    );
+}

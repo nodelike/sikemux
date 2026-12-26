@@ -6,6 +6,7 @@
 
 pub(crate) mod sync;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,17 +15,19 @@ use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use sikemux_calls::org_catalog::{
-    GitDeliveryPath, GitDeliveryRequestPath, GitPermission, OrgCatalogBreakGlassParams,
-    OrgCatalogBreakGlassResult, OrgCatalogCloneRepoParams, OrgCatalogCloneRepoResult,
-    OrgCatalogConnectProjectParams, OrgCatalogConnectProjectResult, OrgCatalogGitTokenParams,
-    OrgCatalogGitTokenResponse, OrgCatalogLinkRepoCandidate, OrgCatalogLinkRepoParams,
-    OrgCatalogLinkRepoResult, OrgCatalogListParams, OrgCatalogRbacSettingsParams,
-    OrgCatalogResponse, OrgCatalogSyncParams, OrgCatalogSyncResult, OrgRbacSettings,
-    OrgRbacSettingsUpdated, UpdateOrgRbacSettingsParams,
+    GitDeliveryPath, GitDeliveryRequestPath, GitPermission, GitProvider,
+    OrgCatalogBreakGlassParams, OrgCatalogBreakGlassResult, OrgCatalogCloneRepoParams,
+    OrgCatalogCloneRepoResult, OrgCatalogConnectProjectParams, OrgCatalogConnectProjectResult,
+    OrgCatalogGitTokenParams, OrgCatalogGitTokenResponse, OrgCatalogLinkRepoCandidate,
+    OrgCatalogLinkRepoParams, OrgCatalogLinkRepoResult, OrgCatalogListParams,
+    OrgCatalogRbacSettingsParams, OrgCatalogRepo, OrgCatalogResponse, OrgCatalogSyncParams,
+    OrgCatalogSyncResult, OrgProjectStatus, OrgRbacSettings, OrgRbacSettingsUpdated,
+    UpdateOrgRbacSettingsParams,
 };
 use sikemux_calls::project_roots::ScanParams;
 use sikemux_git::git_command;
 use sikemux_git::remote::normalized_remote;
+use sikemux_view::org_catalog::OrgProjectLink;
 use sikemux_view::workspace::{org_project_identity, AttachedRepo, ProjectInfo};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -1125,7 +1128,575 @@ pub async fn connect_project(
     super::git::follow_projects(core);
     super::memory::shares_changed(core);
     core.changed(What::View);
-    Ok(OrgCatalogConnectProjectResult { project: updated })
+
+    // If the caller has write access on this active org project and the local project carries
+    // repos that are not yet registered in EE, reconcile them up immediately to prevent 0-repo drift.
+    let mut final_project = updated;
+    if final_project
+        .org_project
+        .as_ref()
+        .is_some_and(can_reconcile_local_repos_to_ee)
+        && final_project.repos.iter().any(|r| r.org_repo_id.is_none())
+    {
+        if let Ok(reconciled) = reconcile_local_repos_to_ee(core, &final_project.id).await {
+            if !reconciled.pushed_repos.is_empty() {
+                if let Some(refreshed) = core.workspaces().project_info(&final_project.id) {
+                    final_project = refreshed;
+                }
+            }
+        }
+    }
+
+    Ok(OrgCatalogConnectProjectResult {
+        project: final_project,
+    })
+}
+
+/// Maximum length of a repository alias accepted by EE (`ALIAS_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/`).
+pub(crate) const REPO_ALIAS_MAX_LEN: usize = 64;
+
+/// Metadata resolved from a local git repository for EE catalog publishing or reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedLocalRepoMeta {
+    pub repo_id: String,
+    pub org_repo_id: Option<String>,
+    pub name: String,
+    pub identity: String,
+    pub remote_url: String,
+    pub ee_remote_url: String,
+    pub repo_slug: Option<String>,
+    pub provider: Option<GitProvider>,
+    pub default_branch: Option<String>,
+}
+
+/// Payload for a local repository missing from an active EE org project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MissingEeRepoPayload {
+    pub local_repo_id: String,
+    pub alias: String,
+    pub provider: GitProvider,
+    pub remote_url: String,
+    pub repo_slug: Option<String>,
+    pub default_branch: Option<String>,
+    pub identity: String,
+}
+
+/// Outcome of lead/contributor-authorized local->EE repository reconciliation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LocalToEeRepoReconcileResult {
+    pub pushed_repos: Vec<OrgCatalogRepo>,
+    pub skipped_unauthorized: bool,
+    pub errors: Vec<String>,
+}
+
+fn extract_raw_ssh_host(remote_url: &str) -> Option<String> {
+    let url = remote_url.trim().trim_end_matches('/');
+    if url.is_empty() {
+        return None;
+    }
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        if !scheme_lower.contains("ssh") {
+            return None;
+        }
+        let rest = match rest.split_once('@') {
+            Some((user, after)) if !user.contains('/') => after,
+            _ => rest,
+        };
+        let host_port = rest.split('/').next().unwrap_or(rest);
+        let host = host_port.split(':').next().unwrap_or(host_port).trim();
+        return (!host.is_empty()).then(|| host.to_ascii_lowercase());
+    }
+    let rest = match url.split_once('@') {
+        Some((user, after)) if !user.contains('/') && !user.contains(':') => after,
+        _ => url,
+    };
+    let (host, _) = rest.split_once(':')?;
+    if host.is_empty() || host.contains('/') {
+        return None;
+    }
+    Some(host.trim().to_ascii_lowercase())
+}
+
+fn is_known_canonical_git_host(host: &str) -> bool {
+    matches!(
+        host,
+        "github.com"
+            | "ssh.github.com"
+            | "bitbucket.org"
+            | "ssh.bitbucket.org"
+            | "altssh.bitbucket.org"
+            | "gitlab.com"
+            | "altssh.gitlab.com"
+    )
+}
+
+/// Normalizes a Git remote URL using the zero-subprocess fast path for HTTPS and known code
+/// hosts, falling back to `sikemux_git::remote::normalized_remote` (`ssh -G` cached per alias)
+/// whenever an SSH URL references a non-standard host that may be an `~/.ssh/config` alias.
+pub(crate) fn normalize_remote_with_ssh_fallback(remote_url: &str) -> String {
+    normalize_remote_with_ssh_fallback_using(remote_url, normalized_remote)
+}
+
+pub(crate) fn normalize_remote_with_ssh_fallback_using(
+    remote_url: &str,
+    ssh_resolve: impl Fn(&str) -> String,
+) -> String {
+    if extract_raw_ssh_host(remote_url).is_some_and(|host| !is_known_canonical_git_host(&host)) {
+        return ssh_resolve(remote_url);
+    }
+    sync::fast_normalized_remote(remote_url)
+}
+
+/// Rewrites an `~/.ssh/config` host-alias remote into a canonical host URL that EE's
+/// `parseGitRemoteUrl` and teammates on other hosts can parse and clone. Preserves real hosts.
+pub(crate) fn canonical_remote_url_for_ee(raw_remote: &str, normalized: &str) -> String {
+    let trimmed = raw_remote.trim();
+    if let Some(raw_host) = extract_raw_ssh_host(trimmed) {
+        if !is_known_canonical_git_host(&raw_host) {
+            if let Some((resolved_host, owner, repo)) =
+                sikemux_git::remote::identity_git_repo(normalized)
+            {
+                let resolved_bare = resolved_host.split(':').next().unwrap_or(&resolved_host);
+                if raw_host != resolved_bare {
+                    return if resolved_host.contains(':') {
+                        format!("ssh://git@{resolved_host}/{owner}/{repo}.git")
+                    } else {
+                        format!("https://{resolved_host}/{owner}/{repo}.git")
+                    };
+                }
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+/// Classifies a normalized repository identity into `(repoSlug, GitProvider)`.
+/// Supports GitHub, Bitbucket Cloud/DC (including `/scm/` self-hosted paths), GitLab, and
+/// generic/self-hosted Git servers (Gitea, Forgejo, Azure DevOps, custom domains).
+pub(crate) fn parse_remote_metadata_from_normalized(
+    normalized: &str,
+) -> (Option<String>, Option<GitProvider>) {
+    let Some((host, owner, repo)) = sikemux_git::remote::identity_git_repo(normalized) else {
+        return (None, None);
+    };
+    let bare_host = host.split(':').next().unwrap_or(&host);
+    let is_scm_path = owner == "scm" && repo.contains('/');
+    let repo_slug = if is_scm_path {
+        repo
+    } else {
+        format!("{owner}/{repo}")
+    };
+    let provider = match bare_host {
+        "github.com" => GitProvider::Github,
+        "bitbucket.org" => GitProvider::BitbucketCloud,
+        "gitlab.com" => GitProvider::Gitlab,
+        h if h.contains("bitbucket") => GitProvider::BitbucketDc,
+        _ if is_scm_path => GitProvider::BitbucketDc,
+        h if h.contains("gitlab") => GitProvider::Gitlab,
+        h if h.contains("github") => GitProvider::Github,
+        _ => GitProvider::Generic,
+    };
+    (Some(repo_slug), Some(provider))
+}
+
+/// Resolves SSH config aliases when needed and classifies a Git remote URL.
+pub(crate) fn parse_remote_metadata(remote_url: &str) -> (Option<String>, Option<GitProvider>) {
+    let normalized = normalize_remote_with_ssh_fallback(remote_url);
+    parse_remote_metadata_from_normalized(&normalized)
+}
+
+/// Reads a local repo's primary remote URL via `git2`, falling back to `git remote get-url`
+/// so linked worktree `.git` files, submodules, and `url.*.insteadOf` rewrites all resolve.
+pub(crate) fn resolve_repo_remote_url(repo_path: &Path) -> Option<String> {
+    if let Some(raw) = sikemux_git::remote::fast_repo_remote_url(repo_path).flatten() {
+        let normalized = normalize_remote_with_ssh_fallback(&raw);
+        if sikemux_git::remote::identity_git_repo(&normalized).is_some() {
+            return Some(raw);
+        }
+        return sikemux_git::remote::identity_url(&repo_path.to_string_lossy()).or(Some(raw));
+    }
+    sikemux_git::remote::identity_url(&repo_path.to_string_lossy())
+}
+
+/// Discovery-oriented remote URL lookup: distinguishes "not a git repo" (`None`) from
+/// "valid git repo with no remote" (`Some(None)`) and "valid git repo with remote" (`Some(Some)`).
+pub(crate) fn resolve_repo_remote_url_for_discovery(repo_path: &Path) -> Option<Option<String>> {
+    match sikemux_git::remote::fast_repo_remote_url(repo_path) {
+        Some(Some(raw)) => {
+            let normalized = normalize_remote_with_ssh_fallback(&raw);
+            if sikemux_git::remote::identity_git_repo(&normalized).is_some() {
+                Some(Some(raw))
+            } else {
+                Some(sikemux_git::remote::identity_url(&repo_path.to_string_lossy()).or(Some(raw)))
+            }
+        }
+        Some(None) => Some(sikemux_git::remote::identity_url(
+            &repo_path.to_string_lossy(),
+        )),
+        None => {
+            if let Some(url) = sikemux_git::remote::identity_url(&repo_path.to_string_lossy()) {
+                Some(Some(url))
+            } else if sikemux_git::is_git_repo(repo_path) {
+                Some(None)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Reads a local repo's default branch via `git2`, falling back to `git symbolic-ref`.
+pub(crate) fn resolve_repo_default_branch(repo_path: &Path) -> Option<String> {
+    sikemux_git::remote::fast_repo_default_branch(repo_path).or_else(|| {
+        sikemux_git::git_ok(
+            &repo_path.to_string_lossy(),
+            &["symbolic-ref", "--short", "HEAD"],
+        )
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    })
+}
+
+/// Sanitizes an arbitrary repository name/alias into a valid EE repo alias matching
+/// `ALIAS_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/`.
+pub(crate) fn sanitize_repo_alias(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len().min(REPO_ALIAS_MAX_LEN));
+    let mut last_was_dash = false;
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            out.push(lower);
+            last_was_dash = false;
+        } else if matches!(lower, '.' | '_' | '-') {
+            if !out.is_empty() {
+                if lower == '-' {
+                    if !last_was_dash {
+                        out.push('-');
+                        last_was_dash = true;
+                    }
+                } else {
+                    out.push(lower);
+                    last_was_dash = false;
+                }
+            }
+        } else if !out.is_empty() && !last_was_dash {
+            out.push('-');
+            last_was_dash = true;
+        }
+    }
+    let trimmed = out.trim_end_matches(['-', '.', '_']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let capped = if trimmed.len() > REPO_ALIAS_MAX_LEN {
+        let slice = trimmed.get(..REPO_ALIAS_MAX_LEN).unwrap_or(trimmed);
+        let cleaned = slice.trim_end_matches(['-', '.', '_']);
+        if cleaned.is_empty() {
+            slice
+        } else {
+            cleaned
+        }
+    } else {
+        trimmed
+    };
+    Some(capped.to_owned())
+}
+
+/// Derives a sanitized EE-compliant repository alias from explicit alias, repo name, repo slug,
+/// or normalized remote URL, falling back to `"repo"`.
+pub(crate) fn derive_repo_alias(
+    explicit_alias: Option<&str>,
+    repo_name: Option<&str>,
+    repo_slug: Option<&str>,
+    remote_url: &str,
+) -> String {
+    if let Some(a) = explicit_alias.and_then(sanitize_repo_alias) {
+        return a;
+    }
+    if let Some(n) = repo_name.and_then(sanitize_repo_alias) {
+        return n;
+    }
+    if let Some(leaf) = repo_slug
+        .and_then(|s| s.trim().trim_end_matches('/').rsplit('/').next())
+        .and_then(sanitize_repo_alias)
+    {
+        return leaf;
+    }
+    let normalized = normalize_remote_with_ssh_fallback(remote_url);
+    if let Some(leaf) = normalized
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .and_then(sanitize_repo_alias)
+    {
+        return leaf;
+    }
+    "repo".to_owned()
+}
+
+/// Deduplicates a sanitized repository alias deterministically while preserving EE's 64-char limit.
+pub(crate) fn unique_repo_alias(base: &str, used: &mut HashSet<String>) -> String {
+    let clean = sanitize_repo_alias(base).unwrap_or_else(|| "repo".to_owned());
+    if used.insert(clean.clone()) {
+        return clean;
+    }
+    for n in 2usize.. {
+        let suffix = format!("-{n}");
+        let max_prefix = REPO_ALIAS_MAX_LEN.saturating_sub(suffix.len()).max(1);
+        let prefix = if clean.len() > max_prefix {
+            let cut = clean.get(..max_prefix).unwrap_or(&clean);
+            let trimmed = cut.trim_end_matches(['-', '.', '_']);
+            if trimmed.is_empty() {
+                cut
+            } else {
+                trimmed
+            }
+        } else {
+            clean.as_str()
+        };
+        let candidate = format!("{prefix}{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    clean
+}
+
+/// Inspects a list of local `AttachedRepo`s, resolving worktree `.git` files, SSH config aliases,
+/// self-hosted/generic providers, and canonical EE remote URLs.
+pub(crate) fn inspect_local_repos(repos: Vec<AttachedRepo>) -> Vec<ResolvedLocalRepoMeta> {
+    inspect_local_repos_with(repos, normalized_remote)
+}
+
+pub(crate) fn inspect_local_repos_with(
+    repos: Vec<AttachedRepo>,
+    ssh_resolve: impl Fn(&str) -> String,
+) -> Vec<ResolvedLocalRepoMeta> {
+    let mut out = Vec::with_capacity(repos.len());
+    for repo in repos {
+        let remote_url = repo
+            .remote_url
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| repo.path.as_deref().and_then(resolve_repo_remote_url));
+        let Some(remote_url) = remote_url else {
+            continue;
+        };
+        let normalized = normalize_remote_with_ssh_fallback_using(&remote_url, &ssh_resolve);
+        let ee_remote_url = canonical_remote_url_for_ee(&remote_url, &normalized);
+        let (parsed_slug, parsed_provider) = parse_remote_metadata_from_normalized(&normalized);
+        let provider = repo.provider.or(parsed_provider);
+        let repo_slug = repo
+            .repo_slug
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or(parsed_slug);
+        let default_branch = repo
+            .default_branch
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| repo.path.as_deref().and_then(resolve_repo_default_branch));
+        out.push(ResolvedLocalRepoMeta {
+            repo_id: repo.id,
+            org_repo_id: repo.org_repo_id,
+            name: repo.name,
+            identity: normalized,
+            remote_url,
+            ee_remote_url,
+            repo_slug,
+            provider,
+            default_branch,
+        });
+    }
+    out
+}
+
+/// Returns true when a local project's org link authorizes pushing missing locally-attached repos
+/// up to `POST /ee/v1/orgs/:orgId/projects/:projectId/repos`.
+pub(crate) fn can_reconcile_local_repos_to_ee(link: &OrgProjectLink) -> bool {
+    link.is_active() && (link.can_write || link.can_manage)
+}
+
+/// Computes the exact list of missing local repositories to push to EE without duplicating
+/// existing catalog remotes or colliding with existing EE repo aliases.
+pub(crate) fn plan_missing_ee_repos(
+    local_repos: &[ResolvedLocalRepoMeta],
+    catalog_repos: &[OrgCatalogRepo],
+) -> Vec<MissingEeRepoPayload> {
+    let existing_repo_ids: HashSet<&str> = catalog_repos.iter().map(|r| r.id.as_str()).collect();
+    let mut seen_identities: HashSet<String> = HashSet::new();
+    let mut used_aliases: HashSet<String> = HashSet::new();
+
+    for crepo in catalog_repos {
+        let norm = normalize_remote_with_ssh_fallback(&crepo.remote_url);
+        if !norm.is_empty() {
+            seen_identities.insert(norm);
+        }
+        let lower_url = crepo.remote_url.trim().to_ascii_lowercase();
+        if !lower_url.is_empty() {
+            seen_identities.insert(lower_url);
+        }
+        let alias_key = crepo.alias.trim().to_ascii_lowercase();
+        if !alias_key.is_empty() {
+            used_aliases.insert(alias_key);
+        }
+    }
+
+    let mut missing = Vec::new();
+    for meta in local_repos {
+        if meta
+            .org_repo_id
+            .as_deref()
+            .is_some_and(|id| existing_repo_ids.contains(id))
+        {
+            continue;
+        }
+        let Some(provider) = meta.provider else {
+            continue;
+        };
+        let dedup_key = if meta.identity.is_empty() {
+            meta.ee_remote_url.to_ascii_lowercase()
+        } else {
+            meta.identity.clone()
+        };
+        if !seen_identities.insert(dedup_key) {
+            continue;
+        }
+        let base_alias = derive_repo_alias(
+            None,
+            Some(meta.name.as_str()),
+            meta.repo_slug.as_deref(),
+            &meta.ee_remote_url,
+        );
+        let alias = unique_repo_alias(&base_alias, &mut used_aliases);
+        missing.push(MissingEeRepoPayload {
+            local_repo_id: meta.repo_id.clone(),
+            alias,
+            provider,
+            remote_url: meta.ee_remote_url.clone(),
+            repo_slug: meta.repo_slug.clone(),
+            default_branch: meta.default_branch.clone(),
+            identity: meta.identity.clone(),
+        });
+    }
+    missing
+}
+
+/// Reconciles locally-attached repos missing from the active EE org project up to
+/// `POST /ee/v1/orgs/:orgId/projects/:projectId/repos` when the caller has lead/contributor
+/// write permission (`can_write` / `can_manage`).
+pub(crate) async fn reconcile_local_repos_to_ee(
+    core: &Arc<Core>,
+    local_project_id: &str,
+) -> CoreResult<LocalToEeRepoReconcileResult> {
+    let Some(project) = core.workspaces().project_info(local_project_id) else {
+        return Ok(LocalToEeRepoReconcileResult::default());
+    };
+    let Some(link) = project.org_project.clone() else {
+        return Ok(LocalToEeRepoReconcileResult {
+            skipped_unauthorized: true,
+            ..Default::default()
+        });
+    };
+    if !can_reconcile_local_repos_to_ee(&link) {
+        return Ok(LocalToEeRepoReconcileResult {
+            skipped_unauthorized: true,
+            ..Default::default()
+        });
+    }
+
+    let canonical_org = resolve_org_server(core, &link.org_id)
+        .map(|(_, _, canonical)| canonical)
+        .unwrap_or_else(|_| link.org_id.clone());
+    let catalog = match core.org_catalog_sync().cached(&canonical_org) {
+        Some(cached) => cached.catalog,
+        None => {
+            list(
+                core,
+                OrgCatalogListParams {
+                    org_id: link.org_id.clone(),
+                },
+            )
+            .await?
+        }
+    };
+    let Some(cproj) = catalog
+        .projects
+        .iter()
+        .find(|p| p.id == link.org_project_id)
+    else {
+        return Ok(LocalToEeRepoReconcileResult::default());
+    };
+    if cproj.status != OrgProjectStatus::Active || !(cproj.can_write || cproj.can_manage) {
+        return Ok(LocalToEeRepoReconcileResult {
+            skipped_unauthorized: true,
+            ..Default::default()
+        });
+    }
+
+    let local_repos = project.repos.clone();
+    let resolved = blocking(move || Ok(inspect_local_repos(local_repos))).await?;
+    let missing = plan_missing_ee_repos(&resolved, &cproj.repos);
+    if missing.is_empty() {
+        return Ok(LocalToEeRepoReconcileResult::default());
+    }
+
+    let mut result = LocalToEeRepoReconcileResult::default();
+    for payload in missing {
+        let mut body = serde_json::Map::new();
+        body.insert("alias".into(), Value::String(payload.alias.clone()));
+        body.insert("provider".into(), json!(payload.provider));
+        body.insert(
+            "remoteUrl".into(),
+            Value::String(payload.remote_url.clone()),
+        );
+        if let Some(slug) = payload.repo_slug.as_deref().filter(|s| !s.is_empty()) {
+            body.insert("repoSlug".into(), Value::String(slug.to_owned()));
+        }
+        if let Some(branch) = payload.default_branch.as_deref().filter(|s| !s.is_empty()) {
+            body.insert("defaultBranch".into(), Value::String(branch.to_owned()));
+        }
+
+        match attach_org_repo(
+            core,
+            &link.org_id,
+            &link.org_project_id,
+            Value::Object(body),
+        )
+        .await
+        {
+            Ok(attached) => {
+                let repo_val = attached.get("repo").unwrap_or(&attached);
+                match serde_json::from_value::<OrgCatalogRepo>(repo_val.clone()) {
+                    Ok(parsed) => {
+                        reconcile_attached_org_repo(
+                            core,
+                            &link.org_id,
+                            &link.org_project_id,
+                            parsed.clone(),
+                        );
+                        result.pushed_repos.push(parsed);
+                    }
+                    Err(err) => {
+                        result.errors.push(format!(
+                            "attached repo `{}` response parse failed: {err}",
+                            payload.alias
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                result.errors.push(format!(
+                    "failed to push repo `{}` ({}): {err}",
+                    payload.alias, payload.remote_url
+                ));
+            }
+        }
+    }
+
+    Ok(result)
 }
 
 /// Keeps a project its org archived, or closed to the person, as a project of this computer.
@@ -1562,5 +2133,347 @@ mod tests {
             })
             .unwrap_or_default();
         assert_eq!(helper_lines, vec![String::new(), helper.to_owned()]);
+    }
+
+    fn matches_ee_alias_re(alias: &str) -> bool {
+        let Some((&first, rest)) = alias.as_bytes().split_first() else {
+            return false;
+        };
+        if alias.len() > REPO_ALIAS_MAX_LEN {
+            return false;
+        }
+        if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+            return false;
+        }
+        rest.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+    }
+
+    fn test_attached_repo(id: &str, name: &str, remote_url: &str, primary: bool) -> AttachedRepo {
+        AttachedRepo {
+            id: id.into(),
+            name: name.into(),
+            path: None,
+            primary,
+            identity: None,
+            git: None,
+            code_host: None,
+            org_repo_id: None,
+            remote_url: Some(remote_url.into()),
+            repo_slug: None,
+            provider: None,
+            default_branch: None,
+            suggested_local_path: None,
+            existing_project: None,
+        }
+    }
+
+    #[test]
+    fn git_provider_generic_serde_roundtrip_and_unknown_fallback() {
+        assert_eq!(
+            serde_json::to_value(GitProvider::Generic).ok(),
+            Some(serde_json::json!("generic"))
+        );
+        assert_eq!(
+            serde_json::from_value::<GitProvider>(serde_json::json!("generic")).ok(),
+            Some(GitProvider::Generic)
+        );
+        assert_eq!(
+            serde_json::from_value::<GitProvider>(serde_json::json!("forgejo")).ok(),
+            Some(GitProvider::Generic)
+        );
+    }
+
+    #[test]
+    fn sanitize_and_dedup_repo_alias_matches_ee_alias_re() {
+        let cases = [
+            ("services/unopened-auth", "services-unopened-auth"),
+            ("Studio Web (v2)!", "studio-web-v2"),
+            ("...___---Leading_Name.git---", "leading_name.git"),
+            ("API_Core.v1", "api_core.v1"),
+            ("  My   Repo  ", "my-repo"),
+        ];
+        for (input, expected) in cases {
+            let got = sanitize_repo_alias(input);
+            assert_eq!(got.as_deref(), Some(expected), "input={input}");
+            assert!(matches_ee_alias_re(expected), "expected={expected}");
+        }
+        assert_eq!(sanitize_repo_alias("///!!!..."), None);
+        assert_eq!(
+            derive_repo_alias(Some("!!!"), Some("///"), None, "///"),
+            "repo"
+        );
+
+        let long_name = "a".repeat(80);
+        let sanitized_long = sanitize_repo_alias(&long_name).unwrap_or_default();
+        assert_eq!(sanitized_long.len(), REPO_ALIAS_MAX_LEN);
+        assert!(matches_ee_alias_re(&sanitized_long));
+
+        let mut used = HashSet::new();
+        let first = unique_repo_alias(&long_name, &mut used);
+        let second = unique_repo_alias(&long_name, &mut used);
+        let third = unique_repo_alias(&long_name, &mut used);
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+        for alias in [&first, &second, &third] {
+            assert!(
+                matches_ee_alias_re(alias),
+                "invalid dedup alias `{alias}` (len {})",
+                alias.len()
+            );
+        }
+        assert!(second.ends_with("-2"));
+        assert!(third.ends_with("-3"));
+    }
+
+    #[test]
+    fn ssh_alias_and_self_hosted_provider_resolution_for_ee() {
+        let fake_ssh = |url: &str| -> String {
+            match url {
+                "git@bb-work:benplat/studio.git" => "bitbucket.org/benplat/studio".into(),
+                "git@gitea-corp:team/app.git" => "git.corp.internal:2222/team/app".into(),
+                other => sync::fast_normalized_remote(other),
+            }
+        };
+
+        let repos = vec![
+            test_attached_repo("r1", "Studio App", "git@bb-work:benplat/studio.git", true),
+            test_attached_repo(
+                "r2",
+                "services/gitea-app",
+                "git@gitea-corp:team/app.git",
+                false,
+            ),
+            test_attached_repo("r3", "forge", "https://codeberg.org/acme/forge.git", false),
+            test_attached_repo(
+                "r4",
+                "azure-svc",
+                "https://dev.azure.com/acme/platform/_git/azure-svc",
+                false,
+            ),
+            test_attached_repo(
+                "r5",
+                "dc-repo",
+                "https://git.enterprise.local/scm/eng/dc-repo.git",
+                false,
+            ),
+            test_attached_repo(
+                "r6",
+                "bb-canonical",
+                "git@ssh.bitbucket.org:benplat/academy-mobile.git",
+                false,
+            ),
+        ];
+
+        let resolved = inspect_local_repos_with(repos, fake_ssh);
+        assert_eq!(resolved.len(), 6);
+
+        // SSH alias rewritten to canonical EE-parseable HTTPS URL + BitbucketCloud.
+        assert_eq!(resolved[0].identity, "bitbucket.org/benplat/studio");
+        assert_eq!(
+            resolved[0].ee_remote_url,
+            "https://bitbucket.org/benplat/studio.git"
+        );
+        assert_eq!(resolved[0].provider, Some(GitProvider::BitbucketCloud));
+        assert_eq!(resolved[0].repo_slug.as_deref(), Some("benplat/studio"));
+
+        // Custom-port SSH alias rewritten to ssh:// URL + Generic provider.
+        assert_eq!(resolved[1].identity, "git.corp.internal:2222/team/app");
+        assert_eq!(
+            resolved[1].ee_remote_url,
+            "ssh://git@git.corp.internal:2222/team/app.git"
+        );
+        assert_eq!(resolved[1].provider, Some(GitProvider::Generic));
+        assert_eq!(resolved[1].repo_slug.as_deref(), Some("team/app"));
+
+        // Codeberg & Azure DevOps resolve to Generic instead of being dropped.
+        assert_eq!(resolved[2].provider, Some(GitProvider::Generic));
+        assert_eq!(resolved[2].repo_slug.as_deref(), Some("acme/forge"));
+        assert_eq!(resolved[3].provider, Some(GitProvider::Generic));
+        assert_eq!(
+            resolved[3].repo_slug.as_deref(),
+            Some("acme/platform/_git/azure-svc")
+        );
+
+        // Self-hosted `/scm/` path resolves as BitbucketDc with stripped `/scm/` slug.
+        assert_eq!(resolved[4].provider, Some(GitProvider::BitbucketDc));
+        assert_eq!(resolved[4].repo_slug.as_deref(), Some("eng/dc-repo"));
+
+        // Already-canonical ssh.bitbucket.org URL is preserved verbatim.
+        assert_eq!(
+            resolved[5].ee_remote_url,
+            "git@ssh.bitbucket.org:benplat/academy-mobile.git"
+        );
+        assert_eq!(resolved[5].provider, Some(GitProvider::BitbucketCloud));
+    }
+
+    #[test]
+    fn resolve_repo_remote_and_branch_handles_linked_worktree_git_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let main_repo = temp.path().join("main-repo");
+        let linked_wt = temp.path().join("linked-wt");
+        std::fs::create_dir_all(&main_repo).expect("mkdir main");
+
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Tester"],
+            vec!["config", "user.email", "tester@example.com"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://gitea.example.org/acme/wt-service.git",
+            ],
+            vec!["commit", "--allow-empty", "-m", "init"],
+            vec![
+                "worktree",
+                "add",
+                "-b",
+                "feat-wt",
+                linked_wt.to_str().expect("utf8 path"),
+            ],
+        ] {
+            let out = git_command(&main_repo)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        assert!(linked_wt.join(".git").is_file());
+        let remote = resolve_repo_remote_url(&linked_wt);
+        assert_eq!(
+            remote.as_deref(),
+            Some("https://gitea.example.org/acme/wt-service.git")
+        );
+        let branch = resolve_repo_default_branch(&linked_wt);
+        assert_eq!(branch.as_deref(), Some("feat-wt"));
+    }
+
+    #[test]
+    fn local_to_ee_reconciliation_plans_missing_repos_and_enforces_write_access() {
+        use sikemux_view::org_catalog::OrgSyncState;
+
+        let make_link =
+            |role: ProjectRole, can_write: bool, can_manage: bool, state: OrgSyncState| {
+                OrgProjectLink {
+                    org_id: "org_1".into(),
+                    org_project_id: "op_1".into(),
+                    slug: "studio".into(),
+                    role,
+                    can_write,
+                    can_manage,
+                    can_approve_production: can_manage,
+                    git_permission: if can_write {
+                        GitPermission::Write
+                    } else {
+                        GitPermission::Read
+                    },
+                    org_sync_state: state,
+                    execution_policy: None,
+                    access_source: None,
+                    via_break_glass: false,
+                    vault_epoch: Some(1),
+                    last_synced_at: None,
+                }
+            };
+
+        assert!(can_reconcile_local_repos_to_ee(&make_link(
+            ProjectRole::Lead,
+            true,
+            true,
+            OrgSyncState::Active,
+        )));
+        assert!(can_reconcile_local_repos_to_ee(&make_link(
+            ProjectRole::Contributor,
+            true,
+            false,
+            OrgSyncState::Active,
+        )));
+        assert!(!can_reconcile_local_repos_to_ee(&make_link(
+            ProjectRole::Viewer,
+            false,
+            false,
+            OrgSyncState::Active,
+        )));
+        assert!(!can_reconcile_local_repos_to_ee(&make_link(
+            ProjectRole::Lead,
+            true,
+            true,
+            OrgSyncState::Archived,
+        )));
+        assert!(!can_reconcile_local_repos_to_ee(&make_link(
+            ProjectRole::Lead,
+            true,
+            true,
+            OrgSyncState::Revoked,
+        )));
+
+        let catalog_repos = vec![OrgCatalogRepo {
+            id: "ee-repo-1".into(),
+            alias: "studio-api".into(),
+            provider: GitProvider::BitbucketCloud,
+            repo_slug: "benplat/studio-api".into(),
+            remote_url: "https://bitbucket.org/benplat/studio-api.git".into(),
+            default_branch: Some("main".into()),
+            project_hash: None,
+            created_at: "2026-12-26T00:00:00Z".into(),
+        }];
+
+        let local_meta = vec![
+            // Already synced by remote identity -> skipped.
+            ResolvedLocalRepoMeta {
+                repo_id: "loc-1".into(),
+                org_repo_id: None,
+                name: "studio-api".into(),
+                identity: "bitbucket.org/benplat/studio-api".into(),
+                remote_url: "git@bitbucket.org:benplat/studio-api.git".into(),
+                ee_remote_url: "git@bitbucket.org:benplat/studio-api.git".into(),
+                repo_slug: Some("benplat/studio-api".into()),
+                provider: Some(GitProvider::BitbucketCloud),
+                default_branch: Some("main".into()),
+            },
+            // Missing repo whose name collides with existing `studio-api` alias -> gets `studio-api-2`.
+            ResolvedLocalRepoMeta {
+                repo_id: "loc-2".into(),
+                org_repo_id: None,
+                name: "Studio API".into(),
+                identity: "git.internal.dev/benplat/studio-worker".into(),
+                remote_url: "https://git.internal.dev/benplat/studio-worker.git".into(),
+                ee_remote_url: "https://git.internal.dev/benplat/studio-worker.git".into(),
+                repo_slug: Some("benplat/studio-worker".into()),
+                provider: Some(GitProvider::Generic),
+                default_branch: Some("main".into()),
+            },
+            // Missing repo with slash in name -> sanitized alias.
+            ResolvedLocalRepoMeta {
+                repo_id: "loc-3".into(),
+                org_repo_id: None,
+                name: "services/studio-web".into(),
+                identity: "github.com/benplat/studio-web".into(),
+                remote_url: "https://github.com/benplat/studio-web.git".into(),
+                ee_remote_url: "https://github.com/benplat/studio-web.git".into(),
+                repo_slug: Some("benplat/studio-web".into()),
+                provider: Some(GitProvider::Github),
+                default_branch: None,
+            },
+        ];
+
+        let missing = plan_missing_ee_repos(&local_meta, &catalog_repos);
+        assert_eq!(missing.len(), 2);
+        assert_eq!(missing[0].local_repo_id, "loc-2");
+        assert_eq!(missing[0].alias, "studio-api-2");
+        assert_eq!(missing[0].provider, GitProvider::Generic);
+        assert!(matches_ee_alias_re(&missing[0].alias));
+
+        assert_eq!(missing[1].local_repo_id, "loc-3");
+        assert_eq!(missing[1].alias, "services-studio-web");
+        assert_eq!(missing[1].provider, GitProvider::Github);
+        assert!(matches_ee_alias_re(&missing[1].alias));
     }
 }
