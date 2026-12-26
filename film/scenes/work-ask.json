@@ -58,7 +58,6 @@
         "input": {
           "title": "Annual plan price to $96",
           "question": "Finance signed off on **$96 a year**. Should current plans move to it at `renewal`, or keep their price?",
-          "context": "Checked `plans.json` and the last **three** renewals: nobody is mid-change.",
           "kind": "taste",
           "choices": [
             {
