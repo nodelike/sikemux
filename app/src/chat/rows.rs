@@ -982,7 +982,8 @@ fn event_card(
     let folds = div()
         .pl(CARD_INDENT)
         .flex()
-        .gap(px(18.))
+        .flex_wrap()
+        .gap_x(px(18.))
         .when(has_prompt, |folds| {
             folds.child(card_fold(&prompt_key, t!("Prompt").to_string(), looks))
         })
