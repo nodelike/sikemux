@@ -31,6 +31,11 @@ export interface Hooks extends AccountWatcher {
 export function attachHooks(server: Server, services: HookServices): Hooks {
   const options = { ...HOOK_OPTIONS, ...services.options };
   const { database, limiter, log, hosts } = services;
+  const pendingCleanups = new Set<Promise<unknown>>();
+  const trackCleanup = (work: Promise<unknown>) => {
+    pendingCleanups.add(work);
+    void work.finally(() => pendingCleanups.delete(work));
+  };
   const context = {
     db: database.db,
     verifier: services.verifier,
@@ -40,6 +45,7 @@ export function attachHooks(server: Server, services: HookServices): Hooks {
     log,
     options,
     extension: services.extension,
+    trackCleanup,
   };
   const routed = routeSockets(server, {
     path: HOOKS_PATH,
@@ -69,6 +75,7 @@ export function attachHooks(server: Server, services: HookServices): Hooks {
     async stop() {
       routed.stop();
       await byeAll(hosts.of(), options.reconnectSpreadMs);
+      await Promise.allSettled([...pendingCleanups]);
     },
   };
 }

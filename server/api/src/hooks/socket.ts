@@ -23,6 +23,7 @@ import { isAuthorizedScope } from "./routes.ts";
 interface HookContext extends SocketContext {
   hosts: HookHosts;
   options: HookOptions;
+  trackCleanup?: (work: Promise<unknown>) => void;
 }
 
 export const HOOK_SOCKET: SocketKind = {
@@ -1062,22 +1063,28 @@ export class HookSocket extends ChallengedSocket<
       const disconnected = this.member;
       this.context.hosts.remove(disconnected);
       if (inFlightScoped.length > 0) {
-        this.releaseClaimedIds(disconnected.key, inFlightScoped).catch(
-          (error: unknown) =>
-            this.context.log.warn(
-              { err: error, hostKey: disconnected.key },
-              "releasing leased webhook deliveries after disconnect failed",
-            ),
+        const work = this.releaseClaimedIds(
+          disconnected.key,
+          inFlightScoped,
+        ).catch((error: unknown) =>
+          this.context.log.warn(
+            { err: error, hostKey: disconnected.key },
+            "releasing leased webhook deliveries after disconnect failed",
+          ),
         );
+        this.context.trackCleanup?.(work);
       }
       if (inFlightTriggers.length > 0) {
-        this.releaseClaimedTriggerIds(disconnected.key, inFlightTriggers).catch(
-          (error: unknown) =>
-            this.context.log.warn(
-              { err: error, hostKey: disconnected.key },
-              "releasing leased trigger deliveries after disconnect failed",
-            ),
+        const work = this.releaseClaimedTriggerIds(
+          disconnected.key,
+          inFlightTriggers,
+        ).catch((error: unknown) =>
+          this.context.log.warn(
+            { err: error, hostKey: disconnected.key },
+            "releasing leased trigger deliveries after disconnect failed",
+          ),
         );
+        this.context.trackCleanup?.(work);
       }
     }
   }
