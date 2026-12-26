@@ -12,6 +12,8 @@
 //! notch.
 //! `sikemux://ask/<number>` opens one of the person's asks, as its card on the board does.
 //! `sikemux://install-mod?repo=<owner>/<name>` asks the person to install a mod from GitHub.
+//! `sikemux://project/<id>` brings forward the project an organization shares under that id, as
+//! the web console's Open in Sikemux does.
 //! `sikemux://theme?data=<base64url>` asks the person to save and wear a theme from the web editor.
 //! `sikemux://server?url=<origin>` asks the person to add a company's own Sikemux server.
 //! `sikemux://join#<token>` accepts an org invite on the signed-in account.
@@ -22,9 +24,11 @@ use gpui_kit::{App, Context, Entity, Window};
 use url::Url;
 
 use crate::core;
+use crate::hosts::{HostChoice, Place};
 use crate::toast;
 use crate::workbench::Workbench;
 use sikemux_calls::call;
+use sikemux_calls::layout::ActivateProjectParams;
 use sikemux_calls::workspace::SessionChoice;
 
 /// An agent's chat a link asks to take up again.
@@ -94,15 +98,15 @@ pub(crate) fn artifact_link(link: &str) -> Option<(String, Option<String>)> {
     Some((page.to_owned(), ask.map(|(_, ask)| ask.into_owned())))
 }
 
-/// The ask a `sikemux://<kind>/<ask>` link names.
-fn ask_link(kind: &str, link: &str) -> Option<String> {
+/// The id a `sikemux://<kind>/<id>` link names.
+fn id_link(kind: &str, link: &str) -> Option<String> {
     let url = Url::parse(link).ok()?;
     if url.scheme() != "sikemux" || url.host_str() != Some(kind) {
         return None;
     }
-    let ask = url.path_segments()?.find(|part| !part.is_empty())?;
+    let id = url.path_segments()?.find(|part| !part.is_empty())?;
     Some(
-        percent_encoding::percent_decode_str(ask)
+        percent_encoding::percent_decode_str(id)
             .decode_utf8_lossy()
             .into_owned(),
     )
@@ -182,11 +186,14 @@ pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
             None => bench.open_page(&page, None, bench.target(), cx),
         };
     }
-    if let Some(ask) = ask_link("open-ask", link) {
+    if let Some(ask) = id_link("open-ask", link) {
         return bench.open_ask(&ask, cx);
     }
-    if let Some(ask) = ask_link("take-over", link) {
+    if let Some(ask) = id_link("take-over", link) {
         return bench.take_over_call_tab(&ask, cx);
+    }
+    if let Some(id) = id_link("project", link) {
+        return open_org_project(bench, &id, cx);
     }
     if let Some(token) = join_link(link) {
         return bench.join_org_by_token(token, cx);
@@ -267,6 +274,29 @@ pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
         },
         cx,
     );
+}
+
+/// Brings an organization's project on this host forward, by the id the organization knows it by.
+fn open_org_project(bench: &mut Workbench, id: &str, cx: &mut Context<Workbench>) {
+    let project = bench
+        .projects_at(&Place::This)
+        .iter()
+        .find(|project| {
+            (project.org_project.as_ref()).is_some_and(|link| link.org_project_id == id)
+        })
+        .map(|project| project.id.clone());
+    let Some(project) = project else {
+        return bench.notify(
+            toast::error(t!(
+                "That project isn't in Sikemux on this computer. Sign in with the account that can open it."
+            )),
+            cx,
+        );
+    };
+    bench.choose_host(HostChoice::This, cx);
+    bench.follow_space_of(&project, cx);
+    core::Target::here(&bench.asks)
+        .call_typed::<call::ActivateProject>(ActivateProjectParams { project });
 }
 
 /// Takes the chat up again on this host's core, opening its folder as a project first when
