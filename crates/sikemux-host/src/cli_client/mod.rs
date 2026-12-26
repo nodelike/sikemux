@@ -20,6 +20,7 @@ mod bug;
 mod chat;
 mod doctor;
 mod endpoint;
+mod friction;
 pub mod git_credential;
 mod host;
 mod open;
@@ -84,6 +85,7 @@ fn run_inner() -> Result<i32, String> {
         "org-catalog" => return org_catalog::org_catalog(rest),
         "git-credential" => return git_credential::git_credential(rest),
         "doctor" => return doctor(),
+        "friction" => return friction::friction(rest),
         "host" => return host::host(rest),
         "bug" => return bug::bug(rest),
         "safety" => return safety::safety(rest),
@@ -148,6 +150,8 @@ Chats
 Troubleshooting
   doctor       Show the latest hang report
   bug          Collect scrubbed diagnostics or manage bug reports
+  friction     Summarize local zero-prompt workflow friction signals
+               [digest]
   triage       Hand Sikemux's logs to your own agent to find what is wrong
   tool         Call one of Sikemux's agent tools
   core         Run the core in the foreground, as the service does
@@ -180,6 +184,7 @@ fn command_help(command: &str) -> Option<&'static str> {
         "doctor" => "Usage: sikemux doctor\n\nShows the latest reports Sikemux wrote when its window stopped answering or a\nprocess panicked, and where the rest of them are. It reads them from disk, so it\nworks while the app is stuck or gone.\n",
         "host" => "Usage: sikemux host doctor [--smoke] [--self-test] [--json]\n       sikemux host doctor --tune [--dry-run] [--yes] [--json]\n       sikemux host browser status [--json]\n       sikemux host browser restart [--json]\n       sikemux host browser install [--yes] [--dry-run] [--channel stable|nightly] [--version VER]\n\nRuns read-only readiness checks on this host, tests or manages the standalone\nheadless Linux browser companion (`sikemux-browserd`), and optionally tunes\nbenign always-on Linux kernel and sleep limits.\n\n  --smoke      Run the compact 5-check post-install verification table\n  --self-test  Run an offline WebKitGTK + Xvfb smoke check via sikemux-browserd\n  --json       Print the report or status as JSON\n  --tune       Opt in to applying benign always-on Linux limits (sysctl drop-in,\n               systemd linger, headless sleep masking) with rollback commands;\n               never modifies sudoers or disables AppArmor\n  --dry-run    Print the --tune or browser install plan without applying changes\n  -y, --yes    Apply --tune or browser install changes without prompting\n",
         "bug" => "Usage: sikemux bug diagnose [--previous]\n       sikemux bug pending\n       sikemux bug submit (--approval ID | --title TEXT --body TEXT) [--area AREA] [--no-diagnostics] [--credit HANDLE]\n       sikemux bug cancel ID [--reason TEXT]\n\nCollects pre-scrubbed Sikemux diagnostics or manages pending bug reports.\n",
+        "friction" => "Usage: sikemux friction digest [--window 7d | --days N] [--data-dir PATH] [--json]\n\nPrints a local summary of zero-prompt workflow friction signals (work reopens,\ncheck overrides, ask rubber-stamps, browser takeovers, Work -> Chat bounces,\nexecutor switches, baton hops, and abandoned drafts) from this host's SQLite\nWork Graph and Evolution Ledger.\n\n  -w, --window 7d    Lookback window in days (default: 7d)\n  --days N           Lookback window as an integer number of days\n  --data-dir PATH    Override the Sikemux core data directory\n  --json             Print the digest as JSON\n",
         "worktree" => "Usage: sikemux worktree sync-all [PROJECT] [--skip-dirty] [--include-busy] [--fetch]\n\nSyncs all active worker worktrees in a project onto the latest base branch or snapshot source.\n",
         "project" => "Usage: sikemux project repos [--project DIR]\n       sikemux project attach-repo PATH [--project DIR] [--name NAME] [--primary]\n       sikemux project detach-repo REPO [--project DIR]\n       sikemux project primary-repo REPO [--project DIR]\n\nLists, attaches, detaches, or promotes the primary git repository on a project.\n",
         "org-catalog" => "Usage: sikemux org-catalog list --org ORG_ID\n       sikemux org-catalog clone --org ORG_ID --project PROJECT_ID [--repo ALIAS | --repo-id ID] [--space SPACE] [--dir PATH]\n       sikemux org-catalog break-glass --org ORG_ID --project PROJECT_ID --reason TEXT\n       sikemux org-catalog rbac-settings --org ORG_ID [--project-creation POLICY] [--bitbucket-local-mode MODE]\n\nLists your org's project catalog, clones repo-backed projects with automatic\nshort-lived Git credentials, performs audited break-glass joins, or inspects and\nupdates org RBAC settings.\n",

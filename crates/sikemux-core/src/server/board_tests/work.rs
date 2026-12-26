@@ -506,6 +506,7 @@ async fn work_check_external_refreshes_pollable_blocker_and_declines_non_pollabl
                 through: None,
                 at: 1_000,
                 summary: "Submitted request".to_owned(),
+                kind: Some(sikemux_view::work::BatonHopKind::Started),
                 from_group: None,
                 to_group: Some("Partnerships".to_owned()),
             }],

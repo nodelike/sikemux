@@ -712,20 +712,31 @@ impl PersonCalls {
         }
     }
 
-    fn note_outcome(&self, outcome: Option<AskOutcome>, had_choices: bool) {
+    fn note_outcome(&self, harness: &str, outcome: Option<AskOutcome>, had_choices: bool) {
         if let Some(outcome) = outcome {
             self.activity.ask_outcome("ask", outcome);
             match outcome {
-                AskOutcome::Withdrawn => self.activity.record_ask_withdrawn("all"),
+                AskOutcome::Withdrawn => self.activity.record_ask_withdrawn(harness),
                 AskOutcome::PickedFirst if had_choices => {
-                    self.activity.record_ask_taste("all", true);
+                    self.activity.record_ask_taste(harness, true);
                 }
                 AskOutcome::PickedOther | AskOutcome::CustomReply if had_choices => {
-                    self.activity.record_ask_taste("all", false);
+                    self.activity.record_ask_taste(harness, false);
                 }
                 _ => {}
             }
         }
+    }
+
+    fn entry_harness(book: &Book, entry: &Entry) -> String {
+        let cli = match entry {
+            Entry::Raised { call, .. } => Some(call.asker.cli.as_str()),
+            _ => kept(book, entry.id()).map(|k| k.call.asker.cli.as_str()),
+        };
+        cli.map(str::trim)
+            .filter(|c| !c.is_empty())
+            .unwrap_or("unknown")
+            .to_owned()
     }
 
     pub(super) fn note_push_action_tapped(&self) {
@@ -742,16 +753,17 @@ impl PersonCalls {
         let open_entries = still_open(book, &project);
         let closes = closing(book, &entry);
         let ask_outcome = ask_outcome_of(book, &entry);
+        let harness = Self::entry_harness(book, &entry);
         let raised = matches!(entry, Entry::Raised { .. });
         let had_choices = kept(book, entry.id()).is_some_and(|k| !k.call.options.is_empty());
         self.history_cache.locked().remove(&project);
         self.writer.enqueue(project, entry.clone(), open_entries);
         apply(book, entry);
         if raised {
-            self.activity.record_ask_opened("all");
+            self.activity.record_ask_opened(&harness);
         }
         self.note_closed(closes);
-        self.note_outcome(ask_outcome, had_choices);
+        self.note_outcome(&harness, ask_outcome, had_choices);
     }
 
     /// Writes `entry` durably to disk via the serialized writer WITHOUT holding `self.book`.
@@ -770,14 +782,15 @@ impl PersonCalls {
     fn apply_recorded(&self, book: &mut Book, entry: Entry) {
         let closes = closing(book, &entry);
         let ask_outcome = ask_outcome_of(book, &entry);
+        let harness = Self::entry_harness(book, &entry);
         let raised = matches!(entry, Entry::Raised { .. });
         let had_choices = kept(book, entry.id()).is_some_and(|k| !k.call.options.is_empty());
         apply(book, entry);
         if raised {
-            self.activity.record_ask_opened("all");
+            self.activity.record_ask_opened(&harness);
         }
         self.note_closed(closes);
-        self.note_outcome(ask_outcome, had_choices);
+        self.note_outcome(&harness, ask_outcome, had_choices);
     }
 
     pub(super) fn changed(&self, core: &Core) {
@@ -928,18 +941,45 @@ impl PersonCalls {
         let moved = !entries.is_empty();
         let mut newly_raised = Vec::new();
         let mut cancelled_forwarded = Vec::new();
+        let mut withdrawn_calls = Vec::new();
         for entry in entries {
             if let Entry::Raised { call, .. } = &entry {
                 newly_raised.push((**call).clone());
             }
-            if let Entry::Came { id, .. } = &entry {
-                if let Some(fwd) = kept(&book, id).and_then(|k| k.call.forwarded.clone()) {
-                    cancelled_forwarded.push((fwd.org, fwd.to.member, id.clone()));
+            if let Entry::Came { id, outcome } = &entry {
+                if let Some(k) = kept(&book, id) {
+                    if let Some(fwd) = k.call.forwarded.clone() {
+                        cancelled_forwarded.push((fwd.org, fwd.to.member, id.clone()));
+                    }
+                    if outcome.result == CallResult::Withdrawn && k.call.state == CallState::Open {
+                        withdrawn_calls.push(k.call.clone());
+                    }
                 }
             }
             self.write(&mut book, entry);
         }
         drop(book);
+        let now_settled = epoch_ms();
+        for call in &withdrawn_calls {
+            let work_id = call
+                .work_id
+                .as_deref()
+                .and_then(|raw| raw.trim().trim_start_matches('#').parse::<u64>().ok());
+            let harness = (!call.asker.cli.trim().is_empty()).then_some(call.asker.cli.as_str());
+            let waited_ms = now_settled.saturating_sub(call.raised_at);
+            (core.repo_above().ask_settled)(
+                core,
+                &call.id,
+                work_id,
+                harness,
+                waited_ms,
+                true,
+                None,
+                !call.options.is_empty(),
+                None,
+                &call.asker.agent_id,
+            );
+        }
         if let Some(arc) = core.arc() {
             for (org, member, id) in cancelled_forwarded {
                 (core.repo_above().peer_cancel_forwarded_ask)(&arc, org, member, id);

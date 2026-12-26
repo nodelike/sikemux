@@ -67,11 +67,41 @@ pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> 
     let client = client_of(peer).ok_or(NOT_A_CLIENT)?;
     let call = call_of(core, &params.id)?;
     let (answer, typed) = answer_of(&call, client, &params)?;
+    let waited_ms = answer.waited_ms;
+    let had_choices = !call.options.is_empty();
+    let picked_first = if had_choices {
+        let first_label = call.options.first().map(|o| o.label.as_str());
+        let picked = answer
+            .option
+            .as_deref()
+            .or_else(|| answer.options.first().map(String::as_str));
+        Some(picked.is_some() && picked == first_label)
+    } else {
+        None
+    };
+    let evidence_expanded = params.evidence_expanded;
     crate::server::chat::prompt::check_attachments(&params.paths)?;
     let (call, source) = core.person_calls().take_answer(&call.id, answer)?;
     if let Err(error) = core.person_calls().starting_on_yes(&call.id) {
         return Err(core.person_calls().unanswer(core, &call.id, error));
     }
+    let work_id = call
+        .work_id
+        .as_deref()
+        .and_then(|raw| raw.trim().trim_start_matches('#').parse::<u64>().ok());
+    let harness = (!call.asker.cli.trim().is_empty()).then_some(call.asker.cli.as_str());
+    (core.repo_above().ask_settled)(
+        core,
+        &call.id,
+        work_id,
+        harness,
+        waited_ms,
+        false,
+        picked_first,
+        had_choices,
+        evidence_expanded,
+        &call.asker.agent_id,
+    );
     if params.from_push {
         core.person_calls().note_push_action_tapped();
     }
@@ -83,6 +113,24 @@ pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> 
             core.person_calls().reopen(&call.id);
             if error.kind == Some(ErrorKind::NotPending) {
                 core.person_calls().settle(&call.id, CallResult::Withdrawn);
+                let harness =
+                    (!call.asker.cli.trim().is_empty()).then_some(call.asker.cli.as_str());
+                let work_id = call
+                    .work_id
+                    .as_deref()
+                    .and_then(|raw| raw.trim().trim_start_matches('#').parse::<u64>().ok());
+                (core.repo_above().ask_settled)(
+                    &core,
+                    &call.id,
+                    work_id,
+                    harness,
+                    epoch_ms().saturating_sub(call.raised_at),
+                    true,
+                    None,
+                    !call.options.is_empty(),
+                    None,
+                    &call.asker.agent_id,
+                );
             }
             core.person_calls().changed(&core);
         }

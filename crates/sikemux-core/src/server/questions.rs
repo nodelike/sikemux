@@ -677,6 +677,23 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             return Err(error);
         }
     };
+    if let Some(call_tab) = &question.tab {
+        let harness = cli_of(core, &question.agent_id);
+        let work_id = question.task_id.or_else(|| {
+            question
+                .work_id
+                .as_deref()
+                .and_then(|raw| raw.trim_start_matches('#').parse::<u64>().ok())
+        });
+        core.work_graph().note_browser_takeover_started(
+            &call_tab.tab_id,
+            Some(&call_tab.url),
+            question.header.as_deref(),
+            &question.text,
+            work_id,
+            Some(&harness),
+        );
+    }
     if let Some(linked_task) = question.task_id {
         super::board::link_ask(core, &question.project, linked_task, &question.id);
     }
@@ -1543,6 +1560,13 @@ async fn resolve_and_pin_tab(
 /// Releases the takeover pin, unprojects the tab back to its owner, and lifts person locks so
 /// the agent can resume driving the tab immediately. Returns the tab's latest URL if still open.
 pub(super) async fn release_takeover_tab(core: &Arc<Core>, tab_id: &str) -> Option<String> {
+    let latest_url = release_takeover_tab_inner(core, tab_id).await;
+    core.work_graph()
+        .finish_browser_takeover(core, tab_id, false, latest_url.as_deref());
+    latest_url
+}
+
+async fn release_takeover_tab_inner(core: &Arc<Core>, tab_id: &str) -> Option<String> {
     use super::hosts::browser_mesh::{self, BrowserTarget};
 
     let target = if core.window().is_open() {
@@ -1636,6 +1660,8 @@ pub(super) async fn release_takeover_tab(core: &Arc<Core>, tab_id: &str) -> Opti
 /// The person manually closed a pinned takeover tab while its ask was still open: close the open
 /// ask(s) referencing it and immediately wake the owning agent with `tab_closed_by_person`.
 pub(crate) async fn takeover_tab_closed(core: &Arc<Core>, agent_id: String, tab_id: String) {
+    core.work_graph()
+        .finish_browser_takeover(core, &tab_id, true, None);
     let closed: Vec<Question> = {
         let questions = &core.harness().questions;
         let mut state = questions.state.locked();
@@ -1707,6 +1733,9 @@ pub(crate) async fn hand_browser_tab(
     let profile = browser_profile_label(core, params.profile_id.as_deref());
     let context = browser_tab_context(&params.url, &params.title, profile.as_deref());
 
+    let fallback_url = (!params.url.trim().is_empty()).then_some(params.url.trim());
+    core.work_graph()
+        .finish_browser_takeover(core, tab_id, false, fallback_url);
     let (takeover_ids, wakes_target) =
         matching_takeover_asks(core, agent_id, tab_id, from_agent_id);
     if !takeover_ids.is_empty() {

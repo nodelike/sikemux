@@ -514,18 +514,23 @@ impl WorkGraphStore {
         if !ask_dwells.is_empty() {
             ask_dwells.sort_unstable();
             let mid = ask_dwells.len() / 2;
-            digest.ask_median_dwell_ms = Some(if ask_dwells.len() % 2 == 1 {
-                ask_dwells[mid]
+            digest.ask_median_dwell_ms = if ask_dwells.len() % 2 == 1 {
+                ask_dwells.get(mid).copied()
             } else {
-                (ask_dwells[mid - 1] + ask_dwells[mid]) / 2
-            });
+                match (
+                    mid.checked_sub(1).and_then(|idx| ask_dwells.get(idx)),
+                    ask_dwells.get(mid),
+                ) {
+                    (Some(&a), Some(&b)) => Some(a.saturating_add(b) / 2),
+                    _ => None,
+                }
+            };
             let sum: u128 = ask_dwells.iter().map(|&v| u128::from(v)).sum();
-            digest.ask_avg_dwell_ms = Some((sum / ask_dwells.len() as u128) as u64);
+            digest.ask_avg_dwell_ms = sum.checked_div(ask_dwells.len() as u128).map(|v| v as u64);
         }
-        if digest.browser_takeovers > 0 {
-            digest.browser_takeover_avg_dwell_ms =
-                Some(digest.browser_takeover_total_dwell_ms / digest.browser_takeovers);
-        }
+        digest.browser_takeover_avg_dwell_ms = digest
+            .browser_takeover_total_dwell_ms
+            .checked_div(digest.browser_takeovers);
 
         digest.browser_takeover_domains = sorted_counts(takeover_domains, 10);
         digest.browser_takeover_reasons = sorted_counts(takeover_reasons, 10);

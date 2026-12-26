@@ -483,7 +483,9 @@ fn push_turn(
     match turn.force {
         true => {
             let pushed = super::push::force_push(core, from, agents, "origin")?;
-            core.activity_log().core_used("check.override");
+            let harness = (core.repo_above().questions_cli_of)(core, &turn.agent);
+            core.activity_log().record_check_override(&harness);
+            (core.repo_above().check_override)(core, None, Some(&harness), Some("force_push"));
             Ok(pushed)
         }
         false => super::push::push(core, from, agents, "origin"),

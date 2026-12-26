@@ -262,13 +262,42 @@ pub async fn person_update(
             let project = project_at(&core, &params.project)?;
             let id = card_number(Some(params.id), "id")?;
             let changes = params.changes()?;
-            let reopening = changes
+            let moving_off_done = changes
                 .status
-                .is_some_and(|status| status != CardStatus::Done)
-                && closed_by_check(&core, &project, id);
+                .is_some_and(|status| status != CardStatus::Done);
+            let (was_done, prev_owner, prev_group) = {
+                let state = core.boards().state.locked();
+                state
+                    .of(&project)
+                    .and_then(|board| board.card(id).ok())
+                    .map(|card| {
+                        let owner = card.owner_id().map(str::to_owned).or_else(|| {
+                            card.asked.as_ref().and_then(|asked| {
+                                asked
+                                    .landed_by
+                                    .clone()
+                                    .or_else(|| asked.last_owners.last().cloned())
+                                    .or_else(|| asked.owners.last().map(|o| o.agent.clone()))
+                            })
+                        });
+                        (card.status == CardStatus::Done, owner, card.group.clone())
+                    })
+                    .unwrap_or((false, None, None))
+            };
+            let reopening = moving_off_done && closed_by_check(&core, &project, id);
             let (_, notices) = change_card(&core, &project, &By::Person, id, changes)?;
+            (core.board_above().work_inline_action)(&core, id);
             if reopening {
                 (core.board_above().chief_card_reopened)(&core, &project, id);
+            }
+            if moving_off_done && (was_done || reopening) {
+                (core.board_above().work_reopened)(
+                    &core,
+                    &project,
+                    id,
+                    prev_owner.as_deref(),
+                    prev_group.as_deref(),
+                );
             }
             Ok((project_view(&core, &project), notices))
         })

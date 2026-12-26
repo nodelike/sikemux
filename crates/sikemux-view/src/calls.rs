@@ -410,6 +410,9 @@ pub struct AnswerCallParams {
     pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_push: bool,
+    /// Whether the human expanded attached evidence/diff before answering (optional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_expanded: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
