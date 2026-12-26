@@ -19,9 +19,7 @@ import { Gate, GateActions } from "../Frame.tsx";
 import "../gate.css";
 import { AppleMark, GitHubMark, GoogleMark, MicrosoftMark } from "../icons.tsx";
 import { useInviteOrg } from "../invite.ts";
-import { brandMark, iconMark } from "../marks.ts";
 import {
-  DELETE_ACCOUNT,
   HOST,
   isPagePath,
   isSharePath,
@@ -30,7 +28,7 @@ import {
   rememberReturn,
   takeSignInProblem,
 } from "../navigation.ts";
-import { Btn, btnClass, Problem, Txt } from "../ui.tsx";
+import { Btn, btnClass, Problem, Txt } from "../kit/index.ts";
 import { CodeEntry, PasswordField } from "./authFields.tsx";
 
 type ClerkEnvironment = {
@@ -338,33 +336,13 @@ export default function ClerkSignIn({
         ? "Create account"
         : "Save password";
 
-  const mark =
-    step.kind === "code"
-      ? iconMark("mail")
-      : step.kind !== "email"
-        ? iconMark("key")
-        : location.pathname === DELETE_ACCOUNT
-          ? iconMark("warning")
-          : location.pathname === HOST
-            ? iconMark("laptop")
-            : brandMark;
-
   return (
     <Gate
       title={title}
       lede={lede}
-      mark={mark}
-      scene={joining ? "blue" : location.pathname === HOST ? "teal" : "sign"}
-      tone={
-        busy !== undefined
-          ? "waiting"
-          : problem !== undefined
-            ? "failed"
-            : undefined
-      }
       back={
         step.kind === "email" ? undefined : (
-          <Txt className="gback" onClick={back}>
+          <Txt onClick={back}>
             <IconArrowLeft size={14} />
             Back
           </Txt>
@@ -382,7 +360,7 @@ export default function ClerkSignIn({
           {inviteToken ? (
             <>
               <a
-                className={btnClass({ className: "wide" })}
+                className={btnClass({ primary: true, className: "wide" })}
                 href={`sikemux://join#${inviteToken}`}
               >
                 Open in Sikemux
@@ -393,14 +371,9 @@ export default function ClerkSignIn({
             </>
           ) : null}
           <div className="ways">
-            {providers.map((provider, index) => (
+            {providers.map((provider) => (
               <Btn
                 key={provider.strategy}
-                quiet={
-                  busy !== undefined
-                    ? busy !== provider.action
-                    : Boolean(inviteToken) || index !== 0
-                }
                 onClick={() => withProvider(provider.strategy)}
                 disabled={busy !== undefined}
                 busy={busy === provider.action}
@@ -432,7 +405,7 @@ export default function ClerkSignIn({
             </label>
             <Problem>{problem}</Problem>
             <Btn
-              quiet={busy !== "submit"}
+              primary
               className="wide"
               type="submit"
               disabled={busy !== undefined}
@@ -489,6 +462,7 @@ export default function ClerkSignIn({
           <Problem>{problem}</Problem>
           <GateActions>
             <Btn
+              primary
               type="submit"
               disabled={busy !== undefined}
               busy={busy === "submit"}

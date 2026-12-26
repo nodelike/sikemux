@@ -11,9 +11,8 @@ import { useState } from "react";
 import { problemText } from "./api.ts";
 import { OrgAvatar } from "./Avatar.tsx";
 import { BilledSwitch } from "./BilledSwitch.tsx";
-import { Stepper, useCheckout } from "./BillingShared.tsx";
+import { seatsWord, Stepper, useCheckout } from "./BillingShared.tsx";
 import { useClient } from "./client.ts";
-import { iconMark } from "./marks.ts";
 import {
   FEATURE_WORDS,
   featuresAdded,
@@ -29,18 +28,20 @@ import { useLoad } from "./orgs.ts";
 import { PlanCard, type BuiltState, type CardLine } from "./PlanCard.tsx";
 import {
   Btn,
-  Dialog,
+  EmptyState,
+  Card,
   Field,
-  Nothing,
+  Labelled,
+  Modal,
   Page,
   Problem,
   Row,
   Rows,
   Section,
+  Skeleton,
   useAction,
   useToast,
-} from "./ui.tsx";
-import "./billing.css";
+} from "./kit/index.ts";
 
 /** How far each feature is built. These marks are for us, and change as the work lands. */
 const BUILT: Record<PlanFeature, BuiltState> = {
@@ -103,30 +104,33 @@ export function PricingPage({
   const catalog = loaded.data;
 
   return (
-    <Page
-      title="Pricing"
-      lede="What's sold, and what's built. Staff only."
-      mark={iconMark("card")}
-      scene="you"
-      tone={loaded.problem ? "failed" : undefined}
-    >
+    <Page title="Pricing" sub="What's sold, and what's built. Staff only.">
       {loaded.problem ? (
-        <>
-          <Nothing
+        <Card>
+          <EmptyState
             title="Prices didn't load"
             actions={
-              <Btn quiet onClick={loaded.again}>
+              <Btn onClick={loaded.again}>
                 <IconRefresh size={14} />
                 Try again
               </Btn>
             }
           >
-            We couldn&apos;t reach Sikemux. Nothing was changed.
-          </Nothing>
-          <Problem>{loaded.problem}</Problem>
-        </>
+            {loaded.problem}
+          </EmptyState>
+        </Card>
       ) : !catalog ? (
-        <Section label="Plans" busy />
+        <Section label="Plans" aria-busy="true">
+          <div className="price-cols">
+            {[0, 1].map((at) => (
+              <Card key={at} className="plan">
+                {[70, 200, 180, 220, 160, 210, 190].map((width) => (
+                  <Skeleton key={width} size={width} />
+                ))}
+              </Card>
+            ))}
+          </div>
+        </Section>
       ) : (
         <>
           <Plans catalog={catalog} />
@@ -144,7 +148,25 @@ export function PricingPage({
 
 function Plans({ catalog }: { catalog: BillingCatalog }) {
   return (
-    <Section>
+    <Section
+      label="Plans"
+      foot={
+        <span className="price-key">
+          <span className="built">
+            <IconCheck size={14} />
+            Built
+          </span>
+          <span className="partly">
+            <IconMinus size={14} />
+            Partly
+          </span>
+          <span className="no">
+            <IconClock size={14} />
+            Not built
+          </span>
+        </span>
+      }
+    >
       <div className="price-cols">
         {catalog.plans.map((plan) => {
           const product = catalog.products.find(
@@ -193,20 +215,6 @@ function Plans({ catalog }: { catalog: BillingCatalog }) {
           );
         })}
       </div>
-      <p className="price-leg">
-        <span className="built">
-          <IconCheck size={14} />
-          Built
-        </span>
-        <span className="partly">
-          <IconMinus size={14} />
-          Partly
-        </span>
-        <span className="no">
-          <IconClock size={14} />
-          Not built
-        </span>
-      </p>
     </Section>
   );
 }
@@ -224,7 +232,7 @@ function Shed({
   if (boxes.length === 0) return null;
   return (
     <Section
-      label="Shed · add-on · any plan, Free included"
+      label="Shed"
       aside={
         <BilledSwitch
           interval={interval}
@@ -232,11 +240,8 @@ function Shed({
           saving={boxes[0]}
         />
       }
+      foot="An add-on to any plan, Free included. A Linux box we run, joined to your account and bought by the box. You sign in to Claude Code and Codex on it with your own plans."
     >
-      <p className="note">
-        A Linux box we run, joined to your account. Buy one or several by the
-        box. You sign in to Claude Code and Codex on it with your own plans.
-      </p>
       <div className="price-cols">
         {boxes.map((product) => {
           const words = SHED_WORDS[product.id];
@@ -323,7 +328,6 @@ function TeamTests({
           end={
             <Btn
               small
-              quiet
               onClick={() => {
                 checkout.clear();
                 setMaking(true);
@@ -362,7 +366,7 @@ function MakeTestOrgDialog({
   const trimmed = name.trim();
 
   return (
-    <Dialog
+    <Modal
       title="Make a test org"
       busy={checkout.busy}
       onClose={onClose}
@@ -388,14 +392,13 @@ function MakeTestOrgDialog({
           <Btn quiet onClick={onClose} disabled={checkout.busy}>
             Cancel
           </Btn>
-          <Btn type="submit" busy={checkout.busy} disabled={!trimmed}>
+          <Btn primary type="submit" busy={checkout.busy} disabled={!trimmed}>
             Go to checkout
           </Btn>
         </>
       }
     >
-      <label className="dlg-field">
-        <span>Org name</span>
+      <Labelled name="Org name">
         <Field
           placeholder="Test org"
           value={name}
@@ -404,23 +407,23 @@ function MakeTestOrgDialog({
           autoFocus
           maxLength={64}
         />
-      </label>
-      <div className="step-line">
+      </Labelled>
+      <Labelled group name="Seats">
         <Stepper
+          label="Seats"
           value={seats}
           min={1}
           max={team?.maxQuantity ?? 1000}
           onChange={setSeats}
         />
-        <span className="soft">
-          seats
-          {unit
-            ? ` · ${money(times(unit, seats), { cents: false })} ${PER.month}`
-            : ""}
-        </span>
-      </div>
+      </Labelled>
+      {unit ? (
+        <p className="hint">
+          {money(times(unit, seats), { cents: false })} {PER.month}
+        </p>
+      ) : null}
       <Problem>{checkout.problem}</Problem>
-    </Dialog>
+    </Modal>
   );
 }
 
@@ -437,11 +440,10 @@ function MoveToPreview({
     <Row
       lead={<OrgAvatar org={org} size={28} />}
       name={org.name}
-      detail={`Team, ${org.seats.limit} ${org.seats.limit === 1 ? "seat" : "seats"} · keeps the org and everything in it, and ends its test plan.`}
+      detail={`Team, ${seatsWord(org.seats.limit)}. Keeps the org and everything in it, and ends its test plan.`}
       end={
         <Btn
           small
-          quiet
           busy={action.busy}
           onClick={() =>
             void action.run(

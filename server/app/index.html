@@ -3,8 +3,9 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark" />
-    <meta name="theme-color" content="#09090b" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#060607" />
+    <script src="/appearance.js"></script>
     <!--preview-->
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="icon" href="/favicon-64.png" sizes="64x64" type="image/png" />
@@ -19,7 +20,10 @@
     />
     <style>
       html {
-        background: #09090b;
+        background: #0b0b0d;
+      }
+      html[data-theme="light"] {
+        background: #fff;
       }
     </style>
   </head>

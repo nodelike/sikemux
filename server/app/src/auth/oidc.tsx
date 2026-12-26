@@ -7,7 +7,7 @@ import {
   type ReactNode,
 } from "react";
 
-import { Gate } from "../Frame.tsx";
+import { Gate, GateActions } from "../Frame.tsx";
 import "../gate.css";
 import {
   AwsMark,
@@ -18,11 +18,8 @@ import {
   OktaMark,
 } from "../icons.tsx";
 import { useInviteOrg } from "../invite.ts";
-import { brandMark, iconMark } from "../marks.ts";
 import {
   AUTH_CALLBACK,
-  DELETE_ACCOUNT,
-  HOST,
   isPagePath,
   isSharePath,
   JOIN,
@@ -33,7 +30,7 @@ import {
   takeReturn,
   takeSignInProblem,
 } from "../navigation.ts";
-import { Btn, btnClass, Dialog, Hero, Problem, Txt } from "../ui.tsx";
+import { Btn, btnClass, Modal, Problem, Txt } from "../kit/index.ts";
 import {
   AppAuthContext,
   AuthConfigContext,
@@ -440,15 +437,14 @@ export function OidcAuthProvider({
       <AppAuthContext.Provider value={value}>
         {children}
         {reverify ? (
-          <Dialog
+          <Modal
             title="Confirm it's you"
             onClose={reverify.cancel}
             foot={
               <>
-                <Btn quiet onClick={reverify.cancel}>
-                  Cancel
-                </Btn>
+                <Btn onClick={reverify.cancel}>Cancel</Btn>
                 <Btn
+                  primary
                   onClick={() => {
                     rememberReturn();
                     location.assign(
@@ -470,7 +466,7 @@ export function OidcAuthProvider({
               This needs a recent sign-in. Confirm your identity with{" "}
               {authConfig.oidc.label} and you will return right here.
             </p>
-          </Dialog>
+          </Modal>
         ) : null}
       </AppAuthContext.Provider>
     </AuthConfigContext.Provider>
@@ -480,13 +476,11 @@ export function OidcAuthProvider({
 /** Waiting screen shown while `/auth/callback` finishes exchanging the one-time OIDC code. */
 export function OidcCallback({ onBack }: { onBack: () => void }) {
   return (
-    <Hero title="Signing you in…" mark={brandMark} scene="sign" tone="waiting">
-      <div className="do">
-        <div>
-          <Txt onClick={onBack}>Back to sign in</Txt>
-        </div>
-      </div>
-    </Hero>
+    <Gate title="Signing you in…" waiting>
+      <GateActions>
+        <Txt onClick={onBack}>Back to sign in</Txt>
+      </GateActions>
+    </Gate>
   );
 }
 
@@ -537,26 +531,13 @@ export function OidcSignIn({
       (intro?.lede ?? `Sign in with your ${oidc.label} account.`)
     );
 
-  const mark =
-    location.pathname === DELETE_ACCOUNT
-      ? iconMark("warning")
-      : location.pathname === HOST
-        ? iconMark("laptop")
-        : brandMark;
-
   return (
-    <Gate
-      title={title}
-      lede={lede}
-      mark={mark}
-      scene={joining ? "blue" : location.pathname === HOST ? "teal" : "sign"}
-      tone={busy ? "waiting" : problem ? "failed" : undefined}
-    >
+    <Gate title={title} lede={lede}>
       {notice}
       {inviteToken ? (
         <>
           <a
-            className={btnClass({ className: "wide" })}
+            className={btnClass({ primary: true, className: "wide" })}
             href={`sikemux://join#${inviteToken}`}
           >
             Open in Sikemux
@@ -567,12 +548,7 @@ export function OidcSignIn({
         </>
       ) : null}
       <div className="ways">
-        <Btn
-          quiet={Boolean(inviteToken) && !busy}
-          onClick={start}
-          disabled={!ready || busy}
-          busy={busy}
-        >
+        <Btn onClick={start} disabled={!ready || busy} busy={busy}>
           {busy ? null : oidcProviderMark(oidc.providerKind)}
           Continue with {oidc.label}
         </Btn>

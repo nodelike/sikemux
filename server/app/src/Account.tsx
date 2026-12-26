@@ -1,8 +1,9 @@
-import { useAppAuth, useAppUser } from "./auth/context.tsx";
+import { useAppAuth } from "./auth/context.tsx";
 import {
   IconCreditCard,
   IconLaptop,
   IconPlug,
+  IconRefresh,
   IconTag,
   IconUser,
 } from "@shared/ui/Icons";
@@ -18,11 +19,12 @@ import { AccountPage } from "./AccountPage.tsx";
 import { useBillingShown } from "./billingShown.ts";
 import { ConnectorsPage } from "./Connectors.tsx";
 import { DeleteAccount } from "./DeleteAccount.tsx";
-import { HostsPage, useDevices } from "./Devices.tsx";
+import { DevicesPage, useDevices } from "./Devices.tsx";
 import { JoinPage } from "./Join.tsx";
 import { useLive } from "./live.ts";
-import { iconMark } from "./marks.ts";
+import { extraPages, type OrgPart } from "./extensions.tsx";
 import {
+  APPS,
   BILLING,
   CONNECTORS,
   DELETE_ACCOUNT,
@@ -34,31 +36,30 @@ import {
   PRICING,
   START,
   TEAM,
+  type OrgPage,
 } from "./navigation.ts";
 import { keepLastOrg, lastOrg, seesPage, useOffers, useOrgs } from "./orgs.ts";
 import {
   AuditLogPage,
   BillingPage,
-  DetailsPage,
-  DomainsPage,
-  GroupsPage,
   loadPages,
   OrgBillingPage,
   PeoplePage,
   PolicyPage,
   PricingPage,
-  ReposPage,
+  SettingsPage,
   StartPage,
 } from "./pages.ts";
 import { RestoreAccount, useAccountState } from "./RestoreAccount.tsx";
-import { Shell, type NavItem } from "./Shell.tsx";
+import { ConsoleShell, type NavItem } from "./Shell.tsx";
 import { useSignIns } from "./SignIns.tsx";
-import { Section, Page, Problem } from "./ui.tsx";
+import { Btn, Card, EmptyState, Page, SkeletonRows } from "./kit/index.ts";
 
 const TITLES: Record<string, string> = {
   "/": "Account",
   [CONNECTORS]: "Connectors",
-  [HOSTS]: "Hosts",
+  [HOSTS]: "Devices",
+  [APPS]: "Phones & apps",
   [BILLING]: "Billing",
   [PRICING]: "Pricing",
   [START]: "Start or join an org",
@@ -80,9 +81,7 @@ export function Account({
   go: (to: string, options?: { replace?: boolean }) => void;
   onDeleted: (deletesAt?: string) => void;
 }) {
-  const { user } = useAppUser();
   const { isSignedIn } = useAppAuth();
-  const email = user?.primaryEmailAddress?.emailAddress;
   const [planVersion, setPlanVersion] = useState(0);
   const { account, staff, team, restored } = useAccountState(
     ready,
@@ -103,9 +102,9 @@ export function Account({
     route && org
       ? {
           org,
-          page: seesPage(org, route.page, billingShown === true)
+          page: seesPage(org, route.page, billingShown !== false)
             ? route.page
-            : ("people" as const),
+            : "people",
         }
       : undefined;
   const named = path === TEAM || route !== null;
@@ -122,6 +121,7 @@ export function Account({
     else if (route && !org && orgs.list) go("/", { replace: true });
     else if (current && route && current.page !== route.page)
       go(orgPath(current.org.id, current.page), { replace: true });
+    else if (route?.moved) go(route.moved, { replace: true });
     else if (route && !teamShown) go("/", { replace: true });
   });
   useEffect(() => {
@@ -138,14 +138,12 @@ export function Account({
     [PRICING]: staff,
     [START]: canStart,
   };
+  /** On its way to a page that isn't known to be open yet. */
+  const waiting = shown[path] === false && !settled;
   const page =
-    path in TITLES && shown[path] !== false
-      ? path
-      : path === BILLING && !settled
-        ? path
-        : "/";
+    path in TITLES && (shown[path] !== false || waiting) ? path : "/";
   const title = current
-    ? `${ORG_PAGES[current.page]} · ${current.org.name}`
+    ? `${pageName(current.page)} · ${current.org.name}`
     : (TITLES[page] ?? "Account");
   useEffect(() => {
     document.title = `${title} · Sikemux`;
@@ -180,7 +178,8 @@ export function Account({
   if (page === DELETE_ACCOUNT)
     return (
       <DeleteAccount
-        email={email}
+        orgs={list}
+        follow={follow}
         restorableDays={
           account.state === "active" ? account.restorableDays : undefined
         }
@@ -209,13 +208,13 @@ export function Account({
       : 0;
   const you: NavItem[] = [
     { path: "/", name: "Account", icon: <IconUser size={15} /> },
-    { path: CONNECTORS, name: "Connectors", icon: <IconPlug size={15} /> },
     {
       path: HOSTS,
-      name: "Hosts",
+      name: "Devices",
       icon: <IconLaptop size={15} />,
       count: hosts,
     },
+    { path: CONNECTORS, name: "Connectors", icon: <IconPlug size={15} /> },
   ];
   if (billingShown)
     you.push({
@@ -223,57 +222,56 @@ export function Account({
       name: "Billing",
       icon: <IconCreditCard size={15} />,
     });
+  if (staff)
+    you.push({
+      path: PRICING,
+      name: "Pricing",
+      icon: <IconTag size={15} />,
+    });
 
-  const body = current ? (
-    current.page === "people" ? (
-      <PeoplePage
-        key={current.org.id}
-        org={current.org}
-        team={team}
-        version={planVersion}
-        follow={follow}
-        reload={orgs.reload}
-        onLeft={async () => {
-          await orgs.reload();
-          go("/", { replace: true });
-        }}
-      />
-    ) : current.page === "groups" ? (
-      <GroupsPage
-        key={current.org.id}
-        org={current.org}
-        team={team}
-        follow={follow}
-      />
-    ) : current.page === "domains" ? (
-      <DomainsPage key={current.org.id} org={current.org} team={team} />
-    ) : current.page === "repos" ? (
-      <ReposPage key={current.org.id} org={current.org} team={team} />
-    ) : current.page === "audit-log" ? (
-      <AuditLogPage key={current.org.id} org={current.org} />
-    ) : current.page === "policy" ? (
-      <PolicyPage key={current.org.id} org={current.org} team={team} />
-    ) : current.page === "details" ? (
-      <DetailsPage
-        key={current.org.id}
-        org={current.org}
-        team={team}
-        reload={orgs.reload}
-      />
-    ) : (
-      <OrgBillingPage
-        key={current.org.id}
-        org={current.org}
-        version={planVersion}
-        team={team}
-      />
-    )
+  const part = current && {
+    org: current.org,
+    team,
+    under: route?.under ?? [],
+    follow,
+    go,
+  };
+  const onLeft = async () => {
+    await orgs.reload();
+    go("/", { replace: true });
+  };
+
+  const body = part ? (
+    <OrgPageBody
+      key={part.org.id}
+      page={current.page}
+      part={part}
+      version={planVersion}
+      reload={orgs.reload}
+      onLeft={onLeft}
+    />
   ) : named ? (
-    <Page title="Org" mark={iconMark("org")} scene="you">
-      <Section busy={!orgs.problem}>
-        <Problem>{orgs.problem}</Problem>
-      </Section>
-    </Page>
+    orgs.problem ? (
+      <Page title="Orgs">
+        <Card>
+          <EmptyState
+            title="Your orgs didn't load"
+            actions={
+              <Btn small onClick={() => void orgs.reload()}>
+                <IconRefresh size={14} />
+                Try again
+              </Btn>
+            }
+          >
+            {orgs.problem}
+          </EmptyState>
+        </Card>
+      </Page>
+    ) : (
+      <Opening title={route ? pageName(route.page) : "People & groups"} />
+    )
+  ) : waiting && page !== BILLING ? (
+    <Opening title={TITLES[page] ?? ""} />
   ) : page === START ? (
     <StartPage
       team={team}
@@ -293,8 +291,10 @@ export function Account({
       orgs={list}
       follow={follow}
     />
-  ) : page === HOSTS ? (
-    <HostsPage
+  ) : page === HOSTS || page === APPS ? (
+    <DevicesPage
+      key={page}
+      tab={page === APPS ? "apps" : "hosts"}
       load={devices.load}
       remove={devices.remove}
       staff={staff}
@@ -307,23 +307,87 @@ export function Account({
   );
 
   return (
-    <Shell
-      path={current ? path : named ? "" : page}
-      follow={follow}
-      you={you}
-      staff={
-        staff
-          ? [{ path: PRICING, name: "Pricing", icon: <IconTag size={15} /> }]
-          : []
+    <ConsoleShell
+      path={
+        current
+          ? orgPath(current.org.id, current.page)
+          : named
+            ? ""
+            : page === APPS
+              ? HOSTS
+              : page
       }
+      follow={follow}
+      go={go}
+      you={you}
       orgs={list}
-      current={current}
+      current={current?.org}
       team={team}
       billed={billingShown === true}
       canStart={canStart}
       offered={offers.offers.length > 0}
     >
-      <Suspense fallback={null}>{body}</Suspense>
-    </Shell>
+      <Suspense
+        fallback={
+          <Opening
+            title={current ? pageName(current.page) : (TITLES[page] ?? "")}
+          />
+        }
+      >
+        {body}
+      </Suspense>
+    </ConsoleShell>
   );
+}
+
+function pageName(page: string): string {
+  return (
+    extraPages.find((extra) => extra.page === page)?.name ??
+    ORG_PAGES[page as OrgPage]
+  );
+}
+
+/** A page whose code or org is still on its way. */
+function Opening({ title }: { title: string }) {
+  return (
+    <Page title={title}>
+      <SkeletonRows rows={4} />
+    </Page>
+  );
+}
+
+function OrgPageBody({
+  page,
+  part,
+  version,
+  reload,
+  onLeft,
+}: {
+  page: string;
+  part: OrgPart;
+  version: number;
+  reload: () => Promise<void>;
+  onLeft: () => Promise<void>;
+}) {
+  const Extra = extraPages.find((extra) => extra.page === page)?.Body;
+  if (Extra) return <Extra {...part} />;
+  switch (page) {
+    case "policy":
+      return <PolicyPage {...part} />;
+    case "billing":
+      return <OrgBillingPage {...part} version={version} />;
+    case "audit-log":
+      return <AuditLogPage org={part.org} />;
+    case "settings":
+      return <SettingsPage {...part} reload={reload} onLeft={onLeft} />;
+    default:
+      return (
+        <PeoplePage
+          {...part}
+          version={version}
+          reload={reload}
+          onLeft={onLeft}
+        />
+      );
+  }
 }

@@ -34,10 +34,10 @@ export function PlanCard({
   children?: ReactNode;
 }) {
   return (
-    <section className="plan-col">
-      <h2>{name}</h2>
+    <section className="card plan">
+      <h3>{name}</h3>
       {price || summary ? (
-        <p className="plan-price">
+        <p className="plan-sum">
           {price ? <strong>{money(price, { cents: false })}</strong> : null}
           {price && summary ? " " : null}
           {summary}

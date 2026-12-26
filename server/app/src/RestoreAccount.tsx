@@ -3,11 +3,9 @@ import { useCallback, useEffect, useState } from "react";
 
 import type { TeamAccess } from "@sikemux/protocol";
 import { formatDay } from "./shared/lib/format";
-import "./account.css";
 import { api, problemText, signedInToken } from "./api.ts";
-import { Foot } from "./Frame.tsx";
-import { iconMark } from "./marks.ts";
-import { Btn, Hero, Problem } from "./ui.tsx";
+import { Btn, Problem } from "./kit/index.ts";
+import { Foot, Gate, GateActions } from "./Frame.tsx";
 
 type AccountState =
   | { state: "loading" }
@@ -84,33 +82,25 @@ export function RestoreAccount({
   };
 
   return (
-    <Hero
+    <Gate
       title="Your account is being deleted"
       lede={
         <>
-          It will be deleted for good on <span className="lit">{day}</span>.
-          Restore it to keep using Sikemux. Your devices were signed out, so
-          each one signs in again.
+          It will be deleted for good on <b>{day}</b>. Restore it to keep using
+          Sikemux. Your devices were signed out, so each one signs in again.
         </>
       }
-      mark={iconMark("warning")}
-      scene="sign"
-      tone="failed"
       foot={<Foot />}
     >
       <Problem>{problem}</Problem>
-      <div className="acc-gate-do">
-        <Btn onClick={() => void restore()} busy={busy}>
+      <GateActions>
+        <Btn primary onClick={() => void restore()} busy={busy}>
           Restore account
         </Btn>
-        <Btn
-          quiet
-          disabled={busy}
-          onClick={() => void signOut({ redirectUrl: "/" })}
-        >
+        <Btn disabled={busy} onClick={() => void signOut({ redirectUrl: "/" })}>
           Sign out
         </Btn>
-      </div>
-    </Hero>
+      </GateActions>
+    </Gate>
   );
 }
