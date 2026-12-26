@@ -20,10 +20,8 @@ git add src
 git commit -q -m "Reserve stock"
 patch repos/warehouse-changes.patch
 core attachProjectRepo {"projectId":"storefront","path":"$project"}
-core removeProject {"path":"$project"}
 project payments line-shop https://acme.invalid/payments.git
 core attachProjectRepo {"projectId":"storefront","path":"$project"}
-core removeProject {"path":"$project"}
 project handbook shop-site
 git checkout-index -a --prefix=../../team-handbook/
 core removeProject {"path":"$project"}
@@ -31,13 +29,13 @@ core attachProjectFolder {"projectId":"storefront","path":"$project/../../team-h
 settle 5
 org-catalog org-projects.json
 settle 5
-click "storefront"
+click 110,176
 settle 3
 click 92,204
 settle 5
 click "Not on this host"
 settle 1
-move 700,760
+move 1200,838
 settle 1
 snap project-roots-away-files
 prefer themeId aura-day
@@ -47,7 +45,7 @@ prefer themeId aura-noir
 settle 1
 key cmd-alt-3
 settle 6
-click "Not on this host"
+click 385,873
 settle 1
 snap project-roots-away-changes
 prefer themeId aura-day

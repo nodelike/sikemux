@@ -149,7 +149,12 @@ let stopping = false;
 
 function cleanupFiles() {
   for (const work of activeWorkDirs) {
-    rmSync(work, { recursive: true, force: true });
+    rmSync(work, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 100,
+    });
   }
   activeWorkDirs.clear();
   if (queueTurnPath) {
@@ -393,7 +398,12 @@ async function shootMac(side) {
       );
     } finally {
       activeWorkDirs.delete(work);
-      rmSync(work, { recursive: true, force: true });
+      rmSync(work, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 100,
+      });
     }
   }
 }
