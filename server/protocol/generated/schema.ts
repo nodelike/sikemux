@@ -1437,6 +1437,9 @@ export const schema = {
           format: "uri",
         },
         createdAt: { type: "string", format: "date-time" },
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        triggerId: { type: "string", minLength: 1, maxLength: 128 },
+        sealPubkeyId: { type: "string", minLength: 1, maxLength: 128 },
       },
       required: ["id", "url", "createdAt"],
       additionalProperties: false,
@@ -1453,7 +1456,26 @@ export const schema = {
       description:
         "A host asks for a webhook address that reaches it wherever it is.",
       type: "object",
-      properties: { token: { $ref: "#/$defs/HookToken" } },
+      properties: {
+        token: { $ref: "#/$defs/HookToken" },
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        triggerId: { type: "string", minLength: 1, maxLength: 128 },
+        sealPubkeyId: { type: "string", minLength: 1, maxLength: 128 },
+        sealPubkey: {
+          description:
+            "Scope public seal key (`<x25519_b64url>` or `<x25519_b64url>.<mlkem768_b64url>`) for edge sealed-box encryption at ingress.",
+          type: "string",
+          minLength: 32,
+          maxLength: 4096,
+          pattern: "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)?$",
+        },
+        requiredCapabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 32,
+        },
+        ttlSeconds: { type: "integer", minimum: 60, maximum: 2592000 },
+      },
       required: ["token"],
       additionalProperties: false,
     },
@@ -1467,6 +1489,13 @@ export const schema = {
       },
       required: ["type", "reconnectAfterMs"],
       additionalProperties: false,
+    },
+    HookCapability: {
+      description:
+        "An opaque capability tag required by a webhook or advertised by a host.",
+      type: "string",
+      minLength: 1,
+      maxLength: 128,
     },
     HookChallenge: {
       description:
@@ -1587,6 +1616,23 @@ export const schema = {
           maxLength: 1398104,
           pattern: "^[A-Za-z0-9+/]*={0,2}$",
         },
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        triggerId: { type: "string", minLength: 1, maxLength: 128 },
+        fencingEpoch: { type: "integer", minimum: 0 },
+        sealPubkeyId: { type: "string", minLength: 1, maxLength: 128 },
+        sealedPayload: {
+          description:
+            "Opaque edge-sealed webhook payload encrypted at cloud ingress under the scope's seal public key.",
+          type: "string",
+          minLength: 64,
+          maxLength: 2097152,
+          pattern: "^[A-Za-z0-9_-]+$",
+        },
+        requiredCapabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 32,
+        },
       },
       required: [
         "id",
@@ -1613,6 +1659,7 @@ export const schema = {
         type: { const: "done" },
         id: { $ref: "#/$defs/HookDeliveryId" },
         handled: { type: "boolean" },
+        fencingEpoch: { type: "integer", minimum: 0 },
       },
       required: ["type", "id", "handled"],
       additionalProperties: false,
@@ -1636,6 +1683,17 @@ export const schema = {
         role: { $ref: "#/$defs/HookRole" },
         key: { $ref: "#/$defs/DeviceKey" },
         signature: { type: "string", pattern: "^[0-9a-f]{128}$" },
+        scopeIds: {
+          type: "array",
+          items: { $ref: "#/$defs/HookScopeId" },
+          maxItems: 256,
+        },
+        capabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 128,
+        },
+        priority: { type: "integer", minimum: -1000, maximum: 1000 },
       },
       required: ["type", "role", "key", "signature"],
       additionalProperties: false,
@@ -1679,6 +1737,12 @@ export const schema = {
       description: "Only hosts connect for their webhooks.",
       type: "string",
       enum: ["host"],
+    },
+    HookScopeId: {
+      description:
+        "Scope that owns a webhook (`personal:*`, `org:*`, `space:*`, `project:*`).",
+      type: "string",
+      pattern: "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$",
     },
     HookServerMessage: {
       description: "What the server sends on a webhook connection.",

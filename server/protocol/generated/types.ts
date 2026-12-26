@@ -802,6 +802,9 @@ export interface Hook {
   /** The address senders post to, with the token at its end. */
   url: string;
   createdAt: string;
+  scopeId?: HookScopeId;
+  triggerId?: string;
+  sealPubkeyId?: string;
 }
 
 /** The request is held for the host, which hears of it now or when it next connects, until a day has passed. */
@@ -812,6 +815,13 @@ export interface HookAccepted {
 /** A host asks for a webhook address that reaches it wherever it is. */
 export interface HookAdd {
   token: HookToken;
+  scopeId?: HookScopeId;
+  triggerId?: string;
+  sealPubkeyId?: string;
+  /** Scope public seal key (`<x25519_b64url>` or `<x25519_b64url>.<mlkem768_b64url>`) for edge sealed-box encryption at ingress. */
+  sealPubkey?: string;
+  requiredCapabilities?: HookCapability[];
+  ttlSeconds?: number;
 }
 
 /** The server is restarting and closes with HookCloseCode restarting after it. Reconnect no sooner than reconnectAfterMs. */
@@ -819,6 +829,9 @@ export interface HookBye {
   type: "bye";
   reconnectAfterMs: number;
 }
+
+/** An opaque capability tag required by a webhook or advertised by a host. */
+export type HookCapability = string;
 
 /** The server's first message on a webhook connection: a one-time value the host's hello signs. */
 export interface HookChallenge {
@@ -870,6 +883,13 @@ export interface HookDelivery {
   query: string;
   /** The body's bytes in standard base64, at most 1 MiB of them. */
   body: string;
+  scopeId?: HookScopeId;
+  triggerId?: string;
+  fencingEpoch?: number;
+  sealPubkeyId?: string;
+  /** Opaque edge-sealed webhook payload encrypted at cloud ingress under the scope's seal public key. */
+  sealedPayload?: string;
+  requiredCapabilities?: HookCapability[];
 }
 
 /** One request a webhook received. Later requests to the same host have larger ids. */
@@ -880,6 +900,7 @@ export interface HookDone {
   type: "done";
   id: HookDeliveryId;
   handled: boolean;
+  fencingEpoch?: number;
 }
 
 /** A request header, its name in lowercase. */
@@ -894,6 +915,9 @@ export interface HookHello {
   role: HookRole;
   key: DeviceKey;
   signature: string;
+  scopeIds?: HookScopeId[];
+  capabilities?: HookCapability[];
+  priority?: number;
 }
 
 /** A webhook's id: 16 random bytes in lowercase hex. */
@@ -922,6 +946,9 @@ export interface HookReady {
 /** Only hosts connect for their webhooks. */
 export type HookRole = "host";
 export const hookRoleValues: readonly HookRole[] = ["host"];
+
+/** Scope that owns a webhook (`personal:*`, `org:*`, `space:*`, `project:*`). */
+export type HookScopeId = string;
 
 /** What the server sends on a webhook connection. */
 export type HookServerMessage =
@@ -3490,6 +3517,7 @@ export interface Definitions {
   HookAccepted: HookAccepted;
   HookAdd: HookAdd;
   HookBye: HookBye;
+  HookCapability: HookCapability;
   HookChallenge: HookChallenge;
   HookClientMessage: HookClientMessage;
   HookCloseCode: HookCloseCode;
@@ -3505,6 +3533,7 @@ export interface Definitions {
   HookPong: HookPong;
   HookReady: HookReady;
   HookRole: HookRole;
+  HookScopeId: HookScopeId;
   HookServerMessage: HookServerMessage;
   HookToken: HookToken;
   HostSignIn: HostSignIn;

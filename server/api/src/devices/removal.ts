@@ -21,6 +21,7 @@ export interface Removed {
   key: string;
   role: DeviceRole;
   clerkSessionId: string | null;
+  releasedHookScopes?: string[];
 }
 
 /**
@@ -57,7 +58,26 @@ export async function removeDevice(
           : null,
     })
     .execute();
+  let releasedHookScopes: string[] = [];
   if (row.role === "host") {
+    const released = await trx
+      .updateTable("hook_deliveries")
+      .set({
+        status: "queued",
+        lease_holder_host_key: null,
+        lease_until: null,
+      })
+      .where("lease_holder_host_key", "=", key)
+      .where("status", "=", "leased")
+      .returning("scope_id")
+      .execute();
+    releasedHookScopes = [
+      ...new Set(
+        released
+          .map((item) => item.scope_id)
+          .filter((scopeId): scopeId is string => scopeId !== null),
+      ),
+    ];
     await trx
       .updateTable("shares")
       .set({ ended_at: sql<Date>`now()`, ended_reason: "stopped" })
@@ -109,5 +129,6 @@ export async function removeDevice(
     key,
     role: row.role,
     clerkSessionId: row.clerk_session_id,
+    ...(releasedHookScopes.length > 0 ? { releasedHookScopes } : {}),
   };
 }

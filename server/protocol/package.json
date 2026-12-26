@@ -7,10 +7,12 @@
     ".": "./src/index.ts",
     "./avatar": "./src/avatar.ts",
     "./cloud-state-crypto": "./src/cloud-state-crypto.ts",
+    "./hook-seal": "./src/hook-seal.ts",
     "./stash": "./src/stash.ts",
     "./release.json": "./src/release.json",
     "./routes.json": "./routes.json",
     "./vectors/cloud-state.json": "./vectors/cloud-state.json",
+    "./vectors/hook-seal.json": "./vectors/hook-seal.json",
     "./vectors/join.json": "./vectors/join.json",
     "./vectors/peer.json": "./vectors/peer.json"
   },

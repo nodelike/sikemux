@@ -1,6 +1,9 @@
 export interface HookHost {
   readonly userId: string;
   readonly key: string;
+  readonly scopeIds: ReadonlySet<string>;
+  readonly capabilities: ReadonlySet<string>;
+  readonly priority: number;
   /** Look for requests to send. */
   wake(): void;
   /** Close if the host has no webhooks and nothing waiting. */
@@ -8,6 +11,16 @@ export interface HookHost {
   replaced(): void;
   removed(): void;
   bye(reconnectAfterMs: number): void;
+}
+
+export function satisfiesCapabilities(
+  host: Pick<HookHost, "capabilities">,
+  required: readonly string[],
+): boolean {
+  for (const cap of required) {
+    if (!host.capabilities.has(cap)) return false;
+  }
+  return true;
 }
 
 /** The connected hosts, one connection each, so a request that arrives reaches its host at once. */
@@ -28,8 +41,89 @@ export class HookHosts {
     if (this.byKey.get(host.key) === host) this.byKey.delete(host.key);
   }
 
+  isOnline(key: string): boolean {
+    return this.byKey.has(key);
+  }
+
+  isCapableOnline(
+    key: string,
+    scopeId: string,
+    required: readonly string[] = [],
+  ): boolean {
+    const host = this.byKey.get(key);
+    return (
+      host !== undefined &&
+      host.scopeIds.has(scopeId) &&
+      satisfiesCapabilities(host, required)
+    );
+  }
+
+  hasCapableHost(
+    scopeId: string,
+    required: readonly string[] = [],
+    excludeKey?: string,
+  ): boolean {
+    for (const host of this.byKey.values()) {
+      if (excludeKey !== undefined && host.key === excludeKey) continue;
+      if (host.scopeIds.has(scopeId) && satisfiesCapabilities(host, required))
+        return true;
+    }
+    return false;
+  }
+
+  capableHostsForScope(
+    scopeId: string,
+    required: readonly string[] = [],
+    preferredHostKey?: string | null,
+    excludeKey?: string,
+  ): HookHost[] {
+    const matched: HookHost[] = [];
+    for (const host of this.byKey.values()) {
+      if (excludeKey !== undefined && host.key === excludeKey) continue;
+      if (host.scopeIds.has(scopeId) && satisfiesCapabilities(host, required))
+        matched.push(host);
+    }
+    matched.sort((a, b) => {
+      if (preferredHostKey) {
+        if (a.key === preferredHostKey && b.key !== preferredHostKey) return -1;
+        if (b.key === preferredHostKey && a.key !== preferredHostKey) return 1;
+      }
+      if (a.priority !== b.priority) return b.priority - a.priority;
+      return a.key.localeCompare(b.key);
+    });
+    return matched;
+  }
+
   wake(key: string) {
     this.byKey.get(key)?.wake();
+  }
+
+  /**
+   * Wakes capable hosts in `scopeId`. When the preferred home host is online and capable,
+   * wakes it first so it gets first claim without unnecessary contention.
+   */
+  wakeScope(
+    scopeId: string,
+    preferredHostKey?: string | null,
+    required: readonly string[] = [],
+    excludeKey?: string,
+  ) {
+    if (
+      preferredHostKey &&
+      preferredHostKey !== excludeKey &&
+      this.isCapableOnline(preferredHostKey, scopeId, required)
+    ) {
+      this.byKey.get(preferredHostKey)?.wake();
+      return;
+    }
+    for (const host of this.capableHostsForScope(
+      scopeId,
+      required,
+      preferredHostKey,
+      excludeKey,
+    )) {
+      host.wake();
+    }
   }
 
   checkIdle(key: string) {

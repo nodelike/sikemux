@@ -1,0 +1,11 @@
+{
+  "hookId": "0123456789abcdef0123456789abcdef",
+  "scopeId": "org:acme",
+  "sealPubkeyId": "552afd05da7c3c0e",
+  "recipientX25519SecretHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+  "recipientPublicB64Url": "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw",
+  "ephemeralX25519SecretHex": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+  "nonceHex": "a1a2a3a4a5a6a7a8a9aaabac",
+  "plaintextUtf8": "{\"method\":\"post\",\"headers\":[{\"name\":\"x-github-event\",\"value\":\"pull_request\"}],\"query\":\"delivery=1\",\"body\":\"eyJhY3Rpb24iOiJsYWJlbGVkIiwic2VjcmV0IjoidG9wLXNlY3JldCJ9\"}",
+  "sealedV1": "AVhpr_RQVJcyy6rtXl35swptoxyw5XQrrVrUoado8aZ7oaKjpKWmp6ipqqusHiulspMgCRK-1hVQIqPseKEfXT_DbV9Je8bqXx4WC81eMDtqygcoRXzmSw85d5mBz8NbLV9BRE6Ls3yTlj-Cbr9_o2OiH0kPXUJ_Pws9yaOM1xCH6pA7dsJu5ptZah3ovF55WMCBqe1oy0H2oWcIcvMRdSAJ5RwPMfKBLk-Utj4AqbSNSHv41dds8F4vK7emED8jeW9r1Lchf-qgRs4ni7u_WxCfkug4IcVuzxAWO5FMfyZzkA"
+}

@@ -3,6 +3,7 @@
 
 pub mod auth_config;
 pub mod discovery;
+#[allow(clippy::large_enum_variant)]
 pub mod hooks;
 pub mod host;
 pub mod live;

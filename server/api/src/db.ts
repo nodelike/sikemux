@@ -316,21 +316,52 @@ export interface Tables {
   hooks: {
     id: string;
     user_id: string;
-    host_key: string;
+    host_key: string | null;
     token_sha256: Buffer;
     created_at: CreatedAt;
+    scope_id: string | null;
+    trigger_id: string | null;
+    seal_pubkey_id: string | null;
+    seal_pubkey: string | null;
+    required_capabilities: ColumnType<string[], string[] | undefined, string[]>;
+    ttl_seconds: ColumnType<number, number | undefined, number>;
   };
   hook_deliveries: {
     id: Generated<string>;
     hook_id: string;
-    host_key: string;
+    host_key: string | null;
     received_at: CreatedAt;
     method: HookMethod;
-    headers: ColumnType<HookHeader[], string, never>;
+    headers: ColumnType<HookHeader[], string, string>;
     query: string;
     body: Buffer;
     attempts: ColumnType<number, never, number>;
-    retry_at: ColumnType<Date | null, never, Date | null>;
+    retry_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    scope_id: string | null;
+    status: ColumnType<
+      "queued" | "leased" | "waiting_capability" | "acked" | "dead_letter",
+      | "queued"
+      | "leased"
+      | "waiting_capability"
+      | "acked"
+      | "dead_letter"
+      | undefined,
+      "queued" | "leased" | "waiting_capability" | "acked" | "dead_letter"
+    >;
+    lease_holder_host_key: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    lease_until: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    fencing_epoch: ColumnType<number, number | undefined, number>;
+    required_capabilities: ColumnType<string[], string[] | undefined, string[]>;
+    sealed_payload: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    expires_at: ColumnType<Date, Date | undefined, Date>;
   };
   vaults: {
     user_id: string;

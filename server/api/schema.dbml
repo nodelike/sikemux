@@ -255,19 +255,27 @@ Table stash_items {
 Table hooks {
   id text [pk, note: 'id ~ \'^[0-9a-f]{32}$\'']
   user_id text [not null]
-  host_key text [not null]
+  host_key text
   token_sha256 bytea [not null, note: 'length(token_sha256) = 32']
   created_at timestamptz [not null, default: `now()`]
+  scope_id text [note: '(scope_id IS NULL) OR (scope_id ~ \'^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$\')']
+  trigger_id text [note: '(trigger_id IS NULL) OR ((length(trigger_id) >= 1) AND (length(trigger_id) <= 128))']
+  seal_pubkey_id text [note: '(seal_pubkey_id IS NULL) OR ((length(seal_pubkey_id) >= 1) AND (length(seal_pubkey_id) <= 128))']
+  seal_pubkey text [note: '(seal_pubkey IS NULL) OR ((length(seal_pubkey) >= 32) AND (length(seal_pubkey) <= 4096))']
+  required_capabilities text[] [not null, default: `'{}'::text[]`]
+  ttl_seconds integer [not null, default: 604800, note: '(ttl_seconds >= 60) AND (ttl_seconds <= 2592000)']
 
   indexes {
     host_key [name: 'hooks_by_host']
+    scope_id [name: 'hooks_by_scope', note: 'where (scope_id IS NOT NULL)']
+    (user_id, scope_id) [name: 'hooks_by_user_scope', note: 'where (scope_id IS NOT NULL)']
   }
 }
 
 Table hook_deliveries {
   id bigint [pk, increment]
   hook_id text [not null]
-  host_key text [not null]
+  host_key text
   received_at timestamptz [not null, default: `now()`]
   method text [not null, note: 'method = ANY (ARRAY[\'post\', \'put\', \'patch\'])']
   headers jsonb [not null]
@@ -275,10 +283,21 @@ Table hook_deliveries {
   body bytea [not null, note: 'length(body) <= 1048576']
   attempts integer [not null, default: 0]
   retry_at timestamptz
+  scope_id text [note: '(scope_id IS NULL) OR (scope_id ~ \'^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$\')']
+  status text [not null, default: 'queued', note: 'status = ANY (ARRAY[\'queued\', \'leased\', \'waiting_capability\', \'acked\', \'dead_letter\'])']
+  lease_holder_host_key text
+  lease_until timestamptz
+  fencing_epoch integer [not null, default: 0, note: 'fencing_epoch >= 0']
+  required_capabilities text[] [not null, default: `'{}'::text[]`]
+  sealed_payload text [note: '(sealed_payload IS NULL) OR (length(sealed_payload) <= 2097152)']
+  expires_at timestamptz [not null, default: `(now() + '7 days'::interval)`]
 
   indexes {
     received_at [name: 'hook_deliveries_by_age']
+    expires_at [name: 'hook_deliveries_by_expires_at']
     (host_key, id) [name: 'hook_deliveries_by_host']
+    lease_until [name: 'hook_deliveries_lease_expiry', note: 'where (status = \'leased\')']
+    (scope_id, id) [name: 'hook_deliveries_queue_by_scope', note: 'where (status = ANY (ARRAY[\'queued\', \'leased\', \'waiting_capability\']))']
   }
 }
 
@@ -1278,7 +1297,7 @@ Ref: update_rollbacks.update_id > updates.id [delete: cascade]
 Ref: shares.user_id > users.id [delete: cascade]
 Ref: stash_items.prompt_id > stash_items.id [delete: cascade]
 Ref: stash_items.user_id > users.id [delete: cascade]
-Ref: hooks.host_key > devices.key [delete: cascade]
+Ref: hooks.host_key > devices.key [delete: set null]
 Ref: hooks.user_id > users.id [delete: cascade]
 Ref: hook_deliveries.hook_id > hooks.id [delete: cascade]
 Ref: vaults.user_id - users.id [delete: cascade]

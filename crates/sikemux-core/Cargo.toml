@@ -13,6 +13,7 @@ host-addresses-file = []
 sikemux-accounts = { path = "../sikemux-accounts" }
 sikemux-agents = { path = "../sikemux-agents" }
 sikemux-base = { path = "../sikemux-base" }
+sikemux-crypto = { path = "../sikemux-crypto" }
 sikemux-pages = { path = "../sikemux-pages" }
 sikemux-calls = { path = "../sikemux-calls" }
 sikemux-corekit = { path = "../sikemux-corekit" }

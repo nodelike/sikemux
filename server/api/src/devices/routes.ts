@@ -29,6 +29,7 @@ export function deviceRoutes(
     | "sessionRevoker"
     | "push"
     | "join"
+    | "hookHosts"
     | "extension"
   >,
 ) {
@@ -39,6 +40,7 @@ export function deviceRoutes(
     clerk,
     authProvider,
     sessionRevoker,
+    hookHosts,
     extension,
   } = services;
   const sessions = sessionRevoker ?? authProvider?.sessions ?? clerk;
@@ -89,7 +91,7 @@ export function deviceRoutes(
           const key = c.req.param("key");
           if (key === deviceKey)
             throw badRequest("A host leaves the account by signing out.");
-          const { device, reason, signOut } = await db
+          const { device, reason, signOut, releasedHookScopes } = await db
             .transaction()
             .execute(async (trx) => {
               const device = await ownedDevice(trx, userId, key, {
@@ -99,7 +101,7 @@ export function deviceRoutes(
                 sessionId !== undefined && device.clerk_session_id === sessionId
                   ? ("signed_out" as const)
                   : ("removed" as const);
-              await removeDevice(
+              const removed = await removeDevice(
                 trx,
                 {
                   userId,
@@ -119,8 +121,16 @@ export function deviceRoutes(
                       sessionId ?? null,
                     )
                   : null;
-              return { device, reason, signOut };
+              return {
+                device,
+                reason,
+                signOut,
+                releasedHookScopes: removed?.releasedHookScopes ?? [],
+              };
             });
+          for (const scopeId of releasedHookScopes) {
+            hookHosts.wakeScope(scopeId);
+          }
           c.get("log").info(
             { key, role: device.role, reason },
             "removed a device",
