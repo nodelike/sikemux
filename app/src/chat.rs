@@ -609,21 +609,14 @@ impl Chat {
         let rows = transcript.rows();
         let from = rows::live_from(rows, self.running())?;
         let live = rows.get(from..).unwrap_or_default();
-        let mut parts = (live.iter().rev()).flat_map(|row| row.message.parts.iter().rev());
+        let parts = (live.iter().rev()).flat_map(|row| row.message.parts.iter().rev());
         let writes = matches!(parts.clone().next(), Some(ChatPart::Text { .. }));
-        let mut work = parts.by_ref().filter(|part| rows::tucked_while_live(part));
-        let latest = work.next()?;
-        let peek = (!writes)
-            .then(|| {
-                [latest]
-                    .into_iter()
-                    .chain(work)
-                    .find_map(|part| match part {
-                        ChatPart::Thought { text, .. } => rows::thought_preview(text),
-                        _ => None,
-                    })
-            })
-            .flatten();
+        parts.clone().find(|part| rows::tucked_while_live(part))?;
+        let thoughts = parts.enumerate().filter_map(|(at, part)| match part {
+            ChatPart::Thought { text, .. } => Some((text.as_str(), at > 0)),
+            _ => None,
+        });
+        let peek = (!writes).then(|| rows::thought_preview(thoughts)).flatten();
         let first = live.first()?;
         Some(working::Live {
             from: first.message.id.clone(),

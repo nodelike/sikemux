@@ -183,6 +183,8 @@ pub const FOLD: SpringPair = SpringPair {
 /// A line's words giving way to new ones, as what the agent is doing changes or a running
 /// clock settles on how long it took.
 pub const TEXT_SWAP: Ease = Ease::new(140, Curve::OUT);
+/// An agent's next thought rising in over its last, at the phones' pace.
+pub const THOUGHT_RISE: Ease = Ease::new(220, Curve::Bezier(0.4, 0., 0.2, 1.));
 
 /// A small control coming up over what it floats on, and going again, as the way back to a
 /// chat's latest message.
