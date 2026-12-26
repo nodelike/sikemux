@@ -2,9 +2,9 @@
 //! Space/Boundary Org vs Project Org Link helpers, and phone-compatible wire delegates
 //! backed by `org_catalog` + `OrgProjectLink` (legacy share auto-connect/reconcile retired).
 
+use std::collections::HashMap;
 #[cfg(test)]
 use std::collections::HashSet;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
