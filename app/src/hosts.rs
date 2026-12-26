@@ -1152,8 +1152,11 @@ impl Workbench {
     pub(crate) fn choose_host_only(&mut self, choice: HostChoice, cx: &mut Context<Self>) -> bool {
         let same_host = self.chosen_host() == choice;
         let same_scope = self.scope == WindowScope::All;
+        let core_matches = self.this_view().map(crate::fronts::chosen_in).as_ref() == Some(&choice);
         if same_host && same_scope {
-            self.push_host(&choice, cx);
+            if !core_matches {
+                self.push_host(&choice, cx);
+            }
             return false;
         }
         self.set_scope(WindowScope::All, cx);
@@ -1162,7 +1165,9 @@ impl Workbench {
             ..LocalFront::default()
         };
         self.optimistic_front = None;
-        self.push_host(&choice, cx);
+        if !same_host || !core_matches {
+            self.push_host(&choice, cx);
+        }
         true
     }
 }

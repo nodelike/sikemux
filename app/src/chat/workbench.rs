@@ -286,7 +286,12 @@ impl Workbench {
     pub(crate) fn rest_chats(&mut self, cx: &App) {
         self.chats.resting = None;
         let shown = self.ids_on_stage();
-        let warm = self.chats.warm_set();
+        let warm: std::collections::HashSet<String> = self
+            .chats
+            .warm_set()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         let call_agent = self
             .live_call
             .read(cx)

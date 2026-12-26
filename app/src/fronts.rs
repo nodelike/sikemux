@@ -327,12 +327,6 @@ impl Workbench {
 
     /// Asks the core to follow this window onto `choice`.
     pub(crate) fn push_host(&mut self, choice: &HostChoice, cx: &mut Context<Self>) {
-        let pending_host = self.store.read(cx).pushes.iter().any(|(_, pushed, asked)| {
-            matches!(pushed, Pushed::Host(_)) && asked.elapsed() < PUSH_ARRIVES
-        });
-        if !pending_host && self.this_view().map(chosen_in).as_ref() == Some(choice) {
-            return;
-        }
         self.note_pushes(vec![Pushed::Host(choice.clone())], cx);
         Target::here(&self.asks).call_typed::<call::ChooseHost>(HostParams {
             host: choice.key().to_string(),
