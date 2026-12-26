@@ -42,6 +42,8 @@ extension ProjectInfo {
         return identity.flatMap { $0.isEmpty ? nil : "id:\($0)" }
     }
 
+    var hasAgents: Bool { chief != nil || chiefHome != nil || (agents ?? 0) > 0 }
+
     var access: ProjectAccess {
         guard let link = orgProject else { return .open }
         switch link.orgSyncState {

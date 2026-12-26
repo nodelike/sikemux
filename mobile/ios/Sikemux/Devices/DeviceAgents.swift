@@ -202,9 +202,7 @@ struct DeviceAgents: View {
                 own, id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt, startedAt: \.spawnedAt)
             return ([Team(id: scope.id, project: scope, items: sortedLed + sortedOwn)], false)
         }
-        let shown = view.workspace.shownProjects.filter {
-            $0.chief != nil || $0.chiefHome != nil || ($0.agents ?? 0) > 0
-        }
+        let shown = view.workspace.shownProjects.filter(\.hasAgents)
         let lead = leadsOf(open)
         let ids = Set(open.map(\.id))
         let itemById = Dictionary(open.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })

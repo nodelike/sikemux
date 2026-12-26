@@ -511,10 +511,7 @@ struct UnifiedHome: View {
             guard let view = host.view else { continue }
             let openProjects = openProjectsByHost[host.core] ?? []
             for (projectIndex, project) in view.workspace.shownProjects.enumerated() {
-                let shown =
-                    project.chief != nil || project.chiefHome != nil || (project.agents ?? 0) > 0
-                    || openProjects.contains(project.id)
-                guard shown else { continue }
+                guard project.hasAgents || openProjects.contains(project.id) else { continue }
 
                 let copy = Copy(host: host, hostIndex: hostIndex, project: project, projectIndex: projectIndex)
                 let projectRank = rank(project)
