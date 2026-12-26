@@ -128,8 +128,8 @@ pub(super) fn repos_group(
 
     if project.repos.is_empty() && match_row(query, "repositories git attach") {
         rows.push(setting_row(
-            t!("No repositories"),
-            Some(t!("Chats, tasks and files work without one.").into()),
+            t!("No code attached"),
+            Some(t!("Chats, tasks and files work without it.").into()),
             true,
             narrow,
             div().into_any_element(),
@@ -182,7 +182,7 @@ pub(super) fn repos_group(
         ));
     }
 
-    // Only this computer's folders can be picked with its own dialog.
+    // Only this host's folders can be picked with its own dialog.
     let attach = (bench.place() == Place::This && access == Access::Open).then(|| {
         let (this, id) = (this.clone(), project.id.clone());
         Button::new("home-set-repos-attach", t!("Attach…"), Variant::Ghost)
@@ -259,7 +259,7 @@ fn folded_row(
         .into_any_element();
     setting_row(
         t!("{count} repositories", count = project.repos.len()),
-        Some(t!("None on this computer. The rest still works.").into()),
+        Some(t!("None on this host. The rest still works.").into()),
         true,
         narrow,
         controls,
@@ -267,7 +267,7 @@ fn folded_row(
     )
 }
 
-/// A repository the organization lists that this computer has no copy of.
+/// A repository the organization lists that this host has no copy of.
 fn remote_row(
     bench: &Workbench,
     project: &ProjectInfo,
@@ -322,7 +322,7 @@ fn remote_row(
     let hint = match found {
         _ if bench.repo_arriving(&project.id, &repo.id) => t!("Cloning…").into(),
         Some(path) => t!("Found at {path}", path = short_path(path)).into(),
-        None => t!("Not on this computer").into(),
+        None => t!("Not on this host").into(),
     };
     div()
         .child(setting_row(

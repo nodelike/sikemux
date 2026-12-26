@@ -748,7 +748,10 @@ impl Workbench {
             let has_elsewhere = self
                 .folded_of(&place, &project)
                 .is_some_and(|folded| !self.agents_of_folded(&folded).is_empty());
-            if !has_elsewhere && self.tabs(&Strip::Project(project.clone())).is_empty() {
+            if !has_elsewhere
+                && self.runs_there(&place, &project)
+                && self.tabs(&Strip::Project(project.clone())).is_empty()
+            {
                 self.target().start_chat(launcher, project, None, None);
             }
         }

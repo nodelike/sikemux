@@ -1,7 +1,6 @@
 //! Projects an organization shares: how one is marked, what its person may do in it, and
-//! bringing the repositories it lists onto this computer.
+//! bringing the repositories it lists onto this host.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -24,9 +23,7 @@ use sikemux_view::workspace::{AttachedRepo, ProjectInfo};
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
-use crate::theme::{
-    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, TEXT_2XS_H, TEXT_SM, TEXT_XS,
-};
+use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, TEXT_2XS_H, TEXT_SM, TEXT_XS};
 use crate::toast;
 use crate::ui::{self, dialog, Button, Clicks as _, Variant};
 use crate::workbench::Workbench;
@@ -305,16 +302,6 @@ impl Workbench {
         );
     }
 
-    /// Asks which of the project's repositories to bring here; all of them to begin with.
-    pub(crate) fn choose_code(&mut self, project: &ProjectInfo, cx: &mut Context<Self>) {
-        self.overlays.getting_code = Some(GettingCode {
-            place: self.place(),
-            project: project.id.clone(),
-            picked: elsewhere(project).map(|repo| repo.id.clone()).collect(),
-        });
-        cx.notify();
-    }
-
     /// Asks whether the project is the one its organization already has, or another.
     pub(crate) fn ask_connect(&mut self, place: Place, project: &str, cx: &mut Context<Self>) {
         self.overlays.connecting_project = Some(Connecting {
@@ -365,33 +352,6 @@ impl Workbench {
             cx,
         );
     }
-
-    fn close_code(&mut self, cx: &mut Context<Self>) {
-        self.overlays.getting_code = None;
-        cx.notify();
-    }
-
-    fn get_picked(&mut self, cx: &mut Context<Self>) {
-        let Some(getting) = self.overlays.getting_code.take() else {
-            return;
-        };
-        cx.notify();
-        let Some(project) = (self.project_on(&getting.place, &getting.project)).cloned() else {
-            return;
-        };
-        let picked = elsewhere(&project)
-            .filter(|repo| getting.picked.contains(&repo.id))
-            .cloned()
-            .collect();
-        self.get_repos(&project, picked, cx);
-    }
-}
-
-/// The repositories ticked to bring here, while the sheet asking is open.
-pub struct GettingCode {
-    place: Place,
-    project: String,
-    picked: BTreeSet<String>,
 }
 
 /// A project whose organization has one like it, while the sheet asks if they are the same.
@@ -472,84 +432,9 @@ pub fn connect_view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<An
     Some(dialog::marked_sheet(Icon::Link, title, body, foot, connect, close, cx).into_any_element())
 }
 
-fn short(path: &str) -> String {
+pub(crate) fn short(path: &str) -> String {
     let home = ui::path::this_home();
     ui::path::tilde(path, home.as_deref())
-}
-
-pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
-    let getting = bench.overlays.getting_code.as_ref()?;
-    let project = bench.project_on(&getting.place, &getting.project)?;
-    let this = cx.entity();
-    let rows: Vec<_> = (project.repos.iter())
-        .map(|repo| {
-            let on = getting.picked.contains(&repo.id);
-            let aside = match (&repo.path, &repo.suggested_local_path) {
-                (Some(_), _) => Some(t!("Here already").into()),
-                (None, Some(path)) => Some(t!("Links {path}", path = short(path)).into()),
-                (None, None) => None,
-            };
-            let (this, id) = (this.clone(), repo.id.clone());
-            check_row(
-                format!("get-code-{}", repo.id),
-                repo.name.clone(),
-                aside,
-                on || repo.path.is_some(),
-                repo.path.is_some(),
-                move |cx| {
-                    let id = id.clone();
-                    this.update(cx, |bench, cx| {
-                        if let Some(getting) = bench.overlays.getting_code.as_mut() {
-                            if !getting.picked.remove(&id) {
-                                getting.picked.insert(id);
-                            }
-                        }
-                        cx.notify();
-                    })
-                },
-                cx,
-            )
-        })
-        .collect();
-    let note = t!("Keep working while they arrive.");
-    let body = dialog::marked_body()
-        .pt(SPACE_2)
-        .gap(SPACE_3)
-        .child(check_list("get-code-list", rows, cx))
-        .child(dialog::fine_print(note, cx))
-        .into_any_element();
-    let close: dialog::Answer = {
-        let this = this.clone();
-        Rc::new(move |_: &mut Window, cx| this.update(cx, |bench, cx| bench.close_code(cx)))
-    };
-    let get: dialog::Answer =
-        Rc::new(move |_, cx| this.update(cx, |bench, cx| bench.get_picked(cx)));
-    let count = getting.picked.len();
-    let label = match count {
-        1 => t!("Get 1 repository").to_owned(),
-        count => t!("Get {count} repositories", count = count),
-    };
-    let t = Tokens::get(cx);
-    let foot = dialog::hinted_foot(dialog::escape(t!("cancel"), cx), cx)
-        .child(dialog::button(
-            "get-code-cancel",
-            t!("Cancel").into(),
-            None,
-            close.clone(),
-            cx,
-        ))
-        .child(
-            dialog::button(
-                "get-code-yes",
-                label.into(),
-                Some(t.accent),
-                get.clone(),
-                cx,
-            )
-            .disabled(count == 0),
-        );
-    let title = t!("Get the code for {name}", name = project.name).into();
-    Some(dialog::marked_sheet(Icon::Download, title, body, foot, get, close, cx).into_any_element())
 }
 
 /// A list of things to tick, scrolling once it is long.

@@ -1,0 +1,15 @@
+# The team's projects in the smallest window.
+stage 860 540
+window 860 540
+prefer themeId aura-noir
+prefer starAsked true
+prefer onboardingComplete false
+team acme https://acme.invalid/storefront.git
+org-catalog org-projects.json
+settle 6
+snap onboarding-team-narrow
+prefer themeId aura-day
+settle 1
+snap onboarding-team-narrow-light
+prefer themeId aura-noir
+settle 1

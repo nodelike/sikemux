@@ -102,7 +102,7 @@ overlays! {
     merging_projects: crate::merge_projects::Merging => MergingProjects, Dialog, true, crate::merge_projects::view;
     making_project: crate::new_project::Making => MakingProject, Dialog, true, crate::new_project::view;
     connecting_project: crate::org_projects::Connecting => ConnectingProject, Dialog, true, crate::org_projects::connect_view;
-    getting_code: crate::org_projects::GettingCode => GettingCode, Dialog, true, crate::org_projects::view;
+    getting_code: crate::get_code::GettingCode => GettingCode, Dialog, true, crate::get_code::view;
     renaming_folder: crate::rename_folder::Renaming => RenamingFolder, Dialog, true, crate::rename_folder::view;
     /// The bug report the person is writing, and then the issue it was filed as.
     reporting_bug: crate::screens::bug_report::Reporting => ReportingBug, Dialog, true, crate::screens::bug_report::view;

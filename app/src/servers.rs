@@ -111,7 +111,7 @@ pub fn signed_in(server: &ServerAccountView) -> bool {
         )
 }
 
-/// What the org `id` is called, when this computer is signed in to it.
+/// What the org `id` is called, when this host is signed in to it.
 pub(crate) fn org_name<'a>(bench: &'a Workbench, id: &str) -> Option<&'a str> {
     let account = bench.this_view().and_then(|view| view.account.as_deref());
     let elsewhere = (bench.servers.listed.iter()).flat_map(|server| &server.orgs);
@@ -631,6 +631,7 @@ impl Workbench {
         if server.primary || others.is_empty() {
             crate::pairing::offer_account_phones(self, cx);
         }
+        crate::screens::welcome::signed_in(self, cx);
         self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
         cx.notify();
     }
@@ -763,7 +764,10 @@ impl Workbench {
                 .detach();
             }
         }
-        self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
+        self.redraw(
+            PartSet::SIDE | PartSet::STAGE | PartSet::SHELL | PartSet::OVER,
+            cx,
+        );
         cx.notify();
     }
 }

@@ -56,6 +56,7 @@ pub(crate) fn terminals_page(bench: &Workbench, cx: &mut Context<Workbench>) -> 
     let only_chats = only_shells && shells.is_empty();
     let empty = (only_chats && in_chats.is_empty()).then(|| nothing(bench, &strips, cx));
     let connects = !bench.reads.ssh_hosts.is_empty() || !bench.reads.tailscale.peers.is_empty();
+    let terminals = starts_here(bench);
     page_body()
         .child(page_header(t!("Terminals"), bench, cx))
         .child(
@@ -63,7 +64,7 @@ pub(crate) fn terminals_page(bench: &Workbench, cx: &mut Context<Workbench>) -> 
                 .flex_none()
                 .pt(SPACE_1)
                 .px(SPACE_2H)
-                .child(
+                .children(terminals.then(|| {
                     new_row(
                         "new-terminal",
                         Icon::Plus,
@@ -72,8 +73,8 @@ pub(crate) fn terminals_page(bench: &Workbench, cx: &mut Context<Workbench>) -> 
                         cx,
                     )
                     .children(elsewhere_chip("new-terminal-copy", bench, cx))
-                    .on_click(cx.listener(|bench, _, _, cx| bench.new_terminal(cx))),
-                )
+                    .on_click(cx.listener(|bench, _, _, cx| bench.new_terminal(cx)))
+                }))
                 .when(connects, |tools| {
                     tools.child(
                         new_row(
@@ -130,6 +131,12 @@ fn opens_in_project(bench: &Workbench) -> bool {
     bench.chat_for_new_terminal().is_none()
 }
 
+/// Whether a new terminal can open in the project in front, whose work may be kept elsewhere.
+fn starts_here(bench: &Workbench) -> bool {
+    !opens_in_project(bench)
+        || (bench.project()).is_none_or(|project| bench.runs_there(&bench.place(), &project.id))
+}
+
 fn nothing(bench: &Workbench, strips: &[Strip], cx: &App) -> AnyElement {
     if strips.is_empty() {
         return rail_empty(
@@ -153,7 +160,8 @@ fn nothing(bench: &Workbench, strips: &[Strip], cx: &App) -> AnyElement {
     rail_empty(
         Icon::Terminal,
         title,
-        opens_in_project(bench).then_some((actions::NewTerminal::ID, t!("to start one"))),
+        (opens_in_project(bench) && starts_here(bench))
+            .then_some((actions::NewTerminal::ID, t!("to start one"))),
         cx,
     )
     .into_any_element()

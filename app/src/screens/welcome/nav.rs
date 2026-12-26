@@ -16,6 +16,8 @@ use tokio::sync::oneshot;
 
 use super::layout::{APPEAR_MILLIS, RESOLVE_MILLIS, TILES_ACROSS};
 use super::poster::can_continue_projects;
+use super::start::{LOCAL, TEAM};
+use super::team::{self, chosen_project, needs_agent, settled, team_projects};
 use super::{redraw, welcome_in, welcome_of, Beat, Candidate, Shortcut, Stage, Stop, Welcome};
 use crate::agents::setup::{self, Found};
 use crate::core::Target;
@@ -107,7 +109,7 @@ pub fn take_keys(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Wo
         return;
     }
     let busy = bench.agent_setup.busy();
-    let shown = bench.agent_setup.shown();
+    let elsewhere = bench.agent_setup.shown() || bench.overlays.adding_server.is_some();
     let tile = welcome_in(bench).and_then(|welcome| pill_row(bench, welcome));
     let Some(welcome) = welcome_of(bench) else {
         return;
@@ -159,8 +161,16 @@ pub fn take_keys(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Wo
         welcome.at = tile.map(Stop::Row);
         welcome.root.focus(window, cx);
     }
-    if !shown && !welcome.root.contains_focused(window, cx) {
+    if !elsewhere && !welcome.root.contains_focused(window, cx) {
         welcome.root.focus(window, cx);
+    }
+    if team::is_next(bench) {
+        if let Some(welcome) = welcome_of(bench) {
+            welcome.signed_in = false;
+            welcome.team = true;
+        }
+        team::read(bench, cx);
+        show_stage(bench, Stage::Team, window, cx);
     }
     take_shortcut(bench, window, cx);
 }
@@ -169,7 +179,8 @@ fn take_shortcut(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Wo
     let Some(welcome) = welcome_in(bench) else {
         return;
     };
-    if welcome.shortcut != Shortcut::Undecided {
+    let choosing = welcome.team || matches!(welcome.stage, Stage::Start | Stage::Team);
+    if choosing || welcome.shortcut != Shortcut::Undecided {
         return;
     }
     let touched = welcome.at.is_some() || welcome.stage != Stage::Agents;
@@ -285,17 +296,28 @@ fn start_agent(bench: &Workbench) -> Option<&Found> {
 }
 
 fn stops(bench: &Workbench, welcome: &Welcome) -> Vec<Stop> {
+    let back = (welcome.stage != welcome.first).then_some(Stop::Back);
     match welcome.stage {
+        Stage::Start => vec![Stop::Row(TEAM), Stop::Row(LOCAL), Stop::Share],
+        Stage::Team => (0..team_projects(bench).len())
+            .map(Stop::Row)
+            .chain(team_recheck_offered(bench, welcome).then_some(Stop::Recheck))
+            .chain((!team_projects(bench).is_empty()).then_some(Stop::Local))
+            .chain(back)
+            .chain([Stop::Share])
+            .collect(),
         Stage::Agents => (0..listed_agents(bench).len())
             .map(Stop::Row)
             .chain(recheck_offered(bench).then_some(Stop::Recheck))
             .chain(anyway_offered(bench).then_some(Stop::Anyway))
+            .chain(back)
             .chain([Stop::Share])
             .collect(),
         Stage::Projects => [Stop::Field, Stop::Browse]
             .into_iter()
             .chain(visible_rows(welcome).into_iter().map(Stop::Row))
-            .chain([Stop::Back, Stop::Share])
+            .chain(back)
+            .chain([Stop::Share])
             .collect(),
     }
 }
@@ -396,6 +418,7 @@ fn show_stage(
     welcome.scroll = ScrollHandle::new();
     let first = match stage {
         Stage::Agents => None,
+        Stage::Start | Stage::Team => Some(Stop::Row(0)),
         Stage::Projects => Some(
             visible_rows(welcome)
                 .first()
@@ -413,8 +436,36 @@ fn show_stage(
 }
 
 fn back(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
-    if welcome_in(bench).is_some_and(|welcome| welcome.stage == Stage::Projects) {
-        show_stage(bench, Stage::Agents, window, cx);
+    let Some(welcome) = welcome_of(bench) else {
+        return;
+    };
+    let before = match welcome.stage {
+        stage if stage == welcome.first => return,
+        Stage::Projects => Stage::Agents,
+        Stage::Agents if welcome.team => Stage::Team,
+        Stage::Start | Stage::Team | Stage::Agents => Stage::Start,
+    };
+    welcome.team = before == Stage::Team;
+    show_stage(bench, before, window, cx);
+}
+
+pub(super) fn team_recheck_offered(bench: &Workbench, welcome: &Welcome) -> bool {
+    !welcome.joining && team_projects(bench).is_empty()
+}
+
+/// Turns to bringing folders from this host.
+fn start_locally(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
+    if let Some(welcome) = welcome_of(bench) {
+        welcome.team = false;
+    }
+    show_stage(bench, Stage::Agents, window, cx);
+}
+
+/// Past the agents: the folders to bring, or the team project already chosen.
+fn after_agents(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
+    match welcome_in(bench).is_some_and(|welcome| welcome.team) {
+        true => team::finish(bench, cx),
+        false => show_stage(bench, Stage::Projects, window, cx),
     }
 }
 
@@ -445,6 +496,21 @@ pub(super) fn primary(bench: &mut Workbench, window: &mut Window, cx: &mut Conte
         return;
     };
     match welcome.stage {
+        Stage::Start => {}
+        Stage::Team if !settled(bench, welcome) => {}
+        Stage::Team => {
+            let Some(project) = chosen_project(bench, welcome) else {
+                return start_locally(bench, window, cx);
+            };
+            let agent_first = needs_agent(bench, welcome);
+            if let Some(welcome) = welcome_of(bench) {
+                welcome.joined = Some(project);
+            }
+            match agent_first {
+                true => show_stage(bench, Stage::Agents, window, cx),
+                false => team::finish(bench, cx),
+            }
+        }
         Stage::Agents if usable_agents(bench) > 0 => {
             let chosen = keyed_tile(bench, welcome)
                 .map(|(_, agent)| agent.kind.clone())
@@ -452,7 +518,7 @@ pub(super) fn primary(bench: &mut Workbench, window: &mut Window, cx: &mut Conte
             if let Some(welcome) = welcome_of(bench) {
                 welcome.chosen = chosen;
             }
-            show_stage(bench, Stage::Projects, window, cx)
+            after_agents(bench, window, cx)
         }
         Stage::Agents => {}
         Stage::Projects if can_continue_projects(welcome) => finish(bench, window, cx),
@@ -474,7 +540,15 @@ pub(super) fn activate(
         return;
     };
     match (welcome.stage, welcome.at) {
-        (_, Some(Stop::Anyway)) => show_stage(bench, Stage::Projects, window, cx),
+        (Stage::Start, Some(Stop::Row(LOCAL))) | (_, Some(Stop::Local)) => {
+            start_locally(bench, window, cx)
+        }
+        (Stage::Start, None | Some(Stop::Row(_))) => bench.add_server(window, cx),
+        (Stage::Team, Some(Stop::Recheck)) => {
+            team::read(bench, cx);
+            redraw(bench, cx);
+        }
+        (_, Some(Stop::Anyway)) => after_agents(bench, window, cx),
         (_, Some(Stop::Recheck)) => setup::recheck(bench, cx),
         (_, Some(Stop::Browse)) => browse(window, cx),
         (_, Some(Stop::Back)) => back(bench, window, cx),

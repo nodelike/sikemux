@@ -1095,13 +1095,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.launcher() {
-            Some(launcher) => {
-                let launcher = self.new_chat_launcher(launcher);
-                Target::new(&self.asks, place).open_new_chat(launcher, project.to_owned(), None)
-            }
-            None => self.toggle_agent_palette(window, cx),
-        }
+        self.start_usual_chat(place, project, window, cx)
     }
 
     /// Takes up a saved chat again, in the project it ran in, and brings its tab forward.

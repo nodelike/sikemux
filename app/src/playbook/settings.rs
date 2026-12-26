@@ -41,21 +41,26 @@ pub(super) fn filter_count(
         "name rename project".to_owned(),
         format!("folder path {folder}"),
         "space".to_owned(),
-        "repositories git attach detach main".to_owned(),
+        "code repositories git attach detach main".to_owned(),
         "browser profile".to_owned(),
         "language servers lsp trust".to_owned(),
         "new chats start in a worktree".to_owned(),
         "who lands agents you".to_owned(),
         "landed means committed pushed merged".to_owned(),
-        "branch git".to_owned(),
         "when a turn ends".to_owned(),
         format!("check command {check_text}"),
-        "new checkouts setup verify fresh checkout sikemux.json".to_owned(),
-        "ports heavy commands one at a time".to_owned(),
         "same for every project notifications limits quiet hours outbound host-wide".to_owned(),
         "trust graduate decide without asking".to_owned(),
         "remove from sikemux".to_owned(),
     ];
+    let code_rows = [
+        "branch git",
+        "new checkouts setup verify fresh checkout sikemux.json",
+        "ports heavy commands one at a time",
+    ];
+    if !without_code(bench, folder) {
+        hits += code_rows.iter().filter(|hay| hay.contains(query)).count();
+    }
     for hay in &static_rows {
         if hay.contains(query) {
             hits += 1;
@@ -81,8 +86,13 @@ pub(super) fn filter_count(
             }
         }
     }
-    let _ = bench;
     hits
+}
+
+/// Whether the project in `folder` has no repository at all, so nothing here should talk of one.
+fn without_code(bench: &Workbench, folder: &str) -> bool {
+    (bench.project_at(folder))
+        .is_some_and(|project| project.repos.is_empty() && project.cloning.is_none())
 }
 
 pub(super) fn page(
@@ -98,6 +108,7 @@ pub(super) fn page(
     let wide = settings.wide_gutter();
     let narrow_rows = !settings.wide_rows();
     let mut groups: Vec<AnyElement> = Vec::new();
+    let without_code = without_code(bench, folder);
 
     if let Some(general_rows) = general_group(bench, settings, folder, query, narrow_rows, this, cx)
     {
@@ -115,9 +126,17 @@ pub(super) fn page(
 
     if let Some(group) = repos::repos_group(bench, settings, folder, query, narrow_rows, this, cx) {
         groups.push(gutter_group(
-            t!("Repositories"),
+            if without_code {
+                t!("Code")
+            } else {
+                t!("Repositories")
+            },
             group.count,
-            t!("The code this project works on, if any."),
+            if without_code {
+                t!("Optional. Everything else works without it.")
+            } else {
+                t!("The code this project works on, if any.")
+            },
             group.action,
             group.rows,
             wide,
@@ -150,9 +169,17 @@ pub(super) fn page(
         cx,
     ) {
         groups.push(gutter_group(
-            t!("Work & landing"),
+            if without_code {
+                t!("Finished work")
+            } else {
+                t!("Work & landing")
+            },
             None,
-            t!("Where agents work, and when their work counts."),
+            if without_code {
+                t!("When an agent's work counts as done.")
+            } else {
+                t!("Where agents work, and when their work counts.")
+            },
             None,
             work_rows,
             wide,
@@ -161,9 +188,10 @@ pub(super) fn page(
         ));
     }
 
-    if let Some((setup_action, setup_rows)) =
-        checkouts_setup_group(settings, folder, query, narrow_rows, this, cx)
-    {
+    let setup = (!without_code)
+        .then(|| checkouts_setup_group(settings, folder, query, narrow_rows, this, cx))
+        .flatten();
+    if let Some((setup_action, setup_rows)) = setup {
         groups.push(gutter_group(
             t!("Checkouts & setup"),
             None,
@@ -177,7 +205,7 @@ pub(super) fn page(
     }
 
     if let Some((auto_count, auto_action, auto_rows)) =
-        automation_group(playbook, folder, query, narrow_rows, this, cx)
+        automation_group(playbook, folder, without_code, query, narrow_rows, this, cx)
     {
         groups.push(gutter_group(
             t!("Automation"),

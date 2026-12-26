@@ -54,7 +54,7 @@ impl Workbench {
         also_in(self.projects_at(place), project, path)
     }
 
-    /// Asks which folders on this computer to attach to its project `id`.
+    /// Asks which folders on this host to attach to its project `id`.
     pub(crate) fn choose_repos(&mut self, id: &str, cx: &mut Context<Self>) {
         let project = id.to_owned();
         let picked = cx.prompt_for_paths(PathPromptOptions {

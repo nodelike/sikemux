@@ -599,13 +599,16 @@ impl Workbench {
     }
 
     /// A new chat with the same agent and account, in the same project.
-    fn start_over(&mut self, agent: &str) {
+    fn start_over(&mut self, agent: &str, cx: &mut Context<Self>) {
         let Some(saved) = self
             .shown()
             .and_then(|view| view.workspace.agents.iter().find(|saved| saved.id == agent))
         else {
             return;
         };
+        if !self.runs_there(&self.place(), &saved.project) {
+            return self.say_kept(&self.place(), &saved.project, cx);
+        }
         let launcher = self.launchers().iter().find(|launcher| {
             launcher.provider == saved.provider
                 && saved
@@ -680,7 +683,9 @@ pub(super) fn trouble(
     let head = chat.state.as_ref()?;
     let t = Tokens::get(cx).clone();
     let this = cx.weak_entity();
-    let act = |label: &'static str, id: &'static str, run: fn(&mut Workbench, &str)| {
+    let act = |label: &'static str,
+               id: &'static str,
+               run: fn(&mut Workbench, &str, &mut Context<Workbench>)| {
         action(&this, &agent.id, label, id, run).into_any_element()
     };
     let key = SharedString::from(format!("turn-failed:{}", agent.id));
@@ -703,12 +708,14 @@ pub(super) fn trouble(
     if dropped && !chat.is_new(cx) {
         let ended = head.ended.as_ref();
         let signed_out = ended.is_some_and(|ended| ended.failure == Some(FailureKind::SignIn));
-        let reconnect = act(t!("Reconnect"), "chat-reconnect", |bench, agent| {
+        let reconnect = act(t!("Reconnect"), "chat-reconnect", |bench, agent, _| {
             bench.reconnect(agent)
         });
-        let start_over = act(t!("Start new chat"), "chat-start-over", |bench, agent| {
-            bench.start_over(agent)
-        });
+        let start_over = act(
+            t!("Start new chat"),
+            "chat-start-over",
+            |bench, agent, cx| bench.start_over(agent, cx),
+        );
         if signed_out {
             let name = bench.agent_name(&agent.provider);
             let offered = ended.map_or(&[][..], |ended| &ended.sign_in_methods);
@@ -788,10 +795,10 @@ pub(super) fn trouble(
     };
     let mut buttons = Vec::new();
     if network {
-        buttons.push(act(t!("Retry now"), "chat-retry", |bench, agent| {
+        buttons.push(act(t!("Retry now"), "chat-retry", |bench, agent, _| {
             bench.account_call::<call::RetryFailed>(agent)
         }));
-        buttons.push(act(t!("Discard"), "chat-discard", |bench, agent| {
+        buttons.push(act(t!("Discard"), "chat-discard", |bench, agent, _| {
             bench.account_call::<call::DiscardFailed>(agent)
         }));
     }
@@ -852,13 +859,13 @@ pub(super) fn trouble(
                 &this,
                 &agent.id,
                 t!("Retry at {time}", time = turn_line::moment(at)),
-                |bench, agent| bench.account_call::<call::CancelResume>(agent),
+                |bench, agent, _| bench.account_call::<call::CancelResume>(agent),
             )
             .tooltip(t!(
                 "Sikemux sends your last message again then. Click to not send it."
             ))
             .into_any_element(),
-            None => quiet(&this, &agent.id, t!("Retry").into(), |bench, agent| {
+            None => quiet(&this, &agent.id, t!("Retry").into(), |bench, agent, _| {
                 bench.account_call::<call::RetryFailed>(agent)
             })
             .into_any_element(),
@@ -961,14 +968,14 @@ pub(crate) fn connection_note(
                 &agent.id,
                 t!("Reconnect"),
                 "chat-reconnect",
-                |bench, agent| bench.reconnect(agent),
+                |bench, agent, _| bench.reconnect(agent),
             ))
             .child(action(
                 &this,
                 &agent.id,
                 t!("Start new chat"),
                 "chat-start-over",
-                |bench, agent| bench.start_over(agent),
+                |bench, agent, cx| bench.start_over(agent, cx),
             ))
         });
     Some(centred(row, cx).into_any_element())
@@ -979,7 +986,7 @@ fn quiet(
     this: &WeakEntity<Workbench>,
     agent: &str,
     label: String,
-    run: fn(&mut Workbench, &str),
+    run: fn(&mut Workbench, &str, &mut Context<Workbench>),
 ) -> Button {
     let (this, agent) = (this.clone(), agent.to_owned());
     Button::new(
@@ -989,7 +996,7 @@ fn quiet(
     )
     .on_click(move |_, _, cx| {
         this.update(cx, |bench, cx| {
-            run(bench, &agent);
+            run(bench, &agent, cx);
             bench.parts.redraw(&bench.parts.stage, cx);
         })
         .ok();
@@ -1137,12 +1144,12 @@ fn action(
     agent: &str,
     label: &'static str,
     id: &'static str,
-    run: fn(&mut Workbench, &str),
+    run: fn(&mut Workbench, &str, &mut Context<Workbench>),
 ) -> Button {
     let (this, agent) = (this.clone(), agent.to_owned());
     Button::new(id, label, Variant::Outline).on_click(move |_, _, cx| {
         this.update(cx, |bench, cx| {
-            run(bench, &agent);
+            run(bench, &agent, cx);
             bench.parts.redraw(&bench.parts.stage, cx);
         })
         .ok();
@@ -1163,7 +1170,7 @@ fn account_ways(
         &agent.id,
         t!("Retry"),
         "chat-retry-signed-in",
-        |bench, agent| bench.retry_failed(agent),
+        |bench, agent, _| bench.retry_failed(agent),
     );
     // The accounts listed are this host's, and moving a chat to one is this host's to do. A
     // chat on another host signs in from the card under the line, or was signed in there.

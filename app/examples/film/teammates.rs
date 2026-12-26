@@ -98,6 +98,9 @@ impl RecordedApi {
                     project.insert("canWrite".into(), json!(false));
                     project.insert("gitPermission".into(), json!("read"));
                 }
+                "org-host" => {
+                    project.insert("executionPolicy".into(), json!("shed_only"));
+                }
                 other => bail!("a catalog project can't be made {other}"),
             }
         }

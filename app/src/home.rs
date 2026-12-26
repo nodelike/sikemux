@@ -67,7 +67,7 @@ fn stage_shown(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) 
         return div()
             .flex_1()
             .min_w_0()
-            .child(ui::pane(cx).child(empty_stage(cx)))
+            .child(ui::pane(cx).child(empty_stage(bench, cx)))
             .into_any_element();
     }
     let Some(front) = bench.stage_visit() else {
@@ -198,8 +198,10 @@ fn under_header(
 }
 
 /// A project with every tab closed, which would otherwise show nothing to click.
-fn empty_stage(cx: &mut Context<Workbench>) -> impl IntoElement {
+fn empty_stage(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
     let hint = |id: CommandId| crate::keymap::hint(id, cx);
+    let terminals =
+        (bench.project()).is_none_or(|project| bench.runs_there(&bench.place(), &project.id));
     let openers = div()
         .flex()
         .gap(SPACE_2)
@@ -208,13 +210,13 @@ fn empty_stage(cx: &mut Context<Workbench>) -> impl IntoElement {
                 .keys(hint(actions::NewChat::ID))
                 .on_click(cx.listener(|bench, _, window, cx| bench.new_chat(window, cx))),
         )
-        .child(
+        .children(terminals.then(|| {
             Button::new("empty-new-terminal", t!("New terminal"), Variant::Outline)
                 .keys(hint(actions::NewTerminal::ID))
                 .on_click(|_, window, cx| {
                     crate::keymap::dispatch(actions::NewTerminal::ID, window, cx)
-                }),
-        )
+                })
+        }))
         .child(
             Button::new("empty-open-browser", t!("Open browser"), Variant::Outline)
                 .keys(hint(actions::NewPage::ID))

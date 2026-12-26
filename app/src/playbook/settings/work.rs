@@ -36,6 +36,7 @@ pub(super) fn work_landing_group(
 ) -> Option<Vec<AnyElement>> {
     let mut rows = Vec::new();
     let project = bench.project_at(folder);
+    let has_code = project.is_none_or(|project| !project.repos.is_empty());
     let has_repos = project.is_some_and(|project| project.has_local_repos());
 
     if has_repos && match_row(query, "new chats start in a worktree edits branch") {
@@ -105,11 +106,17 @@ pub(super) fn work_landing_group(
             })
             .into_any_element();
             let hint = match lands {
+                Lands::Agents if !has_code => t!("They mark their own work done"),
+                Lands::Person if !has_code => t!("Nothing counts as done until you say so"),
                 Lands::Agents => t!("They land their own work once its checks pass"),
                 Lands::Person => t!("Nothing counts as landed until you land it"),
             };
             rows.push(setting_row(
-                t!("Who lands"),
+                if has_code {
+                    t!("Who lands")
+                } else {
+                    t!("Who finishes")
+                },
                 Some(hint.into()),
                 false,
                 narrow,
@@ -167,6 +174,7 @@ pub(super) fn work_landing_group(
         }
 
         let branch = history
+            .filter(|_| has_code)
             .map(|h| h.branch.as_str())
             .or_else(|| {
                 project
@@ -184,7 +192,7 @@ pub(super) fn work_landing_group(
             ));
         }
 
-        if match_row(query, "when a turn ends done checks pass") {
+        if has_code && match_row(query, "when a turn ends done checks pass") {
             rows.push(value_row(
                 t!("When a turn ends"),
                 None,
@@ -196,7 +204,8 @@ pub(super) fn work_landing_group(
     }
 
     let check_val = settings.check.read(cx).value().to_string();
-    if match_row(query, &format!("check command {check_val}")) {
+    let checks = has_code || !check_val.is_empty();
+    if checks && match_row(query, &format!("check command {check_val}")) {
         let invalid = settings
             .config
             .as_ref()
