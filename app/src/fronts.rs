@@ -216,6 +216,13 @@ impl Workbench {
         }
     }
 
+    fn is_front_pinned(&self) -> bool {
+        let local = &self.local_front;
+        local.active_project.is_some()
+            || local.terminals_in_front.is_some()
+            || !local.active_tabs.is_empty()
+    }
+
     /// Keeps this window on `visit`, whatever the core has in front.
     pub(crate) fn pin_visit(&mut self, visit: &Visit) {
         let host = match &visit.place {
@@ -223,6 +230,45 @@ impl Workbench {
             Place::Account(key) => HostChoice::Account(key.clone()),
         };
         self.pin(host, visit.strip.clone(), Some(visit.tab.clone()));
+    }
+
+    /// Moves this window's front onto `visit` and asks its core to bring it forward.
+    pub(crate) fn move_front(&mut self, visit: &Visit, cx: &mut Context<Self>) {
+        let host_changed = self.place() != visit.place;
+        let pinned = self.is_front_pinned();
+        if host_changed {
+            let choice = match &visit.place {
+                Place::This => HostChoice::This,
+                Place::Account(host) => HostChoice::Account(host.clone()),
+            };
+            self.choose_host(choice, cx);
+        }
+        let wanted = Front {
+            place: visit.place.clone(),
+            strip: visit.strip.clone(),
+            tab: Some(visit.tab.clone()),
+        };
+        let same_as_core = self
+            .view_at(&visit.place)
+            .and_then(|view| front_of(&visit.place, view))
+            .as_ref()
+            == Some(&wanted);
+        let several = self.store.read(cx).windows.len() > 1;
+        let local = several || pinned || host_changed;
+        if local && !same_as_core {
+            self.note_pushes(vec![Pushed::Front(wanted)], cx);
+        }
+        Target::new(&self.asks, visit.place.clone())
+            .call_typed::<call::ActivateTab>(TabParams::new(visit.strip.at(), visit.tab.as_str()));
+        if local {
+            if same_as_core && !several {
+                self.follow_core();
+            } else {
+                self.pin_visit(visit);
+            }
+            self.show_front(cx);
+            self.redraw_all(cx);
+        }
     }
 
     /// Has the core bring forward what this window shows, so what the person does next here
@@ -240,10 +286,7 @@ impl Workbench {
             });
             pushes.push(Pushed::Host(host));
         }
-        let local = &self.local_front;
-        let pinned = local.active_project.is_some()
-            || local.terminals_in_front.is_some()
-            || !local.active_tabs.is_empty();
+        let pinned = self.is_front_pinned();
         let mine = self.strip().filter(|_| pinned).map(|strip| Front {
             place: place.clone(),
             tab: self.front_tab(&strip).map(|tab| tab.id.clone()),

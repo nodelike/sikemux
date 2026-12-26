@@ -6,12 +6,9 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{div, AnyElement, Context, IntoElement, ParentElement, Styled};
-use sikemux_calls::call;
-use sikemux_calls::layout::TabParams;
 use sikemux_view::layout::ProjectLayout;
 
-use crate::core::Target;
-use crate::hosts::{HostChoice, Place};
+use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::swipe::Ends;
 use crate::tabs::strip_layout;
@@ -212,13 +209,10 @@ impl Workbench {
     }
 
     pub(crate) fn bring_forward(&mut self, visit: &Visit, cx: &mut Context<Self>) {
-        if let Place::Account(host) = &visit.place {
-            if self.place() != visit.place {
-                self.choose_host(HostChoice::Account(host.clone()), cx);
-            }
+        if self.visits.now.as_ref() != Some(visit) {
+            self.visits.stepping = None;
         }
-        Target::new(&self.asks, visit.place.clone())
-            .call_typed::<call::ActivateTab>(TabParams::new(visit.strip.at(), visit.tab.as_str()));
+        self.move_front(visit, cx);
     }
 
     /// Brings forward the tab visited before the one in front, or after it for `by` of 1,
@@ -240,7 +234,6 @@ impl Workbench {
             if !self.leads_to(&visit) {
                 continue;
             }
-            self.bring_forward(&visit, cx);
             let visits = &mut self.visits;
             let to = match by < 0 {
                 true => &mut visits.forward,
@@ -248,8 +241,9 @@ impl Workbench {
             };
             let was = visits.now.clone();
             to.extend(was);
-            visits.shows(visit);
+            visits.shows(visit.clone());
             visits.stepping = Some(Instant::now());
+            self.bring_forward(&visit, cx);
             self.note_visit();
             self.parts.redraw(&self.parts.bar, cx);
             return;

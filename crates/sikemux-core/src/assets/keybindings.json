@@ -313,8 +313,8 @@
     },
     {
         "id": "pane.close",
-        "label": "Leave or close",
-        "detail": "Leave the chat in front, whose agent keeps working, or close the page, file or terminal",
+        "label": "Close or leave",
+        "detail": "Close an idle chat, page, file or terminal, or leave a working, split or @Chief chat",
         "category": "Panes",
         "mac": "Meta+KeyW",
         "other": "Ctrl+KeyW",

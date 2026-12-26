@@ -163,8 +163,8 @@ impl Workbench {
     }
 
     /// Closes the view in front: a desk's page, the focused view of a split tab, else the tab,
-    /// asking first when a file would lose unsaved changes. A chat is only left: its agent
-    /// keeps working, and ending it is a separate act.
+    /// asking first when a file would lose unsaved changes. An idle non-chief chat closes straight
+    /// away; a working, split, or `@Chief` chat is left so its agent keeps running.
     pub fn close_front(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.close_shown_page(window, cx) {
             return self.parts.redraw_stage(cx);
@@ -187,7 +187,7 @@ impl Workbench {
             return;
         };
         if kind == PaneKind::Agent {
-            return self.leave_agent(&target, cx);
+            return self.close_or_leave_agent(&target, cx);
         }
         let place = self.place();
         let closing = match split {
