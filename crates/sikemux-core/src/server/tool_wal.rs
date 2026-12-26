@@ -609,8 +609,7 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
         | "agent.why"
         | "task.list"
         | "memory.list"
-        | "research.read"
-        | "research.query"
+        | "research.read.source"
         | "trigger.list"
         | "page.list"
         | "page.preview"
@@ -643,7 +642,7 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
         ),
         "research" => !matches!(
             params.get("action").and_then(Value::as_str),
-            Some("read" | "query")
+            Some("read_source")
         ),
         "task" => !matches!(params.get("action").and_then(Value::as_str), Some("list")),
         "project" => !matches!(

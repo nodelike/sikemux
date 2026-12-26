@@ -1083,7 +1083,7 @@ fn provenance_ref_enforces_uuid_and_rejects_local_paths_and_rowids() {
 fn artifact_staleness_tracks_topic_card_version_bumps_and_retirements() {
     use crate::server::harness::pages::compute_artifact_staleness_from_versions;
     use crate::server::memory::research::{
-        lookup_topic_card_versions_conn, upsert_topic_card_conn, PatchCardRequest, TopicCardOp,
+        lookup_topic_card_versions_conn, save_topic_card_conn, SaveCardRequest,
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -1104,16 +1104,13 @@ fn artifact_staleness_tracks_topic_card_version_bumps_and_retirements() {
     let conn = &mut conn_owned;
     let store_key = "repo:nodelike/sikemux";
 
-    let v1 = upsert_topic_card_conn(
+    let v1 = save_topic_card_conn(
         conn,
-        &PatchCardRequest {
+        &SaveCardRequest {
             store_key: store_key.to_owned(),
             topic_key: Some("artifact-staleness-topic".to_owned()),
             title: Some("Artifact Staleness Topic".to_owned()),
-            ops: vec![TopicCardOp::AddClaim {
-                text: "Initial v1 claim.".to_owned(),
-                evidence: vec![],
-            }],
+            add_claims: vec!["Initial v1 claim.".to_owned()],
             created_by: "agent-1".to_owned(),
             ..Default::default()
         },
@@ -1145,16 +1142,13 @@ fn artifact_staleness_tracks_topic_card_version_bumps_and_retirements() {
     assert!(!s1.is_stale);
     assert!(s1.stale_cards.is_empty());
 
-    // Patch Topic Card to v2 -> artifact immediately computes as stale.
-    let _v2 = upsert_topic_card_conn(
+    // Save Topic Card to v2 -> artifact immediately computes as stale.
+    let _v2 = save_topic_card_conn(
         conn,
-        &PatchCardRequest {
+        &SaveCardRequest {
             store_key: store_key.to_owned(),
             card_id: Some(v1.card.card_id.clone()),
-            ops: vec![TopicCardOp::AddClaim {
-                text: "Second claim advances version to v2.".to_owned(),
-                evidence: vec![],
-            }],
+            add_claims: vec!["Second claim advances version to v2.".to_owned()],
             created_by: "agent-1".to_owned(),
             ..Default::default()
         },
@@ -1173,9 +1167,9 @@ fn artifact_staleness_tracks_topic_card_version_bumps_and_retirements() {
     assert!(!s2.stale_cards[0].retired);
 
     // Retire Topic Card (soft-delete tombstone) -> artifact reports retired: true.
-    let _v3 = upsert_topic_card_conn(
+    let _v3 = save_topic_card_conn(
         conn,
-        &PatchCardRequest {
+        &SaveCardRequest {
             store_key: store_key.to_owned(),
             card_id: Some(v1.card.card_id.clone()),
             retire: true,
@@ -1193,4 +1187,55 @@ fn artifact_staleness_tracks_topic_card_version_bumps_and_retirements() {
     assert_eq!(s3.stale_cards.len(), 1);
     assert!(s3.stale_cards[0].retired);
     assert_eq!(s3.stale_cards[0].current_version, 3);
+}
+
+#[test]
+fn listed_page_staleness_fields_are_optional_and_wire_compatible() {
+    use sikemux_calls::harness::{ListedPage, PageLife};
+
+    // Legacy payload without isStale/derivedFrom deserializes cleanly with defaults.
+    let legacy_json = serde_json::json!({
+        "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "title": "Legacy Page",
+        "shownAt": 1000,
+        "versions": 1,
+        "life": "kept"
+    });
+    let parsed: ListedPage = serde_json::from_value(legacy_json).expect("decode legacy ListedPage");
+    assert!(!parsed.is_stale);
+    assert!(parsed.derived_from.is_empty());
+
+    // Default values are omitted on the wire to keep existing payloads untouched.
+    let encoded_default = serde_json::to_value(&parsed).expect("encode default");
+    let default_obj = encoded_default.as_object().expect("json object");
+    assert!(!default_obj.contains_key("isStale"));
+    assert!(!default_obj.contains_key("derivedFrom"));
+
+    // Populated provenance/staleness fields serialize in camelCase.
+    let stale_page = ListedPage {
+        id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        title: "Stale Report".to_owned(),
+        project: "/proj/sikemux".to_owned(),
+        agent: "@Igaguri".to_owned(),
+        agent_id: "agent-1".to_owned(),
+        shown_at: 2000,
+        version: 1,
+        versions: 1,
+        latest_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        pinned: false,
+        life: PageLife::Kept,
+        shared: None,
+        from_teammate: None,
+        kind: "markdown".to_owned(),
+        is_stale: true,
+        derived_from: vec!["card:card-1@v1".to_owned(), "src:src-1@00:05:00".to_owned()],
+    };
+    let encoded_stale = serde_json::to_value(&stale_page).expect("encode stale");
+    assert_eq!(encoded_stale.get("isStale"), Some(&serde_json::json!(true)));
+    assert_eq!(
+        encoded_stale.get("derivedFrom"),
+        Some(&serde_json::json!(["card:card-1@v1", "src:src-1@00:05:00"]))
+    );
+    let roundtrip: ListedPage = serde_json::from_value(encoded_stale).expect("roundtrip");
+    assert_eq!(roundtrip, stale_page);
 }

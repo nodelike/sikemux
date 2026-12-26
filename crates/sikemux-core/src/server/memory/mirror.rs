@@ -548,7 +548,7 @@ fn render_index_md(topics: &[(String, &TopicCard)], redactor: Option<&Redactor>)
     let mut lines: Vec<String> = vec![
         "# Research Index".to_owned(),
         String::new(),
-        "Read-only disposable mirror. Search with `rg`; inspect `topics/` and `sources/trusted/`; mutate via `research`."
+        "Read-only disposable mirror. Search with `rg`; inspect `topics/` and `sources/trusted/`; mutate via `research_save`."
             .to_owned(),
         String::new(),
     ];
@@ -601,7 +601,7 @@ fn render_sources_md(sources: &[SourceSummary], redactor: Option<&Redactor>) -> 
     lines.push("# Sources Catalog".to_owned());
     lines.push(String::new());
     lines.push(
-        "Metadata index only. Trusted bodies live in `sources/trusted/`; `external_untrusted` bodies stay inside `research(read)`."
+        "Metadata index only. Trusted bodies live in `sources/trusted/`; `external_untrusted` bodies stay inside `research_read_source`."
             .to_owned(),
     );
     lines.push(String::new());
@@ -880,6 +880,107 @@ pub(crate) fn sync_scope_in(
     set_mode(&trusted_dir, 0o500)?;
 
     Ok(scope_dir)
+}
+
+/// Fast incremental mirror refresh for a single Topic Card save: atomically rewrites only
+/// the touched `topics/<slug>.md` (or prunes if retired) and `INDEX.md`, skipping trusted-source
+/// re-materialization so `research_save` refreshes the mirror in `<0.5 ms`.
+/// Returns `(scope_dir, Some(topic_file_path))` for active cards or `(scope_dir, None)` if retired.
+pub(crate) fn sync_topic_card_in(
+    conn: &Connection,
+    cache_base: &Path,
+    server_id: &str,
+    store_key: &str,
+    org_id: Option<&str>,
+    card_id: &str,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let salt = load_or_create_host_salt(conn)?;
+    let root = mirrors_root_in(cache_base);
+    let server_dir = server_dir_in(cache_base, &salt, server_id);
+    let scope_dir = scope_dir_in(cache_base, &salt, server_id, store_key);
+    let topics_dir = scope_dir.join("topics");
+    let sources_dir = scope_dir.join("sources");
+    let trusted_dir = sources_dir.join("trusted");
+
+    ensure_secure_dir(&root, &root, true)?;
+    ensure_secure_dir(&root, &server_dir, false)?;
+    ensure_secure_dir(&root, &scope_dir, false)?;
+    ensure_secure_dir(&root, &topics_dir, false)?;
+    if !trusted_dir.exists() {
+        ensure_secure_dir(&root, &sources_dir, false)?;
+        ensure_secure_dir(&root, &trusted_dir, false)?;
+        set_mode(&trusted_dir, 0o500)?;
+    }
+
+    let redactor =
+        is_org_scope(store_key, org_id).then(|| Redactor::new(Scope::SharedOrg, None, Vec::new()));
+
+    let cards = load_active_topic_cards(conn, store_key)?;
+    let allocated_topics = allocate_topic_filenames(&cards);
+
+    let index_md = render_index_md(&allocated_topics, redactor.as_ref());
+    write_mirror_file_atomic(
+        &root,
+        &scope_dir.join("INDEX.md"),
+        index_md.as_bytes(),
+        true,
+    )?;
+
+    if !scope_dir.join("SOURCES.md").exists() {
+        let sources = list_sources_conn(conn, store_key, org_id, None, false, MAX_SOURCES_CATALOG)?;
+        let sources_md = render_sources_md(&sources, redactor.as_ref());
+        write_mirror_file_atomic(
+            &root,
+            &scope_dir.join("SOURCES.md"),
+            sources_md.as_bytes(),
+            true,
+        )?;
+    }
+
+    let mut target_path = None;
+    let mut expected_topics = HashSet::with_capacity(allocated_topics.len());
+    for (filename, card) in &allocated_topics {
+        let file_path = topics_dir.join(filename);
+        if card.card_id == card_id || !file_path.exists() {
+            let content = render_topic_card_md(card, redactor.as_ref());
+            write_mirror_file_atomic(&root, &file_path, content.as_bytes(), true)?;
+        }
+        if card.card_id == card_id {
+            target_path = Some(file_path);
+        }
+        expected_topics.insert(filename.clone());
+    }
+    prune_stale_md_files(&topics_dir, &expected_topics)?;
+
+    Ok((scope_dir, target_path))
+}
+
+/// Incrementally refreshes one Topic Card + `INDEX.md` for `core` and returns the materialized
+/// topic file path (or scope directory if the card was retired).
+pub(crate) fn sync_topic_card_for_core(
+    core: &Core,
+    store_key: &str,
+    org_id: Option<&str>,
+    card_id: &str,
+) -> Option<PathBuf> {
+    let server_id = server_id_for_scope(core, org_id);
+    let cache_base = sikemux_process::paths::cache_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join("sikemux-cache"));
+    let db = core.memory().db.locked();
+    match sync_topic_card_in(
+        db.connection(),
+        &cache_base,
+        &server_id,
+        store_key,
+        org_id,
+        card_id,
+    ) {
+        Ok((scope_dir, topic_path)) => Some(topic_path.unwrap_or(scope_dir)),
+        Err(err) => {
+            eprintln!("sikemux mirror: failed to sync topic card {card_id} in {store_key}: {err}");
+            None
+        }
+    }
 }
 
 /// Synchronizes one scope for `core` using the OS cache mirror root.
@@ -1299,40 +1400,27 @@ fn reap_tombstones_under(dir: &Path, depth: usize) -> usize {
 mod tests {
     use super::*;
     use crate::server::memory::db::test_connection;
-    use crate::server::memory::research::{
-        upsert_topic_card_conn, PatchCardRequest, PatchClaimInput, PatchDeadEndInput,
-    };
+    use crate::server::memory::research::{save_topic_card_conn, SaveCardRequest};
     use crate::server::memory::sources::{ingest_source_conn, IngestSourceRequest};
 
     fn seed_topic(conn: &mut Connection, store_key: &str, org_id: Option<&str>, idx: usize) {
-        let req = PatchCardRequest {
+        let req = SaveCardRequest {
             store_key: store_key.to_owned(),
             project_key: None,
             org_id: org_id.map(str::to_owned),
-            card_id: None,
             topic_key: Some(format!("topic-{idx:03}")),
             title: Some(format!("Topic Number {idx}")),
-            plain_triggers: vec![format!("trigger-{idx}"), "mirror".to_owned()],
-            claims: vec![PatchClaimInput {
-                claim_id: None,
-                text: format!("Claim text for topic {idx}"),
-                evidence: vec!["src-abc12345@p1".to_owned()],
-                status: Some(ClaimStatus::Active),
-            }],
-            constraints: vec![format!("Must respect invariant {idx}")],
-            rejected_dead_ends: vec![PatchDeadEndInput {
-                approach: format!("Legacy approach {idx}"),
-                reason: "Too slow under load".to_owned(),
-                evidence: vec!["src-abc12345@p2".to_owned()],
-            }],
-            source_refs: vec!["src-abc12345".to_owned()],
-            ops: Vec::new(),
-            retire: false,
-            op_id: None,
-            origin_host_id: None,
+            triggers: vec![format!("trigger-{idx}"), "mirror".to_owned()],
+            add_claims: vec![format!("Claim text for topic {idx} [src-abc12345@p1]")],
+            add_constraints: vec![format!("Must respect invariant {idx}")],
+            add_dead_ends: vec![format!(
+                "**Legacy approach {idx}**: Too slow under load [src-abc12345@p2]"
+            )],
+            sources: vec!["src-abc12345".to_owned()],
             created_by: "test".to_owned(),
+            ..Default::default()
         };
-        upsert_topic_card_conn(conn, &req, 1_700_000_000_000 + (idx as u64) * 1000)
+        save_topic_card_conn(conn, &req, 1_700_000_000_000 + (idx as u64) * 1000)
             .expect("seed topic");
     }
 
@@ -1500,31 +1588,19 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
 
         let org_store = "org:secret-acme-corp";
-        upsert_topic_card_conn(
+        save_topic_card_conn(
             &mut conn,
-            &PatchCardRequest {
+            &SaveCardRequest {
                 store_key: org_store.to_owned(),
-                project_key: None,
                 org_id: Some("secret-acme-corp".to_owned()),
-                card_id: None,
                 topic_key: Some("auth-notes".to_owned()),
                 title: Some("Auth Notes".to_owned()),
-                plain_triggers: vec!["auth".to_owned()],
-                claims: vec![PatchClaimInput {
-                    claim_id: None,
-                    text: "Do not leak sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"
-                        .to_owned(),
-                    evidence: Vec::new(),
-                    status: Some(ClaimStatus::Active),
-                }],
-                constraints: Vec::new(),
-                rejected_dead_ends: Vec::new(),
-                source_refs: Vec::new(),
-                ops: Vec::new(),
-                retire: false,
-                op_id: None,
-                origin_host_id: None,
+                triggers: vec!["auth".to_owned()],
+                add_claims: vec![
+                    "Do not leak sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789".to_owned(),
+                ],
                 created_by: "test".to_owned(),
+                ..Default::default()
             },
             1_700_002_000_000,
         )

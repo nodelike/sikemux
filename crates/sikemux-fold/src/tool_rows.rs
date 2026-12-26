@@ -900,31 +900,20 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
-        "research_read",
+        "research_read_source",
         Spec {
             verb: "read",
             kind: "read",
             icon: "book",
-            target: &["{sourceRef}", "{sourceId}", "research window"],
+            target: &["{sourceRef}", "{sourceId}", "research source"],
             detail: &[],
             plugin: None,
         },
     ),
     (
-        "research_query",
+        "research_save",
         Spec {
-            verb: "search",
-            kind: "read",
-            icon: "book",
-            target: &["{query}", "research"],
-            detail: &[],
-            plugin: None,
-        },
-    ),
-    (
-        "research_patch",
-        Spec {
-            verb: "patch",
+            verb: "save",
             kind: "edit",
             icon: "book",
             target: &["{topicKey}", "{cardId}", "topic card"],

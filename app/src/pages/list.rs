@@ -334,6 +334,8 @@ mod tests {
             }),
             from_teammate: None,
             kind: String::new(),
+            is_stale: false,
+            derived_from: Vec::new(),
         }
     }
 
