@@ -23,6 +23,9 @@ use crate::{BrowserShortcut, TabEvents, TabStall};
 /// The world the agents' helpers run in: it shares the page's DOM but none of its
 /// JavaScript, so the page cannot tamper with what runs there.
 const HELPER_WORLD: &str = "sikemux";
+const READY_HANDLER: &str = "sikemuxReady";
+const READY_SCRIPT: &str = "(() => { const h = window.webkit && window.webkit.messageHandlers && \
+     window.webkit.messageHandlers.sikemuxReady; if (h) h.postMessage(1); })();";
 const JPEG_QUALITY: &str = "82";
 
 type Shortcut = Box<dyn Fn(BrowserShortcut) + Send + Sync>;
@@ -81,6 +84,21 @@ pub(crate) fn attach(webview: &WebView, agent_id: &str, tab_id: &str, events: Ar
             &[],
         );
         manager.add_script(&script);
+        let ready_script = UserScript::for_world(
+            READY_SCRIPT,
+            UserContentInjectedFrames::TopFrame,
+            UserScriptInjectionTime::End,
+            HELPER_WORLD,
+            &[],
+            &[],
+        );
+        manager.add_script(&ready_script);
+        if manager.register_script_message_handler_in_world(READY_HANDLER, HELPER_WORLD) {
+            let ready_events = events.clone();
+            manager.connect_script_message_received(Some(READY_HANDLER), move |_, _| {
+                ready_events.document(crate::DocumentEvent::Ready);
+            });
+        }
     }
     let crashed = events.clone();
     webview.connect_web_process_terminated(move |view, _| {
@@ -100,9 +118,20 @@ pub(crate) fn attach(webview: &WebView, agent_id: &str, tab_id: &str, events: Ar
         });
         false
     });
-    webview.connect_load_changed(|view, event| {
+    let load_events = events.clone();
+    webview.connect_load_changed(move |view, event| {
         if matches!(event, LoadEvent::Started | LoadEvent::Committed) {
             abort_evals(view_key(view), crate::native::EVAL_NAVIGATED);
+        }
+        match event {
+            LoadEvent::Started => load_events.document(crate::DocumentEvent::Started {
+                navigation: 0,
+                url: view.uri().map(|uri| uri.to_string()).unwrap_or_default(),
+            }),
+            LoadEvent::Finished => {
+                load_events.document(crate::DocumentEvent::Finished { navigation: 0 })
+            }
+            _ => {}
         }
     });
     webview.connect_destroy(|view| {

@@ -216,7 +216,9 @@ impl TabEvents for PreviewEvents {
                 self.load
                     .send_replace(Some(Err(format!("the page failed to load: {error}"))));
             }
-            DocumentEvent::Started { .. } | DocumentEvent::Responded { .. } => {}
+            DocumentEvent::Started { .. }
+            | DocumentEvent::Responded { .. }
+            | DocumentEvent::Ready => {}
         }
     }
 

@@ -183,6 +183,12 @@ pub fn set_drop_passthrough(webview: &WKWebView, rect: Option<(f64, f64, f64, f6
     }
 }
 
+pub(super) fn events_for_view(webview: &WKWebView) -> Option<Arc<dyn TabEvents>> {
+    webview
+        .downcast_ref::<TabWebView>()
+        .map(|tab| tab.ivars().events.clone())
+}
+
 fn sizes_match(a: NSSize, b: NSSize) -> bool {
     (a.width - b.width).abs() < 1e-6 && (a.height - b.height).abs() < 1e-6
 }

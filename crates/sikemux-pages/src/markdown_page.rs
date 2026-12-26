@@ -218,6 +218,9 @@ fn markdown_to_html(body: &str, dark: Option<bool>) -> String {
                         if !img.title.is_empty() {
                             let _ = write!(target, " title=\"{}\"", escape_attr(&img.title));
                         }
+                        if is_remote_url(&safe_src) {
+                            target.push_str(" loading=\"lazy\" decoding=\"async\"");
+                        }
                         target.push('>');
                     }
                 }
@@ -698,6 +701,14 @@ fn sanitize_url(url: &str) -> String {
         return String::new();
     }
     trimmed.to_owned()
+}
+
+fn is_remote_url(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
 
 fn slugify(text: &str) -> String {
