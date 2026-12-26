@@ -5,7 +5,7 @@
     "serverUrl": "https://acme.invalid",
     "appOrigin": "https://acme.invalid",
     "isCloud": false,
-    "primary": true,
+    "primary": false,
     "authMode": "oidc",
     "providerKind": "microsoft",
     "providerLabel": "Microsoft",
