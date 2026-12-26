@@ -1,6 +1,7 @@
 import type { Org, OrgMember } from "@sikemux/protocol";
 
 import { Avatar, PersonAvatar } from "./Avatar.tsx";
+import type { OrgAccess } from "./extensions.tsx";
 import type { Follow } from "./kit/index.ts";
 import { orgPath } from "./navigation.ts";
 import { frozen } from "./orgs.ts";
@@ -27,19 +28,21 @@ export const nameOf = (member: OrgMember) => member.name ?? "Someone";
 export const freeSeats = ({ seats }: Org) =>
   Math.max(0, seats.limit - seats.held);
 
-/** How many of the org's seats are taken, by its `members` and open invites, leading an owner to the bill. */
+/** How many of the org's seats are taken, by its `members` and open invites, leading an owner to where more come from. */
 export function SeatCount({
   org,
   members,
+  access,
   follow,
 }: {
   org: Org;
   members?: number;
+  access: OrgAccess;
   follow: Follow;
 }) {
   const { held, limit } = org.seats;
   const invited = members === undefined ? 0 : held - members;
-  const billing = orgPath(org.id, "billing");
+  const billing = orgPath(org.id, access.plan?.page ?? "billing");
   if (frozen(org))
     return (
       <span className="seats">

@@ -1,10 +1,17 @@
-import type { Org, OrgMember, OrgRole, OrgTeam } from "@sikemux/protocol";
+import type { OrgMember, OrgRole, OrgTeam } from "@sikemux/protocol";
 import { IconPlus, IconUsers } from "@shared/ui/Icons";
 import { useState } from "react";
 
 import { problemText } from "./api.ts";
 import { useClient } from "./client.ts";
-import { roles } from "./extensions.tsx";
+import {
+  roles,
+  useMemberTabs,
+  type GroupNotes,
+  type SlotPart,
+} from "./extensions.tsx";
+import { withTabs } from "./ExtraTabs.tsx";
+import { Held } from "./Groups.tsx";
 import { LeaveOrg } from "./LeaveOrg.tsx";
 import { orgPath } from "./navigation.ts";
 import { manages, ROLE_WORDS } from "./orgs.ts";
@@ -31,43 +38,41 @@ import {
   useAction,
   Who,
   type Column,
-  type Follow,
 } from "./kit/index.ts";
 
-const COLS: Column[] = [
+const cols = (sourced: boolean): Column[] => [
   { name: "Group", width: "minmax(0, 1.6fr)" },
+  ...(sourced
+    ? [{ name: "Source", width: "minmax(0, 1fr)", from: "mid" as const }]
+    : []),
   { name: "Members", width: "112px", from: "mid" },
   { width: "88px" },
 ];
 
 /** One person in the org: their role, their groups, and taking them out. */
 export function MemberPage({
-  org,
+  part,
   member,
   soleOwner,
   groups,
+  notes,
   open,
-  editable,
-  follow,
-  go,
   onChanged,
   onLeft,
 }: {
-  org: Org;
+  part: SlotPart;
   /** Unset while loading. */
   member?: OrgMember;
   /** Whether the org has no owner but this one. */
   soleOwner: boolean;
   groups?: OrgTeam[];
+  notes: GroupNotes;
   /** Whether the org takes changes at all. */
   open: boolean;
-  /** Whether you may change its groups. */
-  editable: boolean;
-  follow: Follow;
-  go: (to: string) => void;
   onChanged: (text: string, undo?: () => Promise<void>) => void;
   onLeft: () => Promise<void>;
 }) {
+  const { org, access, editable, follow, go } = part;
   const client = useClient();
   const action = useAction();
   const [query, setQuery] = useState("");
@@ -89,6 +94,20 @@ export function MemberPage({
   const shown = mine?.filter((group) =>
     group.name.toLowerCase().includes(wanted),
   );
+  const { source } = notes;
+  const extra = useMemberTabs(part, member);
+  const [, id = ""] = part.under;
+  const { tabs, body } = withTabs({
+    label: "Member",
+    home: {
+      to: orgPath(org.id, "people", "m", id),
+      name: "Groups",
+      count: mine?.length ?? null,
+    },
+    extra,
+    at: part.under[2],
+    follow,
+  });
   const others = member
     ? (groups ?? []).filter((group) => !group.members.includes(member.id))
     : [];
@@ -155,6 +174,7 @@ export function MemberPage({
           here={member ? name : <Skeleton size={90} />}
         />
       }
+      tabs={tabs}
       lead={
         member ? (
           <MemberAvatar member={member} size={40} />
@@ -224,29 +244,34 @@ export function MemberPage({
           You're the only owner. Make someone else an owner before you leave.
         </p>
       ) : null}
-      <Toolbar>
-        <SearchBar label="Find a group" value={query} onChange={setQuery} />
-        <span className="grow" />
-        {member && editable && others.length ? (
-          <Btn onClick={() => ask("add")}>
-            <IconPlus size={14} />
-            Add to group
-          </Btn>
-        ) : null}
-      </Toolbar>
+      {body ? null : (
+        <Toolbar>
+          <SearchBar label="Find a group" value={query} onChange={setQuery} />
+          <span className="grow" />
+          {member && editable && others.length ? (
+            <Btn onClick={() => ask("add")}>
+              <IconPlus size={14} />
+              Add to group
+            </Btn>
+          ) : null}
+        </Toolbar>
+      )}
       <Problem>{problem}</Problem>
-      {!member || !shown ? (
+      {body ? (
+        body
+      ) : !member || !shown ? (
         <SkeletonTable
           label="Groups"
-          cols={COLS}
+          cols={cols(Boolean(source))}
           rows={3}
           lead="squircle"
-          cells={[{ size: 24 }, null]}
+          cells={[...(source ? [{ size: 90 }] : []), { size: 24 }, null]}
         />
       ) : (
-        <DataTable label={`${name}'s groups`} cols={COLS}>
+        <DataTable label={`${name}'s groups`} cols={cols(Boolean(source))}>
           {shown.map((group) => {
             const to = orgPath(org.id, "people", "groups", group.id);
+            const came = source?.(group.id, member.id);
             return (
               <Tr key={group.id}>
                 <Td>
@@ -263,9 +288,12 @@ export function MemberPage({
                     }
                   />
                 </Td>
+                {came ? <Td from="mid">{came.from}</Td> : null}
                 <Td from="mid">{group.members.length}</Td>
                 <Td end>
-                  {editable ? (
+                  {came?.held ? (
+                    <Held why={came.held} />
+                  ) : editable ? (
                     <Btn
                       quiet
                       small
@@ -296,8 +324,8 @@ export function MemberPage({
           onConfirm={() => setRole(member, "owner")}
         >
           <p>
-            Owners can do everything in {org.name}, including billing. You stay
-            an owner too.
+            Owners can do everything in {org.name}
+            {access.plan ? "" : ", including billing"}. You stay an owner too.
           </p>
         </Confirm>
       ) : dialog === "remove" ? (

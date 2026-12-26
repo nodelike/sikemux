@@ -12,7 +12,8 @@ import { problemText } from "./api.ts";
 import { useAppAuth } from "./auth/context.tsx";
 import { OrgAvatar } from "./Avatar.tsx";
 import { useClient } from "./client.ts";
-import { Slots, type OrgPart } from "./extensions.tsx";
+import { useSettingsTabs, type OrgPart } from "./extensions.tsx";
+import { withTabs } from "./ExtraTabs.tsx";
 import { LeaveOrg } from "./LeaveOrg.tsx";
 import { fitLogo, LOGO_TYPES, sendLogo, useLogo } from "./logos.ts";
 import { OrgNotice } from "./OrgNotice.tsx";
@@ -68,14 +69,26 @@ export function SettingsPage({
   reload: () => Promise<void>;
   onLeft: () => Promise<void>;
 }) {
-  const { org, team, follow } = part;
+  const { org, team, follow, access } = part;
+  const editable = runs(org) && changeable(org, team);
+  const domains = useAppAuth().provider !== "oidc";
+  const { tabs, body } = withTabs({
+    label: "Settings",
+    home: { to: orgPath(org.id, "settings"), name: "General" },
+    extra: useSettingsTabs({ ...part, editable }),
+    at: part.under[0],
+    follow,
+  });
   return (
     <Page
       narrow
+      tabs={tabs}
       title="Settings"
       sub={
         runs(org)
-          ? `How ${org.name} is named and joined.`
+          ? tabs
+            ? `How ${org.name} is named, and what it connects to.`
+            : `How ${org.name} is named and joined.`
           : "Set by its owners and admins."
       }
       notice={
@@ -84,18 +97,18 @@ export function SettingsPage({
         ) : undefined
       }
     >
-      <Identity
-        org={org}
-        editable={runs(org) && changeable(org, team)}
-        reload={reload}
-      />
-      {runs(org) ? <Domains org={org} open={changeable(org, team)} /> : null}
-      <Slots
-        at="settingsEnd"
-        {...part}
-        editable={runs(org) && changeable(org, team)}
-      />
-      <DangerZone org={org} follow={follow} onLeft={onLeft} />
+      {body ?? (
+        <>
+          <Identity org={org} editable={editable} reload={reload} />
+          {runs(org) && domains ? <Domains org={org} open={editable} /> : null}
+          <DangerZone
+            org={org}
+            access={access}
+            follow={follow}
+            onLeft={onLeft}
+          />
+        </>
+      )}
     </Page>
   );
 }
@@ -168,7 +181,7 @@ function Identity({
 
   return (
     <Section
-      label="General"
+      label="Name & logo"
       className={over ? "dropping" : undefined}
       {...drop}
     >
@@ -644,10 +657,12 @@ function RemoveDomain({
 
 function DangerZone({
   org,
+  access,
   follow,
   onLeft,
 }: {
   org: Org;
+  access: OrgPart["access"];
   follow: Follow;
   onLeft: () => Promise<void>;
 }) {
@@ -664,7 +679,7 @@ function DangerZone({
     org.role,
   );
   const alone = owners.data === 1;
-  const paidFor = !org.preview && !frozen(org);
+  const paidFor = !access.plan && !org.preview && !frozen(org);
   const billing = orgPath(org.id, "billing");
   return (
     <Section label="Danger zone">

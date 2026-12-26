@@ -13,6 +13,7 @@ import { useState, type ReactNode } from "react";
 
 import { problemText } from "./api.ts";
 import { useClient } from "./client.ts";
+import { useAuditWords, type AuditPart } from "./extensions.tsx";
 import {
   JOINING_WORDS,
   possessive,
@@ -41,6 +42,7 @@ import {
 export function AuditLogPage({ org }: { org: Org }) {
   const client = useClient();
   const more = useAction();
+  const wordsOf = useAuditWords(org);
   const [query, setQuery] = useState("");
   const [older, setOlder] = useState<{
     entries: OrgAuditEntry[];
@@ -107,10 +109,12 @@ export function AuditLogPage({ org }: { org: Org }) {
   const rows = entries
     .map((entry) => {
       const day = new Date(entry.at).setHours(0, 0, 0, 0);
+      const added = wordsOf(entry);
       return {
         entry,
+        added,
         who: entry.by ?? "Someone",
-        line: auditLine(entry, org),
+        line: added ? renderParts(added.words) : auditLine(entry, org),
         day,
         label: dayName(day),
       };
@@ -136,17 +140,15 @@ export function AuditLogPage({ org }: { org: Org }) {
       {groupByDay(rows).map(([day, label, list]) => (
         <Section key={day} label={label}>
           <Rows>
-            {list.map(({ entry, who, line }) => (
+            {list.map(({ entry, added, who, line }) => (
               <Row
                 key={entry.id}
                 lead={
-                  <Tile>
-                    <Glyph action={entry.action} />
-                  </Tile>
+                  <Tile>{added?.icon ?? <Glyph action={entry.action} />}</Tile>
                 }
                 name={
                   <span className="deed">
-                    <b>{who}</b> {line.nodes}
+                    <b>{who}</b> {line.nodes} {added?.badge}
                   </span>
                 }
                 end={
@@ -239,13 +241,11 @@ function Glyph({ action }: { action: OrgAuditEntry["action"] }) {
   return <IconUsers size={16} />;
 }
 
-type Part = string | { b: string };
-
 const article = (word: string) => (/^[aeiou]/i.test(word) ? "an" : "a");
 
-const strong = (value: string): Part => ({ b: value });
+const strong = (value: string): AuditPart => ({ b: value });
 
-function renderParts(parts: Part[]): { nodes: ReactNode; text: string } {
+function renderParts(parts: AuditPart[]): { nodes: ReactNode; text: string } {
   return {
     nodes: parts.map((part, at) =>
       typeof part === "string" ? part : <b key={at}>{part.b}</b>,
