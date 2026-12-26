@@ -41,7 +41,7 @@ enum ProjectSidebarStanding: Hashable {
 struct SidebarProject: Identifiable, Hashable {
     let key: String
     let name: String
-    let shared: SharedOrg?
+    let org: ProjectOrg?
     let agentCount: Int
     let asksCount: Int
     let artifactsCount: Int
@@ -103,7 +103,7 @@ enum HomeSidebarBuilder {
             guard let view = Hub.shared.live(activeCore).view else { return [] }
             let calls = HostCalls.of(activeCore)
             let artifacts = HostArtifacts.of(activeCore).items
-            return view.workspace.projects.map { project in
+            return view.workspace.shownProjects.map { project in
                 let openAgents = view.inbox.agents.filter {
                     $0.chief != true && $0.snoozedUntil == nil && $0.settledAt == nil && $0.project == project.id
                 }
@@ -123,7 +123,7 @@ enum HomeSidebarBuilder {
                 return SidebarProject(
                     key: project.id,
                     name: project.name,
-                    shared: project.shared,
+                    org: view.workspace.org(of: project),
                     agentCount: count,
                     asksCount: asksCount,
                     artifactsCount: artifactsCount,
@@ -386,7 +386,7 @@ enum HomeSidebarBuilder {
         struct Group {
             let key: String
             var name: String
-            var shared: SharedOrg?
+            var org: ProjectOrg?
             var rank: Int
             var chiefCount: Int
             var hasOwner: Bool
@@ -403,7 +403,7 @@ enum HomeSidebarBuilder {
         }
 
         var groups: [Group] = []
-        var byIdentity: [String: Int] = [:]
+        var byFoldKey: [String: Int] = [:]
 
         for (hostIndex, device) in devices.enumerated() {
             guard let view = Hub.shared.live(device.core).view else { continue }
@@ -414,8 +414,9 @@ enum HomeSidebarBuilder {
                 else { continue }
                 openAgentsByProject[projectId, default: []].append(agent)
             }
-            for (projectIndex, project) in view.workspace.projects.enumerated() {
-                let identity = project.identity.flatMap { $0.isEmpty ? nil : $0 }
+            for (projectIndex, project) in view.workspace.shownProjects.enumerated() {
+                let foldKey = project.foldKey
+                let org = view.workspace.org(of: project)
                 let rank = standingRank(project)
                 let projectAgents = openAgentsByProject[project.id] ?? []
                 let openIds = Set(projectAgents.map(\.agentId))
@@ -424,17 +425,15 @@ enum HomeSidebarBuilder {
                 let needsYou = project.standing == .needsYou
                 let working = project.standing == .atWork
 
-                if let identity, let existingIdx = byIdentity[identity] {
+                if let foldKey, let existingIdx = byFoldKey[foldKey] {
                     if rank < groups[existingIdx].rank { groups[existingIdx].rank = rank }
                     if isOwner && (!groups[existingIdx].hasOwner || chiefCount > groups[existingIdx].chiefCount) {
                         groups[existingIdx].name = project.name
-                        groups[existingIdx].shared = project.shared ?? groups[existingIdx].shared
                         groups[existingIdx].primaryProject = project
                         groups[existingIdx].chiefCount = chiefCount
                         groups[existingIdx].hasOwner = true
-                    } else if groups[existingIdx].shared == nil, let shared = project.shared {
-                        groups[existingIdx].shared = shared
                     }
+                    groups[existingIdx].org = ProjectOrg.better(groups[existingIdx].org, org)
                     groups[existingIdx].pathsByCore[device.core, default: []].insert(project.path)
                     groups[existingIdx].projectIdsByCore[device.core, default: []].insert(project.id)
                     groups[existingIdx].openAgentIds.formUnion(openIds)
@@ -443,11 +442,11 @@ enum HomeSidebarBuilder {
                     groups[existingIdx].hasNeedsYou = groups[existingIdx].hasNeedsYou || needsYou
                     groups[existingIdx].hasWorking = groups[existingIdx].hasWorking || working
                 } else {
-                    let key = identity.map { "id:\($0)" } ?? "\(device.core):\(project.id)"
+                    let key = foldKey ?? "\(device.core):\(project.id)"
                     let group = Group(
                         key: key,
                         name: project.name,
-                        shared: project.shared,
+                        org: org,
                         rank: rank,
                         chiefCount: chiefCount,
                         hasOwner: isOwner,
@@ -462,7 +461,7 @@ enum HomeSidebarBuilder {
                         hasNeedsYou: needsYou,
                         hasWorking: working
                     )
-                    if let identity { byIdentity[identity] = groups.count }
+                    if let foldKey { byFoldKey[foldKey] = groups.count }
                     groups.append(group)
                 }
             }
@@ -497,7 +496,7 @@ enum HomeSidebarBuilder {
             return SidebarProject(
                 key: group.key,
                 name: group.name,
-                shared: group.shared,
+                org: group.org,
                 agentCount: max(0, max(group.openAgentIds.count, group.fallbackCount)),
                 asksCount: asksCount,
                 artifactsCount: artifactKeys.count,
@@ -517,12 +516,13 @@ enum HomeSidebarBuilder {
 
 struct ProjectGlyph: View {
     @Environment(\.palette) private var palette
-    let shared: SharedOrg?
+    let org: ProjectOrg?
+    var plain = false
     let size: CGFloat
 
     var body: some View {
-        if let shared, !shared.name.isEmpty {
-            let hue = Self.orgHue(shared.org)
+        if let shared = org?.org, !plain {
+            let hue = Self.orgHue(shared.id)
             let letter = String(shared.name.prefix(1)).uppercased()
             let logo = shared.logo.flatMap { OrgLogos.shared.logos[$0] }
             Group {
@@ -543,11 +543,15 @@ struct ProjectGlyph: View {
             .task(id: shared.logo) {
                 if let wanted = shared.logo, !wanted.isEmpty { OrgLogos.shared.want(wanted) }
             }
+            .opacity(faded)
         } else {
             IconView(icon: Icons.folder, size: size)
                 .foregroundStyle(palette.live)
+                .opacity(faded)
         }
     }
+
+    private var faded: Double { org?.access.isOver == true ? 0.45 : 1 }
 
     private static func orgHue(_ key: String) -> Double {
         var hash: UInt32 = 0
@@ -588,7 +592,7 @@ struct ActiveProjectScopeBar: View {
                     onOpenSidebar()
                 } label: {
                     HStack(spacing: 6) {
-                        ProjectGlyph(shared: project.shared, size: 14)
+                        ProjectGlyph(org: project.org, size: 14)
                         Text(project.name)
                             .font(Theme.ui(13, .medium))
                             .foregroundStyle(palette.ink)
@@ -654,6 +658,13 @@ struct SidebarProjectTrailing: View {
 
     var body: some View {
         HStack(spacing: 8) {
+            if let word = project.org?.access.word {
+                Text(verbatim: word)
+                    .font(Theme.ui(12.5))
+                    .foregroundStyle(palette.tertiary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
             if !project.crew.isEmpty {
                 HStack(spacing: 5) {
                     ForEach(Array(project.crew.enumerated()), id: \.offset) { _, provider in
@@ -1020,7 +1031,7 @@ struct HomeSidebarOverlay<Content: View>: View {
             }
         } label: {
             HStack(spacing: 12) {
-                ProjectGlyph(shared: plain ? nil : project.shared, size: 17)
+                ProjectGlyph(org: project.org, plain: plain, size: 17)
                 SidebarProjectName(name: project.name)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)

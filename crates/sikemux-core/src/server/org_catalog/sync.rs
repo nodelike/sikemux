@@ -529,6 +529,8 @@ pub(crate) fn build_org_link(
     };
     OrgProjectLink {
         org_id: canonical_org.to_owned(),
+        org_name: None,
+        org_logo: None,
         org_project_id: cproj.id.clone(),
         slug: cproj.slug.clone(),
         role: cproj.effective_role,
@@ -1888,8 +1890,9 @@ fn reconcile_single_org_in_workspace(
         busy_project_ids: (!busy.is_empty()).then_some(&busy),
         defer_repo_absorption: true,
     };
+    let known_org = shares::known_org(core, canonical_org);
     let outcome = workspaces.mutate_projects(|projects, _, _| {
-        Ok(reconcile_org_catalog_with_hints(
+        let outcome = reconcile_org_catalog_with_hints(
             projects,
             known_identities,
             canonical_org,
@@ -1899,7 +1902,15 @@ fn reconcile_single_org_in_workspace(
             &hints,
             |path| workspaces.is_managed_project(path),
             |id| workspaces.project_dir(id),
-        ))
+        );
+        if let Some(org) = &known_org {
+            for link in projects.iter_mut().filter_map(|p| p.org_project.as_mut()) {
+                if org_ids_match(&link.org_id, canonical_org) {
+                    shares::name_link(link, org);
+                }
+            }
+        }
+        Ok(outcome)
     })?;
     Ok(Some(outcome))
 }

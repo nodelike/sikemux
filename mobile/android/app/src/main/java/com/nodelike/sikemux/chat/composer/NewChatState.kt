@@ -23,6 +23,7 @@ import com.nodelike.sikemux.core.Workspace
 import com.nodelike.sikemux.core.WorktreeDefaultParams
 import com.nodelike.sikemux.core.call
 import com.nodelike.sikemux.core.problemOf
+import com.nodelike.sikemux.core.shownProjects
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -101,7 +102,7 @@ class NewChatState(
     val room: Int get() = LIMITS.MAX_ATTACHMENTS.toInt() - draft.attachments.size
 
     fun project(workspace: Workspace?): ProjectInfo? =
-        workspace?.projects?.let { all -> all.firstOrNull { it.id == projectId } ?: all.firstOrNull() }
+        workspace?.run { projects.firstOrNull { it.id == projectId } ?: shownProjects.firstOrNull() }
 
     fun launcher(workspace: Workspace?): LauncherInfo? =
         workspace?.launchers?.let { all -> all.firstOrNull { it.id == launcherId } ?: all.firstOrNull() }

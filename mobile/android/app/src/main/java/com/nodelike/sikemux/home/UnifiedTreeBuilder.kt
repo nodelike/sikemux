@@ -6,6 +6,8 @@ import com.nodelike.sikemux.core.AgentShown
 import com.nodelike.sikemux.core.ProjectInfo
 import com.nodelike.sikemux.core.ProjectStanding
 import com.nodelike.sikemux.core.RemoteAgent
+import com.nodelike.sikemux.core.foldKey
+import com.nodelike.sikemux.core.shownProjects
 
 @Immutable
 data class UnifiedItem(
@@ -153,13 +155,13 @@ private fun foldProjectGroups(
     openProjectsByHost: Map<String, Set<String>>,
 ): FoldedGroupsState {
     val groups = mutableListOf<FoldedGroup>()
-    val byIdentity = HashMap<String, FoldedGroup>()
+    val byFoldKey = HashMap<String, FoldedGroup>()
     val copyToGroupKey = HashMap<String, String>()
 
     hosts.forEachIndexed { hostIndex, host ->
         val view = host.view ?: return@forEachIndexed
         val openProjects = openProjectsByHost[host.core].orEmpty()
-        view.workspace.projects.forEachIndexed { projectIndex, project ->
+        view.workspace.shownProjects.forEachIndexed { projectIndex, project ->
             val shown =
                 project.chief != null ||
                     project.chiefHome != null ||
@@ -169,18 +171,18 @@ private fun foldProjectGroups(
 
             val copy = ProjectCopy(host, hostIndex, project, projectIndex)
             val rank = projectStandingRank(project)
-            val identity = project.identity
-            val existing = identity?.let(byIdentity::get)
+            val foldKey = project.foldKey
+            val existing = foldKey?.let(byFoldKey::get)
             val copyKey = "${host.core}:${project.id}"
             if (existing != null) {
                 existing.copies.add(copy)
                 if (rank < existing.rank) existing.rank = rank
                 copyToGroupKey[copyKey] = existing.key
             } else {
-                val key = if (identity != null) "id:$identity" else copyKey
+                val key = foldKey ?: copyKey
                 val group = FoldedGroup(key, mutableListOf(copy), rank, hostIndex, projectIndex)
                 groups.add(group)
-                if (identity != null) byIdentity[identity] = group
+                if (foldKey != null) byFoldKey[foldKey] = group
                 copyToGroupKey[copyKey] = key
             }
         }

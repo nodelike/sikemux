@@ -13,6 +13,8 @@ use sikemux_view::workspace::{org_project_identity, ProjectInfo, SpaceInfo};
 fn make_org_link(org_id: &str, op_id: &str, state: OrgSyncState) -> OrgProjectLink {
     OrgProjectLink {
         org_id: org_id.into(),
+        org_name: None,
+        org_logo: None,
         org_project_id: op_id.into(),
         slug: op_id.into(),
         role: ProjectRole::Contributor,

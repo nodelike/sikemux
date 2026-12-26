@@ -17,7 +17,7 @@ import com.nodelike.sikemux.auth.rememberServerSignIn
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.ServerId
 import com.nodelike.sikemux.core.ServerInvite
-import com.nodelike.sikemux.core.SharedOrg
+import com.nodelike.sikemux.core.ServerOrg
 import com.nodelike.sikemux.core.orgsByServer
 import com.nodelike.sikemux.settings.ServersScreen
 import kotlinx.coroutines.flow.combine
@@ -76,7 +76,7 @@ internal fun ServersRoute(
 
 // Hosts report many times a second while agents run, and which orgs they hold hardly ever changes.
 @Composable
-private fun rememberOrgsByServer(hub: Hub): Map<ServerId, List<SharedOrg>> {
+private fun rememberOrgsByServer(hub: Hub): Map<ServerId, List<ServerOrg>> {
     val orgs =
         remember(hub) {
             combine(hub.paired, hub.snapshots) { paired, snapshots -> orgsByServer(paired.devices, snapshots) }

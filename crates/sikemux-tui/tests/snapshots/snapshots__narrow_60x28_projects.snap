@@ -18,14 +18,14 @@ expression: text
 
  ▾ PROJECTS ────────────────────────────────────────────────
 
- ● sikemux                                               !1
+ ● sikemux  N  2 repos                                   !1
  ├ ◎ Agents                                               3
  ├ ± Changes                                           4 ↑2
  └ ! Asks                                                 1
 
  ● sikemux-front                                          1
 
- ◦ benchnode
+ ◦ benchnode  N
 
 
 ────────────────────────────────────────────────────────────

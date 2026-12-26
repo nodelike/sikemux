@@ -441,6 +441,8 @@ mod tests {
                     ));
                     p.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
                         org_id: ee_org.clone(),
+                        org_name: None,
+                        org_logo: None,
                         org_project_id: "op-shared".into(),
                         slug: "shared".into(),
                         role: sikemux_calls::org_catalog::ProjectRole::Contributor,

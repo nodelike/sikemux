@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use sikemux_calls::hosts::Reach;
-use sikemux_view::workspace::ProjectStanding;
+use sikemux_view::workspace::{ProjectInfo, ProjectStanding};
 
 use crate::store::{AppState, FocusPane, LeftRow, ProjectChildKind};
 use crate::text::{display_width, truncate_ellipsis};
@@ -148,10 +148,18 @@ pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                         " ".to_owned()
                     };
                     let right_w = display_width(&right_meta);
-                    let left_fixed = 3;
+                    let mark = org_mark(project, row_bg, t);
+                    let mark_w = mark
+                        .as_ref()
+                        .map_or(0, |mark| 1 + display_width(&mark.content));
+                    let left_fixed = 3 + mark_w;
                     let name_budget = width.saturating_sub(left_fixed + right_w).max(4);
                     let name = truncate_ellipsis(&project.name, name_budget);
-                    let gap = width.saturating_sub(left_fixed + display_width(&name) + right_w);
+                    let free = width.saturating_sub(left_fixed + display_width(&name) + right_w);
+                    let repos = repo_count(project)
+                        .filter(|repos| display_width(repos) <= free)
+                        .unwrap_or_default();
+                    let gap = free - display_width(&repos);
 
                     let name_style = if is_active {
                         row_bg.fg(t.text_primary).add_modifier(Modifier::BOLD)
@@ -172,13 +180,19 @@ pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
                     } else {
                         LineKind::Row
                     };
-                    let line = Line::from(vec![
+                    let mut spans = vec![
                         Span::styled(format!(" {dot} "), row_bg.fg(dot_fg)),
                         Span::styled(name, name_style),
+                    ];
+                    if let Some(mark) = mark {
+                        spans.extend([Span::styled(" ", row_bg), mark]);
+                    }
+                    spans.extend([
+                        Span::styled(repos, row_bg.fg(t.text_tertiary)),
                         Span::styled(" ".repeat(gap), row_bg),
                         Span::styled(right_meta, meta_style),
                     ]);
-                    lines.push(RailLine::new(line, kind, Some(idx)));
+                    lines.push(RailLine::new(Line::from(spans), kind, Some(idx)));
                 }
             }
             LeftRow::ProjectChild { project_id, kind } => {
@@ -286,6 +300,33 @@ pub fn render_workspace_rail(frame: &mut Frame<'_>, area: Rect, state: &mut AppS
     state.ui_rects.left_row_indices.extend(laid.rows);
 
     frame.render_widget(Paragraph::new(shown), area);
+}
+
+/// The first letter of the org that holds the project, faint once the person's access is over.
+fn org_mark(project: &ProjectInfo, row: Style, t: &TuiTheme) -> Option<Span<'static>> {
+    let link = project.org_project.as_ref()?;
+    let letter = link
+        .org_name
+        .as_deref()
+        .and_then(|name| name.trim().chars().next())
+        .map_or_else(|| "O".to_owned(), |first| first.to_uppercase().to_string());
+    if t.no_color {
+        return Some(Span::styled(format!("[{letter}]"), row));
+    }
+    let ink = if link.is_active() {
+        t.text_primary
+    } else {
+        t.text_disabled
+    };
+    Some(Span::styled(
+        format!(" {letter} "),
+        row.bg(t.surface_chip).fg(ink),
+    ))
+}
+
+fn repo_count(project: &ProjectInfo) -> Option<String> {
+    let count = project.repos.len();
+    (count > 1).then(|| format!(" {count} repos"))
 }
 
 fn collapsible_header(

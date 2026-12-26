@@ -3,6 +3,7 @@ package com.nodelike.sikemux.home
 import com.nodelike.sikemux.core.AgentGroup
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.ProjectInfo
+import com.nodelike.sikemux.core.shownProjects
 
 fun listedInScope(
     scope: ProjectInfo?,
@@ -37,7 +38,7 @@ fun buildSingleHostTeams(
             false
         } else {
             val distinctProjects = HashSet<String>()
-            view.workspace.projects.forEach { project ->
+            view.workspace.shownProjects.forEach { project ->
                 if (project.chief != null || project.chiefHome != null || (project.agents ?: 0L) > 0L) {
                     distinctProjects.add(project.id)
                 }
@@ -160,7 +161,7 @@ private fun buildScopedTeams(
         return listOf(UnifiedTeam(id = scope.id, host = host, project = scope, chief = chief, items = sorted))
     }
     val shownProjects =
-        view.workspace.projects.filter { project ->
+        view.workspace.shownProjects.filter { project ->
             project.chief != null || project.chiefHome != null || (project.agents ?: 0L) > 0L
         }
     val chiefInputs =

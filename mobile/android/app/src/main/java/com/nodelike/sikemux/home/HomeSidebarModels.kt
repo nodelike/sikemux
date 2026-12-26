@@ -13,6 +13,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -23,7 +24,7 @@ import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.core.AgentGroup
 import com.nodelike.sikemux.core.HostKind
 import com.nodelike.sikemux.core.ProjectInfo
-import com.nodelike.sikemux.core.SharedOrg
+import com.nodelike.sikemux.core.ProjectOrg
 import com.nodelike.sikemux.core.TurnState
 import com.nodelike.sikemux.core.orgLogo
 import com.nodelike.sikemux.design.BrandMark
@@ -37,6 +38,7 @@ private const val ORG_BG_LIGHTNESS = 0.5f
 private const val ORG_BG_ALPHA = 0.2f
 private const val ORG_TEXT_SATURATION = 0.6f
 private const val ORG_TEXT_LIGHTNESS = 0.68f
+private const val ENDED_ALPHA = 0.45f
 private val ORG_MARK_RADIUS = 4.dp
 
 @Immutable
@@ -65,7 +67,7 @@ sealed interface ProjectSidebarStanding {
 data class SidebarProject(
     val key: String,
     val name: String,
-    val shared: SharedOrg? = null,
+    val org: ProjectOrg? = null,
     val agentCount: Int = 0,
     val asksCount: Int = 0,
     val artifactsCount: Int = 0,
@@ -157,22 +159,25 @@ data class HomeSidebarData(
 
 @Composable
 fun ProjectGlyph(
-    shared: SharedOrg?,
+    org: ProjectOrg?,
     size: Dp,
     modifier: Modifier = Modifier,
+    plain: Boolean = false,
 ) {
     val palette = SikemuxTheme.palette
-    val sharedName = shared?.name?.takeIf { it.isNotBlank() }
-    if (shared != null && sharedName != null) {
-        val hue = remember(shared.org) { orgHueDegrees(shared.org) }
+    val faded = if (org?.access?.isOver == true) ENDED_ALPHA else 1f
+    val shown = org?.org?.takeUnless { plain }
+    if (shown != null) {
+        val hue = remember(shown.id) { orgHueDegrees(shown.id) }
         val background = remember(hue) { Color.hsl(hue, ORG_BG_SATURATION, ORG_BG_LIGHTNESS, ORG_BG_ALPHA) }
         val foreground = remember(hue) { Color.hsl(hue, ORG_TEXT_SATURATION, ORG_TEXT_LIGHTNESS, 1f) }
-        val letter = remember(sharedName) { sharedName.first().uppercase() }
-        val logo = orgLogo(shared.logo)
+        val letter = remember(shown.name) { shown.name.first().uppercase() }
+        val logo = orgLogo(shown.logo)
         Box(
             contentAlignment = Alignment.Center,
             modifier =
                 modifier
+                    .alpha(faded)
                     .size(size)
                     .clip(RoundedCornerShape(ORG_MARK_RADIUS))
                     .background(if (logo == null) background else Color.Transparent),
@@ -180,7 +185,7 @@ fun ProjectGlyph(
             if (logo != null) {
                 Image(
                     bitmap = logo,
-                    contentDescription = sharedName,
+                    contentDescription = shown.name,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -194,7 +199,7 @@ fun ProjectGlyph(
             }
         }
     } else {
-        BrandMark(vector = PhoneIcons.Folder, size = size, tint = palette.live, modifier = modifier)
+        BrandMark(vector = PhoneIcons.Folder, size = size, tint = palette.live, modifier = modifier.alpha(faded))
     }
 }
 

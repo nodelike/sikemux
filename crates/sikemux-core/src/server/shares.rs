@@ -510,18 +510,24 @@ pub(crate) fn hidden(core: &Core, org_id: &str) -> bool {
         .any(|org| orgs_equal(core, &org.id, org_id) && org.hidden)
 }
 
-pub(crate) fn org_name(core: &Core, org_id: &str) -> Option<String> {
+pub(crate) fn known_org(core: &Core, org_id: &str) -> Option<AccountOrg> {
     orgs(core)
         .into_iter()
         .find(|org| orgs_equal(core, &org.id, org_id))
-        .map(|org| org.name)
+}
+
+pub(crate) fn org_name(core: &Core, org_id: &str) -> Option<String> {
+    known_org(core, org_id).map(|org| org.name)
+}
+
+pub(crate) fn name_link(link: &mut OrgProjectLink, org: &AccountOrg) {
+    link.org_name = Some(org.name.clone());
+    link.org_logo = org.logo.clone();
 }
 
 pub(crate) fn shown_org(core: &Core, org: String) -> SharedOrg {
     let canonical = canonical_org_id(core, &org);
-    let found = orgs(core)
-        .into_iter()
-        .find(|known| orgs_equal(core, &known.id, &canonical));
+    let found = known_org(core, &canonical);
     let name = found
         .as_ref()
         .map(|known| known.name.clone())

@@ -174,6 +174,8 @@ mod tests {
                     ));
                     p.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
                         org_id: "org-acme".into(),
+                        org_name: None,
+                        org_logo: None,
                         org_project_id: "op-web".into(),
                         slug: "acme-web".into(),
                         role: sikemux_calls::org_catalog::ProjectRole::Contributor,

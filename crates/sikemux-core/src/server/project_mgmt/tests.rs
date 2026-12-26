@@ -219,6 +219,8 @@ async fn list_enforces_space_isolation_and_exact_rbac_capabilities() {
             if p.id == proj_a.id {
                 p.org_project = Some(OrgProjectLink {
                     org_id: "org_a".into(),
+                    org_name: None,
+                    org_logo: None,
                     org_project_id: "orgp_a1".into(),
                     slug: "acme-api".into(),
                     role: ProjectRole::Contributor,
@@ -237,6 +239,8 @@ async fn list_enforces_space_isolation_and_exact_rbac_capabilities() {
             } else if p.id == "proj-b" {
                 p.org_project = Some(OrgProjectLink {
                     org_id: "org_b".into(),
+                    org_name: None,
+                    org_logo: None,
                     org_project_id: "orgp_b1".into(),
                     slug: "beta-api".into(),
                     role: ProjectRole::Lead,
@@ -365,6 +369,8 @@ async fn plan_enforces_rbac_ceilings_canonical_ordering_and_active_org_merge_blo
         if let Some(p) = projects.iter_mut().find(|p| p.id == "proj-active") {
             p.org_project = Some(OrgProjectLink {
                 org_id: "org_a".into(),
+                org_name: None,
+                org_logo: None,
                 org_project_id: "orgp_1".into(),
                 slug: "active-org".into(),
                 role: ProjectRole::Contributor,
@@ -1175,6 +1181,8 @@ async fn list_and_plan_include_inherited_and_legacy_shared_space_projects_withou
             if let Some(p) = projects.iter_mut().find(|p| p.id == user_svc_id) {
                 p.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
                     org_id: "org_swishx".into(),
+                    org_name: None,
+                    org_logo: None,
                     org_project_id: "op-user-svc".into(),
                     slug: "user-service".into(),
                     role: sikemux_view::org_catalog::ProjectRole::Lead,

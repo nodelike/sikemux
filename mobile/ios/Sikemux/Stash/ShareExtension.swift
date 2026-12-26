@@ -102,7 +102,7 @@ enum ShareExtension {
             let serverId = plane.serverId.rawValue
             let serverApiUrl = plane.origin.absoluteString
             var seenProjects = Set<String>()
-            for project in view.workspace.projects {
+            for project in view.workspace.shownProjects {
                 guard let chatId = project.chief, project.chiefHome == nil else { continue }
                 seenProjects.insert(project.id)
                 let chat = view.chats.first { $0.agentId == chatId }

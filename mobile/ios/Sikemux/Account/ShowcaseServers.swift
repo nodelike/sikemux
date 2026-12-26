@@ -22,12 +22,14 @@
         struct Host: Decodable, Sendable {
             struct Project: Decodable, Sendable {
                 let name: String
-                let org: SharedOrg?
+                let orgProject: OrgProjectLink?
+                let spaceHome: Bool?
             }
 
             let core: String
             let name: String
             let projects: [Project]
+            let spaces: [SpaceInfo]?
 
             var device: WireDevice {
                 WireDevice(key: core, role: .host, name: name, platform: .linux, createdAt: "2026-11-01T09:00:00.000Z")
@@ -121,9 +123,11 @@
                     "id": "p-\(project.name)", "name": project.name, "path": "/home/dev/\(project.name)",
                     "agents": 0,
                 ]
-                if let org = project.org { made["shared"] = ["org": org.org, "name": org.name] }
+                if let link = project.orgProject { made["orgProject"] = json(link) }
+                if let home = project.spaceHome { made["spaceHome"] = home }
                 return made
             }
+            workspace["spaces"] = (host.spaces ?? []).compactMap(json)
             workspace["agents"] = [Any]()
             view["workspace"] = workspace
             for list in ["calls", "sessions", "chats", "attentions", "recent"] { view[list] = [Any]() }
@@ -133,6 +137,10 @@
                 "agents": [Any](), "projects": empty, "needs": empty,
             ]
             return (try? JSONSerialization.data(withJSONObject: view)).map { String(decoding: $0, as: UTF8.self) }
+        }
+
+        private func json(_ value: some Encodable) -> Any? {
+            (try? JSONEncoder().encode(value)).flatMap { try? JSONSerialization.jsonObject(with: $0) }
         }
 
         /// Adds the file's servers to the registry and keeps the last view of the hosts that will not answer.

@@ -22,7 +22,7 @@ import com.nodelike.sikemux.auth.OrgTile
 import com.nodelike.sikemux.auth.ServerReach
 import com.nodelike.sikemux.auth.ServerSummary
 import com.nodelike.sikemux.auth.reach
-import com.nodelike.sikemux.core.SharedOrg
+import com.nodelike.sikemux.core.ServerOrg
 import com.nodelike.sikemux.core.orgsByServer
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
@@ -33,7 +33,7 @@ import com.nodelike.sikemux.design.StatusDot
 /** The rail's projects of one org, or the person's own when [org] is null. */
 @Immutable
 data class SidebarOrg(
-    val org: SharedOrg?,
+    val org: ServerOrg?,
     val projects: List<SidebarProject>,
     /** The company server it is on, when no other org is, so its logo stands for the org's. */
     val ownServer: ServerSummary?,
@@ -46,7 +46,7 @@ internal fun buildSidebarOrgs(
     hostEntries: List<UnifiedHostEntry>,
     servers: List<ServerSummary>,
 ): List<SidebarOrg> {
-    val groups = projects.groupBy { it.shared?.org }
+    val groups = projects.groupBy { it.org?.org?.id }
     if (groups.size < 2) return emptyList()
     val devices = hostEntries.map(UnifiedHostEntry::device)
     val orgs = orgsByServer(devices, hostEntries.associate { it.core to it.snapshot })
@@ -57,7 +57,7 @@ internal fun buildSidebarOrgs(
             val on = owned.flatMap { it.pathsByCore.keys }.mapNotNull(serverOf::get).distinct().singleOrNull()
             val company = servers.firstOrNull { it.id == on && !it.isCloud }
             SidebarOrg(
-                org = owned.first().shared,
+                org = owned.first().org?.org,
                 projects = owned,
                 ownServer = company?.takeIf { orgs[it.id]?.size == 1 },
                 offline = company?.reach == ServerReach.Unreachable,

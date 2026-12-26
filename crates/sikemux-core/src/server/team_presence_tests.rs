@@ -75,6 +75,8 @@ async fn project(core: &Arc<Core>, root: &Path, name: &str, org: Option<&str>) -
                 if let Some(project) = projects.iter_mut().find(|p| p.id == id) {
                     project.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
                         org_id: org_id.clone(),
+                        org_name: None,
+                        org_logo: None,
                         org_project_id: format!("op-{slug}"),
                         slug: slug.clone(),
                         role: sikemux_view::org_catalog::ProjectRole::Contributor,
@@ -374,6 +376,8 @@ async fn unshared_polyrepo_with_teammate_child_share_connects_presence_and_org_s
             if let Some(project) = projects.iter_mut().find(|p| p.id == added.id) {
                 project.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
                     org_id: "org-northstar".into(),
+                    org_name: None,
+                    org_logo: None,
                     org_project_id: "op-northstar".into(),
                     slug: "northstar".into(),
                     role: sikemux_view::org_catalog::ProjectRole::Contributor,

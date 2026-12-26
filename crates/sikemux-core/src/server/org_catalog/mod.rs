@@ -823,6 +823,8 @@ pub async fn clone_repo(
         .map(|cproj| sync::build_org_link(&canonical_org, cproj, now_ms))
         .unwrap_or_else(|| OrgProjectLink {
             org_id: canonical_org.clone(),
+            org_name: None,
+            org_logo: None,
             org_project_id: org_project_id.clone(),
             slug: repo_label.to_ascii_lowercase(),
             role: if minted.permission == GitPermission::Write {
@@ -2470,6 +2472,8 @@ mod tests {
             |role: ProjectRole, can_write: bool, can_manage: bool, state: OrgSyncState| {
                 OrgProjectLink {
                     org_id: "org_1".into(),
+                    org_name: None,
+                    org_logo: None,
                     org_project_id: "op_1".into(),
                     slug: "studio".into(),
                     role,
