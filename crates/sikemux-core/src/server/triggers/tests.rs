@@ -512,13 +512,9 @@ async fn network_back_wakes_triggers_and_mail_watchers() {
     .await
     .expect("deadline arm pass");
 
-    let mail_waiter = tokio::spawn({
-        let core = core.clone();
-        async move {
-            core.triggers().mail_wake.notified().await;
-        }
-    });
-    tokio::task::yield_now().await;
+    let mail_waiter = core.triggers().mail_wake.notified();
+    tokio::pin!(mail_waiter);
+    mail_waiter.as_mut().enable();
 
     let before = WAKE_HITS.load(Ordering::SeqCst);
     crate::server::remote::network_back(&core).await;
@@ -532,8 +528,7 @@ async fn network_back_wakes_triggers_and_mail_watchers() {
     .expect("network_back must poke core.triggers().wake");
     tokio::time::timeout(Duration::from_secs(1), mail_waiter)
         .await
-        .expect("network_back must notify mail_wake")
-        .expect("mail waiter task ok");
+        .expect("network_back must notify mail_wake");
 
     runner.abort();
 }
