@@ -96,7 +96,6 @@ fun StoryDeckView(
         snoozeOpen = false
         takeoverOpen = false
         frontTab = null
-        writing = false
     }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -212,6 +211,7 @@ private fun StoryDeckBottomDock(
     onEngagedChange: (Boolean) -> Unit,
 ) {
     val hasPrimaryAction = call.options.isNotEmpty()
+    val hasComposer = CallWords.hasAskerAgent(call)
     val speaking = dictationIn(DictationTarget.ask(core, call.id, call.asker.agentId.ifBlank { null })) != null
     val primaryLabel =
         remember(call, draft.explicitChosen) { StoryDeckRules.primaryActionLabel(call, draft.explicitChosen) }
@@ -230,14 +230,14 @@ private fun StoryDeckBottomDock(
                     bottom = SikemuxSpace.s2 + bottomClearance,
                 ),
     ) {
-        if (hasPrimaryAction && !writing) {
+        if (hasPrimaryAction && !(writing && hasComposer)) {
             StoryPrimaryActionButton(
                 label = primaryLabel,
                 enabled = canAnswer && !draft.sending && !speaking,
                 onCommit = { commitDeckPrimary(store, core, call, draft, canAnswer) },
             )
         }
-        if (CallWords.hasAskerAgent(call)) {
+        if (hasComposer) {
             StoryDeckComposer(
                 store = store,
                 core = core,

@@ -59,7 +59,7 @@ fun DraftReplyComposer(
     }
 
     ReleaseFocusWithKeyboard(focused && !holds, focus)
-    LaunchedEffect(engaged) { onEngagedChange(engaged) }
+    LaunchedEffect(draft, engaged) { onEngagedChange(engaged) }
 
     Column(
         modifier = modifier.fillMaxWidth(),
