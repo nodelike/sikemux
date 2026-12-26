@@ -309,7 +309,9 @@ pub(super) fn page(
         );
     }
 
-    let show_procs = query.is_empty() || !tasks.is_empty();
+    let starts_here =
+        (bench.project()).is_none_or(|project| bench.runs_there(&bench.place(), &project.id));
+    let show_procs = !tasks.is_empty() || (query.is_empty() && starts_here);
     if show_procs {
         let config_path = settings.config.as_ref().and_then(|cfg| match &cfg.load {
             ConfigLoad::Valid { path, .. } | ConfigLoad::Invalid { path, .. } => {
@@ -343,7 +345,7 @@ pub(super) fn page(
         });
 
         let runs = bench.feeds.in_front().runs.clone();
-        let add_row = query.is_empty().then(|| {
+        let add_row = (query.is_empty() && starts_here).then(|| {
             let this = this.clone();
             BaseButton::new("home-procs-add")
                 .w_full()
