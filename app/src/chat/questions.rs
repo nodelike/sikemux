@@ -919,6 +919,24 @@ impl Workbench {
                 composing.refusal = None;
             }
         }
+        let mut removed_this = Vec::new();
+        self.feeds.this.questions.retain(|question| {
+            let drop = question.state != QuestionState::Answered && ids.contains(&question.id);
+            if drop {
+                removed_this.push(question.clone());
+            }
+            !drop
+        });
+        let mut removed_front = Vec::new();
+        if let Some(front) = self.feeds.front_mut() {
+            front.questions.retain(|question| {
+                let drop = question.state != QuestionState::Answered && ids.contains(&question.id);
+                if drop {
+                    removed_front.push(question.clone());
+                }
+                !drop
+            });
+        }
         self.parts.redraw_stage(cx);
         let answered = answers.send(&self.chat_target(agent));
         let agent = agent.to_owned();
@@ -926,7 +944,26 @@ impl Workbench {
             let error = answered.await.err();
             bench
                 .update(cx, |bench, cx| {
-                    if error.is_none() {
+                    if error.is_some() {
+                        for question in removed_this {
+                            if !bench
+                                .feeds
+                                .this
+                                .questions
+                                .iter()
+                                .any(|kept| kept.id == question.id)
+                            {
+                                bench.feeds.this.questions.push(question);
+                            }
+                        }
+                        if let Some(front) = bench.feeds.front_mut() {
+                            for question in removed_front {
+                                if !front.questions.iter().any(|kept| kept.id == question.id) {
+                                    front.questions.push(question);
+                                }
+                            }
+                        }
+                    } else {
                         bench.keep_questions(|question| {
                             question.state == QuestionState::Answered || !ids.contains(&question.id)
                         });

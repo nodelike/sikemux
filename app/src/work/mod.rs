@@ -848,7 +848,9 @@ pub(crate) fn board_of(bench: &Workbench, agent: &str, cx: &App) -> WorkBoard {
     let calls = (bench.view_at(&bench.place()))
         .map(|view| {
             (view.calls.iter())
-                .filter(|call| call.project == folder && !cards.is_pending(&call.id))
+                .filter(|call| {
+                    call.project == folder && !cards.is_answered_optimistically(&call.id)
+                })
                 .collect()
         })
         .unwrap_or_default();

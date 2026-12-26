@@ -108,7 +108,7 @@ impl Workbench {
         chat.announcer.update(cx, |announcer, _| {
             announcer.wear(level, agent.name.as_deref())
         });
-        let mut calls = self.calls_of(chat.target.place(), &agent.id, chat.last_said(cx));
+        let mut calls = self.calls_of(chat.target.place(), &agent.id, chat.last_said(cx), cx);
         if !calls.settled.is_empty() {
             // The answer may be a row heard since the last frame, which would draw it twice.
             let last_row = chat.said_now(cx);

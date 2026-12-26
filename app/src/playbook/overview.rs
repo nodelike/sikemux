@@ -28,13 +28,21 @@ use crate::workbench::Workbench;
 
 const PROC_ROW: &str = "home-proc-row";
 
-pub(super) fn project_asks(bench: &Workbench, folder: &str) -> (Vec<PersonCall>, Vec<PersonCall>) {
+pub(super) fn project_asks(
+    bench: &Workbench,
+    folder: &str,
+    cx: &App,
+) -> (Vec<PersonCall>, Vec<PersonCall>) {
     let place = bench.place();
+    let cards = bench.calls.read(cx);
     let mut active = Vec::new();
     let mut snoozed = Vec::new();
     if let Some(view) = bench.view_at(&place) {
         for call in &view.calls {
-            if call.state == CallState::Open && call.project == folder {
+            if call.state == CallState::Open
+                && call.project == folder
+                && !cards.is_answered_optimistically(&call.id)
+            {
                 if call.snoozed() {
                     snoozed.push(call.clone());
                 } else {
@@ -86,11 +94,11 @@ pub(super) fn own_tasks(bench: &Workbench, folder: &str) -> Vec<TaskView> {
         .unwrap_or_default()
 }
 
-pub(super) fn filter_count(bench: &Workbench, folder: &str, query: &str) -> usize {
+pub(super) fn filter_count(bench: &Workbench, folder: &str, query: &str, cx: &App) -> usize {
     if query.is_empty() {
         return 0;
     }
-    let (active, snoozed) = project_asks(bench, folder);
+    let (active, snoozed) = project_asks(bench, folder, cx);
     let ask_hits = filter_asks(&active, query).len() + filter_asks(&snoozed, query).len();
     let agent_hits = project_agents(bench, folder, query).map_or(0, |agents| agents.open.len());
     let task_hits = own_tasks(bench, folder)
@@ -119,7 +127,7 @@ pub(super) fn page(
     cx: &mut Context<Workbench>,
 ) -> Vec<AnyElement> {
     let t = Tokens::get(cx).clone();
-    let (all_active, all_snoozed) = project_asks(bench, folder);
+    let (all_active, all_snoozed) = project_asks(bench, folder, cx);
     let active_asks = filter_asks(&all_active, query);
     let snoozed_asks = filter_asks(&all_snoozed, query);
     let agents = project_agents(bench, folder, query);

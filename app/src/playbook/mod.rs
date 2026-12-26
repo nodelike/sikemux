@@ -789,7 +789,7 @@ pub fn pane(
     let playbook = bench.playbook_of(folder);
     let query_raw = settings.filter.read(cx).value().to_string();
     let query = query_raw.trim().to_lowercase();
-    let (active_asks, _) = overview::project_asks(bench, folder);
+    let (active_asks, _) = overview::project_asks(bench, folder, cx);
     let has_waiting_asks = !active_asks.is_empty();
 
     let header = top_strip(
@@ -810,7 +810,7 @@ pub fn pane(
                     continue;
                 }
                 let n = match tab {
-                    Tab::Overview => overview::filter_count(bench, folder, &query),
+                    Tab::Overview => overview::filter_count(bench, folder, &query, cx),
                     Tab::Memory => memory::filter_count(settings, playbook, &query),
                     Tab::Decisions => decisions::filter_count(playbook, &query),
                     Tab::Settings => {

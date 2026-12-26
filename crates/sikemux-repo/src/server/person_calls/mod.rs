@@ -797,6 +797,10 @@ impl PersonCalls {
         core.changed(What::View);
     }
 
+    pub(super) fn changed_now(&self, core: &Core) {
+        core.changed(What::ViewNow);
+    }
+
     /// Every call the device view shows: those still open, oldest first, then those answered or
     /// closed lately, newest first.
     pub fn shown(&self) -> Vec<PersonCall> {
@@ -1015,6 +1019,29 @@ impl PersonCalls {
                 Source::Raised | Source::Forwarded { .. } => None,
             })
             .collect()
+    }
+
+    /// Whether `id` is backed by questions and every one of them has already closed.
+    pub(super) fn all_questions_closed(&self, core: &Core, id: &str) -> bool {
+        let ids: Vec<String> = {
+            let book = self.book.locked();
+            let Some(kept) = kept(&book, id) else {
+                return false;
+            };
+            if !matches!(kept.source, Source::Question(_)) {
+                return false;
+            }
+            kept.sources()
+                .filter_map(|source| match source {
+                    Source::Question(id) => Some(id.clone()),
+                    Source::Raised | Source::Forwarded { .. } => None,
+                })
+                .collect()
+        };
+        !ids.is_empty()
+            && ids
+                .iter()
+                .all(|id| !(core.repo_above().questions_is_open)(core, id))
     }
 
     /// Takes the person's answer to the open call `id`, which waits for what came of it.
@@ -1315,7 +1342,7 @@ pub fn snooze(core: &Core, peer: &Peer, params: SnoozeCallParams) -> CoreResult<
         calls.apply_recorded(&mut book, entry);
     }
     (core.repo_above().board_ask_snooze_changed)(core, &project, task_id, &call_id);
-    calls.changed(core);
+    calls.changed_now(core);
     Ok(())
 }
 
