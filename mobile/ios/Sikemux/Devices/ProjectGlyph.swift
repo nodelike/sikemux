@@ -1,0 +1,65 @@
+import SwiftUI
+
+struct ProjectGlyph: View {
+    @Environment(\.palette) private var palette
+    let org: ProjectOrg?
+    var plain = false
+    let size: CGFloat
+
+    var body: some View {
+        if let shared = org?.org, !plain {
+            let hue = Self.orgHue(shared.id)
+            let letter = String(shared.name.prefix(1)).uppercased()
+            let logo = shared.logo.flatMap { OrgLogos.shared.logos[$0] }
+            Group {
+                if let logo {
+                    Image(uiImage: logo)
+                        .resizable()
+                        .scaledToFill()
+                        .accessibilityLabel(shared.name)
+                } else {
+                    Text(letter)
+                        .font(Theme.ui(size * 0.54, .semibold))
+                        .foregroundStyle(Self.hslColor(hue: hue, saturation: 0.6, lightness: 0.68, alpha: 1))
+                }
+            }
+            .frame(width: size, height: size)
+            .background(logo == nil ? Self.hslColor(hue: hue, saturation: 0.5, lightness: 0.5, alpha: 0.2) : .clear)
+            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .task(id: shared.logo) {
+                if let wanted = shared.logo, !wanted.isEmpty { OrgLogos.shared.want(wanted) }
+            }
+            .opacity(faded)
+        } else {
+            IconView(icon: Icons.folder, size: size)
+                .foregroundStyle(palette.live)
+                .opacity(faded)
+        }
+    }
+
+    private var faded: Double { org?.access.isOver == true ? 0.45 : 1 }
+
+    private static func orgHue(_ key: String) -> Double {
+        var hash: UInt32 = 0
+        for scalar in key.unicodeScalars {
+            hash = hash &* 31 &+ scalar.value
+        }
+        return Double(hash % 360) / 360.0
+    }
+
+    private static func hslColor(hue: Double, saturation: Double, lightness: Double, alpha: Double) -> Color {
+        let c = (1 - abs(2 * lightness - 1)) * saturation
+        let x = c * (1 - abs((hue * 6).truncatingRemainder(dividingBy: 2) - 1))
+        let m = lightness - c / 2
+        let (r, g, b): (Double, Double, Double) =
+            switch hue * 6 {
+            case 0..<1: (c, x, 0)
+            case 1..<2: (x, c, 0)
+            case 2..<3: (0, c, x)
+            case 3..<4: (0, x, c)
+            case 4..<5: (x, 0, c)
+            default: (c, 0, x)
+            }
+        return Color(red: r + m, green: g + m, blue: b + m, opacity: alpha)
+    }
+}
