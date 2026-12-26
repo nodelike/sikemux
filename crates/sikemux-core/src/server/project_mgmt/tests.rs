@@ -600,6 +600,20 @@ async fn tier2_bulk_plan_requires_approval_and_supports_reverse_lifo_undo_and_ta
     .await
     .expect("pending approval");
     assert!(pending.as_str().unwrap().contains("sent for approval"));
+    let open_calls = core.harness().questions.open_calls_for_test();
+    let gate = open_calls
+        .iter()
+        .find(|call| {
+            call.title
+                .as_deref()
+                .is_some_and(|t| t.starts_with("Approve project plan"))
+        })
+        .expect("project plan approval ask");
+    assert_eq!(
+        gate.pick, None,
+        "project.apply approval gate must not set a pick"
+    );
+    assert!(gate.action.is_some());
     assert!(
         core.workspaces()
             .projects()

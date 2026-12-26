@@ -548,6 +548,16 @@ impl Questions {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_calls_for_test(&self) -> Vec<PersonCall> {
+        self.state
+            .locked()
+            .open
+            .iter()
+            .map(Question::call)
+            .collect()
+    }
+
     /// Open ask call ids and every page id attached to an open ask in `project`.
     pub(crate) fn open_ask_page_refs(&self, project: &str) -> (HashSet<String>, HashSet<String>) {
         let state = self.state.locked();
