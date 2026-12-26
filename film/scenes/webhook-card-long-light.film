@@ -1,6 +1,6 @@
 # Webhook cards whose name, summary, prompt and payload are all longer than the column.
-stage 860 1000
-window 860 1000
+stage 1360 1500
+window 1360 1500
 replies webhook-card.json
 prefer themeId aura-day
 project storefront shop
