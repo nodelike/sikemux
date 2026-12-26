@@ -1408,6 +1408,8 @@
   "Loading the notes for v{version}…": "Загрузка заметок к v{version}…",
   "Loading the speech model. Try again in a moment.": "Речевая модель загружается. Повторите через мгновение.",
   "Loading…": "Загрузка…",
+  "Local project — not shared with {org}": "Локальный проект — не передан в {org}",
+  "Local project — only its board is shared with {org}": "Локальный проект — в {org} видна только его доска",
   "Lock": "Заблокировать",
   "Locked on this host": "Закреплено за этим хостом",
   "Looking for agents…": "Поиск агентов…",

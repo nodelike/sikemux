@@ -1408,6 +1408,8 @@
   "Loading the notes for v{version}…": "Cargando las notas de v{version}…",
   "Loading the speech model. Try again in a moment.": "Cargando el modelo de voz. Vuelve a intentarlo en un momento.",
   "Loading…": "Cargando…",
+  "Local project — not shared with {org}": "Proyecto local: no se comparte con {org}",
+  "Local project — only its board is shared with {org}": "Proyecto local: solo su tablero se comparte con {org}",
   "Lock": "Bloquear",
   "Locked on this host": "Bloqueado en este host",
   "Looking for agents…": "Buscando agentes…",

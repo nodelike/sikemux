@@ -4,7 +4,7 @@ window 1340 760
 prefer themeId aura-noir
 project storefront shop
 servers chief-header-servers.json
-shared storefront srv_nodelike/org_1
+published storefront srv_nodelike/org_1
 settle 3
 core openChief {"project":"storefront"}
 front Chief storefront

@@ -106,6 +106,8 @@ pub(super) struct Director {
     pub(super) logos: Vec<(String, Vec<u8>)>,
     /// The projects a scene shares with one of its orgs, each by its id and the org's.
     pub(super) shares: Vec<(String, String)>,
+    /// The projects a scene has in one of its orgs' catalogs, each by its id and the org's.
+    pub(super) published: Vec<(String, String)>,
     /// The accounts and plan limits a scene shows over whatever the core says.
     #[cfg(feature = "drive")]
     pub(super) limits: Option<sikemux_gpui::drive::StagedAccounts>,
@@ -316,6 +318,7 @@ impl Director {
         };
         let servers = &self.servers;
         let shares = &self.shares;
+        let published = &self.published;
         #[cfg(feature = "drive")]
         let logos = &self.logos;
         self.cx.update(|cx| {
@@ -360,6 +363,18 @@ impl Director {
                         .collect();
                     moved = account.orgs != theirs;
                     account.orgs = theirs;
+                }
+                for (id, org) in published {
+                    let project = (view.workspace.projects.iter_mut())
+                        .find(|project| project.id == *id && project.org_project.is_none());
+                    if let Some(project) = project {
+                        project.org_project = serde_json::from_value(serde_json::json!({
+                            "orgId": org, "orgProjectId": id, "slug": id,
+                            "role": "contributor", "canWrite": true,
+                        }))
+                        .ok();
+                        moved = true;
+                    }
                 }
                 for (id, org) in shares {
                     let project = (view.workspace.projects.iter_mut())
@@ -1299,6 +1314,10 @@ impl Director {
             "shared" => {
                 let share = (step.text(0)?.to_owned(), step.text(1)?.to_owned());
                 self.shares.push(share);
+            }
+            "published" => {
+                let link = (step.text(0)?.to_owned(), step.text(1)?.to_owned());
+                self.published.push(link);
             }
             "servers" => {
                 self.servers = serde_json::from_slice(&read_beside(&self.scenes, step, 0)?)?;

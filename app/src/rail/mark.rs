@@ -27,13 +27,14 @@ pub(crate) enum PlaceMark {
     },
     /// A workspace's own icon.
     Icon(Option<Icon>),
-    /// A project no org shares.
+    /// A project that is not in an org's catalog, even one whose board an org sees.
     Folder,
 }
 
 impl PlaceMark {
     pub(super) fn of_project(bench: &Workbench, project: Option<&ProjectInfo>) -> Self {
-        let org = project.and_then(|project| {
+        let published = project.filter(|project| project.org_project.is_some());
+        let org = published.and_then(|project| {
             let (id, name) = org_projects::org_of(bench, project)?;
             Some(Self::Org {
                 name: name.to_owned(),
@@ -97,6 +98,31 @@ pub(crate) fn chief_of(
 pub(super) fn org_of<'a>(space: &SpaceInfo, orgs: &'a [AccountOrg]) -> Option<&'a AccountOrg> {
     let id = space.org_id.as_ref()?;
     orgs.iter().find(|org| org.id == *id)
+}
+
+/// What the row of a project outside its workspace's org catalog says on hover, so a folder among
+/// the org's marks is explained, with what the org does see of it.
+pub(super) fn local_tip(
+    bench: &Workbench,
+    project: &ProjectInfo,
+    space: Option<&str>,
+) -> Option<SharedString> {
+    if project.org_project.is_some() {
+        return None;
+    }
+    if let Some((_, org)) = org_projects::org_of(bench, project) {
+        return Some(
+            t!(
+                "Local project — only its board is shared with {org}",
+                org = org
+            )
+            .into(),
+        );
+    }
+    let spaces = &bench.this_view()?.workspace.spaces;
+    let space = spaces.iter().find(|held| Some(held.id.as_str()) == space)?;
+    let org = crate::servers::org_name(bench, space.org_id.as_deref()?)?;
+    Some(t!("Local project — not shared with {org}", org = org).into())
 }
 
 pub(super) fn space_name(space: &SpaceInfo, org: Option<&AccountOrg>) -> SharedString {

@@ -6,8 +6,8 @@ window 1440 900
 prefer themeId aura-noir
 project storefront shop
 servers chief-header-servers.json
-shared storefront srv_nodelike/org_1
-shared payments-api srv_nodelike/org_2
+published storefront srv_nodelike/org_1
+published payments-api srv_nodelike/org_2
 settle 3
 core setSpaces chief-header-spaces.json
 settle 2

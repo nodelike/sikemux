@@ -1408,6 +1408,8 @@
   "Loading the notes for v{version}…": "正在载入 v{version} 的说明…",
   "Loading the speech model. Try again in a moment.": "正在载入语音模型。请稍后再试。",
   "Loading…": "正在载入…",
+  "Local project — not shared with {org}": "本地项目 — 未与 {org} 共享",
+  "Local project — only its board is shared with {org}": "本地项目 — 仅与 {org} 共享看板",
   "Lock": "锁定",
   "Locked on this host": "锁定在此主机",
   "Looking for agents…": "正在查找智能体…",
