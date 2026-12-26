@@ -1,0 +1,91 @@
+{
+  "description": "Cloud state v1, sealed from fixed inputs by crates/sikemux-crypto. Byte strings are unpadded base64url; contexts are UTF-8.",
+  "account": "user_2x7Kq9",
+  "generation": 1,
+  "rootKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "prfSlot": {
+    "description": "key = HKDF-SHA256(ikm prfOutput, salt, info context). wrapped = nonce | AES-256-GCM(key, nonce, aad context, rootKey) | tag.",
+    "prfInput": "c2lrZW11eC1jbG91ZC1hcmstcHJmfHYx",
+    "prfOutput": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+    "context": "sikemux-cloud-ark-prf|v1|user_2x7Kq9|1|cHFyc3R1dnd4eXp7fH1-fw",
+    "key": "3xILO1lmFR4FJqTASq1IQUg2f_27u0MGrfREgTJtk5U",
+    "nonce": "YGFiY2RlZmdoaWpr",
+    "slot": {
+      "kind": "prf",
+      "credentialId": "cHFyc3R1dnd4eXp7fH1-fw",
+      "salt": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
+      "wrapped": "YGFiY2RlZmdoaWprYlrumUkt8fhzs7ABqeSBTtoaGrE5_HZTWuxr5vjsQisluUgPlL7Gd9WcdevD_90Z"
+    }
+  },
+  "passphraseSlot": {
+    "description": "key = Argon2id v1.3(NFC(passphrase) in UTF-8, salt), 32 bytes. wrapped = nonce | AES-256-GCM(key, nonce, aad context, rootKey) | tag.",
+    "memoryKib": 65536,
+    "passes": 3,
+    "lanes": 1,
+    "passphrase": "correct horse battery staple",
+    "context": "sikemux-cloud-ark-passphrase|v1|user_2x7Kq9|1|passphrase-1",
+    "key": "q4HhUgNNr6HT2NA28WZmtbkz8pVmzlCID940Yh-Beeo",
+    "nonce": "kJGSk5SVlpeYmZqb",
+    "slot": {
+      "kind": "passphrase",
+      "id": "passphrase-1",
+      "salt": "gIGCg4SFhoeIiYqLjI2Ojw",
+      "wrapped": "kJGSk5SVlpeYmZqbTnK1s8qVXwMeTouTzKFObx2v1gLVWEyEsYFcNMHu493hOBRU1RkgkJwYgHtdkO1-"
+    }
+  },
+  "passphraseSlotDecomposed": {
+    "description": "key = Argon2id v1.3(NFC(passphrase) in UTF-8, salt), 32 bytes. wrapped = nonce | AES-256-GCM(key, nonce, aad context, rootKey) | tag.",
+    "memoryKib": 65536,
+    "passes": 3,
+    "lanes": 1,
+    "passphrase": "café au lait",
+    "context": "sikemux-cloud-ark-passphrase|v1|user_2x7Kq9|1|passphrase-1",
+    "key": "brOMkmb4gqMrie1kp7adlFaAD9rqRsA5wZ2c8cMAhao",
+    "nonce": "kJGSk5SVlpeYmZqb",
+    "slot": {
+      "kind": "passphrase",
+      "id": "passphrase-1",
+      "salt": "gIGCg4SFhoeIiYqLjI2Ojw",
+      "wrapped": "kJGSk5SVlpeYmZqbrrZjTy0I3WBiS-x3XdRc3Irjn5thWZ9uVDQLiJSRfLMOyXuzTSB48tTWZokhGCj2"
+    }
+  },
+  "objectDek": {
+    "description": "wrapped = nonce | AES-256-GCM(kek, nonce, aad context, dek) | tag.",
+    "kek": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
+    "dek": "wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t8",
+    "objectId": "obj_chat_01",
+    "scopeId": "org_acme",
+    "epoch": 3,
+    "context": "sikemux-cloud-dek|v1|obj_chat_01|org_acme|3",
+    "nonce": "0NHS09TV1tfY2drb",
+    "wrapped": "0NHS09TV1tfY2drbRVHUOaT44ORE2MXtsF97r4Vh97-uZAR6koQSZosNQzlmwC-S1uChTs-rA15wgGe2"
+  },
+  "personalObjectDek": {
+    "description": "wrapped = nonce | AES-256-GCM(kek, nonce, aad context, dek) | tag.",
+    "kek": "sLGys7S1tre4ubq7vL2-v8DBwsPExcbHyMnKy8zNzs8",
+    "dek": "wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t8",
+    "objectId": "obj_chat_01",
+    "scopeId": "user_2x7Kq9",
+    "epoch": 1,
+    "context": "sikemux-cloud-dek|v1|obj_chat_01|user_2x7Kq9|1",
+    "nonce": "2Nna29zd3t_g4eLj",
+    "wrapped": "2Nna29zd3t_g4eLjPWdSp4KKKb3E3yZy6W_fjSE3cq2-NUx1VlQXXHoHzMSfT2QF4bqiMyctGNycki6j"
+  },
+  "assetSeal": {
+    "description": "The share asset v2 scheme with share = `cloud|scopeId` and assetId = `object|objectId|blobId`: key | noncePrefix = HKDF-SHA256(ikm dek, salt `sikemux-share-asset|v2|share`, info assetId), 36 bytes. Chunk i = AES-256-GCM(key, noncePrefix | i as a big-endian u64, aad `sikemux-share-chunk|v2|share|assetId|i|final`) | tag. Real chunks hold defaultChunkSize bytes.",
+    "dek": "wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t8",
+    "scopeId": "org_acme",
+    "objectId": "obj_chat_01",
+    "blobId": "4OHi4-Tl5ufo6err7O3u7w",
+    "share": "cloud|org_acme",
+    "assetId": "object|obj_chat_01|4OHi4-Tl5ufo6err7O3u7w",
+    "defaultChunkSize": 1048576,
+    "chunkSize": 16,
+    "plain": "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWVw",
+    "chunks": [
+      "U2jX4-Vb3ZPtV3xxrghQj8rOjQMu9kR9sIE0rkhYeaA",
+      "D20mstk4ojGc13Vi5c8M_MgWs8SfDzbcJkJsy-GS3ao",
+      "JTZT1dHBKsr_AtcNTbvi90jKxLaF4NEc"
+    ]
+  }
+}
