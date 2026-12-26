@@ -1571,7 +1571,8 @@ pub fn dock(
                     "" => root.name.as_str(),
                     inside => inside,
                 });
-                let parent = path.rsplit_once('/').map_or(".", |(parent, _)| parent);
+                let top = if root.is_some() { "" } else { "." };
+                let parent = path.rsplit_once('/').map_or(top, |(parent, _)| parent);
                 let mark = if *folder {
                     ui::icon(Icon::Folder, 13.)
                         .text_color(tint)

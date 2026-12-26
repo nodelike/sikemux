@@ -161,6 +161,8 @@ pub struct DiscoveredRepo {
     pub path: String,
     pub name: String,
     pub branch: String,
+    #[serde(default)]
+    pub upstream: bool,
     pub ahead: i32,
     pub behind: i32,
     pub changes: usize,

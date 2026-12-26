@@ -136,6 +136,7 @@ pub(crate) async fn project_repo(
                 path: only_path.clone(),
                 name: only.name.clone(),
                 branch: chip.as_ref().map(|c| c.branch.clone()).unwrap_or_default(),
+                upstream: chip.as_ref().is_some_and(|c| c.upstream),
                 ahead: chip.as_ref().map_or(0, |c| c.ahead as i32),
                 behind: chip.as_ref().map_or(0, |c| c.behind as i32),
                 changes: chip.as_ref().map_or(0, |c| c.files as usize),
@@ -156,16 +157,23 @@ pub(crate) async fn project_repo(
             .collect();
         let mut indexed: Vec<(usize, status::DiscoveredRepo)> = stream::iter(entries)
             .map(|(index, name, path, chip)| async move {
-                let (branch, ahead, behind, changes) = match chip {
+                let (branch, upstream, ahead, behind, changes) = match chip {
                     Some(chip) => (
                         chip.branch,
+                        chip.upstream,
                         chip.ahead as i32,
                         chip.behind as i32,
                         chip.files as usize,
                     ),
                     None => match status::git_status(path.clone()).await {
-                        Ok(st) => (st.branch, st.ahead, st.behind, st.files.len()),
-                        Err(_) => (String::new(), 0, 0, 0),
+                        Ok(st) => (
+                            st.branch,
+                            st.upstream.is_some(),
+                            st.ahead,
+                            st.behind,
+                            st.files.len(),
+                        ),
+                        Err(_) => (String::new(), false, 0, 0, 0),
                     },
                 };
                 (
@@ -174,6 +182,7 @@ pub(crate) async fn project_repo(
                         path,
                         name,
                         branch,
+                        upstream,
                         ahead,
                         behind,
                         changes,

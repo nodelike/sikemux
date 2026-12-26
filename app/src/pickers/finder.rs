@@ -565,7 +565,9 @@ fn row(bench: &Workbench, place: usize, cx: &mut Context<Workbench>) -> AnyEleme
     let path = root.map_or(entry, |(_, inside)| inside);
     let (dir, name) = match page {
         Some(page) => ("", page.title.as_str()),
-        None => path.rsplit_once('/').unwrap_or((".", path)),
+        None => path
+            .rsplit_once('/')
+            .unwrap_or((if root.is_some() { "" } else { "." }, path)),
     };
     let mark = match page {
         Some(page) => Some(
