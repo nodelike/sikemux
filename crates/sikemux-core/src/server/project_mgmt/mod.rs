@@ -20,7 +20,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sikemux_calls::board::CardStatus;
 use sikemux_calls::org_catalog::{
-    GitProvider, OrgCatalogProject, OrgCatalogResponse, OrgProjectStatus,
+    GitProvider, OrgCatalogProject, OrgCatalogRepo, OrgCatalogResponse, OrgProjectStatus,
 };
 use sikemux_calls::workspace::{
     AddProjectParams, AttachProjectRepoParams, DetachProjectRepoParams, RemoveProjectParams,
@@ -30,7 +30,7 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::device::OrgRole;
 use sikemux_view::org_catalog::OrgSyncState;
-use sikemux_view::workspace::{ProjectInfo, SpaceInfo};
+use sikemux_view::workspace::{AttachedRepo, ProjectInfo, SpaceInfo};
 use uuid::Uuid;
 
 use crate::cli::protocol::HarnessRequest;
@@ -40,6 +40,7 @@ use crate::server::chat_state::ChatParts;
 use crate::server::org_catalog;
 use crate::server::part::Part;
 use crate::server::parts::Parts;
+use crate::server::remote_state::RemoteParts;
 use crate::server::space::taint::{canonical_org_key, WriteTarget};
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{approvals, workspace, Core};
@@ -1531,6 +1532,302 @@ fn is_ref_id(id: &str) -> bool {
     id.starts_with('$')
 }
 
+fn looks_like_uuid(raw: &str) -> bool {
+    Uuid::parse_str(raw.trim()).is_ok()
+}
+
+fn short_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if looks_like_uuid(trimmed) {
+        trimmed.chars().take(8).collect()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn resolve_org_display_name(core: &Core, space: &SpaceInfo, org_id: &str) -> String {
+    let target_canon = canonical_org_key(org_id);
+    if let Some(name) = core
+        .servers()
+        .all_orgs()
+        .into_iter()
+        .find(|org| org.id == org_id || canonical_org_key(&org.id) == target_canon)
+        .map(|org| org.name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+    {
+        return name;
+    }
+    if let Some(name) = crate::server::shares::org_name(core, org_id)
+        .or_else(|| crate::server::shares::org_name(core, &target_canon))
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+    {
+        return name;
+    }
+    if space
+        .org_id
+        .as_deref()
+        .is_some_and(|space_org| canonical_org_key(space_org) == target_canon)
+        && !space.name.trim().is_empty()
+    {
+        return space.name.trim().to_owned();
+    }
+    if let Some(name) = core
+        .workspaces()
+        .spaces()
+        .into_iter()
+        .find(|s| {
+            s.org_id
+                .as_deref()
+                .is_some_and(|id| canonical_org_key(id) == target_canon)
+        })
+        .map(|s| s.name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+    {
+        return name;
+    }
+    short_id(org_id)
+}
+
+fn human_org_repo_label(repo: &OrgCatalogRepo) -> Option<String> {
+    let alias = repo.alias.trim();
+    if !alias.is_empty() && alias != repo.id && !looks_like_uuid(alias) {
+        return Some(alias.to_owned());
+    }
+    let slug = repo.repo_slug.trim();
+    if !slug.is_empty() {
+        return Some(slug.to_owned());
+    }
+    let remote = repo.remote_url.trim();
+    if !remote.is_empty() {
+        return Some(derive_repo_alias(None, None, None, remote));
+    }
+    None
+}
+
+fn find_catalog_repo_label(
+    catalog: Option<&OrgCatalogResponse>,
+    org_project_id: Option<&str>,
+    repo_id: &str,
+) -> Option<String> {
+    let cat = catalog?;
+    if let Some(proj_id) = org_project_id {
+        if let Some(cp) = cat.projects.iter().find(|p| p.id == proj_id) {
+            if let Some(repo) = cp.repos.iter().find(|r| {
+                r.id == repo_id
+                    || r.alias.eq_ignore_ascii_case(repo_id)
+                    || r.repo_slug.eq_ignore_ascii_case(repo_id)
+            }) {
+                if let Some(label) = human_org_repo_label(repo) {
+                    return Some(label);
+                }
+            }
+        }
+    }
+    for cp in &cat.projects {
+        if let Some(repo) = cp.repos.iter().find(|r| r.id == repo_id) {
+            if let Some(label) = human_org_repo_label(repo) {
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
+fn human_attached_repo_label(
+    repo: &AttachedRepo,
+    catalog: Option<&OrgCatalogResponse>,
+    org_project_id: Option<&str>,
+) -> String {
+    let name = repo.name.trim();
+    if !name.is_empty()
+        && name != repo.id
+        && repo.org_repo_id.as_deref() != Some(name)
+        && !looks_like_uuid(name)
+    {
+        return name.to_owned();
+    }
+    if let Some(org_repo_id) = repo.org_repo_id.as_deref() {
+        if let Some(label) = find_catalog_repo_label(catalog, org_project_id, org_repo_id) {
+            return label;
+        }
+    }
+    if let Some(label) = find_catalog_repo_label(catalog, org_project_id, &repo.id) {
+        return label;
+    }
+    if let Some(slug) = repo
+        .repo_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return slug.to_owned();
+    }
+    if let Some(base) = repo
+        .path
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !looks_like_uuid(s))
+    {
+        return base.to_owned();
+    }
+    if let Some(remote) = repo
+        .remote_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return derive_repo_alias(None, None, None, remote);
+    }
+    short_id(&repo.id)
+}
+
+fn resolve_attached_repo_label_for_project(
+    project: &ProjectInfo,
+    repo: &AttachedRepo,
+    catalog: Option<&OrgCatalogResponse>,
+) -> String {
+    let org_project_id = project
+        .org_project
+        .as_ref()
+        .map(|link| link.org_project_id.as_str());
+    let base = human_attached_repo_label(repo, catalog, org_project_id);
+    let duplicates = project
+        .repos
+        .iter()
+        .filter(|candidate| {
+            human_attached_repo_label(candidate, catalog, org_project_id)
+                .eq_ignore_ascii_case(&base)
+        })
+        .count();
+    if duplicates > 1 {
+        if let Some(slug) = repo
+            .repo_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&base))
+        {
+            return format!("{base} ({slug})");
+        }
+        if let Some(parent) = repo
+            .path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("{parent}/{base}");
+        }
+    }
+    base
+}
+
+fn resolve_org_repo_label(
+    org_repo_id: &str,
+    org_project_id: &str,
+    catalog: Option<&OrgCatalogResponse>,
+    scoped: &[ProjectInfo],
+    all_projects: &[ProjectInfo],
+) -> String {
+    if let Some(label) = find_catalog_repo_label(catalog, Some(org_project_id), org_repo_id) {
+        return label;
+    }
+    for project in scoped.iter().chain(all_projects.iter()) {
+        if let Some(repo) = project
+            .repos
+            .iter()
+            .find(|r| r.org_repo_id.as_deref() == Some(org_repo_id) || r.id == org_repo_id)
+        {
+            return resolve_attached_repo_label_for_project(project, repo, catalog);
+        }
+    }
+    short_id(org_repo_id)
+}
+
+fn resolve_org_project_label(
+    org_proj_id: &str,
+    catalog: Option<&OrgCatalogResponse>,
+    scoped: &[ProjectInfo],
+    all_projects: &[ProjectInfo],
+    planned_org_renames: &HashMap<String, String>,
+) -> String {
+    if let Some(renamed) = planned_org_renames.get(org_proj_id) {
+        return renamed.clone();
+    }
+    if let Some(name) = catalog
+        .and_then(|cat| cat.projects.iter().find(|p| p.id == org_proj_id))
+        .map(|p| p.name.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_owned();
+    }
+    if let Some(name) = scoped
+        .iter()
+        .chain(all_projects.iter())
+        .find(|p| {
+            p.org_project
+                .as_ref()
+                .is_some_and(|link| link.org_project_id == org_proj_id)
+        })
+        .map(|p| p.name.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_owned();
+    }
+    short_id(org_proj_id)
+}
+
+fn effective_local_project_name(
+    project_id: &str,
+    fallback_name: &str,
+    planned_local_renames: &HashMap<String, String>,
+) -> String {
+    planned_local_renames
+        .get(project_id)
+        .cloned()
+        .unwrap_or_else(|| fallback_name.to_owned())
+}
+
+fn format_attach_local_repo_label(raw: &RawOperation, repo_path: &str) -> String {
+    let explicit = raw
+        .alias
+        .as_deref()
+        .or(raw.name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let name = explicit.or_else(|| {
+        Path::new(repo_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+    match name {
+        Some(label) => format!("`{label}` (`{repo_path}`)"),
+        None => format!("`{repo_path}`"),
+    }
+}
+
+fn format_org_attach_repo_label(raw: &RawOperation) -> String {
+    let slug = raw.repo_slug.as_deref().map(str::trim).unwrap_or_default();
+    let alias = raw
+        .alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let slug_tail = slug.rsplit('/').next().unwrap_or(slug);
+    match alias {
+        Some(a) if !a.eq_ignore_ascii_case(slug) && !a.eq_ignore_ascii_case(slug_tail) => {
+            format!("`{a}` (`{slug}`)")
+        }
+        _ => format!("`{slug}`"),
+    }
+}
+
 /// `project.plan`: dry-run, RBAC + boundary check, canonical ordering, and diff preview.
 pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let (agent_id, space) = require_space_chief(core, request)?;
@@ -1616,12 +1913,57 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     std::collections::hash_map::Entry::Vacant(slot) => {
                         let name = raw
                             .name
-                            .clone()
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
                             .unwrap_or_else(|| slot.key().trim_start_matches('$').to_owned());
                         slot.insert((idx, scope, name));
                     }
                 }
             }
+        }
+    }
+
+    // Track planned renames so higher-phase ops in the same plan render the updated human names.
+    let mut planned_local_renames: HashMap<String, String> = HashMap::new();
+    let mut planned_org_renames: HashMap<String, String> = HashMap::new();
+    for raw in &raw_ops {
+        let scope = raw.scope.unwrap_or_else(|| default_scope_for_op(&raw.op));
+        match (raw.op.as_str(), scope) {
+            ("rename", OpScope::Local) => {
+                if let (Some(pid), Some(new_name)) = (
+                    raw.project_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    raw.name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                ) {
+                    let blocked_active_org = !is_ref_id(pid)
+                        && find_scoped_project(&scoped, pid).is_some_and(|p| {
+                            p.org_project
+                                .as_ref()
+                                .is_some_and(|link| link.org_sync_state == OrgSyncState::Active)
+                        });
+                    if !blocked_active_org {
+                        planned_local_renames.insert(pid.to_owned(), new_name.to_owned());
+                    }
+                }
+            }
+            ("rename", OpScope::Org) | ("org_update", _) => {
+                if let Some(new_name) = raw.name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    if let Some((org_proj_id, _, _, _, _)) = resolve_org_project_for_plan(
+                        &scoped,
+                        catalog_opt.as_ref(),
+                        raw.project_id.as_deref(),
+                        raw.org_project_id.as_deref(),
+                    ) {
+                        planned_org_renames.insert(org_proj_id, new_name.to_owned());
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1746,8 +2088,9 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| slugify_name(name));
+                let org_label = resolve_org_display_name(core, &space, &org_id);
                 format!(
-                    "Create shared org project `{name}` (slug `{slug}`, {} repo(s)) in org `{org_id}`",
+                    "Create shared org project `{name}` (slug `{slug}`, {} repo(s)) in `{org_label}`",
                     raw.repos.len()
                 )
             }
@@ -1775,15 +2118,15 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     continue;
                 };
                 if is_ref_id(pid) {
-                    if !defined_refs.contains_key(pid) {
+                    let Some((_, _, ref_name)) = defined_refs.get(pid) else {
                         refusals.push(PlanRefusal {
                             op_index: Some(idx),
                             code: "unknown_ref",
                             reason: format!("Unknown `$ref` `{pid}`."),
                         });
                         continue;
-                    }
-                    format!("Rename `{pid}` -> `{new_name}` (display name only)")
+                    };
+                    format!("Rename local project `{ref_name}` -> `{new_name}` (display name only)")
                 } else if let Some(project) = find_scoped_project(&scoped, pid) {
                     if project
                         .org_project
@@ -1885,8 +2228,14 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     });
                     continue;
                 }
-                let new_name = raw.name.as_deref().unwrap_or(&proj_name);
-                format!("Update shared org project `{proj_name}` -> `{new_name}` (`{org_proj_id}` in `{org_id}`)")
+                let org_label = resolve_org_display_name(core, &space, &org_id);
+                let new_name = raw.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                match new_name {
+                    Some(renamed) if renamed != proj_name => format!(
+                        "Update shared org project `{proj_name}` -> `{renamed}` in `{org_label}`"
+                    ),
+                    _ => format!("Update shared org project `{proj_name}` in `{org_label}`"),
+                }
             }
             ("attach_repo", OpScope::Local) => {
                 let Some(pid) = raw
@@ -1946,7 +2295,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                 }
                 let proj_label = if is_ref_id(pid) {
                     if let Some((_, _, name)) = defined_refs.get(pid) {
-                        name.clone()
+                        effective_local_project_name(pid, name, &planned_local_renames)
                     } else {
                         refusals.push(PlanRefusal {
                             op_index: Some(idx),
@@ -1956,7 +2305,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         continue;
                     }
                 } else if let Some(project) = find_scoped_project(&scoped, pid) {
-                    project.name.clone()
+                    effective_local_project_name(&project.id, &project.name, &planned_local_renames)
                 } else {
                     refusals.push(PlanRefusal {
                         op_index: Some(idx),
@@ -1965,7 +2314,8 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     });
                     continue;
                 };
-                format!("Attach local repo `{repo_path}` to `{proj_label}`")
+                let repo_label = format_attach_local_repo_label(&raw, repo_path);
+                format!("Attach local repo {repo_label} to `{proj_label}`")
             }
             ("detach_repo", OpScope::Local) => {
                 let Some(pid) = raw
@@ -2002,18 +2352,25 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     });
                     continue;
                 };
-                if project.repo_by_id(repo_id).is_none() && project.resolve_repo(repo_id).is_err() {
+                let resolved_repo = project
+                    .repo_by_id(repo_id)
+                    .or_else(|| project.resolve_repo(repo_id).ok());
+                let Some(repo) = resolved_repo else {
                     refusals.push(PlanRefusal {
                         op_index: Some(idx),
                         code: "not_found",
                         reason: format!("Repo `{repo_id}` is not attached to `{}`.", project.name),
                     });
                     continue;
-                }
-                format!(
-                    "Detach repo `{repo_id}` from local project `{}`",
-                    project.name
-                )
+                };
+                let proj_label = effective_local_project_name(
+                    &project.id,
+                    &project.name,
+                    &planned_local_renames,
+                );
+                let repo_label =
+                    resolve_attached_repo_label_for_project(project, repo, catalog_opt.as_ref());
+                format!("Detach repo `{repo_label}` from local project `{proj_label}`")
             }
             ("set_primary_repo", OpScope::Local) => {
                 let Some(pid) = raw
@@ -2050,15 +2407,25 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     });
                     continue;
                 };
-                if project.repo_by_id(repo_id).is_none() && project.resolve_repo(repo_id).is_err() {
+                let resolved_repo = project
+                    .repo_by_id(repo_id)
+                    .or_else(|| project.resolve_repo(repo_id).ok());
+                let Some(repo) = resolved_repo else {
                     refusals.push(PlanRefusal {
                         op_index: Some(idx),
                         code: "not_found",
                         reason: format!("Repo `{repo_id}` is not attached to `{}`.", project.name),
                     });
                     continue;
-                }
-                format!("Set primary repo of `{}` to `{repo_id}`", project.name)
+                };
+                let proj_label = effective_local_project_name(
+                    &project.id,
+                    &project.name,
+                    &planned_local_renames,
+                );
+                let repo_label =
+                    resolve_attached_repo_label_for_project(project, repo, catalog_opt.as_ref());
+                format!("Set primary repo of `{proj_label}` to `{repo_label}`")
             }
             ("merge", OpScope::Local) => {
                 has_merge_or_connect = true;
@@ -2148,10 +2515,21 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     if source_failed {
                         continue;
                     }
+                    let target_label = effective_local_project_name(
+                        target_id,
+                        target_name,
+                        &planned_local_renames,
+                    );
+                    let source_labels: Vec<String> = sources
+                        .iter()
+                        .map(|s| {
+                            effective_local_project_name(&s.id, &s.name, &planned_local_renames)
+                        })
+                        .collect();
                     format!(
-                        "Merge {} local project(s) [{}] into new local project `{target_name}` ({target_id})",
+                        "Merge {} local project(s) [{}] into new local project `{target_label}`",
                         sources.len(),
-                        sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+                        source_labels.join(", ")
                     )
                 } else {
                     let Some(target) = find_scoped_project(&scoped, target_id) else {
@@ -2165,10 +2543,14 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     match merge::preview_merge(core, target, &sources, &space, stop_chief) {
                         Ok(preview) => {
                             warnings.extend(preview.warnings.clone());
+                            let target_label = effective_local_project_name(
+                                &target.id,
+                                &preview.target_name,
+                                &planned_local_renames,
+                            );
                             format!(
-                                "Merge [{}] into `{}` (+{} repo(s), {} chat(s), {} task(s), {} note(s), {} decision(s))",
+                                "Merge [{}] into `{target_label}` (+{} repo(s), {} chat(s), {} task(s), {} note(s), {} decision(s))",
                                 preview.source_names.join(", "),
-                                preview.target_name,
                                 preview.repos_to_attach,
                                 preview.chats_to_move,
                                 preview.tasks_to_move,
@@ -2228,7 +2610,9 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                 };
                 let local_label = if is_ref_id(pid) {
                     match defined_refs.get(pid) {
-                        Some((_, _, name)) => name.clone(),
+                        Some((_, _, name)) => {
+                            effective_local_project_name(pid, name, &planned_local_renames)
+                        }
                         None => {
                             refusals.push(PlanRefusal {
                                 op_index: Some(idx),
@@ -2239,7 +2623,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         }
                     }
                 } else if let Some(project) = find_scoped_project(&scoped, pid) {
-                    project.name.clone()
+                    effective_local_project_name(&project.id, &project.name, &planned_local_renames)
                 } else {
                     refusals.push(PlanRefusal {
                         op_index: Some(idx),
@@ -2261,8 +2645,9 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     });
                     continue;
                 };
+                let org_label = resolve_org_display_name(core, &space, &org_id);
                 format!(
-                    "Connect local project `{local_label}` to org project `{}` (`{org_proj_id}`)",
+                    "Connect local project `{local_label}` to org project `{}` in `{org_label}`",
                     cat_project.name
                 )
             }
@@ -2323,7 +2708,9 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                 };
                 let proj_name = if is_ref_id(pid) {
                     match defined_refs.get(pid) {
-                        Some((_, _, name)) => name.clone(),
+                        Some((_, _, name)) => {
+                            effective_local_project_name(pid, name, &planned_local_renames)
+                        }
                         None => {
                             refusals.push(PlanRefusal {
                                 op_index: Some(idx),
@@ -2345,7 +2732,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         });
                         continue;
                     }
-                    project.name.clone()
+                    effective_local_project_name(&project.id, &project.name, &planned_local_renames)
                 } else {
                     refusals.push(PlanRefusal {
                         op_index: Some(idx),
@@ -2354,10 +2741,20 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     });
                     continue;
                 };
-                let publish_name = raw.name.as_deref().unwrap_or(&proj_name);
-                format!(
-                    "Publish local project `{proj_name}` to shared org `{org_id}` as `{publish_name}`"
-                )
+                let org_label = resolve_org_display_name(core, &space, &org_id);
+                let publish_name = raw
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&proj_name);
+                if publish_name == proj_name {
+                    format!("Publish local project `{proj_name}` to `{org_label}`")
+                } else {
+                    format!(
+                        "Publish local project `{proj_name}` to `{org_label}` as `{publish_name}`"
+                    )
+                }
             }
             ("org_attach_repo", _) => {
                 let org_id = match resolve_target_org_id(&space, raw.org_id.as_deref()) {
@@ -2435,8 +2832,15 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     });
                     continue;
                 }
-                let slug = raw.repo_slug.as_deref().unwrap_or_default();
-                format!("Attach org repo `{slug}` to shared org project `{proj_name}` (`{org_proj_id}` in `{org_id}`)")
+                let org_label = resolve_org_display_name(core, &space, &org_id);
+                let effective_proj_name = planned_org_renames
+                    .get(&org_proj_id)
+                    .map(String::as_str)
+                    .unwrap_or(&proj_name);
+                let repo_label = format_org_attach_repo_label(&raw);
+                format!(
+                    "Attach org repo {repo_label} to shared org project `{effective_proj_name}` in `{org_label}`"
+                )
             }
             ("org_detach_repo", _) => {
                 let org_id = match resolve_target_org_id(&space, raw.org_id.as_deref()) {
@@ -2505,7 +2909,21 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     });
                     continue;
                 };
-                format!("Detach org repo `{org_repo_id}` from shared org project `{proj_name}` (`{org_proj_id}` in `{org_id}`)")
+                let org_label = resolve_org_display_name(core, &space, &org_id);
+                let effective_proj_name = planned_org_renames
+                    .get(&org_proj_id)
+                    .map(String::as_str)
+                    .unwrap_or(&proj_name);
+                let repo_label = resolve_org_repo_label(
+                    org_repo_id,
+                    &org_proj_id,
+                    catalog_opt.as_ref(),
+                    &scoped,
+                    &all_projects,
+                );
+                format!(
+                    "Detach org repo `{repo_label}` from shared org project `{effective_proj_name}` in `{org_label}`"
+                )
             }
             ("org_archive", _) => {
                 let org_id = match resolve_target_org_id(&space, raw.org_id.as_deref()) {
@@ -2557,7 +2975,12 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     });
                     continue;
                 }
-                format!("Archive shared org project `{proj_name}` (`{org_proj_id}` in `{org_id}`)")
+                let org_label = resolve_org_display_name(core, &space, &org_id);
+                let effective_proj_name = planned_org_renames
+                    .get(&org_proj_id)
+                    .map(String::as_str)
+                    .unwrap_or(&proj_name);
+                format!("Archive shared org project `{effective_proj_name}` in `{org_label}`")
             }
             ("org_restore", _) => {
                 let org_id = match resolve_target_org_id(&space, raw.org_id.as_deref()) {
@@ -2623,7 +3046,15 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     });
                     continue;
                 };
-                format!("Restore archived shared org project `{org_proj_id}` in `{org_id}`")
+                let org_label = resolve_org_display_name(core, &space, &org_id);
+                let proj_label = resolve_org_project_label(
+                    org_proj_id,
+                    catalog_opt.as_ref(),
+                    &scoped,
+                    &all_projects,
+                    &planned_org_renames,
+                );
+                format!("Restore archived shared org project `{proj_label}` in `{org_label}`")
             }
             (other, _) => {
                 refusals.push(PlanRefusal {
@@ -2812,7 +3243,14 @@ pub(crate) async fn tool_apply(
             "summary": plan.summary,
         });
         let space_badge = match space.org_id.as_deref() {
-            Some(org) => format!("Org Space: {} ({})", space.name, canonical_org_key(org)),
+            Some(org) => {
+                let org_label = resolve_org_display_name(core, &space, org);
+                if org_label.eq_ignore_ascii_case(space.name.trim()) {
+                    format!("Org Space: {}", space.name)
+                } else {
+                    format!("Org Space: {} ({org_label})", space.name)
+                }
+            }
             None => format!("Personal Space: {}", space.name),
         };
         let call_ctx = crate::server::plugins::caller_of(core, request);
@@ -3760,9 +4198,18 @@ pub(crate) async fn tool_undo(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         repo_id: previous_primary_repo_id.clone(),
                     },
                 ) {
-                    Ok(_) => reverted.push(format!(
-                        "Restored primary repo `{previous_primary_repo_id}` on `{project_id}`"
-                    )),
+                    Ok(updated) => {
+                        let repo_label = updated
+                            .repo_by_id(&previous_primary_repo_id)
+                            .map(|repo| {
+                                resolve_attached_repo_label_for_project(&updated, repo, None)
+                            })
+                            .unwrap_or_else(|| short_id(&previous_primary_repo_id));
+                        reverted.push(format!(
+                            "Restored primary repo `{repo_label}` on `{}`",
+                            updated.name
+                        ));
+                    }
                     Err(e) => errors.push(e.to_string()),
                 }
             }
@@ -3772,6 +4219,17 @@ pub(crate) async fn tool_undo(core: &Arc<Core>, request: &HarnessRequest) -> Res
                 name,
                 primary,
             } => {
+                let repo_label = name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(ToOwned::to_owned)
+                    })
+                    .unwrap_or_else(|| path.display().to_string());
                 match workspace::attach_project_repo(
                     core,
                     AttachProjectRepoParams {
@@ -3783,10 +4241,9 @@ pub(crate) async fn tool_undo(core: &Arc<Core>, request: &HarnessRequest) -> Res
                 )
                 .await
                 {
-                    Ok(_) => reverted.push(format!(
-                        "Re-attached `{}` to `{project_id}`",
-                        path.display()
-                    )),
+                    Ok(updated) => {
+                        reverted.push(format!("Re-attached `{repo_label}` to `{}`", updated.name))
+                    }
                     Err(e) => errors.push(e.to_string()),
                 }
             }
@@ -3794,6 +4251,19 @@ pub(crate) async fn tool_undo(core: &Arc<Core>, request: &HarnessRequest) -> Res
                 project_id,
                 repo_id,
             } => {
+                let (proj_label, repo_label) = core
+                    .workspaces()
+                    .project_info(&project_id)
+                    .map(|project| {
+                        let repo_label = project
+                            .repo_by_id(&repo_id)
+                            .map(|repo| {
+                                resolve_attached_repo_label_for_project(&project, repo, None)
+                            })
+                            .unwrap_or_else(|| short_id(&repo_id));
+                        (project.name, repo_label)
+                    })
+                    .unwrap_or_else(|| (short_id(&project_id), short_id(&repo_id)));
                 match workspace::detach_project_repo(
                     core,
                     DetachProjectRepoParams {
@@ -3802,7 +4272,7 @@ pub(crate) async fn tool_undo(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     },
                 ) {
                     Ok(_) => {
-                        reverted.push(format!("Detached repo `{repo_id}` from `{project_id}`"))
+                        reverted.push(format!("Detached repo `{repo_label}` from `{proj_label}`"))
                     }
                     Err(e) => errors.push(e.to_string()),
                 }
@@ -3820,9 +4290,7 @@ pub(crate) async fn tool_undo(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         patch,
                     },
                 ) {
-                    Ok(_) => reverted.push(format!(
-                        "Restored project `{project_id}` name to `{previous_name}`"
-                    )),
+                    Ok(_) => reverted.push(format!("Restored project name to `{previous_name}`")),
                     Err(e) => errors.push(e.to_string()),
                 }
             }
@@ -3831,6 +4299,11 @@ pub(crate) async fn tool_undo(core: &Arc<Core>, request: &HarnessRequest) -> Res
                 path,
                 created_managed_dir,
             } => {
+                let proj_label = core
+                    .workspaces()
+                    .project_info(&project_id)
+                    .map(|p| p.name)
+                    .unwrap_or_else(|| short_id(&project_id));
                 match workspace::remove_project(
                     core,
                     RemoveProjectParams {
@@ -3842,7 +4315,7 @@ pub(crate) async fn tool_undo(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         if created_managed_dir {
                             let _ = std::fs::remove_dir(&path);
                         }
-                        reverted.push(format!("Removed created local project `{project_id}`"));
+                        reverted.push(format!("Removed created local project `{proj_label}`"));
                     }
                     Err(e) => errors.push(e.to_string()),
                 }

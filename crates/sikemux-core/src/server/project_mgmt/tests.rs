@@ -2192,3 +2192,284 @@ async fn publish_org_repo_inspection_and_reconcile_populate_org_repo_metadata() 
         assert!(entry["path"].as_str().is_some_and(|p| !p.is_empty()));
     }
 }
+
+#[tokio::test]
+async fn approval_card_resolves_human_repo_and_project_names_instead_of_uuids() {
+    use sikemux_calls::org_catalog::OrgCatalogRepo;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = Core::new(Default::default(), Some(dir.path())).expect("core");
+    setup_space_chief(
+        &core,
+        "space-swishx",
+        "SwishX",
+        Some("org_swishx"),
+        "chief-swishx",
+    );
+
+    let primary_dir = make_git_dir(dir.path(), "sales-academy-mobile");
+    let web_dir = make_git_dir(dir.path(), "sales-academy-web");
+    let legacy_dir = make_git_dir(dir.path(), "sales-academy-legacy");
+    let extra_dir = make_git_dir(dir.path(), "sales-academy-docs");
+
+    let academy = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: primary_dir,
+            name: Some("Academy".into()),
+            id: Some("proj-academy".into()),
+            space: Some("space-swishx".into()),
+        },
+    )
+    .await
+    .expect("add academy");
+
+    let after_web = workspace::attach_project_repo(
+        &core,
+        AttachProjectRepoParams {
+            project_id: academy.id.clone(),
+            path: web_dir,
+            name: Some("sales-academy-web".into()),
+            primary: false,
+        },
+    )
+    .await
+    .expect("attach web");
+    let web_repo_uuid = after_web
+        .repos
+        .iter()
+        .find(|r| r.name == "sales-academy-web")
+        .expect("web repo")
+        .id
+        .clone();
+
+    let after_legacy = workspace::attach_project_repo(
+        &core,
+        AttachProjectRepoParams {
+            project_id: academy.id.clone(),
+            path: legacy_dir,
+            name: Some("sales-academy-legacy".into()),
+            primary: false,
+        },
+    )
+    .await
+    .expect("attach legacy");
+    let legacy_repo_uuid = after_legacy
+        .repos
+        .iter()
+        .find(|r| r.name == "sales-academy-legacy")
+        .expect("legacy repo")
+        .id
+        .clone();
+
+    let org_project_uuid = "11111111-2222-3333-4444-555555555555";
+    let org_repo_uuid = "4e96ad3b-1380-4108-9185-251f0c094126";
+    let archived_org_uuid = "99999999-8888-7777-6666-555555555555";
+
+    let mut active_org_proj = sample_org_project(
+        "org_swishx",
+        org_project_uuid,
+        "Academy Catalog",
+        ProjectRole::Lead,
+        true,
+        true,
+        OrgProjectStatus::Active,
+    );
+    active_org_proj.repos.push(OrgCatalogRepo {
+        id: org_repo_uuid.into(),
+        alias: "sales-academy-web".into(),
+        provider: GitProvider::Github,
+        remote_url: "https://github.com/swishx/sales-academy-web.git".into(),
+        repo_slug: "swishx/sales-academy-web".into(),
+        default_branch: Some("main".into()),
+        project_hash: None,
+        created_at: "2026-12-26T00:00:00Z".into(),
+    });
+    let archived_org_proj = sample_org_project(
+        "org_swishx",
+        archived_org_uuid,
+        "Legacy Portal",
+        ProjectRole::Lead,
+        true,
+        true,
+        OrgProjectStatus::Archived,
+    );
+
+    seed_org_catalog(
+        &core,
+        "org_swishx",
+        OrgRole::Admin,
+        true,
+        vec![active_org_proj, archived_org_proj],
+    );
+
+    // 1. Tier 2 local bulk plan inside the org Space: exercises the full `project.plan` ->
+    //    `project.apply` -> blocking approval card pipeline end-to-end.
+    let local_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-swishx",
+            "project.plan",
+            json!({
+                "summary": "Clean up Academy local repos",
+                "operations": [
+                    { "op": "create", "scope": "local", "ref": "$draft", "name": "Draft Hub" },
+                    { "op": "rename", "projectId": "$draft", "name": "Academy Docs" },
+                    { "op": "attach_repo", "projectId": "$draft", "repoPath": extra_dir.to_string_lossy() },
+                    { "op": "set_primary_repo", "projectId": academy.id, "repoId": web_repo_uuid },
+                    { "op": "detach_repo", "projectId": academy.id, "repoId": legacy_repo_uuid }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("local bulk plan");
+    assert_eq!(
+        local_plan["valid"], true,
+        "refusals: {:?}",
+        local_plan["refusals"]
+    );
+    assert_eq!(local_plan["requiresApproval"], true);
+
+    let pending = tool_apply(
+        &core,
+        &make_request(
+            "chief-swishx",
+            "project.apply",
+            json!({ "planId": local_plan["planId"] }),
+        ),
+    )
+    .await
+    .expect("pending approval");
+    assert!(pending.as_str().unwrap().contains("sent for approval"));
+
+    let open_calls = core.harness().questions.open_calls_for_test();
+    let gate = open_calls
+        .iter()
+        .find(|call| {
+            call.title
+                .as_deref()
+                .is_some_and(|t| t.starts_with("Approve project plan"))
+        })
+        .expect("project plan approval card");
+    let card_text = &gate.question;
+    assert!(
+        card_text.contains("Scope: Org Space: SwishX\n"),
+        "approval card should show human org space name without raw org id:\n{card_text}"
+    );
+    assert!(
+        card_text.contains("Set primary repo of `Academy` to `sales-academy-web`"),
+        "approval card missing human set_primary_repo line:\n{card_text}"
+    );
+    assert!(
+        card_text.contains("Detach repo `sales-academy-legacy` from local project `Academy`"),
+        "approval card missing human detach_repo line:\n{card_text}"
+    );
+    assert!(
+        card_text.contains("Rename local project `Draft Hub` -> `Academy Docs`"),
+        "approval card missing resolved planned ref name:\n{card_text}"
+    );
+    assert!(
+        card_text.contains("`sales-academy-docs`") && card_text.contains("to `Academy Docs`"),
+        "approval card missing repo basename or planned renamed project:\n{card_text}"
+    );
+    for forbidden in [
+        web_repo_uuid.as_str(),
+        legacy_repo_uuid.as_str(),
+        "org_swishx",
+        "$draft",
+    ] {
+        assert!(
+            !card_text.contains(forbidden),
+            "approval card must not leak raw id `{forbidden}`:\n{card_text}"
+        );
+    }
+
+    // 2. Tier 3 shared org plan: verify every org operation diff line resolves human repo,
+    //    project, and org names instead of raw UUIDs or org IDs.
+    let org_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-swishx",
+            "project.plan",
+            json!({
+                "summary": "Clean up Academy org catalog",
+                "operations": [
+                    { "op": "create", "scope": "local", "ref": "$draft", "name": "Draft Hub" },
+                    { "op": "rename", "projectId": "$draft", "name": "Academy Docs" },
+                    { "op": "publish_org", "projectId": "$draft" },
+                    { "op": "org_update", "orgProjectId": org_project_uuid, "name": "Sales Academy" },
+                    {
+                        "op": "org_attach_repo",
+                        "orgProjectId": org_project_uuid,
+                        "provider": "github",
+                        "remoteUrl": "https://github.com/swishx/sales-academy-api.git",
+                        "repoSlug": "swishx/sales-academy-api"
+                    },
+                    { "op": "org_detach_repo", "orgProjectId": org_project_uuid, "orgRepoId": org_repo_uuid },
+                    { "op": "org_archive", "orgProjectId": org_project_uuid },
+                    { "op": "org_restore", "orgProjectId": archived_org_uuid }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("org plan");
+    assert_eq!(
+        org_plan["valid"], true,
+        "refusals: {:?}",
+        org_plan["refusals"]
+    );
+    assert_eq!(org_plan["requiresApproval"], true);
+
+    let diff: Vec<String> = org_plan["diff"]
+        .as_array()
+        .expect("diff array")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    let joined_diff = diff.join("\n");
+
+    assert!(
+        diff.iter()
+            .any(|line| line == "Publish local project `Academy Docs` to `SwishX`"),
+        "expected org display name in publish_org diff, got:\n{joined_diff}"
+    );
+    assert!(
+        diff.iter().any(|line| line
+            == "Update shared org project `Academy Catalog` -> `Sales Academy` in `SwishX`"),
+        "expected human project & org names in org_update diff, got:\n{joined_diff}"
+    );
+    assert!(
+        diff.iter().any(|line| line
+            == "Attach org repo `swishx/sales-academy-api` to shared org project `Sales Academy` in `SwishX`"),
+        "expected human repo slug & project name in org_attach_repo diff, got:\n{joined_diff}"
+    );
+    assert!(
+        diff.iter().any(|line| line
+            == "Detach org repo `sales-academy-web` from shared org project `Sales Academy` in `SwishX`"),
+        "expected human org repo & project names in org_detach_repo diff, got:\n{joined_diff}"
+    );
+    assert!(
+        diff.iter()
+            .any(|line| line == "Archive shared org project `Sales Academy` in `SwishX`"),
+        "expected human project & org names in org_archive diff, got:\n{joined_diff}"
+    );
+    assert!(
+        diff.iter()
+            .any(|line| line == "Restore archived shared org project `Legacy Portal` in `SwishX`"),
+        "expected human archived project name in org_restore diff, got:\n{joined_diff}"
+    );
+    for forbidden in [
+        org_project_uuid,
+        org_repo_uuid,
+        archived_org_uuid,
+        "org_swishx",
+        "$draft",
+    ] {
+        assert!(
+            !joined_diff.contains(forbidden),
+            "org plan diff must not leak raw id `{forbidden}`:\n{joined_diff}"
+        );
+    }
+}
