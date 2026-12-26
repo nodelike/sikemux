@@ -4,6 +4,7 @@ use gpui_kit::{div, AnyElement, Context, IntoElement, ParentElement, Styled};
 
 use crate::hosts::Place;
 use crate::icons::Icon;
+use crate::org_projects::Access;
 use crate::ui::{self, Button, Variant};
 use crate::workbench::Workbench;
 
@@ -15,13 +16,14 @@ pub fn none_yet(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
     let attach = (project.filter(|project| !project.space_home && !cloning))
         .filter(|_| bench.place() == Place::This)
         .map(|project| project.id.clone());
-    let elsewhere = (project.filter(|_| attach.is_some()))
+    let elsewhere = (project.filter(|project| !project.space_home && !cloning))
+        .filter(|project| !Access::of(project).ended())
         .filter(|project| crate::org_projects::elsewhere(project).next().is_some())
         .cloned();
     let attach = attach.filter(|_| elsewhere.is_none());
     let (title, said) = if elsewhere.is_some() {
         (
-            t!("The code isn't on this computer yet"),
+            t!("The code isn't on this host yet"),
             t!("Get it to follow its changes, branches and worktrees here."),
         )
     } else if cloning {

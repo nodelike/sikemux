@@ -948,7 +948,7 @@ fn surfaces(
         let (kind, command) = (surface.kind, surface.command);
         let nothing_here = match kind {
             PaneKind::Git => !has_repos,
-            PaneKind::Files => !workbench.has_files_here(),
+            PaneKind::Files => !workbench.shows_files(),
             _ => false,
         };
         if nothing_here && front != Some(kind) {

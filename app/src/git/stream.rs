@@ -1227,7 +1227,10 @@ impl RepoStream {
                 GitPane::pull,
             )
         });
-        let publishes = pane.publishes();
+        let publishes = match pane.status_ok() {
+            Some(_) => pane.publishes(),
+            None => !section.listed.upstream && !section.listed.branch.is_empty(),
+        };
         let push = (ahead > 0 || publishes || pane.busy == Some(BusyOp::Push)).then(|| {
             let (label, tip) = if publishes {
                 (t!("Publish"), t!("Publish to {remote}", remote = remote))

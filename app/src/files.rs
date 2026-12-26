@@ -858,7 +858,11 @@ fn row_view(
         .gap(px(5.))
         .rounded(theme::radius_2())
         .text_size(crate::theme::ui_text(TEXT_XS))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(if row.root {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
         .text_color(ink)
         .when(active, |row| row.bg(t.surface_chosen))
         .when(!active, |row| {

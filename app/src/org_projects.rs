@@ -154,7 +154,7 @@ pub(crate) fn access_line(
     )
 }
 
-/// The repositories of `project` this computer has no copy of.
+/// The repositories of `project` this host has no copy of.
 pub(crate) fn elsewhere(project: &ProjectInfo) -> impl Iterator<Item = &AttachedRepo> {
     (project.repos.iter()).filter(|repo| repo.path.is_none() && repo.org_repo_id.is_some())
 }

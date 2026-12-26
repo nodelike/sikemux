@@ -168,7 +168,8 @@ made for other apps.
 - Files shows a project's only folder as a flat tree, under one line with its branch and how
   much changed. Several repositories and folders are bold rows of one tree, the main one open,
   each with its branch and a dot when it changed; hover opens a terminal there. The rail drops
-  Files and Changes while a project has nothing here for them.
+  Changes while no repository is here. Files stays while the project has files here or a
+  repository elsewhere to get, which its empty page offers with **Get the code…**.
 - Repositories this host has no copy of fold to one muted **Not on this host (N)** line under
   Files and Changes, each offering **Clone** and **Link folder…** on hover.
 - Finder and `+` rows name the repository only when there are several to tell apart. A few
