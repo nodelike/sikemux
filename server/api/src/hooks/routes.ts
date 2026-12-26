@@ -2,11 +2,18 @@ import type { Services } from "../app.ts";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Hook, HookAccepted, HookHeader } from "@sikemux/protocol";
 import { hookMethodValues } from "@sikemux/protocol";
+import {
+  defaultHookSealPubkeyId,
+  parseHookSealPubkey,
+  sealHookPayload,
+} from "@sikemux/protocol/hook-seal";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
-import { sql } from "kysely";
+import { sql, type Kysely, type Transaction } from "kysely";
 
 import { requireIdentity, type AuthEnv } from "../auth.ts";
+import { SCOPE_ID_RE } from "../cloud-state/store.ts";
+import type { Tables } from "../db.ts";
 import {
   ApiFailure,
   badRequest,
@@ -56,6 +63,32 @@ function hostKey(c: Context<AuthEnv>): string {
   return key;
 }
 
+/**
+ * Checks whether `userId` may register, subscribe to, or delete webhooks for `scopeId`.
+ * Personal scopes match `personal:<userId>` directly; shared scopes require active `scope_members`.
+ */
+export async function isAuthorizedScope(
+  db: Kysely<Tables> | Transaction<Tables>,
+  scopeId: string,
+  userId: string,
+): Promise<boolean> {
+  if (!SCOPE_ID_RE.test(scopeId)) return false;
+  if (scopeId.startsWith("personal:")) return scopeId === `personal:${userId}`;
+  const member = await db
+    .selectFrom("scope_members")
+    .select("user_id")
+    .where("scope_id", "=", scopeId)
+    .where("user_id", "=", userId)
+    .where("revoked_at", "is", null)
+    .executeTakeFirst();
+  return member !== undefined;
+}
+
+function normalizeCapabilities(caps: readonly string[] | undefined): string[] {
+  if (!caps || caps.length === 0) return [];
+  return [...new Set(caps)];
+}
+
 /** Hosts adding and removing the webhook addresses that reach them wherever they are. */
 export function hookRoutes({
   database: { db },
@@ -81,51 +114,138 @@ export function hookRoutes({
 
   app.post("/", hooksEnabled, asHost, async (c) => {
     const key = hostKey(c);
-    const { token } = await readBody(c, "HookAdd");
-    const hook = await db.transaction().execute(async (trx) => {
-      await trx
-        .selectFrom("devices")
-        .select("key")
-        .where("key", "=", key)
-        .forUpdate()
-        .execute();
-      const held = await trx
-        .selectFrom("hooks")
-        .select((eb) => eb.fn.countAll<string>().as("count"))
-        .where("host_key", "=", key)
-        .executeTakeFirstOrThrow();
-      if (Number(held.count) >= HOOK_OPTIONS.hooksPerHost)
+    const userId = c.get("identity").userId;
+    const {
+      token,
+      scopeId,
+      triggerId,
+      sealPubkeyId,
+      sealPubkey,
+      requiredCapabilities,
+      ttlSeconds,
+    } = await readBody(c, "HookAdd");
+
+    if (scopeId !== undefined) {
+      const allowed = await isAuthorizedScope(db, scopeId, userId);
+      if (!allowed)
         throw new ApiFailure(
-          409,
-          "conflict",
-          `A host may have ${HOOK_OPTIONS.hooksPerHost} webhooks.`,
+          403,
+          "forbidden",
+          "You are not an active member of this webhook scope.",
         );
+    }
+
+    let resolvedSealPubkeyId: string | null = sealPubkeyId ?? null;
+    if (sealPubkey !== undefined) {
+      try {
+        parseHookSealPubkey(sealPubkey);
+      } catch (error) {
+        throw badRequest(
+          error instanceof Error ? error.message : "Invalid sealPubkey.",
+        );
+      }
+      resolvedSealPubkeyId =
+        sealPubkeyId ?? defaultHookSealPubkeyId(sealPubkey);
+    }
+
+    const normalizedCaps = normalizeCapabilities(requiredCapabilities);
+    const resolvedTtlSeconds =
+      ttlSeconds ??
+      Math.floor(
+        (scopeId !== undefined
+          ? HOOK_OPTIONS.scopeKeptMs
+          : HOOK_OPTIONS.keptMs) / 1000,
+      );
+
+    const hook = await db.transaction().execute(async (trx) => {
+      if (scopeId !== undefined) {
+        await sql`select pg_advisory_xact_lock(hashtext(${`hooks:${scopeId}`}))`.execute(
+          trx,
+        );
+        const held = await trx
+          .selectFrom("hooks")
+          .select((eb) => eb.fn.countAll<string>().as("count"))
+          .where("scope_id", "=", scopeId)
+          .executeTakeFirstOrThrow();
+        if (Number(held.count) >= HOOK_OPTIONS.hooksPerScope)
+          throw new ApiFailure(
+            409,
+            "conflict",
+            `A scope may have ${HOOK_OPTIONS.hooksPerScope} webhooks.`,
+          );
+      } else {
+        await trx
+          .selectFrom("devices")
+          .select("key")
+          .where("key", "=", key)
+          .forUpdate()
+          .execute();
+        const held = await trx
+          .selectFrom("hooks")
+          .select((eb) => eb.fn.countAll<string>().as("count"))
+          .where("host_key", "=", key)
+          .where("scope_id", "is", null)
+          .executeTakeFirstOrThrow();
+        if (Number(held.count) >= HOOK_OPTIONS.hooksPerHost)
+          throw new ApiFailure(
+            409,
+            "conflict",
+            `A host may have ${HOOK_OPTIONS.hooksPerHost} webhooks.`,
+          );
+      }
       return trx
         .insertInto("hooks")
         .values({
           id: randomBytes(16).toString("hex"),
-          user_id: c.get("identity").userId,
+          user_id: userId,
           host_key: key,
           token_sha256: sha256(token),
+          scope_id: scopeId ?? null,
+          trigger_id: triggerId ?? null,
+          seal_pubkey_id: resolvedSealPubkeyId,
+          seal_pubkey: sealPubkey ?? null,
+          required_capabilities: normalizedCaps,
+          ttl_seconds: resolvedTtlSeconds,
         })
-        .returning(["id", "created_at"])
+        .returning([
+          "id",
+          "created_at",
+          "scope_id",
+          "trigger_id",
+          "seal_pubkey_id",
+        ])
         .executeTakeFirstOrThrow();
     });
     const body: Hook = {
       id: hook.id,
       url: `${apiOrigin}/v1/hooks/${hook.id}/${token}`,
       createdAt: hook.created_at.toISOString(),
+      ...(hook.scope_id ? { scopeId: hook.scope_id } : {}),
+      ...(hook.trigger_id ? { triggerId: hook.trigger_id } : {}),
+      ...(hook.seal_pubkey_id ? { sealPubkeyId: hook.seal_pubkey_id } : {}),
     };
     return c.json(body, 201);
   });
 
   app.delete("/:hookId", hooksEnabled, asHost, async (c) => {
     const key = hostKey(c);
-    await db
-      .deleteFrom("hooks")
-      .where("id", "=", c.req.param("hookId"))
-      .where("host_key", "=", key)
-      .execute();
+    const userId = c.get("identity").userId;
+    const hookId = c.req.param("hookId");
+    const existing = await db
+      .selectFrom("hooks")
+      .select(["id", "host_key", "scope_id", "user_id"])
+      .where("id", "=", hookId)
+      .executeTakeFirst();
+    if (existing) {
+      const canDelete =
+        existing.host_key === key ||
+        (existing.scope_id !== null &&
+          (await isAuthorizedScope(db, existing.scope_id, userId))) ||
+        (existing.host_key === null && existing.user_id === userId);
+      if (canDelete) {
+        await db.deleteFrom("hooks").where("id", "=", hookId).execute();
+      }
+    }
     hosts.checkIdle(key);
     return c.body(null, 204);
   });
@@ -134,9 +254,9 @@ export function hookRoutes({
 }
 
 /**
- * What senders post to a webhook. The request waits here, for a day at most, until its host's
- * connection takes it. Each webhook has its own limit, since one sender's addresses serve many
- * accounts.
+ * What senders post to a webhook. Scope-bound webhooks seal payloads at ingress under the scope's
+ * public key (zero plaintext persisted) and queue deliveries for atomic lease claim across any
+ * online capable host in the scope; legacy host-bound hooks retain direct per-host delivery.
  */
 export function hookReceiveRoutes({
   database: { db },
@@ -182,7 +302,15 @@ export function hookReceiveRoutes({
       }
       const hook = await db
         .selectFrom("hooks")
-        .select(["host_key", "token_sha256"])
+        .select([
+          "host_key",
+          "token_sha256",
+          "scope_id",
+          "seal_pubkey_id",
+          "seal_pubkey",
+          "required_capabilities",
+          "ttl_seconds",
+        ])
         .where("id", "=", id)
         .executeTakeFirst();
       if (!hook || !timingSafeEqual(hook.token_sha256, sha256(token)))
@@ -199,26 +327,124 @@ export function hookReceiveRoutes({
       });
       if (headers.length > MAX_HEADERS)
         throw badRequest(`A webhook takes at most ${MAX_HEADERS} headers.`);
-      const body = Buffer.from(await c.req.arrayBuffer());
+      const method = oneOf(
+        "method",
+        c.req.method.toLowerCase(),
+        hookMethodValues,
+      );
+      const rawBody = Buffer.from(await c.req.arrayBuffer());
 
+      let storedMethod = method;
+      let storedHeaders = JSON.stringify(headers);
+      let storedQuery = query;
+      let storedBody = rawBody;
+      let sealedPayload: string | null = null;
+      let payloadBytes = rawBody.length;
+
+      if (hook.seal_pubkey) {
+        const plaintext = Buffer.from(
+          JSON.stringify({
+            method,
+            headers,
+            query,
+            body: rawBody.toString("base64"),
+          }),
+          "utf8",
+        );
+        try {
+          sealedPayload = sealHookPayload(plaintext, hook.seal_pubkey, {
+            hookId: id,
+            scopeId: hook.scope_id ?? "legacy",
+            sealPubkeyId: hook.seal_pubkey_id ?? "v1",
+          });
+        } finally {
+          plaintext.fill(0);
+          rawBody.fill(0);
+        }
+        storedMethod = "post";
+        storedHeaders = "[]";
+        storedQuery = "";
+        storedBody = Buffer.alloc(0);
+        payloadBytes = sealedPayload.length;
+      }
+
+      const requiredCaps = hook.required_capabilities ?? [];
       const delivery = await db.transaction().execute(async (trx) => {
-        await trx
-          .selectFrom("devices")
-          .select("key")
-          .where("key", "=", hook.host_key)
-          .forUpdate()
-          .execute();
+        if (hook.scope_id) {
+          await sql`select pg_advisory_xact_lock(hashtext(${`hook_queue:${hook.scope_id}`}))`.execute(
+            trx,
+          );
+          const waiting = await trx
+            .selectFrom("hook_deliveries")
+            .select((eb) => [
+              eb.fn.countAll<string>().as("count"),
+              sql<string>`coalesce(sum(length(body) + coalesce(length(sealed_payload), 0)), 0)`.as(
+                "bytes",
+              ),
+            ])
+            .where("scope_id", "=", hook.scope_id)
+            .where("status", "in", ["queued", "leased", "waiting_capability"])
+            .executeTakeFirstOrThrow();
+          if (
+            Number(waiting.count) >= HOOK_OPTIONS.waitingPerScope ||
+            Number(waiting.bytes) + payloadBytes >
+              HOOK_OPTIONS.waitingBytesPerScope
+          )
+            throw new ApiFailure(
+              429,
+              "rate_limited",
+              "The webhook's scope has as many requests waiting as it may hold.",
+            );
+          const initialStatus = hosts.hasCapableHost(
+            hook.scope_id,
+            requiredCaps,
+          )
+            ? ("queued" as const)
+            : ("waiting_capability" as const);
+          return trx
+            .insertInto("hook_deliveries")
+            .values({
+              hook_id: id,
+              host_key: hook.host_key,
+              scope_id: hook.scope_id,
+              status: initialStatus,
+              required_capabilities: requiredCaps,
+              sealed_payload: sealedPayload,
+              expires_at: sql<Date>`now() + make_interval(secs => ${hook.ttl_seconds})`,
+              method: storedMethod,
+              headers: storedHeaders,
+              query: storedQuery,
+              body: storedBody,
+            })
+            .returning("id")
+            .executeTakeFirstOrThrow();
+        }
+
+        if (hook.host_key) {
+          await trx
+            .selectFrom("devices")
+            .select("key")
+            .where("key", "=", hook.host_key)
+            .forUpdate()
+            .execute();
+        }
         const waiting = await trx
           .selectFrom("hook_deliveries")
           .select((eb) => [
             eb.fn.countAll<string>().as("count"),
-            sql<string>`coalesce(sum(length(body)), 0)`.as("bytes"),
+            sql<string>`coalesce(sum(length(body) + coalesce(length(sealed_payload), 0)), 0)`.as(
+              "bytes",
+            ),
           ])
-          .where("host_key", "=", hook.host_key)
+          .$if(hook.host_key !== null, (q) =>
+            q.where("host_key", "=", hook.host_key),
+          )
+          .$if(hook.host_key === null, (q) => q.where("hook_id", "=", id))
           .executeTakeFirstOrThrow();
         if (
           Number(waiting.count) >= HOOK_OPTIONS.waitingPerHost ||
-          Number(waiting.bytes) + body.length > HOOK_OPTIONS.waitingBytesPerHost
+          Number(waiting.bytes) + payloadBytes >
+            HOOK_OPTIONS.waitingBytesPerHost
         )
           throw new ApiFailure(
             429,
@@ -230,19 +456,25 @@ export function hookReceiveRoutes({
           .values({
             hook_id: id,
             host_key: hook.host_key,
-            method: oneOf(
-              "method",
-              c.req.method.toLowerCase(),
-              hookMethodValues,
-            ),
-            headers: JSON.stringify(headers),
-            query,
-            body,
+            scope_id: null,
+            status: "queued",
+            required_capabilities: [],
+            sealed_payload: sealedPayload,
+            expires_at: sql<Date>`now() + make_interval(secs => ${hook.ttl_seconds})`,
+            method: storedMethod,
+            headers: storedHeaders,
+            query: storedQuery,
+            body: storedBody,
           })
           .returning("id")
           .executeTakeFirstOrThrow();
       });
-      hosts.wake(hook.host_key);
+
+      if (hook.scope_id) {
+        hosts.wakeScope(hook.scope_id, hook.host_key, requiredCaps);
+      } else if (hook.host_key) {
+        hosts.wake(hook.host_key);
+      }
       const accepted: HookAccepted = { id: delivery.id };
       return c.json(accepted, 202);
     },

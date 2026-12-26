@@ -9,6 +9,7 @@ mod aead;
 pub mod asset;
 pub mod base32;
 pub mod epoch;
+pub mod hook_seal;
 pub mod identity;
 pub mod keybag;
 pub mod object;

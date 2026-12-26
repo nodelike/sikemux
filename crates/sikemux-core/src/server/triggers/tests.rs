@@ -261,6 +261,7 @@ async fn webhook_where_filter_skips_non_matching_deliveries_before_creating_boar
                 }
             }))
             .unwrap(),
+            scope_id: None,
         },
     )
     .unwrap();
@@ -307,6 +308,7 @@ async fn webhook_where_filter_skips_non_matching_deliveries_before_creating_boar
                 }
             }))
             .unwrap(),
+            scope_id: None,
         },
     )
     .unwrap();
@@ -638,6 +640,12 @@ async fn mirrored_webhook_delivery_returns_unhandled_without_deleting_remote_hoo
         headers: Vec::new(),
         query: String::new(),
         body: STANDARD.encode(br#"{"ok":true}"#),
+        scope_id: None,
+        trigger_id: None,
+        fencing_epoch: None,
+        seal_pubkey_id: None,
+        sealed_payload: None,
+        required_capabilities: None,
     };
 
     // Delivery for a mirrored/stood-down hook must return handled=false and NEVER DELETE remotely.
@@ -752,6 +760,12 @@ async fn standby_or_unleased_webhook_delivery_defers_for_retry_while_filtered_an
         headers: Vec::new(),
         query: String::new(),
         body: STANDARD.encode(serde_json::to_vec(&body).unwrap()),
+        scope_id: None,
+        trigger_id: None,
+        fencing_epoch: None,
+        seal_pubkey_id: None,
+        sealed_payload: None,
+        required_capabilities: None,
     };
 
     // 1. Standby host must return handled=false without polluting DedupeStore.
@@ -849,4 +863,238 @@ async fn standby_or_unleased_webhook_delivery_defers_for_retry_while_filtered_an
             .len(),
         count_after_first
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scope_sealed_webhook_unseals_filters_dedupes_and_never_deletes_unowned_scope_hooks() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use iroh::SecretKey;
+    use sikemux_crypto::hook_seal::{seal_hook_payload, HookSealContext, HookSealKeyPair};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::accounts::hooks::{HookDelivery as Received, HookMethod};
+    use crate::server::remote_state::RemoteParts;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::ServerCore;
+
+    let deletes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let spy = tokio::spawn({
+        let deletes = deletes.clone();
+        async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if let Some(first_line) = req.lines().next() {
+                    let parts: Vec<&str> = first_line.split_whitespace().collect();
+                    if parts.len() >= 2 && parts[0] == "DELETE" {
+                        deletes.locked().push(parts[1].to_owned());
+                    }
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    core.remote()
+        .stand_in(SecretKey::generate(), Some("user_2abc"), Vec::new());
+    core.remote().set_accounts_api(&base);
+
+    let project_dir = dir.path().join("sealed-repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let hook_id = "dddddddddddddddddddddddddddddddd";
+    let unowned_scope_hook = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let scope_id = "org:acme";
+    let keypair = Arc::new(HookSealKeyPair::generate().unwrap());
+    let pubkey = keypair.public();
+    let pubkey_id = pubkey.pubkey_id();
+
+    let filter = webhook_filter::WebhookFilter::parse(&json!({
+        "action": "labeled",
+        "label.name": "triage"
+    }))
+    .unwrap();
+
+    core.triggers().change(|state| {
+        state.next_id = 50;
+        state.triggers.push(Trigger {
+            id: 50,
+            agent_id: "agent-chief".into(),
+            board: Some(folder.clone()),
+            work_project: None,
+            work_id: None,
+            title: "Sealed PR triage".into(),
+            prompt: "Handle sealed PR".into(),
+            when: TriggerWhen::Webhook {
+                url: "https://hooks.example/sealed".into(),
+            },
+            next_at: None,
+            hook_id: Some(hook_id.into()),
+            paused: None,
+            ci: None,
+            park: None,
+            rundeck: None,
+            check: None,
+            watch: None,
+            mail: None,
+            webhook_filter: filter,
+            stopped: None,
+            set: None,
+            held: Vec::new(),
+            dropped: 0,
+            from_github: false,
+        });
+    });
+
+    let seal_received = |delivery_id: &str, target_hook: &str, payload_body: serde_json::Value| {
+        let plain = serde_json::to_vec(&json!({
+            "method": "post",
+            "headers": [{ "name": "x-github-event", "value": "pull_request" }],
+            "query": "env=prod",
+            "body": STANDARD.encode(serde_json::to_vec(&payload_body).unwrap()),
+        }))
+        .unwrap();
+        let ctx = HookSealContext {
+            hook_id: target_hook,
+            scope_id,
+            seal_pubkey_id: &pubkey_id,
+        };
+        let sealed = seal_hook_payload(&plain, &pubkey, &ctx).unwrap();
+        Received {
+            id: delivery_id.into(),
+            hook: target_hook.into(),
+            received_at: "2026-12-26T10:00:00Z".into(),
+            method: HookMethod::Post,
+            headers: Vec::new(),
+            query: String::new(),
+            body: String::new(),
+            scope_id: Some(scope_id.into()),
+            trigger_id: Some("trig_sealed".into()),
+            fencing_epoch: Some(3),
+            seal_pubkey_id: Some(pubkey_id.clone()),
+            sealed_payload: Some(sealed),
+            required_capabilities: Some(vec!["repo:acme/web".into()]),
+        }
+    };
+
+    let matching_payload = json!({
+        "action": "labeled",
+        "sender": { "login": "nodelike" },
+        "label": { "name": "triage" },
+        "repository": { "full_name": "acme/web" },
+        "pull_request": {
+            "number": 99,
+            "title": "Sealed PR",
+            "state": "open",
+            "draft": false,
+            "labels": [{ "name": "triage" }]
+        }
+    });
+
+    // 1. Before scope seal key is loaded on this host -> NACK (handled=false) for cross-host failover.
+    assert!(
+        !crate::server::hooks::handle_for_test(
+            &core,
+            seal_received("deliv-sealed-1", hook_id, matching_payload.clone()),
+        ),
+        "missing scope seal key must defer delivery for failover"
+    );
+
+    // 2. Register scope seal key locally.
+    crate::server::hooks::register_scope_seal_key(&core, scope_id, &pubkey_id, keypair);
+
+    // 3. Non-matching sealed payload is unsealed, filtered out pre-LLM, and ACKed without card creation.
+    assert!(crate::server::hooks::handle_for_test(
+        &core,
+        seal_received(
+            "deliv-sealed-filtered",
+            hook_id,
+            json!({
+                "action": "opened",
+                "sender": { "login": "nodelike" },
+                "repository": { "full_name": "acme/web" },
+                "pull_request": { "number": 98, "title": "Skip me", "state": "open", "draft": false, "labels": [] }
+            }),
+        ),
+    ));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(crate::server::board::project_view(&core, &folder)
+        .cards
+        .is_empty());
+
+    // 4. Matching sealed payload unseals locally and creates exactly one board card.
+    assert!(crate::server::hooks::handle_for_test(
+        &core,
+        seal_received("deliv-sealed-1", hook_id, matching_payload.clone()),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !crate::server::board::project_view(&core, &folder)
+                .cards
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sealed matching payload must unseal and create board card");
+    assert_eq!(
+        crate::server::board::project_view(&core, &folder)
+            .cards
+            .len(),
+        1
+    );
+
+    // 5. Re-delivering the exact same delivery_id is idempotent (ACKed, zero duplicate cards).
+    assert!(crate::server::hooks::handle_for_test(
+        &core,
+        seal_received("deliv-sealed-1", hook_id, matching_payload.clone()),
+    ));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        crate::server::board::project_view(&core, &folder)
+            .cards
+            .len(),
+        1
+    );
+
+    // 6. Scope webhook with no local trigger returns handled=false and NEVER calls DELETE /v1/hooks/{id}.
+    assert!(
+        !crate::server::hooks::handle_for_test(
+            &core,
+            seal_received("deliv-unowned-scope", unowned_scope_hook, matching_payload),
+        ),
+        "unowned scope webhook must NACK for failover, not delete remote URL"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        deletes.locked().is_empty(),
+        "scope webhook must never be deleted when absent locally: {:?}",
+        *deletes.locked()
+    );
+
+    spy.abort();
 }
