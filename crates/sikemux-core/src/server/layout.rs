@@ -997,6 +997,39 @@ pub(crate) fn front_project(core: &Core) -> Option<String> {
     core.layouts().layout.locked().active_project.clone()
 }
 
+/// Leaf views `(kind, target)` inside `project_id`'s currently active tab.
+pub(crate) fn active_views_in_project(core: &Core, project_id: &str) -> Vec<(PaneKind, String)> {
+    fn collect_views(pane: &Pane, out: &mut Vec<(PaneKind, String)>) {
+        match pane {
+            Pane::View { kind, target, .. } => out.push((*kind, target.clone())),
+            Pane::Split { panes, .. } => {
+                for child in panes {
+                    collect_views(child, out);
+                }
+            }
+        }
+    }
+    let active_override = asker().and_then(|device| {
+        core.layouts()
+            .fronts
+            .locked()
+            .get(&device)
+            .and_then(|front| front.active.get(&format!("project:{project_id}")).cloned())
+            .flatten()
+    });
+    let layout = core.layouts().layout.locked();
+    let Some(strip) = layout.projects.get(project_id) else {
+        return Vec::new();
+    };
+    let active_tab_id = active_override.as_deref().or(strip.active.as_deref());
+    let Some(tab) = active_tab_id.and_then(|id| strip.tabs.iter().find(|tab| tab.id == id)) else {
+        return Vec::new();
+    };
+    let mut views = Vec::new();
+    collect_views(&tab.pane, &mut views);
+    views
+}
+
 fn strip<'a>(
     layout: &'a mut Layout,
     project: &str,
@@ -1608,7 +1641,9 @@ pub(crate) fn activate_project(core: &Core, params: ActivateProjectParams) -> Co
         strip(layout, &params.project)?;
         bring_forward(layout, &At::project(&params.project));
         Ok(())
-    })
+    })?;
+    super::git::prioritize_project(core, &params.project);
+    Ok(())
 }
 
 /// Puts a view beside one of a tab's views: a new view of `kind` showing

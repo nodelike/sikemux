@@ -16,7 +16,7 @@ use sikemux_process::sync::Locked;
 
 /// The longest repository path a client may name.
 pub const MAX_REPO_PATH_BYTES: usize = 4 * 1024;
-const MAX_WATCHED_REPOS: usize = 64;
+const MAX_WATCHED_REPOS: usize = 512;
 
 /// What a change to a repository's own state, under `.git`, is listed as
 /// among the paths that moved.
@@ -226,11 +226,18 @@ pub type Changed = Arc<dyn Fn(&[String], Option<Vec<String>>) + Send + Sync>;
 
 /// The repositories watched, by [`repo_key`].
 #[derive(Default)]
-pub struct Watches(Mutex<HashMap<String, Watched>>);
+pub struct Watches(Mutex<WatchesInner>);
+
+#[derive(Default)]
+struct WatchesInner {
+    repos: HashMap<String, Watched>,
+    #[cfg(target_os = "macos")]
+    stream: Option<fsevent::MacWatcher>,
+}
 
 struct Watched {
     #[cfg(target_os = "macos")]
-    _watcher: fsevent::MacWatcher,
+    sink: RootSink,
     #[cfg(not(target_os = "macos"))]
     _watcher: RecommendedWatcher,
     projects: Arc<Mutex<Vec<String>>>,
@@ -243,11 +250,134 @@ impl Drop for Watched {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct RootSink {
+    root: PathBuf,
+    tx: tokio::sync::mpsc::Sender<WatchMessage>,
+    rescan: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "macos")]
+struct MultiRootRouter {
+    sinks: Vec<RootSink>,
+}
+
+#[cfg(target_os = "macos")]
+impl MultiRootRouter {
+    fn new(mut sinks: Vec<RootSink>) -> Self {
+        sinks.sort_by(|a, b| {
+            b.root
+                .as_os_str()
+                .len()
+                .cmp(&a.root.as_os_str().len())
+                .then_with(|| a.root.cmp(&b.root))
+        });
+        Self { sinks }
+    }
+
+    fn dispatch(&self, events: &[(PathBuf, bool)]) {
+        enum Batch {
+            Empty,
+            Changes(Vec<PathBuf>),
+            Rescan,
+        }
+        let mut batches: Vec<Batch> = (0..self.sinks.len()).map(|_| Batch::Empty).collect();
+        for (path, force_rescan) in events {
+            if *force_rescan {
+                let all = path.as_os_str().is_empty();
+                for (sink, batch) in self.sinks.iter().zip(batches.iter_mut()) {
+                    if all || path.starts_with(&sink.root) || sink.root.starts_with(path) {
+                        *batch = Batch::Rescan;
+                    }
+                }
+                continue;
+            }
+            for (sink, batch) in self.sinks.iter().zip(batches.iter_mut()) {
+                if matches!(batch, Batch::Rescan) {
+                    continue;
+                }
+                if path.starts_with(&sink.root) {
+                    if should_ignore(&sink.root, path) {
+                        continue;
+                    }
+                    match batch {
+                        Batch::Empty => *batch = Batch::Changes(vec![path.clone()]),
+                        Batch::Changes(changes) => {
+                            changes.push(path.clone());
+                            if changes.len() > MAX_BATCH_CHANGES {
+                                *batch = Batch::Rescan;
+                            }
+                        }
+                        Batch::Rescan => {}
+                    }
+                } else if sink.root.starts_with(path) {
+                    *batch = Batch::Rescan;
+                }
+            }
+        }
+        for (sink, batch) in self.sinks.iter().zip(batches) {
+            let message = match batch {
+                Batch::Empty => continue,
+                Batch::Changes(changes) => WatchMessage::Changes(changes),
+                Batch::Rescan => WatchMessage::Rescan,
+            };
+            if matches!(
+                sink.tx.try_send(message),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+            ) {
+                sink.rescan.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Collapses nested roots so one shared FSEventStream never registers both an ancestor
+/// and its descendant, while [`MultiRootRouter`] still fans events out to every matching sink.
+#[cfg(target_os = "macos")]
+fn minimal_watch_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut sorted = roots.to_vec();
+    sorted.sort_by(|a, b| {
+        a.as_os_str()
+            .len()
+            .cmp(&b.as_os_str().len())
+            .then_with(|| a.cmp(b))
+    });
+    let mut minimal: Vec<PathBuf> = Vec::with_capacity(sorted.len());
+    for root in sorted {
+        if !minimal.iter().any(|ancestor| root.starts_with(ancestor)) {
+            minimal.push(root);
+        }
+    }
+    minimal
+}
+
+#[cfg(target_os = "macos")]
+impl WatchesInner {
+    fn rebuild_stream(&mut self) {
+        self.stream = None;
+        if self.repos.is_empty() {
+            return;
+        }
+        let sinks: Vec<RootSink> = self
+            .repos
+            .values()
+            .map(|watched| watched.sink.clone())
+            .collect();
+        let all_roots: Vec<PathBuf> = sinks.iter().map(|sink| sink.root.clone()).collect();
+        let watch_roots = minimal_watch_roots(&all_roots);
+        match fsevent::MacWatcher::start_multi(watch_roots, MultiRootRouter::new(sinks)) {
+            Ok(stream) => self.stream = Some(stream),
+            Err(error) => eprintln!("sikemux core: coalesced FSEvents stream failed: {error}"),
+        }
+    }
+}
+
 impl Watches {
     /// Watches exactly the folders `projects` names once it holds the watch,
     /// telling `changed` as they move.
     pub fn follow(&self, projects: impl FnOnce() -> Vec<PathBuf>, changed: &Changed) {
-        let mut watched = self.0.locked();
+        let mut inner = self.0.locked();
         let mut wanted: HashMap<String, BTreeSet<String>> = HashMap::new();
         for project in projects() {
             let Some(path) = project.to_str() else {
@@ -257,38 +387,51 @@ impl Watches {
                 wanted.entry(key).or_default().insert(path.to_owned());
             }
         }
-        let dropped: Vec<String> = watched
+        let dropped: Vec<String> = inner
+            .repos
             .keys()
             .filter(|key| !wanted.contains_key(*key))
             .cloned()
             .collect();
+        let mut topology_changed = !dropped.is_empty();
         for key in dropped {
-            watched.remove(&key);
+            inner.repos.remove(&key);
             generations().repos.remove(&key);
         }
+        let mut added: Vec<(String, Vec<String>)> = Vec::new();
         for (key, names) in wanted {
             let names: Vec<String> = names.into_iter().collect();
-            if let Some(repo) = watched.get(&key) {
+            if let Some(repo) = inner.repos.get(&key) {
                 *repo.projects.locked() = names;
                 continue;
             }
-            if watched.len() >= MAX_WATCHED_REPOS {
+            if inner.repos.len() >= MAX_WATCHED_REPOS {
                 continue;
             }
             match start(&key, names.clone(), changed.clone()) {
                 Ok(repo) => {
-                    watched.insert(key.clone(), repo);
-                    bump(&key, None);
-                    changed(&names, None);
+                    inner.repos.insert(key.clone(), repo);
+                    topology_changed = true;
+                    added.push((key, names));
                 }
                 Err(error) => eprintln!("sikemux core: {key} goes unwatched: {error}"),
             }
+        }
+        #[cfg(target_os = "macos")]
+        if topology_changed || (inner.stream.is_none() && !inner.repos.is_empty()) {
+            inner.rebuild_stream();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = topology_changed;
+        for (key, names) in added {
+            bump(&key, None);
+            changed(&names, None);
         }
     }
 
     /// Drops any active watcher covering `prefix` or a folder under it.
     pub fn unwatch_prefix(&self, prefix: &Path) {
-        let mut watched = self.0.locked();
+        let mut inner = self.0.locked();
         let canonical = sikemux_process::files::real_path(prefix).ok();
         let matches = |candidate: &Path| {
             candidate.starts_with(prefix)
@@ -296,7 +439,8 @@ impl Watches {
                     .as_deref()
                     .is_some_and(|real| candidate.starts_with(real))
         };
-        let keys: Vec<String> = watched
+        let keys: Vec<String> = inner
+            .repos
             .iter()
             .filter(|(key, repo)| {
                 matches(Path::new(key))
@@ -308,10 +452,17 @@ impl Watches {
             })
             .map(|(key, _)| key.clone())
             .collect();
+        let removed = !keys.is_empty();
         for key in keys {
-            watched.remove(&key);
+            inner.repos.remove(&key);
             generations().repos.remove(&key);
         }
+        #[cfg(target_os = "macos")]
+        if removed {
+            inner.rebuild_stream();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = removed;
     }
 }
 
@@ -331,7 +482,11 @@ fn start(key: &str, projects: Vec<String>, changed: Changed) -> Result<Watched, 
     let rescan_requested = Arc::new(AtomicBool::new(false));
     let root = PathBuf::from(key);
     #[cfg(target_os = "macos")]
-    let watcher = fsevent::MacWatcher::start(root.clone(), tx, rescan_requested.clone())?;
+    let sink = RootSink {
+        root: root.clone(),
+        tx,
+        rescan: rescan_requested.clone(),
+    };
     #[cfg(not(target_os = "macos"))]
     let watcher = {
         let callback_root = root.clone();
@@ -368,6 +523,9 @@ fn start(key: &str, projects: Vec<String>, changed: Changed) -> Result<Watched, 
         changed,
     ));
     Ok(Watched {
+        #[cfg(target_os = "macos")]
+        sink,
+        #[cfg(not(target_os = "macos"))]
         _watcher: watcher,
         projects,
         live,
@@ -574,10 +732,8 @@ mod fsevent {
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
 
-    use super::{should_ignore, should_skip_dir, WatchMessage, MAX_BATCH_CHANGES};
+    use super::{should_skip_dir, MultiRootRouter};
 
     type CFRef = *mut c_void;
     type CFIndex = c_long;
@@ -701,9 +857,7 @@ mod fsevent {
     }
 
     struct StreamContext {
-        root: PathBuf,
-        tx: tokio::sync::mpsc::Sender<WatchMessage>,
-        rescan: Arc<AtomicBool>,
+        router: MultiRootRouter,
     }
 
     pub struct MacWatcher {
@@ -717,19 +871,14 @@ mod fsevent {
     unsafe impl Sync for MacWatcher {}
 
     impl MacWatcher {
-        pub fn start(
-            root: PathBuf,
-            tx: tokio::sync::mpsc::Sender<WatchMessage>,
-            rescan: Arc<AtomicBool>,
-        ) -> Result<Self, String> {
+        pub fn start_multi(roots: Vec<PathBuf>, router: MultiRootRouter) -> Result<Self, String> {
+            if roots.is_empty() {
+                return Err("cannot start FSEvents stream with no roots".into());
+            }
             let queue = shared_queue()?;
-            let watch_paths = cf_path_array(std::slice::from_ref(&root))
-                .ok_or_else(|| "could not encode watched path for FSEvents".to_owned())?;
-            let context_ptr = Box::into_raw(Box::new(StreamContext {
-                root: root.clone(),
-                tx,
-                rescan,
-            }));
+            let watch_paths = cf_path_array(&roots)
+                .ok_or_else(|| "could not encode watched paths for FSEvents".to_owned())?;
+            let context_ptr = Box::into_raw(Box::new(StreamContext { router }));
             let stream_context = FSEventStreamContext {
                 version: 0,
                 info: context_ptr.cast(),
@@ -760,12 +909,14 @@ mod fsevent {
                 }
                 return Err("could not create FSEvents stream".into());
             }
-            let excluded = exclusion_paths(&root);
-            if let Some(cf_excluded) = cf_path_array(&excluded) {
-                // SAFETY: stream and cf_excluded are valid non-null CoreFoundation handles.
-                unsafe {
-                    FSEventStreamSetExclusionPaths(stream, cf_excluded);
-                    CFRelease(cf_excluded);
+            let excluded = exclusion_paths_for_roots(&roots);
+            if !excluded.is_empty() {
+                if let Some(cf_excluded) = cf_path_array(&excluded) {
+                    // SAFETY: stream and cf_excluded are valid non-null CoreFoundation handles.
+                    unsafe {
+                        FSEventStreamSetExclusionPaths(stream, cf_excluded);
+                        CFRelease(cf_excluded);
+                    }
                 }
             }
             // SAFETY: stream and queue are valid; on start failure the stream is torn down immediately.
@@ -797,7 +948,7 @@ mod fsevent {
 
     extern "C" fn release_context(info: *const c_void) {
         if !info.is_null() {
-            // SAFETY: info came from Box::into_raw in MacWatcher::start and is released once by CoreServices.
+            // SAFETY: info came from Box::into_raw in MacWatcher::start_multi and is released once by CoreServices.
             unsafe {
                 drop(Box::from_raw(info as *mut StreamContext));
             }
@@ -818,43 +969,47 @@ mod fsevent {
         // SAFETY: info points to our live StreamContext for the duration of the stream.
         let ctx = unsafe { &*(info as *const StreamContext) };
         let paths = event_paths as *const *const c_char;
-        let mut changes = Vec::new();
+        let mut events = Vec::with_capacity(num_events);
         for index in 0..num_events {
             // SAFETY: FSEvents guarantees event_flags and event_paths each hold num_events valid entries.
             let (flag, raw) = unsafe { (*event_flags.add(index), *paths.add(index)) };
             if flag & K_FS_EVENT_STREAM_EVENT_FLAG_HISTORY_DONE != 0 {
                 continue;
             }
-            if flag & RESCAN_FLAGS != 0 {
-                send(ctx, WatchMessage::Rescan);
-                return;
-            }
+            let force_rescan = flag & RESCAN_FLAGS != 0;
             if raw.is_null() {
+                if force_rescan {
+                    events.push((PathBuf::new(), true));
+                }
                 continue;
             }
             // SAFETY: each non-null FSEvents path entry is a NUL-terminated C string valid for this callback.
             let bytes = unsafe { CStr::from_ptr(raw) }.to_bytes();
             let path = PathBuf::from(OsStr::from_bytes(bytes));
-            if !should_ignore(&ctx.root, &path) {
-                changes.push(path);
-                if changes.len() > MAX_BATCH_CHANGES {
-                    send(ctx, WatchMessage::Rescan);
-                    return;
-                }
-            }
+            events.push((path, force_rescan));
         }
-        if !changes.is_empty() {
-            send(ctx, WatchMessage::Changes(changes));
+        if !events.is_empty() {
+            ctx.router.dispatch(&events);
         }
     }
 
-    fn send(ctx: &StreamContext, message: WatchMessage) {
-        if matches!(
-            ctx.tx.try_send(message),
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
-        ) {
-            ctx.rescan.store(true, Ordering::Release);
+    fn exclusion_paths_for_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+        if let [only] = roots {
+            return exclusion_paths(only);
         }
+        let mut excluded = Vec::with_capacity(MAX_EXCLUSION_PATHS);
+        for root in roots {
+            for name in ["Library", ".cache", "target", "node_modules", ".build"] {
+                let candidate = root.join(name);
+                if candidate.is_dir() && !excluded.contains(&candidate) {
+                    excluded.push(candidate);
+                    if excluded.len() >= MAX_EXCLUSION_PATHS {
+                        return excluded;
+                    }
+                }
+            }
+        }
+        excluded
     }
 
     fn cf_path_array(paths: &[PathBuf]) -> Option<CFRef> {

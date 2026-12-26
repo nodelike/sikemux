@@ -36,6 +36,9 @@ pub struct ProjectInfo {
     pub git: Option<ProjectGit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<AttachedRepo>,
+    /// Non-git local folders attached to this project for file indexing, search, and agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_folders: Vec<AttachedFolder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -85,6 +88,35 @@ pub struct DuplicateProjectHint {
     pub project_id: String,
     pub project_name: String,
     pub path: PathBuf,
+}
+
+/// A non-git local folder attached to a project so file search, Files, and agents can reach it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachedFolder {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// What kind of local directory a [`LocalRoot`] represents inside a project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalRootKind {
+    Repo,
+    Folder,
+    Project,
+}
+
+/// A local directory root belonging to a project (an attached git repo, an attached folder,
+/// or the project's own non-managed directory).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalRoot {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: LocalRootKind,
 }
 
 /// A git repository attached to a project. A project may have 0, 1, or N attached repositories.
@@ -184,6 +216,75 @@ impl ProjectInfo {
         self.repos
             .iter()
             .find(|repo| repo.id == id || repo.org_repo_id.as_deref() == Some(id))
+    }
+
+    pub fn folder_by_id(&self, id: &str) -> Option<&AttachedFolder> {
+        self.attached_folders.iter().find(|folder| folder.id == id)
+    }
+
+    pub fn has_attached_folders(&self) -> bool {
+        !self.attached_folders.is_empty()
+    }
+
+    /// All local directory roots for this project in deterministic priority order:
+    /// primary local repo first, remaining local repos, non-managed project folder (if distinct),
+    /// and attached folders. Returns empty for 0-repo managed projects with no attached folders.
+    pub fn local_roots(&self) -> Vec<LocalRoot> {
+        let mut roots = Vec::new();
+        let mut push_unique = |root: LocalRoot| {
+            if root.path.as_os_str().is_empty() {
+                return;
+            }
+            if roots
+                .iter()
+                .any(|existing: &LocalRoot| existing.path == root.path)
+            {
+                return;
+            }
+            roots.push(root);
+        };
+
+        if let Some((primary, path)) = self.primary_local_repo() {
+            push_unique(LocalRoot {
+                id: primary.id.clone(),
+                name: primary.name.clone(),
+                path: path.to_path_buf(),
+                kind: LocalRootKind::Repo,
+            });
+        }
+        for (repo, path) in self.local_repos() {
+            push_unique(LocalRoot {
+                id: repo.id.clone(),
+                name: repo.name.clone(),
+                path: path.to_path_buf(),
+                kind: LocalRootKind::Repo,
+            });
+        }
+        if !self.space_home && !self.kept_by_sikemux() && !self.path.as_os_str().is_empty() {
+            push_unique(LocalRoot {
+                id: self.id.clone(),
+                name: self.name.clone(),
+                path: self.path.clone(),
+                kind: LocalRootKind::Project,
+            });
+        }
+        for folder in &self.attached_folders {
+            push_unique(LocalRoot {
+                id: folder.id.clone(),
+                name: folder.name.clone(),
+                path: folder.path.clone(),
+                kind: LocalRootKind::Folder,
+            });
+        }
+        roots
+    }
+
+    /// Convenience helper returning just the paths of [`Self::local_roots`].
+    pub fn local_root_paths(&self) -> Vec<PathBuf> {
+        self.local_roots()
+            .into_iter()
+            .map(|root| root.path)
+            .collect()
     }
 
     pub fn repo_names_summary(&self) -> String {

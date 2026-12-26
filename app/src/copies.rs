@@ -987,6 +987,7 @@ mod tests {
             code_hosts: BTreeMap::new(),
             identity: Some(identity.into()),
             repos: Vec::new(),
+            attached_folders: Vec::new(),
             copies: Vec::new(),
             git: None,
             launcher: None,

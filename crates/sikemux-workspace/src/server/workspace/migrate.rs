@@ -242,6 +242,7 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
                 copies: Vec::new(),
                 git: None,
                 repos: Vec::new(),
+                attached_folders: Vec::new(),
                 launcher: None,
                 code_host: None,
                 worktree_default: false,
