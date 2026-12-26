@@ -1,0 +1,10 @@
+{
+  "plan": "free",
+  "brainUnlimited": true,
+  "brainBytes": 4096,
+  "archiveBytes": 0,
+  "mediaBytes": 0,
+  "tier2UsedBytes": 0,
+  "tier2LimitBytes": 1073741824,
+  "tier2DefaultTtlDays": 30
+}
