@@ -125,6 +125,7 @@ pub struct CloudStateSyncEngine {
     scopes: Arc<Mutex<ScopeKeyManager>>,
     data_dir: PathBuf,
     policy: SyncPolicy,
+    server_id: String,
 }
 
 impl CloudStateSyncEngine {
@@ -139,6 +140,44 @@ impl CloudStateSyncEngine {
             scopes: Arc::new(Mutex::new(scopes)),
             data_dir,
             policy,
+            server_id: "primary".to_owned(),
+        }
+    }
+
+    pub fn with_server_id(mut self, server_id: impl Into<String>) -> Self {
+        self.server_id = server_id.into();
+        self
+    }
+
+    fn is_scope_revoked_error(err: &str) -> bool {
+        let lower = err.to_ascii_lowercase();
+        lower.contains("403")
+            || lower.contains("forbidden")
+            || lower.contains("revoked")
+            || lower.contains("not a member")
+            || lower.contains("membership")
+    }
+
+    async fn handle_scope_error(&self, scope_id: &str, err: String) -> String {
+        if Self::is_scope_revoked_error(&err) {
+            self.scopes.lock().await.evict_scope(scope_id);
+            crate::server::memory::mirror::wipe_scope_by_data_dir(
+                &self.data_dir,
+                &self.server_id,
+                scope_id,
+            );
+        }
+        err
+    }
+
+    async fn check_scope_result<T, E: ToString>(
+        &self,
+        scope_id: &str,
+        res: Result<T, E>,
+    ) -> Result<T, String> {
+        match res {
+            Ok(val) => Ok(val),
+            Err(error) => Err(self.handle_scope_error(scope_id, error.to_string()).await),
         }
     }
 
@@ -209,12 +248,13 @@ impl CloudStateSyncEngine {
         }
 
         let object_id = brain_object_id(scope_id);
-        let (epoch, wrapped_dek, dek, kt_tails) = {
+        let write_key_res = {
             let mut scopes = self.scopes.lock().await;
-            let (epoch, seal_key) = scopes
-                .active_write_key(self.api.as_ref(), scope_id)
-                .await
-                .map_err(|error| error.to_string())?;
+            scopes.active_write_key(self.api.as_ref(), scope_id).await
+        };
+        let (epoch, seal_key) = self.check_scope_result(scope_id, write_key_res).await?;
+        let (wrapped_dek, dek, kt_tails) = {
+            let scopes = self.scopes.lock().await;
             let dek = ObjectDek::generate()
                 .ok_or_else(|| "could not generate ObjectDek for brain".to_owned())?;
             let place = ObjectPlace {
@@ -225,7 +265,7 @@ impl CloudStateSyncEngine {
             let wrapped = seal_key
                 .wrap_dek(&dek, place)
                 .map_err(|error| error.to_string())?;
-            (epoch, wrapped, dek, scopes.kt_tails())
+            (wrapped, dek, scopes.kt_tails())
         };
 
         let scope_owned = scope_id.to_owned();
@@ -240,40 +280,47 @@ impl CloudStateSyncEngine {
 
         let size_bytes = envelope.len() as u64;
         let ticket = self
-            .api
-            .upload_start(&CloudStateObjectUploadStart {
-                object_id: object_id.clone(),
-                scope_id: scope_id.to_owned(),
-                tier: CloudStateTier::Brain,
-                epoch,
-                size_bytes,
-                expires_at: None,
-            })
-            .await
-            .map_err(|error| error.to_string())?;
+            .check_scope_result(
+                scope_id,
+                self.api
+                    .upload_start(&CloudStateObjectUploadStart {
+                        object_id: object_id.clone(),
+                        scope_id: scope_id.to_owned(),
+                        tier: CloudStateTier::Brain,
+                        epoch,
+                        size_bytes,
+                        expires_at: None,
+                    })
+                    .await,
+            )
+            .await?;
 
-        self.api
-            .upload_blob(&ticket.upload_url, envelope)
-            .await
-            .map_err(|error| error.to_string())?;
+        self.check_scope_result(
+            scope_id,
+            self.api.upload_blob(&ticket.upload_url, envelope).await,
+        )
+        .await?;
 
         let committed = self
-            .api
-            .upload_commit(
-                &object_id,
-                &CloudStateObjectUploadCommit {
-                    scope_id: scope_id.to_owned(),
-                    tier: CloudStateTier::Brain,
-                    epoch,
-                    wrapped_dek,
-                    r2_key: ticket.r2_key,
-                    size_bytes,
-                    content_hmac,
-                    expires_at: None,
-                },
+            .check_scope_result(
+                scope_id,
+                self.api
+                    .upload_commit(
+                        &object_id,
+                        &CloudStateObjectUploadCommit {
+                            scope_id: scope_id.to_owned(),
+                            tier: CloudStateTier::Brain,
+                            epoch,
+                            wrapped_dek,
+                            r2_key: ticket.r2_key,
+                            size_bytes,
+                            content_hmac,
+                            expires_at: None,
+                        },
+                    )
+                    .await,
             )
-            .await
-            .map_err(|error| error.to_string())?;
+            .await?;
 
         local_meta
             .brain_hashes
@@ -303,19 +350,20 @@ impl CloudStateSyncEngine {
 
         if !scope_id.starts_with("personal:") {
             let pin = local_meta.kt_tails.get(scope_id).cloned();
-            let mut scopes = self.scopes.lock().await;
-            scopes
-                .sync_kt_log(self.api.as_ref(), scope_id, pin.as_ref())
-                .await
-                .map_err(|error| error.to_string())?;
+            let kt_res = {
+                let mut scopes = self.scopes.lock().await;
+                scopes
+                    .sync_kt_log(self.api.as_ref(), scope_id, pin.as_ref())
+                    .await
+                    .map(|_| ())
+            };
+            self.check_scope_result(scope_id, kt_res).await?;
         }
 
         let object_id = brain_object_id(scope_id);
         let Some(fetched) = self
-            .api
-            .get_object(&object_id)
-            .await
-            .map_err(|error| error.to_string())?
+            .check_scope_result(scope_id, self.api.get_object(&object_id).await)
+            .await?
         else {
             return Ok(None);
         };
@@ -323,12 +371,15 @@ impl CloudStateSyncEngine {
             return Ok(None);
         };
 
-        let (dek, kt_tails) = {
+        let read_key_res = {
             let mut scopes = self.scopes.lock().await;
-            let seal_key = scopes
+            scopes
                 .read_key_for_epoch(self.api.as_ref(), scope_id, fetched.object.epoch)
                 .await
-                .map_err(|error| error.to_string())?;
+        };
+        let seal_key = self.check_scope_result(scope_id, read_key_res).await?;
+        let (dek, kt_tails) = {
+            let scopes = self.scopes.lock().await;
             let place = ObjectPlace {
                 scope_id,
                 object_id: &object_id,
@@ -341,12 +392,14 @@ impl CloudStateSyncEngine {
         };
 
         let envelope = self
-            .api
-            .download_blob(&fetched.download_url)
-            .await
-            .map_err(|error| error.to_string())?;
+            .check_scope_result(
+                scope_id,
+                self.api.download_blob(&fetched.download_url).await,
+            )
+            .await?;
 
         let data_dir = self.data_dir.clone();
+        let server_id = self.server_id.clone();
         let scope_owned = scope_id.to_owned();
         let object_owned = object_id.clone();
         let expected_hmac = fetched.object.content_hmac.clone();
@@ -364,6 +417,7 @@ impl CloudStateSyncEngine {
                 let sha = sha256_hex(&plain_zst);
                 let snapshot = BrainSnapshot::decode_zstd(&plain_zst)?;
                 let report = hydrate_brain(&data_dir, &snapshot)?;
+                crate::server::memory::mirror::sync_all_scopes_from_db(&data_dir, &server_id);
                 Ok((report, sha))
             })
             .await
@@ -426,17 +480,20 @@ impl CloudStateSyncEngine {
             .ok_or_else(|| "could not seal hot-turn delta".to_owned())?;
         let sealed_len = sealed.len();
 
-        self.api
-            .append_delta(
-                &object_id,
-                &CloudStateDeltaAppend {
-                    scope_id: scope_id.to_owned(),
-                    seq,
-                    ciphertext_b64: STANDARD.encode(sealed),
-                },
-            )
-            .await
-            .map_err(|error| error.to_string())?;
+        self.check_scope_result(
+            scope_id,
+            self.api
+                .append_delta(
+                    &object_id,
+                    &CloudStateDeltaAppend {
+                        scope_id: scope_id.to_owned(),
+                        seq,
+                        ciphertext_b64: STANDARD.encode(sealed),
+                    },
+                )
+                .await,
+        )
+        .await?;
 
         Ok(DeltaSyncOutcome::Appended {
             object_id,
@@ -505,18 +562,17 @@ impl CloudStateSyncEngine {
         }
 
         let existing = self
-            .api
-            .get_object(&object_id)
-            .await
-            .map_err(|error| error.to_string())?;
+            .check_scope_result(scope_id, self.api.get_object(&object_id).await)
+            .await?;
         let has_existing = existing.is_some();
 
-        let (epoch, wrapped_dek, dek, kt_tails) = {
+        let write_key_res = {
             let mut scopes = self.scopes.lock().await;
-            let (epoch, seal_key) = scopes
-                .active_write_key(self.api.as_ref(), scope_id)
-                .await
-                .map_err(|error| error.to_string())?;
+            scopes.active_write_key(self.api.as_ref(), scope_id).await
+        };
+        let (epoch, seal_key) = self.check_scope_result(scope_id, write_key_res).await?;
+        let (wrapped_dek, dek, kt_tails) = {
+            let scopes = self.scopes.lock().await;
             let place = ObjectPlace {
                 scope_id,
                 object_id: &object_id,
@@ -537,7 +593,7 @@ impl CloudStateSyncEngine {
             let wrapped = seal_key
                 .wrap_dek(&dek, place)
                 .map_err(|error| error.to_string())?;
-            (epoch, wrapped, dek, scopes.kt_tails())
+            (wrapped, dek, scopes.kt_tails())
         };
 
         let scope_owned = scope_id.to_owned();
@@ -644,10 +700,8 @@ impl CloudStateSyncEngine {
     ) -> Result<Option<RestoredChat>, String> {
         let object_id = chat_archive_object_id(scope_id, chat_id);
         let Some(fetched) = self
-            .api
-            .get_object(&object_id)
-            .await
-            .map_err(|error| error.to_string())?
+            .check_scope_result(scope_id, self.api.get_object(&object_id).await)
+            .await?
         else {
             return Ok(None);
         };
@@ -655,12 +709,14 @@ impl CloudStateSyncEngine {
             return Ok(None);
         };
 
-        let dek = {
+        let read_key_res = {
             let mut scopes = self.scopes.lock().await;
-            let seal_key = scopes
+            scopes
                 .read_key_for_epoch(self.api.as_ref(), scope_id, fetched.object.epoch)
                 .await
-                .map_err(|error| error.to_string())?;
+        };
+        let seal_key = self.check_scope_result(scope_id, read_key_res).await?;
+        let dek = {
             let place = ObjectPlace {
                 scope_id,
                 object_id: &object_id,
@@ -937,10 +993,8 @@ impl CloudStateSyncEngine {
     ) -> Result<Option<Vec<u8>>, String> {
         let object_id = media_blob_object_id(scope_id, blob_id);
         let Some(fetched) = self
-            .api
-            .get_object(&object_id)
-            .await
-            .map_err(|error| error.to_string())?
+            .check_scope_result(scope_id, self.api.get_object(&object_id).await)
+            .await?
         else {
             return Ok(None);
         };
@@ -948,12 +1002,14 @@ impl CloudStateSyncEngine {
             return Ok(None);
         };
 
-        let dek = {
+        let read_key_res = {
             let mut scopes = self.scopes.lock().await;
-            let seal_key = scopes
+            scopes
                 .read_key_for_epoch(self.api.as_ref(), scope_id, fetched.object.epoch)
                 .await
-                .map_err(|error| error.to_string())?;
+        };
+        let seal_key = self.check_scope_result(scope_id, read_key_res).await?;
+        let dek = {
             let place = ObjectPlace {
                 scope_id,
                 object_id: &object_id,
@@ -1111,7 +1167,8 @@ pub(crate) async fn serve(core: Arc<crate::server::Core>, data_dir: PathBuf) {
             ..SyncPolicy::default()
         };
         let engine =
-            CloudStateSyncEngine::new(api, ScopeKeyManager::new(session), data_dir.clone(), policy);
+            CloudStateSyncEngine::new(api, ScopeKeyManager::new(session), data_dir.clone(), policy)
+                .with_server_id(server.server_id.as_str());
 
         let needs_hydration = !hydrated
             && !data_dir.join("memory.sqlite3").exists()

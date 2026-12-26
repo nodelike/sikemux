@@ -134,6 +134,14 @@ impl ScopeKeyManager {
         Ok((latest.epoch, ScopeSealKey::Shared(key)))
     }
 
+    /// Evicts every cached epoch key and KT state for `scope_id` (e.g. on `403` / membership
+    /// revocation) so subsequent reads cannot reuse stale scope keys.
+    pub fn evict_scope(&mut self, scope_id: &str) {
+        self.kt_states.remove(scope_id);
+        self.latest_epoch.remove(scope_id);
+        self.epoch_keys.retain(|(scope, _), _| scope != scope_id);
+    }
+
     /// Returns the `ScopeSealKey` needed to read an object stored at `(scope_id, epoch)`.
     /// Unwraps historical epochs via `epochHistoryBlob` when only the latest epoch wrap is present.
     pub async fn read_key_for_epoch(

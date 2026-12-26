@@ -409,3 +409,147 @@ fn macos_sandbox_exec_accepts_all_generated_profiles() {
         );
     }
 }
+
+#[test]
+fn sbpl_mirror_read_isolation_orders_parent_deny_scope_allow_and_secret_denies_last() {
+    let mirrors_root =
+        PathBuf::from("/Users/alex/Library/Caches/com.nodelike.sikemux/mirrors.noindex");
+    let scope_a = mirrors_root.join("srv1/scope_a");
+    let policy = sample_policy(SandboxMode::WorkspaceWrite, NetworkPolicy::Unrestricted)
+        .with_isolated_readable_parent(&mirrors_root)
+        .with_extra_readable_root(&scope_a);
+
+    let sbpl = generate_sbpl_profile(&policy).expect("SBPL generation failed");
+
+    let parent_read_deny = sbpl
+        .find("(deny file-read* (subpath \"/Users/alex/Library/Caches/com.nodelike.sikemux/mirrors.noindex\")")
+        .expect("missing parent read deny");
+    let parent_write_deny = sbpl
+        .find("(deny file-write* (subpath \"/Users/alex/Library/Caches/com.nodelike.sikemux/mirrors.noindex\")")
+        .expect("missing parent write deny");
+    let scope_a_allow = sbpl
+        .find("(allow file-read* (subpath \"/Users/alex/Library/Caches/com.nodelike.sikemux/mirrors.noindex/srv1/scope_a\"))")
+        .expect("missing scope A read allow");
+    let ssh_deny = sbpl
+        .find("(deny file-read* (subpath \"/Users/alex/.ssh\")")
+        .expect("missing ssh read deny");
+    let account_deny = sbpl
+        .find("(deny file-read* (subpath \"/Users/alex/.sikemux/accounts/default\")")
+        .expect("missing account dir read deny");
+
+    assert!(
+        scope_a_allow > parent_read_deny && scope_a_allow > parent_write_deny,
+        "scope allow must come after mirror parent denies:\n{sbpl}"
+    );
+    assert!(
+        ssh_deny > scope_a_allow && account_deny > scope_a_allow,
+        "secret denies must come last (Seatbelt last-match-wins):\n{sbpl}"
+    );
+    assert!(
+        !sbpl.contains("(allow file-write* (subpath \"/Users/alex/Library/Caches/com.nodelike.sikemux/mirrors.noindex/srv1/scope_a\"))"),
+        "mirror scope must never be writable:\n{sbpl}"
+    );
+
+    // Auto-detection also isolates mirrors.noindex even if isolated_readable_parents wasn't explicitly set.
+    let auto_policy = sample_policy(SandboxMode::WorkspaceWrite, NetworkPolicy::Unrestricted)
+        .with_extra_readable_root(&scope_a);
+    let auto_sbpl = generate_sbpl_profile(&auto_policy).expect("auto SBPL generation failed");
+    assert!(auto_sbpl.contains(
+        "(deny file-read* (subpath \"/Users/alex/Library/Caches/com.nodelike.sikemux/mirrors.noindex\")"
+    ));
+    assert!(auto_sbpl.contains(
+        "(deny file-write* (subpath \"/Users/alex/Library/Caches/com.nodelike.sikemux/mirrors.noindex\")"
+    ));
+    assert!(auto_sbpl.contains(
+        "(allow file-read* (subpath \"/Users/alex/Library/Caches/com.nodelike.sikemux/mirrors.noindex/srv1/scope_a\"))"
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn macos_seatbelt_enforces_mirror_scope_read_isolation_and_read_only() {
+    use std::process::Command;
+
+    let base = std::env::temp_dir().join(format!(
+        "sikemux-seatbelt-mirror-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let workspace = base.join("workspace");
+    let mirrors_root = base.join("mirrors.noindex");
+    let scope_a = mirrors_root.join("srv1/scope_a");
+    let scope_b = mirrors_root.join("srv1/scope_b");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    std::fs::create_dir_all(&scope_a).expect("create scope_a");
+    std::fs::create_dir_all(&scope_b).expect("create scope_b");
+    std::fs::write(scope_a.join("INDEX.md"), "scope-a-visible\n").expect("write scope_a");
+    std::fs::write(scope_b.join("INDEX.md"), "scope-b-secret\n").expect("write scope_b");
+
+    let policy = SandboxPolicy::workspace_write(&workspace)
+        .with_isolated_readable_parent(&mirrors_root)
+        .with_extra_readable_root(&scope_a)
+        .with_require_enforced(true);
+
+    // 1. Reading permitted scope A succeeds.
+    let read_a = wrap_command(
+        &policy,
+        CommandSpec::new("/bin/cat").args([scope_a.join("INDEX.md").to_string_lossy().as_ref()]),
+    )
+    .expect("wrap read_a");
+    assert!(read_a.enforced);
+    let out_a = Command::new(&read_a.program)
+        .args(&read_a.args)
+        .output()
+        .expect("run read_a");
+    assert!(
+        out_a.status.success(),
+        "reading allowed scope A must succeed: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out_a.stdout), "scope-a-visible\n");
+
+    // 2. Reading sibling scope B fails with EPERM / Operation not permitted.
+    let read_b = wrap_command(
+        &policy,
+        CommandSpec::new("/bin/cat").args([scope_b.join("INDEX.md").to_string_lossy().as_ref()]),
+    )
+    .expect("wrap read_b");
+    let out_b = Command::new(&read_b.program)
+        .args(&read_b.args)
+        .output()
+        .expect("run read_b");
+    assert!(
+        !out_b.status.success(),
+        "reading sibling scope B must be denied by Seatbelt (stdout: {})",
+        String::from_utf8_lossy(&out_b.stdout)
+    );
+    let stderr_b = String::from_utf8_lossy(&out_b.stderr);
+    assert!(
+        stderr_b.contains("Operation not permitted") || stderr_b.contains("Permission denied"),
+        "expected EPERM reading scope B, got stderr: {stderr_b}"
+    );
+
+    // 3. Writing to allowed scope A fails with EPERM / Operation not permitted.
+    let write_target = scope_a.join("pwn.txt");
+    let write_a = wrap_command(
+        &policy,
+        CommandSpec::new("/bin/sh")
+            .args(["-c", &format!("echo pwn > '{}'", write_target.display())]),
+    )
+    .expect("wrap write_a");
+    let out_w = Command::new(&write_a.program)
+        .args(&write_a.args)
+        .output()
+        .expect("run write_a");
+    assert!(
+        !out_w.status.success(),
+        "writing to mirror scope A must be denied by Seatbelt"
+    );
+    assert!(
+        !write_target.exists(),
+        "write target inside mirror scope A must not exist"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

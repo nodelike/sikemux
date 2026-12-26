@@ -813,6 +813,11 @@ fn forget_org(core: &Core, state: &mut State, key: &str, kept_for: Option<KeptFo
         core.memory().save(state, &to);
     }
     core.memory().forget(key);
+    let org_id = key
+        .strip_prefix("org:")
+        .and_then(|rest| rest.split(':').next())
+        .filter(|s| !s.is_empty());
+    super::mirror::wipe_scope_for_store(core, key, org_id);
 }
 
 /// Immediately purges any locally cached org-vault plaintext for a revoked/archived org project
@@ -835,6 +840,7 @@ pub(crate) fn purge_cached_plaintext(core: &Core, org_id: &str, org_project_id: 
         removed_held || removed_shared
     };
     core.memory().forget(&store_key);
+    super::mirror::wipe_scope_for_store(core, &store_key, Some(org_id));
     if changed {
         tell_clients(core, false);
     }

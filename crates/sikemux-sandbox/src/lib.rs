@@ -51,6 +51,10 @@ pub struct SandboxPolicy {
     pub workspace_root: PathBuf,
     pub extra_writable_roots: Vec<PathBuf>,
     pub extra_readable_roots: Vec<PathBuf>,
+    /// Parent directories denied for both reads and writes before allowing specific
+    /// child scopes in `extra_readable_roots` (e.g. disposable mirror root `mirrors.noindex`).
+    #[serde(default)]
+    pub isolated_readable_parents: Vec<PathBuf>,
     pub deny_read_paths: Vec<PathBuf>,
     pub deny_write_paths: Vec<PathBuf>,
     pub deny_unix_sockets: Vec<PathBuf>,
@@ -68,6 +72,7 @@ impl SandboxPolicy {
             workspace_root: workspace_root.into(),
             extra_writable_roots: Vec::new(),
             extra_readable_roots: Vec::new(),
+            isolated_readable_parents: Vec::new(),
             deny_read_paths: Vec::new(),
             deny_write_paths: Vec::new(),
             deny_unix_sockets: Vec::new(),
@@ -116,6 +121,7 @@ impl SandboxPolicy {
             workspace_root,
             extra_writable_roots: Vec::new(),
             extra_readable_roots: Vec::new(),
+            isolated_readable_parents: Vec::new(),
             require_enforced: false,
         }
     }
@@ -137,6 +143,14 @@ impl SandboxPolicy {
 
     pub fn with_extra_readable_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.extra_readable_roots.push(root.into());
+        self
+    }
+
+    pub fn with_isolated_readable_parent(mut self, parent: impl Into<PathBuf>) -> Self {
+        let parent = parent.into();
+        if !self.isolated_readable_parents.contains(&parent) {
+            self.isolated_readable_parents.push(parent);
+        }
         self
     }
 

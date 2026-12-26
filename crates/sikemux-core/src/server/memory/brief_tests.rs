@@ -627,8 +627,15 @@ async fn turn1_static_prefix_precedes_on_board_stays_immutable_and_respects_hard
         prefix_a.contains("Rules:")
             && prefix_a.contains("Pinned decisions:")
             && prefix_a.contains("Pinned knowledge:")
-            && prefix_a.contains("Topics (pull details via memory_list):"),
-        "static prefix must include Rules, Pinned decisions, Pinned knowledge, and Topics before on_board: {prefix_a}"
+            && prefix_a.contains("Research mirror (read-only):")
+            && prefix_a.contains("$SIKEMUX_RESEARCH_DIR")
+            && prefix_a.contains("INDEX.md")
+            && prefix_a.contains("page(show, derivedFrom)"),
+        "static prefix must include Rules, Pinned decisions, Pinned knowledge, and frozen Research mirror pointer before on_board: {prefix_a}"
+    );
+    assert!(
+        !prefix_a.contains("Topics (pull details via memory_list):"),
+        "dynamic topic catalog must be replaced by frozen static mirror pointer: {prefix_a}"
     );
     assert!(
         prefix_a.trim_end().chars().count() <= MAX_STATIC_PREFIX_CHARS,
@@ -834,7 +841,6 @@ fn more_hints_are_count_free_for_prefix_cache_stability() {
             more_pinned_knowledge_hint(1),
             more_pinned_knowledge_hint(99),
         ),
-        ("topics", more_topics_hint(1), more_topics_hint(99)),
     ] {
         assert_eq!(small, large, "{label} hint must be count-free");
         assert!(
@@ -1100,43 +1106,30 @@ async fn active_thesis_slot_and_non_code_topic_source_jit() {
         "Active Thesis entry must not duplicate in Pinned knowledge: {prefix}"
     );
 
-    // 3. Generalized jit_for_text works on non-code org text (zero file paths), matches both
-    //    Signal topics[] and Layer 1 source_chunks_fts, wraps untrusted excerpts, marks taint,
-    //    and deduplicates on repeat calls in the same session.
+    // 3. Frozen Turn-1 mirror pointer replaces dynamic topic/source JIT dumps so non-code text
+    //    never injects untrusted prose or invalidates KV cache while Active Thesis stays intact.
+    assert!(
+        prefix.contains("Research mirror (read-only):")
+            && prefix.contains("$SIKEMUX_RESEARCH_DIR")
+            && prefix.contains("INDEX.md")
+            && prefix.contains("topics/ & sources/trusted/")
+            && prefix.contains("page(show, derivedFrom)"),
+        "expected frozen 2-line static mirror pointer in prefix: {prefix}"
+    );
+    let _ = (signal_id, ingested.source.source_id);
     let agent_id = "agent-non-code-jit";
-    let jit1 = jit_for_text(
-        &core,
-        agent_id,
-        project,
-        "Prepare healthcare procurement checklist for the hospital pilot",
-    )
-    .expect("non-code topic/source JIT");
-    assert!(jit1.starts_with("Topic & source context:"));
-    assert!(jit1.chars().count() <= MAX_TOPIC_JIT_CHARS);
-    assert!(
-        jit1.contains(&format!("#{signal_id}")),
-        "expected topic signal: {jit1}"
-    );
-    assert!(
-        jit1.contains(&format!(
-            "<source-excerpt untrusted=\"true\" ref=\"src:{}@00:21:10\">",
-            ingested.source.source_id
-        )),
-        "expected untrusted source excerpt framing: {jit1}"
-    );
-    assert!(
-        core.space().taint().state(agent_id).read_untrusted,
-        "reading untrusted source chunk via JIT must taint the agent"
-    );
-
-    let jit2 = jit_for_text(
+    let jit = jit_for_text(
         &core,
         agent_id,
         project,
         "Prepare healthcare procurement checklist for the hospital pilot",
     );
     assert!(
-        jit2.is_none(),
-        "repeat mention in same session must deduplicate delivered signals and sources: {jit2:?}"
+        jit.is_none(),
+        "dynamic topic/source JIT dumps must be replaced by static mirror pointer: {jit:?}"
+    );
+    assert!(
+        !core.space().taint().state(agent_id).read_untrusted,
+        "non-code text without explicit research(read) must not taint agent via JIT"
     );
 }
