@@ -157,6 +157,7 @@ pub(crate) fn fold_board_and_context(
     if let Some(board) = board {
         let chiefs = core.workspaces().chiefs();
         let mut open_card_counts: HashMap<&str, usize> = HashMap::new();
+        let mut in_progress_card_counts: HashMap<&str, usize> = HashMap::new();
         for card in board.cards.iter().filter(|card| {
             card.listed()
                 && card.dropped.is_none()
@@ -167,6 +168,9 @@ pub(crate) fn fold_board_and_context(
         }) {
             for agent in card_active_holders(card) {
                 *open_card_counts.entry(agent).or_insert(0) += 1;
+                if card.status == CardStatus::Progress {
+                    *in_progress_card_counts.entry(agent).or_insert(0) += 1;
+                }
             }
         }
         for card in board
@@ -174,7 +178,14 @@ pub(crate) fn fold_board_and_context(
             .iter()
             .filter(|card| card.listed() && card.dropped.is_none() && !card.is_quiet_noop())
         {
-            let matched_call = match_call_for_card(card, &open_calls, &consumed_calls, now_ms);
+            let matched_call = match_call_for_card(
+                card,
+                &open_calls,
+                &consumed_calls,
+                &chiefs,
+                &in_progress_card_counts,
+                now_ms,
+            );
             if let Some(call) = matched_call {
                 consumed_calls.insert(call.id.clone());
             }
@@ -231,6 +242,8 @@ fn match_call_for_card<'a>(
     card: &Card,
     open_calls: &[&'a PersonCall],
     consumed: &HashSet<String>,
+    chiefs: &HashSet<String>,
+    in_progress_card_counts: &HashMap<&str, usize>,
     now_ms: u64,
 ) -> Option<&'a PersonCall> {
     if card.status == CardStatus::Done || card.dropped.is_some() {
@@ -248,14 +261,24 @@ fn match_call_for_card<'a>(
     {
         return Some(linked);
     }
-    let agents = card_agent_ids(card);
-    if agents.is_empty() {
+    if card.status != CardStatus::Progress {
+        return None;
+    }
+    // Only fall back to agent matching for a non-chief worker dedicated to this single active card.
+    let holders = card_active_holders(card);
+    if holders.is_empty() {
         return None;
     }
     let by_agent = |call: &&PersonCall| {
-        !consumed.contains(&call.id)
-            && call.task_id.is_none()
-            && agents.contains(&call.asker.agent_id.as_str())
+        if consumed.contains(&call.id) || call.task_id.is_some() {
+            return false;
+        }
+        let subject = call.about.as_ref().unwrap_or(&call.asker);
+        let agent = subject.agent_id.as_str();
+        !subject.chief
+            && !chiefs.contains(agent)
+            && holders.contains(&agent)
+            && in_progress_card_counts.get(agent).copied() == Some(1)
     };
     open_calls
         .iter()

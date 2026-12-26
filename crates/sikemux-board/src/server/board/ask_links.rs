@@ -10,12 +10,15 @@ use sikemux_process::sync::Locked;
 
 use super::*;
 
-/// The open working card ID for `agent_id` on `project`'s board, if any.
+/// The sole active in-progress card ID for a non-chief `agent_id` on `project`'s board.
 pub fn working_card_id(core: &Core, project: &str, agent_id: &str) -> Option<u64> {
+    if core.workspaces().is_chief(agent_id) {
+        return None;
+    }
     let state = core.boards().state.locked();
     state
         .of(project)?
-        .open_working_card(agent_id)
+        .unique_active_card(agent_id)
         .map(|card| card.id)
 }
 

@@ -595,11 +595,25 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         None => (None, None),
     };
     let project_path = super::caller::project_of(core, request);
-    let subject_agent = about
-        .as_ref()
-        .map(|about| about.agent_id.as_str())
-        .unwrap_or(&agent_id);
-    let (task_id, work_id) = resolve_work_link(core, &project_path, subject_agent, params)?;
+    let held_work = held_question.as_deref().and_then(|id| {
+        core.harness()
+            .questions
+            .state
+            .locked()
+            .open
+            .iter()
+            .find(|open| open.id == id)
+            .map(|open| (open.task_id, open.work_id.clone()))
+    });
+    let (task_id, work_id) = resolve_work_link(
+        core,
+        &project_path,
+        &agent_id,
+        about_wanted.is_some(),
+        about.as_ref().map(|about| about.agent_id.as_str()),
+        held_work,
+        params,
+    )?;
     let inherited_tab_id = if tab_id_param.is_none() {
         held_question.as_deref().and_then(|id| {
             core.harness()
@@ -963,13 +977,19 @@ fn own_call(open: &[Question], agent_id: &str, wanted: &str) -> Result<usize, St
 
 /// Resolves optional Plane 2 -> Plane 1 linkage (`task` / `taskId` / `workId`) on `ask`.
 ///
-/// If an explicit board task number is supplied, verifies it exists on the project's board.
-/// If neither `task`/`taskId` nor `workId` is supplied, auto-links to `subject_agent`'s active
-/// open working card on `project`, if one exists.
+/// Priority:
+/// 1. Explicit `task` / `taskId` (verified on the board) or `workId`.
+/// 2. When `about` is specified, inherit the escalated worker question's task if present, else bind
+///    to the resolved subject agent's sole active in-progress task (never falling back to caller).
+/// 3. Otherwise, bind only when the caller is a non-chief with a single active in-progress task.
+/// 4. Otherwise leave unattached (`None`) rather than attaching to an unrelated task.
 fn resolve_work_link(
     core: &Core,
     project: &str,
-    subject_agent: &str,
+    caller_agent: &str,
+    about_wanted: bool,
+    about_agent: Option<&str>,
+    held_work: Option<(Option<u64>, Option<String>)>,
     params: &Value,
 ) -> Result<(Option<u64>, Option<String>), String> {
     let parse_task_number = |value: &Value, key: &str| -> Result<u64, String> {
@@ -1003,6 +1023,7 @@ fn resolve_work_link(
     });
 
     let mut task_id = explicit_task.or(parsed_from_work);
+    let mut inherited_work = None;
     if let Some(id) = explicit_task {
         if !project.is_empty() && !super::board::card_exists(core, project, id) {
             return Err(format!("There is no task #{id} on this project's board"));
@@ -1011,11 +1032,31 @@ fn resolve_work_link(
         if project.is_empty() || !super::board::card_exists(core, project, id) {
             task_id = None;
         }
-    } else if explicit_work.is_none() && !project.is_empty() {
-        task_id = super::board::working_card_id(core, project, subject_agent);
+    } else if explicit_work.is_none() {
+        if about_wanted {
+            if let Some((held_task, held_work_id)) = held_work {
+                if let Some(id) = held_task {
+                    if project.is_empty() || super::board::card_exists(core, project, id) {
+                        task_id = Some(id);
+                        inherited_work = held_work_id;
+                    }
+                } else if held_work_id.is_some() {
+                    inherited_work = held_work_id;
+                }
+            }
+            if task_id.is_none() && inherited_work.is_none() && !project.is_empty() {
+                if let Some(subject) = about_agent {
+                    task_id = super::board::working_card_id(core, project, subject);
+                }
+            }
+        } else if !project.is_empty() {
+            task_id = super::board::working_card_id(core, project, caller_agent);
+        }
     }
 
-    let work_id = explicit_work.or_else(|| task_id.map(|id| format!("#{id}")));
+    let work_id = explicit_work
+        .or(inherited_work)
+        .or_else(|| task_id.map(|id| format!("#{id}")));
     Ok((task_id, work_id))
 }
 

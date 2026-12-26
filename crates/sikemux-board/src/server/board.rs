@@ -377,6 +377,34 @@ impl Board {
             .max_by_key(|card| card.work_rank())
     }
 
+    /// The sole active in-progress card held by `agent` on this board, if any.
+    pub fn unique_active_card(&self, agent: &str) -> Option<&Card> {
+        let mut active = self.cards.iter().filter(|card| {
+            card.listed()
+                && card.dropped.is_none()
+                && card.status == CardStatus::Progress
+                && (card.owner_id() == Some(agent)
+                    || card
+                        .asked
+                        .as_ref()
+                        .is_some_and(|asked| asked.owners.iter().any(|h| h.agent == agent)))
+        });
+        match (active.next(), active.next()) {
+            (Some(card), None) => Some(card),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_other_progress_card_owned_by(&self, exclude_id: u64, agent: &str) -> bool {
+        self.cards.iter().any(|card| {
+            card.id != exclude_id
+                && card.listed()
+                && card.dropped.is_none()
+                && card.status == CardStatus::Progress
+                && card.owner_id() == Some(agent)
+        })
+    }
+
     /// Finds the best Finite Work card matching any key in `keys` (open/active first, then
     /// recently closed within the 7-day reopen window). Never matches `Standing` Work.
     pub fn find_by_subject(&self, keys: &[String]) -> Option<&Card> {

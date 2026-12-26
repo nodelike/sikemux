@@ -2751,3 +2751,463 @@ async fn lead_can_ask_with_direct_worker_tab_id_but_not_unrelated_agent_tab() {
         "unexpected error: {worker_err}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chief_ask_without_task_never_attaches_to_unrelated_cards_and_surfaces_standalone() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{board, inbox, person_calls, task_list, work, Core, ServerCore};
+    use sikemux_board::server::board::{add_card, Adding, By};
+    use sikemux_calls::board::BoardColumn;
+    use sikemux_calls::work::WorkDetailParams;
+    use sikemux_view::inbox::InboxTier;
+    use sikemux_view::task_list::{TaskOf, TaskSection};
+    use sikemux_view::work::WorkState;
+
+    let data = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(repo.path().to_owned()))
+            .await
+            .expect("project");
+    let project_path = project.path.to_string_lossy().into_owned();
+
+    let draft: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({
+            "id": "chief",
+            "provider": "claude",
+            "project": project.id,
+            "cwd": repo.path(),
+            "title": "Chief",
+            "permissionMode": "auto",
+        }))
+        .expect("chief draft");
+    core.workspaces().put_agent_draft(draft).expect("chief");
+    core.workspaces()
+        .set_chief(&project.id, "chief", 1)
+        .expect("set chief");
+    core.names().adopt(
+        crate::server::names::Adopted {
+            agent_id: "chief",
+            name: "Chief",
+            project: project_path.clone(),
+            parent: None,
+            provider: "claude",
+            reports: false,
+            task: None,
+        },
+        ["chief".to_owned()].into(),
+    );
+
+    // Two unrelated active cards owned by @Chief (reproducing ADEMark + #296).
+    let (ademark_id, _) = add_card(
+        &core,
+        &project_path,
+        &By::Person,
+        Adding {
+            title: "ADEMark: memory and speed".to_owned(),
+            ..Adding::default()
+        },
+        Some("chief"),
+    )
+    .expect("ademark card");
+    let (play_id, _) = add_card(
+        &core,
+        &project_path,
+        &By::Person,
+        Adding {
+            title: "Google Play Production unlocked".to_owned(),
+            ..Adding::default()
+        },
+        Some("chief"),
+    )
+    .expect("play card");
+
+    // Publish an artifact page for an unrelated Web Console redesign ask.
+    let pages_dir = data.path().join(crate::pages::FOLDER);
+    let source = repo.path().join("web-console-mockups.html");
+    std::fs::write(&source, "<!doctype html><h1>Web Console Redesign</h1>").unwrap();
+    let published = crate::pages::publish(
+        &pages_dir,
+        &source,
+        "Sikemux Web Console UI/UX Redesign Mockups",
+    )
+    .expect("published page");
+
+    let ask_req = |id: &str, params: serde_json::Value| HarnessRequest {
+        id: id.into(),
+        project: project_path.clone(),
+        agent_id: Some("chief".into()),
+        method: "agent.ask".into(),
+        params,
+    };
+
+    // 1. @Chief calls ask() without task/workId/about -> must remain unattached.
+    let res = super::ask(
+        &core,
+        &ask_req(
+            "chief-ask-1",
+            serde_json::json!({
+                "title": "Web Console redesign",
+                "question": "Which Web Console layout direction should we build?",
+                "choices": [{"label": "Option A"}, {"label": "Option B"}],
+                "page": published.id,
+            }),
+        ),
+    )
+    .await
+    .expect("chief ask");
+    assert!(
+        res.get("taskId").is_none(),
+        "chief ask without task must not auto-attach taskId: {res}"
+    );
+    assert!(
+        res.get("workId").is_none(),
+        "chief ask without task must not auto-attach workId: {res}"
+    );
+    let qid = res["questionId"].as_str().unwrap().to_owned();
+    super::settle(&core);
+
+    // Neither unrelated card may be linked or marked NeedsYou on the board or task rows.
+    let project_board = board::project_view(&core, &project_path);
+    for card_id in [ademark_id, play_id] {
+        let card = project_board
+            .cards
+            .iter()
+            .find(|c| c.id == card_id)
+            .expect("card on board");
+        assert!(
+            card.active_asks.is_empty(),
+            "card #{card_id} leaked active_asks"
+        );
+        assert!(
+            !card.needs_you,
+            "card #{card_id} must not flip to needs_you"
+        );
+        assert_ne!(
+            card.column,
+            BoardColumn::Needs,
+            "card #{card_id} must not move to Needs column"
+        );
+        assert!(
+            card.question.is_none(),
+            "card #{card_id} must not inherit question"
+        );
+    }
+
+    // Work stream & Work detail: neither unrelated card steals the ask or its mockup artifact,
+    // while the unattached ask surfaces cleanly as a standalone NeedsYou item.
+    let stream = work::of_folder_at(&core, &project_path, 1_000_000);
+    for card_id in [ademark_id, play_id] {
+        let detail = work::detail_sync(
+            &core,
+            WorkDetailParams {
+                project: project_path.clone(),
+                work_id: card_id,
+                run_limit: None,
+            },
+        )
+        .expect("card detail");
+        assert_ne!(detail.item.state, WorkState::NeedsYou);
+        assert!(detail.item.ask_id.is_none());
+        assert!(detail.pending_ask.is_none());
+        assert!(
+            detail.deliverables.is_empty(),
+            "card #{card_id} must not leak Web Console mockup into Files & links"
+        );
+    }
+    let standalone = stream
+        .items
+        .iter()
+        .find(|item| item.id == format!("call:{qid}"))
+        .expect("unattached ask must still appear standalone in WorkStreamView");
+    assert_eq!(standalone.state, WorkState::NeedsYou);
+    assert_eq!(standalone.task_id, None);
+    assert_eq!(standalone.ask_id.as_deref(), Some(qid.as_str()));
+    assert_eq!(standalone.artifact_ids, vec![published.id.clone()]);
+
+    // ProjectTasks (ForYou) and Inbox both surface the unattached ask cleanly.
+    let tasks = task_list::of_folder(&core, &project_path);
+    assert_eq!(tasks.needs_you_count(), 1);
+    assert!(tasks.rows.iter().any(|row| {
+        row.section == TaskSection::ForYou && matches!(&row.of, TaskOf::Call { id } if id == &qid)
+    }));
+    for card_id in [ademark_id, play_id] {
+        let row = tasks
+            .rows
+            .iter()
+            .find(|r| r.task_id == Some(card_id))
+            .expect("task row");
+        assert!(!row.needs_you);
+        assert!(row.ask_ids.is_empty());
+    }
+    let inbox_view = inbox::view(&core, &[], &[]);
+    assert!(inbox_view
+        .items
+        .iter()
+        .any(|item| item.tier == InboxTier::Needs
+            && item.question_id.as_deref() == Some(qid.as_str())));
+
+    // 2. Editing an unattached ask must keep it unattached.
+    super::ask(
+        &core,
+        &ask_req(
+            "chief-edit-1",
+            serde_json::json!({
+                "edit": qid,
+                "question": "Updated Web Console layout question?",
+            }),
+        ),
+    )
+    .await
+    .expect("edit ask");
+    let edited_call = person_calls::shown(&core)
+        .into_iter()
+        .find(|c| c.id == qid)
+        .expect("edited call");
+    assert_eq!(edited_call.task_id, None);
+    assert_eq!(edited_call.work_id, None);
+
+    // 3. Explicit `task` from @Chief attaches cleanly to that task only.
+    let explicit = super::ask(
+        &core,
+        &ask_req(
+            "chief-ask-explicit",
+            serde_json::json!({
+                "title": "Play rollout",
+                "question": "Promote Play Production track now?",
+                "task": play_id,
+            }),
+        ),
+    )
+    .await
+    .expect("explicit task ask");
+    assert_eq!(explicit["taskId"].as_u64(), Some(play_id));
+    assert_eq!(
+        explicit["workId"].as_str(),
+        Some(format!("#{play_id}").as_str())
+    );
+    super::settle(&core);
+    let play_detail = work::detail_sync(
+        &core,
+        WorkDetailParams {
+            project: project_path.clone(),
+            work_id: play_id,
+            run_limit: None,
+        },
+    )
+    .expect("play detail");
+    assert_eq!(play_detail.item.state, WorkState::NeedsYou);
+    assert_eq!(
+        play_detail.item.ask_id.as_deref(),
+        explicit["questionId"].as_str()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_binds_about_subject_and_single_task_worker_without_falling_back_to_unrelated_tasks() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{work, Core, ServerCore};
+    use sikemux_board::server::board::{add_card, Adding, By};
+    use sikemux_view::work::WorkState;
+
+    let data = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(repo.path().to_owned()))
+            .await
+            .expect("project");
+    let project_path = project.path.to_string_lossy().into_owned();
+
+    for (agent, name) in [
+        ("chief", "Chief"),
+        ("worker-solo", "Solo"),
+        ("worker-multi", "Multi"),
+    ] {
+        let draft: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "id": agent,
+                "provider": "claude",
+                "project": project.id,
+                "cwd": repo.path(),
+                "title": name,
+                "permissionMode": "auto",
+            }))
+            .expect("draft");
+        core.workspaces().put_agent_draft(draft).expect("agent");
+        core.names().adopt(
+            crate::server::names::Adopted {
+                agent_id: agent,
+                name,
+                project: project_path.clone(),
+                parent: None,
+                provider: "claude",
+                reports: false,
+                task: None,
+            },
+            [agent.to_owned()].into(),
+        );
+    }
+    core.workspaces()
+        .set_chief(&project.id, "chief", 1)
+        .expect("set chief");
+
+    let (_chief_task, _) = add_card(
+        &core,
+        &project_path,
+        &By::Person,
+        Adding {
+            title: "Unrelated chief goal".to_owned(),
+            ..Adding::default()
+        },
+        Some("chief"),
+    )
+    .expect("chief card");
+    let (solo_task, _) = add_card(
+        &core,
+        &project_path,
+        &By::Person,
+        Adding {
+            title: "Fix sidebar badge".to_owned(),
+            ..Adding::default()
+        },
+        Some("worker-solo"),
+    )
+    .expect("solo card");
+    let (multi_a, _) = add_card(
+        &core,
+        &project_path,
+        &By::Person,
+        Adding {
+            title: "Multi task A".to_owned(),
+            ..Adding::default()
+        },
+        Some("worker-multi"),
+    )
+    .expect("multi A");
+    let (multi_b, _) = add_card(
+        &core,
+        &project_path,
+        &By::Person,
+        Adding {
+            title: "Multi task B".to_owned(),
+            ..Adding::default()
+        },
+        Some("worker-multi"),
+    )
+    .expect("multi B");
+
+    let ask_as = |agent: &str, id: &str, params: serde_json::Value| HarnessRequest {
+        id: id.into(),
+        project: project_path.clone(),
+        agent_id: Some(agent.into()),
+        method: "agent.ask".into(),
+        params,
+    };
+
+    // 1. @Chief asking `about: "@Solo"` binds to @Solo's single active in-progress task.
+    let about_solo = super::ask(
+        &core,
+        &ask_as(
+            "chief",
+            "about-solo",
+            serde_json::json!({
+                "title": "Sidebar badge",
+                "question": "Approve @Solo's sidebar badge?",
+                "about": "@Solo",
+            }),
+        ),
+    )
+    .await
+    .expect("about solo");
+    assert_eq!(about_solo["taskId"].as_u64(), Some(solo_task));
+
+    // 2. @Chief asking `about: "@Multi"` (2 active tasks) leaves it unattached.
+    let about_multi = super::ask(
+        &core,
+        &ask_as(
+            "chief",
+            "about-multi",
+            serde_json::json!({
+                "title": "Multi question",
+                "question": "Clarify @Multi's scope?",
+                "about": "@Multi",
+            }),
+        ),
+    )
+    .await
+    .expect("about multi");
+    assert!(about_multi.get("taskId").is_none());
+    assert!(about_multi.get("workId").is_none());
+
+    // 3. @Chief asking `about: "@Missing"` (unresolved) must NEVER fall back to @Chief's task.
+    let about_missing = super::ask(
+        &core,
+        &ask_as(
+            "chief",
+            "about-missing",
+            serde_json::json!({
+                "title": "Missing subject",
+                "question": "Proceed with @Missing's work?",
+                "about": "@Missing",
+            }),
+        ),
+    )
+    .await
+    .expect("about missing");
+    assert!(about_missing.get("taskId").is_none());
+    assert!(about_missing.get("workId").is_none());
+
+    // 4. Single-task non-chief worker calling ask() without task auto-binds to its single task.
+    let solo_ask = super::ask(
+        &core,
+        &ask_as(
+            "worker-solo",
+            "solo-direct",
+            serde_json::json!({
+                "title": "Confirm copy",
+                "question": "Use short badge text?",
+            }),
+        ),
+    )
+    .await
+    .expect("solo ask");
+    assert_eq!(solo_ask["taskId"].as_u64(), Some(solo_task));
+
+    // 5. Multi-task non-chief worker calling ask() without task stays unattached and is not stolen.
+    let multi_ask = super::ask(
+        &core,
+        &ask_as(
+            "worker-multi",
+            "multi-direct",
+            serde_json::json!({
+                "title": "Ambiguous worker ask",
+                "question": "Which API key should I use?",
+            }),
+        ),
+    )
+    .await
+    .expect("multi ask");
+    assert!(multi_ask.get("taskId").is_none());
+    assert!(multi_ask.get("workId").is_none());
+
+    let stream = work::of_folder_at(&core, &project_path, 1_000_000);
+    for card_id in [multi_a, multi_b] {
+        let item = stream
+            .items
+            .iter()
+            .find(|item| item.task_id == Some(card_id))
+            .expect("multi card in stream");
+        assert_ne!(
+            item.state,
+            WorkState::NeedsYou,
+            "multi-task worker card #{card_id} must not steal unattached ask"
+        );
+        assert!(item.ask_id.is_none());
+    }
+}

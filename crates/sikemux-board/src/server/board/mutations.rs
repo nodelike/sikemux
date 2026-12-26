@@ -706,6 +706,7 @@ fn apply_lifecycle_transition(
     core: &Core,
     board_key: &str,
     card: &mut Card,
+    sole_progress_owner: bool,
     target: sikemux_view::work::WorkLifecycle,
     reason: Option<&str>,
     now: u64,
@@ -721,7 +722,7 @@ fn apply_lifecycle_transition(
                     .runs
                     .summary(board_key, card.id, now, card.standing.as_ref());
             card.standing = Some(summary);
-            let waits = waits_on_person(core, card);
+            let waits = waits_on_person_with_sole_owner(core, card, sole_progress_owner);
             let has_run = core.boards().runs.has_active_run(board_key, card.id);
             let has_live_owner = holder(core, card).is_some();
             let is_idle_for_watch = matches!(card.status, CardStatus::Open | CardStatus::Done)
@@ -810,6 +811,13 @@ fn change_in_with_side_effects(
             ..changes.clone()
         }
         .is_empty();
+    let sole_progress_owner = board
+        .card(id)
+        .ok()
+        .and_then(Card::owner_id)
+        .is_some_and(|owner| {
+            !core.workspaces().is_chief(owner) && !board.has_other_progress_card_owned_by(id, owner)
+        });
     let card = board.card_mut(id)?;
     if changes
         .details
@@ -979,7 +987,15 @@ fn change_in_with_side_effects(
         None => {}
     }
     let pause_triggers = match changes.lifecycle {
-        Some(target) => apply_lifecycle_transition(core, &board_key, card, target, None, now),
+        Some(target) => apply_lifecycle_transition(
+            core,
+            &board_key,
+            card,
+            sole_progress_owner,
+            target,
+            None,
+            now,
+        ),
         None => false,
     };
     match changes.drop {
@@ -1159,9 +1175,25 @@ pub fn set_lifecycle(
         let board = state
             .of_mut(project)
             .ok_or_else(|| format!("There is no card #{id} on this project's board"))?;
+        let sole_progress_owner =
+            board
+                .card(id)
+                .ok()
+                .and_then(Card::owner_id)
+                .is_some_and(|owner| {
+                    !core.workspaces().is_chief(owner)
+                        && !board.has_other_progress_card_owned_by(id, owner)
+                });
         let card = board.card_mut(id)?;
-        let pause =
-            apply_lifecycle_transition(core, &board_key, card, lifecycle, reason.as_deref(), now);
+        let pause = apply_lifecycle_transition(
+            core,
+            &board_key,
+            card,
+            sole_progress_owner,
+            lifecycle,
+            reason.as_deref(),
+            now,
+        );
         card.updated_at = now;
         let _ = by;
         boards.save(&mut state, project);
@@ -1197,6 +1229,13 @@ pub fn set_paused(
     let board = state
         .of_mut(project)
         .ok_or_else(|| format!("There is no card #{id} on this project's board"))?;
+    let sole_progress_owner = board
+        .card(id)
+        .ok()
+        .and_then(Card::owner_id)
+        .is_some_and(|owner| {
+            !core.workspaces().is_chief(owner) && !board.has_other_progress_card_owned_by(id, owner)
+        });
     let card = board.card_mut(id)?;
     if !card.is_standing() {
         return Err(format!(
@@ -1218,7 +1257,8 @@ pub fn set_paused(
             summary.paused_by = None;
         }
         let has_run = boards.runs.has_active_run(&board_key, id);
-        card.status = if has_run || waits_on_person(core, card) {
+        card.status = if has_run || waits_on_person_with_sole_owner(core, card, sole_progress_owner)
+        {
             CardStatus::Progress
         } else {
             CardStatus::Watching
