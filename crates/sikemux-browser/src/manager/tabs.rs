@@ -131,11 +131,17 @@ impl BrowserManager {
             opened_by,
             profile.store,
         )?;
-        let already_closed = self
+        let (already_closed, already_ready) = self
             .tabs
             .locked()
             .get(&tab_id)
-            .is_some_and(|facts| facts.documents.latest_is_closed());
+            .map(|facts| {
+                (
+                    facts.documents.latest_is_closed(),
+                    facts.documents.latest_is_ready(),
+                )
+            })
+            .unwrap_or((false, false));
         {
             let mut agents = self.agents.locked();
             let agent = agents.entry(agent_id.to_owned()).or_default();
@@ -144,6 +150,7 @@ impl BrowserManager {
                 TabPage {
                     url: url.to_owned(),
                     loading: url != BLANK_URL && !already_closed,
+                    document_ready: url == BLANK_URL || already_closed || already_ready,
                     profile_id: profile.profile_id,
                     profile_store: profile.store,
                     profile_override: profile.is_override,
@@ -287,6 +294,7 @@ impl BrowserManager {
                 Some(agent) => {
                     if let Some(page) = agent.strip.pages.get_mut(tab_id) {
                         page.loading = !blank;
+                        page.document_ready = blank;
                     }
                     if !blank {
                         agent.strip.revealing.insert(tab_id.to_owned(), mark);

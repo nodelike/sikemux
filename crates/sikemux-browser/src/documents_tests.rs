@@ -153,3 +153,33 @@ fn a_load_first_heard_of_by_its_answer_is_still_kept() {
     assert_eq!(loads[0].duration_ms, None);
     assert!(!loads[0].open);
 }
+
+#[test]
+fn document_ready_tracks_dom_ready_separately_from_full_load_close() {
+    let mut log = DocumentLog::default();
+    assert!(!log.latest_is_ready());
+
+    log.note(DocumentEvent::Started {
+        navigation: 1,
+        url: "http://127.0.0.1:4100/pages/abc".into(),
+    });
+    assert!(!log.latest_is_ready());
+    assert!(!log.latest_is_closed());
+
+    // DOMContentLoaded marks the document ready while slow subresources keep the load open.
+    assert!(!log.note(DocumentEvent::Ready));
+    assert!(log.latest_is_ready());
+    assert!(!log.latest_is_closed());
+
+    // A subsequent navigation resets readiness until the new document parses or settles.
+    log.note(DocumentEvent::Started {
+        navigation: 2,
+        url: "http://127.0.0.1:4100/pages/def".into(),
+    });
+    assert!(!log.latest_is_ready());
+
+    // Closing the latest load without an explicit Ready event still marks it ready.
+    log.note(DocumentEvent::Finished { navigation: 2 });
+    assert!(log.latest_is_closed());
+    assert!(log.latest_is_ready());
+}

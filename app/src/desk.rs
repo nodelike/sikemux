@@ -1137,6 +1137,7 @@ mod tests {
             url: url.into(),
             active,
             loading: false,
+            document_ready: false,
             can_go_back: false,
             can_go_forward: false,
             favicon: None,

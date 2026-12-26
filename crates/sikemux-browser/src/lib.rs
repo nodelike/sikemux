@@ -161,6 +161,10 @@ pub struct BrowserTab {
     pub url: String,
     pub active: bool,
     pub loading: bool,
+    /// True once the main document has parsed (DOMContentLoaded) or the load settled, even if
+    /// slow subresources such as remote images are still fetching.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub document_ready: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     /// The site's own icon, inline, since the window can only draw `data:`.

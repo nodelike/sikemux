@@ -82,7 +82,7 @@ pub(super) fn idle_blank(tab: &sikemux_browser::BrowserTab) -> bool {
 }
 
 fn loading_artifact(tab: &sikemux_browser::BrowserTab) -> bool {
-    tab.loading && tab.local_file.as_deref().and_then(page_id_of).is_some()
+    tab.loading && !tab.document_ready && tab.local_file.as_deref().and_then(page_id_of).is_some()
 }
 
 fn artifact_loading(focus: Option<&FocusHandle>, cx: &App) -> AnyElement {
@@ -2004,7 +2004,7 @@ mod tests {
     use gpui_kit::prelude::FluentBuilder;
     use sikemux_browser::BrowserTab;
 
-    use super::{drop_hint, tab_shows_agent_driving};
+    use super::{drop_hint, loading_artifact, tab_shows_agent_driving};
 
     fn browser_tab(id: &str, acting: bool) -> BrowserTab {
         BrowserTab {
@@ -2013,6 +2013,7 @@ mod tests {
             url: format!("https://{id}.example.com"),
             active: false,
             loading: false,
+            document_ready: false,
             can_go_back: false,
             can_go_forward: false,
             favicon: None,
@@ -2198,5 +2199,27 @@ mod tests {
         });
         assert_eq!(*desk_drops.borrow(), vec![vec![doc]]);
         assert_eq!(composer_drops.borrow().len(), 1);
+    }
+
+    #[test]
+    fn loading_artifact_unmasks_once_document_is_ready_even_while_subresources_load() {
+        let mut artifact = browser_tab("artifact", false);
+        artifact.local_file = Some(PathBuf::from(
+            "/tmp/pages/14cc51e298c84e87b06f23baaac7f481.html",
+        ));
+        artifact.loading = true;
+        artifact.document_ready = false;
+        assert!(loading_artifact(&artifact));
+
+        artifact.document_ready = true;
+        assert!(!loading_artifact(&artifact));
+
+        artifact.loading = false;
+        assert!(!loading_artifact(&artifact));
+
+        let mut web = browser_tab("web", false);
+        web.loading = true;
+        web.document_ready = false;
+        assert!(!loading_artifact(&web));
     }
 }
