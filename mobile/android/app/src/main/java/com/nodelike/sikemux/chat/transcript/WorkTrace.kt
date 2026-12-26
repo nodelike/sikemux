@@ -22,8 +22,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -45,10 +43,8 @@ import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
 
-// As wide as the mark on the line a stretch folds behind, so the spine drops from it.
+// As wide as the mark on the line a stretch folds behind, so the rail drops from it.
 internal val TRACE_NODE_WIDTH = 17.dp
-private val SPINE_TOP = 12.dp
-private val SPINE_BOTTOM = 16.dp
 
 @Composable
 internal fun WorkTrace(
@@ -58,7 +54,7 @@ internal fun WorkTrace(
     callbacks: MessageRowCallbacks,
     modifier: Modifier = Modifier,
 ) {
-    val spine = SikemuxTheme.palette.borderStrong
+    val rail = rememberTraceRail()
     val detail = ctx.detail.normalized()
     val scope =
         remember(stretch, ctx, callbacks) {
@@ -69,24 +65,12 @@ internal fun WorkTrace(
         modifier =
             modifier
                 .fillMaxWidth()
-                .drawBehind {
-                    val x = (TRACE_NODE_WIDTH / 2).toPx()
-                    val top = SPINE_TOP.toPx()
-                    val bottom = size.height - SPINE_BOTTOM.toPx()
-                    if (bottom > top) {
-                        drawLine(
-                            color = spine,
-                            start = Offset(x, top),
-                            end = Offset(x, bottom),
-                            strokeWidth = 1.dp.toPx(),
-                        )
-                    }
-                }
-                .padding(top = 4.dp, bottom = 10.dp),
+                .padding(top = 4.dp, bottom = 10.dp)
+                .traceRail(rail),
     ) {
         stretch.wakes.orEmpty().forEach { wake ->
             key(wake.id) {
-                WakeBlock(wake = wake, rows = rows, detail = detail, scope = scope)
+                WakeBlock(wake = wake, rows = rows, detail = detail, scope = scope, rail = rail)
             }
         }
     }
@@ -98,6 +82,7 @@ private fun WakeBlock(
     rows: List<ChatMessage>,
     detail: ChatDetail,
     scope: TraceScope,
+    rail: TraceRail,
 ) {
     val ctx = scope.ctx
     val foldKey = FoldKeys.wake(wake.id)
@@ -108,6 +93,7 @@ private fun WakeBlock(
         WakeHeader(
             wake = wake,
             crew = ctx.crew,
+            rail = rail,
             open = open,
             onToggle =
                 if (folds && entries.isNotEmpty()) {
@@ -125,7 +111,8 @@ private fun WakeBlock(
                 rows = rows,
                 whole = detail == ChatDetail.FULL,
                 scope = scope,
-                modifier = Modifier.padding(start = TRACE_NODE_WIDTH + TRACE_RAIL_GAP),
+                rail = rail,
+                modifier = Modifier.padding(start = TRACE_INSET),
             )
         }
     }
@@ -135,6 +122,7 @@ private fun WakeBlock(
 private fun WakeHeader(
     wake: WorkWake,
     crew: TranscriptCrew,
+    rail: TraceRail,
     open: Boolean,
     onToggle: (() -> Unit)?,
 ) {
@@ -152,10 +140,10 @@ private fun WakeHeader(
         }
     Column(verticalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.fillMaxWidth().then(toggle)) {
         if (causes.isEmpty()) {
-            WakeCauseLine(cause = null, crew = crew, meta = wake)
+            WakeCauseLine(cause = null, crew = crew, rail = rail, meta = wake)
         } else {
             causes.forEachIndexed { index, cause ->
-                WakeCauseLine(cause = cause, crew = crew, meta = wake.takeIf { index == causes.lastIndex })
+                WakeCauseLine(cause = cause, crew = crew, rail = rail, meta = wake.takeIf { index == causes.lastIndex })
             }
         }
     }
@@ -165,6 +153,7 @@ private fun WakeHeader(
 private fun WakeCauseLine(
     cause: WakeCause?,
     crew: TranscriptCrew,
+    rail: TraceRail,
     meta: WorkWake?,
 ) {
     val palette = SikemuxTheme.palette
@@ -176,10 +165,9 @@ private fun WakeCauseLine(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().heightIn(min = 20.dp),
     ) {
-        // Painted with the transcript's own surface so the one spine reads as broken at each wake.
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.size(width = TRACE_NODE_WIDTH, height = 18.dp).background(palette.ground),
+            modifier = Modifier.size(width = TRACE_NODE_WIDTH, height = 18.dp).traceMark(rail, TraceMark.NODE),
         ) {
             if (known == null) WakeDot() else WakeMark(cause = known, crew = crew)
         }

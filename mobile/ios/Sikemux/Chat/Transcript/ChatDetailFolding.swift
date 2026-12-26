@@ -14,13 +14,7 @@ enum ChatDetailFolding {
         return start < messages.count ? start : nil
     }
 
-    /// Whether a transcript part is a failed tool call (never tucked behind `Worked for Ns`).
-    static func isToolFailure(_ part: ChatPart) -> Bool {
-        guard case .tool(let tool) = part else { return false }
-        return tool.failure != nil || tool.tool.status == .failed
-    }
-
-    /// Failed tools, replies, notices, accounts, handoffs, pages, deliverables, apps, and gifs stay visible.
+    /// Replies, notices, accounts, handoffs, pages, deliverables, apps, and gifs stay visible.
     static func partTuckedWhileLive(_ part: ChatPart) -> Bool {
         switch part {
         case .thought:
@@ -28,7 +22,6 @@ enum ChatDetailFolding {
         case .tool(let tool):
             let hasDeliverables = !(tool.deliverables?.items.isEmpty ?? true)
             return tool.page == nil && !hasDeliverables && tool.app == nil && tool.gif == nil && tool.sent == nil
-                && tool.failure == nil && tool.tool.status != .failed
         default:
             return false
         }
@@ -65,10 +58,6 @@ enum ChatDetailFolding {
         guard single.count > maxChars else { return single }
         let clipped = String(single.prefix(maxChars - 1)).trimmingCharacters(in: .whitespaces)
         return "\(clipped)…"
-    }
-
-    static func isToolFailure(_ part: ToolPart) -> Bool {
-        part.tool.status == .failed || part.failure != nil
     }
 
     /// Ensures a resumed agent name always displays with a single leading `@`.

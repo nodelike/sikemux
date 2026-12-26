@@ -41,11 +41,18 @@ struct WakeEntries: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(entries, id: \.partId) { entry in
                 switch entry {
-                case .thought(let thought): TraceThought(id: thought.partId, text: thought.text, md: nil, live: false)
-                case .tool(let tool): TraceCall(entry: tool, part: calls[tool.toolCallId], width: verb)
+                case .thought(let thought):
+                    TraceThought(id: thought.partId, text: thought.text, md: nil, live: false)
+                        .traceMark(.dot, middle: TraceColumns.proseMiddle)
+                        .padding(.top, entry.partId == entries.first?.partId ? 0 : TraceColumns.thoughtAbove)
+                case .tool(let tool):
+                    TraceCall(entry: tool, part: calls[tool.toolCallId], width: verb)
+                        .traceMark(.tick, middle: TraceColumns.callMiddle)
                 case .subagent(let subagent):
                     SubagentRow(
-                        sessionId: subagent.sessionId, name: subagent.name, task: subagent.task, state: subagent.state)
+                        sessionId: subagent.sessionId, name: subagent.name, task: subagent.task, state: subagent.state
+                    )
+                    .traceMark(.tick, middle: TraceColumns.callMiddle)
                 case .unknown, .unrecognised: EmptyView()
                 }
             }

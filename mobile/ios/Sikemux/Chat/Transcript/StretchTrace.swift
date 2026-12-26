@@ -3,8 +3,6 @@ import SwiftUI
 /// What a quiet stretch did, in place under its line: each background wake by what woke the agent, then that wake's
 /// thoughts and calls as flat rows, all on one hairline.
 struct StretchTrace: View {
-    @Environment(\.palette) private var palette
-    @Environment(\.displayScale) private var scale
     let stretch: WorkStretch
     let detail: ChatDetail
 
@@ -15,41 +13,10 @@ struct StretchTrace: View {
                 WakeView(wake: wake, detail: detail, verb: verb)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .traceRail(fromAbove: false, below: false)
         .padding(.top, 4)
         .padding(.bottom, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .backgroundPreferenceValue(SpineNodes.self) { nodes in
-            GeometryReader { size in
-                Spine(nodes: nodes.map { size[$0] }, x: TraceColumns.spine(scale: scale))
-                    .fill(palette.borderStrong)
-            }
-        }
-    }
-}
-
-/// Where each wake's node stands in the trace, so the hairline stops at it.
-private struct SpineNodes: PreferenceKey {
-    static var defaultValue: [Anchor<CGRect>] { [] }
-    static func reduce(value: inout [Anchor<CGRect>], nextValue: () -> [Anchor<CGRect>]) { value += nextValue() }
-}
-
-/// The one hairline down the middle of a trace's nodes. It is left out behind each node rather than painted over
-/// there, as a host's pane may be a picture, which a patch of plain ground would show on.
-private struct Spine: Shape {
-    let nodes: [CGRect]
-    let x: CGFloat
-
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        var top = rect.minY + 12
-        let end = rect.maxY - 16
-        for node in nodes.sorted(by: { $0.minY < $1.minY }) {
-            let until = min(node.minY, end)
-            if until > top { path.addRect(CGRect(x: x, y: top, width: 1, height: until - top)) }
-            top = max(top, node.maxY)
-        }
-        if end > top { path.addRect(CGRect(x: x, y: top, width: 1, height: end - top)) }
-        return path
     }
 }
 
@@ -140,7 +107,7 @@ private struct WakeNode: View {
             }
         }
         .frame(width: TraceColumns.slot, height: 18)
-        .anchorPreference(key: SpineNodes.self, value: .bounds) { [$0] }
+        .traceNode()
         .accessibilityHidden(true)
     }
 }

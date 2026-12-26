@@ -1,65 +1,61 @@
 package com.nodelike.sikemux.home
 
-import androidx.compose.foundation.Canvas
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.core.LimitSignal
-import com.nodelike.sikemux.core.LimitWindowDisplay
 import com.nodelike.sikemux.core.LimitsStore
-import com.nodelike.sikemux.core.ResetFeedback
-import com.nodelike.sikemux.core.ResetKind
-import com.nodelike.sikemux.core.Resets
-import com.nodelike.sikemux.core.formatAgeShort
-import com.nodelike.sikemux.core.formatResetCountdown
-import com.nodelike.sikemux.core.formatResetUseBy
+import com.nodelike.sikemux.core.limitAccounts
+import com.nodelike.sikemux.core.limitSignalFor
+import com.nodelike.sikemux.core.tightestLimit
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.IconActionButton
-import com.nodelike.sikemux.design.InsetDivider
 import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.SikemuxChip
-import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.StatusDot
 import com.nodelike.sikemux.haptics.LocalHaptics
-import kotlin.math.max
 import kotlin.math.roundToInt
+
+private const val FULL_TURN = 360f
+private const val SPIN_MS = 900
 
 @Composable
 internal fun LimitsHeaderButton(
@@ -70,20 +66,19 @@ internal fun LimitsHeaderButton(
     val palette = SikemuxTheme.palette
     val haptics = LocalHaptics.current
     val state by store.state.collectAsState()
-    val nowMs = System.currentTimeMillis()
-    val tightest = remember(state.byHost, coreFilter, nowMs) { state.tightestActivePercent(nowMs, coreFilter) }
-    val signal = remember(state.byHost, coreFilter, nowMs) { state.signalAt(nowMs, coreFilter) }
-    val tint =
-        when (signal) {
-            LimitSignal.Danger -> palette.danger
-            LimitSignal.Warn -> palette.warn
-            LimitSignal.Calm -> palette.tertiary
+    val nowMs = rememberMinuteClockMs()
+    val tightest =
+        remember(state.byHost, coreFilter, nowMs) {
+            val cores = coreFilter?.let(::listOf) ?: state.byHost.keys
+            tightestLimit(limitAccounts(state.byHost, cores), nowMs)
         }
+    val signal = limitSignalFor(tightest ?: 0.0)
+    val tint = if (signal == LimitSignal.Calm) palette.tertiary else limitInk(signal)
     val description =
         if (tightest != null && signal != LimitSignal.Calm) {
-            "Usage limits, ${tightest.roundToInt()} percent used"
+            "Plan limits, ${tightest.roundToInt()} percent used"
         } else {
-            "Usage limits"
+            "Plan limits"
         }
 
     IconActionButton(
@@ -112,7 +107,7 @@ internal fun LimitsHostFilterBar(
             Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(bottom = SikemuxSpace.s2),
+                .padding(bottom = SikemuxSpace.s2h),
     ) {
         LimitsFilterChip(
             label = "All",
@@ -158,10 +153,10 @@ private fun LimitsFilterChip(
         verticalAlignment = Alignment.CenterVertically,
         modifier =
             Modifier
-                .defaultMinSize(minHeight = 30.dp)
+                .defaultMinSize(minHeight = 32.dp)
                 .clip(shape)
-                .background(if (selected) palette.active else palette.raised)
-                .border(1.dp, if (selected) palette.borderSelected else palette.border, shape)
+                .background(if (selected) palette.active else Color.Transparent)
+                .border(1.dp, if (selected) palette.borderStrong else palette.border, shape)
                 .clickable(
                     role = Role.Tab,
                     interactionSource = remember { MutableInteractionSource() },
@@ -169,14 +164,14 @@ private fun LimitsFilterChip(
                     onClick = onClick,
                 )
                 .semantics { this.selected = selected }
-                .padding(horizontal = 10.dp, vertical = 5.dp),
+                .padding(horizontal = SikemuxSpace.s3),
     ) {
         if (dotColor != null) {
             StatusDot(color = dotColor, size = 6.dp)
         }
         Text(
             text = label,
-            style = typography.ui(12.5f, if (selected) FontWeight.SemiBold else FontWeight.Medium),
+            style = typography.ui(13f, FontWeight.Medium),
             color = if (selected) palette.ink else palette.secondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -184,201 +179,92 @@ private fun LimitsFilterChip(
     }
 }
 
-@Composable
-internal fun LimitWindowRow(
-    window: LimitWindowDisplay,
-    labelWidth: Dp,
-    reserveCountdown: Boolean,
-    stale: Boolean,
-    readAtMs: Long?,
-    nowMs: Long,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val percentColor =
-        when (window.signal) {
-            LimitSignal.Danger -> palette.danger
-            LimitSignal.Warn -> palette.warn
-            LimitSignal.Calm -> palette.ink
-        }
-    val countdown =
-        when {
-            window.pastReset && stale && readAtMs != null -> formatAgeShort(readAtMs, nowMs)
-            window.pastReset -> "Reset"
-            else -> formatResetCountdown(window.resetsAtMs, nowMs)
-        }
+/** How wide a limit's column is, in the list and over it. */
+internal val LimitColumn = 62.dp
 
+@Composable
+internal fun LimitColumnHeads(modifier: Modifier = Modifier) {
     Row(
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        modifier = modifier.clearAndSetSemantics { },
     ) {
-        Text(
-            text = window.label,
-            style = typography.ui(12f, FontWeight.Medium),
-            color = palette.secondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.width(labelWidth),
-        )
-        LimitTickRuler(
-            fraction = window.fraction,
-            signal = window.signal,
-            modifier = Modifier.weight(1f),
-        )
-        Text(
-            text = "${window.roundedPercent}%",
-            style = typography.ui(12.5f, FontWeight.SemiBold).copy(fontFeatureSettings = "tnum"),
-            color = percentColor,
-            textAlign = TextAlign.End,
-            maxLines = 1,
-            modifier = Modifier.widthIn(min = 34.dp),
-        )
-        if (countdown.isNotEmpty() || reserveCountdown) {
-            Text(
-                text = countdown,
-                style = typography.ui(11.5f).copy(fontFeatureSettings = "tnum"),
-                color = palette.tertiary,
-                textAlign = TextAlign.End,
-                maxLines = 1,
-                modifier = Modifier.widthIn(min = 44.dp),
-            )
-        }
+        LimitCaps("SESSION", Modifier.width(LimitColumn))
+        LimitCaps("WEEK", Modifier.width(LimitColumn))
     }
 }
 
 @Composable
-internal fun LimitTickRuler(
-    fraction: Float,
-    signal: LimitSignal,
+internal fun LimitCaps(
+    text: String,
     modifier: Modifier = Modifier,
-    height: Dp = 14.dp,
+    align: TextAlign = TextAlign.End,
 ) {
-    val palette = SikemuxTheme.palette
-    val litColor = tickSignalColor(signal, palette)
-    val unlitColor = palette.ink.copy(alpha = 0.11f)
-
-    Canvas(modifier = modifier.height(height)) {
-        val stepPx = 4.dp.toPx()
-        val strokePx = 1.5.dp.toPx()
-        val count = max(1, ((size.width - strokePx) / stepPx).toInt() + 1)
-        val rawLit = (count * fraction.coerceIn(0f, 1f)).roundToInt()
-        val litCount = if (fraction > 0.005f) max(1, rawLit) else 0
-        val topY = strokePx / 2f
-        val bottomY = size.height - strokePx / 2f
-        for (i in 0 until count) {
-            val x = strokePx / 2f + i * stepPx
-            if (x > size.width) break
-            drawLine(
-                color = if (i < litCount) litColor else unlitColor,
-                start = Offset(x, topY),
-                end = Offset(x, bottomY),
-                strokeWidth = strokePx,
-                cap = StrokeCap.Round,
-            )
-        }
-    }
+    Text(
+        text = text,
+        style = SikemuxTheme.typography.ui(10.5f, FontWeight.SemiBold).copy(letterSpacing = 0.85.sp),
+        color = SikemuxTheme.palette.tertiary,
+        textAlign = align,
+        maxLines = 1,
+        softWrap = false,
+        modifier = modifier,
+    )
 }
 
-private fun tickSignalColor(
-    signal: LimitSignal,
-    palette: SikemuxPalette,
-): Color =
+/** The ink of a percent used: quiet until a limit runs low. */
+@Composable
+@ReadOnlyComposable
+internal fun limitInk(signal: LimitSignal): Color =
     when (signal) {
-        LimitSignal.Danger -> palette.danger
-        LimitSignal.Warn -> palette.warn
-        LimitSignal.Calm -> palette.ink.copy(alpha = 0.62f)
+        LimitSignal.Danger -> SikemuxTheme.palette.danger
+        LimitSignal.Warn -> SikemuxTheme.palette.warn
+        LimitSignal.Calm -> SikemuxTheme.palette.ink
     }
 
 @Composable
-internal fun ResetOfferStrip(
-    core: String,
-    launcher: String,
-    resets: Resets,
-    canReset: Boolean,
-    resettingKey: String?,
-    feedback: ResetFeedback?,
-    armedKey: String?,
-    onArm: (String?) -> Unit,
-    onConfirm: (ResetKind) -> Unit,
+internal fun LimitPercent(used: Double) {
+    Text(
+        text = "${used.roundToInt()}%",
+        style = SikemuxTheme.typography.ui(14.5f, FontWeight.SemiBold).copy(fontFeatureSettings = "tnum"),
+        color = limitInk(limitSignalFor(used)),
+        maxLines = 1,
+    )
+}
+
+@Composable
+internal fun LimitsRefreshButton(
+    refreshing: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
 ) {
-    val visibleKinds = resets.kinds.filter { it.left > 0L }
-    if (visibleKinds.isEmpty()) return
-
     val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
     val haptics = LocalHaptics.current
-
-    Column(modifier = Modifier.fillMaxWidth()) {
-        InsetDivider(insetStart = 0.dp, modifier = Modifier.padding(vertical = SikemuxSpace.s2))
-        visibleKinds.forEach { kind ->
-            val key = LimitsStore.resetKey(core, launcher, kind.id)
-            val isBusy = resettingKey == key
-            val isArmed = armedKey == key
-            val isUsable = canReset && kind.usable != false
-            val useByText = kind.useBy?.let(::formatResetUseBy).orEmpty()
-            val detail =
-                listOfNotNull(
-                    "${kind.label} ×${kind.left}",
-                    useByText.takeIf(String::isNotEmpty),
-                ).joinToString(" · ")
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-            ) {
-                Text(
-                    text = detail,
-                    style = typography.ui(12f, FontWeight.Medium),
-                    color = palette.secondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
+    val tint = if (refreshing) palette.secondary else palette.tertiary
+    IconActionButton(
+        onClick = {
+            haptics.select()
+            onClick()
+        },
+        contentDescription = "Refresh plan limits",
+        enabled = enabled && !refreshing,
+        tint = tint,
+        modifier = Modifier.offset(x = SikemuxSpace.s3),
+    ) {
+        val spin =
+            if (refreshing && !SikemuxTheme.reducedMotion) {
+                rememberInfiniteTransition(label = "limitsRefresh").animateFloat(
+                    initialValue = 0f,
+                    targetValue = FULL_TURN,
+                    animationSpec = infiniteRepeatable(tween(SPIN_MS, easing = LinearEasing)),
+                    label = "limitsRefreshSpin",
                 )
-                when {
-                    isBusy ->
-                        CircularProgressIndicator(
-                            color = palette.secondary,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    isArmed -> {
-                        SikemuxChip(
-                            title = "Cancel",
-                            onClick = {
-                                haptics.select()
-                                onArm(null)
-                            },
-                        )
-                        SikemuxChip(
-                            title = "Reset",
-                            primary = true,
-                            onClick = {
-                                haptics.askApprove()
-                                onArm(null)
-                                onConfirm(kind)
-                            },
-                        )
-                    }
-                    isUsable ->
-                        SikemuxChip(
-                            title = "Use",
-                            onClick = {
-                                haptics.select()
-                                onArm(key)
-                            },
-                        )
-                }
+            } else {
+                null
             }
-            if (feedback != null && feedback.key == key) {
-                Text(
-                    text = feedback.message,
-                    style = typography.ui(11.5f, FontWeight.Medium),
-                    color = if (feedback.isError) palette.danger else palette.live,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
-            }
-        }
+        BrandMark(
+            vector = PhoneIcons.Refresh,
+            size = 16.dp,
+            tint = tint,
+            modifier = Modifier.graphicsLayer { rotationZ = spin?.value ?: 0f },
+        )
     }
 }

@@ -12,7 +12,7 @@ sealed interface PartGroup {
     val id: String
 
     @Immutable
-    data class Trace(override val id: String, val parts: List<ChatPart>, val tucked: Boolean) : PartGroup
+    data class Trace(override val id: String, val parts: List<ChatPart>) : PartGroup
 
     @Immutable
     data class Pages(override val id: String, val pages: List<PageRef>) : PartGroup
@@ -52,9 +52,8 @@ sealed interface PartGroup {
                     }
                 part is ChatPart.Tool && part.deliverables != null && part.deliverables.items.isNotEmpty() ->
                     groups.add(Deliverables(part.id, part.deliverables))
-                part.partId in tucked -> appendTraced(groups, part, tucked = true)
-                part is ChatPart.Thought || part is ChatPart.Subagent || isCall(part, apart) ->
-                    appendTraced(groups, part, tucked = false)
+                part.partId in tucked || part is ChatPart.Thought || part is ChatPart.Subagent ||
+                    isCall(part, apart) -> appendTraced(groups, part)
                 else -> groups.add(Single(part))
             }
         }
@@ -67,13 +66,12 @@ sealed interface PartGroup {
         private fun appendTraced(
             groups: MutableList<PartGroup>,
             part: ChatPart,
-            tucked: Boolean,
         ) {
             val last = groups.lastOrNull()
-            if (last is Trace && last.tucked == tucked) {
+            if (last is Trace) {
                 groups[groups.lastIndex] = last.copy(parts = last.parts + part)
             } else {
-                groups.add(Trace(part.partId, listOf(part), tucked))
+                groups.add(Trace(part.partId, listOf(part)))
             }
         }
     }

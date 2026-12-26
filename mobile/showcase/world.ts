@@ -33,6 +33,66 @@ export const PANE_PICTURE = '/showcase/pane.jpg';
 
 const HOME = '/Users/edon/code';
 
+/** Each demo account's plan limits, with clocks that count from now. */
+export function agentUsages(now = Date.now()) {
+  const window = (label: string, usedPercent: number, refillsIn: number, scope?: string) => ({
+    label,
+    scope,
+    usedPercent,
+    resetsAt: Math.round((now + refillsIn) / 1000),
+    windowMinutes: label === '5h' ? 300 : 10_080,
+  });
+  const readAt = now - MINUTE;
+  return [
+    {
+      launcher: 'claude',
+      provider: 'claude',
+      label: 'Personal',
+      email: 'edon.hale@acme.test',
+      signedIn: true,
+      readAt,
+      next: true,
+      usage: {
+        provider: 'claude',
+        plan: 'max',
+        tier: 'Max 20x',
+        windows: [
+          window('5h', 42, 133 * MINUTE),
+          window('Week', 61, 3.2 * DAY),
+          window('Week Fable', 93, 3.2 * DAY, 'Fable'),
+        ],
+        resets: {
+          left: 3,
+          kinds: [
+            { id: 'weekly', label: 'Weekly reset', left: 2, useBy: now + 74 * DAY, window: 'Week', usable: true },
+            { id: 'fable', label: 'Fable reset', left: 1, useBy: now + 19 * DAY, window: 'Week Fable', usable: true },
+          ],
+        },
+      },
+    },
+    {
+      launcher: 'claude',
+      provider: 'claude',
+      label: 'Studio',
+      email: 'studio@northwind.test',
+      signedIn: true,
+      readAt,
+      usage: { provider: 'claude', plan: 'team', tier: 'Team', windows: [window('5h', 96, 38 * MINUTE), window('Week', 78, 1.4 * DAY)] },
+    },
+    {
+      launcher: 'codex',
+      provider: 'codex',
+      label: 'Codex',
+      email: 'edon.hale@acme.test',
+      signedIn: true,
+      readAt,
+      next: true,
+      usage: { provider: 'codex', plan: 'Pro', windows: [window('5h', 8, 251 * MINUTE), window('Week', 23, 5.6 * DAY)] },
+    },
+    { launcher: 'antigravity', provider: 'antigravity', label: 'Antigravity', email: 'edon.hale@acme.test', signedIn: false },
+  ];
+}
+
 export const PROJECTS = [
   {
     id: 'p-shop',
@@ -83,6 +143,7 @@ const notice = (said: Pick<AgentNotice, 'overruled' | 'week'>): Step => ({
     notice: { severity: 'info', title: said.week ? "The week's count" : 'Overruled', ...said },
   },
 });
+const MINUTE = 60_000;
 const DAY = 86_400_000;
 /** This week's Monday at 09:00, when the chief's count of the week before came. */
 const WEEK_START = (() => {

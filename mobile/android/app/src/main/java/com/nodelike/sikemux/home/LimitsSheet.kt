@@ -1,69 +1,66 @@
 package com.nodelike.sikemux.home
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import com.nodelike.sikemux.core.LimitAccount
 import com.nodelike.sikemux.core.LimitsState
 import com.nodelike.sikemux.core.LimitsStore
-import com.nodelike.sikemux.core.flattenLimitsForDisplay
-import com.nodelike.sikemux.core.formatAgeShort
-import com.nodelike.sikemux.core.groupLimitsForDisplay
-import com.nodelike.sikemux.core.orderedWindows
-import com.nodelike.sikemux.core.railLimitWindows
-import com.nodelike.sikemux.core.totalResetsLeft
+import com.nodelike.sikemux.core.limitAccounts
 import com.nodelike.sikemux.design.BrandMark
-import com.nodelike.sikemux.design.IconActionButton
-import com.nodelike.sikemux.design.InsetCard
+import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.SikemuxChip
-import com.nodelike.sikemux.design.SikemuxRadius
+import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxSheet
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.WorkingSquares
 import com.nodelike.sikemux.haptics.LocalHaptics
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private const val MINUTE_TICK_MS = 60_000L
+private const val QUARTER_TURN = 90f
 
+/** The Mac's Plan limits popover as a sheet: every account's session and week, and one account's page beside it. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun LimitsSheet(
@@ -75,292 +72,250 @@ internal fun LimitsSheet(
     val state by store.state.collectAsState()
     val scope = rememberCoroutineScope()
     val haptics = LocalHaptics.current
+    val nowMs = rememberMinuteClockMs()
+    var picked by remember(initialCoreFilter) { mutableStateOf(initialCoreFilter) }
+    var opened by remember { mutableStateOf<String?>(null) }
+    val host = if (hosts.size > 1) picked else hosts.firstOrNull()?.core
 
-    var hostFilter by remember(initialCoreFilter, hosts.size) {
-        mutableStateOf(if (hosts.size > 1) initialCoreFilter else hosts.firstOrNull()?.core)
-    }
-    var expandedKey by remember { mutableStateOf<String?>(null) }
-    var armedResetKey by remember { mutableStateOf<String?>(null) }
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) { store.refreshIfDue() }
 
-    LaunchedEffect(Unit) {
-        store.clearFeedback()
-        store.refreshIfDue()
-    }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(MINUTE_TICK_MS)
-            nowMs = System.currentTimeMillis()
-        }
-    }
-
-    val effectiveFilter = if (hosts.size > 1) hostFilter else hosts.firstOrNull()?.core
-    val devices = remember(hosts) { hosts.map { it.device } }
-    val groups =
-        remember(state.byHost, devices, effectiveFilter) {
-            groupLimitsForDisplay(state.byHost, devices, effectiveFilter)
-        }
-    val entries = remember(groups) { flattenLimitsForDisplay(groups) }
-    val windowsByKey =
-        remember(entries, nowMs) {
-            entries.associate { it.key to orderedWindows(it.item.account, nowMs) }
-        }
-    val railByKey =
-        remember(windowsByKey) {
-            windowsByKey.mapValues { railLimitWindows(it.value) }
-        }
-    val twoRulers = remember(railByKey) { railByKey.values.any { it.size > 1 } }
-    val resetsLeft = remember(entries) { totalResetsLeft(entries) }
-    val hasOnlineTarget =
-        remember(hosts, effectiveFilter) {
-            hosts.any { host ->
-                (effectiveFilter == null || host.core == effectiveFilter) && host.status.online
-            }
-        }
-    val subtitle =
-        remember(state, effectiveFilter, hasOnlineTarget, nowMs) {
-            resolveLimitsSubtitle(state, effectiveFilter, hasOnlineTarget, nowMs)
-        }
-
-    SikemuxSheet(
-        onDismissRequest = onDismiss,
-        header = {
-            LimitsCompactHeader(
-                subtitle = subtitle,
-                resetsLeft = resetsLeft,
-                refreshing = state.refreshing,
-                canRefresh = hasOnlineTarget && !state.refreshing,
-                onRefresh = {
-                    haptics.select()
-                    armedResetKey = null
-                    scope.launch { store.refreshNow(effectiveFilter) }
-                },
+    val accounts =
+        remember(state.byHost, hosts, host) {
+            limitAccounts(
+                byHost = state.byHost,
+                cores = host?.let(::listOf) ?: hosts.map { it.core },
+                resettable = hosts.filter { it.full }.mapTo(mutableSetOf()) { it.core },
             )
-            if (hosts.size > 1) {
-                LimitsHostFilterBar(
-                    hosts = hosts,
-                    selectedCore = hostFilter,
-                    onSelect = { next ->
-                        expandedKey = null
-                        armedResetKey = null
-                        hostFilter = next
-                    },
+        }
+    val online = hosts.any { (host == null || it.core == host) && it.status.online }
+    val refresh: @Composable () -> Unit = {
+        LimitsRefreshButton(refreshing = state.refreshing, enabled = online) {
+            scope.launch { store.refreshNow(host) }
+        }
+    }
+    val show = { id: String? ->
+        haptics.select()
+        opened = id
+    }
+
+    SikemuxSheet(onDismissRequest = onDismiss) {
+        BackHandler(enabled = opened != null) { opened = null }
+        SheetPages(opened) { id ->
+            val account = accounts.firstOrNull { it.id == id }
+            if (account != null) {
+                LimitsAccountPage(
+                    account = account,
+                    reset = state.reset,
+                    nowMs = nowMs,
+                    actions =
+                        LimitsAccountActions(
+                            onBack = { show(null) },
+                            onUse = { kind -> store.hold(kind, account) },
+                            onUndo = store::undoReset,
+                        ),
+                    refresh = refresh,
+                )
+            } else {
+                LimitsList(
+                    accounts = accounts,
+                    state = state,
+                    nowMs = nowMs,
+                    online = online,
+                    refresh = refresh,
+                    onOpen = show,
+                    hostBar =
+                        if (hosts.size > 1) {
+                            { LimitsHostFilterBar(hosts, selectedCore = picked, onSelect = { picked = it }) }
+                        } else {
+                            null
+                        },
                 )
             }
+        }
+    }
+}
+
+/** Slides an account's page in from the right and back out again. */
+@Composable
+private fun SheetPages(
+    opened: String?,
+    content: @Composable (String?) -> Unit,
+) {
+    val still = SikemuxTheme.reducedMotion
+    AnimatedContent(
+        targetState = opened,
+        transitionSpec = {
+            val side = if (targetState != null) 1 else -1
+            val motion =
+                if (still) {
+                    EnterTransition.None togetherWith ExitTransition.None
+                } else {
+                    (slideInHorizontally(SikemuxMotion.fluid()) { it * side } + fadeIn(SikemuxMotion.fluid()))
+                        .togetherWith(
+                            slideOutHorizontally(SikemuxMotion.fluid()) { -it * side } +
+                                fadeOut(SikemuxMotion.fluid()),
+                        )
+                }
+            motion using SizeTransform(clip = false) { _, _ -> SikemuxMotion.fluid(still) }
         },
-    ) {
+        label = "limitsPages",
+    ) { content(it) }
+}
+
+@Composable
+private fun LimitsList(
+    accounts: List<LimitAccount>,
+    state: LimitsState,
+    nowMs: Long,
+    online: Boolean,
+    refresh: @Composable () -> Unit,
+    onOpen: (String) -> Unit,
+    hostBar: (@Composable () -> Unit)?,
+) {
+    val (shown, rest) = remember(accounts) { accounts.partition { it.hasLimits } }
+    var showsRest by remember { mutableStateOf(false) }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        LimitsTitle { if (hostBar == null && shown.isNotEmpty()) LimitColumnHeads() }
+        if (hostBar != null) {
+            hostBar()
+            if (shown.isNotEmpty()) {
+                LimitColumnHeads(Modifier.align(Alignment.End).padding(bottom = SikemuxSpace.s0))
+            }
+        }
         Column(
             modifier =
                 Modifier
                     .fillMaxWidth()
+                    .weight(1f, fill = false)
                     .verticalScroll(rememberScrollState())
-                    .padding(bottom = SikemuxSpace.s4),
+                    .padding(bottom = SikemuxSpace.s1h),
         ) {
-            val problem = state.problem
-            if (!problem.isNullOrBlank()) {
+            state.problem?.takeIf(String::isNotBlank)?.let { problem ->
                 Text(
                     text = problem,
-                    style = SikemuxTheme.typography.meta,
+                    style = SikemuxTheme.typography.ui(13f),
                     color = SikemuxTheme.palette.danger,
-                    modifier = Modifier.padding(bottom = SikemuxSpace.s2),
+                    modifier = Modifier.padding(vertical = SikemuxSpace.s1h),
                 )
             }
-
-            if (entries.isEmpty()) {
-                LimitsEmptyState(
-                    refreshing = state.refreshing,
-                    hasOnlineTarget = hasOnlineTarget,
-                    onRetry = {
-                        haptics.select()
-                        scope.launch { store.refreshNow(effectiveFilter) }
-                    },
-                )
+            if (accounts.isEmpty()) LimitsEmpty(refreshing = state.refreshing, online = online)
+            val drawn = if (showsRest || shown.isEmpty()) shown + rest else shown
+            drawn.forEach { account -> LimitRow(account, nowMs) { onOpen(account.id) } }
+        }
+        Hairline(modifier = Modifier.bleedAcrossSheet())
+        Row(
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
+        ) {
+            if (rest.isNotEmpty() && shown.isNotEmpty()) {
+                RestButton(count = rest.size, open = showsRest) { showsRest = !showsRest }
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    entries.forEach { entry ->
-                        val isExpanded = expandedKey == entry.key
-                        LimitsAccountItem(
-                            entry = entry,
-                            windows = windowsByKey[entry.key].orEmpty(),
-                            railWindows = railByKey[entry.key].orEmpty(),
-                            twoRulers = twoRulers,
-                            expanded = isExpanded,
-                            state = state,
-                            nowMs = nowMs,
-                            armedResetKey = armedResetKey,
-                            onToggleExpand = {
-                                armedResetKey = null
-                                expandedKey = if (isExpanded) null else entry.key
-                            },
-                            onArmReset = { armedResetKey = it },
-                            onConfirmReset = { item, kind ->
-                                scope.launch {
-                                    store.useReset(item.core, item.account.launcher, kind.id)
-                                }
-                            },
-                        )
-                    }
-                }
+                Spacer(Modifier)
             }
+            refresh()
         }
     }
 }
 
 @Composable
-private fun LimitsCompactHeader(
-    subtitle: String,
-    resetsLeft: Long,
-    refreshing: Boolean,
-    canRefresh: Boolean,
-    onRefresh: () -> Unit,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val reduced = SikemuxTheme.reducedMotion
-    val pxHeight = with(LocalDensity.current) { 1f.toDp() }
-    val rotation =
-        if (refreshing && !reduced) {
-            val transition = rememberInfiniteTransition(label = "limitsRefresh")
-            transition.animateFloat(
-                initialValue = 0f,
-                targetValue = 360f,
-                animationSpec =
-                    infiniteRepeatable(
-                        animation = tween(durationMillis = 900, easing = LinearEasing),
-                        repeatMode = RepeatMode.Restart,
-                    ),
-                label = "limitsRefreshSpin",
-            ).value
-        } else {
-            0f
-        }
-
+private fun LimitsTitle(heads: @Composable () -> Unit) {
     Row(
-        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
+        horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().padding(bottom = SikemuxSpace.s2),
+        modifier = Modifier.fillMaxWidth().padding(bottom = SikemuxSpace.s2h),
     ) {
         Text(
-            text = "LIMITS",
-            style = typography.ui(10.5f, FontWeight.SemiBold).copy(letterSpacing = 0.85.sp),
-            color = palette.inkDim,
+            text = "Plan limits",
+            style = SikemuxTheme.typography.ui(16f, FontWeight.SemiBold),
+            color = SikemuxTheme.palette.ink,
             maxLines = 1,
+            modifier = Modifier.semantics { heading() },
         )
-        Box(
-            modifier =
-                Modifier
-                    .weight(1f)
-                    .height(pxHeight)
-                    .background(palette.border),
-        )
-        if (resetsLeft > 0L) {
-            val resetsLabel = if (resetsLeft == 1L) "1 reset" else "$resetsLeft resets"
-            val badgeShape = RoundedCornerShape(SikemuxRadius.inlinePill)
-            Box(
-                modifier =
-                    Modifier
-                        .clip(badgeShape)
-                        .border(1.dp, palette.border, badgeShape)
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-            ) {
-                Text(
-                    text = resetsLabel,
-                    style = typography.ui(11f, FontWeight.Medium).copy(fontFeatureSettings = "tnum"),
-                    color = palette.secondary,
-                    maxLines = 1,
-                )
-            }
-        }
-        Text(
-            text = subtitle,
-            style = typography.ui(11.5f),
-            color = palette.tertiary,
-            maxLines = 1,
-        )
-        IconActionButton(
-            onClick = onRefresh,
-            contentDescription = "Refresh usage limits",
-            enabled = canRefresh,
-            tint = if (refreshing) palette.secondary else palette.tertiary,
-            modifier = Modifier.size(34.dp),
-        ) {
-            BrandMark(
-                vector = PhoneIcons.Refresh,
-                size = 16.dp,
-                tint = if (refreshing) palette.secondary else palette.tertiary,
-                modifier = Modifier.graphicsLayer { rotationZ = rotation },
-            )
-        }
+        heads()
     }
 }
 
 @Composable
-private fun LimitsEmptyState(
-    refreshing: Boolean,
-    hasOnlineTarget: Boolean,
-    onRetry: () -> Unit,
+private fun RestButton(
+    count: Int,
+    open: Boolean,
+    onClick: () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-
-    InsetCard {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = SikemuxSpace.s5, vertical = SikemuxSpace.s6),
-        ) {
-            if (refreshing) {
-                CircularProgressIndicator(
-                    color = palette.secondary,
-                    strokeWidth = 2.dp,
-                    modifier = Modifier.size(22.dp),
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "Reading usage limits…",
-                    style = typography.ui(14f, FontWeight.Medium),
-                    color = palette.secondary,
-                )
-            } else {
-                Box(contentAlignment = Alignment.Center, modifier = Modifier.size(32.dp)) {
-                    BrandMark(vector = PhoneIcons.Gauge, size = 22.dp, tint = palette.tertiary)
-                }
-                Text(
-                    text = if (hasOnlineTarget) "No usage limits yet" else "Host offline",
-                    style = typography.ui(15f, FontWeight.SemiBold),
-                    color = palette.ink,
-                )
-                Text(
-                    text =
-                        if (hasOnlineTarget) {
-                            "Sign in to Claude, Codex, or Antigravity on your Mac to track quotas here."
-                        } else {
-                            "Connect a host to view live usage limits."
-                        },
-                    style = typography.meta,
-                    color = palette.tertiary,
-                    textAlign = TextAlign.Center,
-                )
-                if (hasOnlineTarget) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    SikemuxChip(title = "Refresh", onClick = onRetry)
-                }
-            }
-        }
+    val haptics = LocalHaptics.current
+    val turn by animateFloatAsState(
+        targetValue = if (open) QUARTER_TURN else 0f,
+        animationSpec = SikemuxMotion.snappy(SikemuxTheme.reducedMotion),
+        label = "limitsRest",
+    )
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier =
+            Modifier
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    role = Role.Button,
+                    onClick = {
+                        haptics.select()
+                        onClick()
+                    },
+                ).semantics { stateDescription = if (open) "Expanded" else "Collapsed" }
+                .defaultMinSize(minHeight = 48.dp),
+    ) {
+        BrandMark(
+            vector = PhoneIcons.Chevron,
+            size = 12.dp,
+            tint = palette.secondary,
+            modifier = Modifier.graphicsLayer { rotationZ = turn },
+        )
+        Text(
+            text = if (count == 1) "1 more account" else "$count more accounts",
+            style = SikemuxTheme.typography.ui(13f),
+            color = palette.secondary,
+        )
     }
 }
 
-private fun resolveLimitsSubtitle(
-    state: LimitsState,
-    coreFilter: String?,
-    hasOnlineTarget: Boolean,
-    nowMs: Long,
-): String {
-    if (state.refreshing) return "Refreshing…"
-    val readAt = state.latestReadAtMs(coreFilter)
-    if (readAt != null) {
-        val age = formatAgeShort(readAt, nowMs)
-        return if (age == "now") "Updated just now" else "Updated $age ago"
+@Composable
+private fun ColumnScope.LimitsEmpty(
+    refreshing: Boolean,
+    online: Boolean,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
+        modifier =
+            Modifier
+                .align(Alignment.CenterHorizontally)
+                .padding(horizontal = SikemuxSpace.s5, vertical = 28.dp),
+    ) {
+        if (refreshing) {
+            WorkingSquares()
+            Text("Reading plan limits…", style = typography.ui(14f, FontWeight.Medium), color = palette.secondary)
+            return@Column
+        }
+        BrandMark(vector = PhoneIcons.Gauge, size = 22.dp, tint = palette.tertiary)
+        Text(
+            text = if (online) "No plan limits yet" else "Host offline",
+            style = typography.ui(15f, FontWeight.SemiBold),
+            color = palette.ink,
+        )
+        Text(
+            text =
+                if (online) {
+                    "Sign in to Claude, Codex, or Antigravity on your host to see its limits here."
+                } else {
+                    "Connect a host to see its plan limits."
+                },
+            style = typography.ui(13f),
+            color = palette.tertiary,
+            textAlign = TextAlign.Center,
+        )
     }
-    return if (hasOnlineTarget) "Waiting for reading" else "Host offline"
 }

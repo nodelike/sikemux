@@ -110,7 +110,7 @@ struct Transcript<Footer: View>: View {
         for (index, message) in messages.enumerated() {
             let run = runs[message.id]
             let liveTuck = detail == .quiet && !liveOpen && (liveStart.map { index >= $0 } ?? false)
-            let fold = ShownRows.fold(
+            let fold = RowFold.of(
                 message, detail: detail, liveTuck: liveTuck, stretches: stretches,
                 { folds.isOpen(Folds.work($0), false) }, run)
             let showTeamHead = run?.head != nil
@@ -151,6 +151,7 @@ struct Transcript<Footer: View>: View {
             order.append(message.id)
             entries[message.id] = RowEntry(message: message, look: look)
         }
+        ShownRows.joinRails(order, &entries)
         return (order, entries)
     }
 }
