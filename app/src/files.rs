@@ -177,31 +177,31 @@ impl FileTree {
         if !same {
             self.save_current();
             let mut cache = std::mem::take(&mut self.cache);
-            if let Some(project_path) = project.as_ref() {
-                if let Some(pos) = cache.iter().position(|saved| {
+            let cached_pos = project.as_ref().and_then(|project_path| {
+                cache.iter().position(|saved| {
                     &saved.project == project_path && &saved.place == core.place()
-                }) {
-                    let saved = cache.remove(pos);
-                    *self = FileTree {
-                        project: Some(saved.project),
-                        roots: saved.roots,
-                        place: saved.place,
-                        listed: saved.listed,
-                        expanded: saved.expanded,
-                        selected_dir: saved.selected_dir,
-                        marks: saved.marks,
-                        elsewhere_open: saved.elsewhere_open,
-                        rows: RefCell::new(saved.rows),
-                        keyed: saved.keyed,
-                        scroll: saved.scroll,
-                        revealed: saved.revealed,
-                        cache,
-                        ..FileTree::default()
-                    };
-                    restored = true;
-                }
-            }
-            if !restored {
+                })
+            });
+            if let Some(pos) = cached_pos {
+                let saved = cache.remove(pos);
+                *self = FileTree {
+                    project: Some(saved.project),
+                    roots: saved.roots,
+                    place: saved.place,
+                    listed: saved.listed,
+                    expanded: saved.expanded,
+                    selected_dir: saved.selected_dir,
+                    marks: saved.marks,
+                    elsewhere_open: saved.elsewhere_open,
+                    rows: RefCell::new(saved.rows),
+                    keyed: saved.keyed,
+                    scroll: saved.scroll,
+                    revealed: saved.revealed,
+                    cache,
+                    ..FileTree::default()
+                };
+                restored = true;
+            } else {
                 *self = FileTree {
                     project,
                     place: core.place().clone(),

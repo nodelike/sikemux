@@ -30,7 +30,7 @@ use gpui_transcript::Row;
 use serde_json::{json, Value};
 use sikemux_client::client::{ClientEvent, CoreClient};
 use sikemux_fold::{ChatEvent, Fold, PageOf, PAGE_BYTES};
-use sikemux_gpui::core::{Ask, ChatAsk, ChatNews, Link, Update};
+use sikemux_gpui::core::{Ask, ChatAsk, ChatAttached, ChatNews, Link, Update};
 use sikemux_gpui::workbench::Workbench;
 use sikemux_gpui::{icons, theme, WINDOW_SIZE};
 use sikemux_view::chat::{ChatChange, ChatHead, ChatMessage, ChatPage, ChatView};
@@ -481,13 +481,15 @@ impl Bench {
 
     fn attach(&mut self) {
         let view = self.shown.clone();
-        self.send(ChatNews::Attached(ChatAttachment::Live {
-            view,
-            mark: ChatMark {
-                feed: FEED.into(),
-                seq: 0,
+        self.send(ChatNews::Attached(ChatAttached::from_wire(
+            ChatAttachment::Live {
+                view,
+                mark: ChatMark {
+                    feed: FEED.into(),
+                    seq: 0,
+                },
             },
-        }));
+        )));
     }
 
     /// Opens the chat on the rows from `start`, as the core does when it tells the window to attach again.
