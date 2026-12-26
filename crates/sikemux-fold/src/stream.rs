@@ -4,11 +4,21 @@ use sikemux_view::chat::{
     ChatPart, ChatRole, GifRef, SubagentState, ToolCall, ToolStatus, Unsourced, WhyChip, WHY_URI,
 };
 
-use crate::parse::{bound_content, plan_entries, read_sent, text_of, trailing_open_part, units};
+use crate::parse::{
+    bound_content, plan_entries, read_sent, says_nothing, text_of, trailing_open_part, units,
+};
 use crate::state::{same_times, GifWait, Row, ToolPlace, Within, TEXT_PART, THOUGHT_PART};
 use crate::tools::WithRow;
 use crate::update::UpdateKind;
 use crate::{prompt, row, tools, update, ChatEventKind, Fold};
+
+/// Whether `row` already carries visible assistant text (ignoring placeholder lone dashes).
+pub(crate) fn row_has_visible_text(row: &Row) -> bool {
+    row.msg
+        .parts
+        .iter()
+        .any(|part| matches!(part, ChatPart::Text { text, .. } if !says_nothing(text)))
+}
 
 impl Fold {
     /// A call made whole for its row: its paths against the chat's folder, its agents by name.
@@ -91,7 +101,7 @@ impl Fold {
                 if text_of(raw.get("toolCallId")).is_none() || text_of(raw.get("title")).is_none() {
                     return false;
                 }
-                self.upsert_tool(index, within, raw, false, fresh, at)
+                self.upsert_tool(index, within, raw, false, timed, fresh, at)
             }
             UpdateKind::ToolCallUpdate => {
                 let Some(raw) = update.as_object() else {
@@ -115,7 +125,7 @@ impl Fold {
                     }
                     return false;
                 }
-                self.upsert_tool(index, within, raw, true, fresh, at)
+                self.upsert_tool(index, within, raw, true, timed, fresh, at)
             }
             _ => false,
         }
@@ -140,7 +150,7 @@ impl Fold {
             ChatRole::User => self.head.commands.clone(),
             _ => Vec::new(),
         };
-        let existing = {
+        let (existing, rebind_message) = {
             let Some(transcript) = self.transcript(within) else {
                 return;
             };
@@ -148,14 +158,44 @@ impl Fold {
                 .rows
                 .last()
                 .is_some_and(|last| last.msg.role == role && !last.local && !fresh);
-            match message {
+            let mut found = match message {
                 Some(message) => transcript
                     .by_message
                     .get(message)
                     .and_then(|id| transcript.position(id)),
                 None if continues => Some(transcript.rows.len() - 1),
                 None => None,
+            };
+            let mut rebind = false;
+            // Post-text thoughts and chunks after a split stay below the already-emitted text
+            // instead of jumping back into the pre-split row.
+            if role == ChatRole::Assistant {
+                let last_idx = transcript.rows.len().checked_sub(1);
+                let split_thought = part_kind == THOUGHT_PART
+                    && found.is_some_and(|pos| {
+                        transcript.rows.get(pos).is_some_and(row_has_visible_text)
+                    });
+                let stale_text = part_kind == TEXT_PART
+                    && message.is_some()
+                    && found.is_some_and(|pos| {
+                        last_idx.is_some_and(|last| pos < last)
+                            && transcript.rows.get(pos).is_some_and(row_has_visible_text)
+                    });
+                if split_thought || stale_text {
+                    if continues
+                        && transcript
+                            .rows
+                            .last()
+                            .is_some_and(|last| !row_has_visible_text(last))
+                    {
+                        found = last_idx;
+                        rebind = message.is_some();
+                    } else {
+                        found = None;
+                    }
+                }
             }
+            (found, rebind)
         };
         if existing.is_none() {
             self.close_open_assistant(within, role == ChatRole::User);
@@ -165,7 +205,16 @@ impl Fold {
         };
         let stream = timed && role == ChatRole::Assistant && text.is_some();
         let position = match existing {
-            Some(position) => position,
+            Some(position) => {
+                if rebind_message {
+                    if let (Some(message), Some(row)) = (message, transcript.rows.get(position)) {
+                        transcript
+                            .by_message
+                            .insert(message.to_owned(), row.msg.id.clone());
+                    }
+                }
+                position
+            }
             None => {
                 let new_id = transcript.next_id(index);
                 let mut row = Row::new(new_id.clone(), role, index);
@@ -292,12 +341,14 @@ impl Fold {
         Some(place)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn upsert_tool(
         &mut self,
         index: u64,
         within: &Within,
         update: &Map<String, Value>,
         merge: bool,
+        timed: bool,
         fresh: bool,
         at: u64,
     ) -> bool {
@@ -365,9 +416,14 @@ impl Fold {
         // Reloading a session replays its whole history at once, so a call
         // already finished the first time this side sees it never ran here.
         let call = self.shown_call(update);
+        let after_text = self
+            .transcript(within)
+            .and_then(|transcript| transcript.rows.last())
+            .is_some_and(row_has_visible_text);
+        let fresh = fresh || after_text;
         let joined = self.join_repeated_wait(within, &call, fresh);
         let Some((row, part)) = joined.or_else(|| {
-            self.append_part(
+            let place = self.append_part(
                 index,
                 within,
                 |id| ChatPart::Tool {
@@ -385,7 +441,19 @@ impl Fold {
                     ended_at: None,
                 },
                 fresh,
-            )
+            )?;
+            if timed && after_text {
+                if let Some(last) = self
+                    .transcript(within)
+                    .and_then(|transcript| transcript.rows.last_mut())
+                {
+                    if last.msg.sent_at.is_none() {
+                        last.msg.sent_at = Some(at);
+                        last.set("sentAt");
+                    }
+                }
+            }
+            Some(place)
         }) else {
             return false;
         };

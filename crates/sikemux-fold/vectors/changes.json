@@ -148,7 +148,7 @@
       {
         "op": "head",
         "set": {
-          "activeTool": "m2.1",
+          "activeTool": "m4.0",
           "activity": {
             "kind": "call",
             "row": {
@@ -160,34 +160,47 @@
               "family": "shell",
               "intent": "test"
             }
+          },
+          "liveWork": {
+            "from": "m4",
+            "last": "m4",
+            "began": 1000,
+            "calls": 1
           }
         }
       },
       {
-        "op": "part",
-        "row": "m2",
-        "part": {
-          "kind": "tool",
-          "id": "m2.1",
-          "tool": {
-            "toolCallId": "t1",
-            "title": "cargo test",
-            "kind": "execute",
-            "status": "in_progress",
-            "rawInput": {
-              "command": "cargo test"
-            },
-            "row": {
-              "action": "execute",
-              "target": "cargo",
-              "verb": "test",
-              "icon": "flask",
-              "activity": "test cargo",
-              "family": "shell",
-              "intent": "test"
+        "op": "row",
+        "row": {
+          "id": "m4",
+          "role": "assistant",
+          "parts": [
+            {
+              "kind": "tool",
+              "id": "m4.0",
+              "tool": {
+                "toolCallId": "t1",
+                "title": "cargo test",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": {
+                  "command": "cargo test"
+                },
+                "row": {
+                  "action": "execute",
+                  "target": "cargo",
+                  "verb": "test",
+                  "icon": "flask",
+                  "activity": "test cargo",
+                  "family": "shell",
+                  "intent": "test"
+                }
+              },
+              "startedAt": 1000
             }
-          },
-          "startedAt": 1000
+          ],
+          "sentAt": 1000,
+          "fromEvent": 4
         }
       }
     ],
@@ -203,10 +216,10 @@
       },
       {
         "op": "part",
-        "row": "m2",
+        "row": "m4",
         "part": {
           "kind": "tool",
-          "id": "m2.1",
+          "id": "m4.0",
           "tool": {
             "toolCallId": "t1",
             "title": "cargo test",
@@ -232,11 +245,17 @@
     ],
     [
       {
+        "op": "head",
+        "set": {
+          "liveWork": null
+        }
+      },
+      {
         "op": "part",
-        "row": "m2",
+        "row": "m4",
         "part": {
           "kind": "text",
-          "id": "m2.2",
+          "id": "m4.1",
           "text": "All done, and the rail is tidy now.",
           "md": {
             "blocks": [
@@ -248,6 +267,28 @@
               }
             ],
             "n": 35
+          }
+        }
+      },
+      {
+        "op": "set",
+        "row": "m4",
+        "set": {
+          "fold": {
+            "id": "m4",
+            "last": "m4",
+            "from": 1,
+            "shown": [
+              1
+            ],
+            "calls": 1,
+            "thought": false,
+            "did": [
+              {
+                "kind": "ran",
+                "count": 1
+              }
+            ]
           }
         }
       }
@@ -266,15 +307,15 @@
       },
       {
         "op": "set",
-        "row": "m2",
+        "row": "m4",
         "set": {
           "endedAt": 1000,
           "fold": {
             "id": "m2",
-            "last": "m2",
-            "from": 2,
+            "last": "m4",
+            "from": 1,
             "shown": [
-              2
+              1
             ],
             "calls": 1,
             "thought": false,
@@ -288,6 +329,26 @@
           "meta": {
             "from": "m2",
             "at": 1000
+          }
+        }
+      },
+      {
+        "op": "set",
+        "row": "m2",
+        "set": {
+          "fold": {
+            "id": "m2",
+            "last": "m4",
+            "from": 1,
+            "shown": [],
+            "calls": 1,
+            "thought": false,
+            "did": [
+              {
+                "kind": "ran",
+                "count": 1
+              }
+            ]
           }
         }
       }
@@ -378,10 +439,33 @@
               ],
               "n": 31
             }
-          },
+          }
+        ],
+        "sentAt": 1000,
+        "opensTurn": {},
+        "fold": {
+          "id": "m2",
+          "last": "m4",
+          "from": 1,
+          "shown": [],
+          "calls": 1,
+          "thought": false,
+          "did": [
+            {
+              "kind": "ran",
+              "count": 1
+            }
+          ]
+        },
+        "fromEvent": 2
+      },
+      {
+        "id": "m4",
+        "role": "assistant",
+        "parts": [
           {
             "kind": "tool",
-            "id": "m2.1",
+            "id": "m4.0",
             "tool": {
               "toolCallId": "t1",
               "title": "cargo test",
@@ -405,7 +489,7 @@
           },
           {
             "kind": "text",
-            "id": "m2.2",
+            "id": "m4.1",
             "text": "All done, and the rail is tidy now.",
             "md": {
               "blocks": [
@@ -422,17 +506,16 @@
         ],
         "sentAt": 1000,
         "endedAt": 1000,
-        "opensTurn": {},
         "meta": {
           "from": "m2",
           "at": 1000
         },
         "fold": {
           "id": "m2",
-          "last": "m2",
-          "from": 2,
+          "last": "m4",
+          "from": 1,
           "shown": [
-            2
+            1
           ],
           "calls": 1,
           "thought": false,
@@ -443,7 +526,7 @@
             }
           ]
         },
-        "fromEvent": 2
+        "fromEvent": 4
       }
     ]
   }

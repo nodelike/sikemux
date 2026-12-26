@@ -328,19 +328,52 @@ mod reducer {
         watched
             .update(say("user_message_chunk", "Look"))
             .turn_started();
-        for (kind, piece) in [
-            ("agent_thought_chunk", "Hm"),
-            ("agent_thought_chunk", "m."),
-            ("agent_message_chunk", "Rea"),
-            ("agent_message_chunk", "ding."),
-        ] {
-            watched.update(say(kind, piece));
-        }
+        // `Replay::push` reuses the first chunk's event index when joining consecutive text/thought
+        // chunks, so watched and replayed streams pass the same event index for later splits.
+        let thought_idx = watched.index;
+        watched.fold.apply(
+            thought_idx,
+            ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": ROOT, "update": say("agent_thought_chunk", "Hm") }),
+            watched.at,
+        );
+        watched.fold.apply(
+            thought_idx,
+            ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": ROOT, "update": say("agent_thought_chunk", "m.") }),
+            watched.at,
+        );
+        watched.index += 1;
+        let text_idx = watched.index;
+        watched.fold.apply(
+            text_idx,
+            ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": ROOT, "update": say("agent_message_chunk", "Rea") }),
+            watched.at,
+        );
+        watched.fold.apply(
+            text_idx,
+            ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": ROOT, "update": say("agent_message_chunk", "ding.") }),
+            watched.at,
+        );
+        watched.index += 1;
         watched.update(tool.clone()).update(tool_done.clone());
-        watched
-            .update(say("agent_message_chunk", "Do"))
-            .update(say("agent_message_chunk", "ne."))
-            .turn_completed(Some("end_turn"));
+        let done_idx = watched.index;
+        watched.fold.apply(
+            done_idx,
+            ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": ROOT, "update": say("agent_message_chunk", "Do") }),
+            watched.at,
+        );
+        watched.fold.apply(
+            done_idx,
+            ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": ROOT, "update": say("agent_message_chunk", "ne.") }),
+            watched.at,
+        );
+        watched.index += 1;
+        watched.turn_completed(Some("end_turn"));
 
         let mut replayed = Chat::new();
         replayed
@@ -2280,10 +2313,11 @@ mod row_meta {
             .update(chunk("Wired.", "m2"))
             .turn_completed(None);
         let rows = chat.rows();
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert_eq!(rows[1].meta, None);
+        assert_eq!(rows[2].meta, None);
         assert_eq!(
-            rows[2].meta.as_ref().map(|meta| meta.from.as_str()),
+            rows[3].meta.as_ref().map(|meta| meta.from.as_str()),
             Some(rows[1].id.as_str())
         );
     }
@@ -6448,4 +6482,426 @@ fn sikemux_non_file_tools_never_classify_as_files() {
             call.row.intent
         );
     }
+}
+
+#[test]
+fn live_mid_turn_text_folds_pre_text_work_above_and_keeps_post_text_live_work_below() {
+    // Subcase A: single-message stream (no messageId) like @Asta's turn:
+    // [Thought, Tool(done), Text, Tool(running), Thought]
+    let mut chat = Chat::new();
+    let mid_text = "It merges cleanly, but main changed some of the same files. I'll build the combination here before merging.";
+    chat.at(10_000)
+        .prompt(json!({ "text": "merge main", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(say("agent_thought_chunk", "Checking how main merges."))
+        .at(12_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "fetch",
+            "title": "git fetch -q origin main",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "git fetch -q origin main" }
+        }))
+        .at(15_000)
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "fetch",
+            "status": "completed"
+        }))
+        .at(16_000)
+        .update(say("agent_message_chunk", mid_text))
+        .at(18_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "rev-parse",
+            "title": "git rev-parse HEAD^{tree}",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "git rev-parse HEAD^{tree}" }
+        }));
+    chat.flush();
+
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 3, "post-text tool must split into its own row");
+    let pre = &rows[1];
+    let post = &rows[2];
+    let pre_fold = pre
+        .fold
+        .as_ref()
+        .expect("pre-text work must fold above emitted mid-turn text");
+    assert_eq!(pre_fold.id, pre.id);
+    assert_eq!(pre_fold.last, pre.id);
+    assert_eq!(pre_fold.calls, 1);
+    assert!(!pre_fold.thought);
+    assert_eq!(pre_fold.from, 2);
+    assert_eq!(pre_fold.shown, vec![2]);
+    assert_eq!(pre_fold.took, Some(8_000));
+    assert!(
+        post.fold.is_none(),
+        "post-text live tool row stays unfolded"
+    );
+    assert_eq!(post.sent_at, Some(18_000));
+
+    let live = chat
+        .head()
+        .live_work
+        .as_ref()
+        .expect("trailing post-text tool exposes live_work");
+    assert_eq!(live.from, post.id);
+    assert_eq!(live.last, post.id);
+    assert_eq!(live.began, Some(18_000));
+    assert_eq!(live.calls, 1);
+    assert_eq!(live.peek, None);
+
+    // A post-text thought stays in the post-text live row and updates live_work.peek.
+    chat.at(19_000).update(say(
+        "agent_thought_chunk",
+        "Waiting for the tree hash before building.",
+    ));
+    chat.flush();
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        chat.head()
+            .live_work
+            .as_ref()
+            .and_then(|live| live.peek.as_deref()),
+        Some("Waiting for the tree hash before building.")
+    );
+
+    // Subcase B: messageId-bearing stream where post-text thought reuses the same messageId.
+    let mut multi = Chat::new();
+    multi
+        .at(10_000)
+        .prompt(json!({ "text": "merge main", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "m1",
+            "content": { "type": "text", "text": "Inspecting main." }
+        }))
+        .at(12_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "fetch-b",
+            "title": "git fetch -q origin main",
+            "kind": "execute",
+            "status": "completed",
+            "rawInput": { "command": "git fetch -q origin main" }
+        }))
+        .at(15_000)
+        .update(chunk(mid_text, "m2"))
+        .at(17_000)
+        .update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "m2",
+            "content": { "type": "text", "text": "Checking tree hash next." }
+        }))
+        .at(18_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "rev-parse-b",
+            "title": "git rev-parse HEAD^{tree}",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "git rev-parse HEAD^{tree}" }
+        }));
+    multi.flush();
+
+    let rows = multi.rows();
+    assert_eq!(rows.len(), 4);
+    let fold_a = rows[1].fold.as_ref().expect("pre-text work row folded");
+    let fold_b = rows[2]
+        .fold
+        .as_ref()
+        .expect("mid-turn text row carries pre-text fold");
+    assert_eq!(fold_a.id, rows[1].id);
+    assert_eq!(fold_b.id, rows[1].id);
+    assert_eq!(fold_b.last, rows[2].id);
+    assert_eq!(fold_b.from, 0);
+    assert_eq!(fold_b.shown, vec![0]);
+    assert!(rows[3].fold.is_none());
+    let live = multi
+        .head()
+        .live_work
+        .as_ref()
+        .expect("post-text thought + tool expose live_work");
+    assert_eq!(live.from, rows[3].id);
+    assert_eq!(live.last, rows[3].id);
+    assert_eq!(live.calls, 1);
+    assert_eq!(live.peek.as_deref(), Some("Checking tree hash next."));
+}
+
+#[test]
+fn live_emitted_text_without_post_text_work_folds_pre_text_work_above_and_leaves_thinking_below() {
+    // Subcase A: wake-prompted running turn like anumana @Chief:
+    // [Wake prompt -> Thought + completed tools -> full response text] while running: true.
+    let mut chat = Chat::new();
+    let wake = "<agent-message from=\"@Chief\" agent-id=\"chief\">\nOn it — spawned a Neon worker.\n</agent-message>";
+    let alert = "Frontier Radar Alert: inclusionAI/Ling-3.3-flash (Ant Group / inclusionAI) just landed with major throughput gains.";
+    chat.at(10_000)
+        .prompt(json!({ "text": wake }))
+        .turn_started()
+        .at(11_000)
+        .update(say(
+            "agent_thought_chunk",
+            "Evaluating the Ling-3.3-flash release details.",
+        ))
+        .at(12_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "read-1",
+            "title": "Read",
+            "kind": "read",
+            "status": "in_progress",
+            "rawInput": { "file_path": "/repo/README.md" }
+        }))
+        .at(20_000)
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "read-1",
+            "status": "completed"
+        }))
+        .at(25_000)
+        .update(chunk(alert, "reply-1"));
+    chat.flush();
+
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].fold.is_none(), "live wake prompt stays unfolded");
+    let pre_fold = rows[1]
+        .fold
+        .as_ref()
+        .expect("pre-text work folds above alert");
+    let reply_fold = rows[2]
+        .fold
+        .as_ref()
+        .expect("alert row carries pre-text fold");
+    assert_eq!(pre_fold.id, rows[1].id);
+    assert_eq!(reply_fold.id, rows[1].id);
+    assert_eq!(reply_fold.last, rows[2].id);
+    assert_eq!(reply_fold.calls, 1);
+    assert_eq!(reply_fold.from, 0);
+    assert_eq!(reply_fold.shown, vec![0]);
+    assert!(chat.head().running);
+    assert_eq!(
+        chat.head().live_work,
+        None,
+        "no post-text live work yet so nothing renders above the alert"
+    );
+    assert_eq!(chat.head().activity, Some(ChatActivity::Thinking));
+
+    // Subcase B: turn with NO pre-text work ([Text] then [Tool(running)]):
+    // live_work still anchors at the post-text tool row, never above Text.
+    let mut bare = Chat::new();
+    bare.at(10_000)
+        .prompt(json!({ "text": "go", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(say("agent_message_chunk", "Starting now."))
+        .flush();
+    assert_eq!(bare.rows()[1].fold, None);
+    assert_eq!(bare.head().live_work, None);
+    assert_eq!(bare.head().activity, Some(ChatActivity::Thinking));
+
+    bare.at(12_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "run-1",
+            "title": "cargo check",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "cargo check" }
+        }))
+        .flush();
+    let rows = bare.rows();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[1].fold.is_none());
+    let live = bare
+        .head()
+        .live_work
+        .as_ref()
+        .expect("post-text tool is live");
+    assert_eq!(live.from, rows[2].id);
+    assert_eq!(live.last, rows[2].id);
+    assert_eq!(live.began, Some(12_000));
+    assert_eq!(live.calls, 1);
+}
+
+#[test]
+fn settled_multi_stretch_turn_keeps_post_text_work_folded_below_earlier_text() {
+    // Subcase A: [work1, big Text, work2, short Text] -> work2 folds below big Text.
+    let big = "Frontier Radar Alert: full multi-paragraph analysis of the release and benchmark deltas across every category in detail.";
+    let short = "Checks green.";
+    let mut chat = Chat::new();
+    chat.at(10_000)
+        .prompt(json!({ "text": "check release", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(say("agent_thought_chunk", "Reading release notes."))
+        .at(12_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t1",
+            "title": "Read",
+            "kind": "read",
+            "status": "in_progress",
+            "rawInput": { "file_path": "/repo/a.md" }
+        }))
+        .at(15_000)
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t1",
+            "status": "completed"
+        }))
+        .at(20_000)
+        .update(chunk(big, "m-big"))
+        .at(30_000)
+        .update(say("agent_thought_chunk", "Running follow-up check."))
+        .at(31_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t2",
+            "title": "cargo test",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "cargo test" }
+        }))
+        .at(38_000)
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t2",
+            "status": "completed"
+        }))
+        .at(40_000)
+        .update(chunk(short, "m-short"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    let rows = chat.rows();
+    // rows: [0: User, 1: work1, 2: big, 3: work2, 4: short]
+    assert_eq!(rows.len(), 5);
+    let f1_work = rows[1].fold.as_ref().expect("work1 folded");
+    let f1_text = rows[2].fold.as_ref().expect("big text carries work1 fold");
+    let f2_work = rows[3].fold.as_ref().expect("work2 folded");
+    let f2_text = rows[4]
+        .fold
+        .as_ref()
+        .expect("short text carries work2 fold");
+    assert_eq!(f1_work.id, rows[1].id);
+    assert_eq!(f1_text.id, rows[1].id);
+    assert_eq!(f1_text.last, rows[2].id);
+    assert_eq!(f1_text.calls, 1);
+    assert_eq!(f1_text.shown, vec![0]);
+
+    assert_ne!(
+        f2_work.id, f1_work.id,
+        "work2 must never be hoisted into work1's fold"
+    );
+    assert_eq!(f2_work.id, rows[3].id);
+    assert_eq!(f2_text.id, rows[3].id);
+    assert_eq!(f2_text.last, rows[4].id);
+    assert_eq!(f2_text.calls, 1);
+    assert_eq!(f2_text.shown, vec![0]);
+
+    assert!(rows[2].meta.is_none());
+    assert!(rows[4].meta.is_some());
+    assert_eq!(chat.head().live_work, None);
+
+    // Subcase B: [work1, short Text, work2, big Text] -> short narration still folds behind big Text.
+    let mut narration = Chat::new();
+    narration
+        .at(10_000)
+        .prompt(json!({ "text": "fix it", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "n1",
+            "title": "Read",
+            "kind": "read",
+            "status": "completed",
+            "rawInput": { "file_path": "/repo/a.rs" }
+        }))
+        .at(12_000)
+        .update(chunk("Checking next.", "n-short"))
+        .at(15_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "n2",
+            "title": "cargo test",
+            "kind": "execute",
+            "status": "completed",
+            "rawInput": { "command": "cargo test" }
+        }))
+        .at(20_000)
+        .update(chunk(big, "n-big"))
+        .turn_completed(Some("end_turn"));
+    narration.flush();
+
+    let rows = narration.rows();
+    let fold_id = rows[1]
+        .fold
+        .as_ref()
+        .expect("single settled fold")
+        .id
+        .clone();
+    for row in &rows[1..] {
+        let fold = row.fold.as_ref().expect("every row shares the fold");
+        assert_eq!(fold.id, fold_id);
+        assert_eq!(fold.calls, 2);
+    }
+    assert!(rows[2].fold.as_ref().unwrap().shown.is_empty());
+    assert_eq!(rows[4].fold.as_ref().unwrap().shown, vec![0]);
+
+    // Subcase C: [work1, big Text, work2(stopped)] -> work2 folds below big Text with stopped=true.
+    let mut stopped = Chat::new();
+    stopped
+        .at(10_000)
+        .prompt(json!({ "text": "run check", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "s1",
+            "title": "Read",
+            "kind": "read",
+            "status": "completed",
+            "rawInput": { "file_path": "/repo/a.rs" }
+        }))
+        .at(15_000)
+        .update(chunk(big, "s-big"))
+        .at(20_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "s2",
+            "title": "cargo test",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "cargo test" }
+        }))
+        .at(25_000)
+        .turn_completed(Some("cancelled"));
+    stopped.flush();
+
+    let rows = stopped.rows();
+    assert_eq!(rows.len(), 4);
+    let f1 = rows[2]
+        .fold
+        .as_ref()
+        .expect("pre-text work folded above big text");
+    let f2 = rows[3]
+        .fold
+        .as_ref()
+        .expect("stopped post-text work folded below big text");
+    assert_eq!(f1.id, rows[1].id);
+    assert!(!f1.stopped);
+    assert_eq!(f1.shown, vec![0]);
+    assert_eq!(f2.id, rows[3].id);
+    assert!(f2.stopped);
+    assert_eq!(f2.calls, 1);
+    assert!(f2.shown.is_empty());
 }

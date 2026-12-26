@@ -162,6 +162,7 @@ named_fields!(head_field, ChatHead {
     "connection" => connection,
     "running" => running,
     "activity" => activity,
+    "liveWork" => live_work,
     "turned" => turned,
     "permissionMode" => permission_mode,
     "changingMode" => changing_mode,
