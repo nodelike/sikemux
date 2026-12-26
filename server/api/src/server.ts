@@ -18,6 +18,7 @@ import {
   purgeTakenSignatures,
   StandingCache,
 } from "./auth.ts";
+import { sweepCloudState } from "./cloud-state/objects.ts";
 import type { Config } from "./config.ts";
 import { openDatabase } from "./db.ts";
 import type { ServerExtension } from "./extension.ts";
@@ -336,6 +337,9 @@ export async function startServer(
         ),
       purgeTakenSignatures(database.db, log).catch((error: unknown) =>
         log.error({ err: error }, "purging expired auth signatures failed"),
+      ),
+      sweepCloudState(database.db, r2, log).catch((error: unknown) =>
+        log.error({ err: error }, "cloud state background sweep failed"),
       ),
     ]).finally(() => {
       sweeping = false;

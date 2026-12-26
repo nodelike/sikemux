@@ -1,0 +1,9 @@
+{
+  "wraps": [
+    {
+      "memberUserId": "user_1",
+      "recipientKeyVersion": 1,
+      "wrappedEpochKey": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo="
+    }
+  ]
+}

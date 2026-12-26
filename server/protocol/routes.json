@@ -3936,6 +3936,449 @@
           "body": "ApiError"
         }
       }
+    },
+    {
+      "method": "get",
+      "path": "/v1/cloud-state/keybag",
+      "operationId": "getCloudStateKeybag",
+      "summary": "Fetch the caller's E2EE account keybag and all wrapped ARK slots",
+      "auth": "sessionOrDevice",
+      "responses": {
+        "200": {
+          "description": "The account keybag and its slots.",
+          "body": "AccountKeybag"
+        },
+        "404": {
+          "description": "No keybag has been initialized for this account yet.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "put",
+      "path": "/v1/cloud-state/keybag",
+      "operationId": "putCloudStateKeybag",
+      "summary": "Initialize or atomically update the caller's E2EE account keybag and slots",
+      "auth": "sessionOrDevice",
+      "request": "AccountKeybagPut",
+      "responses": {
+        "200": {
+          "description": "The updated keybag.",
+          "body": "AccountKeybag"
+        },
+        "201": {
+          "description": "The newly created keybag.",
+          "body": "AccountKeybag"
+        },
+        "409": {
+          "description": "expectedVersion did not match the stored keybag version.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/cloud-state/keybag/slots",
+      "operationId": "addCloudStateKeySlot",
+      "summary": "Add a wrapped Account Root Key slot (device, prf, recovery, passphrase, or web_session)",
+      "auth": "sessionOrDevice",
+      "request": "AccountKeySlotInput",
+      "responses": {
+        "201": {
+          "description": "The created slot.",
+          "body": "AccountKeySlot"
+        },
+        "404": {
+          "description": "Initialize the account keybag before adding slots.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "A slot with that id or active (slotType, slotRef) already exists.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/cloud-state/keybag/slots/{slotId}",
+      "operationId": "revokeCloudStateKeySlot",
+      "summary": "Revoke one Account Root Key slot",
+      "auth": "sessionOrDevice",
+      "responses": {
+        "204": {
+          "description": "The slot is revoked."
+        },
+        "404": {
+          "description": "No active slot with that id exists for this account.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "put",
+      "path": "/v1/cloud-state/identity-key",
+      "operationId": "putUserIdentityKey",
+      "summary": "Bind or rotate the caller's public identity key bundle and append a Key Transparency log entry",
+      "auth": "sessionOrDevice",
+      "request": "UserIdentityKeyPut",
+      "responses": {
+        "200": {
+          "description": "The rotated user identity key bundle.",
+          "body": "UserIdentityKey"
+        },
+        "201": {
+          "description": "The newly bound user identity key bundle.",
+          "body": "UserIdentityKey"
+        },
+        "409": {
+          "description": "expectedVersion did not match the stored key version.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/cloud-state/identity-keys/{userId}",
+      "operationId": "getUserIdentityKey",
+      "summary": "Fetch a user's published public identity key bundle for wrapping a scope epoch key",
+      "auth": "sessionOrDevice",
+      "responses": {
+        "200": {
+          "description": "The user's public identity key bundle.",
+          "body": "UserIdentityKey"
+        },
+        "404": {
+          "description": "No identity key bundle has been published for that user.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/cloud-state/scopes/{scopeId}/epochs",
+      "operationId": "createScopeEpoch",
+      "summary": "Create epoch 1 or advance to the next epoch for a generic scope with member wraps",
+      "auth": "sessionOrDevice",
+      "request": "ScopeEpochCreate",
+      "responses": {
+        "201": {
+          "description": "The newly created scope epoch.",
+          "body": "ScopeEpoch"
+        },
+        "403": {
+          "description": "Caller does not have access to this scope.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Epoch number does not match the expected next epoch.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/cloud-state/scopes/{scopeId}/epochs",
+      "operationId": "getLatestScopeEpoch",
+      "summary": "Fetch the latest epoch and caller's wrapped key for a scope",
+      "auth": "sessionOrDevice",
+      "responses": {
+        "200": {
+          "description": "The latest scope epoch.",
+          "body": "ScopeEpoch"
+        },
+        "403": {
+          "description": "Caller is not an active member of this scope.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No epoch exists for this scope.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/cloud-state/scopes/{scopeId}/epochs/{epoch}",
+      "operationId": "getScopeEpoch",
+      "summary": "Fetch a specific epoch and caller's wrapped key for a scope",
+      "auth": "sessionOrDevice",
+      "responses": {
+        "200": {
+          "description": "The requested scope epoch.",
+          "body": "ScopeEpoch"
+        },
+        "403": {
+          "description": "Caller is not an active member of this scope.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No such epoch exists for this scope.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "put",
+      "path": "/v1/cloud-state/scopes/{scopeId}/epochs/{epoch}/wraps",
+      "operationId": "putScopeEpochWraps",
+      "summary": "Upload or update member wrapped keys for a scope epoch",
+      "auth": "sessionOrDevice",
+      "request": "ScopeEpochWrapsPut",
+      "responses": {
+        "200": {
+          "description": "The updated scope epoch.",
+          "body": "ScopeEpoch"
+        },
+        "403": {
+          "description": "Caller is not an active member of this scope.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No such scope epoch exists.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/cloud-state/scopes/{scopeId}/revoke",
+      "operationId": "revokeScopeMember",
+      "summary": "Immediately cut off a member's ACL to a scope and set rotateRequired on the latest epoch",
+      "auth": "sessionOrDevice",
+      "request": "ScopeMemberRevoke",
+      "responses": {
+        "200": {
+          "description": "The member is revoked and rotation is required.",
+          "body": "ScopeMemberRevokeResult"
+        },
+        "403": {
+          "description": "Only the scope owner may revoke members.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Scope or active member not found.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/cloud-state/scopes/{scopeId}/transparency-log",
+      "operationId": "getScopeTransparencyLog",
+      "summary": "Read the append-only hash-chained Key Transparency log for a scope",
+      "auth": "sessionOrDevice",
+      "query": {
+        "afterId": "CloudStateCursor"
+      },
+      "responses": {
+        "200": {
+          "description": "Ordered Key Transparency entries for this scope.",
+          "body": "KeyTransparencyLog"
+        },
+        "403": {
+          "description": "Caller is not an active member of this scope.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/cloud-state/quota",
+      "operationId": "getCloudStateQuota",
+      "summary": "Fetch caller's Tier 1 (unlimited brain) and Tier 2 (archive/media) Cloud State storage usage and plan limits",
+      "auth": "sessionOrDevice",
+      "responses": {
+        "200": {
+          "description": "Current Cloud State usage and plan limits.",
+          "body": "CloudStateQuota"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/cloud-state/objects/upload-start",
+      "operationId": "startCloudStateObjectUpload",
+      "summary": "Check scope access and Tier 2 quota and issue a presigned R2 PUT URL for a sealed AssetSeal object",
+      "auth": "sessionOrDevice",
+      "request": "CloudStateObjectUploadStart",
+      "responses": {
+        "201": {
+          "description": "Short-lived presigned R2 upload ticket.",
+          "body": "CloudStateObjectUploadTicket"
+        },
+        "403": {
+          "description": "Caller is not an active member of the target scope.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "Object exceeds Tier 2 plan quota or maximum object size.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "R2 object storage is not configured on this server.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/cloud-state/objects/{objectId}/upload-commit",
+      "operationId": "commitCloudStateObjectUpload",
+      "summary": "Verify the uploaded R2 object and persist its PII-free envelope metadata",
+      "auth": "sessionOrDevice",
+      "request": "CloudStateObjectUploadCommit",
+      "responses": {
+        "200": {
+          "description": "Committed PII-free object metadata.",
+          "body": "CloudStateObjectMeta"
+        },
+        "404": {
+          "description": "Upload ticket or uploaded R2 blob not found.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "Uploaded blob exceeds declared size or Tier 2 quota.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/cloud-state/scopes/{scopeId}/objects",
+      "operationId": "listCloudStateObjects",
+      "summary": "List active PII-free cloud state objects in a scope",
+      "auth": "sessionOrDevice",
+      "query": {
+        "tier": "CloudStateTier"
+      },
+      "responses": {
+        "200": {
+          "description": "Active objects in this scope.",
+          "body": "CloudStateObjectList"
+        },
+        "403": {
+          "description": "Caller is not an active member of this scope.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/cloud-state/objects/{objectId}",
+      "operationId": "getCloudStateObject",
+      "summary": "Fetch PII-free object metadata and a short-lived presigned R2 GET URL",
+      "auth": "sessionOrDevice",
+      "responses": {
+        "200": {
+          "description": "Object metadata and presigned download URL.",
+          "body": "CloudStateObjectGet"
+        },
+        "403": {
+          "description": "Caller is not an active member of the object's scope.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Object does not exist or was crypto-shredded.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/cloud-state/objects/{objectId}",
+      "operationId": "deleteCloudStateObject",
+      "summary": "Instant crypto-shredding delete: null wrapped_dek, clear deltas, and delete the R2 object",
+      "auth": "sessionOrDevice",
+      "responses": {
+        "200": {
+          "description": "The object's wrapped DEK was immediately shredded and R2 deletion was executed or scheduled.",
+          "body": "CloudStateObjectDeleteResult"
+        },
+        "403": {
+          "description": "Caller is not allowed to delete this object.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Object not found or already shredded.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/cloud-state/objects/{objectId}/deltas",
+      "operationId": "appendCloudStateDelta",
+      "summary": "Append a sealed hot-turn delta to the Postgres delta buffer prior to idle R2 compaction",
+      "auth": "sessionOrDevice",
+      "request": "CloudStateDeltaAppend",
+      "responses": {
+        "201": {
+          "description": "The appended delta.",
+          "body": "CloudStateDelta"
+        },
+        "403": {
+          "description": "Caller is not an active member of the object's scope.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Object not found or already shredded.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Delta sequence number already exists.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/cloud-state/objects/{objectId}/deltas",
+      "operationId": "listCloudStateDeltas",
+      "summary": "Fetch uncompacted hot-turn deltas for an object",
+      "auth": "sessionOrDevice",
+      "query": {
+        "afterSeq": "CloudStateCursor"
+      },
+      "responses": {
+        "200": {
+          "description": "Ordered uncompacted deltas.",
+          "body": "CloudStateDeltaList"
+        },
+        "403": {
+          "description": "Caller is not an active member of the object's scope.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Object not found or already shredded.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/cloud-state/objects/{objectId}/compact",
+      "operationId": "compactCloudStateObject",
+      "summary": "Compact hot-turn Postgres deltas into a batched R2 AssetSeal snapshot",
+      "auth": "sessionOrDevice",
+      "request": "CloudStateCompactRequest",
+      "responses": {
+        "200": {
+          "description": "The compacted object metadata and count of cleared deltas.",
+          "body": "CloudStateCompactResult"
+        },
+        "403": {
+          "description": "Caller is not an active member of the object's scope.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Object or upload ticket not found.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "Compacted blob exceeds Tier 2 plan quota.",
+          "body": "ApiError"
+        }
+      }
     }
   ]
 }

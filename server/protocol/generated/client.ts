@@ -4,6 +4,10 @@ import type {
   Account,
   AccountDeletion,
   AccountDeletionRequest,
+  AccountKeySlot,
+  AccountKeySlotInput,
+  AccountKeybag,
+  AccountKeybagPut,
   AccountProfile,
   Allowance,
   ApprovedHost,
@@ -18,6 +22,21 @@ import type {
   ChangePreview,
   Checkout,
   CheckoutRequest,
+  CloudStateCompactRequest,
+  CloudStateCompactResult,
+  CloudStateCursor,
+  CloudStateDelta,
+  CloudStateDeltaAppend,
+  CloudStateDeltaList,
+  CloudStateObjectDeleteResult,
+  CloudStateObjectGet,
+  CloudStateObjectList,
+  CloudStateObjectMeta,
+  CloudStateObjectUploadCommit,
+  CloudStateObjectUploadStart,
+  CloudStateObjectUploadTicket,
+  CloudStateQuota,
+  CloudStateTier,
   Device,
   DeviceList,
   DeviceRegistration,
@@ -42,6 +61,7 @@ import type {
   InvoiceList,
   JoinRequest,
   JoinTicket,
+  KeyTransparencyLog,
   MacSignIn,
   MacSignInFinish,
   MacSignInState,
@@ -114,6 +134,11 @@ import type {
   ReviewAccount,
   ReviewSignIn,
   ReviewSignInRequest,
+  ScopeEpoch,
+  ScopeEpochCreate,
+  ScopeEpochWrapsPut,
+  ScopeMemberRevoke,
+  ScopeMemberRevokeResult,
   ShareMove,
   ShareRegistration,
   ShareRegistry,
@@ -130,6 +155,8 @@ import type {
   StashUpdate,
   Subscription,
   SubscriptionChange,
+  UserIdentityKey,
+  UserIdentityKeyPut,
   VaultCreate,
   VaultEntry,
   VaultEntryId,
@@ -890,6 +917,143 @@ export function apiClient(send: Send) {
     /** File a sanitized public bug report on GitHub through sikemux-bot. */
     createBugReport: (body: BugReportRequest) =>
       send<BugReportResponse>("POST", `/v1/bug-reports`, body),
+    /** Fetch the caller's E2EE account keybag and all wrapped ARK slots. */
+    getCloudStateKeybag: () =>
+      send<AccountKeybag>("GET", `/v1/cloud-state/keybag`),
+    /** Initialize or atomically update the caller's E2EE account keybag and slots. */
+    putCloudStateKeybag: (body: AccountKeybagPut) =>
+      send<AccountKeybag>("PUT", `/v1/cloud-state/keybag`, body),
+    /** Add a wrapped Account Root Key slot (device, prf, recovery, passphrase, or web_session). */
+    addCloudStateKeySlot: (body: AccountKeySlotInput) =>
+      send<AccountKeySlot>("POST", `/v1/cloud-state/keybag/slots`, body),
+    /** Revoke one Account Root Key slot. */
+    revokeCloudStateKeySlot: (slotId: string) =>
+      send<void>(
+        "DELETE",
+        `/v1/cloud-state/keybag/slots/${encodeURIComponent(slotId)}`,
+      ),
+    /** Bind or rotate the caller's public identity key bundle and append a Key Transparency log entry. */
+    putUserIdentityKey: (body: UserIdentityKeyPut) =>
+      send<UserIdentityKey>("PUT", `/v1/cloud-state/identity-key`, body),
+    /** Fetch a user's published public identity key bundle for wrapping a scope epoch key. */
+    getUserIdentityKey: (userId: string) =>
+      send<UserIdentityKey>(
+        "GET",
+        `/v1/cloud-state/identity-keys/${encodeURIComponent(userId)}`,
+      ),
+    /** Create epoch 1 or advance to the next epoch for a generic scope with member wraps. */
+    createScopeEpoch: (scopeId: string, body: ScopeEpochCreate) =>
+      send<ScopeEpoch>(
+        "POST",
+        `/v1/cloud-state/scopes/${encodeURIComponent(scopeId)}/epochs`,
+        body,
+      ),
+    /** Fetch the latest epoch and caller's wrapped key for a scope. */
+    getLatestScopeEpoch: (scopeId: string) =>
+      send<ScopeEpoch>(
+        "GET",
+        `/v1/cloud-state/scopes/${encodeURIComponent(scopeId)}/epochs`,
+      ),
+    /** Fetch a specific epoch and caller's wrapped key for a scope. */
+    getScopeEpoch: (scopeId: string, epoch: string) =>
+      send<ScopeEpoch>(
+        "GET",
+        `/v1/cloud-state/scopes/${encodeURIComponent(scopeId)}/epochs/${encodeURIComponent(epoch)}`,
+      ),
+    /** Upload or update member wrapped keys for a scope epoch. */
+    putScopeEpochWraps: (
+      scopeId: string,
+      epoch: string,
+      body: ScopeEpochWrapsPut,
+    ) =>
+      send<ScopeEpoch>(
+        "PUT",
+        `/v1/cloud-state/scopes/${encodeURIComponent(scopeId)}/epochs/${encodeURIComponent(epoch)}/wraps`,
+        body,
+      ),
+    /** Immediately cut off a member's ACL to a scope and set rotateRequired on the latest epoch. */
+    revokeScopeMember: (scopeId: string, body: ScopeMemberRevoke) =>
+      send<ScopeMemberRevokeResult>(
+        "POST",
+        `/v1/cloud-state/scopes/${encodeURIComponent(scopeId)}/revoke`,
+        body,
+      ),
+    /** Read the append-only hash-chained Key Transparency log for a scope. */
+    getScopeTransparencyLog: (
+      scopeId: string,
+      query: { afterId?: CloudStateCursor } = {},
+    ) =>
+      send<KeyTransparencyLog>(
+        "GET",
+        `/v1/cloud-state/scopes/${encodeURIComponent(scopeId)}/transparency-log${search(query)}`,
+      ),
+    /** Fetch caller's Tier 1 (unlimited brain) and Tier 2 (archive/media) Cloud State storage usage and plan limits. */
+    getCloudStateQuota: () =>
+      send<CloudStateQuota>("GET", `/v1/cloud-state/quota`),
+    /** Check scope access and Tier 2 quota and issue a presigned R2 PUT URL for a sealed AssetSeal object. */
+    startCloudStateObjectUpload: (body: CloudStateObjectUploadStart) =>
+      send<CloudStateObjectUploadTicket>(
+        "POST",
+        `/v1/cloud-state/objects/upload-start`,
+        body,
+      ),
+    /** Verify the uploaded R2 object and persist its PII-free envelope metadata. */
+    commitCloudStateObjectUpload: (
+      objectId: string,
+      body: CloudStateObjectUploadCommit,
+    ) =>
+      send<CloudStateObjectMeta>(
+        "POST",
+        `/v1/cloud-state/objects/${encodeURIComponent(objectId)}/upload-commit`,
+        body,
+      ),
+    /** List active PII-free cloud state objects in a scope. */
+    listCloudStateObjects: (
+      scopeId: string,
+      query: { tier?: CloudStateTier } = {},
+    ) =>
+      send<CloudStateObjectList>(
+        "GET",
+        `/v1/cloud-state/scopes/${encodeURIComponent(scopeId)}/objects${search(query)}`,
+      ),
+    /** Fetch PII-free object metadata and a short-lived presigned R2 GET URL. */
+    getCloudStateObject: (objectId: string) =>
+      send<CloudStateObjectGet>(
+        "GET",
+        `/v1/cloud-state/objects/${encodeURIComponent(objectId)}`,
+      ),
+    /** Instant crypto-shredding delete: null wrapped_dek, clear deltas, and delete the R2 object. */
+    deleteCloudStateObject: (objectId: string) =>
+      send<CloudStateObjectDeleteResult>(
+        "DELETE",
+        `/v1/cloud-state/objects/${encodeURIComponent(objectId)}`,
+      ),
+    /** Append a sealed hot-turn delta to the Postgres delta buffer prior to idle R2 compaction. */
+    appendCloudStateDelta: (objectId: string, body: CloudStateDeltaAppend) =>
+      send<CloudStateDelta>(
+        "POST",
+        `/v1/cloud-state/objects/${encodeURIComponent(objectId)}/deltas`,
+        body,
+      ),
+    /** Fetch uncompacted hot-turn deltas for an object. */
+    listCloudStateDeltas: (
+      objectId: string,
+      query: { afterSeq?: CloudStateCursor } = {},
+    ) =>
+      send<CloudStateDeltaList>(
+        "GET",
+        `/v1/cloud-state/objects/${encodeURIComponent(objectId)}/deltas${search(query)}`,
+      ),
+    /** Compact hot-turn Postgres deltas into a batched R2 AssetSeal snapshot. */
+    compactCloudStateObject: (
+      objectId: string,
+      body: CloudStateCompactRequest,
+    ) =>
+      send<CloudStateCompactResult>(
+        "POST",
+        `/v1/cloud-state/objects/${encodeURIComponent(objectId)}/compact`,
+        body,
+      ),
   };
 }
 

@@ -6,9 +6,11 @@
   "exports": {
     ".": "./src/index.ts",
     "./avatar": "./src/avatar.ts",
+    "./cloud-state-crypto": "./src/cloud-state-crypto.ts",
     "./stash": "./src/stash.ts",
     "./release.json": "./src/release.json",
     "./routes.json": "./routes.json",
+    "./vectors/cloud-state.json": "./vectors/cloud-state.json",
     "./vectors/join.json": "./vectors/join.json",
     "./vectors/peer.json": "./vectors/peer.json"
   },

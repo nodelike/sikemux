@@ -1,0 +1,20 @@
+{
+  "scopeId": "org:org_1",
+  "entries": [
+    {
+      "id": "1",
+      "scopeId": "org:org_1",
+      "userId": "user_1",
+      "eventType": "bind",
+      "keyVersion": 1,
+      "ed25519Pub": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+      "x25519Pub": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+      "pqPub": null,
+      "bindingSignature": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+      "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "entryHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "actorUserId": "user_1",
+      "createdAt": "2026-12-26T12:00:00.000Z"
+    }
+  ]
+}

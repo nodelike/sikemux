@@ -1,0 +1,10 @@
+{
+  "uploadId": "22222222-3333-4444-8555-666666666666",
+  "objectId": "11111111-2222-4333-8444-555555555555",
+  "scopeId": "personal:user_1",
+  "tier": "brain",
+  "epoch": 1,
+  "r2Key": "cloud-state/personal:user_1/11111111-2222-4333-8444-555555555555/v1",
+  "uploadUrl": "https://r2.example.com/upload",
+  "expiresAt": "2026-12-26T12:00:00.000Z"
+}

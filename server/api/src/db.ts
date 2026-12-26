@@ -784,6 +784,135 @@ export interface Tables {
     signature: string;
     expires_at: Date;
   };
+  account_keybags: {
+    user_id: string;
+    version: ColumnType<number, number | undefined, number>;
+    ark_fingerprint: string;
+    updated_by: string;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
+  };
+  account_key_slots: {
+    id: string;
+    user_id: string;
+    slot_type: "device" | "prf" | "recovery" | "passphrase" | "web_session";
+    slot_ref: string | null;
+    wrapped_ark: string;
+    kdf_params: ColumnType<Record<string, unknown>, string | undefined, string>;
+    aad_context: string;
+    created_by: string;
+    revoked_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
+  };
+  user_identity_keys: {
+    user_id: string;
+    key_version: ColumnType<number, number | undefined, number>;
+    ed25519_pub: string;
+    x25519_pub: string;
+    pq_pub: string | null;
+    binding_signature: string;
+    created_at: CreatedAt;
+    rotated_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+  };
+  key_transparency_log: {
+    id: Generated<string>;
+    scope_id: string | null;
+    user_id: string;
+    event_type: "bind" | "rotate" | "revoke";
+    key_version: number;
+    ed25519_pub: string;
+    x25519_pub: string;
+    pq_pub: string | null;
+    binding_signature: string;
+    prev_hash: string;
+    entry_hash: string;
+    actor_user_id: string;
+    created_at: CreatedAt;
+  };
+  scope_epochs: {
+    scope_id: string;
+    epoch: number;
+    owner_user_id: string;
+    share_history: ColumnType<boolean, boolean | undefined, boolean>;
+    rotate_required: ColumnType<boolean, boolean | undefined, boolean>;
+    org_recovery_slot: string | null;
+    epoch_history_blob: string | null;
+    created_by: string;
+    created_at: CreatedAt;
+    rotated_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+  };
+  scope_members: {
+    scope_id: string;
+    user_id: string;
+    role: "owner" | "member";
+    added_by: string;
+    added_at: CreatedAt;
+    revoked_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    revoked_by: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+  };
+  scope_epoch_wraps: {
+    scope_id: string;
+    epoch: number;
+    member_user_id: string;
+    recipient_key_version: number;
+    wrapped_epoch_key: string;
+    wrapped_by: string;
+    revoked_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    created_at: CreatedAt;
+  };
+  cloud_state_objects: {
+    object_id: string;
+    scope_id: string;
+    owner_user_id: string;
+    tier: "brain" | "archive" | "media";
+    epoch: number;
+    wrapped_dek: string | null;
+    r2_key: string;
+    size_bytes: ColumnType<string, number, number>;
+    content_hmac: string;
+    ttl_expires_at: ColumnType<
+      Date | null,
+      Date | null | undefined,
+      Date | null
+    >;
+    deleted_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    r2_deleted_at: ColumnType<
+      Date | null,
+      Date | null | undefined,
+      Date | null
+    >;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
+  };
+  cloud_state_uploads: {
+    upload_id: string;
+    object_id: string;
+    scope_id: string;
+    owner_user_id: string;
+    tier: "brain" | "archive" | "media";
+    epoch: number;
+    r2_key: string;
+    declared_size_bytes: ColumnType<string, number, number>;
+    expires_at: Date;
+    created_at: CreatedAt;
+  };
+  cloud_state_deltas: {
+    id: Generated<string>;
+    object_id: string;
+    scope_id: string;
+    owner_user_id: string;
+    seq: number;
+    epoch: number;
+    sealed_delta: string;
+    size_bytes: number;
+    compacted_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    created_at: CreatedAt;
+  };
 }
 
 export interface Database {

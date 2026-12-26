@@ -88,6 +88,48 @@ export const accountEventTypeValues: readonly AccountEventType[] = [
   "dead_drop.ready",
 ];
 
+/** The account's E2EE keybag and active/revoked Account Root Key slots. */
+export interface AccountKeybag {
+  userId: string;
+  version: number;
+  arkFingerprint: string;
+  updatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+  slots: AccountKeySlot[];
+}
+
+/** Initialize or replace an account keybag with its wrapped Account Root Key slots. */
+export interface AccountKeybagPut {
+  expectedVersion?: number;
+  arkFingerprint: string;
+  slots: AccountKeySlotInput[];
+}
+
+/** A stored wrapped Account Root Key slot. */
+export interface AccountKeySlot {
+  id: string;
+  slotType: CloudStateSlotType;
+  slotRef: string | null;
+  wrappedArk: string;
+  kdfParams: CloudStateKdfParams;
+  aadContext: string;
+  createdBy: string;
+  revokedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** A single wrapped Account Root Key slot submitted by a client. */
+export interface AccountKeySlotInput {
+  id: string;
+  slotType: CloudStateSlotType;
+  slotRef: string | null;
+  wrappedArk: string;
+  kdfParams: CloudStateKdfParams;
+  aadContext: string;
+}
+
 /** The name, email and picture the account signed in with, for a host to show who it belongs to. */
 export interface AccountProfile {
   email: string | null;
@@ -386,6 +428,155 @@ export interface ClerkAuthConfig {
   /** OAuth scopes requested during desktop sign-in. */
   scopes: string[];
 }
+
+/** Atomically swap an object's R2 blob with a newly uploaded compacted AssetSeal snapshot and clear compacted PG deltas. */
+export interface CloudStateCompactRequest {
+  uploadId: string;
+  epoch: number;
+  wrappedDek: string;
+  contentHmac: string;
+  upToSeq: number;
+}
+
+/** Updated object metadata and count of PG deltas cleared by compaction. */
+export interface CloudStateCompactResult {
+  object: CloudStateObjectMeta;
+  compactedDeltas: number;
+  previousR2Deleted: boolean;
+}
+
+/** Non-negative decimal integer cursor for paging deltas or Key Transparency entries. */
+export type CloudStateCursor = string;
+
+/** One sealed uncompacted hot-turn delta stored in Postgres. */
+export interface CloudStateDelta {
+  seq: number;
+  epoch: number;
+  sealedDelta: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+/** Append one sealed hot-turn delta to the Postgres delta buffer before idle R2 compaction. */
+export interface CloudStateDeltaAppend {
+  seq?: number;
+  epoch: number;
+  sealedDelta: string;
+}
+
+/** Ordered uncompacted hot-turn deltas for an object. */
+export interface CloudStateDeltaList {
+  objectId: string;
+  scopeId: string;
+  deltas: CloudStateDelta[];
+}
+
+/** Public KDF and wrapping parameters needed by a client to derive the slot Key Encryption Key. */
+export interface CloudStateKdfParams {
+  algorithm?: string;
+  salt?: string;
+  memoryKib?: number;
+  iterations?: number;
+  parallelism?: number;
+  prfCredentialId?: string;
+}
+
+/** Confirmation that an object's wrapped DEK was immediately crypto-shredded and its R2 blob deleted or scheduled for sweep. */
+export interface CloudStateObjectDeleteResult {
+  objectId: string;
+  shreddedAt: string;
+  r2Deleted: boolean;
+}
+
+/** PII-free object metadata paired with a short-lived presigned R2 GET URL. */
+export interface CloudStateObjectGet {
+  object: CloudStateObjectMeta;
+  downloadUrl: string;
+  downloadExpiresAt: string;
+  uncompactedDeltaCount: number;
+}
+
+/** PII-free list of active cloud state objects in a scope. */
+export interface CloudStateObjectList {
+  scopeId: string;
+  objects: CloudStateObjectMeta[];
+}
+
+/** Strictly PII-free metadata for an encrypted cloud state object. */
+export interface CloudStateObjectMeta {
+  objectId: string;
+  scopeId: string;
+  tier: CloudStateTier;
+  epoch: number;
+  wrappedDek: string;
+  r2Key: string;
+  sizeBytes: number;
+  contentHmac: string;
+  ttlExpiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Finalize an uploaded R2 object with its wrapped DEK and ciphertext HMAC. */
+export interface CloudStateObjectUploadCommit {
+  uploadId: string;
+  wrappedDek: string;
+  contentHmac: string;
+  ttlSeconds?: number;
+}
+
+/** Request a short-lived presigned R2 PUT URL for a sealed AssetSeal object. */
+export interface CloudStateObjectUploadStart {
+  objectId?: string;
+  scopeId: string;
+  tier: CloudStateTier;
+  epoch: number;
+  sizeBytes: number;
+  ttlSeconds?: number;
+}
+
+/** Presigned R2 PUT ticket for uploading a sealed object directly to object storage. */
+export interface CloudStateObjectUploadTicket {
+  uploadId: string;
+  objectId: string;
+  scopeId: string;
+  tier: CloudStateTier;
+  epoch: number;
+  r2Key: string;
+  uploadUrl: string;
+  expiresAt: string;
+}
+
+/** Caller's Cloud State storage usage and Tier 2 plan quota. Tier 1 brain is always unlimited. */
+export interface CloudStateQuota {
+  plan: PlanId;
+  brainUnlimited: boolean;
+  brainBytes: number;
+  archiveBytes: number;
+  mediaBytes: number;
+  tier2UsedBytes: number;
+  tier2LimitBytes: number;
+  tier2DefaultTtlDays: number | null;
+}
+
+/** How an Account Root Key slot is unlocked: hardware device key, WebAuthn Passkey PRF, offline recovery phrase, passphrase, or ephemeral web session. */
+export type CloudStateSlotType =
+  "device" | "prf" | "recovery" | "passphrase" | "web_session";
+export const cloudStateSlotTypeValues: readonly CloudStateSlotType[] = [
+  "device",
+  "prf",
+  "recovery",
+  "passphrase",
+  "web_session",
+];
+
+/** Storage tier for a cloud state object. Brain is unlimited on every plan; archive and media count toward Tier 2 quota. */
+export type CloudStateTier = "brain" | "archive" | "media";
+export const cloudStateTierValues: readonly CloudStateTier[] = [
+  "brain",
+  "archive",
+  "media",
+];
 
 /** An ISO 4217 code, in lowercase. The catalog prices in usd; a provider may charge in the buyer's own. */
 export type Currency = string;
@@ -863,6 +1054,34 @@ export interface JoinTicket {
   /** The joining device is a browser that may only read the host's look, over ALPN sikemux/look/1; the host never pairs it. A host too old to know it finds the signature wrong and turns the browser away. */
   lookOnly?: boolean;
   signature: string;
+}
+
+/** One hash-chained entry in the append-only Key Transparency audit log. */
+export interface KeyTransparencyEntry {
+  id: string;
+  scopeId: string | null;
+  userId: string;
+  eventType: KeyTransparencyEventType;
+  keyVersion: number;
+  ed25519Pub: string;
+  x25519Pub: string;
+  pqPub: string | null;
+  bindingSignature: string;
+  prevHash: string;
+  entryHash: string;
+  actorUserId: string;
+  createdAt: string;
+}
+
+/** Append-only Key Transparency log event for member identity key lifecycle. */
+export type KeyTransparencyEventType = "bind" | "rotate" | "revoke";
+export const keyTransparencyEventTypeValues: readonly KeyTransparencyEventType[] =
+  ["bind", "rotate", "revoke"];
+
+/** Ordered append-only Key Transparency audit entries for a scope. */
+export interface KeyTransparencyLog {
+  scopeId: string;
+  entries: KeyTransparencyEntry[];
 }
 
 /** Every event up to and including id is handled. */
@@ -2276,6 +2495,66 @@ export interface ScheduledChange {
   quantity: number;
 }
 
+/** Metadata and caller's wrapped key for a generic scope epoch. */
+export interface ScopeEpoch {
+  scopeId: string;
+  epoch: number;
+  ownerUserId: string;
+  shareHistory: boolean;
+  rotateRequired: boolean;
+  orgRecoverySlot: string | null;
+  epochHistoryBlob: string | null;
+  createdBy: string;
+  createdAt: string;
+  rotatedAt: string | null;
+  myWrap: ScopeEpochWrap | null;
+  memberCount: number;
+}
+
+/** Create the initial epoch or rotate to the next epoch for a generic scope. */
+export interface ScopeEpochCreate {
+  epoch?: number;
+  shareHistory: boolean;
+  orgRecoverySlot: string | null;
+  epochHistoryBlob: string | null;
+  wraps: ScopeEpochWrapInput[];
+}
+
+/** A stored scope epoch key wrap for a member. */
+export interface ScopeEpochWrap {
+  memberUserId: string;
+  recipientKeyVersion: number;
+  wrappedEpochKey: string;
+  wrappedBy: string;
+  createdAt: string;
+}
+
+/** A scope epoch key wrapped to one member's published UserIdentityKey. */
+export interface ScopeEpochWrapInput {
+  memberUserId: string;
+  recipientKeyVersion: number;
+  wrappedEpochKey: string;
+}
+
+/** Upload or update wrapped epoch keys for members of an existing scope epoch. */
+export interface ScopeEpochWrapsPut {
+  wraps: ScopeEpochWrapInput[];
+}
+
+/** Immediately revoke a member from a scope and mark the latest epoch as requiring rotation. */
+export interface ScopeMemberRevoke {
+  memberUserId: string;
+}
+
+/** Result of revoking a member from a scope. */
+export interface ScopeMemberRevokeResult {
+  scopeId: string;
+  memberUserId: string;
+  epoch: number;
+  rotateRequired: boolean;
+  revokedAt: string;
+}
+
 /** What the host sealed for the share's viewers: a 12-byte nonce, then AES-256-GCM ciphertext and tag, in unpadded base64url. The key lives only in the share's link, so the server cannot read it. */
 export type Sealed = string;
 
@@ -2786,6 +3065,27 @@ export const teamAccessValues: readonly TeamAccess[] = [
   "shut",
 ];
 
+/** Published public identity key bundle for a user. */
+export interface UserIdentityKey {
+  userId: string;
+  keyVersion: number;
+  ed25519Pub: string;
+  x25519Pub: string;
+  pqPub: string | null;
+  bindingSignature: string;
+  createdAt: string;
+  rotatedAt: string | null;
+}
+
+/** Publish or rotate the signed user identity key bundle used to wrap shared scope epoch keys. */
+export interface UserIdentityKeyPut {
+  expectedVersion?: number;
+  ed25519Pub: string;
+  x25519Pub: string;
+  pqPub: string | null;
+  bindingSignature: string;
+}
+
 /** The account's vault, as the host that asked sees it. */
 export interface Vault {
   generation: VaultGeneration;
@@ -3107,6 +3407,10 @@ export interface Definitions {
   AccountDeletionStatus: AccountDeletionStatus;
   AccountEvent: AccountEvent;
   AccountEventType: AccountEventType;
+  AccountKeybag: AccountKeybag;
+  AccountKeybagPut: AccountKeybagPut;
+  AccountKeySlot: AccountKeySlot;
+  AccountKeySlotInput: AccountKeySlotInput;
   AccountProfile: AccountProfile;
   AccountStatus: AccountStatus;
   Allowance: Allowance;
@@ -3141,6 +3445,23 @@ export interface Definitions {
   Checkout: Checkout;
   CheckoutRequest: CheckoutRequest;
   ClerkAuthConfig: ClerkAuthConfig;
+  CloudStateCompactRequest: CloudStateCompactRequest;
+  CloudStateCompactResult: CloudStateCompactResult;
+  CloudStateCursor: CloudStateCursor;
+  CloudStateDelta: CloudStateDelta;
+  CloudStateDeltaAppend: CloudStateDeltaAppend;
+  CloudStateDeltaList: CloudStateDeltaList;
+  CloudStateKdfParams: CloudStateKdfParams;
+  CloudStateObjectDeleteResult: CloudStateObjectDeleteResult;
+  CloudStateObjectGet: CloudStateObjectGet;
+  CloudStateObjectList: CloudStateObjectList;
+  CloudStateObjectMeta: CloudStateObjectMeta;
+  CloudStateObjectUploadCommit: CloudStateObjectUploadCommit;
+  CloudStateObjectUploadStart: CloudStateObjectUploadStart;
+  CloudStateObjectUploadTicket: CloudStateObjectUploadTicket;
+  CloudStateQuota: CloudStateQuota;
+  CloudStateSlotType: CloudStateSlotType;
+  CloudStateTier: CloudStateTier;
   Currency: Currency;
   Device: Device;
   DeviceKey: DeviceKey;
@@ -3202,6 +3523,9 @@ export interface Definitions {
   InvoiceStatus: InvoiceStatus;
   JoinRequest: JoinRequest;
   JoinTicket: JoinTicket;
+  KeyTransparencyEntry: KeyTransparencyEntry;
+  KeyTransparencyEventType: KeyTransparencyEventType;
+  KeyTransparencyLog: KeyTransparencyLog;
   LiveAck: LiveAck;
   LiveApp: LiveApp;
   LiveAuth: LiveAuth;
@@ -3376,6 +3700,13 @@ export interface Definitions {
   ReviewSignInRequest: ReviewSignInRequest;
   RevokeReason: RevokeReason;
   ScheduledChange: ScheduledChange;
+  ScopeEpoch: ScopeEpoch;
+  ScopeEpochCreate: ScopeEpochCreate;
+  ScopeEpochWrap: ScopeEpochWrap;
+  ScopeEpochWrapInput: ScopeEpochWrapInput;
+  ScopeEpochWrapsPut: ScopeEpochWrapsPut;
+  ScopeMemberRevoke: ScopeMemberRevoke;
+  ScopeMemberRevokeResult: ScopeMemberRevokeResult;
   Sealed: Sealed;
   ShareAnswer: ShareAnswer;
   ShareAnswered: ShareAnswered;
@@ -3443,6 +3774,8 @@ export interface Definitions {
   SubscriptionId: SubscriptionId;
   SubscriptionStatus: SubscriptionStatus;
   TeamAccess: TeamAccess;
+  UserIdentityKey: UserIdentityKey;
+  UserIdentityKeyPut: UserIdentityKeyPut;
   Vault: Vault;
   VaultCreate: VaultCreate;
   VaultEnded: VaultEnded;
