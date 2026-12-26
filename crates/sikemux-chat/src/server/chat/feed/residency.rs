@@ -18,7 +18,7 @@ const RESIDENT_BYTES: usize = 64 * 1024 * 1024;
 const EVICT_EVERY_MS: u64 = 1000;
 
 /// At most this many unwatched chats keep their folded rows warm for instant reattach.
-const MAX_WARM_FOLDS: usize = 8;
+const MAX_WARM_FOLDS: usize = 24;
 
 /// Unwatched folded rows stay warm this long before being dropped to keep idle memory lean.
 const WARM_FOLD_TTL_MS: u64 = 180_000;
@@ -199,7 +199,7 @@ impl Feed {
         }
         inner.fold = None;
         self.clear_warm();
-        inner.replay.rest();
+        inner.replay.evict_to_disk();
         self.account(&inner);
     }
 }
