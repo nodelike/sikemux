@@ -257,13 +257,13 @@ impl Feed {
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub fn gif_event_count(&self) -> usize {
+    pub fn gif_ask_count(&self) -> usize {
         self.inner
             .locked()
             .replay
             .fold_events()
             .iter()
-            .filter(|(_, _, ev)| ev.kind == ChatEventKind::Gif)
+            .filter(|(_, _, ev)| ev.kind == ChatEventKind::Gif && ev.payload.get("ask").is_some())
             .count()
     }
 

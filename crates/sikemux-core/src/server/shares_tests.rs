@@ -467,12 +467,12 @@ async fn reaction_gifs_disabled_by_default_in_org_projects_and_overridable_in_se
     let org_text = org_chat.feed.folded_text();
     assert_eq!(org_text, "Deployed! All green.");
     assert!(!org_text.contains("[gif:"));
-    assert_eq!(org_chat.feed.gif_event_count(), 0);
+    assert_eq!(org_chat.feed.gif_ask_count(), 0);
 
     let personal_chat = make_chat("agent-personal", &personal_dir);
     assert!(personal_chat.gifs_enabled());
     emit_chunk(&personal_chat, "Deployed! [gif: celebration]");
-    assert_eq!(personal_chat.feed.gif_event_count(), 1);
+    assert_eq!(personal_chat.feed.gif_ask_count(), 1);
 
     preferences::set(&core, PreferenceChange::ReactionGifs(ReactionGifs::Always)).unwrap();
     assert!(gifs_enabled(&core, "agent-personal", &personal_dir));
@@ -481,7 +481,7 @@ async fn reaction_gifs_disabled_by_default_in_org_projects_and_overridable_in_se
     assert!(gifs_enabled(&core, "agent-shared", &shared_dir));
     assert!(org_chat.gifs_enabled());
     emit_chunk(&org_chat, "Back on! [gif: wave]");
-    assert_eq!(org_chat.feed.gif_event_count(), 1);
+    assert_eq!(org_chat.feed.gif_ask_count(), 1);
 
     preferences::set(&core, PreferenceChange::ReactionGifs(ReactionGifs::Off)).unwrap();
     assert!(!gifs_enabled(&core, "agent-personal", &personal_dir));
