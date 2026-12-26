@@ -243,8 +243,7 @@ pub(crate) fn host_org_insight_sharing(core: &Core) -> Option<InsightSharingLeve
         let level = match resolve_for_org(core, &org_id) {
             Some(policy) => policy.effective_insight_sharing(),
             None => {
-                let (_, reachable, verification) =
-                    account::autonomy_policy_verified(core, &org_id);
+                let (_, reachable, verification) = account::autonomy_policy_verified(core, &org_id);
                 if reachable
                     && matches!(
                         verification,
