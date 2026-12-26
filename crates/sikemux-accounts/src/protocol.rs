@@ -107,6 +107,8 @@ pub enum AccountEventType {
     SharesChanged,
     #[serde(rename = "catalog.changed")]
     CatalogChanged,
+    #[serde(rename = "federation.changed")]
+    FederationChanged,
     #[serde(rename = "dead_drop.ready")]
     DeadDropReady,
     /// A value added after this build, which it cannot act on.
