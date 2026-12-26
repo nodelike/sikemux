@@ -281,11 +281,7 @@ export function OidcAuthProvider({
   useEffect(() => {
     if (bootstrapped.current) return;
     bootstrapped.current = true;
-    let active = true;
-
-    const finish = () => {
-      if (active) setIsLoaded(true);
-    };
+    const finish = () => setIsLoaded(true);
 
     const callback = captureCallbackParams();
     if (callback) {
@@ -335,7 +331,6 @@ export function OidcAuthProvider({
             navigateAfterCallback("/");
             return;
           }
-          if (!active) return;
           tokenRef.current = {
             token: parsed.accessToken,
             expiresAtMs: parsed.expiresAtMs,
@@ -350,15 +345,10 @@ export function OidcAuthProvider({
           finish();
         }
       })();
-      return () => {
-        active = false;
-      };
+      return;
     }
 
     void refreshSession().finally(finish);
-    return () => {
-      active = false;
-    };
   }, [authConfig.oidc.providerKind, exchangeUrl, refreshSession]);
 
   const getToken = useCallback(
