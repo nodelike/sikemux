@@ -359,8 +359,7 @@ impl DeviceViewCore for Core {
                     !project.space_home && !self.workspaces().is_managed_project(&project.path)
                 })
                 .map(|project| {
-                    let canonical = sikemux_process::files::real_path(&project.path)
-                        .unwrap_or_else(|_| project.path.clone());
+                    let canonical = self.workspaces().canonical_path(&project.path);
                     (
                         canonical,
                         sikemux_view::workspace::DuplicateProjectHint {
@@ -387,8 +386,7 @@ impl DeviceViewCore for Core {
                 if let Some(repo_path) = repo.path.as_deref() {
                     let repo_folder = repo_path.to_string_lossy();
                     (repo.code_host, repo.git) = self.git().shown(&repo_folder);
-                    let canonical = sikemux_process::files::real_path(repo_path)
-                        .unwrap_or_else(|_| repo_path.to_path_buf());
+                    let canonical = self.workspaces().canonical_path(repo_path);
                     repo.existing_project = standalone_by_path
                         .get(&canonical)
                         .filter(|hint| hint.project_id != project.id)
