@@ -9,7 +9,7 @@ through the agent browser tool, whose answer must report the desktop viewport an
 press a key there and read the field back, L5 has the page ask a prompt the person sees in a dialog and the agent
 answers, L9 records the tab for a few seconds and checks the video with ffprobe, and L3 clicks a link there, all
 with the same tools. L7 starts the app again with a sikemux:// link to
-the first chat, which must hand it to the running window and quit; L8, on a session bus with the desktop portal,
+a chat not in front, which must hand it to the running window and quit; L8, on a session bus with the desktop portal,
 turns GNOME's animations off and on and needs the app's reduce-motion to follow. L2 and L4 also need the page drawn in their capture,
 not a black or blank area. Each leaves a capture of the window in DIR. Exits 1 when any check fails.
 """
@@ -188,11 +188,12 @@ def click_from_tool(run):
 
 
 def link_handoff(run):
-    first = run.agents[0] if run.agents else None
+    front = run.agent
+    other = next((agent for agent in run.agents if agent != front), None)
     chats = (json.loads(path.read_text()) for path in (run.root / "data/chats").glob("*.json"))
-    launch = next((chat["launch"] for chat in chats if (chat.get("launch") or {}).get("agentId") == first), None)
+    launch = next((chat["launch"] for chat in chats if (chat.get("launch") or {}).get("agentId") == other), None)
     if not launch:
-        run.report("L7", False, f"no saved chat for the first seeded agent {first}")
+        run.report("L7", False, f"no saved chat for a seeded agent behind {front}")
         return
     link = f"sikemux://agent/{launch['provider']}/{launch['resumeId']}?project={urllib.parse.quote(launch['cwd'])}"
     before = run.strip().get("active")
@@ -203,10 +204,10 @@ def link_handoff(run):
     except subprocess.TimeoutExpired:
         second.kill()
         code = None
-    followed = desk.until(lambda: run.strip().get("active") == f"agent:{first}", 10)
-    run.report("L7", code == 0 and before != f"agent:{first}" and bool(followed),
+    followed = desk.until(lambda: run.strip().get("active") == f"agent:{other}", 10)
+    run.report("L7", code == 0 and before != f"agent:{other}" and bool(followed),
                f"the second start with {link} {'was still running after 10 s' if code is None else f'exited {code}'}; "
-               f"the front tab went from {before!r} to {run.strip().get('active')!r}, wanted 'agent:{first}'")
+               f"the front tab went from {before!r} to {run.strip().get('active')!r}, wanted 'agent:{other}'")
 
 
 def follows_motion(run):
