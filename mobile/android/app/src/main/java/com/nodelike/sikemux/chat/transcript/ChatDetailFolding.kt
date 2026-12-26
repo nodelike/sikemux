@@ -4,8 +4,6 @@ import androidx.compose.runtime.Immutable
 import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.ChatRole
-import com.nodelike.sikemux.core.SubagentState
-import com.nodelike.sikemux.core.ToolStatus
 import com.nodelike.sikemux.core.normalized
 
 // The line over a turn's running work: what the agent does now and since when the turn runs. It stands on the row at
@@ -37,9 +35,6 @@ internal object ChatDetailFolding {
         when (part) {
             is ChatPart.Thought -> true
             is ChatPart.Tool -> isRoutineTool(part)
-            is ChatPart.Notice -> true
-            is ChatPart.Tasks -> true
-            is ChatPart.Subagent -> part.subagent.state != SubagentState.RUNNING
             else -> false
         }
 
@@ -49,12 +44,9 @@ internal object ChatDetailFolding {
                 part.deliverables != null ||
                 part.app != null ||
                 part.gif != null ||
-                part.sent != null ||
-                isToolFailure(part)
+                part.sent != null
         return !kept
     }
-
-    fun isToolFailure(part: ChatPart.Tool): Boolean = part.failure != null || part.tool.status == ToolStatus.FAILED
 
     fun hasLiveWork(rows: ChatRows): Boolean {
         val start = liveTurnStart(rows) ?: return false

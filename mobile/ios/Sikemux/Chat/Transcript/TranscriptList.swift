@@ -17,8 +17,11 @@ struct RowLook: Equatable {
     var headline: LiveLine?
     /// How wide the column of the calls' verbs is, the same down a whole turn.
     var verb: CGFloat = 0
-    /// The parts that stand beside the spine of opened work.
+    /// The parts that stand on the rail of opened work whatever they are.
     var beside = Set<String>()
+    /// Whether that rail runs on from the line or the row above, and into the row below.
+    var railFromAbove = false
+    var railBelow = false
     /// The run of messages between agents this row opens, and how far it is open.
     var team: TeamLine?
     var teamId: String?

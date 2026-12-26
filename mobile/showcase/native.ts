@@ -7,6 +7,7 @@ import type { MdElement } from '@shared/markdown/types';
 import AGENT_CATALOG from '../../shared/agents/catalog.generated.json' with { type: 'json' };
 import type { ChatMessage, CoreCalls } from '@shared/wire.generated';
 import {
+  agentUsages,
   CHATS,
   CORE,
   HOST,
@@ -335,6 +336,8 @@ async function withTrees(rows: ChatMessage[]): Promise<ChatMessage[]> {
 const HOST_CALLS: { [M in keyof CoreCalls]?: (params: CoreCalls[M]['params']) => unknown } = {
   questions: () => QUESTIONS.map((question) => ({ ...question, multi: false })),
   agentCatalog: () => AGENT_CATALOG,
+  agentUsages: () => agentUsages(),
+  readAgentUsages: () => agentUsages(),
   chatToolDetail: ({ agentId, toolCallId }) => RECORDED.find((chat) => chat.agentId === agentId)?.recorded?.details[toolCallId] ?? {},
   closedAgents: () => [],
   agentSessions: () => [],

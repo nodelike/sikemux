@@ -106,8 +106,9 @@ struct TranscriptMessage: View {
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 Parts(
-                    parts: shownParts, apart: apart, live: look.live,
-                    restored: context.leftOut[message.id], verb: look.verb, beside: look.beside
+                    parts: ShownRows.parts(message, look), apart: ShownRows.apart(message), live: look.live,
+                    restored: context.leftOut[message.id], verb: look.verb, beside: look.beside,
+                    fromAbove: look.railFromAbove, below: look.railBelow
                 )
                 .environment(\.whyChips, WhyLink.chips(message.chips ?? [], here: context.agentId))
                 .environment(\.crew, crew?.naming(message.named ?? []))
@@ -118,17 +119,6 @@ struct TranscriptMessage: View {
             .onTapGesture { tap() }
             .accessibilityHint("Tap for copy and how long it took")
         }
-    }
-
-    private var shownParts: [ChatPart] {
-        guard let kept = look.kept else { return message.parts }
-        return message.parts.enumerated().filter { kept.contains($0.offset) }.map(\.element)
-    }
-
-    /// The parts a closed turn's reply draws apart from its calls, as the messages it sent are.
-    private var apart: Set<String> {
-        guard message.team == nil, let fold = message.fold else { return [] }
-        return Set(message.parts.enumerated().filter { fold.shown.contains($0.offset) }.map(\.element.id))
     }
 
     private func tap() {
@@ -428,29 +418,81 @@ struct Parts: View {
     var restored: [String: PartTree]? = nil
     /// How wide the column of the calls' verbs is, down the whole turn.
     let verb: CGFloat
-    /// The parts that stand beside the spine, as an opened fold's do.
+    /// The parts that stand on the rail whatever they are, as an opened fold's do.
     var beside: Set<String> = []
+    /// Whether the rail runs on from what is above the first of these, and into what is below the last.
+    var fromAbove = false
+    var below = false
 
     var body: some View {
         let groups = PartGroup.of(parts, apart: apart).filter { group in
             guard case .part(let part) = group else { return true }
             return part.hasVisibleContent(restored: restored)
         }
+        let runs = Run.of(groups, beside: beside)
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                let last = live && index == groups.count - 1
-                Group {
-                    switch group {
-                    case .call(let part): TraceCall(part: part, width: verb)
-                    case .pages(_, let pages): PageCard(pages: pages)
-                    case .deliverables(let partId, let set): DeliverableCard(partId: partId, set: set)
-                    case .part(let part):
-                        PartView(part: part, last: last, aside: beside.contains(part.id), restored: restored)
-                            .padding(.vertical, part.isText && !beside.contains(part.id) ? 6 : 0)
+            ForEach(runs) { run in
+                if run.traced {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(run.groups) { group in
+                            line(group, first: group.id == run.id, last: live && group.id == groups.last?.id)
+                        }
+                    }
+                    .padding(.leading, TraceColumns.inset)
+                    .traceRail(
+                        fromAbove: fromAbove && run.id == runs.first?.id, below: below && run.id == runs.last?.id)
+                } else {
+                    ForEach(run.groups) { group in
+                        let last = live && group.id == groups.last?.id
+                        switch group {
+                        case .call: EmptyView()
+                        case .part(let part):
+                            PartView(part: part, last: last, aside: false, restored: restored)
+                                .padding(.vertical, part.isText ? 6 : 0)
+                        case .pages(_, let pages): PageCard(pages: pages)
+                        case .deliverables(let partId, let set): DeliverableCard(partId: partId, set: set)
+                        }
                     }
                 }
-                .besideSpine(beside.contains(group.id))
             }
+        }
+    }
+
+    /// One line of the trace, with its mark on the rail.
+    @ViewBuilder private func line(_ group: PartGroup, first: Bool, last: Bool) -> some View {
+        switch group {
+        case .call(let part):
+            TraceCall(part: part, width: verb).traceMark(.tick, middle: TraceColumns.callMiddle, live: last)
+        case .part(let part):
+            let view = PartView(part: part, last: last, aside: true, restored: restored)
+            if case .thought = part {
+                view.traceMark(.dot, middle: TraceColumns.proseMiddle, live: last)
+                    .padding(.top, first ? 0 : TraceColumns.thoughtAbove)
+            } else {
+                view.traceMark(
+                    .tick, middle: part.isText ? TraceColumns.proseMiddle : TraceColumns.callMiddle, live: last)
+            }
+        case .pages, .deliverables: EmptyView()
+        }
+    }
+
+    /// Neighbouring parts that stand on one rail, or in the reply.
+    private struct Run: Identifiable {
+        let traced: Bool
+        var groups: [PartGroup]
+        var id: String { groups[0].id }
+
+        static func of(_ groups: [PartGroup], beside: Set<String>) -> [Run] {
+            var runs: [Run] = []
+            for group in groups {
+                let traced = group.traced(beside: beside)
+                if runs.last?.traced == traced {
+                    runs[runs.count - 1].groups.append(group)
+                } else {
+                    runs.append(Run(traced: traced, groups: [group]))
+                }
+            }
+            return runs
         }
     }
 }
@@ -461,12 +503,16 @@ extension ChatPart {
         return !text.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    fileprivate func hasVisibleContent(restored: [String: PartTree]?) -> Bool {
-        guard case .text(let text) = self else { return true }
-        if let tree = restored?[text.id] ?? text.md {
-            return !tree.blocks.isEmpty
+    func hasVisibleContent(restored: [String: PartTree]?) -> Bool {
+        switch self {
+        case .text(let text):
+            if let tree = restored?[text.id] ?? text.md { return !tree.blocks.isEmpty }
+            return !text.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .thought(let thought):
+            return !thought.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .rotation, .unknown: return false
+        default: return true
         }
-        return !text.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 
@@ -589,72 +635,6 @@ struct LongText: View {
         default:
             return .p(.init(c: [.text(String(visibleText(block).prefix(chars)))]))
         }
-    }
-}
-
-/// A message an agent sent others at the end of its turn, as on the Mac: one line a tap opens onto what it said.
-private struct SentLine: View {
-    @Environment(\.palette) private var palette
-    @Environment(TranscriptContext.self) private var context
-    let id: String
-    let row: ToolRow
-    let sent: PartTree
-
-    var body: some View {
-        let open = context.folds.isOpen("sent/\(id)", false)
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                Haptics.select()
-                withAnimation(.easeOut(duration: 0.16)) {
-                    context.folds.set("sent/\(id)", !open)
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    FoldChevron(open: open)
-                    Text("Sent to").font(Theme.ui(12.5, .semibold)).foregroundStyle(palette.ink).fixedSize()
-                    if let agents = row.agents, !agents.isEmpty {
-                        AgentPills(row: row, agents: agents)
-                    } else {
-                        Text(row.target).font(Theme.ui(12.5)).foregroundStyle(palette.ink).lineLimit(1)
-                    }
-                    Text(row.detail ?? "").font(Theme.ui(12.5)).foregroundStyle(palette.inkDim).lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .layoutPriority(-1)
-                }
-                .frame(height: 28)
-                .padding(.horizontal, 6)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(ActiveFill(radius: 6))
-            .padding(.horizontal, -6)
-            .accessibilityLabel(
-                String(localized: "Sent to \(row.target)") + (row.detail.map { ". \($0)" } ?? "")
-            )
-            .accessibilityValue(open ? "expanded" : "collapsed")
-            if open {
-                LetterFrame {
-                    LongText(
-                        id: id, text: "", md: sent, live: false,
-                        style: ProseStyle(size: 14, lineHeight: 22, color: palette.ink)
-                    )
-                }
-                .padding(.top, 6)
-            }
-        }
-        .padding(.top, 6)
-        .padding(.bottom, 2)
-    }
-}
-
-private struct FoldChevron: View {
-    @Environment(\.palette) private var palette
-    let open: Bool
-
-    var body: some View {
-        IconView(icon: Icons.chevron, size: 10)
-            .foregroundStyle(palette.ink.mixed(with: palette.inkDim, 0.6))
-            .opacity(0.7)
-            .rotationEffect(.degrees(open ? 90 : 0))
     }
 }
 

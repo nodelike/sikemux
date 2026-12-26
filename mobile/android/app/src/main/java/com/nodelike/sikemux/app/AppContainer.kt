@@ -221,7 +221,7 @@ internal class AppContainer(
             dismissStore = PrefsDismissedUpdateStore(context),
         ).also { updateControllerRef = it }
 
-    val limitsStore = LimitsStore(hub)
+    val limitsStore = LimitsStore(hub, appScope)
     val limitsWidgetStore = LimitsWidgetStore(context)
     val chatDetailStore = ChatDetailStore(context, hub, appScope)
     val voiceStore = VoiceStore(context, hub, appScope)
