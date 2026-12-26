@@ -518,7 +518,13 @@ pub(super) fn remote_above() -> RemoteAbove {
             super::agent_vault::personal::heard(core, events);
         },
         vault_left: super::agent_vault::personal::left,
-        shares_heard: shares::heard,
+        shares_heard: |core, registry| {
+            if let Some(registry) = registry {
+                super::peer::note_registry(core, registry);
+            }
+            super::peer::heard(core);
+            super::memory::shares_changed(core);
+        },
         dead_drop_ready: super::peer_a2a::dead_drop_ready,
         presence_heard: super::peer::note_member_online,
         account_catch_up: |core| {
@@ -852,7 +858,6 @@ pub(super) fn board_above() -> BoardAbove {
         hosts_started_by: |core, agent| core.hosts().team.get(agent)?.parent,
         hosts_rows_moved: hosts::route::rows_moved,
         records_changed: |core, keys| {
-            shares::records_changed(core, &keys);
             hosts::record::changed(core, keys);
         },
         records_elsewhere: hosts::record::elsewhere,

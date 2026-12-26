@@ -38,6 +38,7 @@ pub(super) async fn read_teammates(core: &Arc<Core>) {
     };
     note_registry(core, shared.clone());
     let keys: HashSet<String> = (core.workspaces().projects().into_iter())
+        .filter(|known| !shares::paused(core, &known.path.to_string_lossy()))
         .flat_map(|known| shares::share_keys(core, &known.path))
         .collect();
     let mut wanted: HashMap<Reading, Teammate> = HashMap::new();
@@ -77,15 +78,18 @@ pub(super) async fn read_teammates(core: &Arc<Core>) {
         let Some(orgs) = server.account.orgs() else {
             return false;
         };
-        match orgs.iter().find(|org| org.id == copy.org) {
+        match orgs
+            .iter()
+            .find(|org| shares::orgs_equal(core, &org.id, &copy.org))
+        {
             None => true,
             Some(org) => {
                 org.active
-                    && !listed.contains(&(
-                        copy.org.clone(),
-                        copy.person.member.clone(),
-                        copy.project.clone(),
-                    ))
+                    && !listed.iter().any(|(o, m, p)| {
+                        shares::orgs_equal(core, o, &copy.org)
+                            && m == &copy.person.member
+                            && p == &copy.project
+                    })
             }
         }
     });
@@ -420,32 +424,9 @@ pub(super) fn copies_of(core: &Core, folder: &str) -> Vec<Copy> {
 }
 
 pub(crate) fn connected_org(core: &Core, folder: &str) -> Option<String> {
-    if let Some(org) = shares::effective_shared_org(core, folder) {
-        return Some(org.org);
-    }
-    if let Some(copy) = copies_of(core, folder).into_iter().next() {
-        return Some(copy.org);
-    }
-    let keys = shares::share_keys(core, Path::new(folder));
-    if keys.is_empty() {
-        return None;
-    }
-    let matched: Vec<String> = {
-        let registry = core.peer().registry.locked();
-        let registry = registry.as_ref()?;
-        registry
-            .orgs
-            .iter()
-            .filter(|list| {
-                list.shares
-                    .iter()
-                    .chain(list.mine.iter())
-                    .any(|share| keys.contains(&share.project))
-            })
-            .map(|list| list.org.clone())
-            .collect()
-    };
-    matched.into_iter().find(|org| !shares::hidden(core, org))
+    shares::project_shared_org(core, folder)
+        .filter(|org| !org.paused)
+        .map(|org| org.org)
 }
 
 pub(crate) fn teammate_of_host(core: &Core, host: &str) -> Option<Teammate> {
@@ -472,7 +453,7 @@ pub(crate) fn hosts_for_member(core: &Core, org: &str, member: &str) -> Vec<Stri
     {
         let reading = core.peer().reading.locked();
         for (open, session) in reading.iter() {
-            if open.org == org
+            if shares::orgs_equal(core, &open.org, org)
                 && session.member == member
                 && !session.task.is_finished()
                 && session.connected.load(Ordering::Acquire)
@@ -482,14 +463,17 @@ pub(crate) fn hosts_for_member(core: &Core, org: &str, member: &str) -> Vec<Stri
             }
         }
         for (open, session) in reading.iter() {
-            if open.org == org && session.member == member && !hosts.contains(&open.host) {
+            if shares::orgs_equal(core, &open.org, org)
+                && session.member == member
+                && !hosts.contains(&open.host)
+            {
                 hosts.push(open.host.clone());
             }
         }
     }
     if let Some(registry) = core.peer().registry.locked().as_ref() {
         for list in &registry.orgs {
-            if list.org != org {
+            if !shares::orgs_equal(core, &list.org, org) {
                 continue;
             }
             for share in &list.shares {
@@ -505,7 +489,7 @@ pub(crate) fn hosts_for_member(core: &Core, org: &str, member: &str) -> Vec<Stri
 pub(crate) fn member_teammate(core: &Core, org: &str, member: &str) -> Option<Teammate> {
     if let Some(registry) = core.peer().registry.locked().as_ref() {
         for list in &registry.orgs {
-            if list.org != org {
+            if !shares::orgs_equal(core, &list.org, org) {
                 continue;
             }
             if let Some(found) = list.members.iter().find(|m| m.id == member && !m.you) {
@@ -522,7 +506,7 @@ pub(crate) fn member_teammate(core: &Core, org: &str, member: &str) -> Option<Te
     copies
         .boards
         .iter()
-        .find(|copy| copy.org == org && copy.person.member == member)
+        .find(|copy| shares::orgs_equal(core, &copy.org, org) && copy.person.member == member)
         .map(|copy| Teammate {
             you: false,
             ..copy.person.clone()

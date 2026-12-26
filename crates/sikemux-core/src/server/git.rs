@@ -552,9 +552,8 @@ pub(crate) fn follow_projects(core: &Core) {
             core.git()
                 .watches
                 .follow(|| core.workspaces().tracked_paths(), &changed);
-            if !set_identities(&core, identities_of(core.workspaces().tracked_paths())) {
-                super::shares::schedule_auto_connect(&core);
-            }
+            set_identities(&core, identities_of(core.workspaces().tracked_paths()));
+            super::org_catalog::sync::wake_local_reconcile(&core);
         },
     );
 }
@@ -661,33 +660,11 @@ pub(crate) fn set_identities(
             (old != new).then_some((old, new))
         })
         .collect();
-    let (child_renamed, identities_changed) =
-        super::shares::set_discovered_identities(core, &discovered);
-    let mut all_renamed: Vec<(String, String)> = renamed
-        .iter()
-        .filter(|(old, new)| {
-            !sikemux_view::workspace::is_workspace_identity(old)
-                && !sikemux_view::workspace::is_workspace_identity(new)
-                && !sikemux_view::workspace::is_org_project_identity(old)
-                && !sikemux_view::workspace::is_org_project_identity(new)
-        })
-        .cloned()
-        .collect();
-    for pair in child_renamed {
-        if !all_renamed.contains(&pair) {
-            all_renamed.push(pair);
-        }
-    }
-    if !all_renamed.is_empty() {
-        super::shares::renamed(core, &all_renamed);
-    }
+    let identities_changed = super::shares::set_discovered_identities(core, &discovered);
     core.workspaces()
         .set_project_and_repo_identities(project_identities, repo_identities);
     super::board::rekey(core);
     super::memory::rekey(core, &renamed);
-    if identities_changed {
-        super::shares::identities_changed(core);
-    }
     if renamed.is_empty() {
         return identities_changed;
     }

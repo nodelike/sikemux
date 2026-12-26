@@ -151,7 +151,10 @@ pub fn populate_project_repos(saved: &mut Saved) {
         let repo_identity = project
             .identity
             .as_deref()
-            .filter(|id| !sikemux_view::workspace::is_workspace_identity(id))
+            .filter(|id| {
+                !sikemux_view::workspace::is_workspace_identity(id)
+                    && !sikemux_view::workspace::is_org_project_identity(id)
+            })
             .map(str::to_owned);
         project.repos.push(AttachedRepo {
             id: uuid::Uuid::new_v4().to_string(),

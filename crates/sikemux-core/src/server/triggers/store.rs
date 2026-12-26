@@ -148,6 +148,42 @@ impl Triggers {
         }
     }
 
+    /// Removes all local and mirrored triggers bound to a revoked/archived org project.
+    pub(crate) fn purge_org_project(
+        &self,
+        folder: &str,
+        org_id: &str,
+        org_project_id: &str,
+    ) -> usize {
+        let identity = sikemux_view::workspace::org_project_identity(org_id, org_project_id);
+        let project_key = crate::server::shares::org_project_key(org_id, org_project_id);
+        let folder_path = std::path::Path::new(folder);
+        let removed = self.change(|saved| {
+            let before = saved.triggers.len();
+            saved.triggers.retain(|trigger| {
+                let matches_folder = !folder.is_empty()
+                    && (trigger.board.as_deref() == Some(folder)
+                        || trigger.work_project.as_deref() == Some(folder)
+                        || trigger
+                            .paused
+                            .as_ref()
+                            .is_some_and(|paused| paused.project == folder_path));
+                let matches_scope = trigger.scope_id.as_deref().is_some_and(|scope| {
+                    scope == org_project_id || scope == identity || scope == project_key
+                });
+                !(matches_folder || matches_scope)
+            });
+            before.saturating_sub(saved.triggers.len())
+        });
+        if !folder.is_empty() {
+            let mut mirrored = self.mirrored.locked();
+            if mirrored.remove(folder).is_some() {
+                self.mirrored_kept.save(&*mirrored);
+            }
+        }
+        removed
+    }
+
     pub(crate) fn new(data_dir: Option<&std::path::Path>) -> Self {
         let kept = Kept::new(data_dir, FILE);
         let saved: Saved = kept.load();

@@ -3,7 +3,8 @@
 //! Zero startup/SSE disk walks or git subprocesses: repo bindings are resolved strictly
 //! against already-known workspace projects and cached in-memory share identities.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,19 +13,24 @@ use sikemux_calls::org_catalog::{
     GitPermission, OrgCatalogProject, OrgCatalogRepo, OrgCatalogResponse, OrgCatalogSyncResult,
     OrgProjectStatus,
 };
+use sikemux_git::git_command;
 use sikemux_git::remote::ProjectIdentities;
 use sikemux_process::clock::epoch_ms;
+use sikemux_process::command::Stdio;
 use sikemux_process::sync::Locked;
 use sikemux_view::org_catalog::{OrgMatchHint, OrgProjectLink, OrgSyncState};
 use sikemux_view::workspace::{org_project_identity, AttachedRepo, ProjectInfo};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, MutexGuard, Notify};
 
 use crate::server::changed::{ChangedCore, What};
+use crate::server::connection::blocking;
 use crate::server::part::Part;
 use crate::server::parts::Parts;
+use crate::server::project_move::{Items, ProjectAt, ProjectMove};
 use crate::server::remote_state::RemoteParts;
+use crate::server::repo_state::RepoParts;
 use crate::server::workspace_state::WorkspaceParts;
-use crate::server::{Core, CoreError, CoreResult};
+use crate::server::{board, chief, memory, now, pins, shares, Core, CoreError, CoreResult};
 
 const SYNC_DEBOUNCE: Duration = Duration::from_millis(150);
 
@@ -37,24 +43,28 @@ pub(crate) struct CachedOrgCatalog {
     pub etag: Option<String>,
 }
 
-/// Core Part that coalesces catalog sync triggers from boot, account updates, and
-/// `"catalog.changed"` SSE events.
+/// Core Part that coalesces catalog sync triggers from boot, account updates,
+/// `"catalog.changed"` SSE events, and local workspace changes (without HTTP).
 pub(crate) struct CatalogSync {
     wake: Arc<Notify>,
+    local_wake: Arc<Notify>,
     run_lock: Arc<Mutex<()>>,
     etags: std::sync::Mutex<HashMap<String, String>>,
     catalogs: std::sync::Mutex<HashMap<String, CachedOrgCatalog>>,
     in_flight_publishes: std::sync::Mutex<HashMap<(String, String), usize>>,
+    in_flight_project_ids: std::sync::Mutex<HashMap<(String, String), usize>>,
 }
 
 impl Default for CatalogSync {
     fn default() -> Self {
         Self {
             wake: Arc::new(Notify::new()),
+            local_wake: Arc::new(Notify::new()),
             run_lock: Arc::new(Mutex::new(())),
             etags: std::sync::Mutex::new(HashMap::new()),
             catalogs: std::sync::Mutex::new(HashMap::new()),
             in_flight_publishes: std::sync::Mutex::new(HashMap::new()),
+            in_flight_project_ids: std::sync::Mutex::new(HashMap::new()),
         }
     }
 }
@@ -63,19 +73,56 @@ impl Default for CatalogSync {
 /// `publish_org` creates it on the server and binds the real local project.
 pub(crate) struct PublishGuard {
     core: Arc<Core>,
-    key: (String, String),
+    canonical_org: String,
+    slug: Option<String>,
+    project_ids: Vec<String>,
+}
+
+impl PublishGuard {
+    /// Registers the server-assigned project ID as soon as `POST /projects` returns so
+    /// suppression is keyed by server project ID rather than solely by client-guessed slug.
+    #[allow(dead_code)]
+    pub(crate) fn register_project_id(&mut self, project_id: &str) {
+        let trimmed = project_id.trim();
+        if trimmed.is_empty() || self.project_ids.iter().any(|existing| existing == trimmed) {
+            return;
+        }
+        let key = (self.canonical_org.clone(), trimmed.to_owned());
+        *self
+            .core
+            .org_catalog_sync()
+            .in_flight_project_ids
+            .locked()
+            .entry(key)
+            .or_insert(0) += 1;
+        self.project_ids.push(trimmed.to_owned());
+    }
 }
 
 impl Drop for PublishGuard {
     fn drop(&mut self) {
-        let mut inflight = self.core.org_catalog_sync().in_flight_publishes.locked();
-        if let Some(count) = inflight.get_mut(&self.key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                inflight.remove(&self.key);
+        if let Some(slug) = &self.slug {
+            let key = (self.canonical_org.clone(), slug.clone());
+            let mut inflight = self.core.org_catalog_sync().in_flight_publishes.locked();
+            if let Some(count) = inflight.get_mut(&key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    inflight.remove(&key);
+                }
             }
         }
-        drop(inflight);
+        if !self.project_ids.is_empty() {
+            let mut inflight = self.core.org_catalog_sync().in_flight_project_ids.locked();
+            for project_id in &self.project_ids {
+                let key = (self.canonical_org.clone(), project_id.clone());
+                if let Some(count) = inflight.get_mut(&key) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        inflight.remove(&key);
+                    }
+                }
+            }
+        }
         wake(&self.core);
     }
 }
@@ -83,30 +130,128 @@ impl Drop for PublishGuard {
 /// Marks `(canonical_org, slug)` as actively being published so an immediate `catalog.changed`
 /// SSE event cannot spawn an empty managed stub before `connect_project` binds the real project.
 pub(crate) fn begin_publish(core: &Arc<Core>, canonical_org: &str, slug: &str) -> PublishGuard {
-    let key = (canonical_org.to_owned(), slug_key(slug));
+    let normalized_slug = slug_key(slug);
+    let key = (canonical_org.to_owned(), normalized_slug.clone());
     *core
         .org_catalog_sync()
         .in_flight_publishes
         .locked()
-        .entry(key.clone())
+        .entry(key)
         .or_insert(0) += 1;
     PublishGuard {
         core: Arc::clone(core),
-        key,
+        canonical_org: canonical_org.to_owned(),
+        slug: Some(normalized_slug),
+        project_ids: Vec::new(),
+    }
+}
+
+/// Marks `(canonical_org, project_id)` as actively being published/bound by server project ID.
+#[allow(dead_code)]
+pub(crate) fn begin_publish_id(
+    core: &Arc<Core>,
+    canonical_org: &str,
+    project_id: &str,
+) -> PublishGuard {
+    let mut guard = PublishGuard {
+        core: Arc::clone(core),
+        canonical_org: canonical_org.to_owned(),
+        slug: None,
+        project_ids: Vec::new(),
+    };
+    guard.register_project_id(project_id);
+    guard
+}
+
+/// Canonical org ID equality usable in pure reconciliation without a live `Core`.
+pub(crate) fn org_ids_match(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    match (
+        sikemux_accounts::OrgRef::parse(a),
+        sikemux_accounts::OrgRef::parse(b),
+    ) {
+        (Some(ra), Some(rb)) => {
+            if ra.org_id != rb.org_id {
+                return false;
+            }
+            if !a.contains('/') || !b.contains('/') {
+                return true;
+            }
+            ra.server_id == rb.server_id
+        }
+        _ => false,
     }
 }
 
 impl CatalogSync {
+    /// Acquires the single serialization lock protecting catalog sync and project binding mutations.
+    pub(crate) async fn lock_run(&self) -> MutexGuard<'_, ()> {
+        self.run_lock.lock().await
+    }
+
     pub(crate) fn cached(&self, canonical_org: &str) -> Option<CachedOrgCatalog> {
-        self.catalogs.locked().get(canonical_org).cloned()
+        let catalogs = self.catalogs.locked();
+        if let Some(exact) = catalogs.get(canonical_org) {
+            return Some(exact.clone());
+        }
+        catalogs
+            .iter()
+            .find(|(org, _)| org_ids_match(org, canonical_org))
+            .map(|(_, cached)| cached.clone())
+    }
+
+    pub(crate) fn cached_catalog(&self, canonical_org: &str) -> Option<OrgCatalogResponse> {
+        self.cached(canonical_org).map(|entry| entry.catalog)
+    }
+
+    pub(crate) fn cached_projects(&self, org_id: &str) -> Vec<OrgCatalogProject> {
+        self.cached(org_id)
+            .map(|entry| entry.catalog.projects)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn remove_cached_project(&self, canonical_org: &str, org_project_id: &str) {
+        let mut catalogs = self.catalogs.locked();
+        for (org, cached) in catalogs.iter_mut() {
+            if org_ids_match(org, canonical_org) {
+                cached
+                    .catalog
+                    .projects
+                    .retain(|project| project.id != org_project_id);
+            }
+        }
     }
 
     pub(crate) fn in_flight_slugs_for(&self, canonical_org: &str) -> HashSet<String> {
         self.in_flight_publishes
             .locked()
             .iter()
-            .filter(|((org, _), count)| org == canonical_org && **count > 0)
+            .filter(|((org, _), count)| org_ids_match(org, canonical_org) && **count > 0)
             .map(|((_, slug), _)| slug.clone())
+            .collect()
+    }
+
+    pub(crate) fn in_flight_project_ids_for(&self, canonical_org: &str) -> HashSet<String> {
+        self.in_flight_project_ids
+            .locked()
+            .iter()
+            .filter(|((org, _), count)| org_ids_match(org, canonical_org) && **count > 0)
+            .map(|((_, id), _)| id.clone())
+            .collect()
+    }
+
+    fn cached_orgs_snapshot(&self) -> Vec<(String, OrgCatalogResponse)> {
+        self.catalogs
+            .locked()
+            .iter()
+            .map(|(org, cached)| (org.clone(), cached.catalog.clone()))
             .collect()
     }
 
@@ -167,6 +312,7 @@ impl CatalogSync {
 impl Part for CatalogSync {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
         let wake = Arc::clone(&self.wake);
+        let local_wake = Arc::clone(&self.local_wake);
         let core = Arc::clone(core);
         vec![tokio::spawn(async move {
             // Trigger one initial sync shortly after boot if already signed into an org.
@@ -174,10 +320,27 @@ impl Part for CatalogSync {
                 wake.notify_one();
             }
             loop {
-                wake.notified().await;
+                enum TriggerKind {
+                    Remote,
+                    Local,
+                }
+                let kind = tokio::select! {
+                    biased;
+                    _ = wake.notified() => TriggerKind::Remote,
+                    _ = local_wake.notified() => TriggerKind::Local,
+                };
                 tokio::time::sleep(SYNC_DEBOUNCE).await;
-                if let Err(error) = sync_all(&core, None, true).await {
-                    eprintln!("sikemux core: org catalog sync skipped: {error}");
+                match kind {
+                    TriggerKind::Remote => {
+                        if let Err(error) = sync_all(&core, None, true).await {
+                            eprintln!("sikemux core: org catalog sync skipped: {error}");
+                        }
+                    }
+                    TriggerKind::Local => {
+                        if let Err(error) = reconcile_cached_local(&core, None).await {
+                            eprintln!("sikemux core: local catalog reconcile skipped: {error}");
+                        }
+                    }
                 }
             }
         })]
@@ -187,6 +350,12 @@ impl Part for CatalogSync {
 /// Schedules a debounced background catalog sync across signed-in orgs.
 pub(crate) fn wake(core: &Core) {
     core.org_catalog_sync().wake.notify_one();
+}
+
+/// Schedules a debounced local-only reconciliation against already-cached org catalogs
+/// without issuing any HTTP requests (triggered on project open, repo attach, merge, or git refresh).
+pub(crate) fn wake_local_reconcile(core: &Core) {
+    core.org_catalog_sync().local_wake.notify_one();
 }
 
 /// Pure in-memory normalization of a repository URL (zero subprocesses, never spawns `ssh -G`).
@@ -290,19 +459,37 @@ pub(crate) fn collect_in_memory_identities(core: &Core) -> HashMap<PathBuf, Vec<
     let cached = super::super::shares::cached_identities_snapshot(core);
     for (folder, identities) in cached.iter() {
         match identities {
-            ProjectIdentities::Single(id) => {
+            Some(ProjectIdentities::Single(id)) => {
                 push(folder.clone(), id.clone());
             }
-            ProjectIdentities::Children(children) => {
+            Some(ProjectIdentities::Children(children)) => {
                 for child in children {
                     push(folder.clone(), child.identity.clone());
                     push(folder.join(&child.rel_path), child.identity.clone());
                 }
             }
+            None => {}
         }
     }
 
     map
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RevokedOrgProject {
+    pub org_id: String,
+    pub org_project_id: String,
+    pub project_folder: String,
+    pub repo_paths: Vec<PathBuf>,
+    pub whole_org_revoked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AbsorbedRepo {
+    pub source_id: String,
+    pub target_id: String,
+    pub target_identity: String,
+    pub matched_path: PathBuf,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -311,8 +498,11 @@ pub(crate) struct ReconcileOutcome {
     pub projects_updated: usize,
     pub projects_revoked: usize,
     pub repos_matched_in_memory: usize,
+    pub repos_absorbed: usize,
     pub created_dirs: Vec<PathBuf>,
     pub revoked_projects: Vec<(String, String)>,
+    pub revoked_details: Vec<RevokedOrgProject>,
+    pub absorbed_repos: Vec<AbsorbedRepo>,
     pub renamed_identities: Vec<(String, String)>,
     pub changed: bool,
 }
@@ -321,9 +511,18 @@ pub(crate) struct ReconcileOutcome {
 pub(crate) struct ReconcileHints<'a> {
     pub resolved_spaces: Option<&'a HashMap<String, String>>,
     pub suppressed_slugs: Option<&'a HashSet<String>>,
+    pub suppressed_project_ids: Option<&'a HashSet<String>>,
+    pub busy_project_ids: Option<&'a HashSet<String>>,
+    /// When true, Step 1.5 records `absorbed_repos` without removing the standalone source row so
+    /// the caller can perform a full atomic project fold (chats, board, memory, triggers).
+    pub defer_repo_absorption: bool,
 }
 
-fn build_org_link(canonical_org: &str, cproj: &OrgCatalogProject, now_ms: u64) -> OrgProjectLink {
+pub(crate) fn build_org_link(
+    canonical_org: &str,
+    cproj: &OrgCatalogProject,
+    now_ms: u64,
+) -> OrgProjectLink {
     let sync_state = match cproj.status {
         OrgProjectStatus::Active => OrgSyncState::Active,
         OrgProjectStatus::Archived => OrgSyncState::Archived,
@@ -347,6 +546,7 @@ fn build_org_link(canonical_org: &str, cproj: &OrgCatalogProject, now_ms: u64) -
         via_break_glass: cproj.via_break_glass,
         vault_epoch: Some(cproj.vault_epoch),
         last_synced_at: Some(now_ms),
+        paused: false,
     }
 }
 
@@ -702,19 +902,101 @@ pub(crate) fn reconcile_org_catalog_with_hints(
     let identity_to_path = build_identity_to_path(projects, known_identities, &is_managed);
     let mut seen_ids: HashSet<&str> = HashSet::new();
     let mut hinted_indices: HashMap<usize, OrgMatchHint> = HashMap::new();
+    let mut absorbed_source_ids: HashSet<String> = HashSet::new();
+
+    // Map each normalized repo remote URL to the active catalog projects that claim it so
+    // Step 1.5 only absorbs standalone local repos unambiguously owned by one catalog project.
+    let mut catalog_repo_owners: HashMap<String, HashSet<&str>> = HashMap::new();
+    for cproj in &catalog.projects {
+        if cproj.status != OrgProjectStatus::Active {
+            continue;
+        }
+        for crepo in &cproj.repos {
+            if let Some(norm) = catalog_repo_identity(crepo) {
+                catalog_repo_owners
+                    .entry(norm)
+                    .or_default()
+                    .insert(cproj.id.as_str());
+            }
+        }
+    }
 
     for cproj in &catalog.projects {
         seen_ids.insert(cproj.id.as_str());
-        let link = build_org_link(canonical_org, cproj, now_ms);
+        let mut link = build_org_link(canonical_org, cproj, now_ms);
         let stable_identity = org_project_identity(canonical_org, &cproj.id);
 
         // 1. Already linked to this org project.
-        if let Some(existing) = projects.iter_mut().find(|project| {
+        if let Some(existing_idx) = projects.iter().position(|project| {
             project.org_project.as_ref().is_some_and(|existing| {
-                existing.org_id == canonical_org && existing.org_project_id == cproj.id
+                org_ids_match(&existing.org_id, canonical_org)
+                    && existing.org_project_id == cproj.id
             })
         }) {
-            let prev_sync_state = existing.org_project.as_ref().map(|l| l.org_sync_state);
+            let Some((existing_id, existing_path, prev_sync_state, prev_paused)) =
+                projects.get(existing_idx).map(|existing| {
+                    (
+                        existing.id.clone(),
+                        existing.path.clone(),
+                        existing.org_project.as_ref().map(|l| l.org_sync_state),
+                        existing.org_project.as_ref().is_some_and(|l| l.paused),
+                    )
+                })
+            else {
+                continue;
+            };
+            link.paused = prev_paused && cproj.status == OrgProjectStatus::Active;
+
+            // Step 1.5 — Repo Absorption: if a standalone unlinked local project matches a repo
+            // uniquely owned by this active catalog project (and was not marked `kept_separate`),
+            // bind its local path into this project and absorb the duplicate rail row.
+            let mut to_absorb: Vec<(String, PathBuf, String)> = Vec::new();
+            if cproj.status == OrgProjectStatus::Active && !cproj.repos.is_empty() {
+                let unique_repo_ids: HashSet<String> = cproj
+                    .repos
+                    .iter()
+                    .filter_map(catalog_repo_identity)
+                    .filter(|id| {
+                        catalog_repo_owners
+                            .get(id)
+                            .is_some_and(|owners| owners.len() == 1)
+                    })
+                    .collect();
+                if !unique_repo_ids.is_empty() {
+                    for candidate in projects.iter() {
+                        if candidate.id == existing_id
+                            || candidate.org_project.is_some()
+                            || candidate.space_home
+                            || is_managed(&candidate.path)
+                            || candidate.path == existing_path
+                            || candidate.repos.len() > 1
+                            || candidate.kept_separate.contains(&stable_identity)
+                            || absorbed_source_ids.contains(&candidate.id)
+                            || hints
+                                .busy_project_ids
+                                .is_some_and(|busy| busy.contains(&candidate.id))
+                        {
+                            continue;
+                        }
+                        let local_ids =
+                            project_identities_in_memory(candidate, known_identities, &is_managed);
+                        if let Some(matched_id) = unique_repo_ids
+                            .iter()
+                            .find(|want| local_ids.contains(want.as_str()))
+                        {
+                            to_absorb.push((
+                                candidate.id.clone(),
+                                candidate.path.clone(),
+                                matched_id.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let Some(existing) = projects.get_mut(existing_idx) else {
+                continue;
+            };
             let prev_identity = existing.identity.clone();
             let fallback_id = (!is_managed(&existing.path))
                 .then(|| {
@@ -740,6 +1022,31 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                     .map(|p| (p, fallback_id.as_deref())),
             );
             outcome.repos_matched_in_memory += matched;
+
+            for (source_id, source_path, matched_id) in to_absorb {
+                if let Some(repo) = existing.repos.iter_mut().find(|repo| {
+                    repo.path.is_none()
+                        && (repo
+                            .identity
+                            .as_deref()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(&matched_id))
+                            || repo.remote_url.as_deref().is_some_and(|u| {
+                                fast_normalized_remote(u).eq_ignore_ascii_case(&matched_id)
+                            }))
+                }) {
+                    repo.path = Some(source_path.clone());
+                    outcome.repos_matched_in_memory += 1;
+                }
+                absorbed_source_ids.insert(source_id.clone());
+                outcome.absorbed_repos.push(AbsorbedRepo {
+                    source_id,
+                    target_id: existing_id.clone(),
+                    target_identity: stable_identity.clone(),
+                    matched_path: source_path,
+                });
+                outcome.repos_absorbed += 1;
+            }
+
             existing.name = cproj.name.clone();
             if let Some(old) = prev_identity.filter(|old| *old != stable_identity) {
                 outcome
@@ -749,15 +1056,28 @@ pub(crate) fn reconcile_org_catalog_with_hints(
             existing.identity = Some(stable_identity);
             existing.org_project = Some(link);
             existing.org_match_hint = None;
-            if existing.space.is_none() {
+            // Enforce Space invariant: every active org project always lives in its Org Space.
+            if cproj.status == OrgProjectStatus::Active {
+                if let Some(space_id) = org_space_id {
+                    existing.space = Some(space_id.to_owned());
+                }
+            } else if existing.space.is_none() {
                 existing.space = org_space_id.map(str::to_owned);
             }
             if cproj.status == OrgProjectStatus::Archived
                 && prev_sync_state != Some(OrgSyncState::Archived)
             {
+                let repo_paths = collect_project_repo_paths(existing, &is_managed);
                 outcome
                     .revoked_projects
                     .push((canonical_org.to_owned(), cproj.id.clone()));
+                outcome.revoked_details.push(RevokedOrgProject {
+                    org_id: canonical_org.to_owned(),
+                    org_project_id: cproj.id.clone(),
+                    project_folder: existing.path.to_string_lossy().into_owned(),
+                    repo_paths,
+                    whole_org_revoked: false,
+                });
             }
             outcome.projects_updated += 1;
             outcome.changed = true;
@@ -882,8 +1202,9 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                 existing.identity = Some(stable_identity);
                 existing.org_project = Some(link);
                 existing.org_match_hint = None;
-                if existing.space.is_none() {
-                    existing.space = org_space_id.map(str::to_owned);
+                // Enforce Space invariant for active org projects.
+                if let Some(space_id) = org_space_id {
+                    existing.space = Some(space_id.to_owned());
                 }
                 outcome.projects_updated += 1;
                 outcome.changed = true;
@@ -908,10 +1229,13 @@ pub(crate) fn reconcile_org_catalog_with_hints(
             continue;
         }
 
-        // Skip auto-materializing while `publish_org` is actively creating & binding this slug.
+        // Skip auto-materializing while `publish_org` is actively creating & binding this project.
         if hints
-            .suppressed_slugs
-            .is_some_and(|set| set.contains(&slug_key(&cproj.slug)))
+            .suppressed_project_ids
+            .is_some_and(|set| set.contains(&cproj.id))
+            || hints
+                .suppressed_slugs
+                .is_some_and(|set| set.contains(&slug_key(&cproj.slug)))
         {
             continue;
         }
@@ -947,11 +1271,16 @@ pub(crate) fn reconcile_org_catalog_with_hints(
         } else if project
             .org_match_hint
             .as_ref()
-            .is_some_and(|hint| hint.org_id == canonical_org)
+            .is_some_and(|hint| org_ids_match(&hint.org_id, canonical_org))
         {
             project.org_match_hint = None;
             outcome.changed = true;
         }
+    }
+
+    // Remove absorbed standalone duplicate rows directly when not deferred to live Core folding.
+    if !hints.defer_repo_absorption && !absorbed_source_ids.is_empty() {
+        projects.retain(|project| !absorbed_source_ids.contains(&project.id));
     }
 
     // 4. Revocation: mark local org projects missing from the catalog as Revoked.
@@ -959,22 +1288,32 @@ pub(crate) fn reconcile_org_catalog_with_hints(
         let Some(link) = project.org_project.as_mut() else {
             continue;
         };
-        if link.org_id != canonical_org {
+        if !org_ids_match(&link.org_id, canonical_org) {
             continue;
         }
         if seen_ids.contains(link.org_project_id.as_str()) {
             continue;
         }
         if link.org_sync_state != OrgSyncState::Revoked {
+            let org_project_id = link.org_project_id.clone();
             link.org_sync_state = OrgSyncState::Revoked;
             link.can_write = false;
             link.can_manage = false;
             link.can_approve_production = false;
             link.git_permission = GitPermission::Read;
+            link.paused = false;
             link.last_synced_at = Some(now_ms);
+            let repo_paths = collect_project_repo_paths(project, &is_managed);
             outcome
                 .revoked_projects
-                .push((canonical_org.to_owned(), link.org_project_id.clone()));
+                .push((canonical_org.to_owned(), org_project_id.clone()));
+            outcome.revoked_details.push(RevokedOrgProject {
+                org_id: canonical_org.to_owned(),
+                org_project_id,
+                project_folder: project.path.to_string_lossy().into_owned(),
+                repo_paths,
+                whole_org_revoked: false,
+            });
             outcome.projects_revoked += 1;
             outcome.changed = true;
         }
@@ -983,40 +1322,93 @@ pub(crate) fn reconcile_org_catalog_with_hints(
     outcome
 }
 
+fn collect_project_repo_paths(
+    project: &ProjectInfo,
+    is_managed: &impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if !is_managed(&project.path) {
+        paths.push(project.path.clone());
+    }
+    for repo in &project.repos {
+        if let Some(path) = repo.path.as_ref() {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
+    }
+    paths
+}
+
 /// Revokes org-linked projects belonging to orgs that are no longer present in `active_orgs`
 /// (scoped to orgs whose server is currently signed in so offline servers never false-revoke).
+#[cfg(test)]
 pub(crate) fn revoke_removed_orgs(
     projects: &mut [ProjectInfo],
     active_orgs: &HashSet<String>,
     org_server_signed_in: impl Fn(&str) -> bool,
     now_ms: u64,
 ) -> Vec<(String, String)> {
+    revoke_removed_orgs_detailed(
+        projects,
+        active_orgs,
+        org_server_signed_in,
+        |_| false,
+        now_ms,
+    )
+    .into_iter()
+    .map(|rev| (rev.org_id, rev.org_project_id))
+    .collect()
+}
+
+pub(crate) fn revoke_removed_orgs_detailed(
+    projects: &mut [ProjectInfo],
+    active_orgs: &HashSet<String>,
+    org_server_signed_in: impl Fn(&str) -> bool,
+    is_managed: impl Fn(&Path) -> bool,
+    now_ms: u64,
+) -> Vec<RevokedOrgProject> {
     let mut revoked = Vec::new();
     for project in projects.iter_mut() {
         let Some(link) = project.org_project.as_mut() else {
             continue;
         };
-        if active_orgs.contains(&link.org_id) {
+        if active_orgs
+            .iter()
+            .any(|active| org_ids_match(active, &link.org_id))
+        {
             continue;
         }
         if !org_server_signed_in(&link.org_id) {
             continue;
         }
         if link.org_sync_state != OrgSyncState::Revoked {
+            let org_id = link.org_id.clone();
+            let org_project_id = link.org_project_id.clone();
             link.org_sync_state = OrgSyncState::Revoked;
             link.can_write = false;
             link.can_manage = false;
             link.can_approve_production = false;
             link.git_permission = GitPermission::Read;
+            link.paused = false;
             link.last_synced_at = Some(now_ms);
-            revoked.push((link.org_id.clone(), link.org_project_id.clone()));
+            let repo_paths = collect_project_repo_paths(project, &is_managed);
+            revoked.push(RevokedOrgProject {
+                org_id,
+                org_project_id,
+                project_folder: project.path.to_string_lossy().into_owned(),
+                repo_paths,
+                whole_org_revoked: true,
+            });
         }
     }
     revoked
 }
 
-/// Whether `project` is an untouched auto-materialized managed stub with no local repos or
-/// chats, safe to absorb if it raced ahead of `publish_org` / `connect_project`.
+/// Whether `project` is an untouched auto-materialized managed stub with no local chats or
+/// checkouts inside its own managed directory, safe to absorb if it raced ahead of
+/// `publish_org` / `connect_project` even when `merge_catalog_repos` already matched external
+/// repo paths in memory.
 pub(crate) fn is_empty_managed_stub(
     project: &ProjectInfo,
     is_managed: impl Fn(&Path) -> bool,
@@ -1026,7 +1418,11 @@ pub(crate) fn is_empty_managed_stub(
         && project.chief.is_none()
         && project.saved_chats.is_empty()
         && project.agents == 0
-        && project.repos.iter().all(|repo| repo.path.is_none())
+        && !project.repos.iter().any(|repo| {
+            repo.path
+                .as_deref()
+                .is_some_and(|p| p.starts_with(&project.path))
+        })
 }
 
 /// Connects an existing local project to an org catalog project in place, keeping its local
@@ -1050,7 +1446,7 @@ pub(crate) fn connect_local_project(
         .filter(|(_, p)| {
             p.id != local_project_id
                 && p.org_project.as_ref().is_some_and(|link| {
-                    link.org_id == canonical_org && link.org_project_id == cproj.id
+                    org_ids_match(&link.org_id, canonical_org) && link.org_project_id == cproj.id
                 })
         })
         .map(|(idx, _)| idx)
@@ -1103,38 +1499,51 @@ pub(crate) fn connect_local_project(
     target.identity = Some(identity);
     target.org_project = Some(build_org_link(canonical_org, cproj, epoch_ms()));
     target.org_match_hint = None;
-    if target.space.is_none() {
-        target.space = org_space_id.map(str::to_owned);
+    // Enforce Space invariant: every active org project lives in its Org Space.
+    if let Some(space_id) = org_space_id {
+        target.space = Some(space_id.to_owned());
     }
 
     Ok((target.clone(), absorbed_dirs))
 }
 
 /// Turns a project whose org project is archived, or no longer open to the person, into one of
-/// this computer alone. It is marked as kept apart from the org project, so a later sync leaves
-/// it be even when the org project comes back.
+/// this computer alone. Restores its 1-repo git identity (rather than minting a random `ws:`
+/// UUID), exits the Org Space cleanly, and records `kept_separate` so future syncs leave it be.
 pub(crate) fn keep_project_local(
     projects: &mut [ProjectInfo],
     project_id: &str,
-) -> CoreResult<ProjectInfo> {
+    known_identities: &HashMap<PathBuf, Vec<String>>,
+    org_space_id: Option<&str>,
+    allow_active: bool,
+    is_managed: impl Fn(&Path) -> bool,
+) -> CoreResult<(ProjectInfo, RevokedOrgProject)> {
     let project = (projects.iter_mut())
         .find(|project| project.id == project_id)
         .ok_or_else(|| CoreError::from("that project is not on this host"))?;
-    let Some(link) = &project.org_project else {
+    let Some(link) = project.org_project.clone() else {
         return Err(format!("{} is not an org project", project.name).into());
     };
-    if link.is_active() {
+    if !allow_active && link.is_active() {
         return Err(format!("{} is still open in its org", project.name).into());
     }
+    let repo_paths = collect_project_repo_paths(project, &is_managed);
+    let revoked = RevokedOrgProject {
+        org_id: link.org_id.clone(),
+        org_project_id: link.org_project_id.clone(),
+        project_folder: project.path.to_string_lossy().into_owned(),
+        repo_paths,
+        whole_org_revoked: false,
+    };
     let org_identity = org_project_identity(&link.org_id, &link.org_project_id);
     if !project.kept_separate.contains(&org_identity) {
         project.kept_separate.push(org_identity);
     }
     project.org_project = None;
     project.org_match_hint = None;
-    project.identity = Some(sikemux_view::workspace::new_workspace_identity(
-        &uuid::Uuid::new_v4().to_string(),
-    ));
+    if org_space_id.is_some_and(|space_id| project.space.as_deref() == Some(space_id)) {
+        project.space = None;
+    }
     project.repos.retain(|repo| repo.path.is_some());
     for repo in &mut project.repos {
         repo.org_repo_id = None;
@@ -1144,11 +1553,471 @@ pub(crate) fn keep_project_local(
             first.primary = true;
         }
     }
-    Ok(project.clone())
+    let restored_git_identity = if let [repo] = project.repos.as_slice() {
+        repo.identity
+            .as_deref()
+            .filter(|id| !shares::is_non_git_identity(id))
+            .map(str::to_owned)
+            .or_else(|| {
+                repo.remote_url
+                    .as_deref()
+                    .map(fast_normalized_remote)
+                    .filter(|id| !id.is_empty() && !shares::is_non_git_identity(id))
+            })
+            .or_else(|| {
+                repo.path
+                    .as_ref()
+                    .and_then(|p| known_identities.get(p))
+                    .and_then(|ids| ids.iter().find(|id| !shares::is_non_git_identity(id)))
+                    .cloned()
+            })
+    } else if project.repos.is_empty() && !is_managed(&project.path) {
+        known_identities
+            .get(&project.path)
+            .and_then(|ids| ids.iter().find(|id| !shares::is_non_git_identity(id)))
+            .cloned()
+    } else {
+        None
+    };
+    project.identity = Some(restored_git_identity.unwrap_or_else(|| {
+        sikemux_view::workspace::new_workspace_identity(&uuid::Uuid::new_v4().to_string())
+    }));
+    Ok((project.clone(), revoked))
+}
+
+/// Atomically purges every local org artifact for a revoked/archived/disconnected org project
+/// while leaving all local disk files, branches, and commits untouched:
+/// 1. Org memory (RAM + SQLite + local markdown mirror)
+/// 2. Cached org vault entries (and PDEK/keys when the whole org was revoked)
+/// 3. Org teammate board cache + active peer reading sessions + A2A bindings
+/// 4. Repo-local `sikemux git-credential` helper entries + git credential cache
+/// 5. Org triggers + cached catalog entry
+pub(crate) async fn purge_revoked_org_project(core: &Arc<Core>, revoked: &RevokedOrgProject) {
+    let canonical_org = shares::canonical_org_id(core, &revoked.org_id);
+    let raw_org = core
+        .servers()
+        .for_org_str(&revoked.org_id)
+        .map(|(_, raw)| raw)
+        .unwrap_or_else(|| revoked.org_id.clone());
+
+    // 1. Org memory RAM + SQLite + local markdown mirror.
+    memory::purge_org_project_plaintext(core, &revoked.org_id, &revoked.org_project_id);
+
+    // 2. Cached org vault project entries (and whole-org PDEK/keys on org removal).
+    let mut project_keys = vec![shares::org_project_key(
+        &canonical_org,
+        &revoked.org_project_id,
+    )];
+    if canonical_org != revoked.org_id {
+        project_keys.push(shares::org_project_key(
+            &revoked.org_id,
+            &revoked.org_project_id,
+        ));
+    }
+    if raw_org != canonical_org && raw_org != revoked.org_id {
+        project_keys.push(shares::org_project_key(&raw_org, &revoked.org_project_id));
+    }
+    let member_ids = core.peer().registry_member_ids(core, &revoked.org_id);
+    crate::server::vault::org::evict_project_cache(
+        core,
+        &revoked.org_id,
+        &project_keys,
+        &member_ids,
+    )
+    .await;
+    if revoked.whole_org_revoked {
+        crate::server::vault::org::evict_org_cache(core, &revoked.org_id).await;
+    }
+
+    // 3. Org board cache + peer reading sessions + A2A bindings.
+    super::super::peer::purge_org_project(
+        core,
+        &revoked.org_id,
+        &revoked.org_project_id,
+        &revoked.project_folder,
+    );
+
+    // 4. Repo-local `git credential-sikemux` helpers & cached credentials (never touches worktree files).
+    if !revoked.repo_paths.is_empty() {
+        let paths = revoked.repo_paths.clone();
+        let org_variants = [canonical_org.clone(), raw_org, revoked.org_id.clone()];
+        let org_project_id = revoked.org_project_id.clone();
+        let whole_org = revoked.whole_org_revoked;
+        let _ = blocking(move || {
+            purge_git_credential_helpers(&paths, &org_variants, &org_project_id, whole_org);
+            Ok(())
+        })
+        .await;
+    }
+
+    // 5. Org triggers & cached catalog entry.
+    core.triggers().purge_org_project(
+        &revoked.project_folder,
+        &revoked.org_id,
+        &revoked.org_project_id,
+    );
+    core.org_catalog_sync()
+        .remove_cached_project(&canonical_org, &revoked.org_project_id);
+}
+
+fn purge_git_credential_helpers(
+    repo_paths: &[PathBuf],
+    org_variants: &[String],
+    org_project_id: &str,
+    whole_org: bool,
+) {
+    for dir in repo_paths {
+        if !dir.is_dir() || !crate::git::is_git_repo(dir) {
+            continue;
+        }
+        let Ok(output) = git_command(dir)
+            .args([
+                "config",
+                "--local",
+                "--get-regexp",
+                r"^credential\..*\.helper$",
+            ])
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut keys_to_unset: BTreeSet<String> = BTreeSet::new();
+        let mut urls_to_reject: BTreeSet<String> = BTreeSet::new();
+        for line in stdout.lines() {
+            let Some((key, value)) = line.split_once(' ') else {
+                continue;
+            };
+            if !value.contains("git-credential") {
+                continue;
+            }
+            let matches_project = value.contains(org_project_id);
+            let matches_org = whole_org
+                && org_variants
+                    .iter()
+                    .filter(|org| !org.is_empty())
+                    .any(|org| value.contains(org.as_str()));
+            if matches_project || matches_org {
+                keys_to_unset.insert(key.to_owned());
+                if let Some(url) = key
+                    .strip_prefix("credential.")
+                    .and_then(|rest| rest.strip_suffix(".helper"))
+                {
+                    if !url.is_empty() {
+                        urls_to_reject.insert(url.to_owned());
+                    }
+                }
+            }
+        }
+        for key in &keys_to_unset {
+            let _ = git_command(dir)
+                .args(["config", "--local", "--unset-all", key])
+                .output();
+        }
+        for url in &urls_to_reject {
+            if let Ok(mut child) = git_command(dir)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(["credential", "reject"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = write!(stdin, "url={url}\n\n");
+                }
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+fn project_at(project: &ProjectInfo) -> ProjectAt {
+    let folder = project.path.to_string_lossy().into_owned();
+    ProjectAt {
+        id: project.id.clone(),
+        name: project.name.clone(),
+        key: project.identity.clone().unwrap_or_else(|| folder.clone()),
+        folder,
+    }
+}
+
+/// Folds a standalone local repo project absorbed in Step 1.5 into its owning catalog project,
+/// moving chats, agents, tasks, decisions, memory, triggers, layouts, questions, batons, and pins.
+fn absorb_repo_into_project(core: &Core, absorbed: &AbsorbedRepo) -> CoreResult<()> {
+    let Some(target) = core.workspaces().project_info(&absorbed.target_id) else {
+        return Ok(());
+    };
+    let Some(source) = core.workspaces().project_info(&absorbed.source_id) else {
+        return Ok(());
+    };
+    if source.org_project.is_some() || source.space_home {
+        return Ok(());
+    }
+    let before = core
+        .workspaces()
+        .before_merge(&target.id, std::slice::from_ref(&source.id))?;
+    let mut added = before.attach()?;
+    let target_chief = target.chief.clone().filter(|id| {
+        core.workspaces().agent(id).is_some() || core.workspaces().closed_agent(id).is_some()
+    });
+    let source_chief = source.chief.clone().filter(|id| {
+        core.workspaces().agent(id).is_some() || core.workspaces().closed_agent(id).is_some()
+    });
+    let sitting = target_chief.clone().or_else(|| source_chief.clone());
+    added.sitting.clone_from(&sitting);
+    if target_chief.is_none() {
+        if let Some(chief_id) = source_chief.clone() {
+            added.chief = Some((chief_id, source.chief_count));
+        }
+    } else if let Some(chief_id) = source_chief.clone() {
+        added
+            .stood_down
+            .insert(chief_id, format!("Was @Chief of {}", source.name));
+    }
+    let stood_down: HashSet<String> = added.stood_down.keys().cloned().collect();
+    core.workspaces().merge_projects(&before, &added)?;
+
+    let from = project_at(&source);
+    let into = project_at(&target);
+    core.names().merge_projects(
+        std::slice::from_ref(&from.folder),
+        &into.folder,
+        &stood_down,
+        added.sitting.as_deref(),
+        core.workspaces().agent_ids(),
+    );
+    let (cards, decisions) = board::merge::reserve(core, &from.key, &into.key, &into.folder);
+    let moving = ProjectMove {
+        from,
+        into,
+        cards,
+        decisions,
+        chief: source_chief
+            .filter(|id| stood_down.contains(id))
+            .zip(added.sitting.clone()),
+        ..ProjectMove::default()
+    };
+    board::merge::move_project(core, &moving)?;
+    let _ = memory::merging::join(core, &moving, |_| Ok(()));
+    let name_of = |agent: &str| core.names().name(agent);
+    let mut items = Items::default();
+    core.layouts().move_project(&moving, &mut items);
+    board::chat_goal::move_project(core, &moving, &mut Items::default());
+    core.triggers().move_project(&moving, &mut Items::default());
+    core.harness()
+        .questions
+        .move_project(&moving, &mut Items::default(), name_of);
+    core.person_calls()
+        .move_project(&moving, &mut Items::default());
+    core.batons().move_project(
+        &moving,
+        &mut Items::default(),
+        Some(absorbed.target_identity.as_str()),
+    );
+    now::move_project(core, &moving, &mut Items::default());
+    core.mods().move_project(&moving, &mut Items::default());
+    core.hosts()
+        .team
+        .move_project(&moving, &mut Items::default());
+    let _ = pins::move_project(core, &moving, &mut Items::default());
+    let _ = core.harness().page_index.move_project(&moving);
+    let _ = core.activity_log().move_project(&moving);
+    chief::move_project(
+        core,
+        &moving,
+        added.chief.as_ref().map(|(id, _)| id.as_str()),
+    );
+    Ok(())
+}
+
+fn busy_project_ids(core: &Core) -> HashSet<String> {
+    core.workspaces()
+        .projects()
+        .into_iter()
+        .filter(|project| core.clones().of(&project.id).is_some())
+        .map(|project| project.id)
+        .collect()
+}
+
+fn reconcile_single_org_in_workspace(
+    core: &Core,
+    canonical_org: &str,
+    catalog: &OrgCatalogResponse,
+    known_identities: &HashMap<PathBuf, Vec<String>>,
+    now_ms: u64,
+    fail_if_moving: bool,
+) -> CoreResult<Option<ReconcileOutcome>> {
+    let org_space_id = core
+        .workspaces()
+        .spaces()
+        .into_iter()
+        .find(|space| {
+            space
+                .org_id
+                .as_deref()
+                .is_some_and(|oid| shares::orgs_equal(core, oid, canonical_org))
+        })
+        .map(|space| space.id);
+
+    let workspaces = core.workspaces();
+    let _still = match workspaces.standing_still() {
+        Ok(still) => still,
+        Err(error) if fail_if_moving => return Err(error),
+        Err(_) => return Ok(None),
+    };
+    let mut resolved_list = workspaces.projects();
+    workspaces.reaches.follow(&mut resolved_list);
+    let resolved_spaces: HashMap<String, String> = resolved_list
+        .into_iter()
+        .filter_map(|p| p.space.map(|sp| (p.id, sp)))
+        .collect();
+    let suppressed_slugs = core.org_catalog_sync().in_flight_slugs_for(canonical_org);
+    let suppressed_project_ids = core
+        .org_catalog_sync()
+        .in_flight_project_ids_for(canonical_org);
+    let busy = busy_project_ids(core);
+    let hints = ReconcileHints {
+        resolved_spaces: Some(&resolved_spaces),
+        suppressed_slugs: (!suppressed_slugs.is_empty()).then_some(&suppressed_slugs),
+        suppressed_project_ids: (!suppressed_project_ids.is_empty())
+            .then_some(&suppressed_project_ids),
+        busy_project_ids: (!busy.is_empty()).then_some(&busy),
+        defer_repo_absorption: true,
+    };
+    let outcome = workspaces.mutate_projects(|projects, _, _| {
+        Ok(reconcile_org_catalog_with_hints(
+            projects,
+            known_identities,
+            canonical_org,
+            org_space_id.as_deref(),
+            catalog,
+            now_ms,
+            &hints,
+            |path| workspaces.is_managed_project(path),
+            |id| workspaces.project_dir(id),
+        ))
+    })?;
+    Ok(Some(outcome))
+}
+
+async fn apply_reconcile_side_effects(
+    core: &Arc<Core>,
+    created_dirs: Vec<PathBuf>,
+    absorbed_repos: Vec<AbsorbedRepo>,
+    revoked_details: Vec<RevokedOrgProject>,
+    renamed_identities: Vec<(String, String)>,
+    any_changed: bool,
+) {
+    for dir in created_dirs {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    if !absorbed_repos.is_empty() {
+        // Ensure every project's board key reflects its latest identity before Step 1.5 merges
+        // source boards into their owning org project's board.
+        super::super::board::rekey(core);
+    }
+
+    let mut absorbed_any = false;
+    for absorbed in &absorbed_repos {
+        match absorb_repo_into_project(core, absorbed) {
+            Ok(()) => absorbed_any = true,
+            Err(error) => {
+                eprintln!(
+                    "sikemux core: step 1.5 repo absorption failed for {}: {error}",
+                    absorbed.source_id
+                );
+            }
+        }
+    }
+
+    for revoked in &revoked_details {
+        purge_revoked_org_project(core, revoked).await;
+    }
+
+    if any_changed || absorbed_any {
+        super::super::board::rekey(core);
+        super::super::memory::rekey(core, &renamed_identities);
+        super::super::git::follow_projects(core);
+        super::super::memory::shares_changed(core);
+        core.changed(What::View);
+    }
+}
+
+/// Reconciles already-cached org catalogs against the current local workspace without issuing any
+/// HTTP requests. Serialized under `run_lock`.
+pub(crate) async fn reconcile_cached_local(
+    core: &Arc<Core>,
+    only_org: Option<&str>,
+) -> CoreResult<OrgCatalogSyncResult> {
+    let _guard = core.org_catalog_sync().run_lock.lock().await;
+    let cached_orgs = core.org_catalog_sync().cached_orgs_snapshot();
+    if cached_orgs.is_empty() {
+        return Ok(OrgCatalogSyncResult::default());
+    }
+    let filter_org = only_org
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|org| shares::canonical_org_id(core, org));
+
+    let known_identities = collect_in_memory_identities(core);
+    let now_ms = epoch_ms();
+    let mut summary = OrgCatalogSyncResult::default();
+    let mut created_dirs = Vec::new();
+    let mut absorbed_repos = Vec::new();
+    let mut revoked_details = Vec::new();
+    let mut renamed_identities = Vec::new();
+    let mut any_changed = false;
+
+    for (canonical_org, catalog) in cached_orgs {
+        if let Some(wanted) = filter_org.as_deref() {
+            if !shares::orgs_equal(core, &canonical_org, wanted) {
+                continue;
+            }
+        }
+        let Some(outcome) = reconcile_single_org_in_workspace(
+            core,
+            &canonical_org,
+            &catalog,
+            &known_identities,
+            now_ms,
+            filter_org.is_some(),
+        )?
+        else {
+            continue;
+        };
+        summary.synced_orgs += 1;
+        summary.projects_materialized += outcome.projects_materialized;
+        summary.projects_updated += outcome.projects_updated;
+        summary.projects_revoked += outcome.projects_revoked;
+        summary.repos_matched_in_memory += outcome.repos_matched_in_memory;
+        created_dirs.extend(outcome.created_dirs);
+        absorbed_repos.extend(outcome.absorbed_repos);
+        revoked_details.extend(outcome.revoked_details);
+        renamed_identities.extend(outcome.renamed_identities);
+        any_changed |= outcome.changed;
+    }
+
+    apply_reconcile_side_effects(
+        core,
+        created_dirs,
+        absorbed_repos,
+        revoked_details,
+        renamed_identities,
+        any_changed,
+    )
+    .await;
+
+    Ok(summary)
 }
 
 /// Fetches the org catalog for every signed-in org (or just `only_org`) and reconciles it into
-/// the workspace strictly using in-memory project/share identities.
+/// the workspace strictly using in-memory project/share identities. Always runs local
+/// reconciliation even on HTTP `304 Not Modified`.
 pub(crate) async fn sync_all(
     core: &Arc<Core>,
     only_org: Option<&str>,
@@ -1166,7 +2035,8 @@ pub(crate) async fn sync_all(
 
     let mut summary = OrgCatalogSyncResult::default();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
-    let mut revoked_projects: Vec<(String, String)> = Vec::new();
+    let mut absorbed_repos: Vec<AbsorbedRepo> = Vec::new();
+    let mut revoked_details: Vec<RevokedOrgProject> = Vec::new();
     let mut renamed_identities: Vec<(String, String)> = Vec::new();
     let mut any_changed = false;
 
@@ -1188,15 +2058,28 @@ pub(crate) async fn sync_all(
         } else {
             None
         };
-        let (catalog, etag) =
+        let catalog =
             match super::fetch_catalog_if_modified(core, org_id, cached_etag.as_deref()).await {
                 Ok(super::CatalogFetch::NotModified) => {
                     core.org_catalog_sync()
                         .touch_synced_at(&canonical_org, now_ms);
-                    summary.synced_orgs += 1;
-                    continue;
+                    match core.org_catalog_sync().cached_catalog(&canonical_org) {
+                        Some(cached) => cached,
+                        None => {
+                            summary.synced_orgs += 1;
+                            continue;
+                        }
+                    }
                 }
-                Ok(super::CatalogFetch::Modified { catalog, etag }) => (catalog, etag),
+                Ok(super::CatalogFetch::Modified { catalog, etag }) => {
+                    core.org_catalog_sync().store_cached(
+                        canonical_org.clone(),
+                        catalog.clone(),
+                        etag,
+                        now_ms,
+                    );
+                    catalog
+                }
                 Err(error) => {
                     if only_org.is_some() {
                         return Err(error);
@@ -1205,46 +2088,17 @@ pub(crate) async fn sync_all(
                 }
             };
 
-        let org_space_id = core
-            .workspaces()
-            .spaces()
-            .into_iter()
-            .find(|space| space.org_id.as_deref() == Some(canonical_org.as_str()))
-            .map(|space| space.id);
-
-        let workspaces = core.workspaces();
-        // A merge or rename wakes this again once it is done.
-        let _still = match workspaces.standing_still() {
-            Ok(still) => still,
-            Err(error) if only_org.is_some() => return Err(error),
-            Err(_) => continue,
+        let Some(outcome) = reconcile_single_org_in_workspace(
+            core,
+            &canonical_org,
+            &catalog,
+            &known_identities,
+            now_ms,
+            only_org.is_some(),
+        )?
+        else {
+            continue;
         };
-        let mut resolved_list = workspaces.projects();
-        workspaces.reaches.follow(&mut resolved_list);
-        let resolved_spaces: HashMap<String, String> = resolved_list
-            .into_iter()
-            .filter_map(|p| p.space.map(|sp| (p.id, sp)))
-            .collect();
-        let suppressed_slugs = core.org_catalog_sync().in_flight_slugs_for(&canonical_org);
-        let hints = ReconcileHints {
-            resolved_spaces: Some(&resolved_spaces),
-            suppressed_slugs: (!suppressed_slugs.is_empty()).then_some(&suppressed_slugs),
-        };
-        core.org_catalog_sync()
-            .store_cached(canonical_org.clone(), catalog.clone(), etag, now_ms);
-        let outcome = workspaces.mutate_projects(|projects, _, _| {
-            Ok(reconcile_org_catalog_with_hints(
-                projects,
-                &known_identities,
-                &canonical_org,
-                org_space_id.as_deref(),
-                &catalog,
-                now_ms,
-                &hints,
-                |path| workspaces.is_managed_project(path),
-                |id| workspaces.project_dir(id),
-            ))
-        })?;
 
         summary.synced_orgs += 1;
         summary.projects_materialized += outcome.projects_materialized;
@@ -1252,7 +2106,8 @@ pub(crate) async fn sync_all(
         summary.projects_revoked += outcome.projects_revoked;
         summary.repos_matched_in_memory += outcome.repos_matched_in_memory;
         created_dirs.extend(outcome.created_dirs);
-        revoked_projects.extend(outcome.revoked_projects);
+        absorbed_repos.extend(outcome.absorbed_repos);
+        revoked_details.extend(outcome.revoked_details);
         renamed_identities.extend(outcome.renamed_identities);
         any_changed |= outcome.changed;
     }
@@ -1260,8 +2115,9 @@ pub(crate) async fn sync_all(
     let still = core.workspaces().standing_still();
     if only_org.is_none() && still.is_ok() {
         let active_set: HashSet<String> = shown_orgs.into_iter().map(|org| org.id).collect();
-        let org_revoked = core.workspaces().mutate_projects(|projects, _, _| {
-            Ok(revoke_removed_orgs(
+        let workspaces = core.workspaces();
+        let org_revoked = workspaces.mutate_projects(|projects, _, _| {
+            Ok(revoke_removed_orgs_detailed(
                 projects,
                 &active_set,
                 |org_id| {
@@ -1273,32 +2129,27 @@ pub(crate) async fn sync_all(
                         .shown()
                         .is_some()
                 },
+                |path| workspaces.is_managed_project(path),
                 now_ms,
             ))
         })?;
         if !org_revoked.is_empty() {
             summary.projects_revoked += org_revoked.len();
-            revoked_projects.extend(org_revoked);
+            revoked_details.extend(org_revoked);
             any_changed = true;
         }
     }
 
     drop(still);
-    for dir in created_dirs {
-        let _ = std::fs::create_dir_all(dir);
-    }
-
-    for (org_id, org_project_id) in &revoked_projects {
-        super::super::memory::purge_org_project_plaintext(core, org_id, org_project_id);
-    }
-
-    if any_changed {
-        super::super::board::rekey(core);
-        super::super::memory::rekey(core, &renamed_identities);
-        super::super::git::follow_projects(core);
-        super::super::memory::shares_changed(core);
-        core.changed(What::View);
-    }
+    apply_reconcile_side_effects(
+        core,
+        created_dirs,
+        absorbed_repos,
+        revoked_details,
+        renamed_identities,
+        any_changed,
+    )
+    .await;
 
     Ok(summary)
 }
@@ -1653,6 +2504,7 @@ mod tests {
         let hints = ReconcileHints {
             resolved_spaces: None,
             suppressed_slugs: Some(&suppressed),
+            ..ReconcileHints::default()
         };
         let suppressed_out = reconcile_org_catalog_with_hints(
             &mut projects_during_publish,
@@ -1680,6 +2532,7 @@ mod tests {
         let inherited_hints = ReconcileHints {
             resolved_spaces: Some(&resolved_spaces),
             suppressed_slugs: None,
+            ..ReconcileHints::default()
         };
         let mut inherited_projects = vec![ProjectInfo {
             id: "local-academy".into(),
@@ -1813,5 +2666,458 @@ mod tests {
             |p| p.starts_with(&managed_root),
         )
         .is_err());
+    }
+
+    #[test]
+    fn empty_managed_stub_with_matched_external_repo_path_is_still_absorbable() {
+        let managed_root = PathBuf::from("/data/projects");
+        let stub_path = managed_root.join("stub-studio");
+        let external_repo = PathBuf::from("/code/acme/studio-web");
+
+        let cproj = catalog_project(
+            "op-studio",
+            "studio",
+            "Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Lead,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-web",
+                "acme/studio-web",
+                "https://github.com/acme/studio-web.git",
+            )],
+        );
+
+        let mut stub = ProjectInfo {
+            id: "stub-studio".into(),
+            name: "Studio".into(),
+            path: stub_path.clone(),
+            space: Some("space-acme".into()),
+            identity: Some("orgproj:org-acme:op-studio".into()),
+            org_project: Some(build_org_link("org-acme", &cproj, 1_000)),
+            repos: vec![AttachedRepo {
+                id: "r-local".into(),
+                name: "studio-web".into(),
+                // Already matched to an external checkout by merge_catalog_repos!
+                path: Some(external_repo.clone()),
+                primary: true,
+                identity: Some("github.com/acme/studio-web".into()),
+                git: None,
+                code_host: None,
+                org_repo_id: Some("r-web".into()),
+                remote_url: Some("https://github.com/acme/studio-web.git".into()),
+                repo_slug: Some("acme/studio-web".into()),
+                provider: Some(GitProvider::Github),
+                default_branch: Some("main".into()),
+                suggested_local_path: None,
+                existing_project: None,
+            }],
+            ..ProjectInfo::default()
+        };
+        assert!(
+            is_empty_managed_stub(&stub, |p| p.starts_with(&managed_root)),
+            "managed stub whose repos live outside the managed dir must remain absorbable"
+        );
+
+        // Once a repo is actually cloned INSIDE the managed dir, it is no longer an empty stub.
+        stub.repos[0].path = Some(stub_path.join("studio-web"));
+        assert!(!is_empty_managed_stub(&stub, |p| p.starts_with(&managed_root)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cached_local_reconcile_links_new_project_enforces_space_and_absorbs_step_1_5() {
+        use crate::server::workspace::{
+            add_project, set_spaces, update_project, AddProjectParams, AddProjectParamsExt,
+            SpacesParams, UpdateProjectParams,
+        };
+        use crate::server::ServerCore;
+        use sikemux_view::workspace::SpaceInfo;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let studio_dir = dir.path().join("studio-web");
+        let columbus_dir = dir.path().join("columbus");
+        let kept_sep_dir = dir.path().join("columbus-separate");
+        for p in [&data, &studio_dir, &columbus_dir, &kept_sep_dir] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+
+        set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![
+                    SpaceInfo {
+                        id: "space-personal".into(),
+                        name: "Personal".into(),
+                        icon: "user".into(),
+                        browser_profile: None,
+                        org_id: None,
+                        chief: None,
+                        overlap_spaces: Vec::new(),
+                    },
+                    SpaceInfo {
+                        id: "space-acme".into(),
+                        name: "Acme".into(),
+                        icon: "briefcase".into(),
+                        browser_profile: None,
+                        org_id: Some("org-acme".into()),
+                        chief: None,
+                        overlap_spaces: Vec::new(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        // Seed cached catalog directly (simulating a 304 Not Modified response with zero new HTTP fetch).
+        let studio_cat = catalog_project(
+            "op-studio",
+            "studio",
+            "Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Lead,
+            ProjectAccessSource::Direct,
+            vec![
+                (
+                    "r-web",
+                    "acme/studio-web",
+                    "https://github.com/acme/studio-web.git",
+                ),
+                (
+                    "r-columbus",
+                    "acme/columbus",
+                    "https://github.com/acme/columbus.git",
+                ),
+            ],
+        );
+        let catalog = catalog_response(1, vec![studio_cat]);
+        core.org_catalog_sync()
+            .store_cached("org-acme".into(), catalog, None, 1_000);
+
+        // Open studio-web initially in Personal space -> cached local reconcile must link it AND
+        // enforce the Space invariant (moving it into space-acme).
+        let studio_proj = add_project(&core, AddProjectParams::at(studio_dir.clone()))
+            .await
+            .unwrap();
+        update_project(
+            &core,
+            UpdateProjectParams::space(studio_proj.id.clone(), Some("space-personal".into())),
+        )
+        .unwrap();
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == studio_proj.id) {
+                    p.identity = Some("github.com/acme/studio-web".into());
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        reconcile_cached_local(&core, Some("org-acme"))
+            .await
+            .unwrap();
+
+        let studio_after = core.workspaces().project_info(&studio_proj.id).unwrap();
+        assert_eq!(
+            studio_after.identity.as_deref(),
+            Some("orgproj:org-acme:op-studio")
+        );
+        assert_eq!(
+            studio_after.space.as_deref(),
+            Some("space-acme"),
+            "active org project must be enforced into org_space_id"
+        );
+
+        // Now open standalone `columbus` with a local task card and chat draft -> Step 1.5 Repo
+        // Absorption must bind `columbus` into Studio.repos, move its task & chat, and drop the
+        // duplicate standalone rail row!
+        let columbus_proj = add_project(&core, AddProjectParams::at(columbus_dir.clone()))
+            .await
+            .unwrap();
+        let sep_proj = add_project(&core, AddProjectParams::at(kept_sep_dir.clone()))
+            .await
+            .unwrap();
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                for p in projects.iter_mut() {
+                    if p.id == columbus_proj.id {
+                        p.identity = Some("github.com/acme/columbus".into());
+                    } else if p.id == sep_proj.id {
+                        p.identity = Some("github.com/acme/columbus".into());
+                        p.kept_separate = vec!["orgproj:org-acme:op-studio".into()];
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let columbus_folder = columbus_proj.path.to_string_lossy().into_owned();
+        let (task_id, _) = crate::server::board::add_card(
+            &core,
+            &columbus_folder,
+            &crate::server::board::By::Person,
+            crate::server::board::Adding {
+                title: "Columbus migration task".into(),
+                ..crate::server::board::Adding::default()
+            },
+            None,
+        )
+        .unwrap();
+        let draft = serde_json::json!({
+            "id": "agent-columbus-1",
+            "provider": "claude",
+            "project": columbus_proj.id,
+            "cwd": columbus_folder,
+            "title": "Columbus Agent",
+            "permissionMode": "bypass",
+            "createdAt": 1,
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        core.workspaces().put_agent_draft(draft).unwrap();
+
+        reconcile_cached_local(&core, Some("org-acme"))
+            .await
+            .unwrap();
+
+        // Duplicate standalone columbus row is gone; kept_separate row remains untouched!
+        assert!(
+            core.workspaces().project_info(&columbus_proj.id).is_none(),
+            "absorbed standalone columbus project must be removed from rail"
+        );
+        assert!(
+            core.workspaces().project_info(&sep_proj.id).is_some(),
+            "kept_separate project must NOT be absorbed"
+        );
+        let studio_absorbed = core.workspaces().project_info(&studio_proj.id).unwrap();
+        assert!(
+            studio_absorbed
+                .repos
+                .iter()
+                .any(|r| r.path.as_deref() == Some(columbus_proj.path.as_path())),
+            "columbus path must be attached into Studio.repos"
+        );
+        // Task moved onto Studio's board; chat draft repointed to Studio's project ID.
+        let studio_folder = studio_absorbed.path.to_string_lossy().into_owned();
+        let has_moved_card = {
+            use crate::server::board_state::BoardParts;
+            let mut state = core.boards().state.locked();
+            state
+                .made(&studio_folder)
+                .cards
+                .iter()
+                .any(|c| c.title() == "Columbus migration task")
+        };
+        assert!(
+            has_moved_card,
+            "task #{task_id} must move into Studio board"
+        );
+        let agents = core.workspaces().agents();
+        let moved_agent = agents
+            .iter()
+            .find(|a| a.id == "agent-columbus-1")
+            .expect("chat draft preserved");
+        assert_eq!(moved_agent.project, studio_proj.id);
+
+        // keep_local refuses while Active, then on Archived restores 1-repo git identity
+        // (not ws:<uuid>) and exits the Org Space cleanly.
+        assert!(
+            crate::server::org_catalog::keep_local(&core, &studio_proj.id)
+                .await
+                .is_err(),
+            "keep_local must refuse an active org project"
+        );
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == studio_proj.id) {
+                    p.repos
+                        .retain(|r| r.org_repo_id.as_deref() == Some("r-web"));
+                    if let Some(link) = p.org_project.as_mut() {
+                        link.org_sync_state = OrgSyncState::Archived;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let detached = crate::server::org_catalog::keep_local(&core, &studio_proj.id)
+            .await
+            .expect("keep_local");
+        assert!(detached.org_project.is_none());
+        assert_eq!(
+            detached.identity.as_deref(),
+            Some("github.com/acme/studio-web"),
+            "1-repo keep_local must restore git identity instead of ws:<uuid>"
+        );
+        assert_ne!(
+            detached.space.as_deref(),
+            Some("space-acme"),
+            "keep_local must exit the Org Space"
+        );
+        assert!(detached
+            .kept_separate
+            .contains(&"orgproj:org-acme:op-studio".to_owned()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn atomic_revocation_purge_wipes_all_org_artifacts_and_preserves_local_files() {
+        use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+        use crate::server::ServerCore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let repo_dir = dir.path().join("revoked-repo");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        // Create a real local git repo with user file + sikemux credential helper config.
+        let readme = repo_dir.join("README.md");
+        std::fs::write(&readme, "# Local Work\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "config",
+                "credential.https://github.com/acme/revoked.git.helper",
+                "!sikemux git-credential --org org-acme --project op-revoked",
+            ],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/revoked.git",
+            ],
+        ] {
+            let status = sikemux_process::user_environment::command("git")
+                .args(&args)
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        let proj = add_project(&core, AddProjectParams::at(repo_dir.clone()))
+            .await
+            .unwrap();
+        let proj_key = crate::server::shares::org_project_key("org-acme", "op-revoked");
+
+        // (1) Seed org memory in RAM + SQLite.
+        let mem_key =
+            crate::server::memory::seed_org_store_for_test(&core, "org-acme", "op-revoked");
+        assert_eq!(
+            crate::server::memory::has_org_store_for_test(&core, &mem_key),
+            (true, true)
+        );
+        // (2) Seed peer cached board for the revoked org project.
+        core.peer().keep_board_for_test(
+            None,
+            "org-acme".into(),
+            sikemux_view::teammates::Teammate {
+                member: "member-alex".into(),
+                name: "Alex".into(),
+                picture: None,
+                you: false,
+            },
+            proj_key.clone(),
+            1234,
+            sikemux_accounts::peer::SharedBoard::default(),
+        );
+        // (3) Seed cached org catalog entry.
+        core.org_catalog_sync().store_cached(
+            "org-acme".into(),
+            catalog_response(
+                1,
+                vec![catalog_project(
+                    "op-revoked",
+                    "revoked",
+                    "Revoked",
+                    OrgProjectStatus::Active,
+                    ProjectRole::Contributor,
+                    ProjectAccessSource::Direct,
+                    vec![],
+                )],
+            ),
+            None,
+            1_000,
+        );
+        // (4) Seed a project trigger.
+        let trig_folder = proj.path.to_string_lossy().into_owned();
+        crate::server::triggers::add_own(
+            &core,
+            crate::server::triggers::AddTriggerParams {
+                wakes: crate::server::triggers::TriggerWakes::Project {
+                    project: trig_folder.clone(),
+                },
+                when: crate::server::triggers::TriggerOn::Every { seconds: 300 },
+                title: Some("Revoked check".into()),
+                prompt: "check".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!crate::server::triggers::for_playbook(&core, &trig_folder).is_empty());
+
+        // Execute Atomic Revocation Purge.
+        purge_revoked_org_project(
+            &core,
+            &RevokedOrgProject {
+                org_id: "org-acme".into(),
+                org_project_id: "op-revoked".into(),
+                project_folder: proj.path.to_string_lossy().into_owned(),
+                repo_paths: vec![proj.path.clone()],
+                whole_org_revoked: true,
+            },
+        )
+        .await;
+
+        // Verify all org artifacts are wiped:
+        assert_eq!(
+            crate::server::memory::has_org_store_for_test(&core, &mem_key),
+            (false, false),
+            "org memory RAM + SQLite must be wiped"
+        );
+        assert!(
+            !core.peer().has_board_for_test("org-acme", &proj_key),
+            "cached teammate org board must be wiped"
+        );
+        assert!(
+            crate::server::triggers::for_playbook(&core, &trig_folder).is_empty(),
+            "org project triggers must be purged"
+        );
+        assert!(
+            !core
+                .org_catalog_sync()
+                .cached_projects("org-acme")
+                .iter()
+                .any(|p| p.id == "op-revoked"),
+            "revoked project must be evicted from cached catalog"
+        );
+        let cred_check = sikemux_process::user_environment::command("git")
+            .args([
+                "config",
+                "--local",
+                "--get",
+                "credential.https://github.com/acme/revoked.git.helper",
+            ])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        assert!(
+            !cred_check.status.success(),
+            "sikemux git credential helper config must be unset on revocation"
+        );
+
+        // Verify local user disk files and git remotes are 100% untouched!
+        assert_eq!(std::fs::read_to_string(&readme).unwrap(), "# Local Work\n");
+        let remote_check = sikemux_process::user_environment::command("git")
+            .args(["remote", "get-url", "origin"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&remote_check.stdout).trim(),
+            "https://github.com/acme/revoked.git"
+        );
     }
 }

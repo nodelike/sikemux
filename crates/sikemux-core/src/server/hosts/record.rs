@@ -28,13 +28,18 @@ use super::outbox::Post;
 use super::{ask, name_of, Failed, ASK_WAIT};
 
 /// The calls from the app that change a project's record.
-pub(crate) const APP_WRITES: [&str; 6] = [
+pub(crate) const APP_WRITES: [&str; 11] = [
     "boardUpdate",
     "boardSettings",
     "overruleDecision",
     "undoOverrule",
-    "shareProject",
-    "unshareProject",
+    "org_catalog.clone_repo",
+    "org_catalog.link_repo",
+    "org_catalog.connect_project",
+    "org_catalog.keep_local",
+    "org_catalog.sync",
+    "org_catalog.break_glass",
+    "org_catalog.update_rbac_settings",
 ];
 
 /// The tools an agent changes a project's record with.

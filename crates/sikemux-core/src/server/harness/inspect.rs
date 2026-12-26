@@ -65,7 +65,7 @@ pub(super) async fn inspect(core: &Arc<Core>, request: HarnessRequest) -> Result
                 .collect();
             object.insert("repos".into(), repos.into());
         }
-        if let Some(shared) = super::super::shares::effective_shared_org(core, &project) {
+        if let Some(shared) = super::super::shares::project_shared_org(core, &project) {
             let mut org = json!({ "id": shared.org, "name": shared.name });
             if super::super::shares::paused(core, &project) {
                 if let Some(fields) = org.as_object_mut() {

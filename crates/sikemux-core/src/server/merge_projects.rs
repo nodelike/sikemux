@@ -26,7 +26,7 @@ use crate::server::parts::{PartCore, Parts};
 use crate::server::project_move::ProjectAt;
 use crate::server::rename_project::{agent_is_busy, moving_alone};
 use crate::server::workspace_state::WorkspaceParts;
-use crate::server::{board, chat, chief, memory, shares, Core, CoreError, CoreResult};
+use crate::server::{board, chat, chief, memory, Core, CoreError, CoreResult};
 
 use journal::{Journal, Phase};
 use marks::Marks;
@@ -341,7 +341,7 @@ fn forget(core: &Core, journal: &Journal) {
 }
 
 fn refresh(core: &Core) {
-    shares::identities_changed(core);
+    super::org_catalog::sync::wake_local_reconcile(core);
     core.hosts().copies.wake.now();
     for topic in [
         Topic::Boards,

@@ -232,6 +232,7 @@ async fn list_enforces_space_isolation_and_exact_rbac_capabilities() {
                     via_break_glass: false,
                     vault_epoch: Some(1),
                     last_synced_at: Some(epoch_ms()),
+                    paused: false,
                 });
             } else if p.id == "proj-b" {
                 p.org_project = Some(OrgProjectLink {
@@ -249,6 +250,7 @@ async fn list_enforces_space_isolation_and_exact_rbac_capabilities() {
                     via_break_glass: false,
                     vault_epoch: Some(1),
                     last_synced_at: Some(epoch_ms()),
+                    paused: false,
                 });
             }
         }
@@ -376,6 +378,7 @@ async fn plan_enforces_rbac_ceilings_canonical_ordering_and_active_org_merge_blo
                 via_break_glass: false,
                 vault_epoch: Some(1),
                 last_synced_at: Some(epoch_ms()),
+                paused: false,
             });
         }
         Ok(())
@@ -1166,13 +1169,46 @@ async fn list_and_plan_include_inherited_and_legacy_shared_space_projects_withou
     )
     .await
     .expect("add user-service");
-    crate::server::board::person_share(
+    let user_svc_id = user_svc_proj.id.clone();
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            if let Some(p) = projects.iter_mut().find(|p| p.id == user_svc_id) {
+                p.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
+                    org_id: "org_swishx".into(),
+                    org_project_id: "op-user-svc".into(),
+                    slug: "user-service".into(),
+                    role: sikemux_view::org_catalog::ProjectRole::Lead,
+                    can_write: true,
+                    can_manage: true,
+                    can_approve_production: false,
+                    git_permission: sikemux_calls::org_catalog::GitPermission::Write,
+                    org_sync_state: sikemux_view::org_catalog::OrgSyncState::Active,
+                    execution_policy: None,
+                    access_source: Some(sikemux_calls::org_catalog::ProjectAccessSource::Direct),
+                    via_break_glass: false,
+                    vault_epoch: Some(1),
+                    last_synced_at: Some(1),
+                    paused: false,
+                });
+            }
+            Ok(())
+        })
+        .expect("link user-service to org");
+    seed_org_catalog(
         &core,
-        user_svc_proj.path.to_string_lossy().into_owned(),
-        Some("org_swishx".into()),
-    )
-    .await
-    .expect("legacy share user-service");
+        "org_swishx",
+        OrgRole::Admin,
+        true,
+        vec![sample_org_project(
+            "org_swishx",
+            "op-user-svc",
+            "user-service",
+            ProjectRole::Lead,
+            true,
+            true,
+            OrgProjectStatus::Active,
+        )],
+    );
 
     workspace::add_project(
         &core,
@@ -1270,7 +1306,7 @@ async fn list_and_plan_include_inherited_and_legacy_shared_space_projects_withou
                 "summary": "Rename inherited and legacy-shared projects",
                 "operations": [
                     { "op": "rename", "scope": "local", "projectId": "proj-terraform", "name": "Terraform Infra" },
-                    { "op": "rename", "scope": "local", "projectId": "proj-user-svc", "name": "User Service" }
+                    { "op": "rename", "scope": "org", "projectId": "proj-user-svc", "name": "User Service" }
                 ]
             }),
         ),

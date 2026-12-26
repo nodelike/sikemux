@@ -381,74 +381,20 @@ pub async fn person_share(
     .map_err(|error| error.to_string())
 }
 
-/// Which child repositories of a polyrepo folder are opted into sharing; none means all.
-pub fn shared_children(core: &Core, project: &str) -> Option<Vec<String>> {
-    let state = core.boards().state.locked();
-    state.of(project)?.shared_children.clone()
-}
-
-/// Saves which child repositories of a polyrepo folder are opted into sharing.
-pub async fn set_shared_children(
-    core: &Arc<Core>,
-    project: String,
-    children: Option<Vec<String>>,
-) -> Result<(), String> {
+/// Clears any legacy share fields (`settings.shared_with`, `shared_children`, `share_paused`)
+/// left on disk when connecting or unlinking an org project.
+pub async fn clear_legacy_share(core: &Arc<Core>, project: String) -> Result<(), String> {
     let core = core.clone();
     blocking(move || {
         let project = project_at(&core, &project)?;
         let mut state = core.boards().state.locked();
-        let board = state.made(&project);
-        if board.shared_children != children {
-            board.shared_children = children;
-            core.boards().save(&mut state, &project);
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|error| error.to_string())
-}
-
-/// Whether the person explicitly paused sharing for this project.
-pub fn share_paused(core: &Core, project: &str) -> bool {
-    let state = core.boards().state.locked();
-    state.of(project).is_some_and(|board| board.share_paused)
-}
-
-/// Pauses or resumes sharing for this project without changing its org or child selection.
-pub async fn set_share_paused(
-    core: &Arc<Core>,
-    project: String,
-    paused: bool,
-) -> Result<(), String> {
-    let core = core.clone();
-    blocking(move || {
-        let project = project_at(&core, &project)?;
-        let mut state = core.boards().state.locked();
-        let board = state.made(&project);
-        if board.share_paused != paused {
-            board.share_paused = paused;
-            core.boards().save(&mut state, &project);
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|error| error.to_string())
-}
-
-/// The board's share takes `now`, what the account lists, unless it changed from `was` meanwhile.
-pub async fn share_follows_account(
-    core: &Arc<Core>,
-    project: String,
-    was: Option<String>,
-    now: Option<String>,
-) -> Result<(), String> {
-    let core = core.clone();
-    blocking(move || {
-        let project = project_at(&core, &project)?;
-        let mut state = core.boards().state.locked();
-        let board = state.made(&project);
-        if board.settings.shared_with == was {
-            board.settings.shared_with = now;
+        let Some(board) = state.of_mut(&project) else {
+            return Ok(());
+        };
+        let changed = board.settings.shared_with.take().is_some()
+            || board.shared_children.take().is_some()
+            || std::mem::replace(&mut board.share_paused, false);
+        if changed {
             core.boards().save(&mut state, &project);
         }
         Ok(())

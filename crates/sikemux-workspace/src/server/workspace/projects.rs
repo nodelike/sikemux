@@ -661,7 +661,10 @@ impl Workspaces {
                 .map(|(_, found)| {
                     found
                         .as_deref()
-                        .filter(|id| !sikemux_view::workspace::is_workspace_identity(id))
+                        .filter(|id| {
+                            !sikemux_view::workspace::is_workspace_identity(id)
+                                && !sikemux_view::workspace::is_org_project_identity(id)
+                        })
                         .map(str::to_owned)
                 })
         };
@@ -1373,7 +1376,10 @@ pub(super) fn reconcile_worktree_projects(saved: &mut Saved) -> bool {
     let canonical_path =
         |path: &Path| sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
     fn non_ws_identity(identity: Option<&str>) -> Option<&str> {
-        identity.filter(|id| !sikemux_view::workspace::is_workspace_identity(id))
+        identity.filter(|id| {
+            !sikemux_view::workspace::is_workspace_identity(id)
+                && !sikemux_view::workspace::is_org_project_identity(id)
+        })
     }
 
     let resolved: Vec<Option<PathBuf>> = saved

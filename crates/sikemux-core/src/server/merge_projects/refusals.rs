@@ -108,10 +108,7 @@ fn same_org(core: &Core, target: &ProjectInfo, sources: &[ProjectInfo]) -> Resul
     let org_of = |project: &ProjectInfo| {
         (project.org_project.as_ref())
             .map(|link| link.org_id.clone())
-            .or_else(|| {
-                shares::effective_shared_org(core, &project.path.to_string_lossy())
-                    .map(|shared| shared.org)
-            })
+            .or_else(|| shares::boundary_org_id(core, &project.path.to_string_lossy()))
     };
     let called = |org: &str| shares::org_name(core, org).unwrap_or_else(|| "its org".to_owned());
     if let Some(link) = &target.org_project {
