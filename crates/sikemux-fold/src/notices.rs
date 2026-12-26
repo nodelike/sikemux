@@ -89,11 +89,15 @@ impl Fold {
             last_tool: None,
             can_stop: update.get("canStop").and_then(Value::as_bool) == Some(true),
         };
+        let after_text = self
+            .transcript(within)
+            .and_then(|transcript| transcript.rows.last())
+            .is_some_and(super::stream::row_has_visible_text);
         let Some((row, part)) = self.append_part(
             index,
             within,
             |id| ChatPart::Subagent { id, subagent: card },
-            false,
+            after_text,
         ) else {
             return false;
         };

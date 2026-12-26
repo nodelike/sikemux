@@ -118,6 +118,21 @@ pub enum ChatActivity {
     Connecting,
 }
 
+/// The trailing work of a turn still running, after any text the turn already showed:
+/// clients draw its live header at `from`, never hoisting it above earlier text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveWork {
+    pub from: String,
+    pub last: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub began: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peek: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub calls: u64,
+}
+
 fn one_u32() -> u32 {
     1
 }
@@ -279,6 +294,8 @@ pub struct ChatHead {
     pub active_tool: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<ChatActivity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_work: Option<LiveWork>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<crate::turn::TurnState>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
