@@ -631,14 +631,35 @@ pub fn change_card(
         );
     }
     let mut state = core.boards().state.locked();
-    let (changed, pause_triggers) =
+    let (changed, effects) =
         change_in_with_side_effects(core, &mut state, project, by, id, changes)?;
     core.boards().save(&mut state, project);
     drop(state);
-    if pause_triggers {
+    if effects.pause_triggers {
         let _ = (core.board_above().work_pause_triggers)(core, project, id);
     }
+    if let Some((kind, is_agent, agent_id, to_group)) = effects.baton_hop {
+        (core.board_above().baton_hop)(
+            core,
+            id,
+            kind,
+            is_agent,
+            agent_id.as_deref(),
+            to_group.as_deref(),
+        );
+    }
     Ok(changed)
+}
+
+#[derive(Default)]
+struct ChangeSideEffects {
+    pause_triggers: bool,
+    baton_hop: Option<(
+        sikemux_view::work::BatonHopKind,
+        bool,
+        Option<String>,
+        Option<String>,
+    )>,
 }
 
 /// Changes a card on the boards held locked: the one way a card's status moves. Says who
@@ -735,7 +756,7 @@ fn change_in_with_side_effects(
     by: &By,
     id: u64,
     changes: Changes,
-) -> Result<((Value, Vec<Notice>), bool), String> {
+) -> Result<((Value, Vec<Notice>), ChangeSideEffects), String> {
     let board_key = state.key(project);
     let board = state
         .of_mut(project)
@@ -845,7 +866,19 @@ fn change_in_with_side_effects(
         card.external_blocker = external_blocker;
     }
     let now = epoch_ms();
-    if let Some(hop) = changes.baton_hop {
+    let by_agent_id = match by {
+        By::Agent(agent) => Some(agent.clone()),
+        _ => None,
+    };
+    let mut emitted_baton_hop = None;
+    if let Some(mut hop) = changes.baton_hop {
+        let kind = hop.kind.unwrap_or(if matches!(by, By::Person) {
+            sikemux_view::work::BatonHopKind::TookOver
+        } else {
+            sikemux_view::work::BatonHopKind::HandedOff
+        });
+        hop.kind = Some(kind);
+        emitted_baton_hop = Some((kind, hop.agent, by_agent_id.clone(), hop.to_group.clone()));
         card.baton_history.push(hop);
     } else if previous_group != card.group {
         let (actor, agent) = match by {
@@ -853,6 +886,12 @@ fn change_in_with_side_effects(
             By::Auto(who) => ((*who).to_owned(), true),
             By::Agent(agent) => (name_of(core, agent), true),
         };
+        let kind = if matches!(by, By::Person) {
+            sikemux_view::work::BatonHopKind::TookOver
+        } else {
+            sikemux_view::work::BatonHopKind::HandedOff
+        };
+        emitted_baton_hop = Some((kind, agent, by_agent_id.clone(), card.group.clone()));
         // The groups say the move; a summary would only repeat them.
         card.baton_history.push(sikemux_view::work::BatonHop {
             actor,
@@ -860,6 +899,7 @@ fn change_in_with_side_effects(
             through: None,
             at: now,
             summary: String::new(),
+            kind: Some(kind),
             from_group: previous_group,
             to_group: card.group.clone(),
         });
@@ -1017,7 +1057,13 @@ fn change_in_with_side_effects(
     if before.status != CardStatus::Done && after.status == CardStatus::Done {
         (core.board_above().card_done)(core, project, id, after.result.as_deref());
     }
-    Ok(((view, notices), pause_triggers))
+    Ok((
+        (view, notices),
+        ChangeSideEffects {
+            pause_triggers,
+            baton_hop: emitted_baton_hop,
+        },
+    ))
 }
 
 /// Metadata a trigger dispatcher reads about a work card before firing a standing run.

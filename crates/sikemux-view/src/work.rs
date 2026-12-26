@@ -404,6 +404,8 @@ pub struct BatonHop {
     pub at: u64,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<BatonHopKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_group: Option<String>,

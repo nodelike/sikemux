@@ -134,4 +134,13 @@ pub struct BoardAbove {
     pub swarm_bind_agent_work: fn(&Core, &str, &str, u64, Option<f64>),
     /// Mirrors a Work's `GoalBudget.max_usd` cap into `swarm_safety`.
     pub swarm_set_work_budget: fn(&Core, &str, u64, Option<f64>),
+    /// A Done Work card was reopened by the person (project, card_id, prev_owner_agent_id, group).
+    pub work_reopened: fn(&Core, &str, u64, Option<&str>, Option<&str>),
+    /// The person performed an inline action on Work `id`, clearing any Work->Chat bounce window.
+    pub work_inline_action: fn(&Core, u64),
+    /// A typed baton hop occurred on Work `id` (kind, is_agent, agent_id, to_group).
+    pub baton_hop: BatonHopCallback,
 }
+
+pub type BatonHopCallback =
+    fn(&Core, u64, sikemux_view::work::BatonHopKind, bool, Option<&str>, Option<&str>);

@@ -35,7 +35,7 @@ impl WorkGraphSink for NoopWorkGraphSink {
 }
 
 enum SinkMsg {
-    Event(WorkGraphEvent),
+    Event(Box<WorkGraphEvent>),
     Flush(mpsc::SyncSender<()>),
 }
 
@@ -82,7 +82,7 @@ impl WorkGraphSink for LocalSqliteWorkGraphSink {
         let Some(tx) = guard.as_ref() else {
             return Ok(());
         };
-        match tx.try_send(SinkMsg::Event(event.sanitized())) {
+        match tx.try_send(SinkMsg::Event(Box::new(event.sanitized()))) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -162,12 +162,12 @@ fn writer_loop(
     while let Ok(first) = rx.recv() {
         let mut flush_waiters: Vec<mpsc::SyncSender<()>> = Vec::new();
         match first {
-            SinkMsg::Event(ev) => batch.push(ev),
+            SinkMsg::Event(ev) => batch.push(*ev),
             SinkMsg::Flush(ack) => flush_waiters.push(ack),
         }
         while batch.len() < MAX_BATCH {
             match rx.try_recv() {
-                Ok(SinkMsg::Event(ev)) => batch.push(ev),
+                Ok(SinkMsg::Event(ev)) => batch.push(*ev),
                 Ok(SinkMsg::Flush(ack)) => flush_waiters.push(ack),
                 Err(_) => break,
             }

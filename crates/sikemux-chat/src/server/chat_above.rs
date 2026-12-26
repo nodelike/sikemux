@@ -240,4 +240,11 @@ pub struct ChatAbove {
     pub evaluate_auto_permission: fn(&Arc<Core>, &str, Value, Value, Respond),
     /// Resets per-turn Auto Mode circuit breaker state when a fresh human prompt arrives.
     pub auto_classifier_human_turn: fn(&Core, &str),
+    /// The person opened/attached to or sent a direct message in `agent_id`'s chat.
+    pub chat_opened_or_messaged: fn(&Core, &str, Option<&str>),
+    /// The person switched an agent's model, account, or harness (`kind`: "model" | "account" | "harness").
+    pub executor_switched: ExecutorSwitched,
 }
+
+pub type ExecutorSwitched =
+    fn(&Core, &str, &str, Option<&str>, Option<&str>, Option<&str>, Option<&str>);

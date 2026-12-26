@@ -156,6 +156,10 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
         shown_preferences: |core| core.shown_preferences(),
         project_org: shares::project_org,
         org_keys_changed: org_routes::sweep,
+        draft_abandoned: |core, key, dwell_ms| {
+            core.work_graph()
+                .record_draft_abandoned(core, key, dwell_ms);
+        },
     }
 }
 
@@ -340,6 +344,35 @@ pub(super) fn chat_above() -> ChatAbove {
         gifs_enabled: shares::gifs_enabled,
         evaluate_auto_permission: auto_classifier::evaluate_driver_permission,
         auto_classifier_human_turn: auto_classifier::reset_turn_breaker,
+        chat_opened_or_messaged: |core, agent_id, harness| {
+            core.work_graph()
+                .note_chat_opened_or_messaged(core, agent_id, harness);
+        },
+        executor_switched: |core,
+                            agent_id,
+                            kind,
+                            from_provider,
+                            to_provider,
+                            from_model,
+                            to_model| {
+            let Some(switch_kind) = (match kind {
+                "model" => Some(super::work_graph::ExecutorSwitchKind::Model),
+                "account" => Some(super::work_graph::ExecutorSwitchKind::Account),
+                "harness" => Some(super::work_graph::ExecutorSwitchKind::Harness),
+                _ => None,
+            }) else {
+                return;
+            };
+            core.work_graph().record_executor_switched(
+                core,
+                agent_id,
+                switch_kind,
+                from_provider,
+                to_provider,
+                from_model,
+                to_model,
+            );
+        },
         new_edits: || Box::<edits::Open>::default(),
         account_with_room,
         refill_at_limit: |core, provider, launch| {
@@ -677,6 +710,35 @@ pub(super) fn repo_above() -> RepoAbove {
         board_ask_snooze_changed: |core, project, task_id, ask_id| {
             board::on_ask_snooze_changed(core, project, task_id, ask_id);
         },
+        check_override: |core, work_id, harness, check_kind| {
+            core.work_graph()
+                .record_check_override(core, work_id, harness, check_kind);
+        },
+        ask_settled: |core,
+                      ask_id,
+                      work_id,
+                      harness,
+                      waited_ms,
+                      withdrawn,
+                      picked_first,
+                      had_choices,
+                      evidence_expanded,
+                      asker_id| {
+            if !withdrawn && !asker_id.is_empty() {
+                core.work_graph().clear_work_view_for_agent(asker_id);
+            }
+            core.work_graph().record_ask_settled(
+                core,
+                ask_id,
+                work_id,
+                harness,
+                waited_ms,
+                withdrawn,
+                picked_first,
+                had_choices,
+                evidence_expanded,
+            );
+        },
     }
 }
 
@@ -799,6 +861,33 @@ pub(super) fn board_above() -> BoardAbove {
         },
         swarm_bind_agent_work: super::swarm_safety::bind_agent_work,
         swarm_set_work_budget: super::swarm_safety::set_work_budget_max_usd,
+        work_reopened: |core, _project, card_id, prev_owner, group| {
+            let harness = prev_owner
+                .map(|agent_id| questions::cli_of(core, agent_id))
+                .unwrap_or_else(|| "unknown".to_owned());
+            core.activity_log().record_work_reopened(&harness);
+            core.work_graph()
+                .record_work_reopened(core, card_id, Some(&harness), group);
+        },
+        work_inline_action: |core, work_id| {
+            core.work_graph().clear_work_view(work_id);
+        },
+        baton_hop: |core, work_id, kind, is_agent, agent_id, to_group| {
+            let actor_kind = if is_agent {
+                super::work_graph::ActorKind::Agent
+            } else {
+                super::work_graph::ActorKind::Human
+            };
+            let harness = agent_id.map(|id| questions::cli_of(core, id));
+            core.work_graph().record_baton_hop(
+                core,
+                work_id,
+                kind,
+                actor_kind,
+                harness.as_deref(),
+                to_group,
+            );
+        },
     }
 }
 

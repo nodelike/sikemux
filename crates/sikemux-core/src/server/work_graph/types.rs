@@ -468,7 +468,7 @@ pub fn stable_hash_short(domain: &str, value: &str) -> String {
     hasher.update(b":");
     hasher.update(value.as_bytes());
     let digest = hasher.finalize();
-    hex::encode(&digest[..8])
+    hex::encode(digest.get(..8).unwrap_or_default())
 }
 
 /// Surface mutated by a local self-improvement recorded in [`EvolutionLedger`].

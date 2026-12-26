@@ -200,7 +200,6 @@ pub(crate) fn card_closed(core: &Core, project: &str, card: u64, title: &str, co
 }
 
 pub(crate) fn card_reopened(core: &Core, project: &str, card: u64) {
-    core.activity_log().record_work_reopened("all");
     let Some(chief) = chief_at(core, project) else {
         return;
     };

@@ -10,8 +10,9 @@ use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::proof::{ProofBadge, ProofState};
 use sikemux_view::task_list::{TaskFact, TaskHolder, TaskOf, TaskSection, TeammateTask};
 use sikemux_view::work::{
-    is_done_today, BatonHop, ExternalBlocker, InternalWait, InternalWaitKind, RunOutcome,
-    WorkQuickAction, WorkRule, WorkState, WorkStreamItem, WorkStreamView, WorkTrustTier,
+    is_done_today, BatonHop, BatonHopKind, ExternalBlocker, InternalWait, InternalWaitKind,
+    RunOutcome, WorkQuickAction, WorkRule, WorkState, WorkStreamItem, WorkStreamView,
+    WorkTrustTier,
 };
 use sikemux_view::workspace::PullChecks;
 
@@ -800,6 +801,7 @@ fn build_card_baton_history(
             through: None,
             at: card.at,
             summary: "Started work".to_owned(),
+            kind: Some(BatonHopKind::Started),
             from_group: None,
             to_group: first_group.or_else(|| card.group.clone()),
         });
@@ -818,6 +820,7 @@ fn build_card_baton_history(
                 through: None,
                 at: hop_at,
                 summary: "Picked up work".to_owned(),
+                kind: Some(BatonHopKind::HandedOff),
                 from_group: None,
                 to_group: card.group.clone(),
             });
@@ -834,6 +837,7 @@ fn build_card_baton_history(
                 through: None,
                 at: claim_at,
                 summary: "Picked up work".to_owned(),
+                kind: Some(BatonHopKind::HandedOff),
                 from_group: None,
                 to_group: card.group.clone(),
             });
@@ -854,6 +858,7 @@ fn build_card_baton_history(
                 through: None,
                 at: baton.at,
                 summary: one_line(&baton.summary),
+                kind: Some(BatonHopKind::HandedOff),
                 from_group: baton.from_group.clone(),
                 to_group: baton.to_group.clone(),
             });
@@ -868,6 +873,7 @@ fn build_card_baton_history(
                 through: None,
                 at: forwarded.at,
                 summary: "Forwarded for review".to_owned(),
+                kind: Some(BatonHopKind::HandedOff),
                 from_group: card.group.clone(),
                 to_group: None,
             });
@@ -878,6 +884,7 @@ fn build_card_baton_history(
                 through: None,
                 at: call.raised_at.max(card.updated_at),
                 summary: format_snoozed_until(until, now_ms),
+                kind: Some(BatonHopKind::Escalated),
                 from_group: card.group.clone(),
                 to_group: None,
             });
@@ -903,6 +910,7 @@ fn build_card_baton_history(
             through: None,
             at: updated_at,
             summary,
+            kind: Some(BatonHopKind::Approved),
             from_group: card.group.clone(),
             to_group: card.group.clone(),
         });
@@ -989,6 +997,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         through: None,
         at: call.raised_at,
         summary: "Raised for decision".to_owned(),
+        kind: Some(BatonHopKind::Started),
         from_group: None,
         to_group: None,
     }];
@@ -1001,6 +1010,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
                 through: None,
                 at: forwarded.at,
                 summary: "Forwarded for review".to_owned(),
+                kind: Some(BatonHopKind::HandedOff),
                 from_group: None,
                 to_group: None,
             });
@@ -1019,6 +1029,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
                     through: None,
                     at: call.raised_at,
                     summary: "Returned for your review".to_owned(),
+                    kind: Some(BatonHopKind::ReturnedForRework),
                     from_group: None,
                     to_group: None,
                 });
@@ -1445,6 +1456,7 @@ fn build_teammate_baton_history(
             through: None,
             at: row.since,
             summary: clipped(&parts.join(" · "), 180),
+            kind: Some(BatonHopKind::HandedOff),
             from_group: None,
             to_group,
         });
@@ -1471,6 +1483,7 @@ fn build_teammate_baton_history(
             through,
             at: row.since,
             summary,
+            kind: Some(BatonHopKind::Approved),
             from_group: None,
             to_group,
         });
@@ -1486,6 +1499,7 @@ fn build_teammate_baton_history(
             through: None,
             at: row.since,
             summary: clipped(&parts.join(" · "), 180),
+            kind: Some(BatonHopKind::Escalated),
             from_group: None,
             to_group,
         });
@@ -1505,6 +1519,7 @@ fn build_teammate_baton_history(
             through: None,
             at: row.since,
             summary: clipped(&parts.join(" · "), 180),
+            kind: Some(BatonHopKind::Started),
             from_group: None,
             to_group,
         });
@@ -1522,6 +1537,7 @@ fn build_teammate_baton_history(
             through: None,
             at: row.since,
             summary: clipped(&parts.join(" · "), 180),
+            kind: Some(BatonHopKind::Escalated),
             from_group: None,
             to_group,
         });
@@ -1538,6 +1554,7 @@ fn build_teammate_baton_history(
             through: None,
             at: row.since,
             summary: clipped(&parts.join(" · "), 180),
+            kind: Some(BatonHopKind::Started),
             from_group: None,
             to_group,
         });
@@ -1561,6 +1578,7 @@ fn build_teammate_baton_history(
                 through: None,
                 at: row.since,
                 summary: clipped(summary, 180),
+                kind: Some(BatonHopKind::Started),
                 from_group: None,
                 to_group: to_group.clone(),
             });
@@ -1570,6 +1588,7 @@ fn build_teammate_baton_history(
                 through,
                 at: task.heard.max(row.since),
                 summary: clipped(&progress_parts.join(" · "), 180),
+                kind: Some(BatonHopKind::HandedOff),
                 from_group: None,
                 to_group,
             });
@@ -1580,6 +1599,7 @@ fn build_teammate_baton_history(
                 through: None,
                 at: row.since,
                 summary: clipped(summary, 180),
+                kind: Some(BatonHopKind::Started),
                 from_group: None,
                 to_group,
             });
@@ -1591,6 +1611,7 @@ fn build_teammate_baton_history(
             through,
             at: row.since,
             summary: clipped(&progress_parts.join(" · "), 180),
+            kind: Some(BatonHopKind::HandedOff),
             from_group: None,
             to_group,
         });
@@ -1601,6 +1622,7 @@ fn build_teammate_baton_history(
             through: None,
             at: row.since,
             summary: "In progress".to_owned(),
+            kind: Some(BatonHopKind::Started),
             from_group: None,
             to_group,
         });

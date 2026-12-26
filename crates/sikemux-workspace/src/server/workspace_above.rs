@@ -72,4 +72,6 @@ pub struct WorkspaceAbove {
     pub project_org: fn(&Core, &Path) -> Option<String>,
     /// The orgs' keys this computer holds changed.
     pub org_keys_changed: fn(&Arc<Core>),
+    /// A non-empty draft was cleared without sending or evicted after `dwell_ms`.
+    pub draft_abandoned: fn(&Core, &str, u64),
 }

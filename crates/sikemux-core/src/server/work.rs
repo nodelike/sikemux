@@ -288,6 +288,29 @@ pub(crate) fn detail_sync(
     let request = (card.as_ref()).map(|card| card.details.trim().to_owned());
     item.details = request.filter(|words| !words.is_empty()).or(item.details);
     let board_owner = card.and_then(|card| card.owner);
+    let mut related_agents: Vec<String> = Vec::new();
+    if let Some(id) = board_owner.as_ref() {
+        related_agents.push(id.clone());
+    }
+    if let Some(id) = pending_ask
+        .as_ref()
+        .map(|call| call.asker.agent_id.clone())
+        .filter(|id| !id.is_empty())
+    {
+        related_agents.push(id);
+    }
+    if let Some(id) = item
+        .standing
+        .as_ref()
+        .and_then(|standing| standing.standing_seat.clone())
+    {
+        related_agents.push(id);
+    }
+    for run in &runs {
+        if let Some(id) = run.agent_id.as_ref() {
+            related_agents.push(id.clone());
+        }
+    }
     let steer_agent_id = pending_ask
         .as_ref()
         .map(|call| call.asker.agent_id.clone())
@@ -300,6 +323,11 @@ pub(crate) fn detail_sync(
         .or_else(|| runs.first().and_then(|run| run.agent_id.clone()))
         .or(board_owner)
         .or_else(|| project_info.and_then(|project| project.chief.clone()));
+    if let Some(id) = steer_agent_id.as_ref() {
+        related_agents.push(id.clone());
+    }
+    core.work_graph()
+        .note_work_viewed(params.work_id, related_agents);
 
     let triggers = item.triggers.clone();
     let playbook = item.rules.clone();

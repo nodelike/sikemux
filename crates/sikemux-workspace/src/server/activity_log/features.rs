@@ -123,6 +123,18 @@ impl ActivityLog {
         }
     }
 
+    /// Records a check/guard override (`check.override`) attributed to a specific harness.
+    pub fn record_check_override(self: &Arc<Self>, harness: &str) {
+        self.record_calibration(
+            harness,
+            super::CalibrationDelta {
+                guard_false_blocks: 1,
+                ..super::CalibrationDelta::default()
+            },
+        );
+        self.used_count("check.override".to_owned(), "core", 1);
+    }
+
     /// One use of something the core does by itself, such as a `why` an agent asked, or a
     /// sentence it dropped.
     pub fn core_used(self: &Arc<Self>, feature: &str) {
