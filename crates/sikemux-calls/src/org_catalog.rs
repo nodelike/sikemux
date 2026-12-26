@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use sikemux_view::device::OrgRole;
 pub use sikemux_view::org_catalog::{
-    BitbucketLocalMode, GitPermission, GitProvider, OrgProjectStatus, OrgSyncState,
-    ProjectAccessSource, ProjectCreationPolicy, ProjectDefaultAccess, ProjectExecutionPolicy,
-    ProjectRole,
+    BitbucketLocalMode, GitPermission, GitProvider, OrgAffinity, OrgProjectStatus, OrgSyncState,
+    OrgVcsBoundary, ProjectAccessSource, ProjectCreationPolicy, ProjectDefaultAccess,
+    ProjectExecutionPolicy, ProjectRole,
 };
 use sikemux_view::workspace::ProjectInfo;
 
@@ -56,6 +56,8 @@ pub struct OrgCatalogRepo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_hash: Option<String>,
     #[serde(default)]
+    pub is_primary: bool,
+    #[serde(default)]
     pub created_at: String,
 }
 
@@ -73,6 +75,8 @@ pub struct OrgCatalogProject {
     pub default_project_role: ProjectRole,
     pub execution_policy: ProjectExecutionPolicy,
     pub production_approval_quorum: u32,
+    #[serde(default)]
+    pub discoverable: bool,
     pub status: OrgProjectStatus,
     pub created_by: String,
     pub created_at: String,
@@ -119,6 +123,8 @@ pub struct OrgCatalogResponse {
     pub bitbucket_local_mode: BitbucketLocalMode,
     #[serde(default)]
     pub projects: Vec<OrgCatalogProject>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub org_vcs_boundaries: Vec<OrgVcsBoundary>,
 }
 
 impl OrgCatalogResponse {
@@ -400,4 +406,59 @@ pub struct OrgCatalogConnectProjectResult {
 #[serde(rename_all = "camelCase")]
 pub struct OrgCatalogKeepLocalParams {
     pub project_id: String,
+}
+
+/// Params for `org_catalog.scan_and_link`: explicitly scans a user-chosen root folder for git
+/// checkouts matching cached org catalog repos and binds them locally without re-cloning.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogScanAndLinkParams {
+    pub root_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u8>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// One local checkout matched to an org catalog repo during `org_catalog.scan_and_link`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedLinkedRepo {
+    pub project_id: String,
+    pub project_name: String,
+    pub org_id: String,
+    pub org_project_id: String,
+    pub org_repo_id: String,
+    pub repo_alias: String,
+    pub path: PathBuf,
+    pub remote_identity: String,
+    #[serde(default)]
+    pub already_linked: bool,
+}
+
+/// An uncataloged local checkout matching an org's advertised VCS boundaries discovered during
+/// `org_catalog.scan_and_link`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedUncatalogedRepo {
+    pub path: PathBuf,
+    pub name: String,
+    pub remote_url: String,
+    pub remote_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_affinity: Option<OrgAffinity>,
+}
+
+/// Answer for `org_catalog.scan_and_link`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogScanAndLinkResult {
+    pub root_dir: PathBuf,
+    pub scanned_repos: usize,
+    #[serde(default)]
+    pub linked: Vec<ScannedLinkedRepo>,
+    #[serde(default)]
+    pub uncataloged: Vec<ScannedUncatalogedRepo>,
 }

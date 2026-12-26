@@ -70,6 +70,7 @@ fn seed_org_catalog(
         can_create_projects,
         revocation_epoch: 1,
         bitbucket_local_mode: BitbucketLocalMode::Proxy,
+        org_vcs_boundaries: Vec::new(),
         projects,
     };
     core.org_catalog_sync().store_cached(
@@ -99,6 +100,7 @@ fn sample_org_project(
         default_project_role: ProjectRole::Contributor,
         execution_policy: ProjectExecutionPolicy::Any,
         production_approval_quorum: 1,
+        discoverable: false,
         status,
         created_by: "user_1".to_owned(),
         created_at: "2026-12-01T00:00:00Z".to_owned(),
@@ -235,6 +237,7 @@ async fn list_enforces_space_isolation_and_exact_rbac_capabilities() {
                     vault_epoch: Some(1),
                     last_synced_at: Some(epoch_ms()),
                     paused: false,
+                    discoverable: false,
                 });
             } else if p.id == "proj-b" {
                 p.org_project = Some(OrgProjectLink {
@@ -255,6 +258,7 @@ async fn list_enforces_space_isolation_and_exact_rbac_capabilities() {
                     vault_epoch: Some(1),
                     last_synced_at: Some(epoch_ms()),
                     paused: false,
+                    discoverable: false,
                 });
             }
         }
@@ -385,6 +389,7 @@ async fn plan_enforces_rbac_ceilings_canonical_ordering_and_active_org_merge_blo
                 vault_epoch: Some(1),
                 last_synced_at: Some(epoch_ms()),
                 paused: false,
+                discoverable: false,
             });
         }
         Ok(())
@@ -1197,6 +1202,7 @@ async fn list_and_plan_include_inherited_and_legacy_shared_space_projects_withou
                     vault_epoch: Some(1),
                     last_synced_at: Some(1),
                     paused: false,
+                    discoverable: false,
                 });
             }
             Ok(())
@@ -1884,6 +1890,7 @@ async fn rename_and_org_connect_preserve_memory_counts_and_self_heal_orphaned_st
         repo_slug: "benplat/marketingiq-web".into(),
         remote_url: "git@ssh.bitbucket.org:benplat/marketingiq-web.git".into(),
         default_branch: Some("main".into()),
+        is_primary: false,
         project_hash: None,
         created_at: "2026-12-26T00:00:00Z".into(),
     });
@@ -2103,6 +2110,7 @@ async fn publish_org_repo_inspection_and_reconcile_populate_org_repo_metadata() 
         remote_url: "git@ssh.bitbucket.org:benplat/academy-mobile.git".into(),
         repo_slug: "benplat/academy-mobile".into(),
         default_branch: Some("main".into()),
+        is_primary: None,
     };
     let serialized = serialize_org_repo_input(&raw_without_alias, &mut used);
     assert_eq!(serialized["alias"], "academy-mobile");
@@ -2146,6 +2154,7 @@ async fn publish_org_repo_inspection_and_reconcile_populate_org_repo_metadata() 
             repo_slug: "benplat/academy-mobile".into(),
             remote_url: "git@ssh.bitbucket.org:benplat/academy-mobile.git".into(),
             default_branch: Some("main".into()),
+            is_primary: false,
             project_hash: None,
             created_at: "2026-12-26T00:00:00Z".into(),
         },
@@ -2156,6 +2165,7 @@ async fn publish_org_repo_inspection_and_reconcile_populate_org_repo_metadata() 
             repo_slug: "benplat/academy-web".into(),
             remote_url: "https://bitbucket.org/benplat/academy-web.git".into(),
             default_branch: Some("main".into()),
+            is_primary: false,
             project_hash: None,
             created_at: "2026-12-26T00:00:00Z".into(),
         },
@@ -2197,6 +2207,7 @@ async fn publish_org_repo_inspection_and_reconcile_populate_org_repo_metadata() 
             repo_slug: "benplat/academy-api".into(),
             remote_url: "git@bitbucket.org:benplat/academy-api.git".into(),
             default_branch: Some("develop".into()),
+            is_primary: false,
             project_hash: None,
             created_at: "2026-12-26T00:00:00Z".into(),
         },
@@ -2326,6 +2337,7 @@ async fn approval_card_resolves_human_repo_and_project_names_instead_of_uuids() 
         remote_url: "https://github.com/swishx/sales-academy-web.git".into(),
         repo_slug: "swishx/sales-academy-web".into(),
         default_branch: Some("main".into()),
+        is_primary: false,
         project_hash: None,
         created_at: "2026-12-26T00:00:00Z".into(),
     });
@@ -2845,4 +2857,286 @@ async fn publish_org_guards_against_org_match_hint_duplicates_and_allows_stale_o
         allowed_other_org["valid"], true,
         "allowed_other_org={allowed_other_org}"
     );
+}
+
+#[tokio::test]
+async fn keep_local_plan_and_apply_detaches_org_project_and_exits_org_space() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core =
+        Core::new(Default::default(), Some(&dir.path().join("data"))).expect("core with data_dir");
+
+    setup_space_chief(&core, "space-work", "Work", Some("org_acme"), "chief-work");
+    let studio_cat = sample_org_project(
+        "org_acme",
+        "op-studio",
+        "Studio",
+        ProjectRole::Lead,
+        true,
+        true,
+        OrgProjectStatus::Active,
+    );
+    seed_org_catalog(&core, "org_acme", OrgRole::Admin, true, vec![studio_cat]);
+
+    let studio_dir = make_git_dir_with_remote(
+        dir.path(),
+        "studio",
+        Some("https://github.com/acme/studio.git"),
+    );
+    let real_studio_dir =
+        sikemux_process::files::real_path(&studio_dir).unwrap_or_else(|_| studio_dir.clone());
+    workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: studio_dir.clone(),
+            name: Some("Studio".into()),
+            id: Some("proj-studio".into()),
+            space: Some("space-work".into()),
+        },
+    )
+    .await
+    .expect("add studio");
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            let p = projects
+                .iter_mut()
+                .find(|p| p.id == "proj-studio")
+                .expect("proj-studio");
+            p.identity = Some("orgproj:org_acme:op-studio".into());
+            p.repos = vec![sikemux_view::workspace::AttachedRepo {
+                id: "repo-studio".into(),
+                name: "studio".into(),
+                path: Some(real_studio_dir.clone()),
+                primary: true,
+                identity: Some("github.com/acme/studio".into()),
+                git: None,
+                code_host: None,
+                org_repo_id: Some("r-studio".into()),
+                remote_url: Some("https://github.com/acme/studio.git".into()),
+                repo_slug: Some("acme/studio".into()),
+                provider: Some(sikemux_view::org_catalog::GitProvider::Github),
+                default_branch: Some("main".into()),
+                suggested_local_path: None,
+                existing_project: None,
+            }];
+            p.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
+                org_id: canonical_org_key("org_acme"),
+                org_project_id: "op-studio".into(),
+                slug: "studio".into(),
+                org_name: Some("Acme".into()),
+                org_logo: None,
+                role: ProjectRole::Lead,
+                access_source: Some(sikemux_view::org_catalog::ProjectAccessSource::Direct),
+                can_write: true,
+                can_manage: true,
+                can_approve_production: true,
+                git_permission: sikemux_view::org_catalog::GitPermission::Write,
+                execution_policy: Some(sikemux_view::org_catalog::ProjectExecutionPolicy::Any),
+                org_sync_state: sikemux_view::org_catalog::OrgSyncState::Active,
+                via_break_glass: false,
+                vault_epoch: Some(1),
+                last_synced_at: Some(1),
+                discoverable: true,
+                paused: false,
+            });
+            Ok(())
+        })
+        .expect("link org project");
+
+    // Active org project cannot be kept local via keep_local.
+    let refused_active = tool_plan(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.plan",
+            json!({
+                "summary": "Try keep_local while still active",
+                "operations": [{ "op": "keep_local", "projectId": "proj-studio" }]
+            }),
+        ),
+    )
+    .await
+    .expect("plan refused while active");
+    assert_eq!(
+        refused_active["valid"], false,
+        "refused_active={refused_active}"
+    );
+    assert_eq!(
+        refused_active["refusals"][0]["code"],
+        "org_project_still_active"
+    );
+
+    // Once revoked/archived, keep_local plans and applies cleanly.
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            let p = projects
+                .iter_mut()
+                .find(|p| p.id == "proj-studio")
+                .expect("proj-studio");
+            p.org_project.as_mut().expect("org_project").org_sync_state =
+                sikemux_view::org_catalog::OrgSyncState::Revoked;
+            Ok(())
+        })
+        .expect("mark revoked");
+
+    let plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.plan",
+            json!({
+                "summary": "Keep Studio local only",
+                "operations": [{ "op": "keep_local", "projectId": "proj-studio" }]
+            }),
+        ),
+    )
+    .await
+    .expect("plan keep_local");
+    assert_eq!(plan["valid"], true, "plan={plan}");
+    let plan_id = plan["planId"].as_str().expect("planId");
+
+    let pending = tool_apply(
+        &core,
+        &make_request("chief-work", "project.apply", json!({ "planId": plan_id })),
+    )
+    .await
+    .expect("apply keep_local pending approval");
+    assert!(
+        pending
+            .as_str()
+            .is_some_and(|s| s.contains("sent for approval")),
+        "expected Tier 2 approval gate, got {pending}"
+    );
+    let approval = core
+        .harness()
+        .questions
+        .open_approvals_for_test()
+        .into_iter()
+        .next()
+        .expect("open approval card for keep_local");
+    let settled = approvals::settle(&core, &approval, Some(0))
+        .await
+        .expect("settle keep_local approval");
+    assert!(settled.contains("proj-studio"), "settled={settled}");
+
+    let after = core
+        .workspaces()
+        .project_info("proj-studio")
+        .expect("proj-studio remains locally");
+    assert!(
+        after.org_project.is_none(),
+        "keep_local must detach org_project"
+    );
+    assert!(
+        after.space.is_none(),
+        "keep_local must exit the Org Space cleanly"
+    );
+    assert_eq!(
+        after.identity.as_deref(),
+        Some("github.com/acme/studio"),
+        "keep_local must restore local git identity instead of ws:<uuid>"
+    );
+    assert!(
+        after.kept_separate.iter().any(|k| k.contains("op-studio")),
+        "keep_local must record opt-out in kept_separate: {:?}",
+        after.kept_separate
+    );
+}
+
+#[tokio::test]
+async fn space_chief_roster_and_spawn_resolve_by_org_slug_and_id_and_surface_org_project() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core =
+        Core::new(Default::default(), Some(&dir.path().join("data"))).expect("core with data_dir");
+
+    setup_space_chief(&core, "space-work", "Work", Some("org_acme"), "chief-work");
+    let studio_dir = make_git_dir_with_remote(
+        dir.path(),
+        "studio-web",
+        Some("https://github.com/acme/studio-web.git"),
+    );
+    workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: studio_dir.clone(),
+            name: Some("Studio".into()),
+            id: Some("proj-studio".into()),
+            space: Some("space-work".into()),
+        },
+    )
+    .await
+    .expect("add studio");
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            let p = projects
+                .iter_mut()
+                .find(|p| p.id == "proj-studio")
+                .expect("proj-studio");
+            p.identity = Some("orgproj:org_acme:op-studio-99".into());
+            p.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
+                org_id: canonical_org_key("org_acme"),
+                org_project_id: "op-studio-99".into(),
+                slug: "studio-platform".into(),
+                org_name: Some("Acme".into()),
+                org_logo: None,
+                role: ProjectRole::Lead,
+                access_source: Some(sikemux_view::org_catalog::ProjectAccessSource::Direct),
+                can_write: true,
+                can_manage: true,
+                can_approve_production: true,
+                git_permission: sikemux_view::org_catalog::GitPermission::Write,
+                execution_policy: Some(sikemux_view::org_catalog::ProjectExecutionPolicy::Any),
+                org_sync_state: sikemux_view::org_catalog::OrgSyncState::Active,
+                via_break_glass: false,
+                vault_epoch: Some(1),
+                last_synced_at: Some(1),
+                discoverable: true,
+                paused: false,
+            });
+            Ok(())
+        })
+        .expect("link org project");
+
+    // 1. Spawn target resolution matches by org_project.slug (case-insensitive) AND org_project.id.
+    let (cwd_by_slug, _) = crate::server::spawn::target_project_cwd(
+        &core,
+        "chief-work",
+        &make_request(
+            "chief-work",
+            "agent.spawn",
+            json!({ "project": "STUDIO-PLATFORM" }),
+        ),
+        dir.path().to_path_buf(),
+    )
+    .expect("resolve by org_project.slug");
+    let (cwd_by_org_id, _) = crate::server::spawn::target_project_cwd(
+        &core,
+        "chief-work",
+        &make_request(
+            "chief-work",
+            "agent.spawn",
+            json!({ "project": "op-studio-99" }),
+        ),
+        dir.path().to_path_buf(),
+    )
+    .expect("resolve by org_project.id");
+    let real_studio_dir =
+        sikemux_process::files::real_path(&studio_dir).unwrap_or_else(|_| studio_dir.clone());
+    assert_eq!(cwd_by_slug, real_studio_dir);
+    assert_eq!(cwd_by_org_id, real_studio_dir);
+
+    // 2. Space @Chief roster summary surfaces `orgId` and per-project `orgProject` status.
+    let listed =
+        crate::server::roster::list(&core, &make_request("chief-work", "agent.list", json!({})))
+            .await
+            .expect("roster list");
+    assert_eq!(listed["space"]["orgId"], "org_acme");
+    let proj_row = listed["space"]["projects"]
+        .as_array()
+        .expect("space projects")
+        .iter()
+        .find(|p| p["id"] == "proj-studio")
+        .expect("proj-studio in space summary");
+    assert_eq!(proj_row["orgProject"]["orgProjectId"], "op-studio-99");
+    assert_eq!(proj_row["orgProject"]["slug"], "studio-platform");
+    assert_eq!(proj_row["orgProject"]["discoverable"], true);
 }

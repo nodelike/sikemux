@@ -601,6 +601,7 @@ calls! { core, client, method, params;
     "org_catalog.link_repo" = OrgCatalogLinkRepo: Owner, any_program, counted => super::org_catalog::link_repo(&core, params).await?,
     "org_catalog.connect_project" = OrgCatalogConnectProject: Owner, any_program, counted => super::org_catalog::connect_project(&core, params).await?,
     "org_catalog.keep_local" = OrgCatalogKeepLocal: Owner, any_program, counted => super::org_catalog::keep_local(&core, &params.project_id).await?,
+    "org_catalog.scan_and_link" = OrgCatalogScanAndLink: Owner, any_program, counted => super::org_catalog::scan_and_link(&core, params).await?,
     "vaultRecoverySaved" = VaultRecoverySaved: Owner => super::vault::shown::recovery_saved(&core).await?,
     "vaultShowRecovery" = VaultShowRecovery: Owner => super::vault::shown::show_recovery(&core).await?,
     "vaultRecover" = VaultRecover: Owner => super::vault::shown::recover(&core, params).await?,

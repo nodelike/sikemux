@@ -75,6 +75,10 @@ pub struct ProjectInfo {
     pub org_project: Option<crate::org_catalog::OrgProjectLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_match_hint: Option<crate::org_catalog::OrgMatchHint>,
+    /// In-memory org VCS affinity for an uncataloged local project whose remote matches an org's
+    /// advertised VCS boundaries. Never persisted; never sets `org_project`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_affinity: Option<crate::org_catalog::OrgAffinity>,
     /// Projects the person chose not to merge into this one, by id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_separate: Vec<String>,

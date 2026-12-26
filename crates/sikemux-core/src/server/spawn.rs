@@ -14,7 +14,8 @@ pub(crate) use context::{
     attach_related_context, compute_spawn_context_sync, with_related_context,
 };
 pub(crate) use launch::{
-    check_spawn_depth, checkout_branch, is_read_only_worker, start_for_host, ForHost,
+    check_spawn_depth, checkout_branch, is_read_only_worker, start_for_host, target_project_cwd,
+    ForHost,
 };
 #[cfg(test)]
 pub(crate) use launch::{DEFAULT_MAX_SPAWN_DEPTH, READ_ONLY_MAX_SPAWN_DEPTH};
@@ -47,9 +48,7 @@ use super::workspace::Lead;
 use super::Core;
 
 use context::{with_overlap, with_team};
-use launch::{
-    hand_task, own_checkout, reports_back, start, target_project_cwd, task_title, Opened,
-};
+use launch::{hand_task, own_checkout, reports_back, start, task_title, Opened};
 use terminal::spawn_terminal;
 
 #[cfg(test)]

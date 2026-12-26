@@ -1392,10 +1392,14 @@ pub(crate) fn reaches(core: &Core, agent: &Listed, project: &str, caller: &str) 
         return false;
     }
     if let Some(space) = core.workspaces().space_of_chief(caller) {
+        let agent_path = std::path::Path::new(&agent.project);
         if core
             .workspaces()
-            .space_of_path(std::path::Path::new(&agent.project))
+            .space_of_path(agent_path)
             .is_some_and(|other| other.id == space.id)
+            || super::project_mgmt::scoped_projects_for_space(core, &space)
+                .iter()
+                .any(|p| p.path == agent_path || p.path.to_string_lossy() == agent.project)
         {
             return true;
         }
@@ -1412,22 +1416,37 @@ fn space_chief_summary(core: &Core, caller: &str) -> Option<Value> {
         return None;
     }
     let space = core.workspaces().space_of_chief(caller)?;
-    let projects: Vec<Value> = core
-        .workspaces()
-        .projects_in_space(&space.id)
+    let projects: Vec<Value> = super::project_mgmt::scoped_projects_for_space(core, &space)
         .into_iter()
         .map(|project| {
-            json!({
+            let org_affinity = super::org_catalog::sync::compute_org_affinity(core, &project);
+            let mut row = json!({
                 "id": project.id,
                 "name": project.name,
                 "path": project.path.to_string_lossy(),
                 "chief": project.chief,
-            })
+            });
+            if let Some(obj) = row.as_object_mut() {
+                if let Some(org_project) = project.org_project {
+                    obj.insert(
+                        "orgProject".to_owned(),
+                        serde_json::to_value(org_project).unwrap_or(Value::Null),
+                    );
+                }
+                if let Some(affinity) = org_affinity {
+                    obj.insert(
+                        "orgAffinity".to_owned(),
+                        serde_json::to_value(affinity).unwrap_or(Value::Null),
+                    );
+                }
+            }
+            row
         })
         .collect();
     Some(json!({
         "id": space.id,
         "name": space.name,
+        "orgId": space.org_id,
         "projects": projects,
     }))
 }

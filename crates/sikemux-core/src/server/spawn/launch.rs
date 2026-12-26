@@ -635,7 +635,7 @@ pub(super) fn start(
 }
 
 /// Only a Space @Chief can pass `project` to target another project, and only within its Space.
-pub(super) fn target_project_cwd(
+pub(crate) fn target_project_cwd(
     core: &Core,
     lead_id: &str,
     request: &HarnessRequest,
@@ -651,12 +651,15 @@ pub(super) fn target_project_cwd(
     let resolved_raw =
         sikemux_process::files::real_path(Path::new(raw)).unwrap_or_else(|_| PathBuf::from(raw));
     if let Some(space) = core.workspaces().space_of_chief(lead_id) {
-        let members = core.workspaces().projects_in_space(&space.id);
+        let members = super::super::project_mgmt::scoped_projects_for_space(core, &space);
         if let Some(exact) = members.iter().find(|project| {
             project.id == raw
                 || project.path == Path::new(raw)
                 || project.path == resolved_raw
                 || project.path.to_string_lossy() == raw
+                || project.org_project.as_ref().is_some_and(|link| {
+                    link.org_project_id == raw || link.slug.eq_ignore_ascii_case(raw)
+                })
         }) {
             return Ok((
                 exact.path.clone(),

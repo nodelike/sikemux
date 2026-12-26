@@ -33,6 +33,7 @@ fn make_org_link(org_id: &str, op_id: &str, state: OrgSyncState) -> OrgProjectLi
         vault_epoch: Some(1),
         last_synced_at: Some(100),
         paused: false,
+        discoverable: false,
     }
 }
 
