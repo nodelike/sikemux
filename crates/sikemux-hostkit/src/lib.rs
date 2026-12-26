@@ -2,6 +2,10 @@
 //! it and keeping it on their build, the login item, the CLI's paths, and the crash, panic and
 //! hang reports.
 
+// Route stdout/stderr through `crate::stdio` (`out!`, `outln!`, `errln!`) so
+// closed pipes never panic.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 pub mod cli_paths;
 pub mod core_start;
 pub mod crash_reports;

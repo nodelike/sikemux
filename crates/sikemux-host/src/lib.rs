@@ -2,6 +2,10 @@
 //! agent tools beside it. It never links the app's window, so a host with no
 //! screen installs only this.
 
+// Route stdout/stderr through `sikemux_hostkit::{out, outln, errln}` so closed
+// pipes never panic.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 pub mod account;
 pub mod cli_client;
 pub mod headless;
