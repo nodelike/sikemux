@@ -5,6 +5,8 @@ mod autoconnect;
 mod reconcile;
 mod view;
 
+#[cfg(test)]
+use std::collections::HashSet;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -154,15 +156,31 @@ pub(crate) struct ShareTarget {
     pub(crate) child: Option<ChildRepo>,
 }
 
-pub(crate) fn set_identities(
+#[derive(Default)]
+struct IdentitiesCache {
+    entries: HashMap<PathBuf, ProjectIdentities>,
+    #[cfg(test)]
+    pinned: HashSet<PathBuf>,
+}
+
+fn apply_identities(
     core: &Core,
     discovered: &[(PathBuf, Option<ProjectIdentities>)],
+    #[cfg_attr(not(test), allow(unused_variables))] pin: bool,
 ) -> (Vec<(String, String)>, bool) {
     let mut cache = core.peer().shares.identities.locked();
     let mut child_renamed = Vec::new();
     let mut changed = false;
     for (path, found) in discovered {
-        let prev = cache.get(path).cloned();
+        #[cfg(test)]
+        if !pin && cache.pinned.contains(path) {
+            continue;
+        }
+        #[cfg(test)]
+        if pin {
+            cache.pinned.insert(path.clone());
+        }
+        let prev = cache.entries.get(path).cloned();
         if prev != *found {
             changed = true;
             if let (
@@ -180,10 +198,10 @@ pub(crate) fn set_identities(
             }
             match found {
                 Some(identities) => {
-                    cache.insert(path.clone(), identities.clone());
+                    cache.entries.insert(path.clone(), identities.clone());
                 }
                 None => {
-                    cache.remove(path);
+                    cache.entries.remove(path);
                 }
             }
         }
@@ -191,18 +209,38 @@ pub(crate) fn set_identities(
     (child_renamed, changed)
 }
 
+pub(crate) fn set_discovered_identities(
+    core: &Core,
+    discovered: &[(PathBuf, Option<ProjectIdentities>)],
+) -> (Vec<(String, String)>, bool) {
+    apply_identities(core, discovered, false)
+}
+
+/// Pins synthetic test identities so async `git.follow_projects` discovery does not wipe them.
+#[cfg(test)]
+pub(crate) fn set_identities(
+    core: &Core,
+    discovered: &[(PathBuf, Option<ProjectIdentities>)],
+) -> (Vec<(String, String)>, bool) {
+    apply_identities(core, discovered, true)
+}
+
 pub(crate) fn project_removed(core: &Core, project: &str) {
-    core.peer()
-        .shares
-        .identities
-        .locked()
-        .remove(Path::new(project));
+    let mut cache = core.peer().shares.identities.locked();
+    let path = Path::new(project);
+    cache.entries.remove(path);
+    #[cfg(test)]
+    cache.pinned.remove(path);
 }
 
 pub(crate) fn project_renamed(core: &Core, old_root: &Path, new_root: &Path) {
     let mut cache = core.peer().shares.identities.locked();
-    if let Some(identities) = cache.remove(old_root) {
-        cache.insert(new_root.to_path_buf(), identities);
+    if let Some(identities) = cache.entries.remove(old_root) {
+        cache.entries.insert(new_root.to_path_buf(), identities);
+    }
+    #[cfg(test)]
+    if cache.pinned.remove(old_root) {
+        cache.pinned.insert(new_root.to_path_buf());
     }
 }
 
@@ -242,8 +280,15 @@ pub(crate) fn identities_changed(core: &Core) {
 }
 
 pub(crate) fn project_identities(core: &Core, path: &Path) -> Option<ProjectIdentities> {
-    if let Some(found) = core.peer().shares.identities.locked().get(path).cloned() {
-        return Some(found);
+    {
+        let cache = core.peer().shares.identities.locked();
+        if let Some(found) = cache.entries.get(path).cloned() {
+            return Some(found);
+        }
+        #[cfg(test)]
+        if cache.pinned.contains(path) {
+            return None;
+        }
     }
     if let Some(known) = (core.workspaces().projects().into_iter())
         .find(|known| known.path == path)
@@ -254,11 +299,12 @@ pub(crate) fn project_identities(core: &Core, path: &Path) -> Option<ProjectIden
     }
     let found = crate::git::remote::project_identities(&path.to_string_lossy());
     if let Some(identities) = &found {
-        core.peer()
-            .shares
-            .identities
-            .locked()
-            .insert(path.to_path_buf(), identities.clone());
+        let mut cache = core.peer().shares.identities.locked();
+        #[cfg(test)]
+        if cache.pinned.contains(path) {
+            return cache.entries.get(path).cloned();
+        }
+        cache.entries.insert(path.to_path_buf(), identities.clone());
     }
     found
 }
@@ -416,12 +462,20 @@ pub(crate) fn shared_with(core: &Core, folder: &str) -> Option<String> {
 
 /// Snapshot of cached share identities without touching disk or running git.
 pub(crate) fn cached_identities_snapshot(core: &Core) -> HashMap<PathBuf, ProjectIdentities> {
-    core.peer().shares.identities.locked().clone()
+    core.peer().shares.identities.locked().entries.clone()
 }
 
 /// Cached identities without touching disk, safe on hot UI snapshot paths.
 fn cached_identities(core: &Core, path: &Path) -> Option<ProjectIdentities> {
-    if let Some(found) = core.peer().shares.identities.locked().get(path).cloned() {
+    if let Some(found) = core
+        .peer()
+        .shares
+        .identities
+        .locked()
+        .entries
+        .get(path)
+        .cloned()
+    {
         return Some(found);
     }
     (core.workspaces().projects().into_iter())
@@ -610,7 +664,7 @@ pub(crate) struct Reconciling {
     held_elsewhere: Mutex<HashMap<(String, String), Waiting>>,
     asking_again: AtomicBool,
     held: Mutex<Vec<Held>>,
-    identities: Mutex<HashMap<PathBuf, ProjectIdentities>>,
+    identities: Mutex<IdentitiesCache>,
     dismissed: Mutex<BTreeSet<(String, String)>>,
     dismissed_kept: Kept,
     autoconnect: Mutex<AutoConnectState>,
