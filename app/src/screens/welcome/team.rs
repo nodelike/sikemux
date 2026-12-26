@@ -58,11 +58,9 @@ pub(super) fn read(bench: &mut Workbench, cx: &mut Context<Workbench>) {
             .request_typed::<call::OrgCatalogSync>(OrgCatalogSyncParams { org_id: None })
             .await;
         let _ = bench.update(cx, |bench, cx| {
-            // An organization that didn't answer is left out of the count, not reported.
-            let orgs = crate::servers::orgs(bench).len();
             if let Some(welcome) = welcome_of(bench) {
                 welcome.joining = false;
-                welcome.join_failed = !synced.is_ok_and(|synced| synced.synced_orgs >= orgs);
+                welcome.join_failed = !synced.is_ok_and(|synced| synced.unread == 0);
             }
             redraw(bench, cx);
         });

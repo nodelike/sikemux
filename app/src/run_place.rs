@@ -30,7 +30,6 @@ pub(crate) enum RunsAt {
 fn kept(project: &ProjectInfo) -> Option<&OrgProjectLink> {
     (project.org_project.as_ref())
         .filter(|link| link.execution_policy == Some(ProjectExecutionPolicy::ShedOnly))
-        .filter(|_| !Access::of(project).ended())
 }
 
 fn is_host_of(view: &DeviceView, org: &str) -> bool {
@@ -109,6 +108,7 @@ impl Workbench {
         launcher: String,
         project: &str,
         mode: Option<PermissionMode>,
+        model: (Option<String>, Option<String>),
         cx: &mut Context<Self>,
     ) {
         match self.runs_at(&place, project) {
@@ -132,8 +132,12 @@ impl Workbench {
                         cx,
                     );
                 };
-                Target::new(&self.asks, Place::Account(host.clone()))
-                    .open_new_chat(launcher, project, mode);
+                let target = Target::new(&self.asks, Place::Account(host.clone()));
+                if started == provider && model.0.is_some() {
+                    target.start_chat_as(launcher, project, mode, model, None);
+                } else {
+                    target.open_new_chat(launcher, project, mode);
+                }
                 if !provider.is_empty() && started != provider {
                     let words = t!(
                         "{host} doesn't have {wanted}, so {started} started instead.",
@@ -195,11 +199,11 @@ impl Workbench {
         match self.launcher() {
             Some(launcher) => {
                 let launcher = self.new_chat_launcher(launcher);
-                self.open_chat_where_it_runs(place, launcher, project, None, cx)
+                self.open_chat_where_it_runs(place, launcher, project, None, (None, None), cx)
             }
             // The organization's host has agents of its own, whatever this one lacks.
             None if !self.runs_there(&place, project) => {
-                self.open_chat_where_it_runs(place, String::new(), project, None, cx)
+                self.open_chat_where_it_runs(place, String::new(), project, None, (None, None), cx)
             }
             None => self.toggle_agent_palette(window, cx),
         }
@@ -208,6 +212,9 @@ impl Workbench {
 
 /// The line atop a project that says its work runs on the organization's host.
 pub(crate) fn kept_line(bench: &Workbench, project: &ProjectInfo, cx: &App) -> Option<AnyElement> {
+    if Access::of(project).ended() {
+        return None;
+    }
     let t = Tokens::get(cx);
     let words = bench.kept_words(&bench.place(), project)?;
     Some(

@@ -79,6 +79,7 @@ impl Workbench {
                         launcher.to_owned(),
                         &project,
                         Some(launch_mode),
+                        (None, None),
                         cx,
                     );
                 } else if let Some(launcher) = key.strip_prefix(SIGN_IN) {

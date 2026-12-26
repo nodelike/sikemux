@@ -432,7 +432,7 @@ fn back(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>)
 }
 
 pub(super) fn team_recheck_offered(bench: &Workbench, welcome: &Welcome) -> bool {
-    !welcome.joining && team_projects(bench).is_empty()
+    !welcome.joining && (welcome.join_failed || team_projects(bench).is_empty())
 }
 
 /// Turns to bringing folders from this host.
