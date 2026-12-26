@@ -9,7 +9,9 @@ use std::path::Path;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::memory::{Learned, Stale, Store};
+use sikemux_view::org_catalog::{GitPermission, GitProvider, OrgProjectLink, ProjectRole};
 use sikemux_view::slice::Decision;
+use sikemux_view::workspace::ProjectInfo;
 
 use super::anchor::{extract_text_paths, normalize_repo_path};
 use super::check::{want, FRESH_MS};
@@ -64,6 +66,7 @@ const MAX_DECISION_CHARS: usize = 180;
 const MAX_DECISIONS_SECTION_CHARS: usize = 900;
 const MAX_PINNED_DECISIONS: usize = 8;
 const MAX_PINNED_DECISIONS_CHARS: usize = 2_400;
+const MAX_ORG_CONTEXT_REPOS: usize = 12;
 const AGENT_NOTES: &str = "Agent context notes:";
 
 struct PersonalBlock {
@@ -834,6 +837,236 @@ fn collect_research_mirror_pointer(core: &Core, project: &str) -> Option<StaticS
     })
 }
 
+fn lookup_project_info(core: &Core, project: &str) -> Option<ProjectInfo> {
+    let trimmed = project.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(found) = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|info| info.id == trimmed || info.path.to_string_lossy() == trimmed)
+    {
+        return Some(found);
+    }
+    core.workspaces().project_by_path_or_id(trimmed)
+}
+
+fn git_provider_label(provider: GitProvider) -> &'static str {
+    match provider {
+        GitProvider::Github => "github",
+        GitProvider::BitbucketCloud => "bitbucket_cloud",
+        GitProvider::BitbucketDc => "bitbucket_dc",
+        GitProvider::Gitlab => "gitlab",
+        GitProvider::Generic => "generic",
+    }
+}
+
+fn org_role_label(link: &OrgProjectLink) -> String {
+    let base = match link.role {
+        ProjectRole::Lead => "lead",
+        ProjectRole::Contributor => "contributor",
+        ProjectRole::Viewer => "viewer",
+    };
+    if link.role == ProjectRole::Viewer || !link.can_write {
+        format!("{base} (read-only)")
+    } else if link.git_permission == GitPermission::Read {
+        format!("{base} (git: read-only)")
+    } else {
+        base.to_owned()
+    }
+}
+
+fn repo_display_alias(name: &str, slug: Option<&str>, fallback_id: &str) -> String {
+    let trimmed_name = name.trim();
+    if !trimmed_name.is_empty() {
+        return crate::text::one_line(trimmed_name);
+    }
+    if let Some(slug) = slug.map(str::trim).filter(|s| !s.is_empty()) {
+        let leaf = slug.rsplit('/').next().unwrap_or(slug).trim();
+        if !leaf.is_empty() {
+            return crate::text::one_line(leaf);
+        }
+    }
+    crate::text::one_line(fallback_id.trim())
+}
+
+fn format_repo_list(items: &[String]) -> String {
+    let shown = items.len().min(MAX_ORG_CONTEXT_REPOS);
+    let mut out = items
+        .get(..shown)
+        .map(|slice| slice.join(", "))
+        .unwrap_or_default();
+    let extra = items.len().saturating_sub(shown);
+    if extra > 0 {
+        out.push_str(&format!(", +{extra} more"));
+    }
+    out
+}
+
+/// Compact, deterministic Turn-1 context for active org projects when repo availability or access
+/// role needs clarity (missing local repos, multi-root org projects, or viewer/read-only role).
+/// Uses only in-memory workspace + org catalog state and returns `None` for normal local projects.
+fn collect_org_project_context(core: &Core, project: &str) -> Option<StaticSection> {
+    let info = lookup_project_info(core, project)?;
+    let link = info.org_project.as_ref()?;
+    if !link.is_active() {
+        return None;
+    }
+
+    let cached_project = core
+        .org_catalog_sync()
+        .cached_projects(&link.org_id)
+        .into_iter()
+        .find(|cproj| cproj.id == link.org_project_id);
+
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_aliases: HashSet<String> = HashSet::new();
+    let mut local_repos: Vec<(bool, String, String)> = Vec::new();
+    let mut missing_repos: Vec<(bool, String, Option<GitProvider>)> = Vec::new();
+
+    for repo in &info.repos {
+        let alias = repo_display_alias(&repo.name, repo.repo_slug.as_deref(), &repo.id);
+        let alias_key = alias.to_ascii_lowercase();
+        if let Some(org_repo_id) = repo.org_repo_id.as_deref() {
+            seen_ids.insert(org_repo_id.to_owned());
+        }
+        seen_aliases.insert(alias_key.clone());
+
+        let provider = repo.provider.or_else(|| {
+            cached_project.as_ref().and_then(|cproj| {
+                cproj
+                    .repos
+                    .iter()
+                    .find(|crepo| {
+                        repo.org_repo_id.as_deref() == Some(crepo.id.as_str())
+                            || repo_display_alias(&crepo.alias, Some(&crepo.repo_slug), &crepo.id)
+                                .to_ascii_lowercase()
+                                == alias_key
+                    })
+                    .map(|crepo| crepo.provider)
+            })
+        });
+
+        if let Some(path) = repo.path.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+            local_repos.push((
+                repo.primary,
+                alias,
+                crate::text::one_line(&path.to_string_lossy()),
+            ));
+        } else {
+            missing_repos.push((repo.primary, alias, provider));
+        }
+    }
+
+    if let Some(cproj) = cached_project.as_ref() {
+        for crepo in &cproj.repos {
+            let alias = repo_display_alias(&crepo.alias, Some(&crepo.repo_slug), &crepo.id);
+            let alias_key = alias.to_ascii_lowercase();
+            if seen_ids.contains(&crepo.id) || seen_aliases.contains(&alias_key) {
+                continue;
+            }
+            seen_ids.insert(crepo.id.clone());
+            seen_aliases.insert(alias_key);
+            missing_repos.push((crepo.is_primary, alias, Some(crepo.provider)));
+        }
+    }
+
+    local_repos.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    missing_repos.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+    });
+
+    let has_missing = !missing_repos.is_empty();
+    let is_multi_root = local_repos.len() + missing_repos.len() > 1;
+    let is_viewer = link.is_viewer();
+    if !(has_missing || is_multi_root || is_viewer) {
+        return None;
+    }
+
+    let org_label = link
+        .org_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            crate::server::shares::org_name(core, &link.org_id)
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or_else(|| link.org_id.clone());
+    let org_label = crate::text::one_line(&org_label);
+
+    let project_name = if !info.name.trim().is_empty() {
+        crate::text::one_line(info.name.trim())
+    } else if !link.slug.trim().is_empty() {
+        crate::text::one_line(link.slug.trim())
+    } else {
+        crate::text::one_line(&info.id)
+    };
+    let slug = crate::text::one_line(link.slug.trim());
+    let role = org_role_label(link);
+
+    let mut lines = Vec::with_capacity(4);
+    if !slug.is_empty() {
+        lines.push(format!(
+            "- Project: {project_name} (org: {org_label}, slug: {slug}) | role: {role}"
+        ));
+    } else {
+        lines.push(format!(
+            "- Project: {project_name} (org: {org_label}) | role: {role}"
+        ));
+    }
+
+    if !local_repos.is_empty() {
+        let formatted: Vec<String> = local_repos
+            .iter()
+            .map(|(_, alias, path)| format!("{alias} ({path})"))
+            .collect();
+        lines.push(format!(
+            "- Local repos on this host: {}",
+            format_repo_list(&formatted)
+        ));
+    } else if has_missing {
+        lines.push("- Local repos on this host: none (empty workspace stub)".to_owned());
+    }
+
+    if has_missing {
+        let formatted: Vec<String> = missing_repos
+            .iter()
+            .map(|(_, alias, provider)| match provider {
+                Some(p) => format!("{alias} ({})", git_provider_label(*p)),
+                None => alias.clone(),
+            })
+            .collect();
+        lines.push(format!(
+            "- Not cloned on this host: {}",
+            format_repo_list(&formatted)
+        ));
+    }
+
+    let guidance = match (has_missing, is_viewer) {
+        (true, true) => "- Guidance: Do not search the empty stub folder or run blind git clone for missing repos. Your role is read-only — work from shared project memory, Library, and connectors, check whether another online host/shed has the repo, or route repo/write requests to an authorized project teammate instead of trying to bypass permissions.",
+        (true, false) => "- Guidance: Do not search the empty stub folder or run blind git clone for missing repos. Check whether another online host/shed has the repo, guide the user to click Clone or Link folder… if they have access, or if they lack repo/write access work from shared project memory, Library, and connectors and escalate to an authorized project teammate instead of trying to bypass permissions.",
+        (false, true) => "- Guidance: Your project role is read-only. Work from local read-only files, shared project memory, Library, and connectors, and route write or code-change requests to an authorized project teammate instead of trying to bypass permissions.",
+        (false, false) => "- Guidance: Multiple catalog repos are attached locally; target the matching local repo path above for each change.",
+    };
+    lines.push(guidance.to_owned());
+
+    Some(StaticSection {
+        header: "Org project context:".to_owned(),
+        lines,
+        priority: 7,
+    })
+}
+
 fn collect_pinned_decisions(
     standing: &[Decision],
     live_goals: Option<&HashSet<u64>>,
@@ -1195,6 +1428,9 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
     dropped_items += omitted_pinned_decisions;
 
     let mut static_sections = Vec::new();
+    if let Some(org_context) = collect_org_project_context(core, &project) {
+        static_sections.push(org_context);
+    }
     if !personal_lines.is_empty() {
         static_sections.push(StaticSection {
             header: format!("{PERSONAL_HEADING}:"),
@@ -1932,6 +2168,9 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
 
     // 1. KV-cache-immutable Turn-1 static prefix (strictly ordered & capped <= MAX_STATIC_PREFIX_CHARS).
     let mut static_sections = Vec::new();
+    if let Some(org_context) = collect_org_project_context(core, &project) {
+        static_sections.push(org_context);
+    }
     if !personal_lines.is_empty() {
         static_sections.push(StaticSection {
             header: format!("{PERSONAL_HEADING}:"),
