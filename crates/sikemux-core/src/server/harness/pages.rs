@@ -1754,11 +1754,12 @@ pub(crate) async fn library(core: &Core, params: PagesParams) -> CoreResult<Vec<
             }
             None => Vec::new(),
         };
-        return Ok(crate::server::hosts::pages::merge_listed(
+        let merged = crate::server::hosts::pages::merge_listed(
             local,
             remote,
             page_index::LIBRARY_HOLDS as usize,
-        ));
+        );
+        return Ok(enrich_listed_pages(core, merged).await);
     }
     let project = (!params.project.trim().is_empty())
         .then(|| core.workspaces().project_of(Path::new(&params.project)));
@@ -1789,11 +1790,65 @@ pub(crate) async fn library(core: &Core, params: PagesParams) -> CoreResult<Vec<
         }
         None => Vec::new(),
     };
-    Ok(crate::server::hosts::pages::merge_listed(
+    let merged = crate::server::hosts::pages::merge_listed(
         local,
         remote,
         page_index::LIBRARY_HOLDS as usize,
-    ))
+    );
+    Ok(enrich_listed_pages(core, merged).await)
+}
+
+async fn enrich_listed_pages(core: &Core, mut pages: Vec<ListedPage>) -> Vec<ListedPage> {
+    if pages.is_empty() {
+        return pages;
+    }
+    let index = core.harness().page_index.clone();
+    let owner = core.arc();
+    let ids: Vec<String> = pages.iter().map(|page| page.id.clone()).collect();
+    let (provenance_by_page, live_card_versions) = blocking(move || {
+        let prov_map = index.provenance_map(&ids).unwrap_or_default();
+        let card_ids: Vec<String> = prov_map
+            .values()
+            .flat_map(|refs| refs.iter())
+            .filter_map(|r| match r {
+                ProvenanceRef::Card { card_id, .. } => Some(card_id.clone()),
+                ProvenanceRef::Source { .. } => None,
+            })
+            .collect();
+        let live = match owner {
+            Some(ref owner) => lookup_topic_card_versions(owner, &card_ids),
+            None => HashMap::new(),
+        };
+        Ok((prov_map, live))
+    })
+    .await
+    .unwrap_or_else(|_| (HashMap::new(), HashMap::new()));
+
+    let live_card_versions = if live_card_versions.is_empty()
+        && core.arc().is_none()
+        && !provenance_by_page.is_empty()
+    {
+        let card_ids: Vec<String> = provenance_by_page
+            .values()
+            .flat_map(|refs| refs.iter())
+            .filter_map(|r| match r {
+                ProvenanceRef::Card { card_id, .. } => Some(card_id.clone()),
+                ProvenanceRef::Source { .. } => None,
+            })
+            .collect();
+        lookup_topic_card_versions(core, &card_ids)
+    } else {
+        live_card_versions
+    };
+
+    for page in &mut pages {
+        if let Some(refs) = provenance_by_page.get(&page.id) {
+            let staleness = compute_artifact_staleness_from_versions(refs, &live_card_versions);
+            page.is_stale = staleness.is_stale;
+            page.derived_from = refs.iter().map(ProvenanceRef::canonical_string).collect();
+        }
+    }
+    pages
 }
 
 fn session_agents(core: &Core, lead: &str) -> Vec<String> {

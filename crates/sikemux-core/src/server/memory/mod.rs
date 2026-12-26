@@ -83,8 +83,7 @@ pub(crate) use removed::{
 };
 pub(crate) use research::{
     search_topic_cards_for_project, tool_ingest as tool_research_ingest,
-    tool_patch as tool_research_patch, tool_query as tool_research_query,
-    tool_read as tool_research_read,
+    tool_read_source as tool_research_read_source, tool_save as tool_research_save,
 };
 pub(crate) use sources::{
     delete_source, get_source, ingest_source, list_sources, read_source_window,

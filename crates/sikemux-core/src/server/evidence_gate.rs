@@ -440,8 +440,7 @@ fn is_non_evidence_tool_name(norm: &str, params: Option<&Value>) -> bool {
         | "read.skill"
         // Passive historical & metadata reads.
         | "memory.list"
-        | "research.read"
-        | "research.query"
+        | "research.read.source"
         | "task.list"
         | "agent.list"
         | "agent.sessions"
@@ -485,7 +484,7 @@ fn is_non_evidence_tool_name(norm: &str, params: Option<&Value>) -> bool {
         "research" => params.is_some_and(|p| {
             matches!(
                 p.get("action").and_then(Value::as_str),
-                Some("read" | "query")
+                Some("read_source")
             )
         }),
         _ => false,

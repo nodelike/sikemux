@@ -178,10 +178,9 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `research ingest` | Save a raw primary source (transcript, doc, audit, note), zstd-compressed and chunked for on-demand recall. |
-| `research read` | Read an exact anchored chunk or timestamp window from an ingested source. |
-| `research query` | FTS5/BM25 query across Living Topic Cards and ingested source chunks. |
-| `research patch` | Create or update a Living Topic Card with evidence-anchored claims, triggers, constraints, and dead ends. |
+| `research ingest` | Save a primary source (projects trusted bodies to mirror). |
+| `research read_source` | Read an anchored/paginated source excerpt (taint-enforced). |
+| `research save` | Create, update (deltas or markdown/fromFile CAS), or retire a Topic Card. |
 
 ## trigger
 

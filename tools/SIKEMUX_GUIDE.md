@@ -280,12 +280,11 @@ Sikemux injects relevant rules, decisions, and knowledge into briefs (**What Sik
 
 ### Compounding research (`research`)
 
-Living Topic Cards in `memory.sqlite3` are the primary compounding research index underneath disposable human `page` artifacts (retiring manual `research/active-map` maintenance; legacy `research/active-map` docs in Shared Space remain read-only fallback only):
+Living Topic Cards and primary sources in `memory.sqlite3` are projected to a read-only local Markdown mirror at `$SIKEMUX_RESEARCH_DIR` (`INDEX.md`, `SOURCES.md`, `topics/<slug>.md`, `sources/trusted/`). Read cards and trusted sources directly with `ls`, `rg`, and `read_file`; cite frontmatter `card-<uuid>@v<N>` / `src-<uuid>@<anchor>` in `page(show, derivedFrom)`:
 
-- `research_ingest`: save a raw primary source (transcript with timestamps, web doc, audit, note) zstd-compressed and chunked by SHA-256 content hash (`trustClass`: `internal_authored`, `verified_org_doc`, or `external_untrusted`).
-- `research_read`: pull an exact anchored window (`sourceRef: "src:<id>@<anchor>"` or `chunkIndex`/`endChunkIndex`) on demand.
-- `research_query`: FTS5/BM25 search across Living Topic Cards (with 2x boost on problem-phrased `plainTriggers`) and ingested primary source chunks.
-- `research_patch`: create or atomically evolve a Living Topic Card (`topicKey`/`cardId`, `plainTriggers`, `opId`, or soft-delete `retire: true`) using delta-only `ops` (`add_claim`, `refine_claim`, `supersede_claim`, `add_constraint`, `remove_constraint`, `add_dead_end`, `link_source`, `add_triggers`) without rewriting the whole card; records `memory_edges` back to immutable sources and claims.
+- `research_save`: create, apply commutative additive deltas (`triggers`, `addClaims`, `addConstraints`, `addDeadEnds`, `sources`), rewrite from `markdown`/`fromFile` (with `baseVersion` CAS), or soft-retire (`retire: true`) a Living Topic Card and refresh `$SIKEMUX_RESEARCH_DIR`.
+- `research_ingest`: save a raw primary source (transcript, doc, audit, note), zstd-compressed and deduplicated by SHA-256 (`trustClass`: `internal_authored`, `human_curated`, or `external_untrusted`). Trusted bodies project to `sources/trusted/`; `external_untrusted` stays catalog-only in `SOURCES.md`.
+- `research_read_source`: pull an anchored or paginated excerpt window (`sourceRef: "src:<id>@<anchor>"` or `charOffset`/`windowChars`) with mandatory taint marking and nonce XML framing for `external_untrusted` sources.
 
 ## space: Shared Space KV, blobs, and leases
 

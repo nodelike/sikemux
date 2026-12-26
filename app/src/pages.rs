@@ -1002,6 +1002,8 @@ mod tests {
             shared: None,
             from_teammate: None,
             kind: String::new(),
+            is_stale: false,
+            derived_from: Vec::new(),
         }
     }
 

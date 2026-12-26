@@ -1011,14 +1011,11 @@ async fn dispatch(
         "research.ingest" => DispatchOutcome::Pending(Box::pin(async move {
             super::memory::tool_research_ingest(core, &request).await
         })),
-        "research.read" => DispatchOutcome::Pending(Box::pin(async move {
-            super::memory::tool_research_read(core, &request).await
+        "research.read.source" => DispatchOutcome::Pending(Box::pin(async move {
+            super::memory::tool_research_read_source(core, &request).await
         })),
-        "research.query" => DispatchOutcome::Pending(Box::pin(async move {
-            super::memory::tool_research_query(core, &request).await
-        })),
-        "research.patch" => DispatchOutcome::Pending(Box::pin(async move {
-            super::memory::tool_research_patch(core, &request).await
+        "research.save" => DispatchOutcome::Pending(Box::pin(async move {
+            super::memory::tool_research_save(core, &request).await
         })),
         "trigger.add" => DispatchOutcome::Pending(Box::pin(async move {
             super::triggers::add(core, &request).await

@@ -3243,6 +3243,8 @@ fn listed_row(row: &rusqlite::Row) -> rusqlite::Result<ListedPage> {
         },
         from_teammate,
         kind: row.get::<_, Option<String>>(18)?.unwrap_or_default(),
+        is_stale: false,
+        derived_from: Vec::new(),
     })
 }
 
