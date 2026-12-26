@@ -1344,6 +1344,8 @@ dialog {
 }
 .bones {
   display: grid;
+  grid-template-columns: minmax(0, auto);
+  min-width: 0;
   gap: 9px;
   justify-items: start;
 }
@@ -1354,7 +1356,7 @@ dialog {
 
 @container stage (max-width: 900px) {
   .toolbar .meter,
-  .filters span {
+  .filters button span {
     display: none;
   }
 }
