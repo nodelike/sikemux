@@ -5,7 +5,7 @@
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    div, px, AnyElement, App, Canvas, Context, Div, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 
@@ -50,9 +50,12 @@ pub(super) fn memo(
     let activity = item.activity();
     // Each block is its own child of the scroll, so a jump can land on Activity.
     let said = page.request_of(item, cx);
+    let (words, drag) = ask_words(page, item, window, cx).unzip();
     let mut blocks: Vec<AnyElement> =
         vec![head(item, &activity, &faces, &this, cx).into_any_element()];
-    blocks.extend(stage(page, item, said.as_deref(), &this, cx).map(IntoElement::into_any_element));
+    blocks.extend(
+        stage(page, item, words, said.as_deref(), &this, cx).map(IntoElement::into_any_element),
+    );
     blocks.extend(
         said.and_then(|said| request(page, item, &said, side, &this, cx))
             .map(IntoElement::into_any_element),
@@ -87,7 +90,16 @@ pub(super) fn memo(
         .flex_col()
         .bg(surface)
         .child(super::width_probe(page, cx))
-        .child(scroll)
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(scroll)
+                .children(drag),
+        )
         .children(watch)
         .children(composer.map(|(owner, view)| {
             let composer = view.into_element().isolated().into_any_element();
@@ -248,12 +260,15 @@ fn head(
 fn stage(
     page: &Page,
     item: &WorkItem,
+    words: Option<Div>,
     said: Option<&[AskSaid]>,
     this: &WeakEntity<Page>,
     cx: &App,
 ) -> Option<Div> {
     match item.state {
-        WorkState::NeedsYou if item.snoozed_until.is_none() => Some(ask_card(page, item, this, cx)),
+        WorkState::NeedsYou if item.snoozed_until.is_none() => {
+            Some(ask_card(page, item, words, this, cx))
+        }
         WorkState::WithOthers if item.unowned() => None,
         _ => Some(strip(page, item, said, this, cx)),
     }
@@ -403,14 +418,55 @@ fn request(
     )
 }
 
+/// The words of the ask waiting on the person, and the layer that follows a drag across them.
+fn ask_words(
+    page: &mut Page,
+    item: &WorkItem,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<(Div, Canvas<()>)> {
+    if item.state != WorkState::NeedsYou || item.snoozed_until.is_some() {
+        return None;
+    }
+    let scroll = page.memo_scroll.clone();
+    (page.ask).draw(
+        item.call.as_deref()?,
+        &item.title,
+        &page.bench,
+        scroll,
+        window,
+        cx,
+    )
+}
+
 /// The question put to the person, why, what each answer means, and the answers.
-fn ask_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div {
+fn ask_card(
+    page: &Page,
+    item: &WorkItem,
+    words: Option<Div>,
+    this: &WeakEntity<Page>,
+    cx: &App,
+) -> Div {
     let t = Tokens::get(cx);
     let id = key_id(&item.key);
-    let question = (item.ask.clone()).unwrap_or_else(|| item.title.clone());
-    let context = (item.context.clone())
-        .filter(|context| *context != question)
-        .map(|context| parts::prose(context, 12, cx));
+    let words = words.unwrap_or_else(|| {
+        let context = (item.context.clone())
+            .filter(|context| *context != item.title)
+            .map(|context| parts::prose(context, 12, cx));
+        div()
+            .flex()
+            .flex_col()
+            .gap(SPACE_2)
+            .child(
+                div()
+                    .text_size(theme::ui_text(theme::TEXT_MD))
+                    .line_height(theme::ui_text(21.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_primary)
+                    .child(item.title.clone()),
+            )
+            .children(context)
+    });
     let details: Vec<Div> = (item.choices.iter())
         .filter_map(|choice| {
             let detail = choice.detail.as_ref()?;
@@ -466,19 +522,9 @@ fn ask_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> 
                         .rounded_full()
                         .bg(t.warn),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(theme::ui_text(theme::TEXT_MD))
-                        .line_height(theme::ui_text(21.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_primary)
-                        .child(question),
-                )
+                .child(words.flex_1().min_w_0())
                 .children(parts::trust_badge(item.production)),
         )
-        .children(context)
         .when(!details.is_empty(), |it| it.child(div().children(details)))
         .children(runs_line(item, cx))
         .child(answers(item, proof_open, this, cx))
