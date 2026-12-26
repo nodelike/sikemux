@@ -104,7 +104,7 @@ fn close_checked(core: &Arc<Core>, project: &str) {
     };
     let closing: Vec<(u64, String, String)> = (board.cards.iter())
         .filter(|card| !card.is_standing() && card.status == CardStatus::Progress)
-        .filter(|card| holder(core, card).is_none() || waits_on_person(core, card))
+        .filter(|card| holder(core, card).is_none() || waits_on_person(core, board, card))
         .filter_map(|card| Some((card.id, card.title.clone(), card.checked.clone()?)))
         .collect();
     if closing.is_empty() {

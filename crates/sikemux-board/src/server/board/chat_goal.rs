@@ -240,7 +240,7 @@ fn steps_done(goal: &ChatGoal) -> usize {
 /// How each card right under the goal stands, in order.
 fn goal_steps(core: &Core, board: &Board, goal: &Card) -> Vec<SliceState> {
     (board.under(goal.id).into_iter())
-        .map(|card| state_of(core, card))
+        .map(|card| state_of(core, board, card))
         .collect()
 }
 
@@ -270,7 +270,7 @@ pub fn goal_state(core: &Core, board: &Board, goal: &Card) -> Option<SliceState>
         .any(|owner| core.agent_now(owner).at_work());
     Some(match goal.status {
         CardStatus::Done => SliceState::Done,
-        _ if waits_on_person(core, goal) => SliceState::NeedsYou,
+        _ if waits_on_person(core, board, goal) => SliceState::NeedsYou,
         _ if working => SliceState::Moving,
         _ => SliceState::Waiting,
     })
@@ -438,7 +438,7 @@ fn tell_owner_changes(core: &Core) {
             let owned = (board.cards.iter())
                 .filter(|card| card.owner.is_some() && card.status != CardStatus::Done);
             for card in owned {
-                let stands = state_of(core, card);
+                let stands = state_of(core, board, card);
                 let key = (board.folder.clone(), card.id);
                 if seen.get(&key) != Some(&stands) {
                     changed.push(board.folder.clone());

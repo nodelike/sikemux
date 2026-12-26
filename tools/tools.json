@@ -1314,7 +1314,7 @@
         },
         "tabId": {"description": "Tab for takeover, or \"simulator\"", "type": "string", "minLength": 1, "maxLength": 128},
         "pick": {"description": "Recommended choice", "type": "string", "minLength": 1, "maxLength": 200},
-        "about": {"description": "Agent whose work it is", "type": "string", "minLength": 1, "maxLength": 200},
+        "about": {"description": "Agent whose work it is (binds to their sole active task)", "type": "string", "minLength": 1, "maxLength": 200},
         "page": {"description": "Artifact page id", "type": "string", "minLength": 32, "maxLength": 32},
         "pages": {
           "description": "Page ids in order",
@@ -1324,8 +1324,8 @@
         },
         "edit": {"description": "Open questionId to edit", "type": "string", "minLength": 1, "maxLength": 64},
         "withdraw": {"description": "With edit: cancel call", "type": "boolean"},
-        "task": {"description": "Task #", "type": "integer", "minimum": 1},
-        "workId": {"description": "Work id (e.g. #7)", "type": "string", "minLength": 1, "maxLength": 64}
+        "task": {"description": "Task # to attach (required for @Chief / multi-task asks)", "type": "integer", "minimum": 1},
+        "workId": {"description": "Work id (e.g. #7) to attach", "type": "string", "minLength": 1, "maxLength": 64}
       },
       "required": []
     },
