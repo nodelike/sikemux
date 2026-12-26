@@ -207,6 +207,7 @@ pub(super) fn banner(
     shown: Shown,
     standing: &Standing,
     narrow: bool,
+    more: usize,
     cx: &Context<Workbench>,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
@@ -260,6 +261,7 @@ pub(super) fn banner(
             bar.child(said(t!("· shown {ago}", ago = ago)).text_color(t.text_tertiary))
         })
         .child(div().flex_1())
+        .children(super::render::more_notices(more, cx))
         .child(back)
         .into_any_element()
 }

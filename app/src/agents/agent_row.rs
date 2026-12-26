@@ -340,6 +340,44 @@ fn fold_count_pill(fold: Option<&Fold>, cx: &App) -> Option<AnyElement> {
     )
 }
 
+/// The one thing a row says about how its agent stands, the first of these that holds: on a live
+/// call, making sound, its turn, asleep until a time, then what it runs in the background. The
+/// hover card says the rest.
+#[derive(Default)]
+struct RowState {
+    live: Option<AnyElement>,
+    wake: Option<AnyElement>,
+    status: Option<AnyElement>,
+    counts: Option<AnyElement>,
+}
+
+impl RowState {
+    fn of(bench: &Workbench, agent: &AgentRow, cx: &mut Context<Workbench>) -> Self {
+        if bench.is_agent_live_call(&agent.id, agent.chief, cx) {
+            return Self {
+                live: Some(crate::voice::call::rail_live_badge(cx)),
+                ..Self::default()
+            };
+        }
+        let sound = bench.sound_mark(format!("row-sound-{}", agent.id), &agent.id, cx);
+        let status = sound.or_else(|| ui::turn_mark(&agent.id, agent.turn.as_ref()));
+        if let (None, Some(until)) = (&status, agent.snoozed_until) {
+            return Self {
+                wake: Some(crate::agents::settled::wake_label(until, cx)),
+                ..Self::default()
+            };
+        }
+        Self {
+            counts: (status.is_none())
+                .then(|| counts(agent, cx))
+                .flatten()
+                .map(IntoElement::into_any_element),
+            status,
+            ..Self::default()
+        }
+    }
+}
+
 pub(super) fn agent_row(
     draw: RowDraw,
     bench: &Workbench,
@@ -374,9 +412,12 @@ pub(super) fn agent_row(
         true => div().opacity(0.55).child(mark).into_any_element(),
         false => mark,
     };
-    let status = bench
-        .sound_mark(format!("row-sound-{}", agent.id), &agent.id, cx)
-        .or_else(|| ui::turn_mark(&agent.id, agent.turn.as_ref()));
+    let RowState {
+        live,
+        wake,
+        status,
+        counts,
+    } = RowState::of(bench, agent, cx);
     let fades = status.is_none();
     let pin = (bench.chat_of(&agent.id))
         .filter(|_| !elsewhere)
@@ -415,17 +456,13 @@ pub(super) fn agent_row(
     }
     .filter(|_| !numbered)
     .map(|name| ui::meta(name, cx).when(first, |name| name.pl(SPACE_2)));
-    let wake = (agent.snoozed_until).map(|until| crate::agents::settled::wake_label(until, cx));
-    let turn_time = ui::turn_time(&agent.id, agent.turn.as_ref());
-    let counts = counts(agent, cx);
     let shut_fold = fold.as_ref().filter(|fold| !fold.open);
     // Hover buttons cover name and counts, which fade in place so nothing shifts horizontally.
     let covered = fades
         && !numbered
         && (place_name.is_some() || name.is_some() || counts.is_some())
         && shut_fold.is_none()
-        && wake.is_none()
-        && turn_time.is_none();
+        && wake.is_none();
     let (place, name, counts) = match covered {
         true => {
             let tail = div()
@@ -465,9 +502,6 @@ pub(super) fn agent_row(
             }),
         ),
     };
-    let live_badge = bench
-        .is_agent_live_call(&agent.id, agent.chief, cx)
-        .then(|| crate::voice::call::rail_live_badge(cx));
     let in_window = (bench.window_showing(&agent.id, cx)).map(|_| {
         crate::fronts::in_another_window(surface.id(format!("agent-window-{}", agent.id)), cx)
     });
@@ -515,14 +549,13 @@ pub(super) fn agent_row(
             }
         }
     }))
-    .children(live_badge)
+    .children(live)
     .children(in_window)
     .children(place)
     .children(lead_apart)
     .children(name)
     .children(fold_count_pill(fold.as_ref(), cx))
     .children(wake)
-    .children(turn_time)
     .children(counts)
     .children(number);
     let lines = hang_lines(hang, cx);
@@ -685,14 +718,18 @@ fn chief_row(
         fold,
         cx,
     );
+    let live_badge = bench
+        .is_agent_live_call(chief.map_or("", |c| c.id.as_str()), true, cx)
+        .then(|| crate::voice::call::rail_live_badge(cx));
     let status = chief
+        .filter(|_| live_badge.is_none())
         .and_then(|chief| {
             bench
                 .sound_mark(format!("row-sound-{}", chief.id), &chief.id, cx)
                 .or_else(|| ui::turn_mark(&chief.id, chief.turn.as_ref()))
         })
         .or_else(|| {
-            team_needs_you.then(|| {
+            (team_needs_you && live_badge.is_none()).then(|| {
                 div()
                     .size(px(7.))
                     .rounded_full()
@@ -742,9 +779,6 @@ fn chief_row(
     let number = (surface == RowSurface::Rail)
         .then(|| bench.rails.numbers.badge(&section.fold_id, cx))
         .flatten();
-    let live_badge = bench
-        .is_agent_live_call(chief.map_or("", |c| c.id.as_str()), true, cx)
-        .then(|| crate::voice::call::rail_live_badge(cx));
     Row::new(
         surface.id(format!("chief-{}", project.id)),
         rows::CHIEF.to_owned(),
