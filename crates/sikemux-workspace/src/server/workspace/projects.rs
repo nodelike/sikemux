@@ -68,6 +68,7 @@ impl Workspaces {
                 copies: Vec::new(),
                 git: None,
                 repos,
+                attached_folders: Vec::new(),
                 launcher: None,
                 code_host: None,
                 worktree_default: false,
@@ -231,6 +232,7 @@ impl Workspaces {
                 copies: Vec::new(),
                 git: None,
                 repos: Vec::new(),
+                attached_folders: Vec::new(),
                 launcher: None,
                 code_host: None,
                 worktree_default: false,
@@ -405,6 +407,7 @@ impl Workspaces {
                     "identity",
                     "copies",
                     "repos",
+                    "attachedFolders",
                     "chief",
                     "agents",
                     "standing",
@@ -632,6 +635,85 @@ impl Workspaces {
             for repo in &mut project.repos {
                 repo.primary = repo.id == repo_id;
             }
+            Ok(project.clone())
+        })
+    }
+
+    /// Attaches an existing local folder at `path` to `project_id`. Idempotent when `path` is
+    /// already attached (updates alias if provided).
+    pub fn attach_project_folder(
+        &self,
+        project_id: &str,
+        path: PathBuf,
+        name: Option<String>,
+    ) -> CoreResult<ProjectInfo> {
+        let path = canonical_path(&path);
+        self.change(|saved| {
+            let updated = {
+                let project = saved
+                    .projects
+                    .iter_mut()
+                    .find(|project| project.id == project_id)
+                    .ok_or_else(|| CoreError::from("that project is not on this host"))?;
+                if project.space_home {
+                    return Err(
+                        "a space home cannot attach folders directly; attach folders to a project in the space"
+                            .into(),
+                    );
+                }
+                if let Some(existing) = project
+                    .attached_folders
+                    .iter_mut()
+                    .find(|folder| canonical_path(&folder.path) == path)
+                {
+                    if let Some(alias) = name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|alias| !alias.is_empty())
+                    {
+                        existing.name = alias.chars().take(MAX_TITLE_CHARS).collect();
+                    }
+                    project.clone()
+                } else {
+                    if project.attached_folders.len() >= MAX_PROJECT_FOLDERS {
+                        return Err(
+                            "this project already has as many attached folders as it can".into(),
+                        );
+                    }
+                    let folder = make_project_folder(path.clone(), name);
+                    project.attached_folders.push(folder);
+                    project.clone()
+                }
+            };
+            check_project(&updated, saved)?;
+            Ok(updated)
+        })
+    }
+
+    /// Detaches an attached folder (by `folder_id` or exact/canonical path) from `project_id`
+    /// without touching files on disk.
+    pub fn detach_project_folder(
+        &self,
+        project_id: &str,
+        folder_spec: &str,
+    ) -> CoreResult<ProjectInfo> {
+        let spec_path = canonical_path(Path::new(folder_spec));
+        self.change(|saved| {
+            let project = saved
+                .projects
+                .iter_mut()
+                .find(|project| project.id == project_id)
+                .ok_or_else(|| CoreError::from("that project is not on this host"))?;
+            let pos = project
+                .attached_folders
+                .iter()
+                .position(|folder| {
+                    folder.id == folder_spec
+                        || folder.path == Path::new(folder_spec)
+                        || canonical_path(&folder.path) == spec_path
+                })
+                .ok_or_else(|| CoreError::from("that folder is not attached to this project"))?;
+            project.attached_folders.remove(pos);
             Ok(project.clone())
         })
     }
@@ -1113,6 +1195,35 @@ impl Workspaces {
         paths
     }
 
+    /// Every unique local path to watch for file changes across projects: all `tracked_paths()`
+    /// plus every non-git folder attached via `attached_folders`.
+    pub fn watched_paths(&self) -> Vec<PathBuf> {
+        let published = self.published.locked();
+        let mut seen = HashSet::new();
+        let mut paths = Vec::new();
+        for project in &published.saved.projects {
+            if !project.space_home && !self.is_managed_project(&project.path) {
+                let key = canonical_path(&project.path);
+                if seen.insert(key) {
+                    paths.push(project.path.clone());
+                }
+            }
+            for (_, repo_path) in project.local_repos() {
+                let key = canonical_path(repo_path);
+                if seen.insert(key) {
+                    paths.push(repo_path.to_path_buf());
+                }
+            }
+            for folder in &project.attached_folders {
+                let key = canonical_path(&folder.path);
+                if seen.insert(key) {
+                    paths.push(folder.path.clone());
+                }
+            }
+        }
+        paths
+    }
+
     /// How many open projects on this host currently reference the canonical checkout at
     /// `repo_path` (either as a locally attached repo or as a non-managed project folder).
     pub fn repo_refcount(&self, repo_path: &Path) -> usize {
@@ -1183,15 +1294,21 @@ impl Workspaces {
         {
             return canonical_path(home).to_string_lossy().into_owned();
         }
-        // Check attached repositories when `cwd` sits inside an external repo attached to a
-        // single project.
+        // Check attached repositories and attached folders when `cwd` sits inside an external
+        // root attached to a single project.
         let mut matching_projects: Vec<(usize, PathBuf)> = Vec::new();
         for project in &projects {
             if let Some(best_len) = project
                 .local_repos()
                 .map(|(_, path)| canonical_path(path))
-                .filter(|repo_path| resolved.starts_with(repo_path))
-                .map(|repo_path| repo_path.as_os_str().len())
+                .chain(
+                    project
+                        .attached_folders
+                        .iter()
+                        .map(|folder| canonical_path(&folder.path)),
+                )
+                .filter(|root_path| resolved.starts_with(root_path))
+                .map(|root_path| root_path.as_os_str().len())
                 .max()
             {
                 matching_projects.push((best_len, canonical_path(&project.path)));
@@ -1545,6 +1662,21 @@ pub(super) fn check_project(project: &ProjectInfo, saved: &Saved) -> CoreResult<
     if project.repos.len() > MAX_PROJECT_REPOS {
         return Err("the project has more attached repositories than the core keeps".into());
     }
+    if project.attached_folders.len() > MAX_PROJECT_FOLDERS {
+        return Err("the project has more attached folders than the core keeps".into());
+    }
+    for folder in &project.attached_folders {
+        if folder.id.is_empty()
+            || folder.name.is_empty()
+            || too_long(&folder.id, MAX_FIELD_CHARS)
+            || too_long(&folder.name, MAX_TITLE_CHARS)
+        {
+            return Err("an attached folder has a field outside the core's limits".into());
+        }
+        if !folder.path.is_absolute() {
+            return Err(format!("folder {} has no absolute path", folder.name).into());
+        }
+    }
     if project.kept_separate.len() > MAX_PROJECTS
         || (project.kept_separate.iter()).any(|id| id.is_empty() || too_long(id, MAX_FIELD_CHARS))
     {
@@ -1603,6 +1735,28 @@ pub(super) fn make_project_repo(
         default_branch: None,
         suggested_local_path: None,
         existing_project: None,
+    }
+}
+
+pub(super) fn make_project_folder(path: PathBuf, name: Option<String>) -> AttachedFolder {
+    let name = name
+        .map(|name| {
+            name.trim()
+                .chars()
+                .take(MAX_TITLE_CHARS)
+                .collect::<String>()
+        })
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or_else(|| path.display().to_string());
+    AttachedFolder {
+        id: uuid::Uuid::new_v4().to_string(),
+        name,
+        path,
     }
 }
 
@@ -1776,6 +1930,47 @@ pub fn set_primary_project_repo(
     let project = core
         .workspaces()
         .set_primary_project_repo(&project_id, &repo_id)?;
+    (core.workspace_above().projects_changed)(core);
+    core.changed(What::View);
+    Ok(project)
+}
+
+/// Attaches an existing local folder on this host to a project.
+pub async fn attach_project_folder(
+    core: &Arc<Core>,
+    params: AttachProjectFolderParams,
+) -> CoreResult<ProjectInfo> {
+    if !params.path.is_absolute() {
+        return Err("a folder must be an absolute path".into());
+    }
+    let project_id = resolve_project_id(core, &params.project_id)?;
+    let path = params.path;
+    let path = blocking(move || {
+        let path = sikemux_process::files::real_path(&path)
+            .map_err(|error| CoreError::from(format!("{}: {error}", path.display())))?;
+        if !path.is_dir() {
+            return Err(format!("{} is not a folder", path.display()).into());
+        }
+        Ok(path)
+    })
+    .await?;
+    let project = core
+        .workspaces()
+        .attach_project_folder(&project_id, path, params.name)?;
+    (core.workspace_above().projects_changed)(core);
+    core.changed(What::View);
+    Ok(project)
+}
+
+/// Detaches a folder from a project without touching files on disk.
+pub fn detach_project_folder(
+    core: &Core,
+    params: DetachProjectFolderParams,
+) -> CoreResult<ProjectInfo> {
+    let project_id = resolve_project_id(core, &params.project_id)?;
+    let project = core
+        .workspaces()
+        .detach_project_folder(&project_id, &params.folder_id)?;
     (core.workspace_above().projects_changed)(core);
     core.changed(What::View);
     Ok(project)

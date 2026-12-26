@@ -2,9 +2,11 @@
 
 use crate::ui::Clicks;
 use sikemux_calls::call;
-use sikemux_calls::project_files::ProjectFiles as ScannedFiles;
-use sikemux_calls::project_files::ProjectFilesParams;
+use sikemux_calls::project_files::{
+    ProjectFileRoot, ProjectFiles as ScannedFiles, ProjectFilesParams,
+};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -35,6 +37,8 @@ pub struct ProjectFiles {
     pub project: Option<String>,
     scan: Option<u64>,
     pub files: Arc<Vec<String>>,
+    pub roots: Arc<Vec<ProjectFileRoot>>,
+    pub root_indices: Arc<Vec<u16>>,
     /// The project the answer on its way was asked for.
     asked: Option<String>,
 }
@@ -73,34 +77,87 @@ impl ProjectFiles {
             return false;
         }
         self.scan = Some(answer.scan_id);
+        if !answer.roots.is_empty() || answer.files.is_some() {
+            self.roots = Arc::new(answer.roots);
+        }
         if let Some(files) = answer.files {
+            let indices = answer
+                .root_indices
+                .filter(|indices| indices.len() == files.len())
+                .unwrap_or_else(|| vec![0u16; files.len()]);
             self.files = Arc::new(files);
+            self.root_indices = Arc::new(indices);
         } else if let (Some(added), Some(removed)) = (answer.added, answer.removed) {
-            self.files = Arc::new(merged(&self.files, &added, &removed));
+            let added_indices = answer
+                .added_root_indices
+                .filter(|indices| indices.len() == added.len())
+                .unwrap_or_else(|| vec![0u16; added.len()]);
+            let (files, indices) = merged_indexed(
+                &self.files,
+                &self.root_indices,
+                &added,
+                &added_indices,
+                &removed,
+            );
+            self.files = Arc::new(files);
+            self.root_indices = Arc::new(indices);
         } else {
             return false;
         }
         true
     }
+
+    /// Resolves `entry` at `root_index` to its absolute path on disk, falling back to
+    /// `project_path.join(entry)` for single-root or legacy responses.
+    pub fn resolve_path(
+        &self,
+        project_path: &Path,
+        entry: &str,
+        root_index: Option<u16>,
+    ) -> PathBuf {
+        if let Some(root) = root_index.and_then(|idx| self.roots.get(idx as usize)) {
+            return root.resolve(entry);
+        }
+        project_path.join(entry)
+    }
 }
 
-/// `files` without `removed` and with `added`, all three sorted.
-fn merged(files: &[String], added: &[String], removed: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(files.len() + added.len());
-    let (mut removed, mut added) = (removed.iter().peekable(), added.iter().peekable());
-    for file in files {
+/// `files` without `removed` and with `added`, all three sorted, keeping parallel `root_indices`.
+fn merged_indexed(
+    files: &[String],
+    root_indices: &[u16],
+    added: &[String],
+    added_indices: &[u16],
+    removed: &[String],
+) -> (Vec<String>, Vec<u16>) {
+    let mut out_files = Vec::with_capacity(files.len() + added.len());
+    let mut out_indices = Vec::with_capacity(files.len() + added.len());
+    let mut removed = removed.iter().peekable();
+    let mut added = added.iter().zip(added_indices.iter().copied()).peekable();
+    for (pos, file) in files.iter().enumerate() {
+        let idx = root_indices.get(pos).copied().unwrap_or(0);
         while removed.next_if(|path| *path < file).is_some() {}
         if removed.next_if(|path| *path == file).is_some() {
             continue;
         }
-        while let Some(path) = added.next_if(|path| *path < file) {
-            out.push(path.clone());
+        while let Some((path, add_idx)) = added.next_if(|(path, _)| *path < file) {
+            if out_files.last() != Some(path) {
+                out_files.push(path.clone());
+                out_indices.push(add_idx);
+            }
         }
-        out.push(file.clone());
+        if out_files.last() != Some(file) {
+            out_files.push(file.clone());
+            out_indices.push(idx);
+        }
     }
-    out.extend(added.cloned());
-    out.dedup();
-    out
+    for (path, add_idx) in added {
+        if out_files.last() != Some(path) {
+            out_files.push(path.clone());
+            out_indices.push(add_idx);
+        }
+    }
+    (out_files, out_indices)
 }
 
 /// The open finder: what the person typed, and the files it ranks first.
@@ -111,6 +168,8 @@ pub struct Finder {
     shown: Vec<usize>,
     /// The list the places point into.
     ranked: Arc<Vec<String>>,
+    /// Parallel root indices matching `ranked`.
+    ranked_roots: Arc<Vec<u16>>,
     selected: usize,
     scroll: UniformListScrollHandle,
     ranking: Option<Task<()>>,
@@ -142,6 +201,7 @@ impl Finder {
             query: String::new(),
             shown: Vec::new(),
             ranked: Arc::default(),
+            ranked_roots: Arc::default(),
             selected: 0,
             scroll: UniformListScrollHandle::new(),
             ranking: None,
@@ -170,6 +230,13 @@ impl Finder {
             .get(place)
             .and_then(|&file| self.ranked.get(file))
             .map(String::as_str)
+    }
+
+    fn chosen_with_root(&self, place: usize) -> Option<(&str, Option<u16>)> {
+        let &index = self.shown.get(place)?;
+        let file = self.ranked.get(index)?.as_str();
+        let root = self.ranked_roots.get(index).copied();
+        Some((file, root))
     }
 }
 
@@ -211,6 +278,7 @@ impl Workbench {
     /// the last ranking until the new one is in.
     pub fn rank(&mut self, cx: &mut Context<Self>) {
         let files = self.project_files.files.clone();
+        let root_indices = self.project_files.root_indices.clone();
         let Some(finder) = self.overlays.finder.as_mut() else {
             return;
         };
@@ -230,6 +298,7 @@ impl Workbench {
                 if let Some(finder) = bench.overlays.finder.as_mut() {
                     finder.shown = shown;
                     finder.ranked = files;
+                    finder.ranked_roots = root_indices;
                     finder.select(0);
                     bench.parts.redraw(&bench.parts.finder, cx);
                 }
@@ -256,8 +325,10 @@ impl Workbench {
         let (Some(finder), Some(project)) = (self.overlays.finder.as_ref(), self.project()) else {
             return;
         };
-        if let Some(path) = finder.chosen(place) {
-            let path = project.path.join(path);
+        if let Some((entry, root_index)) = finder.chosen_with_root(place) {
+            let path = self
+                .project_files
+                .resolve_path(&project.path, entry, root_index);
             match finder.desk.clone() {
                 Some(agent) => self.open_file_on_desk(&agent, path, None, None, cx),
                 None => self.open_file(&path, cx),
@@ -277,8 +348,10 @@ pub fn overlay(
     let project = bench.project().is_some();
     let empty = if !project {
         Some(t!("open a project to search files"))
-    } else if finder.shown.is_empty() && bench.project_files.files.is_empty() {
+    } else if finder.shown.is_empty() && !bench.project_files.listed() {
         Some(t!("indexing…"))
+    } else if finder.shown.is_empty() && bench.project_files.files.is_empty() {
+        Some(t!("no files yet"))
     } else if finder.shown.is_empty() {
         Some(t!("no matches"))
     } else {

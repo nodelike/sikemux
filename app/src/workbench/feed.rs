@@ -680,12 +680,29 @@ impl Workbench {
         }
         if topic == Topic::Git {
             let root = (self.files.root.as_ref()).map(|root| root.to_string_lossy().into_owned());
-            if project.is_none() || project == root.as_deref() {
-                if self.files.changed(paths) {
+            let matches_project_root = project.is_none()
+                || project == root.as_deref()
+                || project.is_some_and(|changed| {
+                    let changed_path = Path::new(changed);
+                    self.project().is_some_and(|active| {
+                        active.path == changed_path
+                            || active
+                                .local_roots()
+                                .iter()
+                                .any(|local| local.path == changed_path)
+                    })
+                });
+            if matches_project_root {
+                if (project.is_none() || project == root.as_deref()) && self.files.changed(paths) {
                     self.parts.redraw(&self.parts.agents, cx);
                 }
                 if self.overlays.finder.is_some() {
-                    self.project_files.read(root.as_deref(), &self.target());
+                    let target_project = self
+                        .project()
+                        .map(|p| p.path.to_string_lossy().into_owned())
+                        .or(root);
+                    self.project_files
+                        .read(target_project.as_deref(), &self.target());
                 }
             }
         }

@@ -35,6 +35,9 @@ const READ_AHEAD: usize = 24;
 const READ_AHEAD_ROWS: usize = 400;
 /// Rows below the top one that can reach what is pinned over them.
 const PINNED_OVER: usize = 12;
+/// How many dirty repository sections expand and fetch full status eagerly on mount;
+/// clean repositories and additional dirty sections seed collapsed from cached chips.
+const MAX_EAGER_SECTIONS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
@@ -77,11 +80,16 @@ struct Section {
 
 impl Section {
     fn has_files(&self, cx: &App) -> bool {
-        !self.pane.read(cx).review.items().is_empty()
+        let pane = self.pane.read(cx);
+        !pane.review.items().is_empty() || (!pane.is_loaded() && self.listed.changes > 0)
     }
 
     fn is_open(&self, cx: &App) -> bool {
-        !self.shut && self.has_files(cx)
+        !self.shut && !self.pane.read(cx).review.items().is_empty()
+    }
+
+    fn is_clean_listed(&self) -> bool {
+        self.listed.changes == 0 && self.listed.ahead <= 0 && self.listed.behind <= 0
     }
 
     /// Those with changes first, then those with commits to move, then the rest.
@@ -156,6 +164,16 @@ impl RepoStream {
             return;
         }
         let mut kept = std::mem::take(&mut self.sections);
+        let multi = repos.len() > 1;
+        let mut eager_dirty = kept
+            .iter()
+            .filter(|held| {
+                !held.shut
+                    && repos
+                        .iter()
+                        .any(|r| r.path == held.listed.path && r.name == held.listed.name)
+            })
+            .count();
         for (place, repo) in repos.iter().enumerate() {
             let main = main == Some(repo.path.as_str());
             let at = (kept.iter())
@@ -168,11 +186,20 @@ impl RepoStream {
                 self.sections.push(section);
                 continue;
             }
+            let (shut, eager) = if !multi {
+                (false, true)
+            } else if repo.changes > 0 && eager_dirty < MAX_EAGER_SECTIONS {
+                eager_dirty += 1;
+                (false, true)
+            } else {
+                (true, false)
+            };
             let (core, bench) = (self.core.clone(), self.bench.clone());
             let (path, name) = (repo.path.clone(), repo.name.clone());
             let (mode, away, width) = (self.mode, self.out_of_reach.clone(), self.width);
             let pane = cx.new(|cx| {
-                let mut pane = GitPane::section(core, path, name.into(), mode, bench, cx);
+                let mut pane =
+                    GitPane::section_deferred(core, path, name.into(), mode, eager, bench, cx);
                 pane.set_out_of_reach(away, cx);
                 pane.set_width(width);
                 pane
@@ -185,7 +212,7 @@ impl RepoStream {
                 listed: repo.clone(),
                 _redraw: cx.observe(&pane, |_, _, cx| cx.notify()),
                 pane,
-                shut: false,
+                shut,
                 agent: SharedString::default(),
             });
         }
@@ -207,7 +234,30 @@ impl RepoStream {
         paths: Option<&[String]>,
         cx: &mut Context<Self>,
     ) {
-        self.each(cx, |pane, cx| pane.git_moved(project, paths, cx));
+        for section in &self.sections {
+            let loaded = section.pane.read(cx).is_loaded();
+            if loaded || !section.shut {
+                section
+                    .pane
+                    .update(cx, |pane, cx| pane.git_moved(project, paths, cx));
+                continue;
+            }
+            // Collapsed unloaded sections only hydrate when a specific watched change hits their repo.
+            if let Some(project) = project {
+                let repo = section.pane.read(cx).repo.clone();
+                let touched = match paths {
+                    Some(paths) => crate::core::paths_affect_folder(&repo, project, paths, false),
+                    None => {
+                        let repo_path = std::path::Path::new(&repo);
+                        let project_path = std::path::Path::new(project);
+                        repo_path.starts_with(project_path) || project_path.starts_with(repo_path)
+                    }
+                };
+                if touched {
+                    section.pane.update(cx, |pane, cx| pane.ensure_loaded(cx));
+                }
+            }
+        }
     }
 
     /// Shows the commit `hash` in the repository that has it.
@@ -266,6 +316,7 @@ impl RepoStream {
     fn jump_to(&mut self, id: u32, cx: &mut Context<Self>) {
         if let Some(section) = self.sections.iter_mut().find(|held| held.id == id) {
             section.shut = false;
+            section.pane.update(cx, |pane, cx| pane.ensure_loaded(cx));
         }
         self.scroll_to_head(id);
         cx.notify();
@@ -283,6 +334,9 @@ impl RepoStream {
     fn toggle(&mut self, id: u32, pinned: bool, cx: &mut Context<Self>) {
         if let Some(section) = self.sections.iter_mut().find(|held| held.id == id) {
             section.shut = !section.shut;
+            if !section.shut {
+                section.pane.update(cx, |pane, cx| pane.ensure_loaded(cx));
+            }
         }
         if pinned {
             self.scroll_to_head(id);
@@ -301,6 +355,9 @@ impl RepoStream {
         if !folded {
             for section in &mut self.sections {
                 section.shut = false;
+                if section.listed.changes > 0 {
+                    section.pane.update(cx, |pane, cx| pane.ensure_loaded(cx));
+                }
             }
         }
         cx.notify();
@@ -421,20 +478,54 @@ impl RepoStream {
     }
 
     fn sync_all(&mut self, op: BusyOp, cx: &mut Context<Self>) {
-        self.each(cx, |pane, cx| match op {
-            _ if pane.busy.is_some() => {}
-            BusyOp::Pull if pane.behind() > 0 => pane.pull(cx),
-            BusyOp::Push if pane.can_push() => pane.push(cx),
-            BusyOp::Fetch => pane.fetch(cx),
-            _ => {}
-        });
+        for section in &self.sections {
+            let (listed_ahead, listed_behind) = (
+                section.listed.ahead.max(0) as usize,
+                section.listed.behind.max(0) as usize,
+            );
+            section.pane.update(cx, |pane, cx| {
+                if pane.busy.is_some() {
+                    return;
+                }
+                let loaded = pane.status_ok().is_some();
+                match op {
+                    BusyOp::Pull
+                        if (loaded && pane.behind() > 0) || (!loaded && listed_behind > 0) =>
+                    {
+                        pane.ensure_loaded(cx);
+                        pane.pull(cx);
+                    }
+                    BusyOp::Push
+                        if (loaded && pane.can_push()) || (!loaded && listed_ahead > 0) =>
+                    {
+                        pane.ensure_loaded(cx);
+                        pane.push(cx);
+                    }
+                    BusyOp::Fetch => {
+                        pane.ensure_loaded(cx);
+                        pane.fetch(cx);
+                    }
+                    _ => {}
+                }
+            });
+        }
     }
 
     fn top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = Tokens::get(cx).clone();
         let (narrow_760, narrow_660) = (self.narrow_760(), self.narrow_660());
         let panes = || self.sections.iter().map(|section| section.pane.read(cx));
-        let files: usize = panes().map(|pane| pane.review.file_count()).sum();
+        let files: usize = self
+            .sections
+            .iter()
+            .map(|section| {
+                let pane = section.pane.read(cx);
+                match pane.status_ok() {
+                    Some(_) => pane.review.file_count(),
+                    None => section.listed.changes,
+                }
+            })
+            .sum();
         let (adds, dels) = panes().fold((0, 0), |(adds, dels), pane| {
             let (more, fewer) = pane.review.totals();
             (adds + more, dels + fewer)
@@ -444,11 +535,36 @@ impl RepoStream {
             .all(|pane| pane.review.all_folded());
         let busy = |op| panes().any(|pane| pane.busy == Some(op));
         let away = self.out_of_reach.is_some();
-        let to_pull: usize = panes().map(GitPane::behind).sum();
-        let to_push: usize = (panes().filter(|pane| pane.can_push()))
-            .map(GitPane::ahead)
+        let to_pull: usize = self
+            .sections
+            .iter()
+            .map(|section| {
+                let pane = section.pane.read(cx);
+                match pane.status_ok() {
+                    Some(_) => pane.behind(),
+                    None => section.listed.behind.max(0) as usize,
+                }
+            })
             .sum();
-        let in_sync = panes().all(GitPane::in_sync);
+        let to_push: usize = self
+            .sections
+            .iter()
+            .map(|section| {
+                let pane = section.pane.read(cx);
+                match pane.status_ok() {
+                    Some(_) if pane.can_push() => pane.ahead(),
+                    Some(_) => 0,
+                    None => section.listed.ahead.max(0) as usize,
+                }
+            })
+            .sum();
+        let in_sync = self.sections.iter().all(|section| {
+            let pane = section.pane.read(cx);
+            match pane.status_ok() {
+                Some(_) => pane.in_sync(),
+                None => section.is_clean_listed(),
+            }
+        });
         let failed: Vec<u32> = (self.sections.iter())
             .filter(|section| section.pane.read(cx).trouble.is_some())
             .map(|section| section.id)
@@ -950,6 +1066,7 @@ impl RepoStream {
             .id("ahead")
             .clicks(move |_, _, cx| {
                 pane.update(cx, |pane, cx| {
+                    pane.ensure_loaded(cx);
                     let scope = if showing {
                         Scope::Changes
                     } else {
@@ -1023,7 +1140,11 @@ impl RepoStream {
                 .text_color(t.text_tertiary)
                 .into_any_element();
         }
-        if pane.in_sync() {
+        if pane.in_sync()
+            || (pane.status_ok().is_none()
+                && section.is_clean_listed()
+                && !section.listed.branch.is_empty())
+        {
             return in_sync_mark(&t);
         }
         div().into_any_element()
@@ -1052,7 +1173,12 @@ impl RepoStream {
                         .flatten(),
                 )
                 .when(idle, |button| {
-                    button.clicks(move |_, _, cx| view.update(cx, act))
+                    button.clicks(move |_, _, cx| {
+                        view.update(cx, |pane, cx| {
+                            pane.ensure_loaded(cx);
+                            act(pane, cx);
+                        })
+                    })
                 })
                 .child(BarChip {
                     disabled: !idle && !busy,
@@ -1068,7 +1194,13 @@ impl RepoStream {
                 })
         };
 
-        let (ahead, behind) = (pane.ahead(), pane.behind());
+        let (ahead, behind) = match pane.status_ok() {
+            Some(_) => (pane.ahead(), pane.behind()),
+            None => (
+                section.listed.ahead.max(0) as usize,
+                section.listed.behind.max(0) as usize,
+            ),
+        };
         let remote = pane.remote();
         let pull = (behind > 0 || pane.busy == Some(BusyOp::Pull)).then(|| {
             button(

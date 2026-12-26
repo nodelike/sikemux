@@ -52,6 +52,7 @@ fn project() -> ProjectInfo {
         code_hosts: Default::default(),
         identity: None,
         repos: Vec::new(),
+        attached_folders: Vec::new(),
         copies: Vec::new(),
         git: None,
         launcher: None,

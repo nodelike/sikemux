@@ -912,7 +912,7 @@ impl Workbench {
         let project = self
             .project()
             .map(|project| project.path.to_string_lossy().into_owned());
-        if self.project_files.project != project || self.project_files.files.is_empty() {
+        if self.project_files.project != project || !self.project_files.listed() {
             self.project_files
                 .read(project.as_deref(), &self.chat_target(agent));
         }

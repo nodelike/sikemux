@@ -12,9 +12,9 @@ use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::workspace::AddProjectParams;
 pub use sikemux_calls::workspace::{AgentPatch, UpdateAgentParams};
 pub use sikemux_calls::workspace::{
-    AttachProjectRepoParams, CloseAgentsParams, DefaultsParams, DetachProjectRepoParams,
-    MoveProjectParams, ProjectReposParams, RemoveProjectParams, SetPrimaryProjectRepoParams,
-    SpacesParams, UpdateProjectParams,
+    AttachProjectFolderParams, AttachProjectRepoParams, CloseAgentsParams, DefaultsParams,
+    DetachProjectFolderParams, DetachProjectRepoParams, MoveProjectParams, ProjectReposParams,
+    RemoveProjectParams, SetPrimaryProjectRepoParams, SpacesParams, UpdateProjectParams,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -38,8 +38,8 @@ use crate::sessions::recent::{self as saved_chats, RecentProvider, RecentRequest
 use sikemux_view::device::RecentInfo;
 use sikemux_view::prefs::{PreferenceChange, ProjectSort};
 use sikemux_view::workspace::{
-    AttachedRepo, Backdrop, LauncherInfo, PinnedChat, ProjectInfo, RecentModel, SpaceInfo,
-    Workspace, WorkspaceAgent,
+    AttachedFolder, AttachedRepo, Backdrop, LauncherInfo, PinnedChat, ProjectInfo, RecentModel,
+    SpaceInfo, Workspace, WorkspaceAgent,
 };
 use sikemux_wire::protocol::{ChatAccount, ChatInfo, ChatLaunch, ChatState, SessionInfo};
 
@@ -73,10 +73,10 @@ pub use merging::{MergedFolder, ProjectsAdded, ProjectsBefore};
 pub(crate) use projects::drop_project;
 use projects::*;
 pub use projects::{
-    add_project, attach_project_repo, detach_project_repo, is_managed_host_mirror,
-    is_managed_project, is_managed_project_in, move_project, project_of, project_repos,
-    remove_project, set_defaults, set_primary_project_repo, set_spaces, sort_projects,
-    update_project, AddProjectParamsExt,
+    add_project, attach_project_folder, attach_project_repo, detach_project_folder,
+    detach_project_repo, is_managed_host_mirror, is_managed_project, is_managed_project_in,
+    move_project, project_of, project_repos, remove_project, set_defaults,
+    set_primary_project_repo, set_spaces, sort_projects, update_project, AddProjectParamsExt,
 };
 
 pub use launchers::*;
@@ -88,6 +88,7 @@ pub use recent::*;
 const VERSION: u32 = 8;
 const MAX_PROJECTS: usize = 512;
 const MAX_PROJECT_REPOS: usize = 64;
+const MAX_PROJECT_FOLDERS: usize = 64;
 const MAX_SPACES: usize = 64;
 const MAX_PINNED: usize = 256;
 const MAX_LAUNCHERS: usize = 64;

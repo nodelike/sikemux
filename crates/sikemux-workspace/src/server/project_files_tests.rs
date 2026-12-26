@@ -192,6 +192,9 @@ fn encoded_path_budget_covers_json_escaping_and_incremental_rejection() {
         files: Some(files.clone()),
         added: None,
         removed: None,
+        roots: Vec::new(),
+        root_indices: None,
+        added_root_indices: None,
     })
     .unwrap();
     assert!(serialized.len() <= encoded + 1024);

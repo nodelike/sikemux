@@ -332,6 +332,8 @@ calls! { core, client, method, params;
     },
     "detachProjectRepo" = DetachProjectRepo: Owner, counted => workspace::detach_project_repo(&core, params)?,
     "setPrimaryProjectRepo" = SetPrimaryProjectRepo: Owner, counted => workspace::set_primary_project_repo(&core, params)?,
+    "attachProjectFolder" = AttachProjectFolder: Owner, counted => workspace::attach_project_folder(&core, params).await?,
+    "detachProjectFolder" = DetachProjectFolder: Owner, counted => workspace::detach_project_folder(&core, params)?,
     "setSpaces" = SetSpaces: Owner, counted => {
         workspace::set_spaces(&core, params)?;
         super::org_spaces::link(&core);
@@ -519,10 +521,27 @@ calls! { core, client, method, params;
         remote::change_device(&core, params)?
     },
     "projectFiles" = ProjectFiles: Full => {
-        blocking(move || super::project_files::read(params).map_err(CoreError::from)).await?
+        let project = core.workspaces().project_by_path_or_id(&params.project);
+        blocking(move || match project {
+            Some(project) => {
+                let roots = project_indexed_roots(&project);
+                super::project_files::read_roots(&roots, params.since).map_err(CoreError::from)
+            }
+            None => super::project_files::read(params).map_err(CoreError::from),
+        })
+        .await?
     },
     "projectEntries" = ProjectEntries: Full => {
-        blocking(move || super::project_files::entries(params).map_err(CoreError::from)).await?
+        let project = core.workspaces().project_by_path_or_id(&params.project);
+        blocking(move || match project {
+            Some(project) => {
+                let roots = project_indexed_roots(&project);
+                super::project_files::entries_roots(&roots, &params.query, params.limit)
+                    .map_err(CoreError::from)
+            }
+            None => super::project_files::entries(params).map_err(CoreError::from),
+        })
+        .await?
     },
     "streamCancel" = StreamCancel: Watch => core.streams().cancel(client.id, params.stream),
     "projectRoots" = ProjectRoots: Full => {
@@ -1351,6 +1370,36 @@ async fn signs_if(core: &Core, client: &ClientConn, signing: bool, what: &str) -
 
 fn answer(result: impl Serialize) -> CoreResult<Value> {
     Ok(serde_json::to_value(result)?)
+}
+
+fn project_indexed_roots(
+    project: &sikemux_view::workspace::ProjectInfo,
+) -> Vec<super::project_files::IndexedRoot> {
+    let local = project.local_roots();
+    if !local.is_empty() {
+        return local
+            .into_iter()
+            .filter(|root| root.path.is_dir())
+            .map(|root| super::project_files::IndexedRoot {
+                name: root.name,
+                path: root.path,
+                kind: match root.kind {
+                    sikemux_view::workspace::LocalRootKind::Repo => "repo",
+                    sikemux_view::workspace::LocalRootKind::Folder => "folder",
+                    sikemux_view::workspace::LocalRootKind::Project => "project",
+                },
+            })
+            .collect();
+    }
+    if project.path.is_dir() {
+        vec![super::project_files::IndexedRoot {
+            name: project.name.clone(),
+            path: project.path.clone(),
+            kind: "library",
+        }]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Where the person's own agent detection rules live.

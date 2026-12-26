@@ -163,6 +163,7 @@ pub struct GitPane {
     pub(super) section: Option<SharedString>,
     pub(super) trouble: Option<Trouble>,
     pub(super) outcome: Option<(SharedString, Instant)>,
+    loaded: bool,
     reading: bool,
     read_again: bool,
     pub(super) ask: Option<AskDraft>,
@@ -227,6 +228,7 @@ impl GitPane {
             section: None,
             trouble: None,
             outcome: None,
+            loaded: true,
             reading: false,
             read_again: false,
             ask: None,
@@ -238,21 +240,66 @@ impl GitPane {
         pane
     }
 
-    /// The pane behind one repository of a stream, which reads its own status and tells how its
-    /// syncs went in place.
-    pub(super) fn section(
+    /// The pane behind one repository of a stream. When `eager` is false, it renders from
+    /// the project's listed chip until first expanded or interacted with.
+    pub(super) fn section_deferred(
         core: Target,
         repo: String,
         name: SharedString,
         mode: DiffMode,
+        eager: bool,
         bench: WeakEntity<Workbench>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut pane = Self::new(core, repo, bench, cx);
-        pane.section = Some(name);
-        pane.review = Review::shut(mode);
-        pane.refresh_status(cx);
+        let mut pane = Self {
+            core,
+            out_of_reach: None,
+            project_repo: repo.clone(),
+            repo,
+            code_host: None,
+            status: None,
+            worktrees: Vec::new(),
+            scope: Scope::Changes,
+            to_push: None,
+            to_push_loading: false,
+            scope_error: None,
+            busy: None,
+            fetched_at: None,
+            review: Review::shut(mode),
+            bench,
+            owners: Owners::default(),
+            commit_lines: CommitLines::default(),
+            asked_commit: None,
+            pane_width: 0.,
+            section: Some(name),
+            trouble: None,
+            outcome: None,
+            loaded: eager,
+            reading: false,
+            read_again: false,
+            ask: None,
+            asked: Vec::new(),
+            flash_card: None,
+            focus: cx.focus_handle(),
+        };
+        if eager {
+            pane.read_worktrees(cx);
+            pane.refresh_status(cx);
+        }
         pane
+    }
+
+    pub(super) fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub(super) fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        self.read_worktrees(cx);
+        self.refresh_status(cx);
     }
 
     pub fn take_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {

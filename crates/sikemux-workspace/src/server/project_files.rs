@@ -5,7 +5,9 @@
 //! exactly what the person jumps to, so a fixed list of build, dependency and
 //! cache folders is left out instead.
 
-pub use sikemux_calls::project_files::{ProjectEntriesParams, ProjectFiles, ProjectFilesParams};
+pub use sikemux_calls::project_files::{
+    ProjectEntriesParams, ProjectFileRoot, ProjectFiles, ProjectFilesParams,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -33,8 +35,18 @@ const KEPT_CHANGES: usize = 16;
 /// A change bigger than this is not kept; its readers get the whole list.
 const MAX_KEPT_CHANGE_PATHS: usize = 20_000;
 
-static NEXT_SCAN_ID: AtomicU64 = AtomicU64::new(1);
+/// Stable non-zero scan id returned for a ready 0-root project (never hangs in "indexing...").
+const EMPTY_SCAN_ID: u64 = 1;
+static NEXT_SCAN_ID: AtomicU64 = AtomicU64::new(2);
 static NEXT_CACHE_ACCESS: AtomicU64 = AtomicU64::new(1);
+
+/// One local directory root to index as part of a project's file search snapshot.
+#[derive(Debug, Clone)]
+pub struct IndexedRoot {
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: &'static str,
+}
 
 #[derive(Clone)]
 struct ProjectEntry {
@@ -146,6 +158,9 @@ pub fn forget_prefix(old_root: &Path, old_worktrees: &Path) {
             || real_wt.as_deref().is_some_and(|r| path.starts_with(r))
     };
     cache().locked().retain(|key, _| !matches(key));
+    multi_cache()
+        .locked()
+        .retain(|keys, _| !keys.iter().any(|(root_key, _)| matches(root_key)));
 }
 
 /// The most entries `projectEntries` answers with.
@@ -388,6 +403,9 @@ impl Slot {
             files: Some((*entry.files).clone()),
             added: None,
             removed: None,
+            roots: Vec::new(),
+            root_indices: None,
+            added_root_indices: None,
         };
         let Some(since) = since else {
             return Some(whole());
@@ -398,6 +416,9 @@ impl Slot {
                 files: None,
                 added: None,
                 removed: None,
+                roots: Vec::new(),
+                root_indices: None,
+                added_root_indices: None,
             });
         }
         let Some(start) = self.changes.iter().position(|change| change.from == since) else {
@@ -426,6 +447,9 @@ impl Slot {
             files: None,
             added: Some(sorted(added)),
             removed: Some(sorted(removed)),
+            roots: Vec::new(),
+            root_indices: None,
+            added_root_indices: None,
         })
     }
 }
@@ -533,6 +557,331 @@ pub fn entries(params: ProjectEntriesParams) -> Result<Vec<crate::fuzzy::Project
     };
     let limit = params.limit.min(MAX_ENTRIES);
     Ok(crate::fuzzy::rank_entries(&params.query, &files, limit))
+}
+
+struct MultiEntry {
+    root_scan_ids: Vec<u64>,
+    scan_id: u64,
+    files: Arc<Vec<String>>,
+    root_indices: Arc<Vec<u16>>,
+    changes: VecDeque<MultiChange>,
+    last_used: u64,
+}
+
+struct MultiChange {
+    from: u64,
+    added: Vec<String>,
+    added_root_indices: Vec<u16>,
+    removed: Vec<String>,
+}
+
+type MultiCacheKey = Vec<(String, String)>;
+type MultiCaches = Mutex<HashMap<MultiCacheKey, MultiEntry>>;
+
+fn multi_cache() -> &'static MultiCaches {
+    static MULTI_CACHE: OnceLock<MultiCaches> = OnceLock::new();
+    MULTI_CACHE.get_or_init(Default::default)
+}
+
+fn sanitize_root_label(name: &str, path: &Path) -> String {
+    let trimmed = name.trim();
+    let raw = if !trimmed.is_empty() {
+        trimmed.to_owned()
+    } else {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "root".to_owned())
+    };
+    raw.replace(['/', '\\'], "-")
+}
+
+fn resolve_indexed_roots(roots: &[IndexedRoot]) -> Vec<(String, ProjectFileRoot)> {
+    let mut deduped: Vec<(String, String, &'static str)> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    for root in roots {
+        let Ok(key) = repo_key(&root.path.to_string_lossy()) else {
+            continue;
+        };
+        if !Path::new(&key).is_dir() || !seen_keys.insert(key.clone()) {
+            continue;
+        }
+        let label = sanitize_root_label(&root.name, Path::new(&key));
+        deduped.push((key, label, root.kind));
+    }
+    let multi = deduped.len() > 1;
+    let mut used_prefixes: HashSet<String> = HashSet::new();
+    deduped
+        .into_iter()
+        .map(|(key, label, kind)| {
+            let prefix = if multi {
+                let mut candidate = label.clone();
+                let mut n = 2usize;
+                while !used_prefixes.insert(candidate.to_lowercase()) {
+                    candidate = format!("{label} ({n})");
+                    n += 1;
+                }
+                Some(candidate)
+            } else {
+                None
+            };
+            let meta = ProjectFileRoot {
+                name: label,
+                path: key.clone(),
+                kind: Some(kind.to_owned()),
+                prefix,
+            };
+            (key, meta)
+        })
+        .collect()
+}
+
+fn difference_indexed(
+    old_files: &[String],
+    new_files: &[String],
+    new_indices: &[u16],
+) -> (Vec<String>, Vec<u16>, Vec<String>) {
+    let (mut added, mut added_indices, mut removed) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut at_old, mut at_new) = (0, 0);
+    while at_old < old_files.len() || at_new < new_files.len() {
+        match (old_files.get(at_old), new_files.get(at_new)) {
+            (Some(was), Some(is)) if was == is => {
+                at_old += 1;
+                at_new += 1;
+            }
+            (Some(was), Some(is)) if was < is => {
+                removed.push(was.clone());
+                at_old += 1;
+            }
+            (_, Some(is)) => {
+                added.push(is.clone());
+                added_indices.push(new_indices.get(at_new).copied().unwrap_or(0));
+                at_new += 1;
+            }
+            (Some(was), None) => {
+                removed.push(was.clone());
+                at_old += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    (added, added_indices, removed)
+}
+
+fn answer_multi(
+    entry: &MultiEntry,
+    roots: Vec<ProjectFileRoot>,
+    since: Option<u64>,
+) -> ProjectFiles {
+    let whole = |roots: Vec<ProjectFileRoot>| ProjectFiles {
+        scan_id: entry.scan_id,
+        files: Some((*entry.files).clone()),
+        added: None,
+        removed: None,
+        roots,
+        root_indices: Some((*entry.root_indices).clone()),
+        added_root_indices: None,
+    };
+    let Some(since) = since else {
+        return whole(roots);
+    };
+    if since == entry.scan_id {
+        return ProjectFiles {
+            scan_id: entry.scan_id,
+            files: None,
+            added: None,
+            removed: None,
+            roots,
+            root_indices: None,
+            added_root_indices: None,
+        };
+    }
+    let Some(start) = entry.changes.iter().position(|change| change.from == since) else {
+        return whole(roots);
+    };
+    let mut added: HashMap<String, u16> = HashMap::new();
+    let mut removed: HashSet<String> = HashSet::new();
+    for change in entry.changes.range(start..) {
+        for path in &change.removed {
+            if added.remove(path).is_none() {
+                removed.insert(path.clone());
+            }
+        }
+        for (path, &root_idx) in change.added.iter().zip(&change.added_root_indices) {
+            if !removed.remove(path) {
+                added.insert(path.clone(), root_idx);
+            }
+        }
+    }
+    let mut added_pairs: Vec<(String, u16)> = added.into_iter().collect();
+    added_pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let (added_paths, added_indices): (Vec<String>, Vec<u16>) = added_pairs.into_iter().unzip();
+    let mut removed_paths: Vec<String> = removed.into_iter().collect();
+    removed_paths.sort_unstable();
+    ProjectFiles {
+        scan_id: entry.scan_id,
+        files: None,
+        added: Some(added_paths),
+        removed: Some(removed_paths),
+        roots,
+        root_indices: None,
+        added_root_indices: Some(added_indices),
+    }
+}
+
+/// Every file across all `roots` of a project, carrying a `roots` table and parallel
+/// `root_indices` / `added_root_indices`. Returns a ready empty snapshot when `roots` has no
+/// existing directories (0-repo projects never hang in "indexing...").
+pub fn read_roots(roots: &[IndexedRoot], since: Option<u64>) -> Result<ProjectFiles, String> {
+    let resolved = resolve_indexed_roots(roots);
+    if resolved.is_empty() {
+        return Ok(if since == Some(EMPTY_SCAN_ID) {
+            ProjectFiles {
+                scan_id: EMPTY_SCAN_ID,
+                files: None,
+                added: None,
+                removed: None,
+                roots: Vec::new(),
+                root_indices: None,
+                added_root_indices: None,
+            }
+        } else {
+            ProjectFiles {
+                scan_id: EMPTY_SCAN_ID,
+                files: Some(Vec::new()),
+                added: None,
+                removed: None,
+                roots: Vec::new(),
+                root_indices: Some(Vec::new()),
+                added_root_indices: None,
+            }
+        });
+    }
+    if resolved.len() == 1 {
+        let Some((key, meta)) = resolved.into_iter().next() else {
+            return Err(NOT_LISTED.to_owned());
+        };
+        let cell = project_cache(&key)?;
+        let mut slot = cell.slot.locked();
+        slot.catch_up(&key)?;
+        let mut answer = slot.answer(since).ok_or_else(|| NOT_LISTED.to_owned())?;
+        answer.root_indices = answer.files.as_ref().map(|files| vec![0u16; files.len()]);
+        answer.added_root_indices = answer.added.as_ref().map(|added| vec![0u16; added.len()]);
+        answer.roots = vec![meta];
+        return Ok(answer);
+    }
+
+    let mut per_root: Vec<(u64, Arc<Vec<String>>)> = Vec::with_capacity(resolved.len());
+    for (key, _) in &resolved {
+        let cell = project_cache(key)?;
+        let mut slot = cell.slot.locked();
+        slot.catch_up(key)?;
+        let entry = slot.entry.as_ref().ok_or_else(|| NOT_LISTED.to_owned())?;
+        per_root.push((entry.scan_id, entry.files.clone()));
+    }
+
+    let root_scan_ids: Vec<u64> = per_root.iter().map(|(id, _)| *id).collect();
+    let cache_key: MultiCacheKey = resolved
+        .iter()
+        .map(|(key, meta)| (key.clone(), meta.prefix.clone().unwrap_or_default()))
+        .collect();
+    let roots_meta: Vec<ProjectFileRoot> = resolved.into_iter().map(|(_, meta)| meta).collect();
+
+    let mut caches = multi_cache().locked();
+    if let Some(existing) = caches.get_mut(&cache_key) {
+        existing.last_used = next_cache_access();
+        if existing.root_scan_ids == root_scan_ids {
+            return Ok(answer_multi(existing, roots_meta, since));
+        }
+    }
+
+    let total_files: usize = per_root.iter().map(|(_, files)| files.len()).sum();
+    let mut pairs: Vec<(String, u16)> = Vec::with_capacity(total_files.min(MAX_PROJECT_FILES));
+    let mut encoded_bytes = 0usize;
+    'outer: for (root_idx, ((_, files), meta)) in per_root.iter().zip(&roots_meta).enumerate() {
+        let Ok(root_u16) = u16::try_from(root_idx) else {
+            break;
+        };
+        let prefix = meta.prefix.as_deref().unwrap_or(&meta.name);
+        for file in files.iter() {
+            let entry = format!("{prefix}/{file}");
+            encoded_bytes = match encoded_bytes.checked_add(encoded_path_upper_bound(&entry)) {
+                Some(bytes) if bytes <= MAX_PROJECT_ENCODED_PATH_BYTES => bytes,
+                _ => break 'outer,
+            };
+            pairs.push((entry, root_u16));
+            if pairs.len() >= MAX_PROJECT_FILES {
+                break 'outer;
+            }
+        }
+    }
+    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    pairs.dedup_by(|a, b| a.0 == b.0);
+    let (files, root_indices): (Vec<String>, Vec<u16>) = pairs.into_iter().unzip();
+
+    while caches.len() >= MAX_PROJECT_CACHE_ENTRIES && !caches.contains_key(&cache_key) {
+        if let Some(evict) = caches
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(k, _)| k.clone())
+        {
+            caches.remove(&evict);
+        } else {
+            break;
+        }
+    }
+
+    let now_used = next_cache_access();
+    let entry = match caches.get_mut(&cache_key) {
+        Some(existing) => {
+            let (added, added_root_indices, removed) =
+                difference_indexed(&existing.files, &files, &root_indices);
+            existing.root_scan_ids = root_scan_ids;
+            existing.last_used = now_used;
+            if !added.is_empty() || !removed.is_empty() {
+                let prev_scan = existing.scan_id;
+                existing.scan_id = next_scan_id();
+                if added.len() + removed.len() <= MAX_KEPT_CHANGE_PATHS {
+                    if existing.changes.len() == KEPT_CHANGES {
+                        existing.changes.pop_front();
+                    }
+                    existing.changes.push_back(MultiChange {
+                        from: prev_scan,
+                        added,
+                        added_root_indices,
+                        removed,
+                    });
+                } else {
+                    existing.changes.clear();
+                }
+                existing.files = Arc::new(files);
+                existing.root_indices = Arc::new(root_indices);
+            }
+            existing
+        }
+        None => caches.entry(cache_key).or_insert_with(|| MultiEntry {
+            root_scan_ids,
+            scan_id: next_scan_id(),
+            files: Arc::new(files),
+            root_indices: Arc::new(root_indices),
+            changes: VecDeque::new(),
+            last_used: now_used,
+        }),
+    };
+    Ok(answer_multi(entry, roots_meta, since))
+}
+
+/// Multi-root equivalent of [`entries`], falling back cleanly to empty when `roots` has no
+/// existing directories.
+pub fn entries_roots(
+    roots: &[IndexedRoot],
+    query: &str,
+    limit: usize,
+) -> Result<Vec<crate::fuzzy::ProjectEntry>, String> {
+    let snapshot = read_roots(roots, None)?;
+    let files = snapshot.files.unwrap_or_default();
+    let limit = limit.min(MAX_ENTRIES);
+    Ok(crate::fuzzy::rank_entries(query, &files, limit))
 }
 
 fn normalized_relative(repo_root: &Path, path: &Path) -> Result<Option<PathBuf>, ()> {

@@ -200,6 +200,7 @@ fn sample_device_view() -> DeviceView {
             code_hosts: BTreeMap::new(),
             identity: Some("github.com/nodelike/sikemux".into()),
             repos: Vec::new(),
+            attached_folders: Vec::new(),
             copies: Vec::new(),
             git: Some(ProjectGit {
                 branch: "main".into(),
@@ -243,6 +244,7 @@ fn sample_device_view() -> DeviceView {
             code_hosts: BTreeMap::new(),
             identity: None,
             repos: Vec::new(),
+            attached_folders: Vec::new(),
             copies: Vec::new(),
             git: Some(ProjectGit {
                 branch: "main".into(),
@@ -286,6 +288,7 @@ fn sample_device_view() -> DeviceView {
             code_hosts: BTreeMap::new(),
             identity: None,
             repos: Vec::new(),
+            attached_folders: Vec::new(),
             copies: Vec::new(),
             git: Some(ProjectGit {
                 branch: "feat/cuda".into(),
