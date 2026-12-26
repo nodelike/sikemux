@@ -199,7 +199,8 @@ made for other apps.
   then 12.5 medium words in quiet ink and a chevron right after them, over a 1px hairline
   the width of the column. Live, it says what the agent is doing and how long the turn has
   run (`Running pnpm test · 41s`, else `Working for 41s`), with one line of the latest
-  thought under the hairline until the reply starts, and `Waiting for you · 41s of work`
+  thought under the hairline until the reply starts (its newest finished sentence, the next
+  one rising in over it, each held long enough to read), and `Waiting for you · 41s of work`
   beside the mark when a question holds it. Settled, it says what the core counted in
   `fold.did`: the first two kinds as phrases, then the rest as a count (`Worked for 54s ·
   edited 2 files, ran 1 command, 3 more`), or `7 tool calls` when no kind has a name;
