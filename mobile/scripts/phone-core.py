@@ -53,7 +53,15 @@ def dependency_tables(manifest):
 
 def local_crates():
     """Each local crate the phone library links, by path, with the package names it depends on."""
-    workspace = read_toml("Cargo.toml").get("workspace", {}).get("dependencies", {})
+    root = read_toml("Cargo.toml")
+    workspace = root.get("workspace", {}).get("dependencies", {})
+    patches = {
+        read_toml(f"{path}/Cargo.toml")["package"]["name"]: path
+        for table in root.get("patch", {}).values()
+        for spec in table.values()
+        if isinstance(spec, dict) and "path" in spec
+        for path in (os.path.normpath(spec["path"]),)
+    }
     crates, todo = {}, [ROOT_CRATE]
     while todo:
         crate = todo.pop()
@@ -68,9 +76,12 @@ def local_crates():
                     spec, base = (workspace.get(name) if isinstance(workspace.get(name), dict) else {}), "."
                 else:
                     base = crate
-                names.add(spec.get("package", name))
+                package = spec.get("package", name)
+                names.add(package)
                 if "path" in spec:
                     todo.append(os.path.normpath(os.path.join(base, spec["path"])))
+                elif package in patches:
+                    todo.append(patches[package])
         crates[crate] = (manifest["package"]["name"], names)
     return crates
 
