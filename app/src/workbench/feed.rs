@@ -375,6 +375,9 @@ impl Workbench {
         if prev.attentions != next.attentions {
             dirty |= PartSet::BAR | PartSet::SIDE | PartSet::AGENTS;
         }
+        if prev.attention != next.attention && here {
+            dirty |= PartSet::STAGE;
+        }
         if prev.recent != next.recent && in_front {
             dirty |= PartSet::AGENTS;
             if finder_open {

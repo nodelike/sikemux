@@ -1,4 +1,3 @@
-mod attention;
 mod automation;
 mod general;
 mod layout;
@@ -11,7 +10,6 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{div, px, AnyElement, App, Context, Entity, IntoElement, ParentElement, Styled};
 use sikemux_view::playbook::{Playbook, RunsAlone};
 
-use self::attention::{attention_group, outbound_group};
 use self::automation::{automation_group, schedule};
 use self::general::{general_group, remove_footer};
 use self::layout::gutter_group;
@@ -20,9 +18,11 @@ use self::trust::trust_group;
 use self::work::work_landing_group;
 use super::{new_trigger, PlaybookTab};
 use crate::theme::{self, Tokens, TEXT_XS_H};
+use crate::ui::{Button, Variant};
 use crate::workbench::Workbench;
 
 pub(super) use automation::{sentence, WEEKDAYS};
+pub(crate) use layout::{clickable_pill, quiet_word_pill};
 
 pub(super) fn filter_count(
     bench: &Workbench,
@@ -52,10 +52,7 @@ pub(super) fn filter_count(
         format!("check command {check_text}"),
         "new checkouts setup verify fresh checkout sikemux.json".to_owned(),
         "ports heavy commands one at a time".to_owned(),
-        "attention decision decks quiet hours always rings seen for me daily cap host-wide"
-            .to_owned(),
-        "outbound limits enabled email slack discord stable releases digest reject limit host-wide"
-            .to_owned(),
+        "same for every project notifications limits quiet hours outbound host-wide".to_owned(),
         "trust graduate decide without asking".to_owned(),
         "remove from sikemux".to_owned(),
     ];
@@ -129,34 +126,6 @@ pub(super) fn page(
         ));
     }
 
-    if let Some(attention_rows) = attention_group(bench, query, narrow_rows, this, cx) {
-        groups.push(gutter_group(
-            t!("Attention"),
-            None,
-            t!("Host-wide rules for when agents may reach you."),
-            None,
-            attention_rows,
-            wide,
-            groups.is_empty(),
-            cx,
-        ));
-    }
-
-    if let Some((outbound_action, outbound_rows)) =
-        outbound_group(bench, query, narrow_rows, this, cx)
-    {
-        groups.push(gutter_group(
-            t!("Outbound"),
-            None,
-            t!("Host-wide limits on what agents may send, and how often."),
-            outbound_action,
-            outbound_rows,
-            wide,
-            groups.is_empty(),
-            cx,
-        ));
-    }
-
     if let Some(trust_rows) = trust_group(bench, playbook, folder, query, narrow_rows, this, cx) {
         groups.push(gutter_group(
             t!("Trust"),
@@ -222,6 +191,19 @@ pub(super) fn page(
         ));
     }
 
+    if let Some(host_rows) = host_wide_group(query, narrow_rows, this, cx) {
+        groups.push(gutter_group(
+            t!("Same for every project"),
+            None,
+            t!("Set once for this host."),
+            None,
+            host_rows,
+            wide,
+            groups.is_empty(),
+            cx,
+        ));
+    }
+
     if let Some(remove_el) =
         remove_footer(bench, settings, folder, query, wide, narrow_rows, this, cx)
     {
@@ -252,4 +234,36 @@ pub(super) fn page(
         .children(groups)
         .children(form)
         .into_any_element()]
+}
+
+/// Host-wide rows that live in Settings, linked from here rather than repeated.
+fn host_wide_group(
+    query: &str,
+    narrow: bool,
+    this: &Entity<Workbench>,
+    cx: &mut Context<Workbench>,
+) -> Option<Vec<AnyElement>> {
+    if !layout::match_row(
+        query,
+        "same for every project notifications limits quiet hours outbound host-wide",
+    ) {
+        return None;
+    }
+    let this = this.clone();
+    let open = Button::new("home-open-limits", t!("Open in Settings"), Variant::Outline)
+        .sized(26., 10., 12.)
+        .on_click(move |_, window, cx| {
+            this.update(cx, |bench, cx| {
+                crate::settings::open(bench, crate::settings::Page::Notifications, window, cx)
+            })
+        })
+        .into_any_element();
+    Some(vec![layout::setting_row(
+        t!("Notifications & limits"),
+        Some(t!("Quiet hours, daily limits, what agents may send").into()),
+        false,
+        narrow,
+        open,
+        cx,
+    )])
 }

@@ -34,6 +34,8 @@ pub(crate) mod said;
 mod settings;
 mod shared;
 
+pub(crate) use settings::{clickable_pill, quiet_word_pill};
+
 pub(crate) use decisions::{overrule, reopen_card, undo_overrule};
 pub(crate) use memory::{
     flip_kept_scope as flip_rule_scope, restore as restore_rule, undo_kept as undo_rule,

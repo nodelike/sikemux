@@ -24,6 +24,7 @@ pub(crate) use account::sent as session_sent;
 pub(crate) use agents::account_dialog;
 pub use servers::{added as server_added, changed as servers_changed};
 pub(super) mod keybindings;
+pub(super) mod limits;
 pub(super) mod outside;
 pub(super) mod servers;
 pub(super) mod settled;
@@ -143,7 +144,8 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
     let missing = |made: bool, make: Make| (!made).then_some(make);
     let wanted: Vec<Make> = match page {
         Page::Vault => [agent_vault].into(),
-        Page::General => [missing(pages.general.is_some(), general::make), agents].into(),
+        Page::General => [missing(pages.general.is_some(), general::make)].into(),
+        Page::Notifications => [agents].into(),
         Page::Voice => {
             let voice: Option<Make> = match &pages.voice {
                 None => Some(voice::make),
@@ -190,9 +192,8 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
         .into(),
         Page::Usage => [missing(pages.activity.is_some(), activity::make)].into(),
         Page::Skills | Page::Models => [agents].into(),
-        Page::Account => [missing(pages.account.seen.is_some(), account::read_seen)].into(),
         Page::Team => [team_page].into(),
-        Page::Servers | Page::About => Vec::new(),
+        Page::Account | Page::Servers | Page::About => Vec::new(),
     }
     .into_iter()
     .flatten()
@@ -225,6 +226,7 @@ pub fn render(
         (Page::Team, None) => team::render(bench, pages, &lit, this, cx),
         (Page::Vault, None) => vault::render(bench, pages, &lit, this, cx),
         (Page::General, None) => general::render(bench, pages, &lit, this, cx),
+        (Page::Notifications, None) => limits::render(bench, &lit, this, cx),
         (Page::Voice, None) => voice::render(bench, pages, &lit, this, cx),
         (Page::Browser, None) => browser_profiles::render(bench, pages, &lit, this, cx),
         (Page::Workspaces, None) => workspaces::render(bench, pages, &lit, this, cx),

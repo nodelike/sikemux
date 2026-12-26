@@ -4,10 +4,10 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::playbook::{DismissGraduationParams, GraduateRuleParams};
+use sikemux_view::attention::AttentionPolicy;
 use sikemux_view::playbook::{GraduationCandidate, Playbook};
 
 use super::super::memory::all_entries;
-use super::attention::{current_attention_policy, cycle_u32, save_attention_policy};
 use super::layout::{clickable_pill, match_row, setting_row};
 use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, TEXT_2XS_H, TEXT_SM};
 use crate::toast;
@@ -231,4 +231,38 @@ fn graduation_offer_row(
                 .child(yes_btn),
         )
         .into_any_element()
+}
+
+fn current_attention_policy(bench: &Workbench) -> AttentionPolicy {
+    bench
+        .shown()
+        .and_then(|view| view.attention.as_ref())
+        .map(|snap| snap.policy.clone())
+        .unwrap_or_default()
+}
+
+fn save_attention_policy(
+    bench: &mut Workbench,
+    policy: AttentionPolicy,
+    saved_toast: String,
+    cx: &mut Context<Workbench>,
+) {
+    let asked = bench
+        .target()
+        .request_typed::<call::SetAttentionPolicy>(policy);
+    bench.report(
+        asked,
+        t!("Attention settings were not saved"),
+        move |bench, _, cx| {
+            bench.notify(toast::success(saved_toast.clone()), cx);
+            bench.parts.redraw_stage(cx);
+        },
+        cx,
+    );
+}
+
+fn cycle_u32(current: u32, choices: &[u32]) -> u32 {
+    let at = choices.iter().position(|&choice| choice == current);
+    let next = at.map_or(0, |at| (at + 1) % choices.len());
+    choices.get(next).copied().unwrap_or(current)
 }

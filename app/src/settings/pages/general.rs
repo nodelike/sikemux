@@ -1,5 +1,5 @@
 //! The language the app speaks, the folders the person keeps projects in, and how
-//! deep each is searched; and when Sikemux tells the person something.
+//! deep each is searched.
 
 use std::path::PathBuf;
 
@@ -7,8 +7,7 @@ use gpui_kit::{
     div, Anchor, AnyElement, App, Context, Entity, IntoElement, ParentElement, PathPromptOptions,
     SharedString, Styled, Window,
 };
-use sikemux_view::prefs::PreferenceChange;
-use sikemux_view::prefs::ProjectRoot;
+use sikemux_view::prefs::{PreferenceChange, ProjectRoot};
 
 use crate::icons::Icon;
 use crate::settings::index::Page::General;
@@ -17,33 +16,6 @@ use crate::settings::rows;
 use crate::theme::{self, Tokens, SPACE_1H, TEXT_XS};
 use crate::ui::{self, MenuRow};
 use crate::workbench::Workbench;
-
-/// What a search finds of the page's notifications, ranked after the shortcuts.
-pub(in crate::settings) const NOTIFICATIONS: &[Entry] = &[
-    section(
-        General,
-        "Notifications",
-        "notification notify alert badge dock permission finished",
-    ),
-    row(
-        General,
-        "Notifications",
-        "An agent needs you",
-        "notify when an agent needs you notification alert badge dock question permission finished turn",
-    ),
-    row(
-        General,
-        "Notifications",
-        "A goal makes progress",
-        "notify when a goal moves notification goal steps slice landed finished eta slipped progress",
-    ),
-    row(
-        General,
-        "Notifications",
-        "Test notification",
-        "notification sound permission send try",
-    ),
-];
 
 /// What a search finds on this page.
 pub(in crate::settings) const ENTRIES: &[Entry] = &[
@@ -361,63 +333,5 @@ pub fn render(
             folders,
             cx,
         ),
-        notifications(bench, lit, this, cx),
     ]
-}
-
-/// Whether Sikemux says when an agent needs the person, and a test of it.
-fn notifications(
-    bench: &Workbench,
-    lit: &dyn Fn(&str) -> bool,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let preferences = bench.preferences();
-    let mac = cfg!(target_os = "macos");
-    let body = div()
-        .child(rows::row(
-            t!("An agent needs you"),
-            Some(t!("A question, a permission or a finished turn.")),
-            rows::switch(
-                "agent-notifications",
-                PreferenceChange::AgentNotifications,
-                preferences.agent_notifications,
-                this,
-            ),
-            cx,
-        ))
-        .child(rows::row(
-            t!("A goal makes progress"),
-            Some(t!(
-                "Updates from a longer job your agents work through in steps."
-            )),
-            rows::switch(
-                "goal-notifications",
-                PreferenceChange::GoalNotifications,
-                preferences.goal_notifications,
-                this,
-            ),
-            cx,
-        ))
-        .children(mac.then(|| super::agents::notch_sound(bench, this, cx)))
-        .children(mac.then(|| super::agents::notch_nav(bench, this, cx)))
-        .child(rows::row(
-            t!("Test notification"),
-            None,
-            {
-                let this = this.clone();
-                ui::Button::new("notification-test", t!("Send"), ui::Variant::Outline).on_click(
-                    move |_, _, cx| this.update(cx, |_, cx| crate::notifications::test(cx)),
-                )
-            },
-            cx,
-        ));
-    rows::section(
-        n!("Notifications"),
-        None,
-        None,
-        lit("Notifications"),
-        body,
-        cx,
-    )
 }

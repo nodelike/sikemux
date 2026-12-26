@@ -1,28 +1,20 @@
-//! The account this host is signed in to, the hosts linked to it, and what goes between them.
-
-use std::collections::HashMap;
+//! The account this host is signed in to, and what goes between its hosts. Devices lists the hosts.
 
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement,
-    SharedString, Styled, Window,
+    div, px, AnyElement, App, Entity, IntoElement, ParentElement, SharedString, Styled,
 };
-use sikemux_calls::call;
-use sikemux_calls::hosts::{HostRow, Reach as HostReach};
-use sikemux_calls::params::NoParams;
-use sikemux_view::host_stats::HostAbout;
 use sikemux_view::prefs::PreferenceChange;
 use sikemux_wire::accounts::protocol::RevokeReason;
 use sikemux_wire::protocol::{AccountLink, AccountLinkState};
 
-use crate::core::Target;
 use crate::icons::Icon;
 use crate::settings::index::Page::Account;
 use crate::settings::index::{row, section, Entry};
 use crate::settings::rows;
-use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, SPACE_2H, SPACE_4, TEXT_2XS_H, TEXT_XS};
-use crate::ui::{self, MenuRow};
+use crate::theme::{self, Tokens, SPACE_2, SPACE_2H, SPACE_4, TEXT_2XS_H, TEXT_XS};
+use crate::ui;
 use crate::workbench::Workbench;
 
 /// What a search finds on this page.
@@ -35,13 +27,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     section(
         Account,
         "Your hosts",
-        "hosts linked machines computers devices rename unlink remove add host install",
-    ),
-    row(
-        Account,
-        "Your hosts",
-        "Add host",
-        "add host install download another mac pc link",
+        "hosts linked machines computers devices phones manage rename unlink remove add host",
     ),
     section(Account, "Between hosts", "between hosts sync send transfer"),
     row(
@@ -66,37 +52,12 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
 ];
 
 const DELETE_ACCOUNT_URL: &str = "https://app.sikemux.com/delete-account";
-const DOWNLOAD_URL: &str = "https://sikemux.com/download";
 
 /// What the page keeps while Settings are open: the send in hand and which forms are open.
 #[derive(Default)]
 pub struct Fields {
     transfer: Transfer,
     sending_open: bool,
-    adding_host: bool,
-    /// When each linked host, by its key, was last reached, once the core answered.
-    pub(super) seen: Option<HashMap<String, u64>>,
-}
-
-/// Asks the core when each linked host was last reached.
-pub(super) fn read_seen(bench: &mut Workbench, _: &mut Window, cx: &mut Context<Workbench>) {
-    super::change_pages(bench, cx, |pages, _| {
-        pages.account.seen.get_or_insert_default();
-    });
-
-    let asked = Target::here(&bench.asks).request_typed::<call::RemotePairing>(NoParams {});
-    cx.spawn(async move |bench, cx| {
-        let Ok(pairing) = asked.await else {
-            return;
-        };
-        let seen = (pairing.links.into_iter())
-            .filter_map(|link| Some((link.id, link.last_seen?)))
-            .collect();
-        let _ = bench.update(cx, |bench, cx| {
-            super::change_pages(bench, cx, |pages, _| pages.account.seen = Some(seen));
-        });
-    })
-    .detach();
 }
 
 /// Where the project in front is to go, and how, and what came of the last send.
@@ -262,205 +223,33 @@ fn sign_out(this: &Entity<Workbench>) -> ui::Button {
     )
 }
 
-/// Words that sit quietly at a row's end, such as "This host".
-fn quiet(text: impl Into<SharedString>, cx: &App) -> AnyElement {
-    div()
-        .text_size(theme::ui_text(TEXT_2XS_H))
-        .text_color(Tokens::get(cx).text_tertiary)
-        .child(text.into())
-        .into_any_element()
-}
-
-fn host_about(about: Option<&HostAbout>) -> Option<SharedString> {
-    let about = about?;
-    let parts: Vec<&str> = (about.model.as_deref().into_iter())
-        .chain((!about.system.is_empty()).then_some(about.system.as_str()))
-        .collect();
-    (!parts.is_empty()).then(|| parts.join(" · ").into())
-}
-
-/// A host's mark: a laptop or a server tile, with a green dot while it is reached.
-fn host_mark(kind: sikemux_view::device::HostKind, reached: bool, cx: &App) -> AnyElement {
-    let t = Tokens::get(cx);
-    let tile = ui::mark_box(28., ui::icon(crate::hosts::host_icon(kind), 15.))
-        .rounded(theme::radius_2())
-        .bg(t.surface_raised)
-        .border(theme::border())
-        .border_color(t.border)
-        .text_color(t.text_secondary);
-    div()
-        .flex()
-        .items_center()
-        .gap(SPACE_1H)
-        .child(
-            div()
-                .w(px(6.))
-                .flex()
-                .justify_center()
-                .children(reached.then(|| ui::dot(ui::Tone::Ok, cx))),
-        )
-        .child(tile)
-        .into_any_element()
-}
-
-fn host_menu(key: &str, name: &str, this: &Entity<Workbench>) -> AnyElement {
-    let (this, key, name) = (this.clone(), key.to_owned(), name.to_owned());
-    ui::menu_button(
-        SharedString::from(format!("account-host-menu-{key}")),
-        Anchor::BottomRight,
-        ui::IconButton::new(
-            SharedString::from(format!("account-host-more-{key}")),
-            Icon::More,
-            t!("More for {name}", name = name),
-        ),
-        move |popup, _, cx| {
-            let renaming = (this.clone(), key.clone(), name.clone());
-            let unlinking = renaming.clone();
-            popup
-                .item(
-                    MenuRow::new(t!("Rename…"))
-                        .icon(Icon::Pencil)
-                        .item(cx)
-                        .on_click(move |_, _, cx| {
-                            let (this, key, name) = &renaming;
-                            this.update(cx, |bench, cx| bench.rename_on_account(key, name, cx))
-                        }),
-                )
-                .separator()
-                .item(
-                    MenuRow::new(t!("Unlink this host"))
-                        .icon(Icon::Unlink)
-                        .danger(true)
-                        .item(cx)
-                        .on_click(move |_, _, cx| {
-                            let (this, key, name) = &unlinking;
-                            this.update(cx, |bench, cx| bench.remove_host(key, name, cx))
-                        }),
-                )
-        },
-    )
-    .into_any_element()
-}
-
-fn this_host(bench: &Workbench, signed_in: bool, cx: &App) -> AnyElement {
-    let about = bench.feeds.this.stats.as_ref().map(|stats| &stats.about);
-    let name: SharedString = (about.and_then(|about| about.name.clone()))
-        .unwrap_or_else(|| t!("This host").to_owned())
-        .into();
-    let end = div()
-        .flex()
-        .items_center()
-        .gap(SPACE_2H)
-        .when(!signed_in, |end| end.child(quiet(t!("Not linked"), cx)))
-        .child(quiet(t!("This host"), cx));
-    rows::row_with(
-        Some(host_mark(bench.this_host_kind(), signed_in, cx)),
-        name,
-        host_about(about),
-        end.into_any_element(),
-        cx,
-    )
-    .into_any_element()
-}
-
-fn linked_host(
-    bench: &Workbench,
-    host: &HostRow,
-    key: &str,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let reached = crate::hosts::reach(bench, host) == HostReach::Connected;
-    let about = (bench.feeds.host(key))
-        .and_then(|feed| feed.stats.as_ref())
-        .map(|stats| &stats.about);
-    let away = (!reached).then(|| {
-        let seen = super::state(bench, cx)
-            .and_then(|pages| pages.account.seen.as_ref())
-            .and_then(|seen| seen.get(key));
-        match seen {
-            Some(at) => t!("Seen {ago}", ago = crate::ui::time::ago(*at)),
-            None => t!("Out of reach").to_owned(),
-        }
-    });
-    let end = div()
-        .flex()
-        .items_center()
-        .gap(SPACE_2H)
-        .children(away.map(|away| quiet(away, cx)))
-        .child(host_menu(key, &host.name, this));
-    rows::row_with(
-        Some(host_mark(bench.host_kind_by_key(key), reached, cx)),
-        host.name.clone(),
-        host_about(about),
-        end.into_any_element(),
-        cx,
-    )
-    .into_any_element()
-}
-
-/// How to bring another host onto the account: install Sikemux there and sign in.
-fn adding_host(this: &Entity<Workbench>, cx: &App) -> AnyElement {
+/// One line about the hosts on this account; Devices is where they are listed and managed.
+fn your_hosts(bench: &Workbench, lit: bool, this: &Entity<Workbench>, cx: &App) -> AnyElement {
+    let linked = (bench.reads.hosts.iter())
+        .filter(|host| host.id.is_some())
+        .count();
+    let label: SharedString = match linked {
+        0 => t!("Only this host").into(),
+        n => t!("{n} hosts linked", n = n + 1).into(),
+    };
     let this = this.clone();
-    let copy = ui::Button::new(
-        "account-download-copy",
-        t!("Copy link"),
+    let manage = ui::Button::new(
+        "account-manage-devices",
+        t!("Manage in Devices"),
         ui::Variant::Outline,
     )
-    .icon(Icon::Copy)
-    .on_click(move |_, _, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(DOWNLOAD_URL.to_owned()));
-        this.update(cx, |bench, cx| {
-            bench.notify(crate::toast::success(t!("Copied")), cx)
-        });
-    });
-    rows::row(
-        t!("Get Sikemux for the other host"),
-        Some(t!("Install Sikemux on another Mac or PC from sikemux.com/download and sign in to this account there. It shows up in Your hosts by itself.")),
-        copy,
-        cx,
-    )
-    .into_any_element()
-}
-
-fn your_hosts(
-    bench: &Workbench,
-    fields: Option<&Fields>,
-    signed_in: bool,
-    lit: bool,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let linked: Vec<_> = (bench.reads.hosts.iter())
-        .filter_map(|host| Some((host, host.id.as_deref()?)))
-        .collect();
-    let adding = fields.is_some_and(|fields| fields.adding_host);
-    let body = div()
-        .flex()
-        .flex_col()
-        .child(this_host(bench, signed_in, cx))
-        .children(
-            linked
-                .iter()
-                .map(|(host, key)| linked_host(bench, host, key, this, cx)),
-        )
-        .when(adding, |body| body.child(adding_host(this, cx)));
-    let action = signed_in.then(|| {
-        let this = this.clone();
-        ui::Button::new("account-add-host", t!("Add host"), ui::Variant::Outline)
-            .icon(Icon::Plus)
-            .on_click(move |_, _, cx| {
-                change(&this, |fields| fields.adding_host = !fields.adding_host, cx)
-            })
-            .into_any_element()
-    });
-    rows::section_with(
+    .on_click(move |_, _, cx| this.update(cx, |bench, cx| bench.open_hosts(None, cx)));
+    rows::section(
         n!("Your hosts"),
-        Some((linked.len() + 1).to_string().into()),
-        action,
+        None,
         None,
         lit,
-        body,
+        rows::row(
+            label,
+            Some(t!("Every host and phone is listed in Devices.")),
+            manage,
+            cx,
+        ),
         cx,
     )
 }
@@ -713,7 +502,7 @@ pub fn render(
         });
     let mut sections = vec![
         rows::section(n!("Account"), None, None, lit("Account"), account_body, cx),
-        your_hosts(bench, fields, signed_in, lit("Your hosts"), this, cx),
+        your_hosts(bench, lit("Your hosts"), this, cx),
     ];
     if signed_in {
         sections.push(between_hosts(bench, fields, lit("Between hosts"), this, cx));
