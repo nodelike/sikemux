@@ -893,11 +893,43 @@ pub(crate) fn rekey(core: &Core, renamed: &[(String, String)]) {
     state.space_orgs = space_orgs;
     state.space_overlaps = space_overlaps;
     state.space_homes = space_homes;
+    let active_keys: HashSet<&str> = keys.values().map(String::as_str).collect();
+    let prev_renames: Vec<(String, String)> = keys
+        .iter()
+        .filter_map(|(folder, new_key)| {
+            state
+                .keys
+                .get(folder)
+                .filter(|old_key| *old_key != new_key && !active_keys.contains(old_key.as_str()))
+                .map(|old_key| (old_key.clone(), new_key.clone()))
+        })
+        .collect();
+    // Self-heal any orphaned project store left behind by a prior identity transition (such as
+    // `publish_org` / org-catalog linking before rekey) whose `was` set still records this folder.
+    let orphan_renames: Vec<(String, String)> = keys
+        .iter()
+        .flat_map(|(folder, new_key)| {
+            state
+                .held
+                .iter()
+                .filter(|(old_key, held)| {
+                    held.store == Store::Project
+                        && *old_key != new_key
+                        && !active_keys.contains(old_key.as_str())
+                        && held.was.contains(folder)
+                })
+                .map(|(old_key, _)| (old_key.clone(), new_key.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut seen_renames: HashSet<(String, String)> = HashSet::new();
     let renames: Vec<(String, String)> = (keys.iter())
         .filter(|(folder, key)| folder != key)
         .map(|(folder, key)| (folder.clone(), key.clone()))
+        .chain(prev_renames)
+        .chain(orphan_renames)
         .chain(renamed.iter().cloned())
-        .filter(|(old, new)| old != new)
+        .filter(|pair| pair.0 != pair.1 && seen_renames.insert(pair.clone()))
         .collect();
     state.keys = keys;
     for (old, new) in &renames {

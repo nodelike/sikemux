@@ -1641,3 +1641,554 @@ async fn list_discovers_unattached_child_git_repos_and_plan_attaches_them_safely
     assert_eq!(blocked_plan["valid"], false);
     assert_eq!(blocked_plan["refusals"][0]["code"], "space_boundary");
 }
+
+#[test]
+fn parse_remote_metadata_classifies_ssh_bitbucket_org_as_bitbucket_cloud() {
+    for url in [
+        "git@ssh.bitbucket.org:benplat/academy-mobile.git",
+        "ssh://git@ssh.bitbucket.org/benplat/academy-mobile.git",
+        "ssh://git@ssh.bitbucket.org:22/benplat/academy-mobile.git",
+        "git@altssh.bitbucket.org:benplat/academy-mobile.git",
+        "git@bitbucket.org:benplat/academy-mobile.git",
+        "https://bitbucket.org/benplat/academy-mobile.git",
+    ] {
+        let (slug, provider) = parse_remote_metadata(url);
+        assert_eq!(
+            slug.as_deref(),
+            Some("benplat/academy-mobile"),
+            "slug mismatch for {url}"
+        );
+        assert_eq!(
+            provider,
+            Some(sikemux_calls::org_catalog::GitProvider::BitbucketCloud),
+            "provider mismatch for {url}"
+        );
+    }
+
+    let (_, dc_provider) =
+        parse_remote_metadata("https://bitbucket.acme.internal/scm/proj/repo.git");
+    assert_eq!(
+        dc_provider,
+        Some(sikemux_calls::org_catalog::GitProvider::BitbucketDc)
+    );
+}
+
+#[tokio::test]
+async fn rename_and_org_connect_preserve_memory_counts_and_self_heal_orphaned_store() {
+    use crate::server::memory;
+    use sikemux_calls::memory::{MemoryAddParams, NewMemory};
+    use sikemux_calls::org_catalog::{GitProvider, OrgCatalogRepo};
+    use sikemux_serve::server::access::Peer;
+    use sikemux_view::memory::Store;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let core = Core::new(Default::default(), Some(&data_dir)).expect("core with data_dir");
+
+    setup_space_chief(
+        &core,
+        "space-work",
+        "Work",
+        Some("org_swishx"),
+        "chief-work",
+    );
+
+    let studio_dir = dir.path().join("marketingiq");
+    std::fs::create_dir_all(&studio_dir).expect("mkdir marketingiq");
+    let web_repo = make_git_dir_with_remote(
+        &studio_dir,
+        "marketingiq-web",
+        Some("git@ssh.bitbucket.org:benplat/marketingiq-web.git"),
+    );
+
+    let miq = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: studio_dir.clone(),
+            name: Some("marketingiq".into()),
+            id: Some("proj-studio".into()),
+            space: Some("space-work".into()),
+        },
+    )
+    .await
+    .expect("add marketingiq");
+    workspace::attach_project_repo(
+        &core,
+        AttachProjectRepoParams {
+            project_id: miq.id.clone(),
+            path: web_repo.clone(),
+            name: Some("marketingiq-web".into()),
+            primary: true,
+        },
+    )
+    .await
+    .expect("attach web repo");
+    memory::rekey(&core, &[]);
+
+    let studio_path = studio_dir.to_string_lossy().into_owned();
+    for rule_text in ["Always use pnpm in Studio", "Never push directly to prod"] {
+        memory::person_add(
+            &core,
+            Peer::App,
+            MemoryAddParams {
+                project: studio_path.clone(),
+                entry: NewMemory::Rule {
+                    text: rule_text.into(),
+                    goal: None,
+                    sensitive: false,
+                    store: Store::Project,
+                    pinned: false,
+                    supersedes: None,
+                },
+            },
+        )
+        .await
+        .expect("add project rule");
+    }
+    memory::person_add(
+        &core,
+        Peer::App,
+        MemoryAddParams {
+            project: studio_path.clone(),
+            entry: NewMemory::Knowledge {
+                text: "Studio deploys via Bitbucket Pipelines".into(),
+                about: Vec::new(),
+                sensitive: false,
+                check: None,
+                store: Store::Project,
+                pinned: false,
+                supersedes: None,
+            },
+        },
+    )
+    .await
+    .expect("add project knowledge");
+
+    async fn list_activity(core: &Arc<Core>) -> (u64, u64, Value) {
+        let list = tool_list(
+            core,
+            &make_request(
+                "chief-work",
+                "project.list",
+                json!({ "refreshCatalog": false }),
+            ),
+        )
+        .await
+        .expect("list");
+        let row = list["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "proj-studio")
+            .cloned()
+            .expect("proj-studio row");
+        (
+            row["activity"]["memoryRules"].as_u64().unwrap(),
+            row["activity"]["memoryKnowledge"].as_u64().unwrap(),
+            row,
+        )
+    }
+
+    assert_eq!(list_activity(&core).await.0, 2);
+    assert_eq!(list_activity(&core).await.1, 1);
+
+    // 1. Rename `marketingiq` -> `Studio` via `project.plan` + `project.apply`.
+    let rename_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.plan",
+            json!({
+                "summary": "Rename marketingiq to Studio",
+                "operations": [
+                    { "op": "rename", "scope": "local", "projectId": "proj-studio", "name": "Studio" }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("rename plan");
+    assert_eq!(rename_plan["valid"], true);
+    let applied = tool_apply(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.apply",
+            json!({ "planId": rename_plan["planId"] }),
+        ),
+    )
+    .await
+    .expect("rename apply");
+    assert_eq!(applied["ok"], true);
+    let (rules_after_rename, know_after_rename, _) = list_activity(&core).await;
+    assert_eq!((rules_after_rename, know_after_rename), (2, 1));
+
+    // 2. Connect `Studio` to org project (transitions identity from `ws:...` -> `orgproj:...`).
+    let mut cproj = sample_org_project(
+        "org_swishx",
+        "op-studio",
+        "Studio",
+        ProjectRole::Lead,
+        true,
+        true,
+        OrgProjectStatus::Active,
+    );
+    cproj.repos.push(OrgCatalogRepo {
+        id: "org-repo-web".into(),
+        alias: "marketingiq-web".into(),
+        provider: GitProvider::BitbucketCloud,
+        repo_slug: "benplat/marketingiq-web".into(),
+        remote_url: "git@ssh.bitbucket.org:benplat/marketingiq-web.git".into(),
+        default_branch: Some("main".into()),
+        project_hash: None,
+        created_at: "2026-12-26T00:00:00Z".into(),
+    });
+    let canonical_org = canonical_org_key("org_swishx");
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            let _ = org_catalog::sync::connect_local_project(
+                projects,
+                &HashMap::new(),
+                "proj-studio",
+                &canonical_org,
+                Some("space-work"),
+                &cproj,
+                1,
+                |p| core.workspaces().is_managed_project(p),
+            )?;
+            Ok(())
+        })
+        .expect("connect_local_project");
+    // Even without explicit `renamed` pairs, `memory::rekey` detects the previous folder->key
+    // mapping and migrates the store cleanly so counts never drop to 0.
+    memory::rekey(&core, &[]);
+    let (rules_after_connect, know_after_connect, studio_row) = list_activity(&core).await;
+    assert_eq!(
+        (rules_after_connect, know_after_connect),
+        (2, 1),
+        "Studio memory dropped after org connect: {studio_row}"
+    );
+
+    // 3. Restart self-healing: simulate an already-split state (project identity already
+    //    `orgproj:...`, while SQLite still holds an orphaned `ws:...` store whose `was` includes
+    //    Studio's folder path) and verify `memory::rekey(&restarted, &[])` recovers it.
+    let split_dir = tempfile::tempdir().expect("split tempdir");
+    let split_data = split_dir.path().join("data");
+    std::fs::create_dir_all(&split_data).expect("mkdir split_data");
+    let canonical_studio_path = {
+        let first = Core::new(Default::default(), Some(&split_data)).expect("first core");
+        setup_space_chief(
+            &first,
+            "space-work",
+            "Work",
+            Some("org_swishx"),
+            "chief-work",
+        );
+        let p = workspace::add_project(
+            &first,
+            AddProjectParams {
+                path: studio_dir.clone(),
+                name: Some("Studio".into()),
+                id: Some("proj-studio".into()),
+                space: Some("space-work".into()),
+            },
+        )
+        .await
+        .expect("add split studio");
+        let p_path = p.path.to_string_lossy().into_owned();
+        // Seed memory under the initial folder key, then rekey to `ws:...` so `was` records folder.
+        memory::person_add(
+            &first,
+            Peer::App,
+            MemoryAddParams {
+                project: p_path.clone(),
+                entry: NewMemory::Rule {
+                    text: "Orphaned Studio rule".into(),
+                    goal: None,
+                    sensitive: false,
+                    store: Store::Project,
+                    pinned: false,
+                    supersedes: None,
+                },
+            },
+        )
+        .await
+        .expect("add orphaned rule");
+        first
+            .workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(proj) = projects.iter_mut().find(|x| x.id == p.id) {
+                    proj.identity = Some("ws:legacy-studio".into());
+                }
+                Ok(())
+            })
+            .expect("set ws identity");
+        memory::rekey(&first, &[]);
+        // Now simulate the old buggy publish_org that changed identity to `orgproj:...` WITHOUT
+        // calling `memory::rekey` before process restart.
+        first
+            .workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(proj) = projects.iter_mut().find(|x| x.id == p.id) {
+                    proj.identity = Some(format!("orgproj:{canonical_org}:op-studio"));
+                }
+                Ok(())
+            })
+            .expect("set orgproj identity without rekey");
+        crate::server::part::Part::flush(first.workspaces());
+        p_path
+    };
+
+    assert!(
+        split_data.join("memory.sqlite3").exists(),
+        "memory.sqlite3 should persist across restart"
+    );
+    assert!(
+        split_data.join("workspace.json").exists(),
+        "workspace.json should persist across restart"
+    );
+    let restarted = Core::new(Default::default(), Some(&split_data)).expect("restarted core");
+    memory::rekey(&restarted, &[]);
+    assert_eq!(
+        memory::project_entry_counts(&restarted, &canonical_studio_path),
+        (1, 0)
+    );
+    let (healed_rules, healed_knowledge, _) = list_activity(&restarted).await;
+    assert_eq!((healed_rules, healed_knowledge), (1, 0));
+}
+
+#[tokio::test]
+async fn publish_org_repo_inspection_and_reconcile_populate_org_repo_metadata() {
+    use sikemux_calls::org_catalog::{GitProvider, OrgCatalogRepo};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core =
+        Core::new(Default::default(), Some(&dir.path().join("data"))).expect("core with data_dir");
+
+    setup_space_chief(
+        &core,
+        "space-work",
+        "Work",
+        Some("org_swishx"),
+        "chief-work",
+    );
+
+    let academy_root = dir.path().join("academy");
+    std::fs::create_dir_all(&academy_root).expect("mkdir academy");
+    let mobile_repo = make_git_dir_with_remote(
+        &academy_root,
+        "academy-mobile",
+        Some("git@ssh.bitbucket.org:benplat/academy-mobile.git"),
+    );
+    let web_repo = make_git_dir_with_remote(
+        &academy_root,
+        "academy-web",
+        Some("https://bitbucket.org/benplat/academy-web.git"),
+    );
+    let extra_repo = make_git_dir_with_remote(
+        &academy_root,
+        "academy-api",
+        Some("git@bitbucket.org:benplat/academy-api.git"),
+    );
+
+    let academy = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: academy_root.clone(),
+            name: Some("Academy".into()),
+            id: Some("proj-academy".into()),
+            space: Some("space-work".into()),
+        },
+    )
+    .await
+    .expect("add academy");
+
+    for (idx, (name, path)) in [
+        ("academy-mobile", &mobile_repo),
+        ("academy-web", &web_repo),
+        ("academy-api", &extra_repo),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        workspace::attach_project_repo(
+            &core,
+            AttachProjectRepoParams {
+                project_id: academy.id.clone(),
+                path: path.clone(),
+                name: Some(name.into()),
+                primary: idx == 0,
+            },
+        )
+        .await
+        .expect("attach repo");
+    }
+
+    // 1. `inspect_local_repos_for_publish` populates remoteUrl, repoSlug, BitbucketCloud provider,
+    //    normalized identity, and defaultBranch directly from local git repos (including ssh.bitbucket.org).
+    let local = core
+        .workspaces()
+        .project_info(&academy.id)
+        .expect("academy project");
+    let inspected = inspect_local_repos_for_publish(local.repos.clone());
+    assert_eq!(inspected.len(), 3);
+    assert_eq!(
+        inspected[0].identity,
+        "bitbucket.org/benplat/academy-mobile"
+    );
+    assert_eq!(inspected[0].provider, Some(GitProvider::BitbucketCloud));
+    assert_eq!(
+        inspected[0].repo_slug.as_deref(),
+        Some("benplat/academy-mobile")
+    );
+    assert!(
+        inspected[0]
+            .default_branch
+            .as_deref()
+            .is_some_and(|b| !b.is_empty()),
+        "expected defaultBranch from git HEAD, got {:?}",
+        inspected[0].default_branch
+    );
+
+    // 2. `serialize_org_repo_input` guarantees a non-empty string `alias` (required by EE API)
+    //    even when the plan omits `alias`.
+    let mut used = HashSet::new();
+    let raw_without_alias = OrgRepoInput {
+        alias: None,
+        provider: GitProvider::BitbucketCloud,
+        remote_url: "git@ssh.bitbucket.org:benplat/academy-mobile.git".into(),
+        repo_slug: "benplat/academy-mobile".into(),
+        default_branch: Some("main".into()),
+    };
+    let serialized = serialize_org_repo_input(&raw_without_alias, &mut used);
+    assert_eq!(serialized["alias"], "academy-mobile");
+    assert_eq!(serialized["provider"], "bitbucket_cloud");
+    // Second identical leaf gets a unique suffix instead of colliding.
+    let serialized_dup = serialize_org_repo_input(&raw_without_alias, &mut used);
+    assert_eq!(serialized_dup["alias"], "academy-mobile-2");
+
+    // 3. After populating local repo identities + binding to the published org project +
+    //    reconciling an extra `org_attach_repo`, `project.list` immediately exposes non-null
+    //    `orgRepoId`, `remoteUrl`, `repoSlug`, `provider`, and `defaultBranch` for every repo.
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            if let Some(proj) = projects.iter_mut().find(|p| p.id == academy.id) {
+                for (repo, meta) in proj.repos.iter_mut().zip(inspected.iter()) {
+                    repo.identity = Some(meta.identity.clone());
+                    repo.remote_url = Some(meta.remote_url.clone());
+                    repo.repo_slug = meta.repo_slug.clone();
+                    repo.provider = meta.provider;
+                    repo.default_branch = meta.default_branch.clone();
+                }
+            }
+            Ok(())
+        })
+        .expect("populate local repo meta");
+
+    let mut cproj = sample_org_project(
+        "org_swishx",
+        "op-academy",
+        "Academy",
+        ProjectRole::Lead,
+        true,
+        true,
+        OrgProjectStatus::Active,
+    );
+    cproj.repos = vec![
+        OrgCatalogRepo {
+            id: "org-repo-mob".into(),
+            alias: "academy-mobile".into(),
+            provider: GitProvider::BitbucketCloud,
+            repo_slug: "benplat/academy-mobile".into(),
+            remote_url: "git@ssh.bitbucket.org:benplat/academy-mobile.git".into(),
+            default_branch: Some("main".into()),
+            project_hash: None,
+            created_at: "2026-12-26T00:00:00Z".into(),
+        },
+        OrgCatalogRepo {
+            id: "org-repo-web".into(),
+            alias: "academy-web".into(),
+            provider: GitProvider::BitbucketCloud,
+            repo_slug: "benplat/academy-web".into(),
+            remote_url: "https://bitbucket.org/benplat/academy-web.git".into(),
+            default_branch: Some("main".into()),
+            project_hash: None,
+            created_at: "2026-12-26T00:00:00Z".into(),
+        },
+    ];
+    seed_org_catalog(
+        &core,
+        "org_swishx",
+        OrgRole::Admin,
+        true,
+        vec![cproj.clone()],
+    );
+
+    let canonical_org = canonical_org_key("org_swishx");
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            let _ = org_catalog::sync::connect_local_project(
+                projects,
+                &HashMap::new(),
+                &academy.id,
+                &canonical_org,
+                Some("space-work"),
+                &cproj,
+                1,
+                |p| core.workspaces().is_managed_project(p),
+            )?;
+            Ok(())
+        })
+        .expect("connect academy");
+
+    // Simulate `org_attach_repo` reconciling the 3rd repo immediately without waiting for SSE.
+    org_catalog::reconcile_attached_org_repo(
+        &core,
+        "org_swishx",
+        "op-academy",
+        OrgCatalogRepo {
+            id: "org-repo-api".into(),
+            alias: "academy-api".into(),
+            provider: GitProvider::BitbucketCloud,
+            repo_slug: "benplat/academy-api".into(),
+            remote_url: "git@bitbucket.org:benplat/academy-api.git".into(),
+            default_branch: Some("develop".into()),
+            project_hash: None,
+            created_at: "2026-12-26T00:00:00Z".into(),
+        },
+    );
+
+    let list = tool_list(
+        &core,
+        &make_request(
+            "chief-work",
+            "project.list",
+            json!({ "refreshCatalog": false }),
+        ),
+    )
+    .await
+    .expect("list after publish");
+    let row = list["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "proj-academy")
+        .expect("proj-academy row");
+    let repos = row["repos"].as_array().expect("repos array");
+    assert_eq!(repos.len(), 3, "expected 3 merged repos, got {repos:?}");
+    for (expected_slug, expected_org_repo_id, expected_branch) in [
+        ("benplat/academy-mobile", "org-repo-mob", "main"),
+        ("benplat/academy-web", "org-repo-web", "main"),
+        ("benplat/academy-api", "org-repo-api", "develop"),
+    ] {
+        let entry = repos
+            .iter()
+            .find(|r| r["repoSlug"] == expected_slug)
+            .unwrap_or_else(|| panic!("missing repo {expected_slug} in {repos:?}"));
+        assert_eq!(entry["orgRepoId"], expected_org_repo_id);
+        assert_eq!(entry["provider"], "bitbucket_cloud");
+        assert_eq!(entry["defaultBranch"], expected_branch);
+        assert!(entry["remoteUrl"].as_str().is_some_and(|u| !u.is_empty()));
+        assert!(entry["path"].as_str().is_some_and(|p| !p.is_empty()));
+    }
+}

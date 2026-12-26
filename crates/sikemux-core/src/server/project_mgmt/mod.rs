@@ -656,6 +656,142 @@ fn parse_remote_metadata(remote_url: &str) -> (Option<String>, Option<GitProvide
     (Some(format!("{owner}/{repo}")), provider)
 }
 
+fn derive_repo_alias(
+    explicit_alias: Option<&str>,
+    repo_name: Option<&str>,
+    repo_slug: Option<&str>,
+    remote_url: &str,
+) -> String {
+    if let Some(a) = explicit_alias.map(str::trim).filter(|s| !s.is_empty()) {
+        return a.to_owned();
+    }
+    if let Some(n) = repo_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return n.to_owned();
+    }
+    if let Some(leaf) = repo_slug
+        .and_then(|s| s.trim().trim_end_matches('/').rsplit('/').next())
+        .filter(|s| !s.is_empty())
+    {
+        return leaf.to_owned();
+    }
+    let normalized = crate::server::org_catalog::sync::fast_normalized_remote(remote_url);
+    if let Some(leaf) = normalized
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+    {
+        return leaf.to_owned();
+    }
+    "repo".to_owned()
+}
+
+fn serialize_org_repo_input(input: &OrgRepoInput, used_aliases: &mut HashSet<String>) -> Value {
+    let base_alias = derive_repo_alias(
+        input.alias.as_deref(),
+        None,
+        Some(input.repo_slug.as_str()),
+        &input.remote_url,
+    );
+    let alias = unique_repo_alias(&base_alias, used_aliases);
+    let mut obj = Map::new();
+    obj.insert("alias".to_owned(), Value::String(alias));
+    obj.insert(
+        "provider".to_owned(),
+        serde_json::to_value(input.provider).unwrap_or(Value::Null),
+    );
+    obj.insert(
+        "remoteUrl".to_owned(),
+        Value::String(input.remote_url.clone()),
+    );
+    if !input.repo_slug.trim().is_empty() {
+        obj.insert(
+            "repoSlug".to_owned(),
+            Value::String(input.repo_slug.trim().to_owned()),
+        );
+    }
+    if let Some(branch) = input
+        .default_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("defaultBranch".to_owned(), Value::String(branch.to_owned()));
+    }
+    Value::Object(obj)
+}
+
+fn unique_repo_alias(base: &str, used: &mut HashSet<String>) -> String {
+    let key = base.to_ascii_lowercase();
+    if used.insert(key) {
+        return base.to_owned();
+    }
+    for n in 2usize.. {
+        let candidate = format!("{base}-{n}");
+        if used.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    base.to_owned()
+}
+
+struct ResolvedLocalRepoMeta {
+    repo_id: String,
+    name: String,
+    identity: String,
+    remote_url: String,
+    repo_slug: Option<String>,
+    provider: Option<GitProvider>,
+    default_branch: Option<String>,
+}
+
+fn inspect_local_repos_for_publish(
+    repos: Vec<sikemux_view::workspace::AttachedRepo>,
+) -> Vec<ResolvedLocalRepoMeta> {
+    let mut out = Vec::with_capacity(repos.len());
+    for repo in repos {
+        let remote_url = repo
+            .remote_url
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                repo.path
+                    .as_deref()
+                    .and_then(|p| sikemux_git::remote::fast_repo_remote_url(p).flatten())
+            });
+        let Some(remote_url) = remote_url else {
+            continue;
+        };
+        let normalized = crate::server::org_catalog::sync::fast_normalized_remote(&remote_url);
+        let (parsed_slug, parsed_provider) = parse_remote_metadata(&remote_url);
+        let provider = repo.provider.or(parsed_provider);
+        let repo_slug = repo
+            .repo_slug
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or(parsed_slug);
+        let default_branch = repo
+            .default_branch
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                repo.path
+                    .as_deref()
+                    .and_then(sikemux_git::remote::fast_repo_default_branch)
+            });
+        out.push(ResolvedLocalRepoMeta {
+            repo_id: repo.id,
+            name: repo.name,
+            identity: normalized,
+            remote_url,
+            repo_slug,
+            provider,
+            default_branch,
+        });
+    }
+    out
+}
+
 fn relative_repo_name(root: &Path, repo: &Path) -> String {
     if let Ok(rel) = repo.strip_prefix(root) {
         let s = rel
@@ -2873,15 +3009,27 @@ async fn execute_plan(
         compute_space_state_revision(core, space, catalog_opt.as_ref(), etag_opt.as_deref());
 
     core.changed(What::View);
+    let failed_step = failed
+        .as_ref()
+        .and_then(|entry| entry.get("step").and_then(Value::as_u64));
+    let error = failed
+        .as_ref()
+        .and_then(|entry| entry.get("error").and_then(Value::as_str))
+        .map(ToOwned::to_owned);
     Ok(json!({
         "ok": failed.is_none(),
+        "failedStep": failed_step,
+        "error": error,
+        "appliedCount": applied.len(),
+        "totalSteps": plan.ordered_ops.len(),
+        "skippedCount": skipped.len(),
         "planId": plan.plan_id,
         "stateRevision": next_revision,
-        "applied": applied,
         "failed": failed,
         "skipped": skipped,
         "batchUndoToken": batch_undo_token,
         "nonReversibleOrgOps": non_reversible_org_ops,
+        "applied": applied,
     }))
 }
 
@@ -3214,10 +3362,13 @@ async fn execute_single_op(
             });
             if !raw.repos.is_empty() {
                 if let Some(obj) = body.as_object_mut() {
-                    obj.insert(
-                        "repos".to_owned(),
-                        serde_json::to_value(&raw.repos).unwrap_or(json!([])),
-                    );
+                    let mut used_aliases = HashSet::new();
+                    let serialized: Vec<Value> = raw
+                        .repos
+                        .iter()
+                        .map(|repo| serialize_org_repo_input(repo, &mut used_aliases))
+                        .collect();
+                    obj.insert("repos".to_owned(), Value::Array(serialized));
                 }
             }
             let created = org_catalog::create_org_project(core, &org_id, body)
@@ -3269,21 +3420,114 @@ async fn execute_single_op(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| slugify_name(name));
+
+            let local_repos_snapshot = local.repos.clone();
+            let resolved_local_repos = tokio::task::spawn_blocking(move || {
+                inspect_local_repos_for_publish(local_repos_snapshot)
+            })
+            .await
+            .unwrap_or_default();
+
+            // Pre-populate missing remote/identity metadata on attached local repos so
+            // `connect_project` -> `merge_catalog_repos` matches every local repo cleanly
+            // even when `attach_repo` ran earlier in the same plan.
+            if !resolved_local_repos.is_empty() {
+                let _ = core.workspaces().mutate_projects(|projects, _, _| {
+                    if let Some(project) = projects.iter_mut().find(|p| p.id == local_project_id) {
+                        for meta in &resolved_local_repos {
+                            if let Some(repo) =
+                                project.repos.iter_mut().find(|r| r.id == meta.repo_id)
+                            {
+                                if repo.identity.is_none() && !meta.identity.is_empty() {
+                                    repo.identity = Some(meta.identity.clone());
+                                }
+                                if repo.remote_url.is_none() {
+                                    repo.remote_url = Some(meta.remote_url.clone());
+                                }
+                                if repo.repo_slug.is_none() {
+                                    repo.repo_slug = meta.repo_slug.clone();
+                                }
+                                if repo.provider.is_none() {
+                                    repo.provider = meta.provider;
+                                }
+                                if repo.default_branch.is_none() {
+                                    repo.default_branch = meta.default_branch.clone();
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+            }
+
             let mut body = json!({
                 "name": name,
                 "slug": slug,
                 "description": raw.description.clone().unwrap_or_default(),
                 "defaultAccess": raw.default_access.as_deref().unwrap_or("all_members"),
             });
-            if !raw.repos.is_empty() {
+            let mut used_aliases = HashSet::new();
+            let repos_payload: Vec<Value> = if !raw.repos.is_empty() {
+                raw.repos
+                    .iter()
+                    .map(|repo| serialize_org_repo_input(repo, &mut used_aliases))
+                    .collect()
+            } else {
+                let mut seen_remotes = HashSet::new();
+                resolved_local_repos
+                    .iter()
+                    .filter_map(|meta| {
+                        let provider = meta.provider?;
+                        let dedup_key = if meta.identity.is_empty() {
+                            meta.remote_url.to_ascii_lowercase()
+                        } else {
+                            meta.identity.clone()
+                        };
+                        if !seen_remotes.insert(dedup_key) {
+                            return None;
+                        }
+                        let base_alias = derive_repo_alias(
+                            None,
+                            Some(meta.name.as_str()),
+                            meta.repo_slug.as_deref(),
+                            &meta.remote_url,
+                        );
+                        let alias = unique_repo_alias(&base_alias, &mut used_aliases);
+                        let mut obj = Map::new();
+                        obj.insert("alias".to_owned(), Value::String(alias));
+                        obj.insert(
+                            "provider".to_owned(),
+                            serde_json::to_value(provider).unwrap_or(Value::Null),
+                        );
+                        obj.insert(
+                            "remoteUrl".to_owned(),
+                            Value::String(meta.remote_url.clone()),
+                        );
+                        if let Some(slug) = meta.repo_slug.as_deref() {
+                            obj.insert("repoSlug".to_owned(), Value::String(slug.to_owned()));
+                        }
+                        if let Some(branch) = meta.default_branch.as_deref() {
+                            obj.insert(
+                                "defaultBranch".to_owned(),
+                                Value::String(branch.to_owned()),
+                            );
+                        }
+                        Some(Value::Object(obj))
+                    })
+                    .collect()
+            };
+            if !repos_payload.is_empty() {
                 if let Some(obj) = body.as_object_mut() {
-                    obj.insert(
-                        "repos".to_owned(),
-                        serde_json::to_value(&raw.repos).unwrap_or(json!([])),
-                    );
+                    obj.insert("repos".to_owned(), Value::Array(repos_payload));
                 }
             }
-            let created = org_catalog::create_org_project(core, &org_id, body)
+
+            let canonical_org = org_catalog::resolve_org_server(core, &org_id)
+                .map(|(_, _, canonical)| canonical)
+                .unwrap_or_else(|_| canonical_org_key(&org_id));
+            let _publish_guard = org_catalog::sync::begin_publish(core, &canonical_org, &slug);
+
+            let created = org_catalog::create_org_project_with_wake(core, &org_id, body, false)
                 .await
                 .map_err(|e| e.to_string())?;
             let org_project_id = created
@@ -3307,6 +3551,15 @@ async fn execute_single_op(
                 "projectId": connected.project.id,
                 "orgProjectId": org_project_id,
                 "orgProject": connected.project.org_project,
+                "repos": connected.project.repos.iter().map(|r| json!({
+                    "id": r.id,
+                    "name": r.name,
+                    "orgRepoId": r.org_repo_id,
+                    "remoteUrl": r.remote_url,
+                    "repoSlug": r.repo_slug,
+                    "provider": r.provider,
+                    "defaultBranch": r.default_branch,
+                })).collect::<Vec<_>>(),
             }))
         }
         ("rename", OpScope::Org) | ("org_update", _) => {
@@ -3336,20 +3589,20 @@ async fn execute_single_op(
         ("org_attach_repo", _) => {
             let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
             let org_project_id = resolve_org_project_id_for_apply(core, raw, ref_ids, ref_org_ids)?;
+            let remote_url = raw.remote_url.as_deref().unwrap_or_default();
+            let alias = derive_repo_alias(
+                raw.alias.as_deref(),
+                None,
+                raw.repo_slug.as_deref(),
+                remote_url,
+            );
             let mut body = json!({
+                "alias": alias,
                 "provider": raw.provider,
                 "remoteUrl": raw.remote_url,
                 "repoSlug": raw.repo_slug,
             });
             if let Some(obj) = body.as_object_mut() {
-                if let Some(alias) = raw
-                    .alias
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    obj.insert("alias".to_owned(), Value::String(alias.to_owned()));
-                }
                 if let Some(branch) = raw
                     .default_branch
                     .as_deref()
@@ -3362,6 +3615,18 @@ async fn execute_single_op(
             let attached = org_catalog::attach_org_repo(core, &org_id, &org_project_id, body)
                 .await
                 .map_err(|e| e.to_string())?;
+            let repo_val = attached.get("repo").unwrap_or(&attached);
+            if let Ok(parsed_repo) = serde_json::from_value::<
+                sikemux_calls::org_catalog::OrgCatalogRepo,
+            >(repo_val.clone())
+            {
+                org_catalog::reconcile_attached_org_repo(
+                    core,
+                    &org_id,
+                    &org_project_id,
+                    parsed_repo,
+                );
+            }
             non_reversible_org_ops.push(step.description.clone());
             Ok(attached)
         }

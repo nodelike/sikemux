@@ -1320,6 +1320,119 @@ async fn push_approved(core: &Arc<Core>, agent_id: &str, held: &Value) -> Result
         .unwrap_or_else(|why| json!(format!("But it did not go through: {why}"))))
 }
 
+const RESULT_PRIORITY_KEYS: &[&str] = &[
+    "ok",
+    "failedStep",
+    "error",
+    "appliedCount",
+    "totalSteps",
+    "skippedCount",
+    "failed",
+    "batchUndoToken",
+    "stateRevision",
+    "planId",
+    "nonReversibleOrgOps",
+    "skipped",
+    "appliedTruncated",
+    "appliedOmittedCount",
+    "id",
+    "status",
+];
+
+struct PriorityJsonObject<'a>(&'a serde_json::Map<String, Value>);
+
+impl serde::Serialize for PriorityJsonObject<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for &key in RESULT_PRIORITY_KEYS {
+            if let Some(value) = self.0.get(key) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        for (key, value) in self.0 {
+            if key == "applied" || RESULT_PRIORITY_KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            map.serialize_entry(key, value)?;
+        }
+        if let Some(applied) = self.0.get("applied") {
+            map.serialize_entry("applied", applied)?;
+        }
+        map.end()
+    }
+}
+
+fn compact_applied_step(step: &Value) -> Value {
+    let Some(obj) = step.as_object() else {
+        return step.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for key in ["step", "op", "scope", "description"] {
+        if let Some(val) = obj.get(key) {
+            out.insert(key.to_owned(), val.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn encode_structured_result(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    let full = serde_json::to_string(&PriorityJsonObject(obj)).ok()?;
+    if full.len() <= MAX_SETTLE_RESULT_BYTES {
+        return Some(full);
+    }
+    let Some(applied) = obj.get("applied").and_then(Value::as_array) else {
+        return Some(crate::text::clipped(&full, MAX_SETTLE_RESULT_BYTES));
+    };
+
+    // First try compacting `applied[]` entries (keeping step/op/scope/description, dropping verbose
+    // nested `result` blobs) so summary/error fields stay intact and every step stays visible.
+    let compact_steps: Vec<Value> = applied.iter().map(compact_applied_step).collect();
+    let mut compacted = obj.clone();
+    compacted.insert("applied".to_owned(), Value::Array(compact_steps.clone()));
+    if let Ok(encoded) = serde_json::to_string(&PriorityJsonObject(&compacted)) {
+        if encoded.len() <= MAX_SETTLE_RESULT_BYTES {
+            return Some(encoded);
+        }
+    }
+
+    // If even compacted steps exceed the budget, keep as many leading steps as fit while
+    // guaranteeing that status/error/failed/skipped fields at the top are never truncated.
+    let mut kept = compact_steps.len();
+    while kept > 0 {
+        kept -= 1;
+        let mut trimmed = obj.clone();
+        trimmed.insert("appliedTruncated".to_owned(), Value::Bool(true));
+        trimmed.insert(
+            "appliedOmittedCount".to_owned(),
+            Value::from((compact_steps.len() - kept) as u64),
+        );
+        trimmed.insert(
+            "applied".to_owned(),
+            Value::Array(compact_steps.iter().take(kept).cloned().collect()),
+        );
+        if let Ok(encoded) = serde_json::to_string(&PriorityJsonObject(&trimmed)) {
+            if encoded.len() <= MAX_SETTLE_RESULT_BYTES {
+                return Some(encoded);
+            }
+        }
+    }
+
+    let mut minimal = obj.clone();
+    minimal.insert("appliedTruncated".to_owned(), Value::Bool(true));
+    minimal.insert(
+        "appliedOmittedCount".to_owned(),
+        Value::from(applied.len() as u64),
+    );
+    minimal.insert("applied".to_owned(), Value::Array(Vec::new()));
+    serde_json::to_string(&PriorityJsonObject(&minimal))
+        .ok()
+        .map(|encoded| crate::text::clipped(&encoded, MAX_SETTLE_RESULT_BYTES))
+}
+
 fn format_approved_result(done: &Value) -> String {
     match done {
         Value::Null => "The person approved it, and it is done.".to_owned(),
@@ -1330,6 +1443,10 @@ fn format_approved_result(done: &Value) -> String {
             "The person approved it. {}",
             crate::text::clipped(said, MAX_SETTLE_RESULT_BYTES)
         ),
+        Value::Object(obj) => match encode_structured_result(obj) {
+            Some(encoded) => format!("The person approved it. Result:\n{encoded}"),
+            None => "The person approved it, and it is done.".to_owned(),
+        },
         other => match serde_json::to_string(other) {
             Ok(encoded) => format!(
                 "The person approved it. Result:\n{}",
@@ -1949,5 +2066,94 @@ mod tests {
                 call.title
             );
         }
+    }
+
+    #[test]
+    fn format_approved_result_prioritizes_status_and_error_before_applied_on_large_apply() {
+        let applied: Vec<Value> = (1..=18)
+            .map(|step| {
+                json!({
+                    "step": step,
+                    "op": "attach_repo",
+                    "scope": "local",
+                    "description": format!("Attach repository #{step} into Studio workspace"),
+                    "result": {
+                        "projectId": "5b43c3d6-5d7b-4895-8e92-4f15001e70f3",
+                        "repoPath": format!("/Users/dev/proj/swishx/service-repo-long-name-{step:02}"),
+                        "remoteUrl": format!("git@ssh.bitbucket.org:benplat/service-repo-long-name-{step:02}.git"),
+                        "notes": "verbose per-step result payload designed to exceed the 4096-byte settle cap"
+                    }
+                })
+            })
+            .collect();
+        let payload = json!({
+            "applied": applied,
+            "planId": "plan-20-steps",
+            "stateRevision": "rev-42",
+            "appliedCount": 18,
+            "totalSteps": 20,
+            "skippedCount": 1,
+            "ok": false,
+            "failedStep": 19,
+            "error": "org project academy is already connected to another local project",
+            "failed": {
+                "step": 19,
+                "op": "publish_org",
+                "scope": "org",
+                "description": "Publish Academy to org",
+                "error": "org project academy is already connected to another local project"
+            },
+            "skipped": [{
+                "step": 20,
+                "op": "publish_org",
+                "scope": "org",
+                "description": "Publish Infra to org"
+            }],
+            "batchUndoToken": "undo-batch-999"
+        });
+        assert!(
+            serde_json::to_string(&payload).unwrap().len() > MAX_SETTLE_RESULT_BYTES,
+            "test fixture must exceed MAX_SETTLE_RESULT_BYTES"
+        );
+
+        let formatted = format_approved_result(&payload);
+        let body = formatted
+            .strip_prefix("The person approved it. Result:\n")
+            .expect("approval result prefix");
+        assert!(
+            body.len() <= MAX_SETTLE_RESULT_BYTES,
+            "encoded JSON len {} exceeded budget {}",
+            body.len(),
+            MAX_SETTLE_RESULT_BYTES
+        );
+
+        // Key fields must appear before `applied` in raw JSON order so nothing can cut them off.
+        let ok_pos = body.find("\"ok\":false").expect("ok field");
+        let failed_step_pos = body.find("\"failedStep\":19").expect("failedStep field");
+        let error_pos = body.find("\"error\":").expect("error field");
+        let applied_pos = body.find("\"applied\":").expect("applied field");
+        assert!(ok_pos < applied_pos, "ok must precede applied: {body}");
+        assert!(
+            failed_step_pos < applied_pos,
+            "failedStep must precede applied: {body}"
+        );
+        assert!(
+            error_pos < applied_pos,
+            "error must precede applied: {body}"
+        );
+
+        let parsed: Value = serde_json::from_str(body).expect("must remain valid JSON");
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["failedStep"], 19);
+        assert_eq!(
+            parsed["error"],
+            "org project academy is already connected to another local project"
+        );
+        assert_eq!(parsed["appliedCount"], 18);
+        assert_eq!(parsed["totalSteps"], 20);
+        assert_eq!(parsed["skippedCount"], 1);
+        assert_eq!(parsed["batchUndoToken"], "undo-batch-999");
+        assert_eq!(parsed["failed"]["step"], 19);
+        assert_eq!(parsed["skipped"][0]["step"], 20);
     }
 }

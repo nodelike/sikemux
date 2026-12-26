@@ -203,6 +203,9 @@ fn adding(
         });
     }
     let held = holding(&mut state, &key, store)?;
+    if store == Store::Project && !project.is_empty() && key != project {
+        held.was.insert(project.to_owned());
+    }
     if held.active_len() >= MAX_ENTRIES {
         let now = sikemux_process::clock::epoch_ms();
         let _ = super::hygiene::compact_held(held, now);
