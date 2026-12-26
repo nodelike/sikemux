@@ -163,7 +163,20 @@ const CORE_ONLY = new Map([
     "host.json",
     { module: "host.rs", imports: `\nuse super::protocol::*;${FROM_THE_WIRE}` },
   ],
-  ["hooks.json", { module: "hooks.rs", imports: FROM_THE_WIRE }],
+  [
+    "hooks.json",
+    {
+      module: "hooks.rs",
+      imports: `\nuse super::triggers::{TriggerId, TriggerKind, TriggerTargetKind};${FROM_THE_WIRE}`,
+    },
+  ],
+  [
+    "triggers.json",
+    {
+      module: "triggers.rs",
+      imports: `\nuse super::hooks::*;${FROM_THE_WIRE}`,
+    },
+  ],
   ["vault.json", { module: "vault.rs", imports: FROM_THE_WIRE }],
   [
     "orgvault.json",

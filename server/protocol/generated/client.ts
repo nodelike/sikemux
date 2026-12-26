@@ -139,6 +139,10 @@ import type {
   ScopeEpochWrapsPut,
   ScopeMemberRevoke,
   ScopeMemberRevokeResult,
+  ScopeTrigger,
+  ScopeTriggerList,
+  ScopeTriggerPatch,
+  ScopeTriggerPut,
   ShareMove,
   ShareRegistration,
   ShareRegistry,
@@ -1054,6 +1058,31 @@ export function apiClient(send: Send) {
         `/v1/cloud-state/objects/${encodeURIComponent(objectId)}/compact`,
         body,
       ),
+    /** List cloud-synced triggers registered in an org-agnostic scope. */
+    listScopeTriggers: () => send<ScopeTriggerList>("GET", `/v1/triggers`),
+    /** Fetch one cloud-synced trigger by id. */
+    getScopeTrigger: (triggerId: string) =>
+      send<ScopeTrigger>(
+        "GET",
+        `/v1/triggers/${encodeURIComponent(triggerId)}`,
+      ),
+    /** Create or update a cloud-synced trigger with explicit IANA timezone and E2EE sealed spec. */
+    putScopeTrigger: (triggerId: string, body: ScopeTriggerPut) =>
+      send<ScopeTrigger>(
+        "PUT",
+        `/v1/triggers/${encodeURIComponent(triggerId)}`,
+        body,
+      ),
+    /** Partially update a cloud-synced trigger (pause/resume, reschedule, rotate sealed spec). */
+    patchScopeTrigger: (triggerId: string, body: ScopeTriggerPatch) =>
+      send<ScopeTrigger>(
+        "PATCH",
+        `/v1/triggers/${encodeURIComponent(triggerId)}`,
+        body,
+      ),
+    /** Soft-delete a cloud-synced trigger and cancel its queued or waiting deliveries. */
+    deleteScopeTrigger: (triggerId: string) =>
+      send<void>("DELETE", `/v1/triggers/${encodeURIComponent(triggerId)}`),
   };
 }
 

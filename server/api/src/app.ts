@@ -62,6 +62,7 @@ import type { PushSettings } from "./push/settings.ts";
 import { relayAccessRoutes, type RelayAccess } from "./relay/access.ts";
 import type { StashFiles } from "./stash/files.ts";
 import { stashRoutes } from "./stash/routes.ts";
+import { triggerRoutes } from "./triggers/routes.ts";
 import { updateRoutes } from "./updates/routes.ts";
 import { vaultRoutes } from "./vault/routes.ts";
 import { modRoutes } from "./mods/routes.ts";
@@ -265,6 +266,7 @@ export function createApp(services: Services) {
     );
   }
   app.route("/v1/hooks", hookRoutes(resolved));
+  app.route("/v1/triggers", triggerRoutes(resolved));
   app.route("/v1/bug-reports", bugReportRoutes(resolved));
   app.route("/v1/oauth/broker", oauthBrokerRoutes(resolved));
   app.route("/updates", updateRoutes(limiter));

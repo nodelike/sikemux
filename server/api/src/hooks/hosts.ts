@@ -1,3 +1,5 @@
+import type { HookServerMessage } from "@sikemux/protocol";
+
 export interface HookHost {
   readonly userId: string;
   readonly key: string;
@@ -6,6 +8,8 @@ export interface HookHost {
   readonly priority: number;
   /** Look for requests to send. */
   wake(): void;
+  /** Send an asynchronous server event (e.g. capability-waiting notification) to this host. */
+  notify(message: HookServerMessage): void;
   /** Close if the host has no webhooks and nothing waiting. */
   checkIdle(): void;
   replaced(): void;
@@ -69,6 +73,25 @@ export class HookHosts {
         return true;
     }
     return false;
+  }
+
+  hasOnlineHostInScope(scopeId: string): boolean {
+    for (const host of this.byKey.values()) {
+      if (host.scopeIds.has(scopeId)) return true;
+    }
+    return false;
+  }
+
+  /** Sends a notification message to every online host subscribed to `scopeId`. */
+  notifyScope(scopeId: string, message: HookServerMessage): number {
+    let sent = 0;
+    for (const host of this.byKey.values()) {
+      if (host.scopeIds.has(scopeId)) {
+        host.notify(message);
+        sent++;
+      }
+    }
+    return sent;
   }
 
   capableHostsForScope(

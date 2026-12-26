@@ -11,6 +11,7 @@ pub mod orgvault;
 pub mod peer;
 pub mod share;
 pub mod socket;
+pub mod triggers;
 pub mod vault;
 
 pub mod protocol;
@@ -532,6 +533,7 @@ mod tests {
                     .or_else(|| super::share::round_trip(&name, &json))
                     .or_else(|| super::host::round_trip(&name, &json))
                     .or_else(|| super::hooks::round_trip(&name, &json))
+                    .or_else(|| super::triggers::round_trip(&name, &json))
                     .or_else(|| super::vault::round_trip(&name, &json))
                     .or_else(|| super::orgvault::round_trip(&name, &json))
                     .ok_or_else(|| format!("{name} has fixtures but no Rust type"))?

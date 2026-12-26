@@ -1,0 +1,17 @@
+{
+  "type": "trigger_delivery",
+  "delivery": {
+    "id": "42",
+    "triggerId": "trg_daily_standup_01",
+    "scopeId": "org:acme",
+    "idempotencyKey": "sched:trg_daily_standup_01:1798428600000",
+    "dueAt": "2026-12-28T03:30:00.000Z",
+    "kind": "daily",
+    "targetKind": "chief",
+    "epoch": 2,
+    "sealedSpec": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5",
+    "fencingEpoch": 1,
+    "requiredCapabilities": ["browser"],
+    "attempt": 1
+  }
+}

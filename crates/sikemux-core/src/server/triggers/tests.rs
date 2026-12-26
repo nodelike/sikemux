@@ -235,6 +235,9 @@ async fn webhook_where_filter_skips_non_matching_deliveries_before_creating_boar
             held: Vec::new(),
             dropped: 0,
             from_github: false,
+            timezone: None,
+            cloud_id: None,
+            scope_id: None,
         });
     });
 
@@ -624,6 +627,9 @@ async fn mirrored_webhook_delivery_returns_unhandled_without_deleting_remote_hoo
             held: Vec::new(),
             dropped: 0,
             from_github: false,
+            timezone: None,
+            cloud_id: None,
+            scope_id: None,
         });
     });
 
@@ -749,6 +755,9 @@ async fn standby_or_unleased_webhook_delivery_defers_for_retry_while_filtered_an
             held: Vec::new(),
             dropped: 0,
             from_github: false,
+            timezone: None,
+            cloud_id: None,
+            scope_id: None,
         });
     });
 
@@ -964,6 +973,9 @@ async fn scope_sealed_webhook_unseals_filters_dedupes_and_never_deletes_unowned_
             held: Vec::new(),
             dropped: 0,
             from_github: false,
+            timezone: None,
+            cloud_id: None,
+            scope_id: None,
         });
     });
 
@@ -1097,4 +1109,332 @@ async fn scope_sealed_webhook_unseals_filters_dedupes_and_never_deletes_unowned_
     );
 
     spy.abort();
+}
+
+#[test]
+fn cloud_trigger_class_a_vs_class_b_split_and_sealed_spec_roundtrip() {
+    use cloud::{
+        build_put_payload, classify, is_valid_iana_timezone, open_spec, parse_zoneinfo_path,
+        register_scope_trigger_key, seal_spec, SealedTriggerSpec, TriggerClass, TriggerTargetSpec,
+    };
+
+    use crate::server::ServerCore;
+
+    // IANA timezone parsing & validation (never "Host", "local", offsets, or traversal paths).
+    assert_eq!(
+        parse_zoneinfo_path("/var/db/timezone/zoneinfo/Asia/Kolkata").as_deref(),
+        Some("Asia/Kolkata")
+    );
+    assert_eq!(
+        parse_zoneinfo_path("/usr/share/zoneinfo.default/America/Los_Angeles").as_deref(),
+        Some("America/Los_Angeles")
+    );
+    assert!(is_valid_iana_timezone("UTC"));
+    assert!(is_valid_iana_timezone("America/New_York"));
+    assert!(!is_valid_iana_timezone("Host"));
+    assert!(!is_valid_iana_timezone("local"));
+    assert!(!is_valid_iana_timezone("+05:30"));
+    assert!(!is_valid_iana_timezone("../etc/passwd"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let scope_id = "space:ops";
+    let epoch = 3i64;
+    let key = [0x5Au8; 32];
+    register_scope_trigger_key(&core, scope_id, epoch, key);
+
+    // Class A: host-ephemeral (`park`, local shell `check`) -> never synced to cloud.
+    let parked = trigger(
+        1,
+        json!({ "kind": "every", "seconds": 60 }),
+        json!({
+            "park": {
+                "project": "/project",
+                "on": { "kind": "process", "executionId": "exec-1", "shown": "build" },
+                "since": 1000,
+                "after": 1,
+            },
+            "cloudId": "trg_parked",
+            "scopeId": scope_id,
+        }),
+    );
+    assert_eq!(classify(&parked), TriggerClass::HostEphemeral);
+    assert!(build_put_payload(&core, &parked).is_none());
+
+    let local_check = trigger(
+        2,
+        json!({ "kind": "every", "seconds": 60 }),
+        json!({
+            "check": { "command": "echo hi", "dir": "/tmp", "said": "" },
+            "cloudId": "trg_check",
+            "scopeId": scope_id,
+        }),
+    );
+    assert_eq!(classify(&local_check), TriggerClass::HostEphemeral);
+    assert!(build_put_payload(&core, &local_check).is_none());
+
+    // Class B: durable schedule -> builds ScopeTriggerPut with E2EE sealed_spec & explicit IANA tz.
+    let secret_prompt = "SUPER_SECRET_DEPLOY_PROMPT_DO_NOT_LEAK";
+    let daily = trigger(
+        3,
+        json!({ "kind": "daily", "minute": 570, "weekdays": [1, 2, 3, 4, 5] }),
+        json!({
+            "title": "Morning Standup",
+            "prompt": secret_prompt,
+            "timezone": "Asia/Kolkata",
+            "cloudId": "trg_daily_standup",
+            "scopeId": scope_id,
+        }),
+    );
+    assert_eq!(classify(&daily), TriggerClass::CloudDurable);
+    let (cloud_id, put) = build_put_payload(&core, &daily).expect("Class B builds PUT");
+    assert_eq!(cloud_id, "trg_daily_standup");
+    assert_eq!(put.scope_id, scope_id);
+    assert_eq!(put.timezone, "Asia/Kolkata");
+    assert_eq!(put.epoch, epoch);
+    assert!(!put.sealed_spec.contains(secret_prompt));
+    assert!(!put.sealed_spec.contains("Morning Standup"));
+
+    let unsealed = open_spec(scope_id, &cloud_id, epoch, &key, &put.sealed_spec)
+        .expect("Scope Epoch Key unseals sealed_spec");
+    assert_eq!(unsealed.title, "Morning Standup");
+    assert_eq!(unsealed.prompt, secret_prompt);
+
+    // Wrong key, wrong scope, wrong trigger_id, or wrong epoch MUST fail AEAD auth.
+    let wrong_key = [0x99u8; 32];
+    assert!(open_spec(scope_id, &cloud_id, epoch, &wrong_key, &put.sealed_spec).is_err());
+    assert!(open_spec("org:other", &cloud_id, epoch, &key, &put.sealed_spec).is_err());
+    assert!(open_spec(scope_id, "trg_other", epoch, &key, &put.sealed_spec).is_err());
+    assert!(open_spec(scope_id, &cloud_id, epoch + 1, &key, &put.sealed_spec).is_err());
+
+    // Direct seal/open roundtrip for Role target.
+    let spec = SealedTriggerSpec {
+        title: "Ops triage".into(),
+        prompt: "Check alerts".into(),
+        target: TriggerTargetSpec::Role {
+            role_name: "OnCall".into(),
+            project_identity: Some("github:acme/ops".into()),
+            project_folder: None,
+        },
+        local_trigger_id: Some(7),
+        created_by_host_key: Some("host-1".into()),
+    };
+    let ct = seal_spec(scope_id, "trg_role", 1, &key, &spec).unwrap();
+    assert_eq!(open_spec(scope_id, "trg_role", 1, &key, &ct).unwrap(), spec);
+}
+
+#[tokio::test]
+async fn offline_fallback_and_cloud_delivery_dedupe_and_failover() {
+    use cloud::{
+        handle_trigger_delivery, handle_waiting_capability, register_scope_trigger_key,
+        schedule_idempotency_key, seal_spec, SealedTriggerSpec, TriggerTargetSpec,
+        TRIGGER_WAITING_CAP,
+    };
+    use iroh::SecretKey;
+    use sikemux_accounts::hooks::{TriggerDelivery, TriggerWaitingCapability};
+    use sikemux_accounts::triggers::{TriggerKind, TriggerTargetKind};
+
+    use crate::server::person_calls;
+    use crate::server::remote_state::RemoteParts;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::ServerCore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    core.remote()
+        .stand_in(SecretKey::generate(), Some("user_2abc"), Vec::new());
+
+    let project_dir = dir.path().join("cloud-sched-proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let scope_id = "personal:user_2abc";
+    let epoch = 1i64;
+    let key = [0x33u8; 32];
+
+    let board_spec = SealedTriggerSpec {
+        title: "Daily board check".into(),
+        prompt: "Run daily triage".into(),
+        target: TriggerTargetSpec::Board {
+            project_identity: None,
+            project_folder: Some(folder.clone()),
+        },
+        local_trigger_id: Some(10),
+        created_by_host_key: None,
+    };
+    let board_sealed = seal_spec(scope_id, "trg_board_1", epoch, &key, &board_spec).unwrap();
+
+    let make_delivery =
+        |id: &str, trigger_id: &str, idem: &str, target_kind, sealed: &str| TriggerDelivery {
+            id: id.into(),
+            trigger_id: trigger_id.into(),
+            scope_id: scope_id.into(),
+            idempotency_key: idem.into(),
+            kind: TriggerKind::Once,
+            due_at: "2026-12-26T10:00:00Z".into(),
+            target_kind,
+            epoch,
+            sealed_spec: sealed.into(),
+            fencing_epoch: 1,
+            attempt: 1,
+            required_capabilities: Vec::new(),
+        };
+
+    // 1. Without Scope Epoch Key loaded, host NACKs (false) for cross-host failover.
+    let idem1 = schedule_idempotency_key("trg_board_1", 1_000);
+    assert!(
+        !handle_trigger_delivery(
+            &core,
+            make_delivery(
+                "td_1",
+                "trg_board_1",
+                &idem1,
+                TriggerTargetKind::Board,
+                &board_sealed,
+            ),
+        )
+        .await
+    );
+
+    // 2. Register Scope Epoch Key -> delivery dispatches to local board and creates 1 card.
+    register_scope_trigger_key(&core, scope_id, epoch, key);
+    assert!(
+        handle_trigger_delivery(
+            &core,
+            make_delivery(
+                "td_1",
+                "trg_board_1",
+                &idem1,
+                TriggerTargetKind::Board,
+                &board_sealed,
+            ),
+        )
+        .await
+    );
+    assert_eq!(
+        crate::server::board::project_view(&core, &folder)
+            .cards
+            .len(),
+        1
+    );
+
+    // 3. Re-delivering the exact same idempotency_key ACKs without creating a second card.
+    assert!(
+        handle_trigger_delivery(
+            &core,
+            make_delivery(
+                "td_1_retry",
+                "trg_board_1",
+                &idem1,
+                TriggerTargetKind::Board,
+                &board_sealed,
+            ),
+        )
+        .await
+    );
+    assert_eq!(
+        crate::server::board::project_view(&core, &folder)
+            .cards
+            .len(),
+        1
+    );
+
+    // 4. Offline-solo fallback dedupe:
+    //    (a) If cloud already delivered slot `1_000`, local offline `take_due` skips firing it.
+    //    (b) If local offline `take_due` fires slot `2_000` first, cloud delivery ACKs without firing again.
+    let triggers = core.triggers();
+    triggers.state.locked().triggers = vec![
+        trigger(
+            10,
+            json!({ "kind": "once", "at": 1_000 }),
+            json!({
+                "nextAt": 1_000,
+                "cloudId": "trg_board_1",
+                "scopeId": scope_id,
+            }),
+        ),
+        trigger(
+            11,
+            json!({ "kind": "once", "at": 2_000 }),
+            json!({
+                "nextAt": 2_000,
+                "cloudId": "trg_board_1",
+                "scopeId": scope_id,
+            }),
+        ),
+    ];
+    let due = triggers.take_due(None, 2_500);
+    let fired_ids: Vec<u64> = due.firing.iter().map(|f| f.trigger.id).collect();
+    assert_eq!(
+        fired_ids,
+        vec![11],
+        "slot 1_000 already delivered by cloud must be skipped locally; slot 2_000 fires offline"
+    );
+
+    let idem2 = schedule_idempotency_key("trg_board_1", 2_000);
+    assert!(
+        handle_trigger_delivery(
+            &core,
+            make_delivery(
+                "td_2",
+                "trg_board_1",
+                &idem2,
+                TriggerTargetKind::Board,
+                &board_sealed,
+            ),
+        )
+        .await
+    );
+    assert_eq!(
+        crate::server::board::project_view(&core, &folder)
+            .cards
+            .len(),
+        1,
+        "slot 2_000 fired locally offline must not double-fire when cloud delivery arrives"
+    );
+
+    // 5. Chat strictly pinned to another host's unavailable checkout -> graceful NACK (false).
+    let pinned_spec = SealedTriggerSpec {
+        title: "Pinned chat".into(),
+        prompt: "Run on laptop".into(),
+        target: TriggerTargetSpec::Chat {
+            agent_id: "agent-only-on-laptop".into(),
+            session_id: None,
+            project_identity: None,
+            project_folder: Some(folder.clone()),
+            pinned_host_key: Some("other-host-key".into()),
+        },
+        local_trigger_id: None,
+        created_by_host_key: Some("other-host-key".into()),
+    };
+    let pinned_sealed = seal_spec(scope_id, "trg_pinned", epoch, &key, &pinned_spec).unwrap();
+    assert!(
+        !handle_trigger_delivery(
+            &core,
+            make_delivery(
+                "td_pinned",
+                "trg_pinned",
+                "sched:trg_pinned:3000",
+                TriggerTargetKind::Chat,
+                &pinned_sealed,
+            ),
+        )
+        .await
+    );
+
+    // 6. `waiting_capability` notification raises a deduplicated Ask card in `person_calls`.
+    let waiting = TriggerWaitingCapability {
+        id: "td_wait_1".into(),
+        trigger_id: "trg_needs_browser".into(),
+        scope_id: scope_id.into(),
+        due_at: "2026-12-26T10:05:00Z".into(),
+        required_capabilities: vec!["browser".into(), "vault".into()],
+    };
+    handle_waiting_capability(&core, waiting.clone());
+    handle_waiting_capability(&core, waiting);
+    let ask_key = format!("{TRIGGER_WAITING_CAP}{scope_id}|trg_needs_browser");
+    assert_eq!(person_calls::open_keyed_all(&core, &ask_key).len(), 1);
 }

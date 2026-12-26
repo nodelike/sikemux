@@ -15,6 +15,7 @@ import { R2Client } from "./storage/r2.ts";
 import { purgeHookDeliveries } from "./hooks/purge.ts";
 import { purgePages } from "./pages/store.ts";
 import { purgeStash } from "./stash/purge.ts";
+import { purgeTriggerDeliveries } from "./triggers/ticker.ts";
 import { purgeVaultUses } from "./vault/purge.ts";
 import { purgeModRemovals } from "./mods/purge.ts";
 
@@ -78,6 +79,7 @@ const COMMANDS: Record<string, () => void | Promise<void>> = {
       await purgePages(database.db, log);
       await purgeStash(database.db, stashTarget, log);
       await purgeHookDeliveries(database.db, log);
+      await purgeTriggerDeliveries(database.db, log);
       await purgeVaultUses(database.db, log);
       await purgeModRemovals(database.db, log);
       await purgeTakenSignatures(database.db, log);

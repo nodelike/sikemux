@@ -293,6 +293,99 @@
         }
       ]
     },
+    "TriggerDelivery": {
+      "description": "A leased cloud trigger delivery dispatched to a capable host in the trigger's scope.",
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/HookDeliveryId" },
+        "triggerId": { "$ref": "triggers.json#/$defs/TriggerId" },
+        "scopeId": { "$ref": "#/$defs/HookScopeId" },
+        "idempotencyKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "dueAt": { "type": "string", "format": "date-time" },
+        "kind": { "$ref": "triggers.json#/$defs/TriggerKind" },
+        "targetKind": { "$ref": "triggers.json#/$defs/TriggerTargetKind" },
+        "epoch": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "sealedSpec": {
+          "type": "string",
+          "minLength": 24,
+          "maxLength": 131072,
+          "pattern": "^[A-Za-z0-9+/]*={0,2}$"
+        },
+        "fencingEpoch": { "type": "integer", "minimum": 0 },
+        "requiredCapabilities": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/HookCapability" },
+          "maxItems": 32
+        },
+        "attempt": { "type": "integer", "minimum": 1 }
+      },
+      "required": [
+        "id",
+        "triggerId",
+        "scopeId",
+        "idempotencyKey",
+        "dueAt",
+        "kind",
+        "targetKind",
+        "epoch",
+        "sealedSpec",
+        "fencingEpoch",
+        "requiredCapabilities",
+        "attempt"
+      ],
+      "additionalProperties": false
+    },
+    "TriggerDelivered": {
+      "description": "A leased cloud trigger delivery for a capable host. Answer with trigger_done.",
+      "type": "object",
+      "properties": {
+        "type": { "const": "trigger_delivery" },
+        "delivery": { "$ref": "#/$defs/TriggerDelivery" }
+      },
+      "required": ["type", "delivery"],
+      "additionalProperties": false
+    },
+    "TriggerWaitingCapability": {
+      "description": "A due cloud trigger delivery has no online capable host in its scope.",
+      "type": "object",
+      "properties": {
+        "type": { "const": "trigger_waiting_capability" },
+        "id": { "$ref": "#/$defs/HookDeliveryId" },
+        "triggerId": { "$ref": "triggers.json#/$defs/TriggerId" },
+        "scopeId": { "$ref": "#/$defs/HookScopeId" },
+        "dueAt": { "type": "string", "format": "date-time" },
+        "requiredCapabilities": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/HookCapability" },
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "triggerId",
+        "scopeId",
+        "dueAt",
+        "requiredCapabilities"
+      ],
+      "additionalProperties": false
+    },
+    "TriggerDone": {
+      "description": "The host finished handling (or NACKed) a leased cloud trigger delivery.",
+      "type": "object",
+      "properties": {
+        "type": { "const": "trigger_done" },
+        "id": { "$ref": "#/$defs/HookDeliveryId" },
+        "handled": { "type": "boolean" },
+        "fencingEpoch": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["type", "id", "handled"],
+      "additionalProperties": false
+    },
     "HookServerMessage": {
       "description": "What the server sends on a webhook connection.",
       "type": "object",
@@ -300,6 +393,8 @@
         { "$ref": "#/$defs/HookChallenge" },
         { "$ref": "#/$defs/HookReady" },
         { "$ref": "#/$defs/HookDelivered" },
+        { "$ref": "#/$defs/TriggerDelivered" },
+        { "$ref": "#/$defs/TriggerWaitingCapability" },
         { "$ref": "#/$defs/HookPing" },
         { "$ref": "#/$defs/HookBye" }
       ],
@@ -311,6 +406,7 @@
       "oneOf": [
         { "$ref": "#/$defs/HookHello" },
         { "$ref": "#/$defs/HookDone" },
+        { "$ref": "#/$defs/TriggerDone" },
         { "$ref": "#/$defs/HookPong" }
       ],
       "discriminator": { "propertyName": "type" }

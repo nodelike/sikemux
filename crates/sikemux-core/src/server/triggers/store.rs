@@ -12,8 +12,8 @@ use super::super::workspace::{Held, HeldChat};
 use super::super::Core;
 use super::dispatch::next_after;
 use super::{
-    check, dedupe, on_mod, park, rundeck, Due, Firing, FiringGuard, Late, ReplicatedTrigger, Saved,
-    Trigger, Triggers, FILE, LATE_GRACE_MS, MIRRORED_FILE,
+    check, cloud, dedupe, on_mod, park, rundeck, Due, Firing, FiringGuard, Late, ReplicatedTrigger,
+    Saved, Trigger, Triggers, FILE, LATE_GRACE_MS, MIRRORED_FILE,
 };
 
 impl Triggers {
@@ -171,6 +171,7 @@ impl Triggers {
             parked,
             ci_looking: Mutex::default(),
             ci_recently_fired: Mutex::default(),
+            scope_keys: Mutex::default(),
         }
     }
 
@@ -556,13 +557,24 @@ impl Triggers {
                 looking.push(trigger.id);
                 moved.push(trigger.clone());
             } else if !late || (last && (trigger.paused.is_none() || trigger.reopens_chat())) {
-                firing.push(Firing {
-                    trigger: trigger.clone(),
-                    late: late.then_some(Late::HostOff(due)),
-                    last,
-                    request: None,
-                    in_flight: None,
-                });
+                let is_fresh = match (&trigger.scope_id, &trigger.cloud_id) {
+                    (Some(scope_id), Some(cloud_id)) => {
+                        let key = cloud::schedule_idempotency_key(cloud_id, due);
+                        self.dedupe.check_and_record(scope_id, 0, &key, now)
+                    }
+                    _ => true,
+                };
+                if is_fresh {
+                    firing.push(Firing {
+                        trigger: trigger.clone(),
+                        late: late.then_some(Late::HostOff(due)),
+                        last,
+                        request: None,
+                        in_flight: None,
+                    });
+                } else {
+                    moved.push(trigger.clone());
+                }
             } else {
                 moved.push(trigger.clone());
             }

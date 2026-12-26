@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::triggers::{TriggerId, TriggerKind, TriggerTargetKind};
 use sikemux_wire::accounts::protocol::*;
 
 /// A webhook a host added.
@@ -74,6 +75,8 @@ pub enum HookClientMessage {
     Hello(HookHello),
     #[serde(rename = "done")]
     Done(HookDone),
+    #[serde(rename = "trigger_done")]
+    TriggerDone(TriggerDone),
     #[serde(rename = "pong")]
     Pong(HookPong),
     /// A message added after this build, which it cannot act on.
@@ -277,6 +280,10 @@ pub enum HookServerMessage {
     Ready(HookReady),
     #[serde(rename = "delivery")]
     Delivery(HookDelivered),
+    #[serde(rename = "trigger_delivery")]
+    TriggerDelivery(TriggerDelivered),
+    #[serde(rename = "trigger_waiting_capability")]
+    TriggerWaitingCapability(TriggerWaitingCapability),
     #[serde(rename = "ping")]
     Ping(HookPing),
     #[serde(rename = "bye")]
@@ -288,6 +295,52 @@ pub enum HookServerMessage {
 
 /// The secret at the end of a webhook's address: 32 random bytes in lowercase hex. The host makes it and keeps it; the server keeps only its SHA-256.
 pub type HookToken = String;
+
+/// A leased cloud trigger delivery for a capable host. Answer with trigger_done.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerDelivered {
+    pub delivery: TriggerDelivery,
+}
+
+/// A leased cloud trigger delivery dispatched to a capable host in the trigger's scope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerDelivery {
+    pub id: HookDeliveryId,
+    pub trigger_id: TriggerId,
+    pub scope_id: HookScopeId,
+    pub idempotency_key: String,
+    pub due_at: String,
+    pub kind: TriggerKind,
+    pub target_kind: TriggerTargetKind,
+    pub epoch: i64,
+    pub sealed_spec: String,
+    pub fencing_epoch: i64,
+    pub required_capabilities: Vec<HookCapability>,
+    pub attempt: i64,
+}
+
+/// The host finished handling (or NACKed) a leased cloud trigger delivery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerDone {
+    pub id: HookDeliveryId,
+    pub handled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fencing_epoch: Option<i64>,
+}
+
+/// A due cloud trigger delivery has no online capable host in its scope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerWaitingCapability {
+    pub id: HookDeliveryId,
+    pub trigger_id: TriggerId,
+    pub scope_id: HookScopeId,
+    pub due_at: String,
+    pub required_capabilities: Vec<HookCapability>,
+}
 
 /// Reads `json` as the named type and writes it back, for the contract tests.
 #[cfg(test)]
@@ -317,6 +370,10 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "HookScopeId" => through::<HookScopeId>(json),
         "HookServerMessage" => through::<HookServerMessage>(json),
         "HookToken" => through::<HookToken>(json),
+        "TriggerDelivered" => through::<HookServerMessage>(json),
+        "TriggerDelivery" => through::<TriggerDelivery>(json),
+        "TriggerDone" => through::<HookClientMessage>(json),
+        "TriggerWaitingCapability" => through::<HookServerMessage>(json),
         _ => return None,
     })
 }
