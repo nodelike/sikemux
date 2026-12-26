@@ -69,6 +69,7 @@ impl RecordedApi {
 
     /// Serves `catalog` as its org's from now on, with each `(slug, change)` made to it first:
     /// `gone` drops the project, `archived` puts it away and `viewer` leaves the person reading.
+    /// `asks`, made to the org itself, has the person ask before they add a project.
     pub(super) fn serve_catalog(
         &self,
         mut catalog: Value,
@@ -77,9 +78,16 @@ impl RecordedApi {
         let org = (catalog.get("orgId").and_then(Value::as_str))
             .context("the catalog names no orgId")?
             .to_owned();
+        if changes.contains(&(org.as_str(), "asks")) {
+            for asked in ["/canCreateProjects", "/directory/canCreateProjects"] {
+                if let Some(creates) = catalog.pointer_mut(asked) {
+                    *creates = json!(false);
+                }
+            }
+        }
         let projects = (catalog.get_mut("projects").and_then(Value::as_array_mut))
             .context("the catalog has no projects")?;
-        for (slug, change) in changes {
+        for (slug, change) in changes.iter().filter(|(_, change)| *change != "asks") {
             let named = |project: &Value| project.get("slug").and_then(Value::as_str) == Some(slug);
             if *change == "gone" {
                 projects.retain(|project| !named(project));
@@ -196,17 +204,21 @@ fn handle_recorded_http(
         reader.read_exact(&mut body)?;
     }
 
-    let catalog = path
-        .strip_prefix("/ee/v1/orgs/")
-        .and_then(|rest| rest.strip_suffix("/catalog"))
-        .and_then(|org| {
+    let catalog = (path.strip_prefix("/ee/v1/orgs/"))
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(org, asked)| {
             let served = catalogs.lock().unwrap_or_else(|e| e.into_inner());
-            served.get(org).cloned()
+            let catalog = served.get(org)?;
+            match (method, asked) {
+                ("GET", "catalog") => Some(catalog.clone()),
+                ("GET", "directory") => catalog.get("directory").cloned(),
+                ("GET", "project-requests") => Some(json!({ "requests": [] })),
+                ("POST", "project-requests") => Some(json!({ "request": { "id": "request_1" } })),
+                _ => None,
+            }
         });
     let (status, payload) = match (method, path) {
-        ("GET", _) if catalog.is_some() => {
-            ("200 OK", serde_json::to_vec(&catalog).unwrap_or_default())
-        }
+        _ if catalog.is_some() => ("200 OK", serde_json::to_vec(&catalog).unwrap_or_default()),
         ("GET", path) if path.starts_with("/ee/v1/orgs/") && path.ends_with("/catalog") => {
             ("404 Not Found", b"{}".to_vec())
         }

@@ -66,18 +66,14 @@ impl Access {
     }
 }
 
-/// The organization `project` is shared with, by id and name.
+/// The organization whose catalog `project` is in, by id and name.
 pub(crate) fn org_of<'a>(
     bench: &'a Workbench,
     project: &'a ProjectInfo,
 ) -> Option<(&'a str, &'a str)> {
-    let shared = (project.shared.as_ref())
-        .filter(|shared| !shared.name.is_empty())
-        .map(|shared| (shared.org.as_str(), shared.name.as_str()));
-    shared.or_else(|| {
-        let id = project.org_project.as_ref()?.org_id.as_str();
-        Some((id, crate::servers::org_name(bench, id)?))
-    })
+    let link = project.org_project.as_ref()?;
+    let name = crate::servers::org_name(bench, &link.org_id).or(link.org_name.as_deref())?;
+    Some((&link.org_id, name))
 }
 
 /// The word beside a project's name when the person can't do everything in it.
@@ -112,9 +108,11 @@ pub(crate) fn access_line(
             t!("You're not in this project any more. Your chats and folders stay here.").to_owned(),
         ),
     };
-    let actions = (access == Access::Gone).then(|| {
+    let actions = access.ended().then(|| {
+        let place = bench.place();
         let (keep, drop) = (this.clone(), this.clone());
-        let (kept, dropped) = (project.id.clone(), project.path.clone());
+        let (kept, dropped) = (project.id.clone(), project.clone());
+        let (keep_at, drop_at) = (place.clone(), place);
         div()
             .flex()
             .flex_none()
@@ -123,15 +121,18 @@ pub(crate) fn access_line(
                 Button::new("org-gone-remove", t!("Remove from rail"), Variant::Ghost)
                     .sized(24., 9., TEXT_XS)
                     .on_click(move |_, _, cx| {
-                        let path = dropped.clone();
-                        drop.update(cx, |bench, cx| bench.remove_ended(path, cx));
+                        drop.update(cx, |bench, cx| {
+                            bench.remove_ended(drop_at.clone(), &dropped, cx)
+                        });
                     }),
             )
             .child(
                 Button::new("org-gone-keep", t!("Keep as my own"), Variant::Outline)
                     .sized(24., 9., TEXT_XS)
                     .on_click(move |_, _, cx| {
-                        keep.update(cx, |bench, cx| bench.keep_as_own(&kept, cx));
+                        keep.update(cx, |bench, cx| {
+                            bench.keep_as_own(keep_at.clone(), &kept, false, cx)
+                        });
                     }),
             )
     });
@@ -169,6 +170,7 @@ impl Workbench {
     /// Clones or links `repos` of an organization's project one after another.
     pub(crate) fn get_repos(
         &mut self,
+        place: Place,
         project: &ProjectInfo,
         repos: Vec<AttachedRepo>,
         cx: &mut Context<Self>,
@@ -177,7 +179,7 @@ impl Workbench {
             return;
         };
         let (org_id, org_project) = (link.org_id.clone(), link.org_project_id.clone());
-        let target = self.target();
+        let target = Target::new(&self.asks, place);
         let project = project.id.clone();
         let repos: Vec<_> = repos
             .into_iter()
@@ -256,7 +258,7 @@ impl Workbench {
             multiple: false,
             prompt: Some(t!("Link").into()),
         });
-        let (project, mut repo) = (project.clone(), repo.clone());
+        let (place, project, mut repo) = (self.place(), project.clone(), repo.clone());
         cx.spawn(async move |bench, cx| {
             let Ok(Ok(Some(paths))) = picked.await else {
                 return;
@@ -264,17 +266,29 @@ impl Workbench {
             repo.suggested_local_path =
                 (paths.first()).map(|path| path.to_string_lossy().into_owned());
             if repo.suggested_local_path.is_some() {
-                let _ = bench.update(cx, |bench, cx| bench.get_repos(&project, vec![repo], cx));
+                let _ = bench.update(cx, |bench, cx| {
+                    bench.get_repos(place, &project, vec![repo], cx)
+                });
             }
         })
         .detach();
     }
 
-    fn keep_as_own(&mut self, project: &str, cx: &mut Context<Self>) {
-        let asked =
-            (self.target()).request_typed::<call::OrgCatalogKeepLocal>(OrgCatalogKeepLocalParams {
+    /// Takes the project out of its organization's catalog on this computer. `disconnect` is
+    /// needed while the organization still shares it.
+    pub(crate) fn keep_as_own(
+        &mut self,
+        place: Place,
+        project: &str,
+        disconnect: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let asked = Target::new(&self.asks, place).request_typed::<call::OrgCatalogKeepLocal>(
+            OrgCatalogKeepLocalParams {
                 project_id: project.to_owned(),
-            });
+                disconnect,
+            },
+        );
         self.report(
             asked,
             t!("The project was not kept"),
@@ -286,11 +300,18 @@ impl Workbench {
         );
     }
 
-    fn remove_ended(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let asked = (self.target()).request_typed::<call::RemoveProject>(RemoveProjectParams {
-            path,
-            project_id: None,
-        });
+    pub(crate) fn remove_ended(
+        &mut self,
+        place: Place,
+        project: &ProjectInfo,
+        cx: &mut Context<Self>,
+    ) {
+        let asked = Target::new(&self.asks, place).request_typed::<call::RemoveProject>(
+            RemoveProjectParams {
+                path: project.path.clone(),
+                project_id: Some(project.id.clone()),
+            },
+        );
         self.report(
             asked,
             t!("The project was not removed"),
@@ -307,7 +328,6 @@ impl Workbench {
         self.overlays.connecting_project = Some(Connecting {
             place,
             project: project.to_owned(),
-            separate: false,
         });
         cx.notify();
     }
@@ -322,32 +342,37 @@ impl Workbench {
             return;
         };
         cx.notify();
-        let Some((folder, hint)) = (self.project_on(&connecting.place, &connecting.project))
-            .and_then(|project| {
-                let folder = project.path.to_string_lossy().into_owned();
-                Some((folder, project.org_match_hint.clone()?))
-            })
+        let Some(hint) = (self.project_on(&connecting.place, &connecting.project))
+            .and_then(|project| project.org_match_hint.clone())
         else {
             return;
         };
-        if connecting.separate {
-            let org = Some(hint.org_id);
-            return crate::task_share::share_project(self, connecting.place, folder, org, None, cx);
-        }
-        let org = crate::servers::org_name(self, &hint.org_id).map(str::to_owned);
-        let asked = Target::new(&self.asks, connecting.place)
-            .request_typed::<call::OrgCatalogConnectProject>(OrgCatalogConnectProjectParams {
-                local_project_id: connecting.project,
-                org_id: hint.org_id,
-                org_project_id: hint.org_project_id,
-            });
+        let into = (hint.org_id, hint.org_project_id, hint.org_project_name);
+        self.connect_project(connecting.place, connecting.project, into, cx);
+    }
+
+    /// Makes local project `project` the organization's project `into`: its org, id and name.
+    pub(crate) fn connect_project(
+        &mut self,
+        place: Place,
+        project: String,
+        into: (String, String, String),
+        cx: &mut Context<Self>,
+    ) {
+        let (org_id, org_project_id, name) = into;
+        let asked = Target::new(&self.asks, place).request_typed::<call::OrgCatalogConnectProject>(
+            OrgCatalogConnectProjectParams {
+                local_project_id: project,
+                org_id,
+                org_project_id,
+            },
+        );
         self.report(
             asked,
             t!("The project was not connected"),
             move |bench, _, cx| {
                 bench.refresh_git_repos(cx);
-                let org = org.unwrap_or(hint.org_project_name);
-                bench.notify(toast::success(t!("Connected to {org}", org = org)), cx);
+                bench.notify(toast::success(t!("Linked to {name}", name = name)), cx);
             },
             cx,
         );
@@ -358,48 +383,31 @@ impl Workbench {
 pub struct Connecting {
     place: Place,
     project: String,
-    separate: bool,
+}
+
+impl Connecting {
+    /// Whether there is still something to ask about: the project may leave the rail, or its
+    /// match go away, while the sheet is open.
+    pub(crate) fn stands(&self, bench: &Workbench) -> bool {
+        (bench.project_on(&self.place, &self.project))
+            .is_some_and(|project| project.org_match_hint.is_some())
+    }
 }
 
 pub fn connect_view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
     let connecting = bench.overlays.connecting_project.as_ref()?;
     let project = bench.project_on(&connecting.place, &connecting.project)?;
     let hint = project.org_match_hint.as_ref()?;
-    let org = crate::servers::org_name(bench, &hint.org_id)?;
+    let org =
+        crate::servers::org_name(bench, &hint.org_id).unwrap_or_else(|| t!("Your organization"));
     let this = cx.entity();
-    let offered = [
-        (
-            t!("Link {name}", name = project.name).into(),
-            t!(
-                "One project in your rail, shared with {org}. Nothing is copied or cloned.",
-                org = org
-            )
-            .into(),
-        ),
-        (
-            t!("Make a separate project").into(),
-            t!(
-                "{org} gets a second one, with this project's tasks and decisions.",
-                org = org
-            )
-            .into(),
-        ),
-    ];
-    let pick = {
-        let this = this.clone();
-        move |at: usize, cx: &mut App| {
-            this.update(cx, |bench, cx| {
-                if let Some(connecting) = bench.overlays.connecting_project.as_mut() {
-                    connecting.separate = at == 1;
-                }
-                cx.notify();
-            })
-        }
-    };
-    let picked = usize::from(connecting.separate);
+    let words = t!(
+        "Linking {name} makes them one project in your rail, shared with {org}. Nothing is copied or cloned.",
+        name = project.name,
+        org = org
+    );
     let body = dialog::marked_body()
-        .pt(SPACE_2)
-        .child(dialog::choices("connect-as", offered, picked, pick, cx))
+        .child(dialog::prose(words, Tokens::get(cx)))
         .into_any_element();
     let close: dialog::Answer = {
         let this = this.clone();
@@ -418,7 +426,7 @@ pub fn connect_view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<An
         ))
         .child(dialog::button(
             "connect-yes",
-            t!("Connect").into(),
+            t!("Link").into(),
             Some(accent),
             connect.clone(),
             cx,

@@ -18,6 +18,7 @@ use sikemux_view::prefs::{PreferenceChange, ProjectRoot, MAX_PROJECT_DEPTH};
 use crate::core::Target;
 use crate::icons::Icon;
 use crate::palette::{Mark, Row, Spec};
+use crate::rail::PlaceMark;
 use crate::reads::Read;
 use crate::theme::{SPACE_2, SPACE_3, TEXT_3XS_H};
 use crate::toast;
@@ -667,15 +668,14 @@ impl Workbench {
                 .filter(|project| Some(project.path.as_path()) != from)
             {
                 let path = tilde(&project.path.to_string_lossy(), home.as_deref());
-                let folder = project
-                    .path
-                    .parent()
+                let folder = (project.path.parent())
+                    .filter(|_| !project.kept_by_sikemux())
                     .map(|folder| tilde(&folder.to_string_lossy(), home.as_deref()))
                     .unwrap_or_default();
                 rows.push(
                     Row::new(format!("{PROJECT}{}", project.id), project.name.clone())
                         .path(folder)
-                        .mark(Mark::Place(Icon::Folder))
+                        .mark(Mark::Project(PlaceMark::of_project(self, Some(project))))
                         .group(t!("Projects"))
                         .also(&path),
                 );

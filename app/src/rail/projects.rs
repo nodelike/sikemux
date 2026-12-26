@@ -10,7 +10,6 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::workspace::UpdateProjectParams;
-use sikemux_view::device::AccountOrg;
 use sikemux_view::layout::PaneKind;
 use sikemux_view::prefs::{PreferenceChange, ProjectSort};
 use sikemux_view::workspace::{ProjectInfo, ProjectStanding};
@@ -359,6 +358,7 @@ fn project_menu(
     let steady = held.filter(|held| !held.space_home && held.cloning.is_none());
     let attaches = steady
         .filter(|held| Access::of(held) == Access::Open)
+        .filter(|held| held.org_project.as_ref().is_none_or(|link| link.can_manage))
         .map(|held| held.id.clone());
     let relocates = steady.filter(|_| !kept).map(|held| held.id.clone());
     let named = (front.as_ref())
@@ -379,7 +379,10 @@ fn project_menu(
     let open_on = (folded.copies.len() > 1).then(|| crate::copies::open_on_menu(bench, folded, cx));
     let copy_to = (front.is_some() && !bench.copy_targets(folded).is_empty())
         .then(|| crate::copies::copy_to_menu(bench, folded, CopyRows::Host, cx));
-    let team = team_menu(bench, front.as_ref(), cx);
+    let orgs = front.as_ref().and_then(|front| {
+        let project = bench.project_on(&front.place, &front.project)?;
+        crate::org_sharing::menu(bench, &front.place, project, cx.weak_entity())
+    });
     let own_window = (front.as_ref())
         .filter(|front| front.place == Place::This)
         .map(|front| WindowScope::Project(front.project.clone()))
@@ -512,7 +515,7 @@ fn project_menu(
             || joins.is_some()
             || merge_into.is_some()
             || submenus.iter().any(Option::is_some)
-            || team.is_some();
+            || orgs.is_some();
         if group && organize {
             popup = popup.separator();
         }
@@ -547,8 +550,8 @@ fn project_menu(
                 ui::menu(move |popup, window, cx| items(popup, window, cx)),
             );
         }
-        if let Some(team) = &team {
-            popup = team(popup, window, cx);
+        if let Some(orgs) = &orgs {
+            popup = orgs(popup, window, cx);
         }
         group |= organize;
         if let Some((place, project)) = &closing {
@@ -671,113 +674,6 @@ fn workspace_menu(
                 .checked(chosen.is_none())
                 .on_click(move_to(None)),
         )
-    }))
-}
-
-/// The orgs this host shows that the account holds a seat in.
-/// Who sees the board of the copy in front: `Connected to <org> ›` with Pause and Disconnect
-/// while an org does, else `Connect to <org>` for each org whose Team plan is paid.
-fn team_menu(
-    bench: &Workbench,
-    front: Option<&HostCopy>,
-    cx: &Context<Workbench>,
-) -> Option<MenuItems> {
-    let front = front?;
-    let project = bench.project_on(&front.place, &front.project)?;
-    let (place, folder) = (
-        front.place.clone(),
-        project.path.to_string_lossy().into_owned(),
-    );
-    let this = cx.weak_entity();
-    let shared = (project.shared.clone()).filter(|shared| !shared.name.is_empty());
-    let orgs: Vec<AccountOrg> = crate::servers::orgs(bench)
-        .into_iter()
-        .filter(|org| org.active)
-        .collect();
-    if shared.is_none() && (orgs.is_empty() || project.org_project.is_some()) {
-        return None;
-    }
-    let share = {
-        let (this, place, folder) = (this.clone(), place.clone(), folder.clone());
-        move |org: Option<String>| {
-            let (this, place, folder) = (this.clone(), place.clone(), folder.clone());
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                let (place, folder, org) = (place.clone(), folder.clone(), org.clone());
-                let _ = this.update(cx, |bench, cx| {
-                    crate::task_share::share_project(bench, place, folder, org, None, cx)
-                });
-            }
-        }
-    };
-    let pause = {
-        let (this, place, folder) = (this.clone(), place.clone(), folder.clone());
-        move |paused: bool, org: String| {
-            let (this, place, folder) = (this.clone(), place.clone(), folder.clone());
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                let (place, folder, org) = (place.clone(), folder.clone(), org.clone());
-                let _ = this.update(cx, |bench, cx| {
-                    crate::task_share::pause_project(bench, place, folder, paused, org, cx)
-                });
-            }
-        }
-    };
-    let known = (project.org_match_hint.as_ref()).map(|hint| hint.org_id.clone());
-    let project = project.id.clone();
-    Some(Rc::new(move |mut popup, window, cx| match &shared {
-        Some(shared) => {
-            let (share, pause, shared) = (share.clone(), pause.clone(), shared.clone());
-            popup.submenu_with_icon(
-                Some(Icon::Users.into()),
-                t!("Connected to {org}", org = shared.name),
-                window,
-                cx,
-                ui::menu(move |popup, _, cx| {
-                    popup
-                        .item(
-                            ui::MenuRow::new(match shared.paused {
-                                true => t!("Resume"),
-                                false => t!("Pause"),
-                            })
-                            .icon(match shared.paused {
-                                true => Icon::Run,
-                                false => Icon::Pause,
-                            })
-                            .item(cx)
-                            .on_click(pause(!shared.paused, shared.name.clone())),
-                        )
-                        .item(
-                            ui::MenuRow::new(t!("Disconnect"))
-                                .icon(Icon::Unlink)
-                                .item(cx)
-                                .on_click(share(None)),
-                        )
-                }),
-            )
-        }
-        None => {
-            for org in &orgs {
-                let known = known.as_ref() == Some(&org.id);
-                let label = match known {
-                    true => t!("Connect to {org}…", org = org.name),
-                    false => t!("Connect to {org}", org = org.name),
-                };
-                let row = ui::MenuRow::new(label)
-                    .org_mark(org.name.clone(), org.id.clone())
-                    .item(cx);
-                popup = popup.item(match known {
-                    true => {
-                        let (this, place, project) = (this.clone(), place.clone(), project.clone());
-                        row.on_click(move |_, _, cx| {
-                            let place = place.clone();
-                            let _ =
-                                this.update(cx, |bench, cx| bench.ask_connect(place, &project, cx));
-                        })
-                    }
-                    false => row.on_click(share(Some(org.id.clone()))),
-                });
-            }
-            popup
-        }
     }))
 }
 

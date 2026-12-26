@@ -1,9 +1,7 @@
 //! The project's task list as the core sends it, and what teammates sharing the project asked of
 //! its agents. The Work page (`crate::work`) draws the tasks themselves.
 
-use std::cell::Cell;
 use std::collections::HashSet;
-use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -37,18 +35,15 @@ pub(crate) struct View {
     teammates_unfolded: bool,
     /// Teammate member ids expanded to reveal their recent Q&As.
     open_teammates: HashSet<String>,
-    /// Which of the Share button's labels fits in the Tasks bar, longest first.
-    pub(crate) share_fit: Rc<Cell<usize>>,
-    /// Child repositories unchecked in the Share menu before sharing starts.
-    pub(crate) share_unchecked: Rc<std::cell::RefCell<HashSet<String>>>,
 }
 
 pub(crate) fn watch(target: &Target, folder: &str) {
-    let of_folder = || BoardParams {
-        project: folder.to_owned(),
-    };
-    target.watch_folder::<call::ProjectTasks>(Read::TaskList, of_folder(), folder.to_owned());
-    target.watch_folder::<call::ProjectSharing>(Read::Sharing, of_folder(), folder.to_owned());
+    let project = folder.to_owned();
+    target.watch_folder::<call::ProjectTasks>(
+        Read::TaskList,
+        BoardParams { project },
+        folder.to_owned(),
+    );
 }
 
 /// Reads the list again, as after the person's calls moved.

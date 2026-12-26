@@ -54,6 +54,8 @@ pub enum Mark {
     Icon(Icon),
     /// A project or folder, in the green the rail draws places in.
     Place(Icon),
+    /// A project, as its row in the rail is marked.
+    Project(crate::rail::PlaceMark),
     /// An agent's CLI, in its brand colour.
     Agent(String),
     /// An open agent: its face, or its CLI's mark when faces are off.
@@ -1087,6 +1089,7 @@ fn line_of(bench: &Workbench, line: usize, cx: &mut Context<Workbench>) -> AnyEl
                     match mark {
                         Mark::Icon(glyph) => ui::picture(glyph, 14., t.text_tertiary),
                         Mark::Place(glyph) => ui::picture(glyph, 14., t.live),
+                        Mark::Project(mark) => mark.draw(14., cx),
                         Mark::Agent(provider) => ui::mark(&provider, 14., cx),
                         Mark::Open(agent) => agent.mark(14., cx),
                     },

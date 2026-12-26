@@ -64,10 +64,9 @@ fn safe_account_label(provider_label: &str, name: &str) -> String {
 
 fn connected_to_org(bench: &Workbench) -> bool {
     bench
-        .feeds
-        .at(&bench.place())
-        .and_then(|feed| feed.sharing.as_ref())
-        .is_some_and(|sharing| !sharing.orgs.is_empty())
+        .project()
+        .and_then(|project| project.org_project.as_ref())
+        .is_some_and(|link| link.is_active())
 }
 
 /// Candidate targets (other accounts/providers and connected linked hosts) for 1-tap pickup.

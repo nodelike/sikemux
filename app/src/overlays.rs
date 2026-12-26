@@ -102,6 +102,8 @@ overlays! {
     merging_projects: crate::merge_projects::Merging => MergingProjects, Dialog, true, crate::merge_projects::view;
     making_project: crate::new_project::Making => MakingProject, Dialog, true, crate::new_project::view;
     connecting_project: crate::org_projects::Connecting => ConnectingProject, Dialog, true, crate::org_projects::connect_view;
+    publishing: crate::org_sharing::Publishing => Publishing, Dialog, true, crate::org_sharing::view;
+    org_directory: crate::org_directory::Directory => OrgDirectory, Dialog, true, crate::org_directory::view;
     getting_code: crate::get_code::GettingCode => GettingCode, Dialog, true, crate::get_code::view;
     renaming_folder: crate::rename_folder::Renaming => RenamingFolder, Dialog, true, crate::rename_folder::view;
     /// The bug report the person is writing, and then the issue it was filed as.
@@ -139,6 +141,11 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Option<Front> {
         let this = cx.entity();
+        if (self.overlays.connecting_project.as_ref()).is_some_and(|asked| !asked.stands(self)) {
+            self.overlays.connecting_project = None;
+        }
+        crate::org_directory::close_if_gone(self);
+        crate::org_sharing::close_if_gone(self);
         let mut open = Vec::new();
         if self.over_shown() {
             open.push(("over", Front::Over));

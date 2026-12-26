@@ -446,6 +446,7 @@ pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> 
         });
 
     let account = bench.this_view().and_then(|view| view.account.as_deref());
+    let in_orgs = account.is_some() || !crate::servers::orgs(bench).is_empty();
     let me = {
         let this = this.clone();
         let chosen = settings.page == Page::Account && !searching;
@@ -509,7 +510,7 @@ pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> 
         .border_color(t.border)
         .child(me)
         .child(page_row(Page::Servers))
-        .when(account.is_some(), |foot| foot.child(page_row(Page::Team)))
+        .when(in_orgs, |foot| foot.child(page_row(Page::Team)))
         .children(index::FOOT.map(|page| {
             page_row(page).when(page == Page::About && !release.is_empty(), |row| {
                 row.child(ui::mono(format!("v{release}"), TEXT_3XS, cx))

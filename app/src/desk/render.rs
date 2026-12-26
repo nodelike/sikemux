@@ -1948,10 +1948,7 @@ fn tasks_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> An
                         .px(SPACE_2)
                         .gap(SPACE_2)
                         .child(crate::work::band(&page, bench, cx))
-                        .child(
-                            crate::task_share::button(bench, agent, cx)
-                                .unwrap_or_else(|| div().flex_1().into_any_element()),
-                        )
+                        .child(div().flex_1())
                         .children(crate::work::search_of(&page, cx))
                         .children(crate::work::more(&page, bench, cx)),
                 )

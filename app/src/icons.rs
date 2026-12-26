@@ -47,6 +47,7 @@ icons!(
     Actions => "actions",
     Activity => "activity",
     Agent => "agent",
+    Archive => "archive",
     ArrowDown => "arrow-down",
     ArrowLeft => "arrow-left",
     ArrowRight => "arrow-right",

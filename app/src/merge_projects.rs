@@ -70,12 +70,15 @@ impl Merging {
 }
 
 /// Whether the core would fold `source` into `target`: a project everyone in an org has stays
-/// where it is, and one that has left its org takes nothing in and only goes back there.
+/// where it is, one that has left its org takes nothing in and only goes back there, and code
+/// that belongs to one org never lands in another's project.
 fn can_join(source: &ProjectInfo, target: &ProjectInfo) -> bool {
     let active = |link: &OrgProjectLink| link.org_sync_state == OrgSyncState::Active;
     let into = target.org_project.as_ref();
     let from = source.org_project.as_ref();
-    into.is_none_or(active)
+    let owner = (source.org_match_hint.as_ref().map(|hint| &hint.org_id))
+        .or_else(|| source.org_affinity.as_ref().map(|org| &org.org_id));
+    into.is_none_or(|into| active(into) && owner.is_none_or(|owner| *owner == into.org_id))
         && from
             .is_none_or(|from| !active(from) && into.is_some_and(|into| into.org_id == from.org_id))
 }

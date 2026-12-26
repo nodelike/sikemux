@@ -14,6 +14,7 @@ use sikemux_view::changed::Topic;
 use sikemux_view::device::DeviceView;
 use sikemux_view::inbox::Celebration;
 use sikemux_view::layout::PaneKind;
+use sikemux_view::org_catalog::OrgProjectLink;
 
 use crate::chat::Chat;
 use crate::core::{ChatAsk, ChatNews, Target, Update};
@@ -34,6 +35,11 @@ fn layout_only_front_changed(
         && prev.chosen_host == next.chosen_host
         && prev.mods == next.mods
         && prev.desk_terminals == next.desk_terminals
+}
+
+/// Which projects are in which organization's catalog, and how the person stands in each.
+fn org_links(view: &DeviceView) -> impl Iterator<Item = (&str, &Option<OrgProjectLink>)> {
+    (view.workspace.projects.iter()).map(|project| (project.id.as_str(), &project.org_project))
 }
 
 fn shown_agent<'a>(view: &'a DeviceView, id: &str) -> Option<&'a sikemux_view::inbox::AgentShown> {
@@ -481,7 +487,11 @@ impl Workbench {
                     || shown.inbox.projects != view.inbox.projects
                     || shown.layout.active_project != view.layout.active_project
                     || shown.workspace.spaces != view.workspace.spaces
+                    || org_links(shown).ne(org_links(&view))
             });
+        let orgs_moved = self
+            .view_at(&place)
+            .is_none_or(|shown| org_links(shown).ne(org_links(&view)));
         let (mut dirty, agents_dirty) = self.diff_view(&place, &view, cx);
         if agents_dirty {
             self.view_rev = self.view_rev.wrapping_add(1);
@@ -548,6 +558,9 @@ impl Workbench {
         self.keep_desk_terminals(&place, cx);
         self.fulfill_new_page(cx);
         self.fulfill_ask(cx);
+        if orgs_moved {
+            self.open_arrived_project(cx);
+        }
         self.bring_out_wanted_desk(cx);
         self.keep_cards(cx);
         self.settle_closing();
@@ -769,7 +782,7 @@ impl Workbench {
         self.strip().as_ref() != Some(&strip) && self.tabs(&strip).is_empty()
     }
 
-    pub(crate) fn watch_project(&mut self) {
+    pub(crate) fn watch_project(&mut self, cx: &mut Context<Self>) {
         let path = self
             .project()
             .map(|project| project.path.to_string_lossy().into_owned());
@@ -804,6 +817,7 @@ impl Workbench {
                 target.watch::<call::Tasks>(Read::Tasks, of_project());
                 crate::task_list::watch(&target, path);
                 crate::batons::watch(&target, path);
+                self.read_org_asks(cx);
                 target.watch_plain(Read::Runs);
                 target.watch::<call::ProjectConfig>(Read::ProjectConfig, of_project());
                 target.watch_folder::<git_call::ProjectRepo>(
@@ -827,7 +841,6 @@ impl Workbench {
                 for read in [
                     Read::Tasks,
                     Read::TaskList,
-                    Read::Sharing,
                     Read::Batons,
                     Read::Runs,
                     Read::ProjectConfig,
