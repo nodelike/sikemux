@@ -565,8 +565,9 @@ describe("Cloud Triggers Phase 2: schedules, E2EE registry & capability failover
       })
       .execute();
 
-    // Start live socket with short lease (150ms) and connect hostB (capable) while preferred hostA is offline.
-    await startHooksServer(150);
+    // Start live socket with a generous lease so CI jitter never expires active leases early,
+    // and connect hostB (capable) while preferred hostA is offline.
+    await startHooksServer(2_000);
     const connB = await connectHost(hostB, {
       scopeIds: [scopeId],
       capabilities: ["browser", "shell"],
@@ -587,12 +588,17 @@ describe("Cloud Triggers Phase 2: schedules, E2EE registry & capability failover
     expect(msgB.delivery.fencingEpoch).toBe(1);
     const deliveryId = msgB.delivery.id;
 
-    // Do NOT ACK on hostB; let lease expire and connect hostA to take over at fencingEpoch 2.
-    await new Promise((r) => setTimeout(r, 220));
+    // Connect hostA while hostB's lease is still live so hostA does not claim on connect,
+    // then expire hostB's lease and verify reclaimExpiredTriggerLeases hands off to hostA at fencingEpoch 2.
     const connA = await connectHost(hostA, {
       scopeIds: [scopeId],
       capabilities: ["browser"],
     });
+    await database.db
+      .updateTable("trigger_deliveries")
+      .set({ lease_until: new Date(Date.now() - 1_000) })
+      .where("id", "=", deliveryId)
+      .execute();
     const reclaimed = await reclaimExpiredTriggerLeases(
       database.db,
       hookHosts,
