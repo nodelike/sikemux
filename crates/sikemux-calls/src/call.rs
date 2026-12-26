@@ -455,11 +455,16 @@ crate::calls! {
     "boardSettings" BoardSettings (crate::board::BoardSettingsParams) -> crate::board::ProjectBoard;
     "overruleDecision" OverruleDecision (crate::board::OverruleParams) -> crate::board::ProjectBoard;
     "undoOverrule" UndoOverrule (crate::board::UndoOverruleParams) -> crate::board::ProjectBoard;
+    // phone-compat: 0.2.0
     "shareProject" ShareProject (crate::board::ShareProjectParams) -> sikemux_view::teammates::ProjectSharing;
+    // phone-compat: 0.2.0
     "unshareProject" UnshareProject (crate::board::BoardParams) -> sikemux_view::teammates::ProjectSharing;
     "setProjectSharePaused" SetProjectSharePaused (crate::board::SetSharePausedParams) -> sikemux_view::teammates::ProjectSharing;
+    // phone-compat: 0.2.0
     "dismissShareSuggestion" DismissShareSuggestion (crate::board::DismissShareSuggestionParams) -> sikemux_view::teammates::TeamSharing;
+    // phone-compat: 0.2.0
     "requestOrgRepoApproval" RequestOrgRepoApproval (crate::board::RequestOrgRepoApprovalParams) -> sikemux_view::teammates::TeamSharing;
+    // phone-compat: 0.2.0
     "projectSharing" ProjectSharing (crate::board::BoardParams) -> sikemux_view::teammates::ProjectSharing;
     "teamSharing" TeamSharing (crate::params::NoParams) -> sikemux_view::teammates::TeamSharing;
     "tasks" Tasks (crate::tasks::ProjectParams) -> crate::tasks::TaskList;

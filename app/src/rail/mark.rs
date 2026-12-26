@@ -18,7 +18,7 @@ pub(crate) fn project_glyph(size: f32, cx: &App) -> gpui_kit::Svg {
 }
 
 #[derive(Clone)]
-pub(crate) enum PlaceMark {
+pub enum PlaceMark {
     Org {
         name: String,
         id: String,
@@ -27,12 +27,12 @@ pub(crate) enum PlaceMark {
     },
     /// A workspace's own icon.
     Icon(Option<Icon>),
-    /// A project that is not in an org's catalog, even one whose board an org sees.
+    /// A project that is not in an org's catalog.
     Folder,
 }
 
 impl PlaceMark {
-    pub(super) fn of_project(bench: &Workbench, project: Option<&ProjectInfo>) -> Self {
+    pub(crate) fn of_project(bench: &Workbench, project: Option<&ProjectInfo>) -> Self {
         let published = project.filter(|project| project.org_project.is_some());
         let org = published.and_then(|project| {
             let (id, name) = org_projects::org_of(bench, project)?;
@@ -101,7 +101,7 @@ pub(super) fn org_of<'a>(space: &SpaceInfo, orgs: &'a [AccountOrg]) -> Option<&'
 }
 
 /// What the row of a project outside its workspace's org catalog says on hover, so a folder among
-/// the org's marks is explained, with what the org does see of it.
+/// the org's marks is explained.
 pub(super) fn local_tip(
     bench: &Workbench,
     project: &ProjectInfo,
@@ -109,15 +109,6 @@ pub(super) fn local_tip(
 ) -> Option<SharedString> {
     if project.org_project.is_some() {
         return None;
-    }
-    if let Some((_, org)) = org_projects::org_of(bench, project) {
-        return Some(
-            t!(
-                "Local project — only its board is shared with {org}",
-                org = org
-            )
-            .into(),
-        );
     }
     let spaces = &bench.this_view()?.workspace.spaces;
     let space = spaces.iter().find(|held| Some(held.id.as_str()) == space)?;

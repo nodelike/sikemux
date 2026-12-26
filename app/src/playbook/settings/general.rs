@@ -118,20 +118,13 @@ pub(super) fn general_group(
         ));
     }
 
-    if let Some((_, org)) = (project.filter(|_| match_row(query, "shared with organization")))
-        .filter(|project| !crate::org_projects::Access::of(project).ended())
-        .and_then(|project| crate::org_projects::org_of(bench, project))
-    {
-        let org = org.to_owned();
-        let with = value_pill(org, false, cx).into_any_element();
-        rows.push(setting_row(
-            t!("Shared with"),
-            None,
-            false,
-            narrow,
-            with,
-            cx,
-        ));
+    let on_orgs = "organization shared publish link archive disconnect keep local";
+    let org_row = (project.filter(|_| match_row(query, on_orgs)))
+        .and_then(|project| crate::org_sharing::setting(bench, project, this));
+    if let Some((standing, control)) = org_row {
+        let label = t!("Organization");
+        let standing = Some(standing);
+        rows.push(setting_row(label, standing, true, narrow, control, cx));
     }
 
     if let Some(project) = project.filter(|_| match_row(query, "browser profile default")) {
@@ -253,6 +246,7 @@ pub(super) fn remove_footer(
     let row = if settings.confirm_remove {
         let (this_no, folder_no) = (this.clone(), folder.to_owned());
         let (this_yes, place_yes, path_yes) = (this.clone(), place.clone(), path.clone());
+        let id_yes = project.id.clone();
         let controls = div()
             .flex()
             .items_center()
@@ -285,11 +279,12 @@ pub(super) fn remove_footer(
                     })
                     .on_click(move |_, _, cx| {
                         let (place, path) = (place_yes.clone(), path_yes.clone());
+                        let id = id_yes.clone();
                         this_yes.update(cx, |bench, _| {
                             Target::new(&bench.asks, place).call_typed::<call::RemoveProject>(
                                 RemoveProjectParams {
                                     path,
-                                    project_id: None,
+                                    project_id: Some(id),
                                 },
                             );
                         });

@@ -91,7 +91,6 @@ pub struct Feed {
     pub skills: Vec<sikemux_view::skills::Skill>,
     pub tasks: Option<TaskList>,
     pub task_list: Option<sikemux_view::task_list::ProjectTasks>,
-    pub sharing: Option<sikemux_view::teammates::ProjectSharing>,
     pub batons: Vec<sikemux_calls::baton::BatonPacket>,
     pub runs: Vec<RunView>,
     pub ports: Vec<ProjectPort>,
@@ -131,7 +130,6 @@ const PROJECT_FEED_CACHE_LIMIT: usize = 16;
 struct ProjectFeed {
     tasks: Option<TaskList>,
     task_list: Option<sikemux_view::task_list::ProjectTasks>,
-    sharing: Option<sikemux_view::teammates::ProjectSharing>,
     batons: Vec<sikemux_calls::baton::BatonPacket>,
     runs: Vec<RunView>,
     activity: Option<ActivitySummary>,
@@ -155,7 +153,6 @@ impl Feed {
     pub fn clear_project(&mut self) {
         self.tasks = None;
         self.task_list = None;
-        self.sharing = None;
         self.batons.clear();
         self.runs.clear();
         self.activity = None;
@@ -168,7 +165,6 @@ impl Feed {
         ProjectFeed {
             tasks: self.tasks.take(),
             task_list: self.task_list.take(),
-            sharing: self.sharing.take(),
             batons: std::mem::take(&mut self.batons),
             runs: std::mem::take(&mut self.runs),
             activity: self.activity.take(),
@@ -181,7 +177,6 @@ impl Feed {
     fn put_project(&mut self, saved: ProjectFeed) {
         self.tasks = saved.tasks;
         self.task_list = saved.task_list;
-        self.sharing = saved.sharing;
         self.batons = saved.batons;
         self.runs = saved.runs;
         self.activity = saved.activity;

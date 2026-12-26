@@ -106,6 +106,8 @@ pub struct Workbench {
     pub project_settings: HashMap<String, crate::playbook::PlaybookTab>,
     /// The repositories of organization projects being cloned, by project and repository id.
     pub(crate) repos_arriving: std::collections::HashSet<(String, String)>,
+    /// The request waiting for an organization to add each local project, by host and project.
+    pub(crate) org_asks: std::collections::HashMap<(Place, String), String>,
     /// A Playbook folder and the page its tab opens on once it is first made.
     pub(crate) playbook_opens_on: Option<(String, crate::playbook::Tab)>,
     /// What the core last said each project's Playbook holds, by the project's folder, for its
@@ -505,6 +507,7 @@ impl Workbench {
             overlays: Overlays::default(),
             project_settings: HashMap::new(),
             repos_arriving: Default::default(),
+            org_asks: Default::default(),
             playbook_opens_on: None,
             playbooks: HashMap::new(),
             pages: crate::pages::Pages::new(window, cx),

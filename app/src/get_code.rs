@@ -122,6 +122,7 @@ impl Workbench {
         let Some(project) = (self.project_on(&getting.place, &getting.project)).cloned() else {
             return self.close_code(cx);
         };
+        let place = getting.place.clone();
         let picked: Vec<_> = picked(self, getting, &project)
             .into_iter()
             .cloned()
@@ -130,7 +131,7 @@ impl Workbench {
             return;
         }
         self.close_code(cx);
-        self.get_repos(&project, picked, cx);
+        self.get_repos(place, &project, picked, cx);
     }
 
     /// Says how looking for the project's code goes, in a toast once the sheet is closed.
@@ -235,7 +236,7 @@ impl Workbench {
                 if last && self.code_sheet_is_for(place, project_id) {
                     self.close_code(cx);
                 }
-                return self.get_repos(&project, vec![repo], cx);
+                return self.get_repos(place.clone(), &project, vec![repo], cx);
             }
             (None, Some(matched)) => t!(
                 "{name} is here already, at {folder}.",

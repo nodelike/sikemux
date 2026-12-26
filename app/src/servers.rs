@@ -164,8 +164,8 @@ pub fn offline_for<'a>(
     bench: &'a Workbench,
     project: &ProjectInfo,
 ) -> Option<&'a ServerAccountView> {
-    let org = match &project.shared {
-        Some(shared) => &shared.org,
+    let org = match &project.org_project {
+        Some(link) => &link.org_id,
         None => {
             let spaces = &bench.this_view()?.workspace.spaces;
             let space = spaces

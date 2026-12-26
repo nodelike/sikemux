@@ -192,6 +192,14 @@ made for other apps.
   host for it. Work kept on the org's host hides what only runs here, such as New terminal.
 - A project without files is not a broken one: it opens on "No chats yet" with one New chat button,
   and leaves out terminals, processes and file buttons rather than showing them empty.
+- A project whose code sits under an org's repositories but isn't in its catalog says so on that
+  same 40px line, `Local · not in <Org>`, neutral and never a warning, with **Publish** or
+  **Ask to add** and a way to put it away for good. Nothing in it waits on the org.
+- What a project may do with an org is one short list, the same in the rail's menu, the project's
+  settings and Settings → Team; with several orgs each gets its own submenu. A way out names what
+  is kept: **Keep as my own**.
+- The org's other projects are never rows in the rail. They are in one sheet, **Browse <Org>
+  projects**: 40px-led rows of name and one faint line, with a single button each.
 - Renaming a project changes its name, for everyone when an org holds it, and sits in its menu
   and Settings. Renaming the folder is the pencil beside the path in Settings, nowhere else.
 - When repositories of a project are also projects in the rail, one 35px line under the tiles

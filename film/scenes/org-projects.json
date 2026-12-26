@@ -5,6 +5,14 @@
   "canCreateProjects": true,
   "revocationEpoch": 1,
   "bitbucketLocalMode": "proxy",
+  "orgVcsBoundaries": [
+    {
+      "host": "github.com",
+      "owner": "acme",
+      "source": "console",
+      "provider": "github"
+    }
+  ],
   "projects": [
     {
       "id": "proj_storefront",
@@ -165,5 +173,75 @@
       "accessSource": "default_access",
       "vaultEpoch": 1
     }
-  ]
+  ],
+  "directory": {
+    "orgId": "org_acme",
+    "canCreateProjects": true,
+    "projects": [
+      {
+        "id": "proj_storefront",
+        "slug": "storefront",
+        "name": "Storefront",
+        "description": "The shop, its warehouse and payments",
+        "repoCount": 4,
+        "hasAccess": true,
+        "canManage": true
+      },
+      {
+        "id": "proj_brand-refresh",
+        "slug": "brand-refresh",
+        "name": "Brand refresh",
+        "description": "New look for spring",
+        "repoCount": 0,
+        "hasAccess": true,
+        "canManage": false
+      },
+      {
+        "id": "proj_mobile-app",
+        "slug": "mobile-app",
+        "name": "Mobile app",
+        "description": "",
+        "repoCount": 2,
+        "hasAccess": true,
+        "canManage": false
+      },
+      {
+        "id": "proj_returns",
+        "slug": "returns",
+        "name": "Returns",
+        "description": "Refunds, exchanges and return labels",
+        "repoCount": 2,
+        "hasAccess": false,
+        "canManage": false
+      },
+      {
+        "id": "proj_data-platform",
+        "slug": "data-platform",
+        "name": "Data platform",
+        "description": "Warehouse exports and dashboards",
+        "repoCount": 5,
+        "hasAccess": false,
+        "canManage": false,
+        "pendingRequestId": "request_0"
+      },
+      {
+        "id": "proj_store-openings",
+        "slug": "store-openings",
+        "name": "Store openings",
+        "description": "Leases, fit-outs and launch plans",
+        "repoCount": 0,
+        "hasAccess": false,
+        "canManage": false
+      },
+      {
+        "id": "proj_vendor-reviews",
+        "slug": "vendor-reviews",
+        "name": "Vendor reviews",
+        "description": "",
+        "repoCount": 1,
+        "hasAccess": true,
+        "canManage": false
+      }
+    ]
+  }
 }

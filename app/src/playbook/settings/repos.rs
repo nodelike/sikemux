@@ -295,7 +295,9 @@ fn remote_row(
                 .sized(24., 9., TEXT_XS)
                 .on_click(move |_, _, cx| {
                     let repo = repo.clone();
-                    this.update(cx, |bench, cx| bench.get_repos(&project, vec![repo], cx))
+                    this.update(cx, |bench, cx| {
+                        bench.get_repos(bench.place(), &project, vec![repo], cx)
+                    })
                 })
         };
         let picks = bench.place() == Place::This;
@@ -311,7 +313,7 @@ fn remote_row(
                 .on_click(move |_, _, cx| {
                     let repo = repo.clone();
                     this.update(cx, |bench, cx| match repo.suggested_local_path {
-                        Some(_) => bench.get_repos(&project, vec![repo], cx),
+                        Some(_) => bench.get_repos(bench.place(), &project, vec![repo], cx),
                         None => bench.link_repo_folder(&project, &repo, cx),
                     })
                 })

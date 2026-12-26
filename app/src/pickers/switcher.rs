@@ -1,6 +1,7 @@
 //! ⌃`: holding ⌃ and pressing ` steps through the projects and the SSH hosts
 //! open beside them; letting go of ⌃ opens the one reached, and Esc stays put.
 
+use crate::rail::PlaceMark;
 use crate::ui::Clicks;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -162,20 +163,27 @@ pub fn overlay(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElem
     let switcher = bench.overlays.switcher.as_ref()?;
     let t = Tokens::get(cx).clone();
     let rows = switcher.places.iter().enumerate().map(|(place, strip)| {
-        let (glyph, name, line): (Icon, SharedString, SharedString) = match strip {
+        type Place = (PlaceMark, SharedString, Option<SharedString>);
+        let (mark, name, line): Place = match strip {
             Strip::Project(id) => match bench.projects().iter().find(|project| &project.id == id) {
                 Some(project) => (
-                    Icon::Folder,
+                    PlaceMark::of_project(bench, Some(project)),
                     project.name.clone().into(),
-                    crate::ui::path::tilde(
-                        &project.path.to_string_lossy(),
-                        bench.home_at(&bench.place()).as_deref(),
-                    )
-                    .into(),
+                    (!project.kept_by_sikemux()).then(|| {
+                        crate::ui::path::tilde(
+                            &project.path.to_string_lossy(),
+                            bench.home_at(&bench.place()).as_deref(),
+                        )
+                        .into()
+                    }),
                 ),
-                None => (Icon::Folder, id.clone().into(), SharedString::default()),
+                None => (PlaceMark::Folder, id.clone().into(), None),
             },
-            Strip::Terminals => (Icon::Terminal, t!("Terminals").into(), "~".into()),
+            Strip::Terminals => (
+                PlaceMark::Icon(Some(Icon::Terminal)),
+                t!("Terminals").into(),
+                Some("~".into()),
+            ),
         };
         let chosen = place == switcher.at;
         div()
@@ -193,11 +201,7 @@ pub fn overlay(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElem
                 }
                 bench.end_switch(true, cx);
             }))
-            .child(ui::icon(glyph, 16.).text_color(if chosen {
-                t.text_primary
-            } else {
-                t.text_tertiary
-            }))
+            .child(mark.draw(16., cx))
             .child(
                 div()
                     .flex()
@@ -215,7 +219,7 @@ pub fn overlay(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElem
                             })
                             .child(name),
                     )
-                    .child(ui::meta(line, cx).truncate()),
+                    .children(line.map(|line| ui::meta(line, cx).truncate())),
             )
     });
     let held = switcher.held.glyph();

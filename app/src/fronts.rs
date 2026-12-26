@@ -551,7 +551,7 @@ impl Workbench {
 
     pub(crate) fn front_shown(&mut self, calls_moved: bool, cx: &mut Context<Self>) {
         self.take_stage(cx);
-        self.watch_project();
+        self.watch_project(cx);
         self.chat_in_empty_project();
         self.watch_worktree();
         self.open_chats(cx);
