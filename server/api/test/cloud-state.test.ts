@@ -887,6 +887,41 @@ describe("Cloud State Wave 1B API", () => {
     );
     expect(archiveMeta.ttlExpiresAt).not.toBeNull();
 
+    // Promoted research source blob (tier: "media", noExpiry: true) on Free plan gets ttlExpiresAt === null
+    const sourceTicket = await body(
+      await bearerReq("/v1/cloud-state/objects/upload-start", aliceToken, {
+        method: "POST",
+        json: {
+          scopeId,
+          tier: "media",
+          epoch: 1,
+          sizeBytes: ciphertext.byteLength,
+        },
+      }),
+      "CloudStateObjectUploadTicket",
+    );
+    await mockR2.mockFetch(sourceTicket.uploadUrl, {
+      method: "PUT",
+      body: ciphertext,
+    });
+    const sourceMeta = await body(
+      await bearerReq(
+        `/v1/cloud-state/objects/${sourceTicket.objectId}/upload-commit`,
+        aliceToken,
+        {
+          method: "POST",
+          json: {
+            uploadId: sourceTicket.uploadId,
+            wrappedDek,
+            contentHmac,
+            noExpiry: true,
+          },
+        },
+      ),
+      "CloudStateObjectMeta",
+    );
+    expect(sourceMeta.ttlExpiresAt).toBeNull();
+
     // Upgrading to Team allows > 1 GiB Tier 2 upload ticket
     currentPlan = "team";
     const overFreeOnTeam = await bearerReq(
@@ -940,5 +975,6 @@ describe("Cloud State Wave 1B API", () => {
     expect(swept.shreddedExpired).toBe(1);
     expect(swept.deletedR2).toBe(1);
     expect(mockR2.bucket.has(archiveTicket.r2Key)).toBe(false);
+    expect(mockR2.bucket.has(sourceTicket.r2Key)).toBe(true);
   });
 });

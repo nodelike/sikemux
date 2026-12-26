@@ -8,7 +8,7 @@
 //!   R2 `AssetSeal` compaction, non-`localOnly` media blobs, and instant crypto-shredding delete).
 //! - On-demand historical chat restore with `unifiedDiff` reconstruction.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,30 +17,36 @@ use std::time::{Duration, SystemTime};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use notify::{EventKind, RecursiveMode, Watcher};
+use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 use sikemux_crypto::object::{ObjectDek, ObjectPlace};
 use sikemux_fold::ChatEvent;
 use sikemux_process::files::write_atomic;
 use sikemux_remote::server::cloud_state::{
-    brain_object_id, chat_archive_object_id, media_blob_object_id, open_chunked_envelope,
-    seal_chunked_envelope, unlock_from_local_keychain, CloudStateApi, CloudStateCompactRequest,
-    CloudStateDeltaAppend, CloudStateObjectDeleteResult, CloudStateObjectUploadCommit,
-    CloudStateObjectUploadStart, CloudStateTier, HttpCloudStateClient, LocalCloudStateMeta,
-    ScopeKeyManager, SystemKeychainStore,
+    brain_object_id, chat_archive_object_id, chunked_envelope_cipher_range, media_blob_object_id,
+    open_chunked_envelope, open_chunked_envelope_range, parse_chunked_envelope_header,
+    seal_chunked_envelope, source_blob_object_id, unlock_from_local_keychain, CloudStateApi,
+    CloudStateCompactRequest, CloudStateDeltaAppend, CloudStateObjectDeleteResult,
+    CloudStateObjectUploadCommit, CloudStateObjectUploadStart, CloudStateTier,
+    HttpCloudStateClient, LocalCloudStateMeta, ScopeKeyManager, SystemKeychainStore,
+    ENVELOPE_HEADER_PROBE_BYTES,
 };
+use sikemux_remote::server::registry::ServerContext;
 use sikemux_remote::server::remote_state::RemoteParts;
 use tokio::sync::Mutex;
 
 use super::archive::{fold_log, fold_reader, ArchiveBlob};
 use super::brain::{
-    capture_brain, hydrate_brain, is_forbidden_cloud_path, BrainSnapshot, HydrationReport,
-    SEARCH_INDEX_FILE,
+    capture_brain, hydrate_brain, is_forbidden_cloud_path, row_matches_cloud_scope, BrainSnapshot,
+    HydrationReport, SEARCH_INDEX_FILE,
 };
 use super::manifest::Manifest;
 use super::redact::{Redactor, Scope};
 use super::restore::{
     encode_restored_log_zst, referenced_media_blob_ids, restore_archive, RestoredChat,
 };
+use super::source_blobs::SourceBlobCache;
+use crate::server::workspace_state::WorkspaceParts;
 
 const DEFAULT_BRAIN_DEBOUNCE: Duration = Duration::from_secs(5);
 const DEFAULT_ARCHIVE_IDLE_DEBOUNCE: Duration = Duration::from_secs(15);
@@ -118,6 +124,28 @@ pub enum ArchiveSyncOutcome {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PullMergeOutcome {
+    RemoteMissing,
+    UpToDate {
+        content_hmac: String,
+    },
+    Merged {
+        object_id: String,
+        epoch: u32,
+        content_hmac: String,
+        report: HydrationReport,
+        dirty_scopes_synced: usize,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceBlobSyncOutcome {
+    pub uploaded: usize,
+    pub skipped_existing: usize,
+    pub bytes_uploaded: usize,
+}
+
 /// Host-side E2EE sync coordinator bridging `sikemux-remote`'s Keybag/Scope Epoch client with
 /// Wave 1C's folded archive, secret redactor, search manifest, and Wave 2 restore reader.
 pub struct CloudStateSyncEngine {
@@ -126,6 +154,8 @@ pub struct CloudStateSyncEngine {
     data_dir: PathBuf,
     policy: SyncPolicy,
     server_id: String,
+    source_blob_cache: SourceBlobCache,
+    mirror_cache_base: Option<PathBuf>,
 }
 
 impl CloudStateSyncEngine {
@@ -141,12 +171,35 @@ impl CloudStateSyncEngine {
             data_dir,
             policy,
             server_id: "primary".to_owned(),
+            source_blob_cache: SourceBlobCache::default_host(),
+            mirror_cache_base: None,
         }
     }
 
     pub fn with_server_id(mut self, server_id: impl Into<String>) -> Self {
         self.server_id = server_id.into();
         self
+    }
+
+    pub fn with_source_blob_cache(mut self, cache: SourceBlobCache) -> Self {
+        self.source_blob_cache = cache;
+        self
+    }
+
+    pub fn with_mirror_cache_base(mut self, cache_base: PathBuf) -> Self {
+        self.mirror_cache_base = Some(cache_base);
+        self
+    }
+
+    pub fn source_blob_cache(&self) -> &SourceBlobCache {
+        &self.source_blob_cache
+    }
+
+    fn effective_mirror_cache_base(&self) -> PathBuf {
+        self.mirror_cache_base.clone().unwrap_or_else(|| {
+            sikemux_process::paths::cache_dir()
+                .unwrap_or_else(|| std::env::temp_dir().join("sikemux-cache"))
+        })
     }
 
     fn is_scope_revoked_error(err: &str) -> bool {
@@ -156,16 +209,21 @@ impl CloudStateSyncEngine {
             || lower.contains("revoked")
             || lower.contains("not a member")
             || lower.contains("membership")
+            || lower.contains("no epoch wrap for user")
+            || lower.contains("not accessible to this member")
     }
 
     async fn handle_scope_error(&self, scope_id: &str, err: String) -> String {
         if Self::is_scope_revoked_error(&err) {
             self.scopes.lock().await.evict_scope(scope_id);
-            crate::server::memory::mirror::wipe_scope_by_data_dir(
+            let cache_base = self.effective_mirror_cache_base();
+            crate::server::memory::mirror::wipe_scope_by_data_dir_in(
                 &self.data_dir,
+                &cache_base,
                 &self.server_id,
                 scope_id,
             );
+            self.source_blob_cache.evict_scope(scope_id);
         }
         err
     }
@@ -224,21 +282,38 @@ impl CloudStateSyncEngine {
         let scope_kind = Self::scope_kind(scope_id);
         let redactor = self.redactor_for(scope_id);
 
-        let (plain_zst, plain_sha256, manifest_records) =
-            tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String, usize), String> {
-                let snapshot = capture_brain(&data_dir, &scope, scope_kind, &redactor)?;
-                let manifest_bytes = STANDARD
-                    .decode(&snapshot.search_manifest_zstd_b64)
-                    .map_err(|error| format!("decode captured manifest: {error}"))?;
-                let manifest = Manifest::decode(&manifest_bytes)
-                    .map_err(|error| format!("parse captured manifest: {error}"))?;
-                let count = manifest.records().count();
-                let sha = sha256_hex(&snapshot.content_bytes()?);
-                let zst = snapshot.encode_zstd()?;
-                Ok((zst, sha, count))
-            })
+        let (plain_zst, plain_sha256, manifest_records, empty_shared) =
+            tokio::task::spawn_blocking(
+                move || -> Result<(Vec<u8>, String, usize, bool), String> {
+                    let snapshot = capture_brain(&data_dir, &scope, scope_kind, &redactor)?;
+                    let empty_shared = scope_kind == Scope::SharedOrg
+                        && snapshot.memory.stores.is_empty()
+                        && snapshot.memory.entries.is_empty()
+                        && snapshot.memory.memory_edges.is_empty()
+                        && snapshot.memory.sources.is_empty();
+                    let count = if snapshot.search_manifest_zstd_b64.is_empty() {
+                        0
+                    } else {
+                        let manifest_bytes = STANDARD
+                            .decode(&snapshot.search_manifest_zstd_b64)
+                            .map_err(|error| format!("decode captured manifest: {error}"))?;
+                        let manifest = Manifest::decode(&manifest_bytes)
+                            .map_err(|error| format!("parse captured manifest: {error}"))?;
+                        manifest.records().count()
+                    };
+                    let sha = sha256_hex(&snapshot.content_bytes()?);
+                    let zst = snapshot.encode_zstd()?;
+                    Ok((zst, sha, count, empty_shared))
+                },
+            )
             .await
             .map_err(|error| format!("brain capture task failed: {error}"))??;
+
+        if empty_shared {
+            return Ok(BrainSyncOutcome::SkippedUnchanged {
+                sha256: plain_sha256,
+            });
+        }
 
         let mut local_meta = LocalCloudStateMeta::load(&self.data_dir);
         if local_meta.brain_hashes.get(scope_id) == Some(&plain_sha256) {
@@ -316,6 +391,7 @@ impl CloudStateSyncEngine {
                             size_bytes,
                             content_hmac,
                             expires_at: None,
+                            no_expiry: None,
                         },
                     )
                     .await,
@@ -325,6 +401,9 @@ impl CloudStateSyncEngine {
         local_meta
             .brain_hashes
             .insert(scope_id.to_owned(), plain_sha256.clone());
+        local_meta
+            .last_pulled_brain_hmac
+            .insert(scope_id.to_owned(), committed.content_hmac.clone());
         local_meta.kt_tails.extend(kt_tails);
         local_meta
             .save(&self.data_dir)
@@ -337,6 +416,540 @@ impl CloudStateSyncEngine {
             bytes: size_bytes as usize,
             manifest_records,
         })
+    }
+
+    /// Pulls the latest remote Tier-1 Brain snapshot for `scope_id` if its `content_hmac` changed
+    /// since the last pull, merges `TopicCard` replicas deterministically into `memory.sqlite3`,
+    /// and immediately refreshes only the dirty scopes in the disposable Markdown mirror.
+    pub async fn pull_and_merge_brain(&self, scope_id: &str) -> Result<PullMergeOutcome, String> {
+        let mut local_meta = LocalCloudStateMeta::load(&self.data_dir);
+
+        if !scope_id.starts_with("personal:") {
+            let pin = local_meta.kt_tails.get(scope_id).cloned();
+            let kt_res = {
+                let mut scopes = self.scopes.lock().await;
+                scopes
+                    .sync_kt_log(self.api.as_ref(), scope_id, pin.as_ref())
+                    .await
+                    .map(|_| ())
+            };
+            self.check_scope_result(scope_id, kt_res).await?;
+        }
+
+        let object_id = brain_object_id(scope_id);
+        let Some(fetched) = self
+            .check_scope_result(scope_id, self.api.get_object(&object_id).await)
+            .await?
+        else {
+            return Ok(PullMergeOutcome::RemoteMissing);
+        };
+        let Some(wrapped_dek) = fetched.object.wrapped_dek.as_deref() else {
+            return Ok(PullMergeOutcome::RemoteMissing);
+        };
+
+        let remote_hmac = fetched.object.content_hmac.clone();
+        if self.data_dir.join("memory.sqlite3").exists()
+            && local_meta.last_pulled_brain_hmac.get(scope_id) == Some(&remote_hmac)
+        {
+            return Ok(PullMergeOutcome::UpToDate {
+                content_hmac: remote_hmac,
+            });
+        }
+
+        let read_key_res = {
+            let mut scopes = self.scopes.lock().await;
+            scopes
+                .read_key_for_epoch(self.api.as_ref(), scope_id, fetched.object.epoch)
+                .await
+        };
+        let seal_key = self.check_scope_result(scope_id, read_key_res).await?;
+        let (dek, kt_tails) = {
+            let scopes = self.scopes.lock().await;
+            let place = ObjectPlace {
+                scope_id,
+                object_id: &object_id,
+                epoch: fetched.object.epoch,
+            };
+            let dek = seal_key
+                .unwrap_dek(place, wrapped_dek)
+                .map_err(|error| error.to_string())?;
+            (dek, scopes.kt_tails())
+        };
+
+        let envelope = self
+            .check_scope_result(
+                scope_id,
+                self.api.download_blob(&fetched.download_url).await,
+            )
+            .await?;
+
+        let data_dir = self.data_dir.clone();
+        let server_id = self.server_id.clone();
+        let cache_base = self.effective_mirror_cache_base();
+        let scope_owned = scope_id.to_owned();
+        let object_owned = object_id.clone();
+        let expected_hmac = remote_hmac.clone();
+        let was_fresh = !data_dir.join("memory.sqlite3").exists();
+
+        let (report, dirty_scopes_synced) =
+            tokio::task::spawn_blocking(move || -> Result<(HydrationReport, usize), String> {
+                let plain_zst = open_chunked_envelope(
+                    &dek,
+                    &scope_owned,
+                    &object_owned,
+                    &envelope,
+                    Some(&expected_hmac),
+                )
+                .map_err(|error| error.to_string())?;
+                let snapshot = BrainSnapshot::decode_zstd(&plain_zst)?;
+                let report = hydrate_brain(&data_dir, &snapshot)?;
+                let synced = if !report.dirty_scopes.is_empty() {
+                    crate::server::memory::mirror::sync_dirty_scopes_from_db_in(
+                        &data_dir,
+                        &cache_base,
+                        &server_id,
+                        &report.dirty_scopes,
+                    )
+                    .len()
+                } else if was_fresh {
+                    crate::server::memory::mirror::sync_all_scopes_from_db_in(
+                        &data_dir,
+                        &cache_base,
+                        &server_id,
+                    )
+                    .len()
+                } else {
+                    0
+                };
+                Ok((report, synced))
+            })
+            .await
+            .map_err(|error| format!("brain pull/merge task failed: {error}"))??;
+
+        local_meta
+            .last_pulled_brain_hmac
+            .insert(scope_id.to_owned(), remote_hmac.clone());
+        local_meta.kt_tails.extend(kt_tails);
+        local_meta
+            .save(&self.data_dir)
+            .map_err(|error| format!("save cloud-state.json: {error}"))?;
+
+        Ok(PullMergeOutcome::Merged {
+            object_id,
+            epoch: fetched.object.epoch,
+            content_hmac: remote_hmac,
+            report,
+            dirty_scopes_synced,
+        })
+    }
+
+    /// Pulls and merges remote Tier-1 updates before pushing local Tier-1 Brain + Tier-2 source
+    /// blobs so concurrent multi-host `TopicCard` edits converge cleanly without clobbering.
+    pub async fn pull_then_push_brain(
+        &self,
+        scope_id: &str,
+    ) -> Result<(PullMergeOutcome, BrainSyncOutcome, SourceBlobSyncOutcome), String> {
+        let pulled = self.pull_and_merge_brain(scope_id).await?;
+        let pushed = self.sync_brain(scope_id).await?;
+        let blobs = self.sync_source_blobs(scope_id).await?;
+        Ok((pulled, pushed, blobs))
+    }
+
+    /// Uploads un-synced promoted research source bodies for `scope_id` as immutable,
+    /// content-addressed Tier-2 R2 `AssetSeal` blobs with `no_expiry: Some(true)`
+    /// (`ttl_expires_at: null`) and caches plaintext locally under [`SourceBlobCache`].
+    pub async fn sync_source_blobs(&self, scope_id: &str) -> Result<SourceBlobSyncOutcome, String> {
+        let data_dir = self.data_dir.clone();
+        let scope_owned = scope_id.to_owned();
+        let scope_kind = Self::scope_kind(scope_id);
+        let redactor = self.redactor_for(scope_id);
+
+        let local_sources =
+            tokio::task::spawn_blocking(move || -> Result<Vec<(String, Vec<u8>)>, String> {
+                let db_path = data_dir.join("memory.sqlite3");
+                if !db_path.is_file() {
+                    return Ok(Vec::new());
+                }
+                let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|e| format!("open memory.sqlite3 for source blobs: {e}"))?;
+                let has_sources: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sources')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(false);
+                if !has_sources {
+                    return Ok(Vec::new());
+                }
+                let has_deleted: bool = conn
+                    .prepare("PRAGMA table_info(sources)")
+                    .ok()
+                    .and_then(|mut s| {
+                        s.query_map([], |row| row.get::<_, String>(1))
+                            .ok()
+                            .map(|rows| rows.flatten().any(|c| c == "deleted_at_ms"))
+                    })
+                    .unwrap_or(false);
+                let deleted_filter = if has_deleted {
+                    "AND deleted_at_ms IS NULL"
+                } else {
+                    ""
+                };
+                let sql = format!(
+                    "SELECT store_key, org_id, content_sha256, raw_text_zstd
+                     FROM sources
+                     WHERE archived_at IS NULL {deleted_filter} AND length(raw_text_zstd) > 0
+                     ORDER BY content_sha256"
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| format!("query sources for blob sync: {e}"))?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Vec<u8>>(3)?,
+                        ))
+                    })
+                    .map_err(|e| format!("read sources for blob sync: {e}"))?;
+
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::new();
+                for (store_key, org_id, sha, zstd_blob) in rows.flatten() {
+                    if sha.trim().is_empty()
+                        || !row_matches_cloud_scope(&store_key, org_id.as_deref(), &scope_owned)
+                    {
+                        continue;
+                    }
+                    if !seen.insert(sha.clone()) {
+                        continue;
+                    }
+                    let text = crate::server::memory::sources::decompress_text(&zstd_blob)?;
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let scrubbed = if scope_kind == Scope::SharedOrg {
+                        redactor.text(&text).into_owned()
+                    } else {
+                        text
+                    };
+                    out.push((sha, scrubbed.into_bytes()));
+                }
+                Ok(out)
+            })
+            .await
+            .map_err(|e| format!("collect source blobs task failed: {e}"))??;
+
+        if local_sources.is_empty() {
+            return Ok(SourceBlobSyncOutcome::default());
+        }
+
+        let mut local_meta = LocalCloudStateMeta::load(&self.data_dir);
+        let mut recorded: BTreeSet<String> = local_meta
+            .uploaded_source_blobs
+            .get(scope_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let mut meta_dirty = false;
+        let mut outcome = SourceBlobSyncOutcome::default();
+
+        for (content_sha256, plaintext) in local_sources {
+            let _ = self
+                .source_blob_cache
+                .put(scope_id, &content_sha256, &plaintext);
+
+            if recorded.contains(&content_sha256) {
+                outcome.skipped_existing += 1;
+                continue;
+            }
+
+            let object_id = source_blob_object_id(scope_id, &content_sha256);
+            if self
+                .check_scope_result(scope_id, self.api.get_object(&object_id).await)
+                .await?
+                .is_some()
+            {
+                recorded.insert(content_sha256);
+                meta_dirty = true;
+                outcome.skipped_existing += 1;
+                continue;
+            }
+
+            let write_key_res = {
+                let mut scopes = self.scopes.lock().await;
+                scopes.active_write_key(self.api.as_ref(), scope_id).await
+            };
+            let (epoch, seal_key) = self.check_scope_result(scope_id, write_key_res).await?;
+            let (wrapped_dek, dek, kt_tails) = {
+                let scopes = self.scopes.lock().await;
+                let dek = ObjectDek::generate()
+                    .ok_or_else(|| "could not generate ObjectDek for source blob".to_owned())?;
+                let place = ObjectPlace {
+                    scope_id,
+                    object_id: &object_id,
+                    epoch,
+                };
+                let wrapped = seal_key
+                    .wrap_dek(&dek, place)
+                    .map_err(|error| error.to_string())?;
+                (wrapped, dek, scopes.kt_tails())
+            };
+
+            let scope_for_seal = scope_id.to_owned();
+            let object_for_seal = object_id.clone();
+            let (envelope, content_hmac) =
+                tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
+                    seal_chunked_envelope(&dek, &scope_for_seal, &object_for_seal, &plaintext)
+                        .map_err(|error| error.to_string())
+                })
+                .await
+                .map_err(|error| format!("source blob seal task failed: {error}"))??;
+
+            let size_bytes = envelope.len() as u64;
+            let ticket = self
+                .check_scope_result(
+                    scope_id,
+                    self.api
+                        .upload_start(&CloudStateObjectUploadStart {
+                            object_id: object_id.clone(),
+                            scope_id: scope_id.to_owned(),
+                            tier: CloudStateTier::Media,
+                            epoch,
+                            size_bytes,
+                            expires_at: None,
+                        })
+                        .await,
+                )
+                .await?;
+
+            self.check_scope_result(
+                scope_id,
+                self.api.upload_blob(&ticket.upload_url, envelope).await,
+            )
+            .await?;
+
+            self.check_scope_result(
+                scope_id,
+                self.api
+                    .upload_commit(
+                        &object_id,
+                        &CloudStateObjectUploadCommit {
+                            scope_id: scope_id.to_owned(),
+                            tier: CloudStateTier::Media,
+                            epoch,
+                            wrapped_dek,
+                            r2_key: ticket.r2_key,
+                            size_bytes,
+                            content_hmac,
+                            expires_at: None,
+                            no_expiry: Some(true),
+                        },
+                    )
+                    .await,
+            )
+            .await?;
+
+            recorded.insert(content_sha256);
+            local_meta.kt_tails.extend(kt_tails);
+            meta_dirty = true;
+            outcome.uploaded += 1;
+            outcome.bytes_uploaded += size_bytes as usize;
+        }
+
+        if meta_dirty {
+            local_meta
+                .uploaded_source_blobs
+                .insert(scope_id.to_owned(), recorded.into_iter().collect());
+            local_meta
+                .save(&self.data_dir)
+                .map_err(|error| format!("save cloud-state.json: {error}"))?;
+        }
+
+        Ok(outcome)
+    }
+
+    /// Reads an inclusive plaintext byte range `[start, end_inclusive]` of a promoted Tier-2
+    /// research source blob. Serves hits directly from the bounded local [`SourceBlobCache`] and
+    /// otherwise performs 1 MiB random-access HTTP `Range` decryption via `AssetSeal::decrypt_range`.
+    pub async fn read_source_blob_range(
+        &self,
+        scope_id: &str,
+        content_sha256: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if start > end_inclusive {
+            return Err("source blob range start exceeds end".to_owned());
+        }
+        if let Some(cached) = self.source_blob_cache.get(scope_id, content_sha256) {
+            let len = cached.len() as u64;
+            if start >= len {
+                return Err(format!("source blob range start {start} >= len {len}"));
+            }
+            let clamped_end = end_inclusive.min(len - 1) as usize;
+            let slice = cached
+                .get(start as usize..=clamped_end)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| {
+                    format!("source blob range {start}..={clamped_end} out of bounds")
+                })?;
+            return Ok(Some(slice));
+        }
+
+        let object_id = source_blob_object_id(scope_id, content_sha256);
+        let Some(fetched) = self
+            .check_scope_result(scope_id, self.api.get_object(&object_id).await)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(wrapped_dek) = fetched.object.wrapped_dek.as_deref() else {
+            return Ok(None);
+        };
+
+        let read_key_res = {
+            let mut scopes = self.scopes.lock().await;
+            scopes
+                .read_key_for_epoch(self.api.as_ref(), scope_id, fetched.object.epoch)
+                .await
+        };
+        let seal_key = self.check_scope_result(scope_id, read_key_res).await?;
+        let dek = {
+            let place = ObjectPlace {
+                scope_id,
+                object_id: &object_id,
+                epoch: fetched.object.epoch,
+            };
+            seal_key
+                .unwrap_dek(place, wrapped_dek)
+                .map_err(|error| error.to_string())?
+        };
+
+        let probe_end = fetched
+            .object
+            .size_bytes
+            .saturating_sub(1)
+            .min(ENVELOPE_HEADER_PROBE_BYTES - 1);
+        let prefix = self
+            .check_scope_result(
+                scope_id,
+                self.api
+                    .download_blob_range(&fetched.download_url, 0, probe_end)
+                    .await,
+            )
+            .await?;
+        let header = parse_chunked_envelope_header(&prefix).map_err(|e| e.to_string())?;
+        if header.plain_len == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if start >= header.plain_len {
+            return Err(format!(
+                "source blob range start {start} >= plain_len {}",
+                header.plain_len
+            ));
+        }
+        let clamped_end = end_inclusive.min(header.plain_len - 1);
+        let (cipher_start, cipher_end) = chunked_envelope_cipher_range(&header, start, clamped_end)
+            .map_err(|e| e.to_string())?;
+        let cipher_slice = self
+            .check_scope_result(
+                scope_id,
+                self.api
+                    .download_blob_range(&fetched.download_url, cipher_start, cipher_end)
+                    .await,
+            )
+            .await?;
+
+        let scope_owned = scope_id.to_owned();
+        let object_owned = object_id.clone();
+        let plain_range = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+            open_chunked_envelope_range(
+                &dek,
+                &scope_owned,
+                &object_owned,
+                &header,
+                start,
+                clamped_end,
+                &cipher_slice,
+            )
+            .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| format!("source blob range decrypt task failed: {error}"))??;
+
+        Ok(Some(plain_range))
+    }
+
+    /// Fetches a full promoted Tier-2 research source blob, decrypting and caching it locally
+    /// under [`SourceBlobCache`] (enforcing 256 MiB/scope and 1 GiB host LRU caps).
+    pub async fn fetch_source_blob(
+        &self,
+        scope_id: &str,
+        content_sha256: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if let Some(cached) = self.source_blob_cache.get(scope_id, content_sha256) {
+            return Ok(Some(cached));
+        }
+
+        let object_id = source_blob_object_id(scope_id, content_sha256);
+        let Some(fetched) = self
+            .check_scope_result(scope_id, self.api.get_object(&object_id).await)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(wrapped_dek) = fetched.object.wrapped_dek.as_deref() else {
+            return Ok(None);
+        };
+
+        let read_key_res = {
+            let mut scopes = self.scopes.lock().await;
+            scopes
+                .read_key_for_epoch(self.api.as_ref(), scope_id, fetched.object.epoch)
+                .await
+        };
+        let seal_key = self.check_scope_result(scope_id, read_key_res).await?;
+        let dek = {
+            let place = ObjectPlace {
+                scope_id,
+                object_id: &object_id,
+                epoch: fetched.object.epoch,
+            };
+            seal_key
+                .unwrap_dek(place, wrapped_dek)
+                .map_err(|error| error.to_string())?
+        };
+
+        let envelope = self
+            .check_scope_result(
+                scope_id,
+                self.api.download_blob(&fetched.download_url).await,
+            )
+            .await?;
+
+        let scope_owned = scope_id.to_owned();
+        let object_owned = object_id.clone();
+        let expected_hmac = fetched.object.content_hmac.clone();
+        let plain = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+            open_chunked_envelope(
+                &dek,
+                &scope_owned,
+                &object_owned,
+                &envelope,
+                Some(&expected_hmac),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| format!("source blob decrypt task failed: {error}"))??;
+
+        let _ = self.source_blob_cache.put(scope_id, content_sha256, &plain);
+        Ok(Some(plain))
     }
 
     /// Hydrates Tier-1 Brain state (memory, decisions, living research topic cards, primary
@@ -400,6 +1013,7 @@ impl CloudStateSyncEngine {
 
         let data_dir = self.data_dir.clone();
         let server_id = self.server_id.clone();
+        let cache_base = self.effective_mirror_cache_base();
         let scope_owned = scope_id.to_owned();
         let object_owned = object_id.clone();
         let expected_hmac = fetched.object.content_hmac.clone();
@@ -417,7 +1031,20 @@ impl CloudStateSyncEngine {
                 let sha = sha256_hex(&plain_zst);
                 let snapshot = BrainSnapshot::decode_zstd(&plain_zst)?;
                 let report = hydrate_brain(&data_dir, &snapshot)?;
-                crate::server::memory::mirror::sync_all_scopes_from_db(&data_dir, &server_id);
+                if !report.dirty_scopes.is_empty() {
+                    let _ = crate::server::memory::mirror::sync_dirty_scopes_from_db_in(
+                        &data_dir,
+                        &cache_base,
+                        &server_id,
+                        &report.dirty_scopes,
+                    );
+                } else {
+                    let _ = crate::server::memory::mirror::sync_all_scopes_from_db_in(
+                        &data_dir,
+                        &cache_base,
+                        &server_id,
+                    );
+                }
                 Ok((report, sha))
             })
             .await
@@ -426,6 +1053,9 @@ impl CloudStateSyncEngine {
         local_meta
             .brain_hashes
             .insert(scope_id.to_owned(), plain_sha256);
+        local_meta
+            .last_pulled_brain_hmac
+            .insert(scope_id.to_owned(), fetched.object.content_hmac);
         local_meta.kt_tails.extend(kt_tails);
         local_meta
             .save(&self.data_dir)
@@ -658,6 +1288,7 @@ impl CloudStateSyncEngine {
                         size_bytes,
                         content_hmac,
                         expires_at: None,
+                        no_expiry: None,
                     },
                 )
                 .await
@@ -904,6 +1535,7 @@ impl CloudStateSyncEngine {
                     size_bytes,
                     content_hmac,
                     expires_at: None,
+                    no_expiry: None,
                 },
             )
             .await
@@ -978,6 +1610,7 @@ impl CloudStateSyncEngine {
                     size_bytes,
                     content_hmac,
                     expires_at: None,
+                    no_expiry: None,
                 },
             )
             .await
@@ -1098,6 +1731,62 @@ async fn sync_idle_chat_archives(engine: &CloudStateSyncEngine, scope_id: &str) 
     }
 }
 
+fn is_valid_cloud_scope_suffix(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+fn discover_active_cloud_scopes(
+    core: &crate::server::Core,
+    server: &ServerContext,
+    personal_scope: &str,
+) -> Vec<String> {
+    let mut scopes = Vec::new();
+    let mut push_unique = |scope_id: String| {
+        if !scopes.contains(&scope_id) {
+            scopes.push(scope_id);
+        }
+    };
+
+    push_unique(personal_scope.to_owned());
+
+    let mut server_org_ids: BTreeSet<String> = BTreeSet::new();
+    if let Some(orgs) = server.account.orgs() {
+        for org in orgs {
+            let raw = server.raw_org_id(&org.id).unwrap_or_else(|| org.id.clone());
+            if is_valid_cloud_scope_suffix(&raw) {
+                server_org_ids.insert(org.id.clone());
+                server_org_ids.insert(raw.clone());
+                push_unique(format!("org:{raw}"));
+            }
+        }
+    }
+
+    let is_primary = server.server_id == core.servers().primary().server_id;
+    for space in core.workspaces().spaces() {
+        if !is_valid_cloud_scope_suffix(&space.id) {
+            continue;
+        }
+        let belongs_here = match space.org_id.as_deref() {
+            Some(org_id) => {
+                server_org_ids.contains(org_id)
+                    || server
+                        .raw_org_id(org_id)
+                        .is_some_and(|raw| server_org_ids.contains(&raw))
+            }
+            None => is_primary,
+        };
+        if belongs_here {
+            push_unique(format!("space:{}", space.id));
+        }
+    }
+
+    scopes
+}
+
 /// Event-driven, debounced background sync daemon spawned by `sikemux-core`.
 /// Runs strictly off hot paths: never blocks streaming chats, typing, or terminal output.
 pub(crate) async fn serve(core: Arc<crate::server::Core>, data_dir: PathBuf) {
@@ -1122,7 +1811,7 @@ pub(crate) async fn serve(core: Arc<crate::server::Core>, data_dir: PathBuf) {
     let mut shutdown = core.shutdown().subscribe();
     let mut sweep = tokio::time::interval(BACKGROUND_SWEEP_INTERVAL);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut hydrated = false;
+    let mut hydrated_scopes: BTreeSet<String> = BTreeSet::new();
 
     loop {
         tokio::select! {
@@ -1135,63 +1824,94 @@ pub(crate) async fn serve(core: Arc<crate::server::Core>, data_dir: PathBuf) {
             }
         }
 
-        let server = core.servers().primary();
-        if server.remote.signed_in_api().is_none() {
-            continue;
+        let mut servers = core.servers().list();
+        if servers.is_empty() {
+            servers.push(core.servers().primary());
         }
-        let Some(user_id) = server.remote.owner() else {
-            continue;
-        };
 
-        let api: Arc<dyn CloudStateApi> = Arc::new(HttpCloudStateClient::new(server.clone()));
-        let session = match unlock_from_local_keychain(
-            api.as_ref(),
-            &SystemKeychainStore,
-            server.server_id.as_str(),
-            &user_id,
-        )
-        .await
-        {
-            Ok(Some(session)) => session,
-            Ok(None) => continue,
-            Err(error) => {
-                eprintln!("sikemux cloud-state: keychain unlock deferred: {error}");
+        for server in servers {
+            if server.remote.signed_in_api().is_none() {
                 continue;
             }
-        };
+            let Some(user_id) = server.remote.owner() else {
+                continue;
+            };
 
-        let scope_id = session.personal_scope_id();
-        let meta = LocalCloudStateMeta::load(&data_dir);
-        let policy = SyncPolicy {
-            local_only_transcripts: meta.local_only_transcripts,
-            ..SyncPolicy::default()
-        };
-        let engine =
-            CloudStateSyncEngine::new(api, ScopeKeyManager::new(session), data_dir.clone(), policy)
-                .with_server_id(server.server_id.as_str());
-
-        let needs_hydration = !hydrated
-            && !data_dir.join("memory.sqlite3").exists()
-            && !data_dir.join(SEARCH_INDEX_FILE).exists();
-        if needs_hydration {
-            match engine.hydrate_fresh_host(&scope_id).await {
-                Ok(Some(_)) => {
-                    hydrated = true;
+            let api: Arc<dyn CloudStateApi> = Arc::new(HttpCloudStateClient::new(server.clone()));
+            let session = match unlock_from_local_keychain(
+                api.as_ref(),
+                &SystemKeychainStore,
+                server.server_id.as_str(),
+                &user_id,
+            )
+            .await
+            {
+                Ok(Some(session)) => session,
+                Ok(None) => continue,
+                Err(error) => {
+                    eprintln!("sikemux cloud-state: keychain unlock deferred: {error}");
                     continue;
                 }
-                Ok(None) => hydrated = true,
-                Err(error) => {
-                    eprintln!("sikemux cloud-state: fresh-host hydration deferred: {error}");
-                    continue;
+            };
+
+            let personal_scope = session.personal_scope_id();
+            let active_scopes = discover_active_cloud_scopes(&core, &server, &personal_scope);
+            let meta = LocalCloudStateMeta::load(&data_dir);
+            let policy = SyncPolicy {
+                local_only_transcripts: meta.local_only_transcripts,
+                ..SyncPolicy::default()
+            };
+            let engine = CloudStateSyncEngine::new(
+                api,
+                ScopeKeyManager::new(session),
+                data_dir.clone(),
+                policy,
+            )
+            .with_server_id(server.server_id.as_str());
+
+            for scope_id in &active_scopes {
+                let scope_key = format!("{}|{scope_id}", server.server_id.as_str());
+                let is_personal = scope_id == &personal_scope;
+                let needs_fresh_hydration = is_personal
+                    && !hydrated_scopes.contains(&scope_key)
+                    && !data_dir.join("memory.sqlite3").exists()
+                    && !data_dir.join(SEARCH_INDEX_FILE).exists();
+
+                if needs_fresh_hydration {
+                    match engine.hydrate_fresh_host(scope_id).await {
+                        Ok(Some(_)) => {
+                            hydrated_scopes.insert(scope_key);
+                            continue;
+                        }
+                        Ok(None) => {
+                            hydrated_scopes.insert(scope_key);
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "sikemux cloud-state: fresh-host hydration for {scope_id} deferred: {error}"
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    hydrated_scopes.insert(scope_key);
+                }
+
+                // Pull-before-push with deterministic TopicCard merge & dirty mirror sync.
+                if let Err(error) = engine.pull_and_merge_brain(scope_id).await {
+                    eprintln!("sikemux cloud-state: pull/merge for {scope_id} deferred: {error}");
+                }
+                if let Err(error) = engine.sync_brain(scope_id).await {
+                    eprintln!("sikemux cloud-state: brain sync for {scope_id} deferred: {error}");
+                }
+                if let Err(error) = engine.sync_source_blobs(scope_id).await {
+                    eprintln!(
+                        "sikemux cloud-state: source blob sync for {scope_id} deferred: {error}"
+                    );
                 }
             }
-        } else {
-            hydrated = true;
-        }
 
-        if let Err(error) = engine.sync_brain(&scope_id).await {
-            eprintln!("sikemux cloud-state: brain sync deferred: {error}");
+            sync_idle_chat_archives(&engine, &personal_scope).await;
         }
-        sync_idle_chat_archives(&engine, &scope_id).await;
     }
 }

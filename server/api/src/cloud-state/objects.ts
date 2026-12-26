@@ -201,8 +201,12 @@ function resolveTtlExpiresAt(
   plan: PlanId,
   tier: CloudStateTier,
   ttlSeconds?: number,
+  noExpiry?: boolean,
 ): Date | null {
-  const defaultDays = tier === "brain" ? null : TIER2_DEFAULT_TTL_DAYS[plan];
+  if (tier === "brain" || noExpiry === true) {
+    return null;
+  }
+  const defaultDays = TIER2_DEFAULT_TTL_DAYS[plan];
   const nowMs = Date.now();
   if (ttlSeconds !== undefined) {
     const requestedMs = ttlSeconds * 1000;
@@ -383,7 +387,12 @@ export async function commitObjectUpload(
   }
 
   const plan = await resolveAccountPlan(db, userId, extension);
-  const ttlExpiresAt = resolveTtlExpiresAt(plan, upload.tier, body.ttlSeconds);
+  const ttlExpiresAt = resolveTtlExpiresAt(
+    plan,
+    upload.tier,
+    body.ttlSeconds,
+    body.noExpiry,
+  );
 
   const { meta, previousR2Key } = await db.transaction().execute(async (tx) => {
     const existing = await tx

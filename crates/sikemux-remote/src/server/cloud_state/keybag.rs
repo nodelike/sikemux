@@ -349,6 +349,7 @@ async fn upload_identity_bundle(
             size_bytes,
             content_hmac,
             expires_at: None,
+            no_expiry: None,
         },
     )
     .await?;

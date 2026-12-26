@@ -754,6 +754,10 @@ impl Memory {
         &self.db
     }
 
+    pub(crate) fn project_store_key(&self, project: &str) -> String {
+        self.state.locked().key_of(project)
+    }
+
     pub(crate) fn record_change(&self, project: Option<String>, line: String) -> u64 {
         let rev = self.rev.fetch_add(1, Ordering::AcqRel) + 1;
         let mut changes = self.changes.locked();

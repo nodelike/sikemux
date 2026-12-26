@@ -94,7 +94,7 @@ pub(crate) async fn reopen(
         ..closed.clone()
     });
     pin(core);
-    let spawn_pack = {
+    let (spawn_pack, research_delta) = {
         let (core, project, agent_id, prompt_str) = (
             core.clone(),
             request.project.clone(),
@@ -102,13 +102,10 @@ pub(crate) async fn reopen(
             prompt.clone(),
         );
         blocking(move || {
-            Ok(local::compute_spawn_context_sync(
-                &core,
-                &project,
-                &agent_id,
-                "",
-                &prompt_str,
-            ))
+            let pack =
+                local::compute_spawn_context_sync(&core, &project, &agent_id, "", &prompt_str);
+            let delta = remote::collect_research_delta_catchup(&core, &project);
+            Ok((pack, delta))
         })
         .await
         .unwrap_or_default()
@@ -124,7 +121,8 @@ pub(crate) async fn reopen(
         },
         reports,
         prompt,
-        dynamic_tail: spawn_pack.dynamic_tail.clone(),
+        dynamic_tail: None,
+        research_delta,
     });
     let handle = |name: &str| crate::server::names::at_name(name);
     match call(
@@ -188,6 +186,8 @@ pub(super) struct ReopenParams {
     prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dynamic_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    research_delta: Option<remote::ResearchDeltaCatchup>,
 }
 
 /// A linked host asks this one to take up again the session of a worker of its agent that
@@ -225,6 +225,15 @@ pub(super) async fn reopen_here(
         .map_err(|error| error.to_string())?
     };
     let project = core.workspaces().project_of(&resumed.cwd);
+    if let Some(delta) = params.research_delta.clone() {
+        let (core_for_delta, project_for_delta) = (core.clone(), project.clone());
+        let _ = blocking(move || {
+            let _ =
+                remote::apply_research_delta_catchup(&core_for_delta, &project_for_delta, &delta);
+            Ok(())
+        })
+        .await;
+    }
     remote::take_lead(core, host, &params.lead, &project);
     if core.hosts().team.tree(&params.agent_id).is_none() {
         if let Some(wt) = resumed.worktree {

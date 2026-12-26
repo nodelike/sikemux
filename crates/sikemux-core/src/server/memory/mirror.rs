@@ -861,6 +861,9 @@ pub(crate) fn sync_scope_in(
         let Some(record) = get_source_conn(conn, &summary.source_id, org_id)? else {
             continue;
         };
+        if record.raw_text.is_empty() && summary.raw_bytes > 0 {
+            continue;
+        }
         let filename = format!(
             "{}--{}.md",
             slugify_filename(&summary.title, "source"),
@@ -1137,21 +1140,102 @@ fn org_id_from_store_key(store_key: &str) -> Option<String> {
     (!org.is_empty()).then(|| org.to_owned())
 }
 
-/// Cold-start / post-hydrate mirror catch-up directly from `<data_dir>/memory.sqlite3`.
-pub(crate) fn sync_all_scopes_from_db(data_dir: &Path, server_id: &str) {
+/// Synchronizes only the specified dirty `(store_key, org_id)` scopes into `<cache_base>/mirrors*`.
+pub(crate) fn sync_dirty_scopes_in(
+    conn: &Connection,
+    cache_base: &Path,
+    server_id: &str,
+    dirty_scopes: &[(String, Option<String>)],
+) -> Vec<PathBuf> {
+    let mut seen = BTreeSet::new();
+    let mut synced = Vec::new();
+    for (store_key, org_id) in dirty_scopes {
+        if store_key == MIRROR_HOST_SALT_KEY || !seen.insert((store_key.clone(), org_id.clone())) {
+            continue;
+        }
+        if let Ok(path) = sync_scope_in(conn, cache_base, server_id, store_key, org_id.as_deref()) {
+            synced.push(path);
+        }
+    }
+    synced
+}
+
+/// Synchronizes only the specified dirty `(store_key, org_id)` scopes directly from
+/// `<data_dir>/memory.sqlite3` into `cache_base`.
+pub(crate) fn sync_dirty_scopes_from_db_in(
+    data_dir: &Path,
+    cache_base: &Path,
+    server_id: &str,
+    dirty_scopes: &[(String, Option<String>)],
+) -> Vec<PathBuf> {
+    if dirty_scopes.is_empty() {
+        return Vec::new();
+    }
     let db_path = data_dir.join("memory.sqlite3");
     if !db_path.exists() {
-        return;
+        return Vec::new();
     }
     let Ok(conn) = Connection::open(&db_path) else {
-        return;
+        return Vec::new();
     };
+    sync_dirty_scopes_in(&conn, cache_base, server_id, dirty_scopes)
+}
+
+/// Synchronizes only the specified dirty `(store_key, org_id)` scopes using `core`'s active
+/// `memory.sqlite3` and server routing.
+pub(crate) fn sync_dirty_scopes_for_core(
+    core: &Core,
+    dirty_scopes: &[(String, Option<String>)],
+) -> Vec<PathBuf> {
+    if dirty_scopes.is_empty() {
+        return Vec::new();
+    }
     let cache_base = sikemux_process::paths::cache_dir()
         .unwrap_or_else(|| std::env::temp_dir().join("sikemux-cache"));
-    let scopes = discover_scopes_in_db(&conn);
-    for (store_key, org_id) in scopes {
-        let _ = sync_scope_in(&conn, &cache_base, server_id, &store_key, org_id.as_deref());
+    let db = core.memory().db.locked();
+    let mut seen = BTreeSet::new();
+    let mut synced = Vec::new();
+    for (store_key, org_id) in dirty_scopes {
+        if store_key == MIRROR_HOST_SALT_KEY || !seen.insert((store_key.clone(), org_id.clone())) {
+            continue;
+        }
+        let server_id = server_id_for_scope(core, org_id.as_deref());
+        if let Ok(path) = sync_scope_in(
+            db.connection(),
+            &cache_base,
+            &server_id,
+            store_key,
+            org_id.as_deref(),
+        ) {
+            synced.push(path);
+        }
     }
+    synced
+}
+
+/// Cold-start / post-hydrate mirror catch-up directly from `<data_dir>/memory.sqlite3` into
+/// `cache_base`.
+pub(crate) fn sync_all_scopes_from_db_in(
+    data_dir: &Path,
+    cache_base: &Path,
+    server_id: &str,
+) -> Vec<PathBuf> {
+    let db_path = data_dir.join("memory.sqlite3");
+    if !db_path.exists() {
+        return Vec::new();
+    }
+    let Ok(conn) = Connection::open(&db_path) else {
+        return Vec::new();
+    };
+    let scopes = discover_scopes_in_db(&conn);
+    let mut synced = Vec::new();
+    for (store_key, org_id) in scopes {
+        if let Ok(path) = sync_scope_in(&conn, cache_base, server_id, &store_key, org_id.as_deref())
+        {
+            synced.push(path);
+        }
+    }
+    synced
 }
 
 /// Cold-start catch-up using `core`'s active `memory.sqlite3` and server routing.
@@ -1284,12 +1368,6 @@ pub(crate) fn wipe_scope_for_store(core: &Core, store_key: &str, org_id: Option<
 
 /// Atomically wipes all mirrored scopes matching `scope_id` directly from `<data_dir>/memory.sqlite3`
 /// (called from `cloud_state::sync` on `403` / membership revocation where only `data_dir` is held).
-pub(crate) fn wipe_scope_by_data_dir(data_dir: &Path, server_id: &str, scope_id: &str) -> bool {
-    let cache_base = sikemux_process::paths::cache_dir()
-        .unwrap_or_else(|| std::env::temp_dir().join("sikemux-cache"));
-    wipe_scope_by_data_dir_in(data_dir, &cache_base, server_id, scope_id)
-}
-
 pub(crate) fn wipe_scope_by_data_dir_in(
     data_dir: &Path,
     cache_base: &Path,

@@ -523,6 +523,8 @@ export interface CloudStateObjectUploadCommit {
   wrappedDek: string;
   contentHmac: string;
   ttlSeconds?: number;
+  /** Exempt promoted research source blobs from Tier 2 ephemeral TTL GC (persists ttl_expires_at = null). */
+  noExpiry?: boolean;
 }
 
 /** Request a short-lived presigned R2 PUT URL for a sealed AssetSeal object. */
