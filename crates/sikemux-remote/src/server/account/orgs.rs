@@ -528,26 +528,70 @@ impl Default for OrgPolicy {
     }
 }
 
+fn org_policy_from(org: &OrgMembership) -> OrgPolicy {
+    OrgPolicy {
+        admins_approve_rules: org.policy.rule_adding != OrgRuleAdding::EveryMember,
+        asking: org.policy.asking,
+        daily_questions: u32::try_from(org.policy.daily_questions).unwrap_or(0),
+    }
+}
+
+fn org_policy_map(orgs: &[OrgMembership]) -> HashMap<String, OrgPolicy> {
+    orgs.iter()
+        .map(|org| (org.id.clone(), org_policy_from(org)))
+        .collect()
+}
+
+fn read_org_policies_sync(dir: &Path, user_id: &str) -> HashMap<String, OrgPolicy> {
+    let Ok(bytes) = std::fs::read(dir.join(FILE)) else {
+        return HashMap::new();
+    };
+    let Ok(kept) = serde_json::from_slice::<KeptOrgsFile>(&bytes) else {
+        return HashMap::new();
+    };
+    if kept.user_id != user_id {
+        return HashMap::new();
+    }
+    org_policy_map(&kept.answer.orgs)
+}
+
+/// Returns `org_id`'s cached policy synchronously (loading `orgs.json` once on cold cache).
+pub fn policy_cached(core: &Core, org_id: &str) -> OrgPolicy {
+    let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
+        return OrgPolicy::default();
+    };
+    if let Some(policy) = server.account.cached_org_policy(&raw_org_id) {
+        return policy;
+    }
+    let (Some(owner), Some(dir)) = (server.remote.owner(), folder_for(core, &server)) else {
+        return OrgPolicy::default();
+    };
+    let map = read_org_policies_sync(&dir, &owner);
+    let policy = map.get(&raw_org_id).copied().unwrap_or_default();
+    server.account.set_org_policies(map);
+    policy
+}
+
 /// `org_id`'s policy, or the default while this host has not heard it from the account.
 /// Routes strictly to the owning server via `ServerRegistry::for_org_str`.
 pub async fn policy(core: &Core, org_id: &str) -> OrgPolicy {
     let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
         return OrgPolicy::default();
     };
+    if let Some(policy) = server.account.cached_org_policy(&raw_org_id) {
+        return policy;
+    }
     let (Some(owner), Some(dir)) = (server.remote.owner(), folder_for(core, &server)) else {
         return OrgPolicy::default();
     };
     let Some(kept) = kept::read::<OrgMemberships>(&dir, FILE, &owner).await else {
+        server.account.set_org_policies(HashMap::new());
         return OrgPolicy::default();
     };
-    kept.orgs
-        .into_iter()
-        .find(|org| org.id == raw_org_id)
-        .map_or_else(OrgPolicy::default, |org| OrgPolicy {
-            admins_approve_rules: org.policy.rule_adding != OrgRuleAdding::EveryMember,
-            asking: org.policy.asking,
-            daily_questions: u32::try_from(org.policy.daily_questions).unwrap_or(0),
-        })
+    let map = org_policy_map(&kept.orgs);
+    let policy = map.get(&raw_org_id).copied().unwrap_or_default();
+    server.account.set_org_policies(map);
+    policy
 }
 
 async fn sync_logos_on(server: &ServerContext, dir: &Path, orgs: &[OrgMembership]) -> bool {
@@ -936,6 +980,7 @@ pub async fn refresh_on(core: &Core, server: &ServerContext) {
         StatusCode::NOT_FOUND => {
             let _ = tokio::fs::remove_file(&kept_at).await;
             let _ = tokio::fs::remove_file(&policy_at).await;
+            server.account.set_org_policies(HashMap::new());
             server.account.set_autonomy_policies(HashMap::new());
             server.account.set_orgs_policy_reachable(true);
             server.account.set_orgs_policy_corrupt(false);
@@ -962,6 +1007,9 @@ pub async fn refresh_on(core: &Core, server: &ServerContext) {
                 .iter()
                 .map(|record| (record.org_id.clone(), record.clone()))
                 .collect();
+            server
+                .account
+                .set_org_policies(org_policy_map(&parsed.orgs));
             server.account.set_autonomy_policies(policy_map);
             server.account.set_orgs_policy_reachable(true);
             server.account.set_orgs_policy_corrupt(false);

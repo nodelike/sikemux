@@ -12,6 +12,10 @@ pub fn task_rows(core: &Core, folder: &str) -> Vec<TaskRow> {
     let Some(board) = state.of(folder) else {
         return Vec::new();
     };
+    rows_of_board(core, board)
+}
+
+pub(super) fn rows_of_board(core: &Core, board: &Board) -> Vec<TaskRow> {
     (board.cards.iter())
         .filter(|card| card.listed() && !card.is_quiet_noop())
         .map(|card| row(core, board, card))

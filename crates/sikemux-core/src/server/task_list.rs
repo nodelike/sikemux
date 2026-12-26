@@ -14,22 +14,36 @@ use super::Core;
 
 pub(crate) async fn read(core: &Arc<Core>, params: BoardParams) -> Result<ProjectTasks, String> {
     let read = core.clone();
-    let mut tasks = blocking(move || {
+    blocking(move || {
         let folder = board::project_at(&read, &params.project)?;
-        Ok(of_folder(&read, &folder))
+        let mut tasks = of_folder(&read, &folder);
+        super::peer::heed_asking_sync(&read, &mut tasks.shared_by);
+        Ok(tasks)
     })
     .await
-    .map_err(|error| error.to_string())?;
-    super::peer::heed_asking(core, &mut tasks.shared_by).await;
-    Ok(tasks)
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn of_folder(core: &Core, folder: &str) -> ProjectTasks {
-    let mut rows: Vec<TaskRow> = (super::person_calls::shown(core).iter())
-        .filter(|call| call.state == CallState::Open && !call.snoozed() && call.project == folder)
+    let open_calls: Vec<PersonCall> = super::person_calls::shown(core)
+        .into_iter()
+        .filter(|call| call.state == CallState::Open && call.project == folder)
+        .collect();
+    let mut rows: Vec<TaskRow> = open_calls
+        .iter()
+        .filter(|call| !call.snoozed())
         .map(call_row)
         .collect();
-    rows.extend(board::task_rows(core, folder));
+    let peer = super::peer::folder_snapshot(core, folder);
+    let work_context = super::work::build_context(
+        core,
+        folder,
+        sikemux_process::clock::epoch_ms(),
+        open_calls,
+        peer.tasks.clone(),
+    );
+    let (board_rows, work) = board::work::task_rows_and_work_stream(core, folder, work_context);
+    rows.extend(board_rows);
     for holder in rows.iter_mut().filter_map(|row| row.holder.as_mut()) {
         if core.workspaces().agent(&holder.agent_id).is_none() {
             holder.face = core.faces().of_closed(&holder.agent_id);
@@ -40,10 +54,10 @@ pub(crate) fn of_folder(core: &Core, folder: &str) -> ProjectTasks {
     ProjectTasks {
         project: folder.to_owned(),
         rows,
-        teammates: super::peer::tasks(core, folder),
-        shared_by: super::peer::shared_by(core, folder),
+        teammates: peer.tasks,
+        shared_by: peer.shared_by,
         asked: super::teammate_asks::of_project(core, folder),
-        work: Some(super::work::of_folder(core, folder)),
+        work: Some(work),
     }
 }
 

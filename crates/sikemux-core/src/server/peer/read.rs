@@ -578,10 +578,29 @@ pub(crate) fn batons(core: &Core, folder: &str) -> Vec<(Teammate, SharedBaton)> 
     out
 }
 
+pub(crate) struct FolderPeerSnapshot {
+    pub tasks: Vec<TeammateTask>,
+    pub shared_by: Vec<SharedBy>,
+}
+
+/// Computes both teammate tasks and shared-by orgs for `folder` from a single `copies_of` scan.
+pub(crate) fn folder_snapshot(core: &Core, folder: &str) -> FolderPeerSnapshot {
+    let copies = copies_of(core, folder);
+    FolderPeerSnapshot {
+        tasks: tasks_from(&copies),
+        shared_by: shared_by_from(core, &copies),
+    }
+}
+
 pub(crate) fn tasks(core: &Core, folder: &str) -> Vec<TeammateTask> {
+    let copies = copies_of(core, folder);
+    tasks_from(&copies)
+}
+
+fn tasks_from(copies: &[Copy]) -> Vec<TeammateTask> {
     let mut seen: HashMap<(String, String), TeammateTask> = HashMap::new();
-    for copy in copies_of(core, folder) {
-        for row in copy.board.tasks {
+    for copy in copies {
+        for row in &copy.board.tasks {
             let of_key = match &row.of {
                 TaskOf::Task { id } => format!("t:{id}"),
                 TaskOf::Call { id } => format!("c:{id}"),
@@ -596,7 +615,7 @@ pub(crate) fn tasks(core: &Core, folder: &str) -> Vec<TeammateTask> {
                     TeammateTask {
                         person: copy.person.clone(),
                         heard: copy.heard,
-                        row,
+                        row: row.clone(),
                     },
                 );
             }
@@ -609,9 +628,9 @@ pub(crate) fn tasks(core: &Core, folder: &str) -> Vec<TeammateTask> {
     tasks
 }
 
-pub(crate) fn shared_by(core: &Core, folder: &str) -> Vec<SharedBy> {
+fn shared_by_from(core: &Core, copies: &[Copy]) -> Vec<SharedBy> {
     let mut orgs: Vec<SharedBy> = Vec::new();
-    for copy in copies_of(core, folder) {
+    for copy in copies {
         if copy.board.tasks.is_empty() {
             continue;
         }
@@ -621,7 +640,7 @@ pub(crate) fn shared_by(core: &Core, folder: &str) -> Vec<SharedBy> {
                 .iter()
                 .any(|person| person.member == copy.person.member)
             {
-                org.people.push(copy.person);
+                org.people.push(copy.person.clone());
             }
             continue;
         }
@@ -630,20 +649,22 @@ pub(crate) fn shared_by(core: &Core, folder: &str) -> Vec<SharedBy> {
         };
         orgs.push(SharedBy {
             can_ask: shares::active(core, &copy.org),
-            org: copy.org,
+            org: copy.org.clone(),
             name,
-            people: vec![copy.person],
+            people: vec![copy.person.clone()],
         });
     }
     orgs
 }
 
-pub(crate) async fn heed_asking(core: &Core, orgs: &mut [SharedBy]) {
+pub(crate) fn heed_asking_sync(core: &Core, orgs: &mut [SharedBy]) {
     for org in orgs.iter_mut().filter(|org| org.can_ask) {
-        org.can_ask = crate::server::account::org_policy(core, &org.org)
-            .await
-            .asking;
+        org.can_ask = crate::server::account::org_policy_cached(core, &org.org).asking;
     }
+}
+
+pub(crate) async fn heed_asking(core: &Core, orgs: &mut [SharedBy]) {
+    heed_asking_sync(core, orgs);
 }
 
 pub(super) async fn receive_frame<T: DeserializeOwned>(
