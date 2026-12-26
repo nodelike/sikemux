@@ -50,6 +50,7 @@ class VoiceStore internal constructor(
     private var dictationCallback: ((String, Boolean) -> Unit)? = null
     private var dictationUploader: VoiceDictationUploader? = null
     private var dictationAttempt = 0L
+    private var nextDictation: (() -> Unit)? = null
 
     fun openSettings() {
         mutableState.update { it.copy(settingsOpen = true) }
@@ -92,57 +93,55 @@ class VoiceStore internal constructor(
             }
     }
 
+    /** Listens for `target`. Words another composer is still hearing are first kept in that composer's draft. */
     fun startDictation(
-        core: String,
-        agentId: String,
+        target: DictationTarget,
         onFinished: (text: String, sendImmediately: Boolean) -> Unit,
     ) {
         if (mutableState.value.call.active) endCall()
-        if (mutableState.value.dictation.active) return
+        val current = mutableState.value.dictation
+        if (current.active) {
+            if (current.target?.sameComposer(target) == true) return
+            nextDictation = { startDictation(target, onFinished) }
+            stopDictation(sendImmediately = false)
+            return
+        }
+        val core = target.core
         val conn =
             lookupWritableConnection(core).openOrNotify(
                 core = core,
                 action = "dictation",
                 offlineNotice = "Host is offline. Reconnect to use voice dictation.",
                 watchOnlyNotice = WATCH_ONLY_DICTATION_NOTICE,
-                onNotice = ::showNotice,
+                onNotice = { showNotice(it, target) },
             ) ?: return
         val attempt = ++dictationAttempt
         dictationCallback = onFinished
-        mutableState.update {
-            it.copy(
-                notice = null,
-                dictation =
-                    DictationSession(
-                        phase = DictationPhase.LISTENING,
-                        core = core,
-                        agentId = agentId,
-                        levels = List(WAVE_BAR_COUNT) { IDLE_LEVEL },
-                    ),
-            )
-        }
+        val quiet = List(WAVE_BAR_COUNT) { IDLE_LEVEL }
+        val listening = DictationSession(DictationPhase.LISTENING, target = target, levels = quiet)
+        mutableState.update { it.copy(notice = null, dictation = listening) }
         scope.launch {
             val params =
-                VoiceWire.encodeDictationStart(agentId, mutableState.value.config.cleanupDictation, SAMPLE_RATE_HZ)
+                VoiceWire.encodeDictationStart(target, mutableState.value.config.cleanupDictation, SAMPLE_RATE_HZ)
             val startRes = withContext(ioDispatcher) { runCatching { conn.call("voiceDictationStart", params) } }
             val sessionId =
                 startRes.fold(
                     onSuccess = { raw -> VoiceWire.extractString(raw, "sessionId", "id") },
                     onFailure = { err ->
-                        logVoiceWarning("voiceDictationStart failed (core=$core, agentId=$agentId)", err)
-                        handleRpcFailure(err, "Could not start voice dictation on this host.")
+                        logVoiceWarning("voiceDictationStart failed (target=$target)", err)
+                        handleRpcFailure(err, "Could not start voice dictation on this host.", target)
                         cancelDictation()
                         return@launch
                     },
                 )
             if (sessionId == null) {
-                logVoiceWarning("voiceDictationStart returned missing sessionId (core=$core, agentId=$agentId)")
-                showNotice("Host returned an invalid dictation session.")
+                logVoiceWarning("voiceDictationStart returned missing sessionId (target=$target)")
+                showNotice("Host returned an invalid dictation session.", target)
                 cancelDictation()
                 return@launch
             }
             if (dictationAttempt != attempt || mutableState.value.dictation.phase != DictationPhase.LISTENING) {
-                stopDictationRemote(conn, sessionId, cancel = true)
+                discardRemote(conn, sessionId)
                 return@launch
             }
             val uploader =
@@ -167,7 +166,7 @@ class VoiceStore internal constructor(
                     onChunk = uploader::enqueue,
                     onError = { msg ->
                         scope.launch {
-                            showNotice(msg)
+                            showNotice(msg, target)
                             cancelDictation()
                         }
                     },
@@ -183,7 +182,7 @@ class VoiceStore internal constructor(
         val captureStopJob = capture.stop(flushPending = true)
         stopTimer()
         mutableState.update { it.copy(dictation = it.dictation.copy(phase = DictationPhase.CLEANING)) }
-        val core = current.core
+        val core = current.target?.core
         val sessionId = current.sessionId
         val polish = mutableState.value.config.cleanupDictation
         val callback = dictationCallback
@@ -201,14 +200,16 @@ class VoiceStore internal constructor(
                 is DictationStopOutcome.Transcript -> callback?.invoke(outcome.text, sendImmediately)
                 is DictationStopOutcome.Notice -> {
                     if (outcome.unsupportedRpc) mutableState.update { it.copy(coreVoiceSupported = false) }
-                    showNotice(outcome.message)
+                    showNotice(outcome.message, current.target)
                 }
             }
+            nextDictation?.also { nextDictation = null }?.invoke()
         }
     }
 
     fun cancelDictation() {
         dictationAttempt += 1L
+        nextDictation = null
         val current = mutableState.value.dictation
         capture.stop(flushPending = false)
         stopTimer()
@@ -217,13 +218,11 @@ class VoiceStore internal constructor(
         dictationCallback = null
         mutableState.update { it.copy(dictation = DictationSession()) }
         val sessionId = current.sessionId ?: return
-        val core = current.core ?: return
-        val conn = openWritableConnection(core)
-        if (conn == null) {
-            logVoiceWarning("Dictation cancel skipped remote stop: host unavailable (core=$core, sessionId=$sessionId)")
-            return
-        }
-        stopDictationRemote(conn, sessionId, cancel = true)
+        val core = current.target?.core ?: return
+        val conn =
+            openWritableConnection(core)
+                ?: return logVoiceWarning("Dictation not discarded on the host, it is away (sessionId=$sessionId)")
+        discardRemote(conn, sessionId)
     }
 
     fun startCall(
@@ -245,7 +244,7 @@ class VoiceStore internal constructor(
                 action = "call",
                 offlineNotice = "Host is offline. Reconnect to start a live voice call.",
                 watchOnlyNotice = WATCH_ONLY_CALL_NOTICE,
-                onNotice = ::showNotice,
+                onNotice = { showNotice(it) },
             ) ?: return
         val label = if (agentLabel.startsWith("@")) agentLabel else "@$agentLabel"
         mutableState.update {
@@ -340,13 +339,12 @@ class VoiceStore internal constructor(
         }
     }
 
-    private fun stopDictationRemote(
+    private fun discardRemote(
         conn: ConnectionInterface,
         sessionId: String,
-        cancel: Boolean,
     ) {
         scope.launch(ioDispatcher) {
-            runCatching { conn.call("voiceDictationStop", VoiceWire.encodeDictationStop(sessionId, cancel)) }
+            runCatching { conn.call("voiceDictationStop", VoiceWire.encodeDictationStop(sessionId, true)) }
         }
     }
 
@@ -375,14 +373,18 @@ class VoiceStore internal constructor(
     private fun handleRpcFailure(
         err: Throwable,
         fallback: String,
+        target: DictationTarget? = null,
     ) {
         if (VoiceWire.isUnsupportedRpc(err)) {
             mutableState.update { it.copy(coreVoiceSupported = false) }
         }
-        showNotice(VoiceWire.formatRpcError(err, fallback))
+        showNotice(VoiceWire.formatRpcError(err, fallback), target)
     }
 
-    private fun showNotice(message: String) = mutableState.update { it.copy(notice = VoiceNotice(message)) }
+    private fun showNotice(
+        message: String,
+        target: DictationTarget? = null,
+    ) = mutableState.update { it.copy(notice = VoiceNotice(message, target = target)) }
 
     private companion object {
         const val PREFS_NAME = "sikemux-voice-config"

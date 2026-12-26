@@ -12,8 +12,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,6 +37,7 @@ import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
+import com.nodelike.sikemux.voice.DictationTarget
 
 @Composable
 internal fun StoryDeckComposer(
@@ -43,14 +47,14 @@ internal fun StoryDeckComposer(
     draft: CallDraft,
     canAnswer: Boolean,
     hostFiles: HostFiles?,
-    onExpandedChange: (Boolean) -> Unit = {},
+    onEngagedChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val mode = remember(call, draft.explicitChosen) { StoryDeckRules.composerMode(call, draft.explicitChosen) }
     val hint = remember(call, mode) { StoryDeckRules.composerHint(call, mode) }
 
     val scope = rememberCoroutineScope()
-    val composerDraft = remember(call.id) { ephemeralComposerDraft(scope) }
+    val composerDraft = remember(call.id) { ephemeralComposerDraft(scope).also { it.write(draft.typed) } }
     val focus = remember(call.id) { ComposerFocus() }
 
     LaunchedEffect(composerDraft.text) {
@@ -65,26 +69,12 @@ internal fun StoryDeckComposer(
     val canSend = canAnswer && !draft.sending && hasWordsOrPick
     val footerNote = remember(mode, hasText, hasFiles) { StoryDeckRules.composerFooterNote(mode, hasText, hasFiles) }
 
-    val compactBoundChip: (@Composable () -> Unit)? =
-        if (mode == DeckComposerMode.WithPick) {
-            {
-                BoundPickChip(
-                    call = call,
-                    explicitChoice = draft.explicitChosen,
-                    compact = true,
-                    onDropPick = {
-                        Haptics.select()
-                        store.edit(call.id) { it.clearExplicit() }
-                    },
-                )
-            }
-        } else {
-            null
-        }
+    var engaged by remember(call.id) { mutableStateOf(false) }
 
     DraftReplyComposer(
         draft = composerDraft,
         focus = focus,
+        target = DictationTarget.ask(core, call.id, call.asker.agentId.ifBlank { null }),
         hint = hint,
         canSend = canSend,
         onSend = {
@@ -105,17 +95,18 @@ internal fun StoryDeckComposer(
         busy = draft.sending,
         enabled = canAnswer,
         allowSendTapWhenDim = hasFiles && !canSend && canAnswer,
-        floating = true,
-        core = core,
         hostFiles = hostFiles,
         footerNote = footerNote,
-        compactWhenIdle = true,
-        compactChip = compactBoundChip,
-        onExpandedChange = onExpandedChange,
+        onEngagedChange = {
+            engaged = it
+            onEngagedChange(it)
+        },
+        onDictationKept = { store.edit(call.id) { it.copy(typed = composerDraft.text) } },
         topStrip = {
             StoryComposerBindingStrip(
                 call = call,
                 mode = mode,
+                offersPick = engaged,
                 explicitChoice = draft.explicitChosen,
                 onBindPick = { optionId ->
                     Haptics.select()
@@ -197,6 +188,7 @@ private fun dispatchDeckSend(
 private fun StoryComposerBindingStrip(
     call: PersonCall,
     mode: DeckComposerMode,
+    offersPick: Boolean,
     explicitChoice: List<String>,
     onBindPick: (String) -> Unit,
     onDropPick: () -> Unit,
@@ -213,13 +205,12 @@ private fun StoryComposerBindingStrip(
                 BoundPickChip(
                     call = call,
                     explicitChoice = explicitChoice,
-                    compact = false,
                     onDropPick = onDropPick,
                 )
             }
         }
         DeckComposerMode.OfferPick -> {
-            val pick = StoryDeckRules.pickOption(call) ?: return
+            val pick = StoryDeckRules.pickOption(call)?.takeIf { offersPick } ?: return
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = SikemuxSpace.s1, vertical = SikemuxSpace.s0),
@@ -254,7 +245,6 @@ private fun StoryComposerBindingStrip(
 private fun BoundPickChip(
     call: PersonCall,
     explicitChoice: List<String>,
-    compact: Boolean,
     onDropPick: () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
@@ -265,7 +255,7 @@ private fun BoundPickChip(
             .mapNotNull { id -> call.options.firstOrNull { it.id == id }?.let(StoryDeckRules::shortLabel) }
             .joinToString(", ")
             .ifEmpty { "Selected" }
-    val text = if (compact) label else "With pick: $label"
+    val text = "With pick: $label"
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),

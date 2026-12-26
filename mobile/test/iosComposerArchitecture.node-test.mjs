@@ -7,12 +7,11 @@ const root = resolve(import.meta.dirname, "../..");
 const iosSourceRoot = join(root, "mobile/ios/Sikemux");
 
 const composerPrimitivePattern =
-  /\b(ComposerCard|ComposerAttachments|ComposerInput|AttachSheet|SendCircle)\s*\(|\.\s*attachSheet\s*\(/g;
+  /\b(ComposerCard|ComposerAttachments|ComposerInput|AttachSheet|SendCircle|DictateButton)\s*\(|\.\s*attachSheet\s*\(/g;
 const composerTypeDeclPattern = /\b(?:struct|class)\s+\w*Composer\b/;
 const rawTextInputPattern = /\b(TextField|TextEditor)\s*\(|\bUITextView\b/g;
 const multilineInputPattern = /\bTextEditor\s*\(|\bUITextView\b/g;
 
-const primitiveAllowlist = new Set(["Devices/NewChatScreen.swift"]);
 const textViewAllowlist = new Set();
 
 function walkSwiftFiles(dir, out = []) {
@@ -111,6 +110,9 @@ test("iOS shared composer entrypoints exist under Chat/Composer/", () => {
   const composer = stripSwiftComments(
     readFileSync(join(iosSourceRoot, "Chat/Composer/Composer.swift"), "utf8"),
   );
+  const box = stripSwiftComments(
+    readFileSync(join(iosSourceRoot, "Chat/Composer/ComposerBox.swift"), "utf8"),
+  );
   const replyComposer = stripSwiftComments(
     readFileSync(
       join(iosSourceRoot, "Chat/Composer/ReplyComposer.swift"),
@@ -119,7 +121,7 @@ test("iOS shared composer entrypoints exist under Chat/Composer/", () => {
   );
 
   assert.match(composer, /\bstruct\s+Composer\s*:/);
-  assert.match(replyComposer, /\bstruct\s+ReplyComposer\s*:/);
+  assert.match(box, /\bstruct\s+ComposerBox\s*</);
   assert.match(replyComposer, /\bstruct\s+DraftReplyComposer\s*:/);
 });
 
@@ -132,12 +134,10 @@ test("non-composer iOS SwiftUI views reuse Chat/Composer/ instead of building be
 
     const code = stripSwiftComments(readFileSync(file, "utf8"));
 
-    if (!primitiveAllowlist.has(rel)) {
-      for (const hit of uniqueMatches(code, composerPrimitivePattern)) {
-        violations.push(
-          `${rel} must reuse DraftReplyComposer, ReplyComposer, or Composer from Chat/Composer/ instead of assembling '${hit}' directly`,
-        );
-      }
+    for (const hit of uniqueMatches(code, composerPrimitivePattern)) {
+      violations.push(
+        `${rel} must reuse ComposerBox, DraftReplyComposer or Composer from Chat/Composer/ instead of assembling '${hit}' directly`,
+      );
     }
 
     if (

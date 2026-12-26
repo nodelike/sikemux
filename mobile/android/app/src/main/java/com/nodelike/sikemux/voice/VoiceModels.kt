@@ -50,12 +50,49 @@ enum class DictationPhase {
     CLEANING,
 }
 
+/**
+ * The composer the spoken words go to, and the agent or project whose names the host listens for.
+ * A chat that has not started has a project but no agent yet.
+ */
+@Immutable
+data class DictationTarget(
+    val core: String,
+    val composer: String,
+    val agentId: String? = null,
+    val project: String? = null,
+) {
+    fun sameComposer(other: DictationTarget): Boolean = core == other.core && composer == other.composer
+
+    companion object {
+        fun chat(
+            core: String,
+            agentId: String,
+        ) = DictationTarget(core, "chat:$agentId", agentId = agentId)
+
+        fun newChat(
+            core: String,
+            project: String?,
+        ) = DictationTarget(core, "new", project = project)
+
+        fun artifact(
+            core: String,
+            key: String,
+            agentId: String?,
+        ) = DictationTarget(core, "artifact:$key", agentId = agentId)
+
+        fun ask(
+            core: String,
+            callId: String,
+            agentId: String?,
+        ) = DictationTarget(core, "ask:$callId", agentId = agentId)
+    }
+}
+
 @Immutable
 data class DictationSession(
     val phase: DictationPhase = DictationPhase.IDLE,
     val sessionId: String? = null,
-    val core: String? = null,
-    val agentId: String? = null,
+    val target: DictationTarget? = null,
     val elapsedSec: Int = 0,
     val levels: List<Float> = emptyList(),
     val transcript: String = "",
@@ -129,6 +166,7 @@ data class VoiceCallSession(
 data class VoiceNotice(
     val message: String,
     val isWarning: Boolean = true,
+    val target: DictationTarget? = null,
 )
 
 @Immutable

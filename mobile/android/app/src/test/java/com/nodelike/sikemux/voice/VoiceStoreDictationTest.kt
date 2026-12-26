@@ -24,6 +24,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
+private val CHIEF_CHAT = DictationTarget.chat("host-mac-1", "agent-chief")
+
 class VoiceStoreDictationTest {
     private class FakeCaptureHandle : VoiceCaptureHandle {
         var chunkSink: ((VoiceAudioChunk) -> Unit)? = null
@@ -92,14 +94,14 @@ class VoiceStoreDictationTest {
                     )
 
                 val delivered = CompletableDeferred<Pair<String, Boolean>>()
-                store.startDictation(core = "host-mac-1", agentId = "agent-chief") { text, send ->
+                store.startDictation(CHIEF_CHAT) { text, send ->
                     delivered.complete(text to send)
                 }
 
                 val active = store.state.value.dictation
                 assertEquals(DictationPhase.LISTENING, active.phase)
-                assertEquals("host-mac-1", active.core)
-                assertEquals("agent-chief", active.agentId)
+                assertEquals("host-mac-1", active.target?.core)
+                assertEquals("agent-chief", active.target?.agentId)
                 assertEquals("vd-518", active.sessionId)
                 assertEquals(1, capture.startedCount)
 
@@ -148,7 +150,7 @@ class VoiceStoreDictationTest {
                         capture = FakeCaptureHandle(),
                     )
 
-                store.startDictation(core = "host-mac-1", agentId = "agent-chief") { _, _ -> }
+                store.startDictation(CHIEF_CHAT) { _, _ -> }
                 store.cancelDictation()
 
                 val stopCall = calls.firstOrNull { it.first == "voiceDictationStop" }
@@ -191,14 +193,14 @@ class VoiceStoreDictationTest {
                         capture = FakeCaptureHandle(),
                     )
 
-                store.startDictation(core = "host-mac-1", agentId = "agent-chief") { _, _ -> }
+                store.startDictation(CHIEF_CHAT) { _, _ -> }
                 access = DeviceAccess.WATCH
                 store.stopDictation(sendImmediately = false)
                 assertEquals(WATCH_ONLY_DICTATION_NOTICE, store.state.value.notice?.message)
 
                 access = DeviceAccess.FULL
                 failStop = true
-                store.startDictation(core = "host-mac-1", agentId = "agent-chief") { _, _ -> }
+                store.startDictation(CHIEF_CHAT) { _, _ -> }
                 store.stopDictation(sendImmediately = false)
                 assertEquals("dictation stop timed out after 120s", store.state.value.notice?.message)
             } finally {
@@ -242,7 +244,7 @@ class VoiceStoreDictationTest {
                     )
 
                 var delivered = false
-                store.startDictation(core = "host-mac-1", agentId = "agent-chief") { _, _ -> delivered = true }
+                store.startDictation(CHIEF_CHAT) { _, _ -> delivered = true }
                 withTimeout(2_000) {
                     while (store.state.value.dictation.sessionId == null) {
                         kotlinx.coroutines.delay(5)
@@ -298,7 +300,7 @@ class VoiceStoreDictationTest {
                         capture = FakeCaptureHandle(),
                     )
 
-                store.startDictation(core = "host-mac-1", agentId = "agent-chief") { _, _ -> }
+                store.startDictation(CHIEF_CHAT) { _, _ -> }
                 assertTrue(startEntered.await(2, TimeUnit.SECONDS))
                 store.stopDictation(sendImmediately = false)
                 withTimeout(2_000) {

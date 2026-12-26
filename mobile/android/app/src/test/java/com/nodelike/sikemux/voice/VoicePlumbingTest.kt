@@ -34,7 +34,8 @@ class VoicePlumbingTest {
         assertNull(chunkObj["pcm16Base64"])
         assertNull(chunkObj["seq"])
 
-        val startJson = VoiceWire.encodeDictationStart("agent-1", polish = true, sampleRateHz = 16_000)
+        val chat = DictationTarget.chat("host", "agent-1")
+        val startJson = VoiceWire.encodeDictationStart(chat, polish = true, sampleRateHz = 16_000)
         val startObj = WireJson.parseToJsonElement(startJson).jsonObject
         assertEquals("agent-1", startObj["agentId"]?.jsonPrimitive?.content)
         assertEquals(true, startObj["polish"]?.jsonPrimitive?.boolean)

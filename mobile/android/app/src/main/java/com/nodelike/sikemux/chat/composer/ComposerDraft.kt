@@ -78,7 +78,7 @@ class ComposerDraft(
                     attachments = attachments.map { it.copy(upload = null, problem = null) },
                     chips = chips,
                     tokens = Mentions.kept(text, tokens),
-                    tracked = liveTracked(),
+                    tracked = liveTracked,
                     rev = rev,
                 )
             }
@@ -189,6 +189,11 @@ class ComposerDraft(
         text = next
         tokens = (moved + placed).sortedBy { it.start }
         bumpExternal(before.length + inserted.length)
+    }
+
+    fun addChips(added: List<ChatContext>) {
+        chips = (chips + added).distinctBy { it.uri }
+        edited()
     }
 
     fun removeChip(uri: String) {
@@ -311,7 +316,7 @@ class ComposerDraft(
         val counted = edits
         val seenRev = held()?.rev
         val paths = Uploads.paths(attachments)
-        val liveTracked = liveTracked()
+        val liveTracked = liveTracked
         val extra =
             DraftExtra(
                 tokens = if (tokens.isEmpty()) null else Mentions.kept(text, hostTokens()),
@@ -341,7 +346,7 @@ class ComposerDraft(
             attachments.firstOrNull { it.id == id }?.path?.let { token.copy(id = Mentions.IMAGE + it) }
         }
 
-    private fun liveTracked(): Map<String, ChatContext> = tracked.filterKeys { key -> tokens.any { it.id == key } }
+    private val liveTracked: Map<String, ChatContext> get() = tracked.filterKeys { key -> tokens.any { it.id == key } }
 
     fun takeIn() {
         if (edits != 0) return

@@ -4,46 +4,28 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.input.InputTransformation
-import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import com.nodelike.sikemux.chat.composer.AgentLooks
-import com.nodelike.sikemux.chat.composer.ComposerAttachments
 import com.nodelike.sikemux.chat.composer.ConfigSheet
-import com.nodelike.sikemux.chat.composer.ModelChip
 import com.nodelike.sikemux.chat.composer.NewChatKept
 import com.nodelike.sikemux.chat.composer.NewChatParts
 import com.nodelike.sikemux.chat.composer.NewChatScreen
-import com.nodelike.sikemux.chat.composer.NewChatState
-import com.nodelike.sikemux.chat.composer.YoloToggle
 import com.nodelike.sikemux.chat.composer.rememberNewChatState
-import com.nodelike.sikemux.chat.composer.syncFromField
-import com.nodelike.sikemux.chat.composer.syncSelection
 import com.nodelike.sikemux.chat.transcript.AccountMoveRow
 import com.nodelike.sikemux.chat.transcript.ActivityStatusLine
 import com.nodelike.sikemux.chat.transcript.AgentMarkIcon
@@ -195,7 +177,7 @@ private fun NewChatHostContent(
         }
     }
 
-    val parts = rememberNewChatParts(core, snapshot, hostMeta.name, container)
+    val parts = rememberNewChatParts(core, snapshot, hostMeta.name)
 
     HostScopedTheme(container, core) {
         Box {
@@ -207,6 +189,7 @@ private fun NewChatHostContent(
                 hostConnecting = hostMeta.connecting,
                 state = state,
                 parts = parts,
+                hostFiles = container.hostFiles,
                 onSessionCreated = { hostId, sessionId, first ->
                     lastHostStore.set(hostId)
                     if (first.taken.isNotEmpty()) scope.launch { container.stashStore.take(first.taken) }
@@ -270,42 +253,10 @@ private fun rememberNewChatParts(
     core: String,
     snapshot: HostSnapshot,
     hostName: String,
-    container: AppContainer,
 ): NewChatParts =
     remember(core, snapshot.catalog, snapshot.view, hostName) {
         NewChatParts(
             mark = { provider, size -> AgentMarkIcon(provider = provider, chief = false, sizeDp = size.value) },
-            input = { chatState, placeholder, enabled ->
-                NewChatInputField(
-                    state = chatState,
-                    placeholder = placeholder,
-                    enabled = enabled,
-                    onFocusChanged = { chatState.focused = it },
-                )
-            },
-            attachments = { chatState ->
-                ComposerAttachments(
-                    attachments = chatState.attachments,
-                    onRemove = chatState::removeAttachment,
-                    onRetry = {},
-                    chips = chatState.chips,
-                    onRemoveChip = chatState::removeChip,
-                    core = core,
-                    hostFiles = container.hostFiles,
-                )
-            },
-            yolo = { mode, _, locked, onChange ->
-                YoloToggle(mode = mode, canSwitch = true, locked = locked, onToggle = onChange)
-            },
-            modelChip = { provider, model, effort, _, onClick ->
-                ModelChip(
-                    provider = provider,
-                    agentLabel = AgentLooks.label(snapshot.catalog, provider),
-                    model = model,
-                    effort = effort,
-                    onClick = onClick,
-                )
-            },
             modelSheet = { chatState, launcher, onDismiss ->
                 ConfigSheet(
                     provider = launcher.provider,
@@ -335,53 +286,3 @@ private fun rememberNewChatParts(
             smartPick = { move, _ -> AccountMoveRow(move) },
         )
     }
-
-@Composable
-private fun NewChatInputField(
-    state: NewChatState,
-    placeholder: String,
-    enabled: Boolean,
-    onFocusChanged: (Boolean) -> Unit,
-) {
-    val palette = SikemuxTheme.palette
-    val style = SikemuxTheme.typography.ui(14.5f).copy(lineHeight = 20.sp, color = palette.ink)
-    val field = remember(state) { TextFieldState(state.draft.text, state.draft.selection) }
-    val input = remember(state) { InputTransformation { state.syncFromField(asCharSequence().toString(), selection) } }
-    val empty by remember(field) { derivedStateOf { field.text.isEmpty() } }
-    DisposableEffect(state, field) {
-        val sync: (TextFieldValue) -> Unit = { next ->
-            if (field.text.toString() != next.text) {
-                field.edit {
-                    replace(0, length, next.text)
-                    selection = TextRange(next.selection.end.coerceIn(0, length))
-                }
-            }
-        }
-        sync(state.draft)
-        state.onExternalEdit = sync
-        onDispose { if (state.onExternalEdit === sync) state.onExternalEdit = null }
-    }
-    LaunchedEffect(state, field) {
-        snapshotFlow { field.selection }.collect { state.syncSelection(it) }
-    }
-    BasicTextField(
-        state = field,
-        enabled = enabled,
-        inputTransformation = input,
-        textStyle = style,
-        cursorBrush = SolidColor(palette.accent),
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .heightIn(max = 160.dp)
-                .onFocusChanged { onFocusChanged(it.isFocused) },
-        decorator = { inner ->
-            Box(Modifier.padding(horizontal = 8.dp, vertical = 12.dp)) {
-                if (empty) {
-                    Text(placeholder, style = style.copy(color = palette.inkFaint), maxLines = 1)
-                }
-                inner()
-            }
-        },
-    )
-}

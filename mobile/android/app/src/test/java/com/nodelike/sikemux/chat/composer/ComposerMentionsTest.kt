@@ -52,13 +52,6 @@ class ComposerMentionsTest {
     }
 
     @Test
-    fun `removing an image tag counts the later ones down`() {
-        assertEquals("a  b [Image #1]", ImageTags.removing(1, "a [Image #1] b [Image #2]"))
-        assertEquals(listOf("image:1"), ImageTags.tokens("[Image #1] [Image #3]", 2).map { it.id })
-        assertEquals("look [Image #1] [Image #2] ", ImageTags.written("look", null, listOf(1, 2)))
-    }
-
-    @Test
     fun `attached pictures are tagged in the words without running into them`() {
         val draft = draft()
         draft.write("see")

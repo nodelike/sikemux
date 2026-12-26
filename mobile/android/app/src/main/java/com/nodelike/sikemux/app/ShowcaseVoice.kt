@@ -2,6 +2,7 @@ package com.nodelike.sikemux.app
 
 import com.nodelike.sikemux.voice.DictationPhase
 import com.nodelike.sikemux.voice.DictationSession
+import com.nodelike.sikemux.voice.DictationTarget
 import com.nodelike.sikemux.voice.VoiceCallPhase
 import com.nodelike.sikemux.voice.VoiceCallSession
 import com.nodelike.sikemux.voice.VoiceCaptionLine
@@ -14,30 +15,30 @@ internal object ShowcaseVoice {
         listOf(.02f, .74f, .11f, .84f, .55f, .67f, .27f, .02f, .02f, .52f, .64f, .65f, .57f, .35f, .61f, .39f)
     private val SPEECH = List(64) { SENTENCE[(it * 55 / 200) % SENTENCE.size] }
 
+    // The scene's voice, spoken into the composer of the screen it opens on.
     fun scene(
         name: String?,
-        core: String,
-        agentId: String,
-    ): VoiceUiState? =
-        when (name) {
-            "dictation" -> VoiceUiState(dictation = dictation(core, agentId))
-            "voice_call" -> VoiceUiState(call = call(core, agentId))
+        target: DictationTarget,
+    ): VoiceUiState? {
+        val call = target.agentId?.let { call(target.core, it) }
+        return when (name) {
+            "dictation", "new_chat_dictation", "artifact_dictation", "ask_dictation" ->
+                VoiceUiState(dictation = dictation(target))
+            "voice_call" -> call?.let { VoiceUiState(call = it) }
             "voice_call_minimized" ->
-                VoiceUiState(call = call(core, agentId).copy(phase = VoiceCallPhase.LISTENING, minimized = true))
+                call?.let { VoiceUiState(call = it.copy(phase = VoiceCallPhase.LISTENING, minimized = true)) }
             else -> null
         }
+    }
 
-    private fun dictation(
-        core: String,
-        agentId: String,
-    ) = DictationSession(
-        phase = DictationPhase.LISTENING,
-        core = core,
-        agentId = agentId,
-        elapsedSec = 12,
-        levels = SPEECH,
-        transcript = "Check PR #389 and ping @Suzi when the mobile checks turn green",
-    )
+    private fun dictation(target: DictationTarget) =
+        DictationSession(
+            phase = DictationPhase.LISTENING,
+            target = target,
+            elapsedSec = 12,
+            levels = SPEECH,
+            transcript = "Check PR #389 and ping @Suzi when the mobile checks turn green",
+        )
 
     private fun call(
         core: String,

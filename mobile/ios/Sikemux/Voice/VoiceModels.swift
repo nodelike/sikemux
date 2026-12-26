@@ -125,7 +125,35 @@ struct VoiceConfigState: Equatable, Sendable {
     }
 }
 
-/// Inline dictation session state shown inside the chat composer.
+/// The composer that spoken words belong to, and what the host is told so it knows the names they may hold.
+struct DictationTarget: Equatable, Sendable {
+    let core: String
+    let composer: String
+    var agentId: String?
+    var project: String?
+
+    func sameComposer(as other: DictationTarget?) -> Bool {
+        core == other?.core && composer == other?.composer
+    }
+
+    static func chat(core: String, agentId: String) -> DictationTarget {
+        DictationTarget(core: core, composer: "chat:\(agentId)", agentId: agentId)
+    }
+
+    static func newChat(core: String, project: String?) -> DictationTarget {
+        DictationTarget(core: core, composer: "new", project: project)
+    }
+
+    static func artifact(core: String, id: String, agentId: String?) -> DictationTarget {
+        DictationTarget(core: core, composer: "artifact:\(id)", agentId: agentId)
+    }
+
+    static func ask(core: String, callId: String, agentId: String) -> DictationTarget {
+        DictationTarget(core: core, composer: "ask:\(callId)", agentId: agentId.isEmpty ? nil : agentId)
+    }
+}
+
+/// Inline dictation session state shown inside the composer it was started in.
 struct VoiceDictationState: Equatable, Sendable {
     enum Phase: Equatable, Sendable {
         case idle
@@ -135,8 +163,7 @@ struct VoiceDictationState: Equatable, Sendable {
     }
 
     var phase: Phase = .idle
-    var core: String?
-    var agentId: String?
+    var target: DictationTarget?
     var sessionId: String?
     var startedAt: Date?
     var partialText: String = ""
