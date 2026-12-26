@@ -20,21 +20,83 @@ use crate::theme::{
     TEXT_3XS_H, TEXT_XS, TEXT_XS_H,
 };
 
-/// A clean one-line peek of a thinking block for the live status bar and collapsed Compact folds.
-pub(super) fn thought_preview(text: &str) -> Option<SharedString> {
-    let plain = sikemux_markdown::words(text);
-    let line = sikemux_base::text::one_line(&plain);
-    if line.is_empty() {
-        return None;
+/// What a thought says latest: its newest finished sentence or line, and the one still being
+/// written. A few letters alone ("Hmm.", "1.") join what follows them.
+#[derive(Default)]
+struct LatestThought {
+    done: Option<String>,
+    writing: Option<String>,
+}
+
+impl LatestThought {
+    /// Reads the end of `text`, whose last line is finished once the thought has `ended`.
+    fn read(text: &str, ended: bool) -> Self {
+        const TAIL_CHARS: usize = 1200;
+        const LEAST_LETTERS: usize = 12;
+        let tail = (text.char_indices().rev())
+            .nth(TAIL_CHARS - 1)
+            .and_then(|(at, _)| text.get(at..))
+            .unwrap_or(text);
+        let plain = (tail.replace("**", "").replace("__", "").replace('`', ""))
+            .replace('。', "。 ")
+            .replace('！', "！ ")
+            .replace('？', "？ ");
+        let (mut done, mut sentence) = (None, String::new());
+        let mut finish = |sentence: &mut String| {
+            let letters = sentence.chars().filter(|char| char.is_alphanumeric());
+            if letters.count() >= LEAST_LETTERS {
+                done = Some(std::mem::take(sentence));
+            }
+        };
+        let mut lines = plain.lines().peekable();
+        while let Some(line) = lines.next() {
+            let line = line.trim_start_matches(['#', '-', '*', '>', ' ', '\t']);
+            for word in line.split_whitespace() {
+                let closed = sentence.trim_end_matches(['"', '\'', '”', '’', ')', ']']);
+                if closed.ends_with(['.', '!', '?', '。', '！', '？'])
+                    && !word.starts_with(char::is_lowercase)
+                {
+                    finish(&mut sentence);
+                }
+                if !sentence.is_empty() {
+                    sentence.push(' ');
+                }
+                sentence.push_str(word);
+            }
+            if lines.peek().is_some() || ended || plain.ends_with('\n') {
+                finish(&mut sentence);
+            }
+        }
+        LatestThought {
+            done,
+            writing: (!sentence.is_empty()).then_some(sentence),
+        }
     }
+}
+
+/// One line of the latest of `thoughts`, which come newest first, each with whether it has
+/// ended: the newest finished sentence, or the one being written before any is finished.
+pub(super) fn thought_preview<'a>(
+    thoughts: impl Iterator<Item = (&'a str, bool)>,
+) -> Option<SharedString> {
+    let mut writing = None;
+    for (text, ended) in thoughts {
+        let latest = LatestThought::read(text, ended);
+        if let Some(done) = latest.done {
+            return Some(clipped(done));
+        }
+        writing = writing.or(latest.writing);
+    }
+    writing.map(clipped)
+}
+
+fn clipped(line: String) -> SharedString {
     const MAX_CHARS: usize = 88;
-    let clipped = if line.chars().count() > MAX_CHARS {
-        let head: String = line.chars().take(MAX_CHARS - 1).collect();
-        format!("{}…", head.trim_end())
-    } else {
-        line
-    };
-    Some(SharedString::from(clipped))
+    if line.chars().count() <= MAX_CHARS {
+        return line.into();
+    }
+    let head: String = line.chars().take(MAX_CHARS - 1).collect();
+    format!("{}…", head.trim_end()).into()
 }
 
 /// Where the work of the turn still running starts: the agent's rows at the end of the chat
@@ -2866,5 +2928,61 @@ pub(super) fn part(
         } => content::content(&row.message.id, part_id, id, content, looks, cx),
         ChatPart::Rotation { rotation, .. } => super::rotation::line(rotation, looks, cx),
         ChatPart::ContextHandoff { handoff, .. } => super::handoff::line(handoff, looks, cx),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thought_preview;
+
+    /// Every line the preview steps through as `text` streams in a letter at a time.
+    fn steps(earlier: Option<&str>, text: &str) -> Vec<String> {
+        let mut steps: Vec<String> = Vec::new();
+        for (at, char) in text.char_indices() {
+            let so_far = &text[..at + char.len_utf8()];
+            let thoughts = [(so_far, false)].into_iter();
+            let Some(line) = thought_preview(thoughts.chain(earlier.map(|text| (text, true))))
+            else {
+                continue;
+            };
+            if (steps.last()).is_some_and(|last| super::working::same_thought(last, &line)) {
+                steps.pop();
+            }
+            steps.push(line.to_string());
+        }
+        steps
+    }
+
+    #[test]
+    fn the_preview_moves_on_with_each_finished_sentence() {
+        let text = "Hmm. The button is cut off. **Finding the width**\n\n\
+                    1. Look in `src/auth`, e.g. the form. Then fix it";
+        assert_eq!(
+            steps(None, text),
+            [
+                "Hmm. The button is cut off.",
+                "Finding the width",
+                "1. Look in src/auth, e.g. the form.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_thought_takes_over_once_it_has_a_whole_sentence() {
+        assert_eq!(
+            steps(
+                Some("An earlier thought ended here"),
+                "The next one is written. Now"
+            ),
+            ["An earlier thought ended here", "The next one is written."]
+        );
+    }
+
+    #[test]
+    fn a_long_sentence_is_cut_at_its_end() {
+        let long = format!("The opening line. {}", "Wide words ".repeat(20));
+        let line = thought_preview([(long.as_str(), true)].into_iter()).expect("a line");
+        assert!(line.starts_with("Wide words") && line.ends_with('…'));
+        assert!(line.chars().count() <= 88);
     }
 }
