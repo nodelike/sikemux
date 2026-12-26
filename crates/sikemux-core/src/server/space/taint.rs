@@ -23,18 +23,15 @@ pub(crate) fn canonical_org_key(raw: &str) -> String {
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ExternalTaintScope {
     SameOrg,
-    Federated,
 }
 
-/// Mechanical Internal-only sandbox state attached to any agent receiving an external peer
-/// agent-to-agent message. Cleared only on explicit local human input or answer.
+/// Mechanical Internal-only sandbox state attached to any agent receiving an external same-org
+/// peer agent-to-agent message. Cleared only on explicit local human input or answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExternalChatTaint {
     pub(crate) scope: ExternalTaintScope,
     pub(crate) org_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) federation_id: Option<String>,
     pub(crate) project_scope: String,
     pub(crate) bound_folder: String,
     pub(crate) thread_id: String,

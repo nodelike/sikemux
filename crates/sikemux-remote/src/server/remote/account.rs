@@ -300,10 +300,6 @@ impl live::Account for HostAccount {
                 let registry = crate::server::account::shares::read_all(&reconciling).await;
                 (reconciling.remote_above().shares_heard)(&reconciling, registry);
                 (reconciling.remote_above().catalog_changed)(&reconciling);
-                let _ =
-                    crate::server::account::federations::refresh_on(&reconciling, &server).await;
-                let federations = crate::server::account::federations::read_all(&reconciling).await;
-                (reconciling.remote_above().federations_heard)(&reconciling, federations);
                 (reconciling.remote_above().dead_drop_ready)(
                     &reconciling,
                     server.server_id.clone(),
@@ -419,7 +415,6 @@ pub fn apply_events_on(core: &Core, server: &Arc<ServerContext>, events: &[Accou
     let mut orgs_changed = false;
     let mut shares_changed = false;
     let mut catalog_changed = false;
-    let mut federations_changed = false;
     let mut dead_drop_ready = false;
     let mut completed_fold: Option<String> = None;
     for event in events {
@@ -433,7 +428,6 @@ pub fn apply_events_on(core: &Core, server: &Arc<ServerContext>, events: &[Accou
             }
             AccountEventType::SharesChanged => shares_changed = true,
             AccountEventType::CatalogChanged => catalog_changed = true,
-            AccountEventType::FederationChanged => federations_changed = true,
             AccountEventType::DeadDropReady => dead_drop_ready = true,
             AccountEventType::DeviceRevoked => match event.key.as_deref() {
                 Some(key) if Some(key) == own.as_deref() => released = Some(event.reason),
@@ -498,14 +492,6 @@ pub fn apply_events_on(core: &Core, server: &Arc<ServerContext>, events: &[Accou
         });
     } else if let (true, Some(core)) = (catalog_changed, core.arc()) {
         (core.remote_above().catalog_changed)(&core);
-    }
-    if let (true, Some(core)) = (orgs_changed || federations_changed, core.arc()) {
-        let target = server.clone();
-        tokio::spawn(async move {
-            let _ = crate::server::account::federations::refresh_on(&core, &target).await;
-            let federations = crate::server::account::federations::read_all(&core).await;
-            (core.remote_above().federations_heard)(&core, federations);
-        });
     }
     if let (true, Some(core)) = (dead_drop_ready, core.arc()) {
         (core.remote_above().dead_drop_ready)(&core, server.server_id.clone());

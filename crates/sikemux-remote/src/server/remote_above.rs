@@ -17,7 +17,6 @@ use sikemux_view::workspace::LookReply;
 
 use sikemux_view::calls::PersonCall;
 
-use super::account::federations::FederationList;
 use super::{Core, CoreResult};
 use crate::accounts::protocol::{AccountEvent, DeviceList, ShareRegistry};
 
@@ -92,8 +91,6 @@ pub struct RemoteAbove {
     pub shares_heard: fn(&Arc<Core>, Option<ShareRegistry>),
     /// An org project catalog changed (or orgs refreshed); sync catalog state in-memory.
     pub catalog_changed: fn(&Arc<Core>),
-    /// The account's active/paused/revoked cross-org federations were read again.
-    pub federations_heard: fn(&Arc<Core>, Option<FederationList>),
     /// An E2EE dead-drop message is waiting on `server_id` for this host to pull and unseal.
     pub dead_drop_ready: fn(&Arc<Core>, crate::accounts::ServerId),
     /// An org teammate's live host presence changed on `/v1/live`.

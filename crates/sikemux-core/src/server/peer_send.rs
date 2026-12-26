@@ -32,7 +32,7 @@ use sikemux_view::teammates::Teammate;
 use crate::accounts::protocol::{PeerTicket, PeerTicketRequest};
 use crate::accounts::ServerId;
 use crate::server::access::Peer as AccessPeer;
-use crate::server::account::federations::{
+use crate::server::account::a2a::{
     self, DeadDropPostOutcome, DeadDropPostRequest, PeerTicketV2Request,
 };
 use crate::server::account::shares as registry;
@@ -404,9 +404,7 @@ pub(crate) enum V2SendOutcome {
 
 #[derive(Clone, Debug)]
 pub(crate) struct A2ATarget {
-    pub(crate) from_org: String,
-    pub(crate) to_org: String,
-    pub(crate) federation_id: Option<String>,
+    pub(crate) org: String,
     pub(crate) local_project_id: Option<String>,
     pub(crate) member: String,
     pub(crate) hosts: Vec<String>,
@@ -525,35 +523,25 @@ pub(crate) async fn send_a2a_message(
 ) -> Result<A2ASendResult, String> {
     message.body = crate::server::peer_a2a::scrub_outbound_a2a_body(&message.body, project_root)?;
 
-    let (server, raw_from_org) = match (
+    let (server, raw_org) = match (
         target
             .server_id
             .as_ref()
             .and_then(|id| core.servers().get(id)),
-        core.servers().for_org_str(&target.from_org),
+        core.servers().for_org_str(&target.org),
     ) {
         (Some(server), Some((_, raw))) => (server, raw),
-        (Some(server), None) => (server, target.from_org.clone()),
+        (Some(server), None) => (server, target.org.clone()),
         (None, Some((server, raw))) => (server, raw),
         (None, None) => {
             return Err("no connected server owns the local organization for this A2A send".into());
         }
     };
-    let raw_to_org = if target.to_org == target.from_org {
-        raw_from_org.clone()
-    } else {
-        core.servers()
-            .for_org_str(&target.to_org)
-            .map(|(_, raw)| raw)
-            .unwrap_or_else(|| target.to_org.clone())
-    };
 
     let mut hosts = target.hosts.clone();
-    if target.federation_id.is_none() {
-        for host in peer::hosts_for_member(core, &target.to_org, &target.member) {
-            if !hosts.contains(&host) {
-                hosts.push(host);
-            }
+    for host in peer::hosts_for_member(core, &target.org, &target.member) {
+        if !hosts.contains(&host) {
+            hosts.push(host);
         }
     }
     if hosts.is_empty() {
@@ -567,16 +555,15 @@ pub(crate) async fn send_a2a_message(
 
     for host in &hosts {
         let ticket_req = PeerTicketV2Request {
-            from_org: raw_from_org.clone(),
-            to_org: Some(raw_to_org.clone()),
+            from_org: raw_org.clone(),
+            to_org: Some(raw_org.clone()),
             to: host.clone(),
-            federation_id: target.federation_id.clone(),
             project_scope: Some(message.project.scope_key().to_owned()),
             project_id: target.local_project_id.clone(),
             caps: vec![CAP_A2A.to_owned()],
             ttl_secs: Some(300),
         };
-        let ticket = match federations::ticket_v2_on(core, &server, &ticket_req).await {
+        let ticket = match a2a::ticket_v2_on(core, &server, &ticket_req).await {
             Ok(ticket) => ticket,
             Err(err) => {
                 last_ticket_err = Some(err.to_string());
@@ -649,13 +636,12 @@ pub(crate) async fn send_a2a_message(
         let post_req = DeadDropPostRequest {
             envelope,
             ticket: Some(fallback_ticket),
-            from_org: Some(raw_from_org),
-            to_org: Some(raw_to_org),
-            federation_id: target.federation_id.clone(),
+            from_org: Some(raw_org.clone()),
+            to_org: Some(raw_org),
             project_scope: Some(message.project.scope_key().to_owned()),
             project_id: target.local_project_id.clone(),
         };
-        match federations::post_dead_drop_on(&server, &post_req).await {
+        match a2a::post_dead_drop_on(&server, &post_req).await {
             Ok(DeadDropPostOutcome::Queued(_)) => {
                 return Ok(A2ASendResult {
                     delivery: A2ADeliveryMethod::DeadDrop,
@@ -678,7 +664,7 @@ pub(crate) async fn send_a2a_message(
     if enqueue_on_offline {
         core.peer().outbox.enqueue(OutboxEntry {
             id: message.message_id.clone(),
-            org: target.from_org.clone(),
+            org: target.org.clone(),
             member: target.member.clone(),
             hosts,
             created_at: epoch_ms(),
@@ -851,44 +837,12 @@ pub(crate) async fn flush_outbox(core: &Arc<Core>, org: Option<&str>, member: Op
                 PeerSay::WorkStatus { id: seq, status }
             }
             QueuedKind::AgentMessage { message } => {
-                let target = if let Some(fed_id) = message.federation_id.as_deref() {
-                    let Some(fed) = core.peer().a2a.federation(fed_id) else {
-                        continue;
-                    };
-                    if !fed.is_active() || !fed.allows_cap(CAP_A2A) {
-                        core.peer().outbox.remove_by_id(&entry.id);
-                        continue;
-                    }
-                    let mut hosts: Vec<String> = fed
-                        .peer_hosts
-                        .iter()
-                        .filter(|h| h.member_id == entry.member)
-                        .map(|h| h.host_key.clone())
-                        .collect();
-                    for h in &entry.hosts {
-                        if !hosts.contains(h) {
-                            hosts.push(h.clone());
-                        }
-                    }
-                    A2ATarget {
-                        from_org: fed.local_org_id,
-                        to_org: fed.peer_org_id,
-                        federation_id: Some(fed.federation_id),
-                        local_project_id: fed.local_project_id,
-                        member: entry.member.clone(),
-                        hosts,
-                        server_id: fed.server_id,
-                    }
-                } else {
-                    A2ATarget {
-                        from_org: entry.org.clone(),
-                        to_org: entry.org.clone(),
-                        federation_id: None,
-                        local_project_id: None,
-                        member: entry.member.clone(),
-                        hosts: entry.hosts.clone(),
-                        server_id: None,
-                    }
+                let target = A2ATarget {
+                    org: entry.org.clone(),
+                    local_project_id: None,
+                    member: entry.member.clone(),
+                    hosts: entry.hosts.clone(),
+                    server_id: None,
                 };
                 match send_a2a_message(core, &target, (**message).clone(), None, false).await {
                     Ok(res) if res.delivery != A2ADeliveryMethod::PendingTrust => {
