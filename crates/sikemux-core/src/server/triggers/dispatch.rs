@@ -670,24 +670,34 @@ pub(crate) fn record(core: &Core, identity: &str) -> Option<Value> {
                     || (!trigger.is_project_scoped()
                         && chief.is_some_and(|id| trigger.agent_id == id)))
         })
-        .map(|trigger| ReplicatedTrigger {
-            for_board: trigger.board.is_some(),
-            work_id: trigger.work_id,
-            binding: Some(trigger.binding()),
-            title: trigger.title.clone(),
-            prompt: trigger.prompt.clone(),
-            when: trigger.when.clone(),
-            next_at: trigger.next_at,
-            hook_id: trigger.hook_id.clone(),
-            ci: trigger.ci.clone(),
-            rundeck: trigger.rundeck.clone(),
-            check: trigger.check.clone(),
-            watch: trigger.watch.clone(),
-            mail: trigger.mail.clone(),
-            webhook_filter: trigger.webhook_filter.clone(),
-            stopped: trigger.stopped,
-            set: trigger.set.clone(),
-            from_github: trigger.from_github,
+        .map(|trigger| {
+            let ci = trigger.ci.clone().map(|mut watch| {
+                watch.dir = super::repo_path::encode_for_core(core, &watch.dir);
+                watch
+            });
+            let check = trigger.check.clone().map(|mut check| {
+                check.dir = super::repo_path::encode_for_core(core, &check.dir);
+                check
+            });
+            ReplicatedTrigger {
+                for_board: trigger.board.is_some(),
+                work_id: trigger.work_id,
+                binding: Some(trigger.binding()),
+                title: trigger.title.clone(),
+                prompt: trigger.prompt.clone(),
+                when: trigger.when.clone(),
+                next_at: trigger.next_at,
+                hook_id: trigger.hook_id.clone(),
+                ci,
+                rundeck: trigger.rundeck.clone(),
+                check,
+                watch: trigger.watch.clone(),
+                mail: trigger.mail.clone(),
+                webhook_filter: trigger.webhook_filter.clone(),
+                stopped: trigger.stopped,
+                set: trigger.set.clone(),
+                from_github: trigger.from_github,
+            }
         })
         .collect();
     serde_json::to_value(list).ok()

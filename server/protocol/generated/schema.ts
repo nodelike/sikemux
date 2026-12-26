@@ -4557,6 +4557,119 @@ export const schema = {
       type: "string",
       pattern: "^sikemux\\.[a-z0-9-]{1,48}$",
     },
+    PollerKey: {
+      description:
+        "Unique key identifying one poller (mail account, CI run/commit, or Rundeck execution) within a scope.",
+      type: "string",
+      pattern: "^[A-Za-z0-9_.:/@-]{1,256}$",
+    },
+    PollerLease: {
+      description:
+        "Cloud-backed single-poller lease with monotonic epoch fencing.",
+      type: "object",
+      properties: {
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        pollerKey: { $ref: "#/$defs/PollerKey" },
+        holderHostKey: { type: ["string", "null"], pattern: "^[0-9a-f]{64}$" },
+        leaseUntil: { type: "string", format: "date-time" },
+        fencingEpoch: { type: "integer", minimum: 1 },
+        requiredCapabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 32,
+        },
+        updatedAt: { type: "string", format: "date-time" },
+      },
+      required: [
+        "scopeId",
+        "pollerKey",
+        "holderHostKey",
+        "leaseUntil",
+        "fencingEpoch",
+        "requiredCapabilities",
+        "updatedAt",
+      ],
+      additionalProperties: false,
+    },
+    PollerLeaseAcquire: {
+      description:
+        "Request by an authenticated host to acquire or take over a single-poller lease.",
+      type: "object",
+      properties: {
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        pollerKey: { $ref: "#/$defs/PollerKey" },
+        ttlMs: { type: "integer", minimum: 5000, maximum: 300000 },
+        requiredCapabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 32,
+        },
+        hostCapabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 32,
+        },
+      },
+      required: ["scopeId", "pollerKey"],
+      additionalProperties: false,
+    },
+    PollerLeaseAcquireResult: {
+      description:
+        "Outcome of a poller lease acquire attempt, always returning the authoritative lease state.",
+      type: "object",
+      properties: {
+        acquired: { type: "boolean" },
+        lease: { $ref: "#/$defs/PollerLease" },
+      },
+      required: ["acquired", "lease"],
+      additionalProperties: false,
+    },
+    PollerLeaseRelease: {
+      description:
+        "Request to voluntarily release a held poller lease while preserving monotonic fencingEpoch.",
+      type: "object",
+      properties: {
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        pollerKey: { $ref: "#/$defs/PollerKey" },
+        fencingEpoch: { type: "integer", minimum: 1 },
+      },
+      required: ["scopeId", "pollerKey", "fencingEpoch"],
+      additionalProperties: false,
+    },
+    PollerLeaseReleaseResult: {
+      description: "Outcome of a poller lease release.",
+      type: "object",
+      properties: {
+        released: { type: "boolean" },
+        fencingEpoch: { type: "integer", minimum: 1 },
+      },
+      required: ["released"],
+      additionalProperties: false,
+    },
+    PollerLeaseRenew: {
+      description:
+        "Request to renew an active poller lease, fenced by expected fencingEpoch.",
+      type: "object",
+      properties: {
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        pollerKey: { $ref: "#/$defs/PollerKey" },
+        fencingEpoch: { type: "integer", minimum: 1 },
+        ttlMs: { type: "integer", minimum: 5000, maximum: 300000 },
+      },
+      required: ["scopeId", "pollerKey", "fencingEpoch"],
+      additionalProperties: false,
+    },
+    PollerLeaseRenewResult: {
+      description:
+        "Outcome of a poller lease renewal. When fenced out, lease carries the newer authoritative state if present.",
+      type: "object",
+      properties: {
+        renewed: { type: "boolean" },
+        lease: { $ref: "#/$defs/PollerLease" },
+      },
+      required: ["renewed"],
+      additionalProperties: false,
+    },
     ProjectKey: {
       description:
         "A project as the server knows it: the SHA-256, in lowercase hex, of its repository's normalised address. The server never learns the address; a teammate's host matches the hash against its own projects.",

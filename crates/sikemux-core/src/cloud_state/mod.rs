@@ -19,7 +19,7 @@ pub use archive::{
 };
 pub use brain::{
     capture_brain, hydrate_brain, is_forbidden_cloud_path, BrainSnapshot, HydrationReport,
-    BRAIN_SCHEMA_VERSION, SEARCH_INDEX_FILE,
+    TriggerSyncState, BRAIN_SCHEMA_VERSION, SEARCH_INDEX_FILE,
 };
 pub use collect::{collect, prompt_records};
 pub use index::{Hit, SearchIndex};

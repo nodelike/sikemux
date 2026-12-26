@@ -6,9 +6,11 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 
 use super::{fire, take_for_firing, Firing, Trigger};
+use crate::server::hosts::lease::LEASE_TTL_MS;
 use crate::server::{plugged, Core};
 
 const RUNDECK: &str = "sikemux.rundeck";
@@ -101,12 +103,37 @@ async fn ended(core: &Core, execution_id: u64) -> Result<Option<String>, String>
 
 /// Reads the run trigger `id` waits on, and fires it once the run ended.
 pub(super) async fn look(core: Arc<Core>, id: u64) {
-    let run = {
+    let (run, scope_id) = {
         let state = core.triggers().state.locked();
         let trigger = state.triggers.iter().find(|trigger| trigger.id == id);
-        trigger.and_then(|trigger| trigger.rundeck.clone())
+        (
+            trigger.and_then(|trigger| trigger.rundeck.clone()),
+            super::cloud::poller_scope_id(&core, trigger),
+        )
     };
     let Some(run) = run else { return };
+    let poller_key = run.poller_key();
+    let req_caps = vec!["rundeck".to_owned()];
+    let host_caps = super::cloud::poller_host_capabilities(&core, &["rundeck"]);
+    let claim = match core
+        .leases()
+        .acquire_poller(
+            &core,
+            &scope_id,
+            &poller_key,
+            &req_caps,
+            &host_caps,
+            LEASE_TTL_MS,
+        )
+        .await
+    {
+        Ok(Some(claim)) => claim,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("sikemux core: Rundeck trigger {id} could not acquire poller lease: {error}");
+            return;
+        }
+    };
     let said = match ended(&core, run.execution_id).await {
         Ok(Some(said)) => said,
         Ok(None) if run.unread == 0 => return,
@@ -120,11 +147,40 @@ pub(super) async fn look(core: Arc<Core>, id: u64) {
             run.execution_id
         ),
     };
+    if core
+        .leases()
+        .can_emit_poller(
+            &claim.scope_id,
+            &claim.poller_key,
+            &claim.holder_host,
+            claim.fencing_epoch,
+            epoch_ms(),
+        )
+        .is_err()
+    {
+        return;
+    }
     let Some((mut trigger, in_flight)) =
         take_for_firing(&core, |trigger: &Trigger| trigger.id == id)
     else {
+        core.leases()
+            .release_poller(
+                &core,
+                &claim.scope_id,
+                &claim.poller_key,
+                claim.fencing_epoch,
+            )
+            .await;
         return;
     };
+    core.leases()
+        .release_poller(
+            &core,
+            &claim.scope_id,
+            &claim.poller_key,
+            claim.fencing_epoch,
+        )
+        .await;
     trigger.prompt = format!("{}\n\n{said}", trigger.prompt);
     fire(
         core,
@@ -149,6 +205,10 @@ fn read_again(core: &Core, id: u64, unread: u32) {
 }
 
 impl RundeckRun {
+    pub(super) fn poller_key(&self) -> String {
+        format!("rundeck:{}", self.execution_id)
+    }
+
     pub(super) fn timed_out(&self, now: u64) -> String {
         let minutes = now.saturating_sub(self.since) / 60_000;
         format!(

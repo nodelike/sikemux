@@ -95,7 +95,19 @@ pub(super) async fn look(core: Arc<Core>, id: u64) {
         trigger.and_then(|trigger| trigger.check.clone())
     };
     let Some(check) = check else { return };
-    let ran = run(&check.command, &check.dir).await;
+    let run_dir = match super::repo_path::resolve_for_core(&core, &check.dir) {
+        super::repo_path::RepoPathResolution::Resolved(path)
+        | super::repo_path::RepoPathResolution::LocalPath(path) => {
+            path.to_string_lossy().into_owned()
+        }
+        super::repo_path::RepoPathResolution::MissingRepo { identity, .. } => {
+            eprintln!(
+                "sikemux core: skipped check trigger {id}: repo {identity} is not checked out on this host"
+            );
+            return;
+        }
+    };
+    let ran = run(&check.command, &run_dir).await;
     if ran.as_deref() == Ok(check.said.as_str()) {
         return;
     }

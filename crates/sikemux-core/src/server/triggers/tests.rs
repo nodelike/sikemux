@@ -1218,6 +1218,7 @@ fn cloud_trigger_class_a_vs_class_b_split_and_sealed_spec_roundtrip() {
         },
         local_trigger_id: Some(7),
         created_by_host_key: Some("host-1".into()),
+        repo_dir: None,
     };
     let ct = seal_spec(scope_id, "trg_role", 1, &key, &spec).unwrap();
     assert_eq!(open_spec(scope_id, "trg_role", 1, &key, &ct).unwrap(), spec);
@@ -1264,6 +1265,7 @@ async fn offline_fallback_and_cloud_delivery_dedupe_and_failover() {
         },
         local_trigger_id: Some(10),
         created_by_host_key: None,
+        repo_dir: None,
     };
     let board_sealed = seal_spec(scope_id, "trg_board_1", epoch, &key, &board_spec).unwrap();
 
@@ -1409,6 +1411,7 @@ async fn offline_fallback_and_cloud_delivery_dedupe_and_failover() {
         },
         local_trigger_id: None,
         created_by_host_key: Some("other-host-key".into()),
+        repo_dir: None,
     };
     let pinned_sealed = seal_spec(scope_id, "trg_pinned", epoch, &key, &pinned_spec).unwrap();
     assert!(
@@ -1437,4 +1440,281 @@ async fn offline_fallback_and_cloud_delivery_dedupe_and_failover() {
     handle_waiting_capability(&core, waiting);
     let ask_key = format!("{TRIGGER_WAITING_CAP}{scope_id}|trg_needs_browser");
     assert_eq!(person_calls::open_keyed_all(&core, &ask_key).len(), 1);
+}
+
+#[test]
+fn phase3_e2ee_mail_cursors_and_bounded_dedupe_handoff_across_hosts() {
+    use cloud::{open_trigger_sync_state, seal_trigger_sync_state};
+    use dedupe::{DedupeStore, DEDUPE_EXPORT_LIMIT, DEDUPE_RETENTION_MS};
+    use mail::{MailTriggerStore, MAX_SYNC_MAIL_SEEN_KEYS};
+    use sikemux_process::clock::epoch_ms;
+
+    use crate::cloud_state::{capture_brain, hydrate_brain, BrainSnapshot, Redactor, Scope};
+
+    let host_a = tempfile::tempdir().unwrap();
+    let host_b = tempfile::tempdir().unwrap();
+    let now = epoch_ms();
+
+    // Host A polls Gmail + IMAP and records recent + expired trigger dedupe keys.
+    {
+        let mail_a = MailTriggerStore::new(Some(host_a.path()));
+        mail_a.set_gmail_history_id("acc-gmail-1", "104200".into());
+        mail_a.set_imap_cursor("acc-imap-1", 42, 9001);
+        for i in 0..(MAX_SYNC_MAIL_SEEN_KEYS + 40) {
+            assert!(mail_a.record_if_unseen(1, "acc-gmail-1", &format!("msg-{i}"), None));
+        }
+
+        let dedupe_a = DedupeStore::new(Some(host_a.path()));
+        assert!(dedupe_a.check_and_record("org:acme", 7, "msg-recent-1", now - 60_000));
+        assert!(dedupe_a.check_and_record("org:acme", 7, "msg-recent-2", now - 30_000));
+        // Ancient key older than 7-day retention must be pruned and never synced.
+        assert!(dedupe_a.check_and_record(
+            "org:acme",
+            7,
+            "msg-expired",
+            now.saturating_sub(DEDUPE_RETENTION_MS + 10_000)
+        ));
+    }
+
+    // Host A captures Tier-1 E2EE Brain snapshot; verify cursors + bounded dedupe are captured
+    // and expired keys were pruned.
+    let scope_id = "org:acme";
+    let epoch = 3i64;
+    let scope_key = [0x5Au8; 32];
+    let redactor = Redactor::default();
+    let snap = capture_brain(host_a.path(), scope_id, Scope::SharedOrg, &redactor)
+        .expect("capture brain on host A");
+    let trigger_state = snap
+        .trigger_state
+        .clone()
+        .expect("trigger_state populated on host A");
+
+    let mail_snap = trigger_state.mail.as_ref().expect("mail cursor snapshot");
+    assert_eq!(
+        mail_snap.accounts["acc-gmail-1"]
+            .gmail_history_id
+            .as_deref(),
+        Some("104200")
+    );
+    assert_eq!(mail_snap.accounts["acc-imap-1"].imap_uidvalidity, Some(42));
+    assert_eq!(mail_snap.accounts["acc-imap-1"].imap_last_uid, Some(9001));
+    assert_eq!(
+        mail_snap.seen_keys.len(),
+        MAX_SYNC_MAIL_SEEN_KEYS,
+        "mail seen_keys export must stay strictly bounded"
+    );
+    assert!(
+        mail_snap
+            .seen_keys
+            .iter()
+            .any(|k| k == &format!("p:1:acc-gmail-1:msg-{}", MAX_SYNC_MAIL_SEEN_KEYS + 39)),
+        "newest mail seen_keys must be preserved"
+    );
+    assert!(
+        !mail_snap
+            .seen_keys
+            .iter()
+            .any(|k| k == "p:1:acc-gmail-1:msg-0"),
+        "oldest mail seen_keys beyond cap must be trimmed"
+    );
+    assert_eq!(trigger_state.dedupe_entries.len(), 2);
+    assert!(
+        trigger_state
+            .dedupe_entries
+            .iter()
+            .all(|e| e.dedupe_key != "msg-expired"),
+        "expired dedupe keys must be pruned before Tier-1 sync"
+    );
+    assert!(trigger_state.dedupe_entries.len() <= DEDUPE_EXPORT_LIMIT);
+
+    // Scope Epoch Key E2EE seal/open roundtrip + AAD/key tamper rejection.
+    let sealed = seal_trigger_sync_state(scope_id, epoch, &scope_key, &trigger_state).unwrap();
+    let opened = open_trigger_sync_state(scope_id, epoch, &scope_key, &sealed).unwrap();
+    assert_eq!(opened, trigger_state);
+    assert!(open_trigger_sync_state(scope_id, epoch, &[0x99u8; 32], &sealed).is_err());
+    assert!(open_trigger_sync_state("personal:other", epoch, &scope_key, &sealed).is_err());
+    assert!(open_trigger_sync_state(scope_id, epoch + 1, &scope_key, &sealed).is_err());
+
+    // Host B starts with an already-newer IMAP cursor for acc-imap-1 (UID 9500) and no Gmail cursor.
+    {
+        let mail_b = MailTriggerStore::new(Some(host_b.path()));
+        mail_b.set_imap_cursor("acc-imap-1", 42, 9500);
+    }
+
+    // Host B hydrates from Host A's Tier-1 snapshot (zstd roundtrip just like Cloud State sync).
+    let encoded = snap.encode_zstd().unwrap();
+    let decoded = BrainSnapshot::decode_zstd(&encoded).unwrap();
+    let report = hydrate_brain(host_b.path(), &decoded).expect("hydrate brain on host B");
+    assert_eq!(report.mail_cursors, 2);
+    assert_eq!(report.trigger_dedupe_entries, 2);
+
+    // Verify Host B got Host A's Gmail historyId (no skipped mail), kept its newer IMAP UID 9500
+    // (monotonic merge never regresses), and suppresses already-fired mail & dedupe keys.
+    let mail_b = MailTriggerStore::new(Some(host_b.path()));
+    assert_eq!(
+        mail_b.cursor("acc-gmail-1").gmail_history_id.as_deref(),
+        Some("104200")
+    );
+    assert_eq!(mail_b.cursor("acc-imap-1").imap_uidvalidity, Some(42));
+    assert_eq!(mail_b.cursor("acc-imap-1").imap_last_uid, Some(9500));
+    assert!(
+        !mail_b.record_if_unseen(
+            1,
+            "acc-gmail-1",
+            &format!("msg-{}", MAX_SYNC_MAIL_SEEN_KEYS + 39),
+            None
+        ),
+        "host B must not double-fire mail already seen by host A"
+    );
+
+    let dedupe_b = DedupeStore::new(Some(host_b.path()));
+    assert!(
+        !dedupe_b.check_and_record("org:acme", 7, "msg-recent-1", now),
+        "host B must not double-fire trigger dedupe key already fired on host A"
+    );
+    assert!(
+        dedupe_b.check_and_record("org:acme", 7, "msg-brand-new", now),
+        "new events must still fire on host B"
+    );
+}
+
+#[tokio::test]
+async fn phase3_repo_path_rebasing_resolution_and_missing_repo_failover() {
+    use std::path::PathBuf;
+
+    use cloud::{
+        handle_trigger_delivery, register_scope_trigger_key, seal_spec, SealedTriggerSpec,
+        TriggerTargetSpec,
+    };
+    use iroh::SecretKey;
+    use repo_path::{encode_repo_path, repo_capability_for, resolve_repo_path, RepoPathResolution};
+    use sikemux_accounts::hooks::TriggerDelivery;
+    use sikemux_accounts::triggers::{TriggerKind, TriggerTargetKind};
+
+    use crate::server::remote_state::RemoteParts;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::ServerCore;
+
+    let mac_repos = vec![
+        (
+            "github.com/nodelike/sikemux".to_owned(),
+            PathBuf::from("/Users/alice/code/sikemux"),
+        ),
+        (
+            "github.com/nodelike/sikemux-front".to_owned(),
+            PathBuf::from("/Users/alice/code/sikemux-front"),
+        ),
+    ];
+    let linux_repos = vec![(
+        "github.com/nodelike/sikemux".to_owned(),
+        PathBuf::from("/home/bob/worktrees/sikemux"),
+    )];
+
+    // 1. Rebase Mac checkout subpath -> logical repo:<identity>#<subpath>, resolve on Linux.
+    let encoded_sub = encode_repo_path("/Users/alice/code/sikemux/server/api", &mac_repos);
+    assert_eq!(encoded_sub, "repo:github.com/nodelike/sikemux#server/api");
+    assert_eq!(
+        repo_capability_for(&encoded_sub).as_deref(),
+        Some("repo:github.com/nodelike/sikemux")
+    );
+    assert_eq!(
+        resolve_repo_path(&encoded_sub, &linux_repos),
+        RepoPathResolution::Resolved(PathBuf::from("/home/bob/worktrees/sikemux/server/api"))
+    );
+
+    // 2. Repo root rebasing & resolution (no `#` suffix).
+    let encoded_root = encode_repo_path("/Users/alice/code/sikemux", &mac_repos);
+    assert_eq!(encoded_root, "repo:github.com/nodelike/sikemux");
+    assert_eq!(
+        resolve_repo_path(&encoded_root, &linux_repos),
+        RepoPathResolution::Resolved(PathBuf::from("/home/bob/worktrees/sikemux"))
+    );
+
+    // 3. Slash-joined fallback (`repo:<identity>/<subpath>`) and `..` traversal rejection.
+    assert_eq!(
+        resolve_repo_path(
+            "repo:github.com/nodelike/sikemux/crates/sikemux-core",
+            &linux_repos
+        ),
+        RepoPathResolution::Resolved(PathBuf::from(
+            "/home/bob/worktrees/sikemux/crates/sikemux-core"
+        ))
+    );
+    assert!(matches!(
+        resolve_repo_path(
+            "repo:github.com/nodelike/sikemux#../../etc/passwd",
+            &linux_repos
+        ),
+        RepoPathResolution::MissingRepo { .. }
+    ));
+
+    // 4. Missing repo on failover host returns MissingRepo (never a dead Mac `/Users/...` path).
+    let encoded_front = encode_repo_path("/Users/alice/code/sikemux-front/src", &mac_repos);
+    assert_eq!(encoded_front, "repo:github.com/nodelike/sikemux-front#src");
+    assert_eq!(
+        resolve_repo_path(&encoded_front, &linux_repos),
+        RepoPathResolution::MissingRepo {
+            identity: "github.com/nodelike/sikemux-front".into(),
+            subpath: Some("src".into()),
+        }
+    );
+
+    // 5. Non-git workspace path passes through untouched (Rule #134).
+    assert_eq!(
+        encode_repo_path("/Users/alice/Documents/finance-q4", &mac_repos),
+        "/Users/alice/Documents/finance-q4"
+    );
+    assert_eq!(
+        resolve_repo_path("/Users/alice/Documents/finance-q4", &linux_repos),
+        RepoPathResolution::LocalPath(PathBuf::from("/Users/alice/Documents/finance-q4"))
+    );
+
+    // 6. Cloud trigger delivery referencing a repo absent on this host gracefully NACKs (`false`)
+    //    so a capable host with the repo checked out can claim it.
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    core.remote()
+        .stand_in(SecretKey::generate(), Some("user_repo_test"), Vec::new());
+    let project_dir = dir.path().join("non-matching-project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let scope_id = "personal:user_repo_test";
+    let epoch = 1i64;
+    let key = [0x44u8; 32];
+    register_scope_trigger_key(&core, scope_id, epoch, key);
+
+    let missing_repo_spec = SealedTriggerSpec {
+        title: "Repo check".into(),
+        prompt: "Inspect build".into(),
+        target: TriggerTargetSpec::Board {
+            project_identity: None,
+            project_folder: Some(folder),
+        },
+        local_trigger_id: Some(1),
+        created_by_host_key: None,
+        repo_dir: Some("repo:github.com/nodelike/not-checked-out#server/api".into()),
+    };
+    let sealed = seal_spec(scope_id, "trg_repo_1", epoch, &key, &missing_repo_spec).unwrap();
+    let delivery = TriggerDelivery {
+        id: "td_repo_missing".into(),
+        trigger_id: "trg_repo_1".into(),
+        scope_id: scope_id.into(),
+        idempotency_key: "sched:trg_repo_1:1000".into(),
+        kind: TriggerKind::Once,
+        due_at: "2026-12-26T10:00:00Z".into(),
+        target_kind: TriggerTargetKind::Board,
+        epoch,
+        sealed_spec: sealed,
+        fencing_epoch: 1,
+        attempt: 1,
+        required_capabilities: vec!["repo:github.com/nodelike/not-checked-out".into()],
+    };
+    assert!(
+        !handle_trigger_delivery(&core, delivery).await,
+        "host lacking repo:github.com/nodelike/not-checked-out must NACK delivery"
+    );
 }

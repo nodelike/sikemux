@@ -24,6 +24,10 @@ use super::collect::collect;
 use super::index::SearchIndex;
 use super::manifest::Manifest;
 use super::redact::{Redactor, Scope};
+use crate::server::triggers::dedupe::{DedupeStore, ScopedDedupeEntry, DEDUPE_EXPORT_LIMIT};
+use crate::server::triggers::mail::{
+    capture_mail_trigger_state, hydrate_mail_trigger_state, MailTriggerSyncSnapshot,
+};
 
 pub const BRAIN_SCHEMA_VERSION: u32 = 1;
 pub const SEARCH_INDEX_FILE: &str = "cloud-search.sqlite3";
@@ -65,6 +69,22 @@ pub struct HydrationReport {
     pub sessions: usize,
     pub pages: usize,
     pub manifest_records: usize,
+    #[serde(default)]
+    pub mail_cursors: usize,
+    #[serde(default)]
+    pub trigger_dedupe_entries: usize,
+}
+
+/// Bounded Tier-1 E2EE sync state for poller cursors and trigger deduplication ledgers.
+/// Contains only opaque cursors (`historyId`, `UIDVALIDITY`, `last_uid`, `account_key`) and
+/// bounded dedupe keys — zero email bodies or PII.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerSyncState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<MailTriggerSyncSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dedupe_entries: Vec<ScopedDedupeEntry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -85,6 +105,8 @@ pub struct BrainSnapshot {
     #[serde(default)]
     pub pages: Vec<PagePointerRow>,
     pub search_manifest_zstd_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_state: Option<TriggerSyncState>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -264,6 +286,8 @@ pub fn capture_brain(
     let workspace = read_scrubbed_json(&data_dir.join("workspace.json"), redactor)?;
     let sessions = read_sessions_snapshot(&data_dir.join("sessions.sqlite3"), redactor)?;
     let pages = read_pages_snapshot(&data_dir.join("pages.sqlite3"), redactor)?;
+    let now = epoch_ms();
+    let trigger_state = capture_trigger_sync_state(data_dir, now);
 
     let records = collect(data_dir, redactor)?;
     let mut manifest = Manifest::default();
@@ -275,7 +299,7 @@ pub fn capture_brain(
     Ok(BrainSnapshot {
         schema_version: BRAIN_SCHEMA_VERSION,
         scope_id: scope_id.to_owned(),
-        captured_at_ms: epoch_ms(),
+        captured_at_ms: now,
         memory,
         boards,
         chat_goals,
@@ -283,6 +307,27 @@ pub fn capture_brain(
         sessions,
         pages,
         search_manifest_zstd_b64: STANDARD.encode(manifest_bytes),
+        trigger_state,
+    })
+}
+
+fn capture_trigger_sync_state(data_dir: &Path, now: u64) -> Option<TriggerSyncState> {
+    let mail = capture_mail_trigger_state(data_dir);
+    let dedupe_path = data_dir
+        .join("state")
+        .join("triggers")
+        .join("dedupe.sqlite");
+    let dedupe_entries = if dedupe_path.is_file() {
+        DedupeStore::new(Some(data_dir)).export_all_recent(now, DEDUPE_EXPORT_LIMIT)
+    } else {
+        Vec::new()
+    };
+    if mail.is_none() && dedupe_entries.is_empty() {
+        return None;
+    }
+    Some(TriggerSyncState {
+        mail,
+        dedupe_entries,
     })
 }
 
@@ -343,6 +388,17 @@ pub fn hydrate_brain(data_dir: &Path, snapshot: &BrainSnapshot) -> Result<Hydrat
     index
         .load(&manifest)
         .map_err(|e| format!("hydrate cloud search index: {e}"))?;
+
+    if let Some(trigger_state) = &snapshot.trigger_state {
+        if let Some(mail) = &trigger_state.mail {
+            report.mail_cursors = hydrate_mail_trigger_state(data_dir, mail);
+        }
+        if !trigger_state.dedupe_entries.is_empty() {
+            let store = DedupeStore::new(Some(data_dir));
+            report.trigger_dedupe_entries =
+                store.merge_all_recent(&trigger_state.dedupe_entries, epoch_ms());
+        }
+    }
 
     Ok(report)
 }

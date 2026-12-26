@@ -4481,6 +4481,72 @@
           "body": "ApiError"
         }
       }
+    },
+    {
+      "method": "post",
+      "path": "/v1/triggers/leases/acquire",
+      "operationId": "acquirePollerLease",
+      "summary": "Atomically acquire or fail over a cloud-backed single-poller lease with monotonic epoch fencing",
+      "auth": "host",
+      "request": "PollerLeaseAcquire",
+      "responses": {
+        "200": {
+          "description": "Whether this host acquired the lease, along with the authoritative lease row.",
+          "body": "PollerLeaseAcquireResult"
+        },
+        "400": {
+          "description": "Invalid scopeId, pollerKey, or TTL.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Host is not authorized for the scope or lacks required poller capabilities.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/triggers/leases/renew",
+      "operationId": "renewPollerLease",
+      "summary": "Renew an active poller lease if this host still holds the expected fencingEpoch",
+      "auth": "host",
+      "request": "PollerLeaseRenew",
+      "responses": {
+        "200": {
+          "description": "Whether renewal succeeded; when fenced out, includes the newer authoritative lease if present.",
+          "body": "PollerLeaseRenewResult"
+        },
+        "400": {
+          "description": "Invalid renewal payload.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Host is not authorized for the scope.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/triggers/leases/release",
+      "operationId": "releasePollerLease",
+      "summary": "Voluntarily release a held poller lease while preserving monotonic fencingEpoch",
+      "auth": "host",
+      "request": "PollerLeaseRelease",
+      "responses": {
+        "200": {
+          "description": "Whether release succeeded and the preserved fencingEpoch.",
+          "body": "PollerLeaseReleaseResult"
+        },
+        "400": {
+          "description": "Invalid release payload.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Host is not authorized for the scope.",
+          "body": "ApiError"
+        }
+      }
     }
   ]
 }

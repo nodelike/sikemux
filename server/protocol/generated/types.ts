@@ -2413,6 +2413,62 @@ export const platformValues: readonly Platform[] = [
 /** The connector a sign-in is for, such as sikemux.github. */
 export type PluginId = string;
 
+/** Unique key identifying one poller (mail account, CI run/commit, or Rundeck execution) within a scope. */
+export type PollerKey = string;
+
+/** Cloud-backed single-poller lease with monotonic epoch fencing. */
+export interface PollerLease {
+  scopeId: HookScopeId;
+  pollerKey: PollerKey;
+  holderHostKey: string | null;
+  leaseUntil: string;
+  fencingEpoch: number;
+  requiredCapabilities: HookCapability[];
+  updatedAt: string;
+}
+
+/** Request by an authenticated host to acquire or take over a single-poller lease. */
+export interface PollerLeaseAcquire {
+  scopeId: HookScopeId;
+  pollerKey: PollerKey;
+  ttlMs?: number;
+  requiredCapabilities?: HookCapability[];
+  hostCapabilities?: HookCapability[];
+}
+
+/** Outcome of a poller lease acquire attempt, always returning the authoritative lease state. */
+export interface PollerLeaseAcquireResult {
+  acquired: boolean;
+  lease: PollerLease;
+}
+
+/** Request to voluntarily release a held poller lease while preserving monotonic fencingEpoch. */
+export interface PollerLeaseRelease {
+  scopeId: HookScopeId;
+  pollerKey: PollerKey;
+  fencingEpoch: number;
+}
+
+/** Outcome of a poller lease release. */
+export interface PollerLeaseReleaseResult {
+  released: boolean;
+  fencingEpoch?: number;
+}
+
+/** Request to renew an active poller lease, fenced by expected fencingEpoch. */
+export interface PollerLeaseRenew {
+  scopeId: HookScopeId;
+  pollerKey: PollerKey;
+  fencingEpoch: number;
+  ttlMs?: number;
+}
+
+/** Outcome of a poller lease renewal. When fenced out, lease carries the newer authoritative state if present. */
+export interface PollerLeaseRenewResult {
+  renewed: boolean;
+  lease?: PollerLease;
+}
+
 /** A project as the server knows it: the SHA-256, in lowercase hex, of its repository's normalised address. The server never learns the address; a teammate's host matches the hash against its own projects. */
 export type ProjectKey = string;
 
@@ -3860,6 +3916,14 @@ export interface Definitions {
   PlanPayer: PlanPayer;
   Platform: Platform;
   PluginId: PluginId;
+  PollerKey: PollerKey;
+  PollerLease: PollerLease;
+  PollerLeaseAcquire: PollerLeaseAcquire;
+  PollerLeaseAcquireResult: PollerLeaseAcquireResult;
+  PollerLeaseRelease: PollerLeaseRelease;
+  PollerLeaseReleaseResult: PollerLeaseReleaseResult;
+  PollerLeaseRenew: PollerLeaseRenew;
+  PollerLeaseRenewResult: PollerLeaseRenewResult;
   ProjectKey: ProjectKey;
   PushApp: PushApp;
   PushConfig: PushConfig;
