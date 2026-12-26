@@ -278,6 +278,15 @@ Sikemux injects relevant rules, decisions, and knowledge into briefs (**What Sik
 - `memory_update`: correct (`text`), retire (`retire: true`), or flag stale knowledge (`wrong`).
 - `decide`: record decisions (`text`, `why`, optional `person: true`, or `decision` id to edit/retire).
 
+### Compounding research (`research`)
+
+Store dense, evidence-anchored agent research in `memory.sqlite3` underneath disposable human `page` artifacts:
+
+- `research_ingest`: save a raw primary source (transcript with timestamps, web doc, audit, note) zstd-compressed and chunked by SHA-256 content hash (`trustClass`: `internal_authored`, `verified_org_doc`, or `external_untrusted`).
+- `research_read`: pull an exact anchored window (`sourceRef: "src:<id>@<anchor>"` or `chunkIndex`/`endChunkIndex`) on demand.
+- `research_query`: FTS5/BM25 search across Living Topic Cards and ingested primary source chunks.
+- `research_patch`: create or update a Living Topic Card (`topicKey`/`cardId`, problem-phrased `plainTriggers`, evidence-anchored `claims`, `constraints`, `rejectedDeadEnds`, `sourceRefs`, idempotent `opId`, or soft-delete `retire: true`).
+
 ## space: Shared Space KV, blobs, and leases
 
 Use `space` for structured cross-agent state, research maps, blobs, and leases without polluting repos or transcripts.

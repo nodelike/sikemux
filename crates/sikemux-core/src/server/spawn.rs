@@ -10,6 +10,9 @@ mod report;
 mod terminal;
 
 pub(crate) use super::chat::Ending;
+pub(crate) use context::{
+    attach_related_context, compute_spawn_context_sync, with_related_context,
+};
 pub(crate) use launch::{
     check_spawn_depth, checkout_branch, is_read_only_worker, start_for_host, ForHost,
 };
@@ -43,7 +46,7 @@ use super::saved::{self, Saved};
 use super::workspace::Lead;
 use super::Core;
 
-use context::{with_overlap, with_related_context, with_team};
+use context::{with_overlap, with_team};
 use launch::{
     hand_task, own_checkout, reports_back, start, target_project_cwd, task_title, Opened,
 };
@@ -645,25 +648,24 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         .params
         .get("title")
         .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| saved.as_ref().map(|s| s.title.as_str()))
         .unwrap_or("");
-    let (mut answer, dynamic_tail) = match (&saved, &request.agent_id) {
+    let (answer, dynamic_tail) = with_related_context(
+        core,
+        &request.project,
+        &started.agent_id,
+        spawn_title,
+        &prompt,
+        answer,
+    )
+    .await;
+    let mut answer = match (&saved, &request.agent_id) {
         (None, Some(lead)) => {
             let answer = with_overlap(core, lead, &started.agent_id, &prompt, answer).await;
-            let (answer, dynamic_tail) = with_related_context(
-                core,
-                &request.project,
-                &started.agent_id,
-                spawn_title,
-                &prompt,
-                answer,
-            )
-            .await;
-            (
-                with_team(core, lead, &started.agent_id, answer),
-                dynamic_tail,
-            )
+            with_team(core, lead, &started.agent_id, answer)
         }
-        _ => (answer, None),
+        _ => answer,
     };
     if let Some(fields) = answer.as_object_mut() {
         if let Some(role) = &started.role {

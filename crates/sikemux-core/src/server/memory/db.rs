@@ -17,7 +17,7 @@ use super::Held;
 use crate::server::kept;
 
 const DATABASE: &str = "memory.sqlite3";
-pub(super) const SCHEMA_VERSION: i64 = 3;
+pub(super) const SCHEMA_VERSION: i64 = 4;
 const WAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 const RECEIPT: &str = "receipt";
 
@@ -1176,6 +1176,34 @@ pub(super) fn create_schema(connection: &Connection) -> rusqlite::Result<()> {
                 tokenize = 'porter unicode61'
              );
 
+             PRAGMA user_version = 3;
+             COMMIT;"
+        ))?;
+    }
+    if version < 4 {
+        let mut alter_sql = String::new();
+        for (table, cols) in [
+            (
+                "entries",
+                &[("deleted_at_ms", "INTEGER"), ("updated_at_ms", "INTEGER")][..],
+            ),
+            ("sources", &[("deleted_at_ms", "INTEGER")][..]),
+        ] {
+            let mut existing = std::collections::HashSet::new();
+            let mut stmt = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                existing.insert(name);
+            }
+            for (col, ty) in cols {
+                if !existing.contains(*col) {
+                    alter_sql.push_str(&format!("ALTER TABLE {table} ADD COLUMN {col} {ty};\n"));
+                }
+            }
+        }
+        connection.execute_batch(&format!(
+            "BEGIN;
+             {alter_sql}
              PRAGMA user_version = {SCHEMA_VERSION};
              COMMIT;"
         ))?;

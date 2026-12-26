@@ -889,6 +889,50 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "research_ingest",
+        Spec {
+            verb: "ingest",
+            kind: "edit",
+            icon: "book",
+            target: &["{title}", "research source"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "research_read",
+        Spec {
+            verb: "read",
+            kind: "read",
+            icon: "book",
+            target: &["{sourceRef}", "{sourceId}", "research window"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "research_query",
+        Spec {
+            verb: "search",
+            kind: "read",
+            icon: "book",
+            target: &["{query}", "research"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "research_patch",
+        Spec {
+            verb: "patch",
+            kind: "edit",
+            icon: "book",
+            target: &["{topicKey}", "{cardId}", "topic card"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "trigger_add",
         Spec {
             verb: "trigger",
@@ -2085,6 +2129,7 @@ pub(super) const FAMILIES: &[&str] = &[
     "page",
     "task",
     "memory",
+    "research",
     "trigger",
     "mail",
     "vault",

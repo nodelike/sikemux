@@ -732,7 +732,15 @@ fn keeps_text(method: &str) -> bool {
     let family = method.split_once('.').map_or(method, |(family, _)| family);
     matches!(
         family,
-        "plugins" | "mail" | "mod" | "theme" | "memory" | "task" | "decision" | "skills"
+        "plugins"
+            | "mail"
+            | "mod"
+            | "theme"
+            | "memory"
+            | "research"
+            | "task"
+            | "decision"
+            | "skills"
     )
 }
 
@@ -988,6 +996,18 @@ async fn dispatch(
         })),
         "memory.list" => DispatchOutcome::Pending(Box::pin(async move {
             super::memory::tool_list(core, &request).await
+        })),
+        "research.ingest" => DispatchOutcome::Pending(Box::pin(async move {
+            super::memory::tool_research_ingest(core, &request).await
+        })),
+        "research.read" => DispatchOutcome::Pending(Box::pin(async move {
+            super::memory::tool_research_read(core, &request).await
+        })),
+        "research.query" => DispatchOutcome::Pending(Box::pin(async move {
+            super::memory::tool_research_query(core, &request).await
+        })),
+        "research.patch" => DispatchOutcome::Pending(Box::pin(async move {
+            super::memory::tool_research_patch(core, &request).await
         })),
         "trigger.add" => DispatchOutcome::Pending(Box::pin(async move {
             super::triggers::add(core, &request).await

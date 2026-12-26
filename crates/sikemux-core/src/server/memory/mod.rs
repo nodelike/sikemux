@@ -47,6 +47,7 @@ mod personal_sync;
 mod promote;
 mod record;
 mod removed;
+pub(crate) mod research;
 pub(crate) mod sources;
 pub(crate) mod spec;
 mod waiting;
@@ -73,6 +74,11 @@ pub(crate) use record::{
 };
 pub(crate) use removed::{
     chat_ready, feed_moved, show_on as rules_missing, take_note as take_removed_note,
+};
+pub(crate) use research::{
+    search_topic_cards_for_project, tool_ingest as tool_research_ingest,
+    tool_patch as tool_research_patch, tool_query as tool_research_query,
+    tool_read as tool_research_read,
 };
 pub(crate) use sources::{
     delete_source, get_source, ingest_source, list_sources, read_source_window,

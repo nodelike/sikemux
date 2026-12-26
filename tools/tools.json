@@ -15,6 +15,7 @@
     {"name": "page", "description": "Show .md/.html artifacts (preview .html); keep images inline."},
     {"name": "task", "description": "Shared task board (add, claim, update, close)."},
     {"name": "memory", "description": "Persistent rules, knowledge, and decisions (memory_list first)."},
+    {"name": "research", "description": "Compounding research: ingest sources, read windows, query/patch Topic Cards."},
     {"name": "trigger", "description": "Wake chat on timer, schedule+check, CI, process, agent, mail, webhook."},
     {"name": "mail", "description": "Gmail/IMAP mail: read, draft, approval-gated send."},
     {"name": "vault", "description": "Encrypted secrets, TOTP, payments, docs (blind fill)."},
@@ -1503,6 +1504,104 @@
         "about": {"type": "string", "maxLength": 200},
         "includeSuperseded": {"type": "boolean"},
         "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+      },
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "research_ingest",
+      "row": {"verb": "ingest", "kind": "edit", "icon": "book", "target": ["{title}", "research source"]},
+      "method": "research.ingest",
+      "description": "Save a raw primary source (transcript, doc, audit, note), zstd-compressed and chunked for on-demand recall.",
+      "properties": {
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "text": {"description": "Raw source text (timestamps preserved)", "type": "string", "minLength": 1, "maxLength": 200000},
+        "kind": {"description": "transcript, doc, audit, web, note", "type": "string", "maxLength": 40},
+        "trustClass": {"type": "string", "enum": ["internal_authored", "verified_org_doc", "external_untrusted"]},
+        "scope": {"type": "string", "enum": ["project", "space", "personal", "org"]},
+        "author": {"type": "string", "maxLength": 120},
+        "canonicalUrl": {"type": "string", "maxLength": 2048},
+        "publishedAt": {"type": "integer", "minimum": 0},
+        "topics": {"type": "array", "maxItems": 16, "items": {"type": "string", "maxLength": 80}},
+        "metadata": {"type": "object"}
+      },
+      "required": ["title", "text"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "research_read",
+      "row": {"verb": "read", "kind": "read", "icon": "book", "target": ["{sourceRef}", "{sourceId}", "research window"]},
+      "method": "research.read",
+      "description": "Read an exact anchored chunk or timestamp window from an ingested source.",
+      "properties": {
+        "sourceRef": {"description": "src:<id>@<anchor>", "type": "string", "maxLength": 200},
+        "sourceId": {"type": "string", "maxLength": 128},
+        "anchor": {"description": "Timestamp or chunk anchor", "type": "string", "maxLength": 64},
+        "chunkIndex": {"type": "integer", "minimum": 0},
+        "endChunkIndex": {"type": "integer", "minimum": 0},
+        "windowChars": {"type": "integer", "minimum": 120, "maximum": 12000}
+      },
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "research_query",
+      "row": {"verb": "search", "kind": "read", "icon": "book", "target": ["{query}", "research"]},
+      "method": "research.query",
+      "description": "FTS5/BM25 query across Living Topic Cards and ingested source chunks.",
+      "properties": {
+        "query": {"type": "string", "minLength": 1, "maxLength": 300},
+        "kind": {"type": "string", "enum": ["all", "cards", "sources"]},
+        "scope": {"type": "string", "enum": ["all", "project", "space", "personal", "org"]},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 20}
+      },
+      "required": ["query"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "research_patch",
+      "row": {"verb": "patch", "kind": "edit", "icon": "book", "target": ["{topicKey}", "{cardId}", "topic card"]},
+      "method": "research.patch",
+      "description": "Create or update a Living Topic Card with evidence-anchored claims, triggers, constraints, and dead ends.",
+      "properties": {
+        "cardId": {"type": "string", "maxLength": 128},
+        "topicKey": {"type": "string", "maxLength": 120},
+        "title": {"type": "string", "maxLength": 160},
+        "scope": {"type": "string", "enum": ["project", "space", "personal", "org"]},
+        "plainTriggers": {"description": "Problem-phrased recall triggers", "type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 120}},
+        "claims": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "claimId": {"type": "string", "maxLength": 128},
+              "text": {"type": "string", "minLength": 1, "maxLength": 500},
+              "evidence": {"type": "array", "maxItems": 16, "items": {"type": "string", "maxLength": 200}},
+              "status": {"type": "string", "enum": ["active", "superseded"]}
+            },
+            "required": ["text"]
+          }
+        },
+        "constraints": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 240}},
+        "rejectedDeadEnds": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "approach": {"type": "string", "minLength": 1, "maxLength": 200},
+              "reason": {"type": "string", "minLength": 1, "maxLength": 360},
+              "evidence": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 200}}
+            },
+            "required": ["approach", "reason"]
+          }
+        },
+        "sourceRefs": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 200}},
+        "retire": {"description": "Soft-delete tombstone (preserves row for sync)", "type": "boolean"},
+        "opId": {"description": "Idempotent mutation ID", "type": "string", "maxLength": 128}
       },
       "required": [],
       "gatewayOnly": true

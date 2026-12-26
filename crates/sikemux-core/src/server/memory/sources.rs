@@ -1726,7 +1726,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .expect("user_version");
         assert_eq!(user_version, SCHEMA_VERSION);
-        assert_eq!(user_version, 3);
+        assert!(user_version >= 3);
 
         // Existing v2 entry survives with NULL new columns.
         let (body, subtype, refs, topics, review): (
