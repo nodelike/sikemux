@@ -245,7 +245,6 @@ impl Teammates {
         org: Option<&str>,
         member: &str,
         mode: WorkIntakeMode,
-        now: u64,
     ) -> Result<(String, String), String> {
         let (result, save) = {
             let mut kept = self.kept.locked();
@@ -272,7 +271,6 @@ impl Teammates {
                 return Err("Allow this teammate before enabling automatic @Chief triage.".into());
             }
             record.work_intake = mode;
-            record.updated_at = now;
             let resolved = (record.org.clone(), record.member.clone());
             (Ok(resolved), self.file.prepare(&*kept))
         };
@@ -488,8 +486,11 @@ impl Teammates {
                 });
             let resolved = if let Some(key) = key {
                 if let Some(record) = kept.trust.get_mut(&key) {
+                    // Lists sort by this, so a new setting for the same person must not move their row.
+                    if record.state != state {
+                        record.updated_at = now;
+                    }
                     record.state = state;
-                    record.updated_at = now;
                     if let Some(name) = name.filter(|name| !name.is_empty()) {
                         record.name = name.to_owned();
                     }
@@ -1972,7 +1973,7 @@ pub(crate) async fn set_trust(
                 }
             }
             asks.teammates
-                .set_work_intake_mode(resolved_org, &params.member, mode, now)
+                .set_work_intake_mode(resolved_org, &params.member, mode)
                 .map_err(super::CoreError::from)?;
         }
         settle_trust_calls(&core, resolved_org, &params.member);
