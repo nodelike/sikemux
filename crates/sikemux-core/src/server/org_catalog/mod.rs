@@ -318,6 +318,8 @@ pub(crate) enum CatalogFetch {
         catalog: OrgCatalogResponse,
         etag: Option<String>,
     },
+    /// The server answered that this organization has no catalog for this person.
+    Refused(CoreError),
 }
 
 /// Fetches `GET /ee/v1/orgs/:orgId/catalog` with optional `If-None-Match`, honoring `304 Not Modified`.
@@ -360,11 +362,17 @@ pub(crate) async fn fetch_catalog_if_modified(
         .map_err(|error| CoreError::from(format!("could not read catalog response: {error}")))?;
     if !status.is_success() {
         let trimmed = body.trim();
-        return Err(CoreError::from(if trimmed.is_empty() {
+        let error = CoreError::from(if trimmed.is_empty() {
             format!("the accounts server answered {status}")
         } else {
             format!("the accounts server answered {status}: {trimmed}")
-        }));
+        });
+        return match status {
+            reqwest::StatusCode::PAYMENT_REQUIRED
+            | reqwest::StatusCode::FORBIDDEN
+            | reqwest::StatusCode::NOT_FOUND => Ok(CatalogFetch::Refused(error)),
+            _ => Err(error),
+        };
     }
     let mut catalog: OrgCatalogResponse = serde_json::from_str(&body).map_err(|error| {
         CoreError::from(format!(

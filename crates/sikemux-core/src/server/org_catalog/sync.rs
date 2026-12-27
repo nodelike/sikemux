@@ -2310,6 +2310,12 @@ pub(crate) async fn sync_all(
                     );
                     catalog
                 }
+                Ok(super::CatalogFetch::Refused(error)) => {
+                    if only_org.is_some() {
+                        return Err(error);
+                    }
+                    continue;
+                }
                 Err(error) => {
                     if only_org.is_some() {
                         return Err(error);
