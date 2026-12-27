@@ -7,6 +7,7 @@ use gpui_kit::base::{Button as BaseButton, Selectable};
 use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu};
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, Anchor, AnyElement, App, ClickEvent, Context, ElementId, FontWeight,
     InteractiveElement, IntoElement, ParentElement, RenderOnce, Role, SharedString,
@@ -498,7 +499,7 @@ impl RenderOnce for Group {
             .flex()
             .flex_col()
             .when(!self.first, |group| group.mt(SPACE_4))
-            .child(heading)
+            .child(heading.test_support())
             .when(!folded, |group| group.children(self.toolbar))
             .when(empty && !folded && !self.heading_only, |group| {
                 group.child(

@@ -21,7 +21,7 @@ settle 2
 snap tab-rail-recent-empty-open-day
 click "Recent"
 settle 2
-click 100,176
+click "storefront"
 settle 3
 snap tab-rail-recent-active-day
 click "Recent"
