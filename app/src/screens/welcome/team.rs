@@ -104,10 +104,12 @@ pub(super) fn finish(bench: &mut Workbench, cx: &mut Context<Workbench>) {
         crate::settings::set(bench, PreferenceChange::LastAgentType(agent));
     }
     leave(bench, cx);
-    bench.activate_project(&project, cx);
-    match wants_code {
-        true => bench.open_repositories(&project),
-        false => bench.open_rail_on(TabRailPage::Agents, cx),
+    if wants_code {
+        bench.activate_without_chat(&project, cx);
+        bench.open_repositories(&project);
+    } else {
+        bench.activate_project(&project, cx);
+        bench.open_rail_on(TabRailPage::Agents, cx);
     }
 }
 
