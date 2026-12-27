@@ -668,14 +668,14 @@ fn line(name: &'static str, value: impl IntoElement, cx: &Context<Workbench>) ->
 }
 
 fn value(text: impl Into<SharedString>) -> Div {
-    div().pl(px(9.)).truncate().child(text.into())
+    div().pl(px(11.)).truncate().child(text.into())
 }
 
 fn boxed(cx: &Context<Workbench>) -> Div {
     let t = Tokens::get(cx);
     div()
         .h(px(ROW))
-        .pl(px(8.))
+        .pl(px(10.))
         .pr(px(2.))
         .flex()
         .items_center()
@@ -686,7 +686,7 @@ fn boxed(cx: &Context<Workbench>) -> Div {
 }
 
 fn field(input: &Entity<InputState>, cx: &Context<Workbench>) -> Div {
-    boxed(cx).child(
+    boxed(cx).pl(px(0.)).child(
         div()
             .flex_1()
             .min_w_0()
