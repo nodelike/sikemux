@@ -775,12 +775,17 @@ async fn go_back(
         by_hand(&back.provider)
             || sikemux_agents::agent_accounts::can_keep(&book, &back.provider, id, &source.cwd)
     });
+    let switching_model = params.model.is_some() && params.model != back.model;
     let patch = AgentPatch {
         provider: Some(back.provider),
         profile_id: Some(profile_id),
         model: Some(params.model.or(back.model)),
-        model_provider: Some(params.model_provider.or(back.model_provider)),
-        effort: Some(back.effort),
+        model_provider: Some(if switching_model {
+            params.model_provider
+        } else {
+            params.model_provider.or(back.model_provider)
+        }),
+        effort: Some(if switching_model { None } else { back.effort }),
         resume_id: Some(back.resume_id),
         ..AgentPatch::default()
     };
@@ -824,6 +829,7 @@ async fn hand_off_untracked(core: &Arc<Core>, params: HandOffParams) -> CoreResu
             by_hand(&back.provider)
                 || sikemux_agents::agent_accounts::can_keep(&book, &back.provider, id, &launch.cwd)
         });
+        let switching_model = params.model.is_some() && params.model != back.model;
         let plan = RestartChat {
             agent_id: params.agent_id.clone(),
             cwd: launch.cwd,
@@ -831,10 +837,18 @@ async fn hand_off_untracked(core: &Arc<Core>, params: HandOffParams) -> CoreResu
             profile_id,
             launcher: origin.launcher,
             model: params.model.or_else(|| back.model.clone()),
-            model_provider: params
-                .model_provider
-                .or_else(|| back.model_provider.clone()),
-            effort: back.effort.clone(),
+            model_provider: if switching_model {
+                params.model_provider
+            } else {
+                params
+                    .model_provider
+                    .or_else(|| back.model_provider.clone())
+            },
+            effort: if switching_model {
+                None
+            } else {
+                back.effort.clone()
+            },
             resume_id: back.resume_id.clone(),
             permission_mode: launch.permission_mode,
             started_by: origin.started_by,

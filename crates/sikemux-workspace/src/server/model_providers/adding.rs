@@ -86,6 +86,7 @@ pub async fn add(core: &Arc<Core>, entered: Entered) -> CoreResult<ModelProvider
     if !known {
         core.workspaces().model_checks.forget(&provider.id);
     }
+    super::forget_served_models(&provider.id);
     Ok(entry(core, provider, true, &feed, Some(served), None))
 }
 
@@ -94,6 +95,7 @@ pub async fn remove(core: &Arc<Core>, params: ProviderParams) -> CoreResult<()> 
     let removing = id.clone();
     on_store(core, move |store| store.remove_custom(&removing)).await??;
     core.workspaces().model_checks.forget(&id);
+    super::forget_served_models(&id);
     Ok(())
 }
 

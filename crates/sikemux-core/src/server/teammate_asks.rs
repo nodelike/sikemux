@@ -2395,4 +2395,140 @@ mod firewall_tests {
             intercept_worker_status_ping(&core, "worker-1", &target, "all good here").is_some()
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chats_insert_and_board_spend_settle_never_deadlock() {
+        use crate::server::messages::log::{AskEntry, Teammate};
+        use sikemux_board::server::board_state::BoardParts;
+        use sikemux_calls::workspace::AddProjectParams;
+        use sikemux_chat::server::chat::Origin;
+        use sikemux_chat::server::chat_state::ChatParts;
+        use sikemux_process::sync::Locked;
+        use sikemux_wire::protocol::{ChatLaunch, PermissionMode};
+        use std::path::PathBuf;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project_dir = sikemux_process::files::real_path(&project_dir).unwrap();
+        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+        sikemux_workspace::server::workspace::add_project(
+            &core,
+            AddProjectParams {
+                path: project_dir.clone(),
+                name: Some("proj".into()),
+                id: Some("proj".into()),
+                space: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let agent_id = "chief-deadlock-test".to_owned();
+        let asker_id = "worker-deadlock-test".to_owned();
+        let project = project_dir.to_string_lossy().to_string();
+
+        core.names().give(
+            Starting {
+                agent_id: &agent_id,
+                project: project.clone(),
+                provider: Some("claude"),
+                resume_id: None,
+            },
+            HashSet::new(),
+        );
+        // Seed a teammate ask with a task id so `messages_seed` -> `teammate_asks::seed_chat`
+        // calls `board::titles` and acquires `Boards::state`, matching the pid 37631 deadlock path.
+        core.harness().mailbox.asks.keep(
+            &project,
+            &agent_id,
+            AskEntry {
+                at: 1,
+                from: asker_id,
+                from_name: "Worker".to_owned(),
+                to: agent_id.clone(),
+                to_name: "Chief".to_owned(),
+                question: "Proceed?".to_owned(),
+                answer: "Yes".to_owned(),
+                teammate: Some(Teammate {
+                    org: "org-1".to_owned(),
+                    member: "member-1".to_owned(),
+                    name: "Teammate".to_owned(),
+                    picture: None,
+                    agent_cli: Some("claude".to_owned()),
+                }),
+                task: Some(1),
+                repo: None,
+            },
+        );
+        assert!(!of_agent(&core, &agent_id).is_empty());
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle_a = tokio::runtime::Handle::current();
+        let core_a = core.clone();
+        let project_a = project_dir.clone();
+        let agent_a = agent_id.clone();
+        let tx_a = done_tx.clone();
+        let t_a = std::thread::spawn(move || {
+            let _guard = handle_a.enter();
+            for _ in 0..150 {
+                let launch = ChatLaunch {
+                    agent_id: agent_a.clone(),
+                    provider: "claude".into(),
+                    program: PathBuf::from("/usr/bin/true"),
+                    args: Vec::new(),
+                    cwd: project_a.clone(),
+                    env: Default::default(),
+                    mcp_servers: Vec::new(),
+                    resume_id: None,
+                    model: None,
+                    model_provider: None,
+                    effort: None,
+                    permission_mode: PermissionMode::default(),
+                    account: None,
+                    fallbacks: Vec::new(),
+                };
+                if core_a
+                    .chats()
+                    .insert(
+                        &core_a,
+                        launch,
+                        Origin {
+                            started_by: None,
+                            launcher: None,
+                        },
+                        None,
+                    )
+                    .is_ok()
+                {
+                    core_a.chats().stop(&agent_a);
+                }
+            }
+            let _ = tx_a.send("a");
+        });
+
+        let handle_b = tokio::runtime::Handle::current();
+        let core_b = core.clone();
+        let tx_b = done_tx;
+        let t_b = std::thread::spawn(move || {
+            let _guard = handle_b.enter();
+            for _ in 0..150 {
+                sikemux_board::server::board::settle(&core_b);
+                // Also exercise the general Board -> Chats lock order used across board views.
+                let _state = core_b.boards().state.locked();
+                let _ = core_b.chats().all();
+            }
+            let _ = tx_b.send("b");
+        });
+
+        for _ in 0..2 {
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("Chats::insert and Boards::state deadlocked");
+        }
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+    }
 }

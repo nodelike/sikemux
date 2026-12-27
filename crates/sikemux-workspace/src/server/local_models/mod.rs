@@ -98,6 +98,11 @@ impl LocalModelWatcher {
         }
     }
 
+    /// Latest cached local discovery snapshot without blocking on a fresh probe.
+    pub fn snapshot(&self) -> LocalDiscoverySnapshot {
+        self.state.locked().snapshot.clone()
+    }
+
     /// Cached local runner metadata (discovery source, limits, live telemetry) for `provider_id`.
     pub fn meta_for(&self, provider_id: &str) -> Option<LocalRunnerMeta> {
         self.state
