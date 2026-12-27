@@ -52,7 +52,7 @@ pub mod welcome_dots;
 pub mod yolo;
 
 pub use controls::{
-    corner_dot, count_badge, Button, Field, IconButton, Segmented, Toggle, Variant,
+    corner_dot, count_badge, Button, Field, IconButton, Segmented, Toggle, Variant, LABEL_LINE,
 };
 pub use dialog::{Cheatsheet, Choice, Choices, Confirm, Prompt, Section};
 pub use dock::{shell as dock_shell, DockMenu, DockRow, DockScope};
@@ -317,9 +317,10 @@ pub fn quiet_initials(name: &str, key: &str, size: f32, cx: &App) -> Div {
         .text_color(gpui_kit::hsla(hue, 0.6, lightness, 1.))
 }
 
-fn initials_disc(name: &str, size: f32) -> Div {
+/// The first letters of the first and last words of a name, or the first two of its only one.
+pub(crate) fn letters_of(name: &str) -> String {
     let parts: Vec<&str> = name.split_whitespace().collect();
-    let initials: String = match parts.as_slice() {
+    match parts.as_slice() {
         [] => "?".into(),
         [only] => only.chars().take(2).collect::<String>().to_uppercase(),
         [first, .., last] => first
@@ -328,7 +329,10 @@ fn initials_disc(name: &str, size: f32) -> Div {
             .chain(last.chars().take(1))
             .collect::<String>()
             .to_uppercase(),
-    };
+    }
+}
+
+fn initials_disc(name: &str, size: f32) -> Div {
     div()
         .size(px(size))
         .flex_none()
@@ -337,7 +341,7 @@ fn initials_disc(name: &str, size: f32) -> Div {
         .justify_center()
         .text_size(px(size * 0.47))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(initials)
+        .child(letters_of(name))
 }
 
 /// A hue of its own for `key`, as a fraction of the colour wheel.

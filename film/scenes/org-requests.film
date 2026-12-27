@@ -32,7 +32,7 @@ click 1190,184
 settle 3
 click "3 asks"
 settle 3
-click "Maya asked to create Gift cards in Acme, with 2 repositories."
+click "Create Gift cards"
 settle 3
 snap org-requests-ask
 prefer themeId aura-day

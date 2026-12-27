@@ -843,7 +843,7 @@ pub(super) fn who(
             ))
         })
         .child(div().text_color(t.text_disabled).child("·"))
-        .child(ui::time::age(call.raised_at))
+        .child(prose::age(call))
         .when_some(call.about.as_ref(), |who, about| {
             who.child(div().text_color(t.text_disabled).child("·"))
                 .child(t!("about"))

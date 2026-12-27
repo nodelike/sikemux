@@ -886,9 +886,9 @@ fn org_section(
 
     rows::section_with(
         org.name.clone(),
-        Some(meta),
-        Some(header_actions),
         None,
+        Some(header_actions),
+        Some(meta),
         lit,
         body,
         cx,

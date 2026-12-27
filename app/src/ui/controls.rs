@@ -5,8 +5,8 @@ use gpui_kit::base::{Button as BaseButton, Selectable};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, ClickEvent, ElementId, Entity, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Radians, RenderOnce, SharedString,
+    div, px, relative, AnyElement, App, ClickEvent, ElementId, Entity, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Radians, RenderOnce, SharedString,
     StatefulInteractiveElement, Styled, Transformation, Window,
 };
 
@@ -23,6 +23,10 @@ type OnSelect = Rc<dyn Fn(&usize, &mut Window, &mut App)>;
 
 /// The height of a header's controls: buttons, a small field and a row of choices.
 pub const TOOLBAR_HEIGHT: f32 = 28.;
+
+/// The line of a control's words that are cut with an ellipsis, tall enough to keep the tails
+/// of letters such as g and y.
+pub const LABEL_LINE: f32 = 1.4;
 
 /// How much of its colour an icon button keeps while it can't be pressed, low enough to tell
 /// at a glyph's size from one that can.
@@ -910,6 +914,7 @@ impl RenderOnce for Segmented {
                             .when(!icons_only, |segment| {
                                 segment.child(
                                     text(label, TEXT_2XS, FontWeight::NORMAL)
+                                        .line_height(relative(LABEL_LINE))
                                         .overflow_hidden()
                                         .text_ellipsis(),
                                 )

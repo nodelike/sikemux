@@ -273,6 +273,11 @@ fn error_message(status: reqwest::StatusCode, body: &str) -> String {
             return message.to_owned();
         }
     }
+    let flat = serde_json::from_str::<Value>(body).ok();
+    let said = flat.as_ref().and_then(|said| said.get("message")?.as_str());
+    if let Some(message) = said.map(str::trim).filter(|message| !message.is_empty()) {
+        return message.to_owned();
+    }
     let trimmed = body.trim();
     if trimmed.is_empty() {
         format!("the accounts server answered {status}")

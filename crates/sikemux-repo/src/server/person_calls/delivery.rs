@@ -290,9 +290,7 @@ pub(super) async fn deliver(
             if key_of(core, &call.id).is_some_and(|key| key.starts_with(ORG_PROJECT_REQUEST)) =>
         {
             let key = key_of(core, &call.id).unwrap_or_default();
-            (core.repo_above().org_project_request_call_answered)(core, call, &key, typed)
-                .await
-                .map_err(crate::server::CoreError::from)?;
+            (core.repo_above().org_project_request_call_answered)(core, call, &key, typed).await?;
             core.person_calls().settle(&call.id, CallResult::Heard);
         }
         Source::Raised if key_of(core, &call.id).is_some_and(|key| DesktopHolds::is_key(&key)) => {

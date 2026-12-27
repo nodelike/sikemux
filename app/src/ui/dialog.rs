@@ -144,7 +144,6 @@ pub(crate) fn boxed(input: &Entity<InputState>, mono: bool, cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .h(px(32.))
-        .px(SPACE_2H)
         .flex()
         .items_center()
         .border(crate::theme::border())

@@ -43,7 +43,7 @@ pub(crate) fn chat_fold(
                 .text_size(theme::ui_text(11.5))
                 .font_features(theme::tabular())
                 .text_color(t.text_tertiary)
-                .child(ui::time::age(newest.raised_at))
+                .child(prose::age(newest))
                 .into_any_element(),
         ]
     });
@@ -154,7 +154,7 @@ pub(crate) fn chat_row(
         .font_features(theme::tabular())
         .text_color(t.text_tertiary)
         .group_hover(CHAT_ROW, |style| style.opacity(0.))
-        .child(ui::time::age(call.raised_at));
+        .child(prose::age(call));
     let bell = (frame == RowFrame::Own).then(|| ui::icon(Icon::Bell, 12.).text_color(t.warn));
     let headline = prose::plain_headline(call);
     let (tab_profile, tab_action) =

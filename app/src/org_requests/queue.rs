@@ -368,9 +368,11 @@ fn request_row(
         ends.child(ui::working(12., t.text_tertiary))
     } else if waits_here(request) {
         let review = id.clone();
-        ends.child(small("review", t!("Review…"), Variant::Ghost).on_click(
-            cx.listener(move |bench, _, window, cx| bench.review_row(&review, window, cx)),
-        ))
+        ends.child(
+            small("review", t!("Change & Approve…"), Variant::Ghost).on_click(
+                cx.listener(move |bench, _, window, cx| bench.review_row(&review, window, cx)),
+            ),
+        )
         .child(
             small("approve", t!("Approve"), Variant::Outline)
                 .on_click(cx.listener(move |bench, _, _, cx| bench.approve_row(&id, cx))),
