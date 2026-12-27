@@ -154,6 +154,19 @@ impl Workbench {
         }
     }
 
+    /// Opens the project on its Settings, where code that isn't on this host is fetched.
+    pub(crate) fn open_repositories(&mut self, id: &str) {
+        let Some(project) = self.projects().iter().find(|project| project.id == id) else {
+            return;
+        };
+        let folder = project.path.to_string_lossy().into_owned();
+        match self.project_settings.get_mut(&folder) {
+            Some(tab) => tab.tab = Tab::Settings,
+            None => self.playbook_opens_on = Some((folder, Tab::Settings)),
+        }
+        self.open_project_settings(id);
+    }
+
     pub(crate) fn open_automation(
         &mut self,
         id: &str,
