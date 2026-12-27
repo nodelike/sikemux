@@ -32,7 +32,7 @@
       id: ++sequence,
       kind,
       method: String(method || "GET").toUpperCase(),
-      url: String(url),
+      url: scrubUrl(String(url)),
       startedAt: at(),
       status: null,
       statusText: "",
@@ -72,14 +72,136 @@
     error && error.name && error.message
       ? `${error.name}: ${error.message}`
       : String((error && error.message) || error);
-  const SENSITIVE_FIELD_RE =
-    /^(?:password|passwd|passphrase|current_?password|new_?password|confirm_?password|old_?password|user_?password|login_?password)$/i;
+  const SENSITIVE_SEGMENT_RE =
+    /^(?:pass(?:word|wd|phrase|code)?|pwd|pw|secret)$/i;
+  const isSensitiveKey = (key) => {
+    const raw = String(key || "");
+    if (!raw) return false;
+    if (/(?:password|passwd|passphrase|secret)/i.test(raw)) return true;
+    const parts = raw
+      .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+      .split(/[^a-zA-Z0-9]+/)
+      .filter(Boolean);
+    return parts.some((part) => SENSITIVE_SEGMENT_RE.test(part));
+  };
+  const trackedPasswordInputs = new Set();
+  const isPasswordField = (el) => {
+    if (!el || el.tagName !== "INPUT") return false;
+    if (el.type === "password") return true;
+    const rawType = (el.getAttribute && el.getAttribute("type")) || "";
+    if (rawType.toLowerCase() === "password") return true;
+    const ac = ((el.getAttribute && el.getAttribute("autocomplete")) || "").toLowerCase();
+    return /\b(?:current|new)-password\b/.test(ac);
+  };
+  if (typeof document !== "undefined" && document && typeof document.addEventListener === "function") {
+    for (const evt of ["focusin", "input", "change"]) {
+      document.addEventListener(
+        evt,
+        (event) => {
+          const target = event && event.composedPath ? event.composedPath()[0] : event && event.target;
+          if (isPasswordField(target)) trackedPasswordInputs.add(target);
+        },
+        { capture: true, passive: true },
+      );
+    }
+  }
+  const collectLivePasswordTokens = () => {
+    const tokens = [];
+    const seen = new Set();
+    const addRaw = (val) => {
+      if (typeof val !== "string" || val.length < 4 || seen.has(val)) return;
+      seen.add(val);
+      tokens.push(val);
+      try {
+        const uri = encodeURIComponent(val);
+        if (uri !== val && !seen.has(uri)) {
+          seen.add(uri);
+          tokens.push(uri);
+        }
+      } catch {}
+      try {
+        if (typeof URLSearchParams === "function") {
+          const form = new URLSearchParams([["x", val]]).toString().slice(2);
+          if (form !== val && !seen.has(form)) {
+            seen.add(form);
+            tokens.push(form);
+          }
+        }
+      } catch {}
+      try {
+        const jsonInner = JSON.stringify(val).slice(1, -1);
+        if (jsonInner !== val && !seen.has(jsonInner)) {
+          seen.add(jsonInner);
+          tokens.push(jsonInner);
+        }
+      } catch {}
+    };
+    for (const el of Array.from(trackedPasswordInputs)) {
+      if (el && el.isConnected === false) {
+        trackedPasswordInputs.delete(el);
+        continue;
+      }
+      if (el && typeof el.value === "string") addRaw(el.value);
+    }
+    if (typeof document !== "undefined" && document && typeof document.querySelectorAll === "function") {
+      try {
+        for (const el of document.querySelectorAll('input[type="password"], input[autocomplete*="password"]')) {
+          trackedPasswordInputs.add(el);
+          if (typeof el.value === "string") addRaw(el.value);
+        }
+      } catch {}
+    }
+    tokens.sort((a, b) => b.length - a.length);
+    return tokens;
+  };
+  const scrubLivePasswords = (text) => {
+    if (typeof text !== "string" || !text) return text;
+    const tokens = collectLivePasswordTokens();
+    if (!tokens.length) return text;
+    let out = text;
+    for (const tok of tokens) {
+      if (out.includes(tok)) out = out.split(tok).join("••••••••");
+    }
+    return out;
+  };
+  const scrubQueryString = (qs) => {
+    if (!qs || typeof URLSearchParams !== "function") return qs;
+    try {
+      const params = new URLSearchParams(qs);
+      let changed = false;
+      for (const key of Array.from(params.keys())) {
+        if (isSensitiveKey(key)) {
+          const vals = params.getAll(key);
+          if (vals.some((v) => v.length > 0)) {
+            params.set(key, "••••••••");
+            changed = true;
+          }
+        }
+      }
+      return changed ? params.toString() : qs;
+    } catch {
+      return qs;
+    }
+  };
+  const scrubUrl = (rawUrl) => {
+    let out = String(rawUrl || "");
+    const qIdx = out.indexOf("?");
+    if (qIdx >= 0) {
+      const hIdx = out.indexOf("#", qIdx);
+      const base = out.slice(0, qIdx);
+      const query = hIdx >= 0 ? out.slice(qIdx + 1, hIdx) : out.slice(qIdx + 1);
+      const hash = hIdx >= 0 ? out.slice(hIdx) : "";
+      const scrubbed = scrubQueryString(query);
+      if (scrubbed !== query) out = `${base}?${scrubbed}${hash}`;
+    }
+    return scrubLivePasswords(out);
+  };
   const scrubJsonValue = (val) => {
     if (Array.isArray(val)) return val.map(scrubJsonValue);
     if (val && typeof val === "object") {
       const out = {};
       for (const [k, v] of Object.entries(val)) {
-        out[k] = SENSITIVE_FIELD_RE.test(k) && typeof v === "string" && v.length > 0
+        out[k] = isSensitiveKey(k) && typeof v === "string" && v.length > 0
           ? "••••••••"
           : scrubJsonValue(v);
       }
@@ -87,36 +209,25 @@
     }
     return val;
   };
-  const scrubRequestText = (raw) => {
-    const trimmed = raw.trim();
-    if (!trimmed) return raw;
+  const scrubBodyText = (raw) => {
+    const text = String(raw);
+    const trimmed = text.trim();
+    if (!trimmed) return text;
+    let out = text;
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
       try {
-        return JSON.stringify(scrubJsonValue(JSON.parse(trimmed)));
+        out = JSON.stringify(scrubJsonValue(JSON.parse(trimmed)));
       } catch {}
+    } else if (trimmed.includes("=")) {
+      const scrubbed = scrubQueryString(text);
+      if (scrubbed !== text) out = scrubbed;
     }
-    if (trimmed.includes("=")) {
-      try {
-        const params = new URLSearchParams(raw);
-        let changed = false;
-        for (const key of Array.from(params.keys())) {
-          if (SENSITIVE_FIELD_RE.test(key)) {
-            const vals = params.getAll(key);
-            if (vals.some((v) => v.length > 0)) {
-              params.set(key, "••••••••");
-              changed = true;
-            }
-          }
-        }
-        if (changed) return params.toString();
-      } catch {}
-    }
-    return raw;
+    return scrubLivePasswords(out);
   };
   const describeRequest = (body) => {
     if (body == null) return null;
-    if (typeof body === "string") return clip(scrubRequestText(body));
-    if (body instanceof URLSearchParams) return clip(scrubRequestText(body.toString()));
+    if (typeof body === "string") return clip(scrubBodyText(body));
+    if (body instanceof URLSearchParams) return clip(scrubBodyText(body.toString()));
     return `[${body.constructor ? body.constructor.name : typeof body}]`;
   };
 
@@ -144,7 +255,7 @@
               .clone()
               .text()
               .then((text) => {
-                entry.body = clip(text);
+                entry.body = clip(scrubBodyText(text));
               })
               .catch(() => {});
           }
@@ -206,9 +317,9 @@
           if (this.status === 0) entry.error = ended;
           try {
             if (this.responseType === "" || this.responseType === "text")
-              entry.body = clip(String(this.responseText));
+              entry.body = clip(scrubBodyText(String(this.responseText)));
             else if (this.responseType === "json")
-              entry.body = clip(JSON.stringify(this.response));
+              entry.body = clip(scrubBodyText(JSON.stringify(this.response)));
           } catch {
             entry.body = null;
           }

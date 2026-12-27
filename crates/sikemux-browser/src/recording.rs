@@ -319,6 +319,7 @@ pub async fn start(
             "no browser tab is open; call browser_navigate first".to_string()
         }
     })?;
+    manager.guard_signing_in(&resolved_id)?;
     let path = match path {
         Some(path) => {
             let path = PathBuf::from(path);

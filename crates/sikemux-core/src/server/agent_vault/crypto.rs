@@ -194,31 +194,55 @@ pub(crate) fn normalize_domain(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let host = if let Ok(parsed) = Url::parse(&trimmed) {
-        parsed
-            .host_str()
-            .map(|h| h.trim_end_matches('.').to_owned())
-            .unwrap_or_default()
+    let (wildcard, body) = if !trimmed.contains("://") {
+        match trimmed.strip_prefix("*.") {
+            Some(rest) => (true, rest.trim()),
+            None => (false, trimmed.as_str()),
+        }
     } else {
-        let without_scheme = trimmed
-            .strip_prefix("https://")
-            .or_else(|| trimmed.strip_prefix("http://"))
-            .unwrap_or(&trimmed);
-        let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
-        host_port
-            .split(':')
-            .next()
-            .unwrap_or(host_port)
-            .trim()
-            .trim_end_matches('.')
-            .to_owned()
+        (false, trimmed.as_str())
     };
-    strip_www(&host).to_owned()
+    if body.is_empty() {
+        return String::new();
+    }
+    let parsed = if body.contains("://") {
+        Url::parse(body).ok()
+    } else if body.starts_with('[') {
+        Url::parse(&format!("https://{body}")).ok()
+    } else {
+        let host_part = body.split('/').next().unwrap_or(body);
+        if host_part.matches(':').count() >= 2 && host_part.parse::<std::net::Ipv6Addr>().is_ok() {
+            Url::parse(&format!("https://[{host_part}]")).ok()
+        } else {
+            Url::parse(&format!("https://{body}")).ok()
+        }
+    };
+    let Some(parsed) = parsed else {
+        return String::new();
+    };
+    let (host, is_ip) = match parsed.host() {
+        Some(url::Host::Domain(domain)) => (domain.trim_end_matches('.').to_owned(), false),
+        Some(url::Host::Ipv4(ip)) => (ip.to_string(), true),
+        Some(url::Host::Ipv6(ip)) => (ip.to_string(), true),
+        None => return String::new(),
+    };
+    if host.is_empty() {
+        return String::new();
+    }
+    if is_ip {
+        return if wildcard { String::new() } else { host };
+    }
+    let normalized = strip_www(&host);
+    if wildcard {
+        format!("*.{normalized}")
+    } else {
+        normalized.to_owned()
+    }
 }
 
 fn strip_www(host: &str) -> &str {
     host.strip_prefix("www.")
-        .filter(|rest| rest.contains('.'))
+        .filter(|rest| rest.contains('.') && super::psl::registrable_domain(rest).is_some())
         .unwrap_or(host)
 }
 
@@ -235,6 +259,13 @@ pub(crate) fn domain_matches(pattern: &str, domain: &str) -> bool {
         return false;
     }
     if let Some(suffix) = pattern.strip_prefix("*.") {
+        // Never allow wildcarding a bare public suffix (e.g. `*.com`, `*.co.uk`, `*.github.io`)
+        // or an IP address.
+        if suffix.parse::<std::net::IpAddr>().is_ok()
+            || super::psl::registrable_domain(suffix).is_none()
+        {
+            return false;
+        }
         domain == suffix || domain.ends_with(&format!(".{suffix}"))
     } else {
         domain == pattern
@@ -342,119 +373,7 @@ pub(crate) fn redaction_tokens(value: &str, kind: VaultFieldKind) -> Vec<String>
     tokens
 }
 
-pub(crate) fn extend_encoded_variants(raw: &str, out: &mut Vec<String>) {
-    if raw.chars().count() < 3 {
-        return;
-    }
-    let mut push = |candidate: String| {
-        if candidate != raw && candidate.chars().count() >= 3 {
-            out.push(candidate);
-        }
-    };
-
-    // Percent-encoded (JS encodeURIComponent, space -> %20)
-    let uri_upper = percent_encode(raw, false, false, true);
-    let uri_lower = percent_encode(raw, false, false, false);
-    push(uri_upper.clone());
-    push(uri_lower);
-
-    // application/x-www-form-urlencoded (URLSearchParams, space -> +, strict unreserved set)
-    let form_upper = percent_encode(raw, true, true, true);
-    let form_lower = percent_encode(raw, true, true, false);
-    push(form_upper);
-    push(form_lower);
-
-    // encodeURIComponent with '+' for space
-    if raw.contains(' ') {
-        let plus_upper = percent_encode(raw, true, false, true);
-        let plus_lower = percent_encode(raw, true, false, false);
-        push(plus_upper);
-        push(plus_lower);
-    }
-
-    // RFC 3986 strict percent-encoding with %20
-    let rfc_upper = percent_encode(raw, false, true, true);
-    let rfc_lower = percent_encode(raw, false, true, false);
-    push(rfc_upper);
-    push(rfc_lower);
-
-    // JSON-escaped string body (inner contents of serde_json string)
-    if let Ok(json_quoted) = serde_json::to_string(raw) {
-        if let Some(inner) = json_quoted
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-        {
-            push(inner.to_owned());
-            // HTML-safe JSON escaping used by Go / Rails / Next.js (\u0026, \u003c, \u003e)
-            if inner.contains(['&', '<', '>']) {
-                let html_json_lower = inner
-                    .replace('&', "\\u0026")
-                    .replace('<', "\\u003c")
-                    .replace('>', "\\u003e");
-                let html_json_upper = inner
-                    .replace('&', "\\u0026")
-                    .replace('<', "\\u003C")
-                    .replace('>', "\\u003E");
-                push(html_json_lower);
-                push(html_json_upper);
-            }
-        }
-    }
-
-    // HTML entity escaping
-    if raw.contains(['&', '<', '>', '"', '\'']) {
-        let html_named = raw
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-            .replace('\'', "&#39;");
-        push(html_named);
-        if raw.contains('\'') {
-            let html_hex = raw
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;")
-                .replace('\'', "&#x27;");
-            push(html_hex);
-        }
-    }
-}
-
-fn percent_encode(input: &str, space_as_plus: bool, strict_form: bool, uppercase: bool) -> String {
-    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
-    const LOWER: &[u8; 16] = b"0123456789abcdef";
-    let hex = if uppercase { UPPER } else { LOWER };
-    let mut out = String::with_capacity(input.len() + 16);
-    for &byte in input.as_bytes() {
-        if space_as_plus && byte == b' ' {
-            out.push('+');
-            continue;
-        }
-        let unreserved = if strict_form {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'*')
-        } else {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
-                )
-        };
-        if unreserved {
-            out.push(char::from(byte));
-        } else {
-            out.push('%');
-            let hi = usize::from(byte >> 4);
-            let lo = usize::from(byte & 0x0f);
-            if let (Some(&h), Some(&l)) = (hex.get(hi), hex.get(lo)) {
-                out.push(char::from(h));
-                out.push(char::from(l));
-            }
-        }
-    }
-    out
-}
+pub(crate) use sikemux_base::redact::extend_encoded_variants;
 
 /// Constant-time equality for comparing local passwords without timing side channels.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

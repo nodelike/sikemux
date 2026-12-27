@@ -514,7 +514,7 @@ pub trait TabEvents: Send + Sync + 'static {
         _frame_url: String,
         _is_main_frame: bool,
         _is_private: bool,
-        _payload_json: String,
+        _payload_json: zeroize::Zeroizing<String>,
     ) {
     }
 }

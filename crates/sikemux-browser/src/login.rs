@@ -22,8 +22,35 @@ pub const SPA_SETTLE: Duration = Duration::from_secs(2);
 const USERNAME_STEP_TTL: Duration = Duration::from_secs(10 * 60);
 /// How long active password typing blocks agent scripts/snapshots in that tab.
 const SIGN_IN_GUARD_TTL: Duration = Duration::from_secs(60);
-/// Maximum age of a genuine OS key event required to attribute a submit to the person.
+/// Brief post-submit guard window so in-flight XHR/fetch logins finish before agents read the tab.
+pub const POST_SUBMIT_GUARD: Duration = Duration::from_secs(5);
+/// Maximum age of a genuine OS key event required to attribute a save-login offer to the person.
 const HUMAN_TYPING_WINDOW: Duration = Duration::from_secs(60);
+/// Cooldown after an agent action before password events without a newer OS key are treated as non-agent.
+const AGENT_ACTION_COOLDOWN: Duration = Duration::from_secs(2);
+/// Minimum password length required before populating the live active-typing redaction slot.
+const MIN_ACTIVE_TYPING_REDACT_LEN: usize = 6;
+
+/// Wrapper that deserializes transient password strings directly into [`Zeroizing<String>`].
+#[derive(Default)]
+pub struct ZeroizedString(pub Zeroizing<String>);
+
+impl ZeroizedString {
+    #[cfg(test)]
+    pub(crate) fn new(value: impl Into<String>) -> Self {
+        Self(Zeroizing::new(value.into()))
+    }
+
+    pub(crate) fn into_inner(self) -> Zeroizing<String> {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for ZeroizedString {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|s| Self(Zeroizing::new(s)))
+    }
+}
 
 /// Public metadata for a pending login offer. Intentionally omits the password.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -45,7 +72,7 @@ pub enum LoginScriptPayload {
         #[serde(default, rename = "hasValue")]
         has_value: bool,
         #[serde(default)]
-        password: String,
+        password: ZeroizedString,
         #[serde(default)]
         username: String,
         #[serde(default)]
@@ -67,7 +94,7 @@ pub enum LoginScriptPayload {
         #[serde(default)]
         username: String,
         #[serde(default)]
-        password: String,
+        password: ZeroizedString,
         #[serde(default)]
         title: String,
     },
@@ -97,7 +124,10 @@ pub struct LoginFrameContext {
 /// Side-effects returned by the pure state machine for [`crate::BrowserManager`] to execute.
 #[derive(Debug, Default)]
 pub(crate) struct LoginActions {
-    /// Passwords to immediately record into `TabFacts::blind_secrets` so
+    /// Replaces (`Some(Some(pw))`) or clears (`Some(None)`) the single live active-typing
+    /// secret slot for this tab (never accumulates keystroke prefixes).
+    pub(crate) active_typing_secret: Option<Option<Zeroizing<String>>>,
+    /// Finalized submitted passwords to record into `TabFacts::blind_secrets` so
     /// `browser_network` / `browser_state` / `browser_evaluate` never leak them.
     pub(crate) blind_secrets: Vec<Zeroizing<String>>,
     /// Schedule a 2-second SPA settle timer for `(tab_id, gen)`.
@@ -106,6 +136,18 @@ pub(crate) struct LoginActions {
     pub(crate) schedule_offer_expiry: Option<String>,
     /// Notify the host UI that this tab's pending offer changed (`Some(meta)` or `None`).
     pub(crate) offer_changed: Option<Option<LoginOfferMeta>>,
+}
+
+struct TypingGuard {
+    at: Instant,
+    is_main_frame: bool,
+    frame_url: String,
+}
+
+impl TypingGuard {
+    fn matches(&self, ctx: &LoginFrameContext) -> bool {
+        self.is_main_frame == ctx.is_main_frame && self.frame_url == ctx.frame_url
+    }
 }
 
 struct RememberedUsername {
@@ -160,7 +202,8 @@ struct TabLoginState {
     current_page_site: Option<String>,
     prior_page_site: Option<String>,
     remembered_username: Option<RememberedUsername>,
-    typing_password_at: Option<Instant>,
+    typing_guard: Option<TypingGuard>,
+    post_submit_guard_until: Option<Instant>,
     last_agent_action: Option<Instant>,
     submitted: Option<SubmittedLogin>,
     offer: Option<PendingLoginOffer>,
@@ -182,8 +225,12 @@ impl TabLoginState {
     }
 
     fn is_signing_in(&self, now: Instant) -> bool {
-        self.typing_password_at
-            .is_some_and(|at| now.saturating_duration_since(at) < SIGN_IN_GUARD_TTL)
+        self.typing_guard
+            .as_ref()
+            .is_some_and(|guard| now.saturating_duration_since(guard.at) < SIGN_IN_GUARD_TTL)
+            || self
+                .post_submit_guard_until
+                .is_some_and(|until| now < until)
     }
 
     fn note_page_url(&mut self, url: &str) {
@@ -211,6 +258,7 @@ impl LoginCaptureStore {
         ctx: &LoginFrameContext,
         payload: LoginScriptPayload,
         last_human_key: Option<Instant>,
+        agent_acting: bool,
         now: Instant,
     ) -> LoginActions {
         let mut actions = LoginActions::default();
@@ -220,37 +268,56 @@ impl LoginCaptureStore {
 
         match payload {
             LoginScriptPayload::Typing {
-                has_value,
+                has_value: _,
                 password,
                 username,
                 ..
             } => {
-                let password = Zeroizing::new(password);
+                let password = password.into_inner();
                 let human_recent = is_human_key_fresh(last_human_key, state.last_agent_action, now);
-                if human_recent {
-                    state.typing_password_at = Some(now);
-                    if !password.is_empty() {
-                        // Gap #1: Always hide human-typed passwords from browser_network/state,
-                        // even on HTTP/private/remote tabs or when the person never saves.
-                        actions.blind_secrets.push(password);
+                let non_agent = is_non_agent_password_event(
+                    agent_acting,
+                    last_human_key,
+                    state.last_agent_action,
+                    now,
+                );
+                if non_agent {
+                    state.typing_guard = Some(TypingGuard {
+                        at: now,
+                        is_main_frame: ctx.is_main_frame,
+                        frame_url: ctx.frame_url.clone(),
+                    });
+                    // P0-1: Single live active-typing slot (>= 6 chars), never accumulate prefixes.
+                    if password.chars().count() >= MIN_ACTIVE_TYPING_REDACT_LEN {
+                        actions.active_typing_secret = Some(Some(password));
+                    } else {
+                        actions.active_typing_secret = Some(None);
                     }
-                    let trimmed_user = username.trim();
-                    if !trimmed_user.is_empty() {
-                        if let Some(site) = https_host(&ctx.frame_url) {
-                            state.remembered_username = Some(RememberedUsername {
-                                site,
-                                username: trimmed_user.to_owned(),
-                                at: now,
-                            });
+                    if human_recent {
+                        let trimmed_user = username.trim();
+                        if !trimmed_user.is_empty() {
+                            if let Some(site) = https_host(&ctx.frame_url) {
+                                state.remembered_username = Some(RememberedUsername {
+                                    site,
+                                    username: trimmed_user.to_owned(),
+                                    at: now,
+                                });
+                            }
                         }
                     }
-                } else if !has_value {
-                    state.typing_password_at = None;
                 }
             }
             LoginScriptPayload::Blur { has_value } => {
-                if !has_value {
-                    state.typing_password_at = None;
+                // P1-1: Never allow an unrelated/cross-origin frame to clear the owning frame's guard.
+                if state
+                    .typing_guard
+                    .as_ref()
+                    .is_some_and(|guard| guard.matches(ctx))
+                {
+                    actions.active_typing_secret = Some(None);
+                    if !has_value {
+                        state.typing_guard = None;
+                    }
                 }
             }
             LoginScriptPayload::UsernameStep { username, .. } => {
@@ -275,16 +342,27 @@ impl LoginCaptureStore {
                 password,
                 title,
             } => {
-                let password = Zeroizing::new(password);
-                state.typing_password_at = None;
+                let password = password.into_inner();
                 if password.is_empty() {
                     return actions;
                 }
                 let human_recent = is_human_key_fresh(last_human_key, state.last_agent_action, now);
-                if human_recent {
-                    // Always record into tab blind_secrets regardless of HTTPS/private/remote.
-                    actions.blind_secrets.push(password.clone());
+                let non_agent = is_non_agent_password_event(
+                    agent_acting,
+                    last_human_key,
+                    state.last_agent_action,
+                    now,
+                );
+                if !non_agent {
+                    return actions;
                 }
+                // P1-2: Keep a brief post-submit guard while XHR/fetch completes, clear live typing slot,
+                // and permanently redact the finalized submitted password even on paste/AutoFill/>60s pause.
+                state.typing_guard = None;
+                state.post_submit_guard_until = Some(now + POST_SUBMIT_GUARD);
+                actions.active_typing_secret = Some(None);
+                actions.blind_secrets.push(password.clone());
+
                 if !human_recent || !is_eligible_capture(ctx) {
                     return actions;
                 }
@@ -402,9 +480,10 @@ impl LoginCaptureStore {
         state.note_page_url(url);
 
         if started {
-            state.typing_password_at = None;
-            if let Some(sub) = state.submitted.as_mut() {
-                if let Some(host) = new_host.as_deref() {
+            state.typing_guard = None;
+            actions.active_typing_secret = Some(None);
+            if let Some(host) = new_host.as_deref() {
+                if let Some(sub) = state.submitted.as_mut() {
                     if !is_allowed_signin_destination(
                         host,
                         &sub.site,
@@ -416,27 +495,30 @@ impl LoginCaptureStore {
                         sub.saw_navigation = true;
                         sub.password_gone_since = None;
                     }
-                } else {
-                    sub.saw_navigation = true;
-                    sub.password_gone_since = None;
                 }
-            }
-            let drop_offer = state.offer.as_ref().is_some_and(|offer| {
-                offer.expires_at <= now
-                    || new_host.as_deref().is_some_and(|host| {
-                        !is_allowed_signin_destination(
+                let drop_offer = state.offer.as_ref().is_some_and(|offer| {
+                    offer.expires_at <= now
+                        || !is_allowed_signin_destination(
                             host,
                             &offer.site,
                             &offer.page_site,
                             offer.return_site.as_deref(),
                         )
-                    })
-            });
-            if drop_offer && state.clear_offer() {
-                actions.offer_changed = Some(None);
+                });
+                if drop_offer && state.clear_offer() {
+                    actions.offer_changed = Some(None);
+                }
+            } else {
+                // P2-2: Non-HTTP(S) navigation (about:blank, file://, data:) clears pending login state.
+                state.post_submit_guard_until = None;
+                state.clear_submitted();
+                if state.clear_offer() {
+                    actions.offer_changed = Some(None);
+                }
             }
         } else {
-            // Load finished.
+            // Top-level navigation finished: lift post-submit guard window.
+            state.post_submit_guard_until = None;
             let expired = state
                 .offer
                 .as_ref()
@@ -454,8 +536,8 @@ impl LoginCaptureStore {
         let state = tabs.entry(tab_id.to_owned()).or_default();
         let new_host = normalized_host(url);
         state.note_page_url(url);
-        if let Some(sub) = state.submitted.as_ref() {
-            if let Some(host) = new_host.as_deref() {
+        if let Some(host) = new_host.as_deref() {
+            if let Some(sub) = state.submitted.as_ref() {
                 if !is_allowed_signin_destination(
                     host,
                     &sub.site,
@@ -465,20 +547,27 @@ impl LoginCaptureStore {
                     state.clear_submitted();
                 }
             }
-        }
-        let drop_offer = state.offer.as_ref().is_some_and(|offer| {
-            offer.expires_at <= now
-                || new_host.as_deref().is_some_and(|host| {
-                    !is_allowed_signin_destination(
+            let drop_offer = state.offer.as_ref().is_some_and(|offer| {
+                offer.expires_at <= now
+                    || !is_allowed_signin_destination(
                         host,
                         &offer.site,
                         &offer.page_site,
                         offer.return_site.as_deref(),
                     )
-                })
-        });
-        if drop_offer && state.clear_offer() {
-            actions.offer_changed = Some(None);
+            });
+            if drop_offer && state.clear_offer() {
+                actions.offer_changed = Some(None);
+            }
+        } else {
+            // P2-2: Non-HTTP(S) address change clears pending submission and offer.
+            state.typing_guard = None;
+            state.post_submit_guard_until = None;
+            actions.active_typing_secret = Some(None);
+            state.clear_submitted();
+            if state.clear_offer() {
+                actions.offer_changed = Some(None);
+            }
         }
         actions
     }
@@ -528,7 +617,9 @@ impl LoginCaptureStore {
         let mut tabs = self.tabs.locked();
         let state = tabs.entry(tab_id.to_owned()).or_default();
         state.last_agent_action = Some(now);
-        state.typing_password_at = None;
+        state.typing_guard = None;
+        state.post_submit_guard_until = None;
+        actions.active_typing_secret = Some(None);
         state.remembered_username = None;
         state.clear_submitted();
         if state.clear_offer() {
@@ -538,7 +629,10 @@ impl LoginCaptureStore {
     }
 
     pub(crate) fn on_tab_closed_or_crashed(&self, tab_id: &str) -> LoginActions {
-        let mut actions = LoginActions::default();
+        let mut actions = LoginActions {
+            active_typing_secret: Some(None),
+            ..Default::default()
+        };
         let mut tabs = self.tabs.locked();
         if let Some(mut removed) = tabs.remove(tab_id) {
             if removed.clear_offer() {
@@ -547,6 +641,11 @@ impl LoginCaptureStore {
             removed.clear_submitted();
         }
         actions
+    }
+
+    /// P2-3: Clears transient typing/offer state when a tab is transferred between desks.
+    pub(crate) fn on_tab_transferred(&self, tab_id: &str) -> LoginActions {
+        self.on_tab_closed_or_crashed(tab_id)
     }
 
     pub(crate) fn is_signing_in(&self, tab_id: &str, now: Instant) -> bool {
@@ -660,6 +759,24 @@ fn is_human_key_fresh(
         }
     }
     true
+}
+
+/// True when a trusted password event should populate redaction and signing-in guard:
+/// covers OS key typing, mouse paste, AutoFill, and >60s pauses whenever no agent is driving.
+fn is_non_agent_password_event(
+    agent_acting: bool,
+    last_human_key: Option<Instant>,
+    last_agent_action: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if is_human_key_fresh(last_human_key, last_agent_action, now) {
+        return true;
+    }
+    if agent_acting {
+        return false;
+    }
+    last_agent_action
+        .is_none_or(|agent_at| now.saturating_duration_since(agent_at) >= AGENT_ACTION_COOLDOWN)
 }
 
 fn is_eligible_capture(ctx: &LoginFrameContext) -> bool {
@@ -848,40 +965,60 @@ mod tests {
             "https://app.northwind.example/login",
         );
 
-        // Human types password -> immediately marks signing_in and records blind_secrets.
+        // Human types password -> immediately marks signing_in and sets single active_typing_secret slot.
         let typing = store.handle_message(
             &c,
             LoginScriptPayload::Typing {
                 has_value: true,
-                password: "S3cr3t&Pass+1!".into(),
+                password: ZeroizedString::new("S3cr3t&Pass+1!"),
                 username: "alice@northwind.example".into(),
                 title: "Northwind".into(),
             },
             Some(t0),
+            false,
             t0,
         );
         assert!(store.is_signing_in("tab-1", t0));
-        assert_eq!(typing.blind_secrets.len(), 1);
-        assert_eq!(typing.blind_secrets[0].as_str(), "S3cr3t&Pass+1!");
+        assert!(typing.blind_secrets.is_empty());
+        assert_eq!(
+            typing
+                .active_typing_secret
+                .as_ref()
+                .and_then(|s| s.as_deref())
+                .map(String::as_str),
+            Some("S3cr3t&Pass+1!")
+        );
 
-        // Form submits -> clears signing_in guard, holds submission pending navigation.
+        // Form submits -> clears live slot, records finalized blind_secret, holds brief post-submit guard.
         let sub = store.handle_message(
             &c,
             LoginScriptPayload::Submit {
                 mode: "form".into(),
                 username: "alice@northwind.example".into(),
-                password: "S3cr3t&Pass+1!".into(),
+                password: ZeroizedString::new("S3cr3t&Pass+1!"),
                 title: "Northwind".into(),
             },
             Some(t0),
+            false,
             t0 + Duration::from_secs(1),
         );
-        assert!(!store.is_signing_in("tab-1", t0 + Duration::from_secs(1)));
+        assert!(store.is_signing_in("tab-1", t0 + Duration::from_secs(1)));
+        assert!(!store.is_signing_in("tab-1", t0 + Duration::from_secs(1) + POST_SUBMIT_GUARD));
+        assert!(matches!(sub.active_typing_secret, Some(None)));
+        assert_eq!(sub.blind_secrets.len(), 1);
+        assert_eq!(sub.blind_secrets[0].as_str(), "S3cr3t&Pass+1!");
         assert!(sub.offer_changed.is_none());
 
-        // Navigation to dashboard completes without password field -> promotes offer.
+        // Navigation to dashboard completes without password field -> lifts post-submit guard & promotes offer.
         let t2 = t0 + Duration::from_secs(2);
         let _ = store.on_page_load("tab-1", true, "https://app.northwind.example/dashboard", t2);
+        let _ = store.on_page_load(
+            "tab-1",
+            false,
+            "https://app.northwind.example/dashboard",
+            t2,
+        );
+        assert!(!store.is_signing_in("tab-1", t2));
         let c2 = ctx(
             "https://app.northwind.example/dashboard",
             "https://app.northwind.example/dashboard",
@@ -894,6 +1031,7 @@ mod tests {
                 title: "Dashboard".into(),
             },
             Some(t0),
+            false,
             t2,
         );
         let meta = ready
@@ -932,10 +1070,11 @@ mod tests {
             LoginScriptPayload::Submit {
                 mode: "click".into(),
                 username: "bob".into(),
-                password: "spa-password!".into(),
+                password: ZeroizedString::new("spa-password!"),
                 title: "SPA".into(),
             },
             Some(t0),
+            false,
             t0,
         );
 
@@ -947,6 +1086,7 @@ mod tests {
                 title: "SPA".into(),
             },
             Some(t0),
+            false,
             t0 + Duration::from_millis(100),
         );
         let gen1 = fs1.schedule_spa_settle.expect("should schedule 2s settle");
@@ -968,10 +1108,11 @@ mod tests {
             LoginScriptPayload::Submit {
                 mode: "click".into(),
                 username: "bob".into(),
-                password: "wrong-password".into(),
+                password: ZeroizedString::new("wrong-password"),
                 title: "SPA".into(),
             },
             Some(t1),
+            false,
             t1,
         );
         let fs2 = store.handle_message(
@@ -982,6 +1123,7 @@ mod tests {
                 title: "SPA".into(),
             },
             Some(t1),
+            false,
             t1 + Duration::from_millis(100),
         );
         let gen2 = fs2.schedule_spa_settle.unwrap();
@@ -994,6 +1136,7 @@ mod tests {
                 title: "SPA".into(),
             },
             Some(t1),
+            false,
             t1 + Duration::from_millis(500),
         );
         let settled = store.complete_spa_settle("tab-1", gen2, t1 + Duration::from_secs(3));
@@ -1020,6 +1163,7 @@ mod tests {
                 title: "Sign in".into(),
             },
             Some(t0),
+            false,
             t0,
         );
 
@@ -1030,10 +1174,11 @@ mod tests {
             LoginScriptPayload::Submit {
                 mode: "enter".into(),
                 username: String::new(),
-                password: "carol-secret-pw".into(),
+                password: ZeroizedString::new("carol-secret-pw"),
                 title: "Sign in".into(),
             },
             Some(t1),
+            false,
             t1,
         );
 
@@ -1051,6 +1196,7 @@ mod tests {
                 title: "2FA".into(),
             },
             Some(t1),
+            false,
             t2,
         );
         assert!(otp_state.offer_changed.is_none());
@@ -1070,6 +1216,7 @@ mod tests {
                 title: "Home".into(),
             },
             Some(t1),
+            false,
             t3,
         );
         let meta = done.offer_changed.flatten().expect("offer ready after 2FA");
@@ -1099,10 +1246,11 @@ mod tests {
             LoginScriptPayload::Submit {
                 mode: "form".into(),
                 username: "u".into(),
-                password: "wrong".into(),
+                password: ZeroizedString::new("wrong"),
                 title: "Portal".into(),
             },
             Some(t0),
+            false,
             t0,
         );
         let _ = store.on_http_response("tab-1", Some(401));
@@ -1118,11 +1266,12 @@ mod tests {
                 title: "After".into(),
             },
             Some(t0),
+            false,
             t0,
         );
         assert!(after.offer_changed.is_none());
 
-        // Plain HTTP never offers, though typing still records blind_secrets.
+        // Plain HTTP never offers, though submit still records blind_secrets.
         let http_ctx = ctx(
             "http://insecure.example.com/login",
             "http://insecure.example.com/login",
@@ -1132,10 +1281,11 @@ mod tests {
             LoginScriptPayload::Submit {
                 mode: "form".into(),
                 username: "u".into(),
-                password: "http-pw-secret".into(),
+                password: ZeroizedString::new("http-pw-secret"),
                 title: "Insecure".into(),
             },
             Some(t0),
+            false,
             t0,
         );
         assert_eq!(http_sub.blind_secrets.len(), 1);
@@ -1151,6 +1301,7 @@ mod tests {
                 title: "Home".into(),
             },
             Some(t0),
+            false,
             t0,
         );
         assert!(http_fs.offer_changed.is_none());
@@ -1166,10 +1317,11 @@ mod tests {
             LoginScriptPayload::Submit {
                 mode: "form".into(),
                 username: "u".into(),
-                password: "priv-pw-secret".into(),
+                password: ZeroizedString::new("priv-pw-secret"),
                 title: "Priv".into(),
             },
             Some(t0),
+            false,
             t0,
         );
         let _ = store.on_page_load("tab-1", true, "https://private.example.com/home", t0);
@@ -1184,6 +1336,7 @@ mod tests {
                 title: "Home".into(),
             },
             Some(t0),
+            false,
             t0,
         );
         assert!(priv_fs.offer_changed.is_none());
@@ -1199,10 +1352,11 @@ mod tests {
             LoginScriptPayload::Submit {
                 mode: "form".into(),
                 username: "u".into(),
-                password: "remote-pw-secret".into(),
+                password: ZeroizedString::new("remote-pw-secret"),
                 title: "Remote".into(),
             },
             Some(t0),
+            false,
             t0,
         );
         let _ = store.on_page_load("tab-1", true, "https://remote.example.com/home", t0);
@@ -1217,22 +1371,26 @@ mod tests {
                 title: "Home".into(),
             },
             Some(t0),
+            false,
             t0,
         );
         assert!(remote_fs.offer_changed.is_none());
 
-        // No OS key event (AutoFill / agent synthetic typing) never offers.
-        let _ = store.handle_message(
+        // No OS key event (AutoFill / paste) never offers, but STILL redacts when no agent is driving!
+        let autofill_sub = store.handle_message(
             &c,
             LoginScriptPayload::Submit {
                 mode: "form".into(),
                 username: "u".into(),
-                password: "autofilled-pw".into(),
+                password: ZeroizedString::new("autofilled-pw"),
                 title: "Portal".into(),
             },
             None,
+            false,
             t0,
         );
+        assert_eq!(autofill_sub.blind_secrets.len(), 1);
+        assert_eq!(autofill_sub.blind_secrets[0].as_str(), "autofilled-pw");
         let _ = store.on_page_load("tab-1", true, "https://portal.example.com/home", t0);
         let no_key_fs = store.handle_message(
             &ctx(
@@ -1245,6 +1403,7 @@ mod tests {
                 title: "Home".into(),
             },
             None,
+            false,
             t0,
         );
         assert!(no_key_fs.offer_changed.is_none());
@@ -1255,10 +1414,11 @@ mod tests {
             LoginScriptPayload::Submit {
                 mode: "form".into(),
                 username: "u".into(),
-                password: "human-then-agent".into(),
+                password: ZeroizedString::new("human-then-agent"),
                 title: "Portal".into(),
             },
             Some(t0),
+            false,
             t0,
         );
         let _ = store.on_agent_action("tab-1", t0 + Duration::from_millis(50));
@@ -1279,6 +1439,7 @@ mod tests {
                 title: "Home".into(),
             },
             Some(t0),
+            false,
             t0 + Duration::from_secs(1),
         );
         assert!(agent_fs.offer_changed.is_none());
@@ -1302,10 +1463,11 @@ mod tests {
             LoginScriptPayload::Submit {
                 mode: "form".into(),
                 username: "dev@gmail.com".into(),
-                password: "google-secret-pw".into(),
+                password: ZeroizedString::new("google-secret-pw"),
                 title: "Sign in - Google Accounts".into(),
             },
             Some(t0),
+            false,
             t0,
         );
 
@@ -1323,6 +1485,7 @@ mod tests {
                 title: "Client App".into(),
             },
             Some(t0),
+            false,
             t1,
         );
         let meta = ready
@@ -1353,10 +1516,11 @@ mod tests {
             LoginScriptPayload::Submit {
                 mode: "enter".into(),
                 username: "apple@icloud.com".into(),
-                password: "apple-secret-pw".into(),
+                password: ZeroizedString::new("apple-secret-pw"),
                 title: String::new(),
             },
             Some(t2),
+            false,
             t2,
         );
         // Unrelated navigation before sign-in succeeds wipes submission.
@@ -1374,8 +1538,213 @@ mod tests {
                 title: "News".into(),
             },
             Some(t2),
+            false,
             t2 + Duration::from_secs(1),
         );
         assert!(unrelated_fs.offer_changed.is_none());
+    }
+
+    #[test]
+    fn p0_1_p1_1_p1_2_p2_2_typing_slot_frame_isolation_paste_guard_and_non_http_nav() {
+        let store = LoginCaptureStore::default();
+        let t0 = Instant::now();
+        let main_ctx = ctx(
+            "https://app.example.com/login",
+            "https://app.example.com/login",
+        );
+        let evil_iframe = LoginFrameContext {
+            tab_id: "tab-1".into(),
+            owner_agent_id: "agent-local".into(),
+            frame_url: "https://ads.evil.example/frame".into(),
+            page_url: "https://app.example.com/login".into(),
+            page_title: "Login".into(),
+            is_main_frame: false,
+            is_private: false,
+        };
+
+        // P0-1: Short prefix ("com") does NOT populate active_typing_secret or blind_secrets.
+        let short = store.handle_message(
+            &main_ctx,
+            LoginScriptPayload::Typing {
+                has_value: true,
+                password: ZeroizedString::new("com"),
+                username: String::new(),
+                title: "Login".into(),
+            },
+            Some(t0),
+            false,
+            t0,
+        );
+        assert!(short.blind_secrets.is_empty());
+        assert!(matches!(short.active_typing_secret, Some(None)));
+        assert!(store.is_signing_in("tab-1", t0));
+
+        // P1-1: Unrelated iframe sending Blur or empty Submit CANNOT clear main frame's typing guard!
+        let iframe_blur = store.handle_message(
+            &evil_iframe,
+            LoginScriptPayload::Blur { has_value: false },
+            Some(t0),
+            false,
+            t0 + Duration::from_millis(100),
+        );
+        assert!(iframe_blur.active_typing_secret.is_none());
+        assert!(store.is_signing_in("tab-1", t0 + Duration::from_millis(100)));
+
+        let _ = store.handle_message(
+            &evil_iframe,
+            LoginScriptPayload::Submit {
+                mode: "form".into(),
+                username: String::new(),
+                password: ZeroizedString::new(""),
+                title: String::new(),
+            },
+            Some(t0),
+            false,
+            t0 + Duration::from_millis(150),
+        );
+        assert!(store.is_signing_in("tab-1", t0 + Duration::from_millis(150)));
+
+        // P1-1: While agent is acting, synthetic Typing/Submit does NOT clear guard or record secrets.
+        let agent_typing = store.handle_message(
+            &main_ctx,
+            LoginScriptPayload::Typing {
+                has_value: false,
+                password: ZeroizedString::new(""),
+                username: String::new(),
+                title: String::new(),
+            },
+            None,
+            true,
+            t0 + Duration::from_millis(200),
+        );
+        assert!(agent_typing.active_typing_secret.is_none());
+        assert!(store.is_signing_in("tab-1", t0 + Duration::from_millis(200)));
+
+        // Owning frame blur clears active_typing_secret; empty blur clears guard.
+        let own_blur = store.handle_message(
+            &main_ctx,
+            LoginScriptPayload::Blur { has_value: false },
+            Some(t0),
+            false,
+            t0 + Duration::from_millis(300),
+        );
+        assert!(matches!(own_blur.active_typing_secret, Some(None)));
+        assert!(!store.is_signing_in("tab-1", t0 + Duration::from_millis(300)));
+
+        // P1-2: Mouse-paste / AutoFill / >60s pause (no recent KeyDown, !agent_acting) STILL guards & redacts.
+        let t_late = t0 + Duration::from_secs(120);
+        let pasted = store.handle_message(
+            &main_ctx,
+            LoginScriptPayload::Typing {
+                has_value: true,
+                password: ZeroizedString::new("PastedSecret#99"),
+                username: "alice".into(),
+                title: "Login".into(),
+            },
+            None,
+            false,
+            t_late,
+        );
+        assert!(store.is_signing_in("tab-1", t_late));
+        assert_eq!(
+            pasted
+                .active_typing_secret
+                .as_ref()
+                .and_then(|s| s.as_deref())
+                .map(String::as_str),
+            Some("PastedSecret#99")
+        );
+
+        let pasted_sub = store.handle_message(
+            &main_ctx,
+            LoginScriptPayload::Submit {
+                mode: "click".into(),
+                username: "alice".into(),
+                password: ZeroizedString::new("PastedSecret#99"),
+                title: "Login".into(),
+            },
+            None,
+            false,
+            t_late + Duration::from_secs(1),
+        );
+        assert_eq!(pasted_sub.blind_secrets.len(), 1);
+        assert_eq!(pasted_sub.blind_secrets[0].as_str(), "PastedSecret#99");
+        // Post-submit guard stays active for POST_SUBMIT_GUARD (5s) for in-flight XHR/fetch.
+        assert!(store.is_signing_in("tab-1", t_late + Duration::from_secs(3)));
+        assert!(!store.is_signing_in("tab-1", t_late + Duration::from_secs(1) + POST_SUBMIT_GUARD));
+
+        // P2-2: Non-HTTP(S) navigation (about:blank / file:// / data:) wipes submitted & offer.
+        let t_nav = t_late + Duration::from_secs(10);
+        let _ = store.handle_message(
+            &main_ctx,
+            LoginScriptPayload::Submit {
+                mode: "form".into(),
+                username: "alice".into(),
+                password: ZeroizedString::new("OfferPassword#1"),
+                title: "Login".into(),
+            },
+            Some(t_nav),
+            false,
+            t_nav,
+        );
+        let _ = store.on_page_load("tab-1", true, "about:blank", t_nav + Duration::from_secs(1));
+        let after_blank = store.handle_message(
+            &ctx("about:blank", "about:blank"),
+            LoginScriptPayload::FieldState {
+                has_password_field: false,
+                has_otp_field: false,
+                title: String::new(),
+            },
+            Some(t_nav),
+            false,
+            t_nav + Duration::from_secs(1),
+        );
+        assert!(after_blank.offer_changed.is_none());
+
+        // Also verify an already-promoted offer is dropped on navigating to file:/// or data:.
+        let t_offer = t_nav + Duration::from_secs(5);
+        let _ = store.handle_message(
+            &main_ctx,
+            LoginScriptPayload::Submit {
+                mode: "form".into(),
+                username: "alice".into(),
+                password: ZeroizedString::new("OfferPassword#2"),
+                title: "Login".into(),
+            },
+            Some(t_offer),
+            false,
+            t_offer,
+        );
+        let _ = store.on_page_load(
+            "tab-1",
+            true,
+            "https://app.example.com/home",
+            t_offer + Duration::from_secs(1),
+        );
+        let promoted = store.handle_message(
+            &ctx(
+                "https://app.example.com/home",
+                "https://app.example.com/home",
+            ),
+            LoginScriptPayload::FieldState {
+                has_password_field: false,
+                has_otp_field: false,
+                title: "Home".into(),
+            },
+            Some(t_offer),
+            false,
+            t_offer + Duration::from_secs(1),
+        );
+        assert!(promoted.offer_changed.flatten().is_some());
+        let wiped = store.on_page_load(
+            "tab-1",
+            true,
+            "file:///tmp/notes.html",
+            t_offer + Duration::from_secs(2),
+        );
+        assert_eq!(wiped.offer_changed, Some(None));
+        assert!(store
+            .pending_offer("tab-1", t_offer + Duration::from_secs(2))
+            .is_none());
     }
 }

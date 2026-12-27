@@ -986,11 +986,20 @@ impl<'a> DriveBackend for LiveBackend<'a> {
                 }
             };
             drop(acting);
-            let secrets = self.manager.blind_secrets_for(self.agent_id, None);
+            let scope_tab = super::redaction_scope_tab(
+                self.manager,
+                self.agent_id,
+                &method,
+                tab_hint.as_deref(),
+                &outcome,
+            );
+            let secrets = self
+                .manager
+                .blind_secrets_for(self.agent_id, scope_tab.as_deref());
             let mut outcome = outcome;
             match &mut outcome {
-                Ok(val) => redact_value(val, &secrets),
-                Err(err) => *err = redact_text(err, &secrets),
+                Ok(val) => redact_value_preexpanded(val, &secrets),
+                Err(err) => *err = redact_text_preexpanded(err, &secrets),
             }
             outcome
         })

@@ -1691,18 +1691,761 @@ fn gap1_browser_manager_records_typed_password_variants_and_guards_signing_in() 
             { "requestBody": r#"{"pw":"P@ss\u0026word+1"}"# },
         ]
     });
-    redact_value(&mut net_payload, &secrets);
+    redact_value_preexpanded(&mut net_payload, &secrets);
     let dumped = serde_json::to_string(&net_payload).unwrap();
     assert!(!dumped.contains("P%40ss"));
     assert!(!dumped.contains(r"P@ss\u0026"));
 
-    // Agent action drops pending login capture, clears signing-in guard, and KEEPS redaction tokens.
+    // Submit promotes finalized password to persistent blind_secrets.
+    manager.handle_login_message(
+        "agent-1",
+        tab_id,
+        "https://app.example.com/login".into(),
+        true,
+        false,
+        &json!({
+            "kind": "submit",
+            "mode": "form",
+            "password": "P@ss&word+1",
+            "username": "alice@example.com",
+            "title": "Sign in",
+        })
+        .to_string(),
+    );
+
+    // Agent action drops pending login capture, clears signing-in guard, and KEEPS finalized redaction tokens.
     manager.drop_login_capture_for_agent_action(tab_id);
     assert!(!manager.is_signing_in(tab_id));
     assert!(manager.pending_login_offer(tab_id).is_none());
     assert!(!manager
         .blind_secrets_for("agent-1", Some(tab_id))
         .is_empty());
+
+    crate::person::release_person_lock(tab_id);
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn p0_1_no_prefix_pollution_and_per_tab_redaction_scoping() {
+    use std::sync::Arc;
+
+    struct DummyHost;
+    impl crate::Host for DummyHost {
+        fn window(&self) -> Result<crate::ParentView, String> {
+            Err("no window".into())
+        }
+        fn state_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn cache_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn videos_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn tabs_changed(&self) {}
+        fn downloaded(&self, _download: &crate::BrowserDownload) {}
+        fn acting(&self, _agent_id: &str) {}
+        fn shortcut(&self, _shortcut: crate::BrowserShortcut) {}
+    }
+
+    let manager = BrowserManager::new(Arc::new(DummyHost));
+    let tab_a = "tab-p01-a";
+    let tab_b = "tab-p01-b";
+    crate::person::note_typed_for_test(tab_a);
+
+    // Simulate incremental keystrokes starting with common English/URL words.
+    for prefix in ["com", "comp", "compl", "comple", "complex", "complex!99"] {
+        manager.handle_login_message(
+            "agent-1",
+            tab_a,
+            "https://app.example.com/login".into(),
+            true,
+            false,
+            &json!({
+                "kind": "typing",
+                "hasValue": true,
+                "password": prefix,
+                "username": "alice",
+                "title": "Sign in",
+            })
+            .to_string(),
+        );
+    }
+
+    let while_typing = manager.blind_secrets_for("agent-1", Some(tab_a));
+    assert!(while_typing.iter().any(|s| s == "complex!99"));
+    // None of the earlier prefixes may have been accumulated!
+    for prefix in ["com", "comp", "compl", "comple", "complex"] {
+        assert!(
+            !while_typing.iter().any(|s| s == prefix),
+            "prefix {prefix:?} must not pollute blind_secrets: {while_typing:?}"
+        );
+    }
+
+    // Normal URLs containing "com" or "complex" are untouched.
+    let mut url_payload = json!({ "url": "https://complex.example.com/app", "body": "complex!99" });
+    redact_value_preexpanded(&mut url_payload, &while_typing);
+    assert_eq!(url_payload["url"], json!("https://complex.example.com/app"));
+    assert_eq!(url_payload["body"], json!("••••••••"));
+
+    // Submitting clears the live slot and persists only the finalized password on tab_a.
+    manager.handle_login_message(
+        "agent-1",
+        tab_a,
+        "https://app.example.com/login".into(),
+        true,
+        false,
+        &json!({
+            "kind": "submit",
+            "mode": "form",
+            "password": "complex!99",
+            "username": "alice",
+            "title": "Sign in",
+        })
+        .to_string(),
+    );
+
+    // Tab B does NOT inherit tab A's secrets when scoped to tab_b.
+    assert!(manager.blind_secrets_for("agent-1", Some(tab_b)).is_empty());
+
+    // `redaction_scope_tab` scopes single-tab results to tab_b, and widens when `"tabs"` is present.
+    assert_eq!(
+        redaction_scope_tab(
+            &manager,
+            "agent-1",
+            "browser.network",
+            Some(tab_b),
+            &Ok(json!({ "tabId": tab_b, "calls": [] })),
+        ),
+        Some(tab_b.to_owned())
+    );
+    assert_eq!(
+        redaction_scope_tab(
+            &manager,
+            "agent-1",
+            "browser.state",
+            Some(tab_b),
+            &Ok(json!({ "tabId": tab_b, "tabs": [] })),
+        ),
+        None
+    );
+
+    crate::person::release_person_lock(tab_a);
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn p1_1_login_js_requires_is_trusted_and_supports_paste_and_trusted_programmatic_submit() {
+    let rt = rquickjs::Runtime::new().unwrap();
+    let ctx = rquickjs::Context::full(&rt).unwrap();
+
+    let raw: String = ctx.with(|ctx| {
+        let harness = format!(
+            r#"(() => {{
+                const posted = [];
+                const listeners = {{}};
+                const topMarked = [];
+                const doc = {{
+                    title: "Sign in",
+                    addEventListener: (ev, fn) => {{ (listeners[ev] = listeners[ev] || []).push(fn); }},
+                    querySelectorAll: () => [pw],
+                    createTreeWalker: () => ({{ nextNode: () => null }}),
+                }};
+                const form = {{
+                    tagName: "FORM",
+                    querySelectorAll: () => [pw],
+                    ownerDocument: doc,
+                }};
+                const pw = {{
+                    tagName: "INPUT",
+                    type: "password",
+                    value: "UntrustedPw!",
+                    form,
+                    disabled: false,
+                    hidden: false,
+                    isConnected: true,
+                    labels: [],
+                    ownerDocument: doc,
+                    getAttribute: (k) => (k === "type" ? "password" : null),
+                    closest: () => null,
+                    getBoundingClientRect: () => ({{ width: 100, height: 24 }}),
+                    compareDocumentPosition: () => 0,
+                }};
+                doc.documentElement = {{ tagName: "HTML" }};
+                globalThis.window = globalThis;
+                globalThis.top = {{ __sikemuxMarkBlind: (el) => topMarked.push(el) }};
+                globalThis.document = doc;
+                globalThis.NodeFilter = {{ SHOW_ELEMENT: 1 }};
+                globalThis.Node = {{ DOCUMENT_POSITION_FOLLOWING: 4 }};
+                globalThis.getComputedStyle = () => ({{ display: "block", visibility: "visible", opacity: "1" }});
+                globalThis.MutationObserver = class {{ observe() {{}} }};
+                globalThis.addEventListener = () => {{}};
+                globalThis.setTimeout = (fn) => fn();
+                globalThis.clearTimeout = () => {{}};
+                globalThis.queueMicrotask = (fn) => fn();
+                globalThis.webkit = {{
+                    messageHandlers: {{
+                        sikemuxLogin: {{ postMessage: (msg) => posted.push(JSON.parse(msg)) }},
+                    }},
+                }};
+
+                {LOGIN_SCRIPT}
+
+                const fire = (ev, obj) => {{
+                    for (const fn of listeners[ev] || []) fn(obj);
+                }};
+
+                // Untrusted events from page scripts must ALL be ignored!
+                fire("focusin", {{ isTrusted: false, target: pw, composedPath: () => [pw] }});
+                fire("input", {{ isTrusted: false, target: pw, composedPath: () => [pw] }});
+                fire("focusout", {{ isTrusted: false, target: pw, composedPath: () => [pw] }});
+                fire("keydown", {{ isTrusted: false, key: "Enter", target: pw, composedPath: () => [pw] }});
+                fire("submit", {{ isTrusted: false, target: form }});
+                const afterUntrusted = posted.length;
+
+                // Trusted paste records typing + marks top.__sikemuxMarkBlind across same-origin frames.
+                pw.value = "TrustedPasted#1";
+                fire("paste", {{ isTrusted: true, target: pw, composedPath: () => [pw] }});
+
+                // Programmatic submit AFTER trusted input IS accepted.
+                fire("submit", {{ isTrusted: false, target: form }});
+
+                return JSON.stringify({{ afterUntrusted, posted, topMarkedCount: topMarked.length }});
+            }})()"#,
+            LOGIN_SCRIPT = crate::LOGIN_SCRIPT,
+        );
+        ctx.eval::<String, _>(harness.as_str()).unwrap()
+    });
+
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["afterUntrusted"], json!(0));
+    assert!(parsed["topMarkedCount"].as_u64().unwrap() >= 1);
+    let posted = parsed["posted"].as_array().unwrap();
+    assert!(posted
+        .iter()
+        .any(|m| m["kind"] == "typing" && m["password"] == "TrustedPasted#1"));
+    assert!(posted
+        .iter()
+        .any(|m| m["kind"] == "submit" && m["password"] == "TrustedPasted#1"));
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn p1_2_recorder_js_scrubs_broad_keys_url_query_response_body_and_live_passwords() {
+    let rt = rquickjs::Runtime::new().unwrap();
+    let ctx = rquickjs::Context::full(&rt).unwrap();
+
+    let raw: String = ctx.with(|ctx| {
+        let harness = format!(
+            r#"(() => {{
+                const pwEl = {{
+                    tagName: "INPUT",
+                    type: "password",
+                    value: "LiveField#77",
+                    isConnected: true,
+                    getAttribute: (k) => (k === "type" ? "password" : null),
+                }};
+                globalThis.document = {{
+                    addEventListener: () => {{}},
+                    querySelectorAll: () => [pwEl],
+                }};
+                globalThis.window = globalThis;
+                globalThis.top = globalThis;
+                globalThis.console = {{ log() {{}}, info() {{}}, warn() {{}}, error() {{}}, debug() {{}} }};
+                globalThis.location = {{ href: "https://app.example/login", origin: "https://app.example" }};
+                globalThis.performance = {{ now: () => 10 }};
+                globalThis.addEventListener = () => {{}};
+                globalThis.URLSearchParams = class {{
+                    constructor(init) {{
+                        this._pairs = [];
+                        if (Array.isArray(init)) {{
+                            for (const [k, v] of init) this._pairs.push([String(k), String(v)]);
+                        }} else if (typeof init === "string") {{
+                            for (const part of init.split("&")) {{
+                                if (!part) continue;
+                                const i = part.indexOf("=");
+                                const k = decodeURIComponent((i >= 0 ? part.slice(0, i) : part).replace(/\+/g, " "));
+                                const v = decodeURIComponent((i >= 0 ? part.slice(i + 1) : "").replace(/\+/g, " "));
+                                this._pairs.push([k, v]);
+                            }}
+                        }}
+                    }}
+                    keys() {{ return this._pairs.map(([k]) => k); }}
+                    getAll(key) {{ return this._pairs.filter(([k]) => k === key).map(([, v]) => v); }}
+                    set(key, val) {{
+                        let replaced = false;
+                        this._pairs = this._pairs.filter(([k]) => {{
+                            if (k !== key) return true;
+                            if (!replaced) {{ replaced = true; return true; }}
+                            return false;
+                        }}).map(([k, v]) => (k === key ? [k, val] : [k, v]));
+                        if (!replaced) this._pairs.push([key, val]);
+                    }}
+                    toString() {{
+                        return this._pairs.map(([k, v]) => `${{encodeURIComponent(k)}}=${{encodeURIComponent(v)}}`).join("&");
+                    }}
+                }};
+                globalThis.fetch = () => Promise.resolve({{
+                    status: 200,
+                    statusText: "OK",
+                    headers: {{ get: () => "application/json" }},
+                    clone: () => ({{ text: () => Promise.resolve('{{"ok":true,"secret":"RespSecret!9"}}') }}),
+                }});
+                class MockXhr {{
+                    constructor() {{ this._listeners = {{}}; this.responseType = ""; this.status = 200; this.statusText = "OK"; this.responseText = '{{"j_password":"EchoedResp#2","bypass":"keep-me"}}'; }}
+                    open() {{}}
+                    setRequestHeader() {{}}
+                    abort() {{}}
+                    getResponseHeader() {{ return "application/json"; }}
+                    addEventListener(ev, fn) {{ (this._listeners[ev] = this._listeners[ev] || []).push(fn); }}
+                    send() {{ for (const fn of this._listeners.loadend || []) fn.call(this); }}
+                }}
+                globalThis.XMLHttpRequest = MockXhr;
+
+                {RECORDER_SCRIPT}
+
+                // Broad field names + query param + arbitrary field holding live password input value
+                window.fetch("https://app.example/api/login?pwd=QueryPwd99&user=alice", {{
+                    method: "POST",
+                    body: JSON.stringify({{
+                        pw: "ShortPwKey!1",
+                        pass: "PassKey!2",
+                        password_confirmation: "ConfirmPw!3",
+                        arbitrary_f1: "LiveField#77",
+                        bypass: "keep-bypass",
+                        compass: "keep-compass",
+                    }}),
+                }});
+                const xhr = new XMLHttpRequest();
+                xhr.open("POST", "https://app.example/api/form?j_password=UrlJavaPw88");
+                xhr.send("user[password]=BracketPw!4&username=alice");
+
+                const records = ({RECORDS_SCRIPT});
+                return JSON.stringify(records.network(10, null, null, null, null));
+            }})()"#,
+            RECORDER_SCRIPT = crate::RECORDER_SCRIPT,
+            RECORDS_SCRIPT = crate::RECORDS_SCRIPT,
+        );
+        ctx.eval::<String, _>(harness.as_str()).unwrap()
+    });
+
+    for leaked in [
+        "QueryPwd99",
+        "ShortPwKey!1",
+        "PassKey!2",
+        "ConfirmPw!3",
+        "LiveField#77",
+        "UrlJavaPw88",
+        "BracketPw!4",
+        "EchoedResp#2",
+    ] {
+        assert!(
+            !raw.contains(leaked),
+            "P1-2 regression: {leaked:?} leaked in recorder.js output: {raw}"
+        );
+    }
+    assert!(raw.contains("keep-bypass"));
+    assert!(raw.contains("keep-compass"));
+    assert!(raw.contains("keep-me"));
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn p1_3_page_js_masks_passwords_in_open_shadow_dom_same_origin_iframe_and_react_remount() {
+    let rt = rquickjs::Runtime::new().unwrap();
+    let ctx = rquickjs::Context::full(&rt).unwrap();
+
+    let raw: String = ctx.with(|ctx| {
+        let harness = format!(
+            r##"(() => {{
+                const makeInput = (doc, root, attrs, value) => ({{
+                    tagName: "INPUT",
+                    nodeType: 1,
+                    type: attrs.type || "text",
+                    id: attrs.id || "",
+                    name: attrs.name || "",
+                    value,
+                    disabled: false,
+                    readOnly: false,
+                    hidden: false,
+                    isConnected: true,
+                    labels: [],
+                    innerText: "",
+                    textContent: "",
+                    parentElement: null,
+                    children: [],
+                    ownerDocument: doc,
+                    getRootNode: () => root,
+                    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+                    setAttribute: (k, v) => {{ attrs[k] = String(v); }},
+                    hasAttribute: (k) => k in attrs,
+                    matches: (sel) => sel.includes("input"),
+                    closest: () => null,
+                    querySelectorAll: () => [],
+                    getBoundingClientRect: () => ({{ left: 10, top: 10, right: 210, bottom: 40, width: 200, height: 30 }}),
+                    compareDocumentPosition: () => 4,
+                }});
+
+                // 1. Open Shadow DOM password input (initially type="password", then toggled to "text")
+                const shadowAttrs = {{ type: "password", id: "sh-pw" }};
+                const shadowRoot = {{
+                    nodeType: 11,
+                    addEventListener: () => {{}},
+                    querySelectorAll: (sel) => (sel === "#sh-pw" || sel === "input" ? [shadowPw] : []),
+                }};
+                // 2. Same-origin iframe password input (initially type="password", then toggled to "text")
+                const iframeAttrs = {{ type: "password", id: "if-pw" }};
+                const iframeDoc = {{
+                    nodeType: 9,
+                    defaultView: null,
+                    addEventListener: () => {{}},
+                    querySelectorAll: (sel) => (sel === "#if-pw" || sel === "input" ? [iframePw] : []),
+                    createTreeWalker: (_root, what) => {{
+                        const nodes = what === 4 ? [] : [iframePw];
+                        let i = 0;
+                        return {{ nextNode: () => (i < nodes.length ? nodes[i++] : null) }};
+                    }},
+                }};
+                // 3. React remounted password input (never seen as type="password", mounted as type="text" name="currentPassword")
+                const remountAttrs = {{ type: "text", name: "currentPassword", id: "react-pw" }};
+
+                const doc = {{
+                    nodeType: 9,
+                    title: "Sign in",
+                    readyState: "complete",
+                    defaultView: null,
+                    addEventListener: () => {{}},
+                    querySelectorAll: (sel) => (sel === "#react-pw" || sel === "input" ? [remountPw] : []),
+                    querySelector: () => null,
+                    elementFromPoint: () => remountPw,
+                    elementsFromPoint: () => [remountPw],
+                    createTreeWalker: (root, what) => {{
+                        const nodes =
+                            what === 4
+                                ? []
+                                : root === shadowRoot
+                                  ? [shadowPw]
+                                  : root === iframeDoc
+                                    ? [iframePw]
+                                    : [shadowHost, iframeEl, remountPw];
+                        let i = 0;
+                        return {{ nextNode: () => (i < nodes.length ? nodes[i++] : null) }};
+                    }},
+                }};
+                const shadowPw = makeInput(doc, shadowRoot, shadowAttrs, "ShadowS3cr3t!");
+                const iframePw = makeInput(iframeDoc, iframeDoc, iframeAttrs, "IframeS3cr3t!");
+                const remountPw = makeInput(doc, doc, remountAttrs, "RemountS3cr3t!");
+                const shadowHost = {{
+                    tagName: "DIV",
+                    nodeType: 1,
+                    shadowRoot,
+                    ownerDocument: doc,
+                    getRootNode: () => doc,
+                    getBoundingClientRect: () => ({{ left: 0, top: 0, right: 200, bottom: 50, width: 200, height: 50 }}),
+                    compareDocumentPosition: () => 4,
+                }};
+                shadowRoot.host = shadowHost;
+                shadowRoot.ownerDocument = doc;
+                const iframeEl = {{
+                    tagName: "IFRAME",
+                    nodeType: 1,
+                    contentDocument: iframeDoc,
+                    clientLeft: 0,
+                    clientTop: 0,
+                    ownerDocument: doc,
+                    getRootNode: () => doc,
+                    addEventListener: () => {{}},
+                    getBoundingClientRect: () => ({{ left: 0, top: 60, right: 200, bottom: 120, width: 200, height: 60 }}),
+                    compareDocumentPosition: () => 4,
+                }};
+                iframeDoc.documentElement = {{ tagName: "HTML", ownerDocument: iframeDoc, getBoundingClientRect: () => ({{ left: 0, top: 0, width: 200, height: 60 }}) }};
+                iframeDoc.defaultView = {{ frameElement: iframeEl }};
+                doc.documentElement = {{ tagName: "HTML", nodeType: 1, scrollWidth: 1000, scrollHeight: 800, clientWidth: 1000, clientHeight: 800, ownerDocument: doc, getRootNode: () => doc, contains: () => true, getBoundingClientRect: () => ({{ left: 0, top: 0, width: 1000, height: 800 }}) }};
+                doc.body = {{ tagName: "BODY", nodeType: 1, innerText: "Sign in", textContent: "Sign in", scrollWidth: 1000, scrollHeight: 800, children: [], ownerDocument: doc, getRootNode: () => doc, querySelectorAll: () => [], contains: () => true, getBoundingClientRect: () => ({{ left: 0, top: 0, width: 1000, height: 800 }}) }};
+                doc.defaultView = globalThis;
+                globalThis.window = globalThis;
+                globalThis.addEventListener = () => {{}};
+                globalThis.removeEventListener = () => {{}};
+                globalThis.innerWidth = 1000;
+                globalThis.innerHeight = 800;
+                globalThis.scrollX = 0;
+                globalThis.scrollY = 0;
+                globalThis.NodeFilter = {{ SHOW_ELEMENT: 1, SHOW_TEXT: 4 }};
+                globalThis.Node = {{ ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_POSITION_FOLLOWING: 4 }};
+                globalThis.Element = function() {{}};
+                globalThis.HTMLElement = function() {{}};
+                globalThis.ShadowRoot = function() {{}};
+                globalThis.CSS = {{ escape: (s) => s }};
+                globalThis.getComputedStyle = () => ({{ display: "block", visibility: "visible", opacity: "1", pointerEvents: "auto", paddingLeft: "0", paddingTop: "0" }});
+                globalThis.MutationObserver = class {{ observe() {{}} }};
+                globalThis.document = doc;
+                globalThis.location = {{ href: "https://app.example/login", origin: "https://app.example" }};
+
+                {PAGE_SCRIPT}
+
+                // Toggle both shadow DOM and same-origin iframe inputs to type="text" ("Show password")!
+                shadowPw.type = "text";
+                shadowPw.setAttribute("type", "text");
+                iframePw.type = "text";
+                iframePw.setAttribute("type", "text");
+
+                const st = window.__sikemux.state(true, null, false);
+                const shVal = window.__sikemux.valueOf({{ selector: "#sh-pw" }});
+                const ifVal = window.__sikemux.valueOf({{ selector: "#if-pw" }});
+                const reactVal = window.__sikemux.valueOf({{ selector: "#react-pw" }});
+                const shFound = window.__sikemux.find("ShadowS3cr3t!", null);
+                const ifFound = window.__sikemux.find("IframeS3cr3t!", null);
+                const reactFound = window.__sikemux.find("RemountS3cr3t!", null);
+                return JSON.stringify({{ st, shVal, ifVal, reactVal, shFound, ifFound, reactFound }});
+            }})()"##
+        );
+        ctx.eval::<String, _>(harness.as_str()).unwrap_or_else(|e| {
+            let caught = ctx.catch();
+            panic!("QuickJS error {e:?}: {:?}", caught);
+        })
+    });
+
+    for leaked in ["ShadowS3cr3t!", "IframeS3cr3t!", "RemountS3cr3t!"] {
+        assert!(
+            !raw.contains(leaked),
+            "P1-3 regression: {leaked:?} leaked in page.js snapshot: {raw}"
+        );
+    }
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    for key in ["shVal", "ifVal", "reactVal"] {
+        assert_eq!(
+            parsed[key]["value"],
+            json!("••••••••••••"),
+            "expected masked bullet value for {key}, got {}",
+            parsed[key]
+        );
+    }
+    for key in ["shFound", "ifFound", "reactFound"] {
+        assert_eq!(
+            parsed[key]["matches"],
+            json!(0),
+            "expected find() not to match password for {key}, got {}",
+            parsed[key]
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn p2_3_transfer_tab_clears_pending_login_offer_and_notifies_source_desk() {
+    use std::sync::{Arc, Mutex};
+
+    struct TrackingHost {
+        offers: Mutex<Vec<(String, String, Option<crate::LoginOfferMeta>)>>,
+    }
+    impl crate::Host for TrackingHost {
+        fn window(&self) -> Result<crate::ParentView, String> {
+            Err("no window".into())
+        }
+        fn state_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn cache_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn videos_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn tabs_changed(&self) {}
+        fn downloaded(&self, _download: &crate::BrowserDownload) {}
+        fn acting(&self, _agent_id: &str) {}
+        fn shortcut(&self, _shortcut: crate::BrowserShortcut) {}
+        fn login_offer_changed(
+            &self,
+            agent_id: &str,
+            tab_id: &str,
+            offer: Option<crate::LoginOfferMeta>,
+        ) {
+            self.offers
+                .lock()
+                .unwrap()
+                .push((agent_id.to_owned(), tab_id.to_owned(), offer));
+        }
+    }
+
+    let host = Arc::new(TrackingHost {
+        offers: Mutex::new(Vec::new()),
+    });
+    let manager = BrowserManager::new(host.clone());
+    let tab_id = "tab-transfer-1";
+    // Seed a synthetic tab on agent-a's strip so transfer_tab can move it to agent-b.
+    {
+        let mut agents = manager.agents.lock().unwrap();
+        agents
+            .entry("agent-a".into())
+            .or_default()
+            .strip
+            .insert_tab(
+                tab_id.into(),
+                crate::strip::TabPage {
+                    url: "https://app.example.com/login".into(),
+                    ..Default::default()
+                },
+                true,
+                false,
+            );
+    }
+    crate::person::note_typed_for_test(tab_id);
+    manager.handle_login_message(
+        "agent-a",
+        tab_id,
+        "https://app.example.com/login".into(),
+        true,
+        false,
+        &json!({
+            "kind": "submit",
+            "mode": "form",
+            "username": "alice",
+            "password": "TransferPw#1",
+            "title": "App",
+        })
+        .to_string(),
+    );
+    manager.login_on_load(tab_id, true, "https://app.example.com/home");
+    manager.handle_login_message(
+        "agent-a",
+        tab_id,
+        "https://app.example.com/home".into(),
+        true,
+        false,
+        &json!({
+            "kind": "fieldState",
+            "hasPasswordField": false,
+            "hasOtpField": false,
+            "title": "Home",
+        })
+        .to_string(),
+    );
+    assert!(manager.pending_login_offer(tab_id).is_some());
+
+    // Transfer tab to agent-b: pending offer must be wiped and agent-a notified with None,
+    // while finalized blind_secrets remain attached to tab_id so agent-b cannot leak them.
+    manager
+        .transfer_tab(tab_id, "agent-b", true, None)
+        .expect("transfer_tab");
+    assert!(manager.pending_login_offer(tab_id).is_none());
+    let events = host.offers.lock().unwrap();
+    assert!(
+        events
+            .last()
+            .is_some_and(|(desk, id, offer)| desk == "agent-a" && id == tab_id && offer.is_none()),
+        "expected source desk to receive None offer notification, got {events:?}"
+    );
+    assert!(
+        manager
+            .blind_secrets_for("agent-b", Some(tab_id))
+            .iter()
+            .any(|s| s == "TransferPw#1"),
+        "finalized blind_secrets must travel with tab_id after transfer"
+    );
+    crate::person::release_person_lock(tab_id);
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn p0_2_signing_in_guard_blocks_handoff_tab_close_and_wait_tools() {
+    use std::sync::Arc;
+
+    struct DummyHost;
+    impl crate::Host for DummyHost {
+        fn window(&self) -> Result<crate::ParentView, String> {
+            Err("no window".into())
+        }
+        fn state_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn cache_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn videos_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn tabs_changed(&self) {}
+        fn downloaded(&self, _download: &crate::BrowserDownload) {}
+        fn acting(&self, _agent_id: &str) {}
+        fn shortcut(&self, _shortcut: crate::BrowserShortcut) {}
+    }
+
+    let manager = BrowserManager::new(Arc::new(DummyHost));
+    let tab_id = "tab-guard-p02";
+    {
+        let mut agents = manager.agents.lock().unwrap();
+        agents
+            .entry("agent-a".into())
+            .or_default()
+            .strip
+            .insert_tab(
+                tab_id.into(),
+                crate::strip::TabPage {
+                    url: "https://app.example.com/login".into(),
+                    ..Default::default()
+                },
+                true,
+                false,
+            );
+    }
+    crate::person::note_typed_for_test(tab_id);
+    manager.handle_login_message(
+        "agent-a",
+        tab_id,
+        "https://app.example.com/login".into(),
+        true,
+        false,
+        &json!({
+            "kind": "typing",
+            "hasValue": true,
+            "password": "TypingSecret#1",
+            "username": "alice",
+            "title": "Login",
+        })
+        .to_string(),
+    );
+
+    // handoff (to, from, releasePersonLock) and tab.close must all be rejected while signing in!
+    for (method, params) in [
+        (
+            "browser.handoff",
+            json!({ "tabId": tab_id, "_resolvedToAgentId": "agent-b" }),
+        ),
+        (
+            "browser.handoff",
+            json!({ "tabId": tab_id, "releasePersonLock": true }),
+        ),
+        ("browser.tab.close", json!({ "tabId": tab_id })),
+    ] {
+        let req = sikemux_base::cli::protocol::HarnessRequest {
+            id: "req-1".into(),
+            agent_id: Some("agent-a".into()),
+            project: "/tmp".into(),
+            method: method.into(),
+            params,
+        };
+        let err = execute(&manager, &req)
+            .expect_err(&format!("{method} should be blocked during sign-in"));
+        assert!(
+            err.contains("typing a password"),
+            "{method} returned unexpected error: {err}"
+        );
+    }
+
+    // `wait_for` must also reject immediately during sign-in without running script/DOM checks.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let wait_err = rt
+        .block_on(crate::tools::wait::wait_for(
+            &manager,
+            "agent-a",
+            tab_id,
+            &json!({ "script": "1" }),
+            Duration::from_secs(1),
+        ))
+        .expect_err("wait_for should be blocked during sign-in");
+    assert!(wait_err.contains("typing a password"));
 
     crate::person::release_person_lock(tab_id);
 }

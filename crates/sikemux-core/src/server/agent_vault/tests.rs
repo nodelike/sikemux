@@ -18,8 +18,8 @@ use sikemux_process::sync::Locked;
 use sikemux_wire::protocol::BuildIdentity;
 
 use super::crypto::{
-    generate_totp, open, parse_op_ref, parse_vault_ref, random_key, seal, ParsedOpRef,
-    ParsedVaultRef,
+    candidate_domain_matches, domain_matches, generate_totp, normalize_domain, open, parse_op_ref,
+    parse_vault_ref, random_key, registrable_domain, seal, ParsedOpRef, ParsedVaultRef,
 };
 use super::store::VaultStore;
 use super::tools::fill_browser_method;
@@ -2701,4 +2701,150 @@ fn save_login_matching_update_never_list_and_debug_redaction() {
             vec!["billing.northwind.example".to_owned()]
         );
     }
+}
+
+#[test]
+fn p0_3_normalize_domain_preserves_host_port_ipv6_idn_and_never_downgrades() {
+    assert_eq!(normalize_domain("localhost:3000"), "localhost");
+    assert_eq!(normalize_domain("app.example.com:8443"), "app.example.com");
+    assert_eq!(
+        normalize_domain("app.example.com:8443/login?next=/home"),
+        "app.example.com"
+    );
+    assert_eq!(normalize_domain("::1"), "::1");
+    assert_eq!(normalize_domain("[::1]:3000"), "::1");
+    assert_eq!(normalize_domain("https://[::1]:3000/login"), "::1");
+    assert_eq!(normalize_domain("2001:db8::1"), "2001:db8::1");
+    assert_eq!(normalize_domain("bücher.de"), "xn--bcher-kva.de");
+    assert_eq!(
+        normalize_domain("https://bücher.de/login"),
+        "xn--bcher-kva.de"
+    );
+    assert_eq!(normalize_domain("*.bücher.de"), "*.xn--bcher-kva.de");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+
+    // Upserting with `localhost:3000` must persist `["localhost"]`, NEVER `[]`!
+    let saved = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Local Dev".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec!["localhost:3000".into()],
+            fields: vec![VaultFieldInput {
+                key: "password".into(),
+                label: "Password".into(),
+                kind: VaultFieldKind::Secret,
+                sensitive: true,
+                value: Some("local-dev-secret".into()),
+                op_ref: None,
+            }],
+            document: None,
+            subtitle: None,
+        },
+    )
+    .expect("upsert localhost:3000");
+    assert_eq!(saved.domains, vec!["localhost".to_owned()]);
+
+    // Must refuse blind-fill on an unrelated domain!
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    let refused = rt.block_on(resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.password", saved.id),
+            domain: "https://evil.example/login".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    ));
+    let err = refused.expect_err("localhost:3000 entry must not fill on evil.example");
+    assert!(err.message.contains("restricted to"));
+
+    // Invalid non-empty domain must fail rather than silently dropping to unrestricted `[]`.
+    let invalid = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Broken Domain".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec!["not a valid host :::".into()],
+            fields: vec![VaultFieldInput {
+                key: "password".into(),
+                label: "Password".into(),
+                kind: VaultFieldKind::Secret,
+                sensitive: true,
+                value: Some("secret".into()),
+                op_ref: None,
+            }],
+            document: None,
+            subtitle: None,
+        },
+    );
+    assert!(
+        invalid.is_err(),
+        "invalid domain must error instead of downgrading to unrestricted"
+    );
+
+    // Schemeless IDN never_set matches HTTPS IDN login_match identically.
+    let never = never_set(
+        &core,
+        VaultNeverSetParams {
+            site: "bücher.de".into(),
+            never: true,
+        },
+    )
+    .expect("never_set IDN");
+    assert_eq!(never, vec!["xn--bcher-kva.de".to_owned()]);
+    let matched = login_match(
+        &core,
+        VaultLoginMatchParams {
+            site: "https://bücher.de/login".into(),
+            username: "reader@bücher.de".into(),
+            password: Some("book-secret".into()),
+        },
+    )
+    .expect("login_match IDN");
+    assert_eq!(matched.action, VaultLoginAction::Never);
+}
+
+#[test]
+fn p1_4_wildcard_public_suffix_rejected_and_www_public_suffix_preserved() {
+    // Wildcards over bare public suffixes must NEVER match arbitrary sites/tenants.
+    assert!(!domain_matches("*.github.io", "evil.github.io"));
+    assert!(!domain_matches("*.github.io", "github.io"));
+    assert!(!candidate_domain_matches("*.github.io", "evil.github.io"));
+    assert!(!domain_matches("*.com", "attacker.com"));
+    assert!(!domain_matches("*.co.uk", "bank.co.uk"));
+    assert!(!domain_matches("*.vercel.app", "tenant-b.vercel.app"));
+    assert!(!domain_matches("*.127.0.0.1", "127.0.0.1"));
+
+    // Wildcards over valid registrable domains still work.
+    assert!(domain_matches("*.example.com", "app.example.com"));
+    assert!(domain_matches("*.acme.github.io", "docs.acme.github.io"));
+
+    // `strip_www` must NOT strip `www.` when the remainder is a bare public suffix.
+    assert_eq!(normalize_domain("www.co.uk"), "www.co.uk");
+    assert_eq!(
+        registrable_domain("www.co.uk").as_deref(),
+        Some("www.co.uk")
+    );
+    assert_eq!(normalize_domain("www.github.io"), "www.github.io");
+    assert_eq!(
+        registrable_domain("www.github.io").as_deref(),
+        Some("www.github.io")
+    );
+    assert_eq!(normalize_domain("www.example.com"), "example.com");
+    assert_eq!(
+        registrable_domain("www.example.com").as_deref(),
+        Some("example.com")
+    );
 }
