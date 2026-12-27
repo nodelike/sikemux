@@ -255,17 +255,7 @@ pub enum PeerSay {
     GiveItem { id: u64, item: Box<GiveItemPayload> },
     /// Withdraws a just-sent item (3s Undo) if still present on the teammate's host.
     CancelGivenItem { id: u64, item_id: String },
-    /// Sends a work request that lands in the teammate's Story Deck for Research / Build / Discard triage.
-    WorkRequest {
-        id: u64,
-        request: Box<WorkRequestPayload>,
-    },
-    /// Sends a compact status update (Accepted, Declined, Done) back to a work request's sender.
-    WorkStatus {
-        id: u64,
-        status: Box<WorkStatusPayload>,
-    },
-    /// Delivers a bounded same-org agent-to-agent message on a shared project.
+    /// Delivers a bounded same-org agent-to-agent message (chat, work request, or work status).
     AgentMessage {
         id: u64,
         message: Box<PeerAgentMessage>,
@@ -311,12 +301,47 @@ pub enum PeerHear {
     },
 }
 
+/// Typed discriminator for `PeerAgentMessage` payloads carried over `PEER_ALPN` or dead-drop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerAgentMessageKind {
+    #[default]
+    Chat,
+    WorkRequest,
+    WorkStatus,
+}
+
+/// Structured work request / status metadata riding inside `PeerAgentMessage` JSON.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerWorkMeta {
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub details: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<ForwardedPageBlob>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<WorkRequestStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_host: Option<String>,
+}
+
 /// Bounded agent-to-agent coordination message carried over `PEER_ALPN` or an E2EE dead-drop.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerAgentMessage {
     pub message_id: String,
     pub thread_id: String,
+    #[serde(default)]
+    pub kind: PeerAgentMessageKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
     pub from_org: String,
@@ -334,6 +359,8 @@ pub struct PeerAgentMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_name: Option<String>,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<PeerWorkMeta>,
     #[serde(default)]
     pub hop: u8,
     #[serde(default)]
@@ -515,39 +542,6 @@ pub enum WorkRequestStatus {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<u64>,
     },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkRequestPayload {
-    pub request_id: String,
-    pub sender_host: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub project_key: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub project_name: String,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub details: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from_agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pages: Vec<ForwardedPageBlob>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkStatusPayload {
-    pub request_id: String,
-    pub sender_host: String,
-    pub title: String,
-    pub status: WorkRequestStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub project_name: String,
 }
 
 /// A verification proof summary carried inside a shared baton packet.
@@ -802,5 +796,86 @@ mod tests {
             let decoded: ProjectBinding = serde_json::from_str(&encoded).expect("deserialize");
             assert_eq!(decoded, binding);
         }
+    }
+
+    #[test]
+    fn peer_agent_message_typed_kinds_and_legacy_chat_default_round_trip() {
+        let work_req = PeerAgentMessage {
+            message_id: "work:req-1".into(),
+            thread_id: "work:req-1".into(),
+            kind: PeerAgentMessageKind::WorkRequest,
+            reply_to: None,
+            from_org: "org-1".into(),
+            from_org_slug: Some("nodelike".into()),
+            from_member: "mem-1".into(),
+            from_member_name: "Alice".into(),
+            from_agent: "Chief".into(),
+            from_agent_cli: Some("claude".into()),
+            to_agent: Some("Chief".into()),
+            project: ProjectBinding::ProjectUid("proj:01WORK".into()),
+            project_name: Some("Launch".into()),
+            body: "Please inspect billing webhook retries".into(),
+            work: Some(PeerWorkMeta {
+                request_id: "req-1".into(),
+                title: "Inspect webhook retries".into(),
+                details: "Check backoff cap".into(),
+                project_key: "repo:abc".into(),
+                files: vec!["src/webhooks.rs".into()],
+                pages: Vec::new(),
+                status: None,
+                note: None,
+                sender_host: Some("host-a".into()),
+            }),
+            hop: 1,
+            max_hops: Some(3),
+            turn: 1,
+            max_turns: Some(6),
+            created_at_ms: 1_700_000_000_000,
+        };
+        let encoded_req = serde_json::to_string(&work_req).expect("serialize work_request");
+        assert!(encoded_req.contains("\"kind\":\"work_request\""));
+        let decoded_req: PeerAgentMessage =
+            serde_json::from_str(&encoded_req).expect("deserialize work_request");
+        assert_eq!(decoded_req, work_req);
+
+        let work_status = PeerAgentMessage {
+            kind: PeerAgentMessageKind::WorkStatus,
+            work: Some(PeerWorkMeta {
+                request_id: "req-1".into(),
+                title: "Inspect webhook retries".into(),
+                details: String::new(),
+                project_key: String::new(),
+                files: Vec::new(),
+                pages: Vec::new(),
+                status: Some(WorkRequestStatus::Done { task_id: Some(42) }),
+                note: Some("Fixed backoff cap".into()),
+                sender_host: Some("host-b".into()),
+            }),
+            ..work_req.clone()
+        };
+        let encoded_status = serde_json::to_string(&work_status).expect("serialize work_status");
+        assert!(encoded_status.contains("\"kind\":\"work_status\""));
+        let decoded_status: PeerAgentMessage =
+            serde_json::from_str(&encoded_status).expect("deserialize work_status");
+        assert_eq!(decoded_status, work_status);
+
+        // Older PeerAgentMessage JSON without `kind` or `work` defaults cleanly to Chat.
+        let legacy_json = serde_json::json!({
+            "messageId": "msg-legacy",
+            "threadId": "thread-legacy",
+            "fromOrg": "org-1",
+            "fromMember": "mem-1",
+            "fromMemberName": "Alice",
+            "fromAgent": "Chief",
+            "project": serde_json::to_value(ProjectBinding::ProjectUid("proj:01WORK".into())).unwrap(),
+            "body": "Quick sync?",
+            "hop": 1,
+            "turn": 1,
+            "createdAtMs": 1_700_000_000_000u64
+        });
+        let decoded_legacy: PeerAgentMessage =
+            serde_json::from_value(legacy_json).expect("deserialize legacy chat message");
+        assert_eq!(decoded_legacy.kind, PeerAgentMessageKind::Chat);
+        assert!(decoded_legacy.work.is_none());
     }
 }

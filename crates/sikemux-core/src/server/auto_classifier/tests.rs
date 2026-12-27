@@ -1206,6 +1206,7 @@ async fn external_chat_taint_blocks_file_write_and_mutating_shell_even_in_bypass
             thread_id: "thread-viewer-1".into(),
             peer_member: "member-viewer".into(),
             marked_at: 1,
+            permanent: true,
         },
     );
 

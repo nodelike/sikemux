@@ -16,7 +16,7 @@ pub use message::*;
 pub use session::*;
 
 pub const PROTOCOL: &str = "sikemux-core";
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 /// Oldest version served; compatible additions bump only `PROTOCOL_VERSION`.
 pub const OLDEST_PROTOCOL_VERSION: u32 = 14;
 pub const WAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -112,8 +112,8 @@ mod tests {
     }
 
     #[test]
-    fn wire_v19_preserves_oldest_protocol_version_for_store_builds() {
-        assert_eq!(PROTOCOL_VERSION, 19);
+    fn wire_v20_preserves_oldest_protocol_version_for_store_builds() {
+        assert_eq!(PROTOCOL_VERSION, 20);
         assert_eq!(OLDEST_PROTOCOL_VERSION, 14);
     }
 }

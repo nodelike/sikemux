@@ -814,6 +814,7 @@ pub(crate) async fn try_send_peer_a2a(
     let message = sikemux_accounts::peer::PeerAgentMessage {
         message_id: format!("a2a-msg-{}", uuid::Uuid::now_v7()),
         thread_id: ctx.thread_id.clone(),
+        kind: sikemux_accounts::peer::PeerAgentMessageKind::Chat,
         from_org: resolved.target.org.clone(),
         from_org_slug,
         from_member: String::new(),
@@ -824,6 +825,7 @@ pub(crate) async fn try_send_peer_a2a(
         project: resolved.project_binding.clone(),
         project_name,
         body: text,
+        work: None,
         reply_to: None,
         hop: ctx.hop,
         max_hops: Some(ctx.max_hops),

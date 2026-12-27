@@ -43,6 +43,88 @@ async fn run_async(sub: &str, args: &[String]) -> Result<i32, String> {
             print_json(&answer)?;
             Ok(0)
         }
+        "feed" => {
+            let mut positional = Vec::new();
+            let mut before: Option<u64> = None;
+            let mut turns: Option<usize> = None;
+            let mut iter = args.iter();
+            while let Some(arg) = iter.next() {
+                if arg == "--before" {
+                    let raw = iter.next().ok_or("--before needs an integer cursor")?;
+                    before = Some(raw.parse::<u64>().map_err(|_| "--before must be a number")?);
+                } else if arg == "--turns" {
+                    let raw = iter.next().ok_or("--turns needs an integer count")?;
+                    turns = Some(raw.parse::<usize>().map_err(|_| "--turns must be a number")?);
+                } else if arg.starts_with("--") {
+                    return Err(format!("a2a feed takes no {arg}"));
+                } else {
+                    positional.push(arg.as_str());
+                }
+            }
+            let [thread_id] = positional.as_slice() else {
+                return Err(
+                    "a2a feed needs <thread_id> [--before CURSOR] [--turns N]; see `sikemux help a2a`"
+                        .to_owned(),
+                );
+            };
+            let mut params = serde_json::Map::new();
+            params.insert("threadId".into(), json!(thread_id));
+            if let Some(before) = before {
+                params.insert("before".into(), json!(before));
+            }
+            if let Some(turns) = turns {
+                params.insert("turns".into(), json!(turns));
+            }
+            let answer = core
+                .call("a2aThreadFeed", Value::Object(params))
+                .await
+                .map_err(|error| error.to_string())?;
+            print_json(&answer)?;
+            Ok(0)
+        }
+        "reply" => {
+            let positional: Vec<&str> = args
+                .iter()
+                .map(String::as_str)
+                .filter(|arg| !arg.starts_with("--"))
+                .collect();
+            let Some((thread_id, text_parts)) = positional.split_first() else {
+                return Err(
+                    "a2a reply needs <thread_id> <text...>; see `sikemux help a2a`".to_owned(),
+                );
+            };
+            let text = text_parts.join(" ");
+            if text.trim().is_empty() {
+                return Err(
+                    "a2a reply needs <thread_id> <text...>; see `sikemux help a2a`".to_owned(),
+                );
+            }
+            let answer = core
+                .call(
+                    "a2aThreadReply",
+                    json!({ "threadId": thread_id, "text": text }),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            print_json(&answer)?;
+            Ok(0)
+        }
+        "stop" => {
+            let positional: Vec<&str> = args
+                .iter()
+                .map(String::as_str)
+                .filter(|arg| !arg.starts_with("--"))
+                .collect();
+            let [thread_id] = positional.as_slice() else {
+                return Err("a2a stop needs <thread_id>; see `sikemux help a2a`".to_owned());
+            };
+            let answer = core
+                .call("a2aThreadStop", json!({ "threadId": thread_id }))
+                .await
+                .map_err(|error| error.to_string())?;
+            print_json(&answer)?;
+            Ok(0)
+        }
         "control" => {
             let positional: Vec<&str> = args
                 .iter()
@@ -139,7 +221,7 @@ async fn run_async(sub: &str, args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         other => Err(format!(
-            "a2a has no '{other}' subcommand; use threads, control, trust, or set-trust"
+            "a2a has no '{other}' subcommand; use threads, feed, reply, stop, control, trust, or set-trust"
         )),
     }
 }
