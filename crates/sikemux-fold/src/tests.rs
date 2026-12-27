@@ -4056,6 +4056,308 @@ fn a_command_is_counted_by_what_it_does() {
     assert_eq!(intent("python page.py").0, ToolIntent::Run);
 }
 
+fn folded_shell_row(command: &str) -> sikemux_view::chat::ToolRow {
+    let mut chat = Chat::running();
+    chat.update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "shell-1",
+        "title": command,
+        "kind": "execute",
+        "status": "in_progress",
+        "rawInput": { "command": command },
+    }));
+    chat.rows()
+        .into_iter()
+        .flat_map(|row| row.parts)
+        .find_map(|part| match part {
+            ChatPart::Tool { tool, .. } => Some(*tool.row),
+            _ => None,
+        })
+        .expect("shell tool row")
+}
+
+#[test]
+fn compound_command_prefers_primary_action_over_setup_and_inspection() {
+    use sikemux_view::chat::ToolIntent;
+
+    // Exact dogfood repro: 7-minute cargo clippy after export + git rev-parse + git grep.
+    let repro = r#"export PATH="$PWD/scripts/bin:$PATH"; git rev-parse HEAD^{tree}; git grep "foo"; cargo clippy --workspace --all-targets"#;
+    let row = folded_shell_row(repro);
+    assert_eq!(row.verb.as_deref(), Some("build"));
+    assert_eq!(row.icon.as_deref(), Some("cube"));
+    assert_eq!(row.target, "cargo clippy");
+    assert_eq!(row.detail.as_deref(), Some("and 2 more"));
+    assert_eq!(row.intent, ToolIntent::Build);
+    assert_eq!(row.activity.as_deref(), Some("build cargo clippy"));
+    assert_eq!(row.within, None);
+
+    // Other primary build/test/deploy/git commands beating setup and inspection.
+    let cases = [
+        (
+            "cd server && git status && pnpm --filter web check",
+            Some("build"),
+            "web",
+            Some("and 1 more"),
+            ToolIntent::Build,
+        ),
+        (
+            "export CI=1; git branch --show-current; npm run test",
+            Some("test"),
+            "npm",
+            Some("and 1 more"),
+            ToolIntent::Test,
+        ),
+        (
+            "which python; ls tests; pytest -q",
+            Some("test"),
+            "pytest",
+            Some("and 1 more"),
+            ToolIntent::Test,
+        ),
+        (
+            "pwd; git log -1; go test ./...",
+            Some("test"),
+            "go",
+            Some("./... · and 1 more"),
+            ToolIntent::Test,
+        ),
+        (
+            "git rev-parse HEAD; xcodebuild -scheme App build",
+            Some("build"),
+            "xcodebuild",
+            Some("App build · and 1 more"),
+            ToolIntent::Build,
+        ),
+        (
+            "cd mobile && git status && ./gradlew testDebugUnitTest",
+            Some("test"),
+            "gradlew",
+            Some("testDebugUnitTest · and 1 more"),
+            ToolIntent::Test,
+        ),
+        (
+            "git rev-parse --short HEAD; docker build -t app:latest .",
+            None,
+            "docker build -t app:latest .",
+            Some("and 1 more"),
+            ToolIntent::Run,
+        ),
+        (
+            "ls; make release",
+            Some("build"),
+            "make release",
+            Some("and 1 more"),
+            ToolIntent::Build,
+        ),
+        (
+            "git status; gh pr checks 42; gh pr merge 42 --rebase --delete-branch",
+            None,
+            "gh pr merge 42 --rebase --delete-branch",
+            Some("and 2 more"),
+            ToolIntent::Run,
+        ),
+        (
+            "git status && git push origin main",
+            Some("push"),
+            "origin main",
+            Some("and 1 more"),
+            ToolIntent::Git,
+        ),
+        (
+            "git rev-parse HEAD && git rebase origin/main",
+            Some("git"),
+            "rebase origin/main",
+            Some("and 1 more"),
+            ToolIntent::Git,
+        ),
+        (
+            "which rustc; cat main.rs; rustc main.rs",
+            None,
+            "rustc main.rs",
+            Some("and 1 more"),
+            ToolIntent::Run,
+        ),
+        (
+            "cd ios && git status && swift build",
+            Some("build"),
+            "swift",
+            Some("and 1 more"),
+            ToolIntent::Build,
+        ),
+        (
+            "export RUST_LOG=info; git rev-parse HEAD; cargo run --bin app",
+            None,
+            "cargo run --bin app",
+            Some("and 1 more"),
+            ToolIntent::Run,
+        ),
+    ];
+
+    for (cmd, verb, target, detail, intent) in cases {
+        let row = folded_shell_row(cmd);
+        assert_eq!(row.verb.as_deref(), verb, "verb for: {cmd}");
+        assert_eq!(row.target, target, "target for: {cmd}");
+        assert_eq!(row.detail.as_deref(), detail, "detail for: {cmd}");
+        assert_eq!(row.intent, intent, "intent for: {cmd}");
+    }
+}
+
+#[test]
+fn single_command_labels_stay_unchanged() {
+    use sikemux_view::chat::ToolIntent;
+
+    let clippy = folded_shell_row("cargo clippy --workspace --all-targets");
+    assert_eq!(clippy.verb.as_deref(), Some("build"));
+    assert_eq!(clippy.icon.as_deref(), Some("cube"));
+    assert_eq!(clippy.target, "cargo clippy");
+    assert_eq!(clippy.detail, None);
+    assert_eq!(clippy.intent, ToolIntent::Build);
+
+    let rev_parse = folded_shell_row("git rev-parse HEAD^{tree}");
+    assert_eq!(rev_parse.verb.as_deref(), Some("git"));
+    assert_eq!(rev_parse.icon.as_deref(), Some("git"));
+    assert_eq!(rev_parse.target, "rev-parse HEAD^{tree}");
+    assert_eq!(rev_parse.detail, None);
+    assert_eq!(rev_parse.intent, ToolIntent::Git);
+
+    let docker = folded_shell_row("docker build -t app .");
+    assert_eq!(docker.verb, None);
+    assert_eq!(docker.icon, None);
+    assert_eq!(docker.target, "docker build -t app .");
+    assert_eq!(docker.detail, None);
+    assert_eq!(docker.intent, ToolIntent::Run);
+
+    let search = folded_shell_row("rg -n 'rows.len()' tests/");
+    assert_eq!(search.verb.as_deref(), Some("search"));
+    assert_eq!(search.target, "rows.len()");
+    assert_eq!(search.detail.as_deref(), Some("tests/"));
+    assert_eq!(search.intent, ToolIntent::Search);
+}
+
+#[test]
+fn compound_command_shell_syntax_edge_cases() {
+    use sikemux_view::chat::ToolIntent;
+
+    // Multiline chain with comment and line continuation.
+    let multiline = r#"# prepare rust toolchain
+export PATH="$PWD/scripts/bin:$PATH"
+git rev-parse HEAD^{tree}
+cargo clippy \
+  --workspace --all-targets"#;
+    let row = folded_shell_row(multiline);
+    assert_eq!(row.verb.as_deref(), Some("build"));
+    assert_eq!(row.target, "cargo clippy");
+    assert_eq!(row.detail.as_deref(), Some("and 1 more"));
+
+    // Heredoc body must not be parsed as shell commands.
+    let heredoc = "cat <<'EOF' > /tmp/note.txt\ncargo test\nEOF\necho done";
+    let row = folded_shell_row(heredoc);
+    assert_eq!(row.target, "cat");
+    assert_eq!(row.intent, ToolIntent::Read);
+    assert_eq!(row.detail, None);
+
+    let heredoc_then_build = "cat <<'EOF' > /tmp/note.txt\nhello; world\nEOF\ncargo clippy";
+    let row = folded_shell_row(heredoc_then_build);
+    assert_eq!(row.verb.as_deref(), Some("build"));
+    assert_eq!(row.target, "cargo clippy");
+    assert_eq!(row.detail.as_deref(), Some("and 1 more"));
+
+    // Pipes count as one step and strip redirections like `2>&1`.
+    let piped = folded_shell_row("cargo clippy --workspace 2>&1 | tail -n 50");
+    assert_eq!(piped.verb.as_deref(), Some("build"));
+    assert_eq!(piped.target, "cargo clippy");
+    assert_eq!(piped.detail, None);
+
+    // Trivial stdin feeder piped into a primary command.
+    let fed = folded_shell_row("yes | pnpm build");
+    assert_eq!(fed.verb.as_deref(), Some("build"));
+    assert_eq!(fed.target, "pnpm");
+    assert_eq!(fed.detail, None);
+
+    // Subshells and brace groups unwrap cleanly.
+    let subshell = folded_shell_row("(cd app && git status && cargo test -p sikemux-fold)");
+    assert_eq!(subshell.verb.as_deref(), Some("test"));
+    assert_eq!(subshell.target, "sikemux-fold");
+    assert_eq!(subshell.detail.as_deref(), Some("and 1 more"));
+
+    let piped_subshell = folded_shell_row("(cd app && cargo clippy --workspace) 2>&1 | tail -n 20");
+    assert_eq!(piped_subshell.verb.as_deref(), Some("build"));
+    assert_eq!(piped_subshell.target, "cargo clippy");
+    assert_eq!(piped_subshell.detail, None);
+
+    let braced = folded_shell_row("{ export FOO=1; cargo check; }");
+    assert_eq!(braced.verb.as_deref(), Some("build"));
+    assert_eq!(braced.target, "cargo check");
+    assert_eq!(braced.detail, None);
+
+    // Quoted strings containing `;`, `&&`, `||`, `|` must not split the command.
+    let quoted_rg = folded_shell_row(r#"rg -n "foo; cargo test && bar || baz | qux" src/"#);
+    assert_eq!(quoted_rg.verb.as_deref(), Some("search"));
+    assert_eq!(quoted_rg.target, "foo; cargo test && bar || baz | qux");
+    assert_eq!(quoted_rg.detail.as_deref(), Some("src/"));
+    assert_eq!(quoted_rg.intent, ToolIntent::Search);
+
+    let quoted_commit = folded_shell_row(r#"git commit -m "fix a && cargo test; c""#);
+    assert_eq!(quoted_commit.verb.as_deref(), Some("commit"));
+    assert_eq!(quoted_commit.target, "fix a && cargo test; c");
+    assert_eq!(quoted_commit.detail, None);
+
+    // Git global flags (`-C /repo`) still classify as inspection so cargo wins.
+    let git_c = folded_shell_row("git -C /repo rev-parse HEAD; cargo test");
+    assert_eq!(git_c.verb.as_deref(), Some("test"));
+    assert_eq!(git_c.target, "cargo");
+    assert_eq!(git_c.detail.as_deref(), Some("and 1 more"));
+
+    // Version checks and setup/echo boilerplate do not inflate `and N more`.
+    let version_setup = folded_shell_row(
+        "export PATH=\"$PWD/scripts/bin:$PATH\"; rustc --version; cargo test && echo done",
+    );
+    assert_eq!(version_setup.verb.as_deref(), Some("test"));
+    assert_eq!(version_setup.target, "cargo");
+    assert_eq!(version_setup.detail, None);
+
+    // Equal-priority inspection chain keeps the first step and counts the rest.
+    let inspect_only = folded_shell_row("git status && git diff --stat");
+    assert_eq!(inspect_only.verb.as_deref(), Some("git"));
+    assert_eq!(inspect_only.target, "status");
+    assert_eq!(inspect_only.detail.as_deref(), Some("and 1 more"));
+
+    // Commands longer than the 240-char wire truncation limit still pick the primary step.
+    let long_pattern = "a".repeat(220);
+    let long_cmd = format!(
+        "export PATH=\"$PWD/scripts/bin:$PATH\"; git rev-parse HEAD^{{tree}}; git grep \"{long_pattern}\" crates/; cargo clippy --workspace --all-targets"
+    );
+    assert!(long_cmd.len() > 240);
+    let long_row = folded_shell_row(&long_cmd);
+    assert_eq!(long_row.verb.as_deref(), Some("build"));
+    assert_eq!(long_row.target, "cargo clippy");
+    assert_eq!(long_row.detail.as_deref(), Some("and 2 more"));
+    assert_eq!(long_row.intent, ToolIntent::Build);
+
+    // Status-only tool_call_update preserves the full-command label derived on tool_call.
+    let mut chat = Chat::running();
+    chat.update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "shell-done",
+        "title": "Bash",
+        "kind": "execute",
+        "status": "in_progress",
+        "rawInput": { "command": multiline },
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "shell-done",
+        "status": "completed",
+    }));
+    let completed = folded_tools(&mut chat)
+        .into_iter()
+        .find(|tool| tool.tool_call_id == "shell-done")
+        .expect("completed shell tool");
+    assert_eq!(completed.row.verb.as_deref(), Some("build"));
+    assert_eq!(completed.row.target, "cargo clippy");
+    assert_eq!(completed.row.detail.as_deref(), Some("and 1 more"));
+}
+
 fn decided_line(decision: u64) -> DecidedLine {
     DecidedLine {
         project: "/p".into(),

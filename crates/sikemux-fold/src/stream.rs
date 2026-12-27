@@ -741,15 +741,18 @@ impl Fold {
                 return;
             };
             let restated = tools::call(patch);
+            let title_changed = !restated.title.is_empty() && restated.title != tool.title;
             if !restated.title.is_empty() {
                 tool.title = restated.title;
             }
+            let kind_changed = restated.kind.is_some() && restated.kind != tool.kind;
             if restated.kind.is_some() {
                 tool.kind = restated.kind;
             }
             if restated.status.is_some() {
                 tool.status = restated.status;
             }
+            let path_changed = restated.path.is_some() && restated.path != tool.path;
             if restated.path.is_some() {
                 tool.path = restated.path;
             }
@@ -758,6 +761,15 @@ impl Fold {
                 tool.raw_input = restated.raw_input;
                 tool.description = restated.description;
             }
+            let keep_shell_row = !raw_changed
+                && tool.row.action == sikemux_view::chat::ToolAction::Execute
+                && tool
+                    .raw_input
+                    .as_ref()
+                    .and_then(|input| input.get("command"))
+                    .is_some();
+            let rebuild_row =
+                raw_changed || (!keep_shell_row && (title_changed || kind_changed || path_changed));
             let times = tool.row.times;
             let prev = (
                 tool.row.agents.clone(),
@@ -766,7 +778,10 @@ impl Fold {
                 tool.row.activity.clone(),
                 tool.row.model.clone(),
             );
-            let mut call = std::mem::take(tool).with_row();
+            let mut call = std::mem::take(tool);
+            if rebuild_row {
+                call = call.with_row_from(raw_changed.then(|| patch.get("rawInput")).flatten());
+            }
             row::name_run(&mut call, &runs);
             call.row.times = times;
             *tool = tools::root_call(folder.as_deref(), call);
