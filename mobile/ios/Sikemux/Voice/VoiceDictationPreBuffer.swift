@@ -17,6 +17,12 @@ struct RetainedDictationPayload {
             draft: draft, onDictated: onDictated, then: then,
             onQuickTranscript: callback ?? onQuickTranscript)
     }
+
+    func withTarget(_ next: DictationTarget) -> RetainedDictationPayload {
+        RetainedDictationPayload(
+            target: next, chunks: chunks, totalBytes: totalBytes, durationMs: durationMs,
+            draft: draft, onDictated: onDictated, then: then, onQuickTranscript: onQuickTranscript)
+    }
 }
 
 enum RemoteStartOutcome {

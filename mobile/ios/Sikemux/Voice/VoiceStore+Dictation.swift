@@ -64,7 +64,7 @@ extension VoiceStore {
             guard let self else { return }
             do {
                 try await capture.start(mode: .spokenAudio) { [weak self] event in
-                    self?.handleDictationEvent(event, attempt: attempt, core: target.core, buffer: buffer)
+                    self?.handleDictationEvent(event, attempt: attempt, buffer: buffer)
                 }
             } catch {
                 let problem = error as? VoiceCaptureProblem
@@ -77,6 +77,39 @@ extension VoiceStore {
         }
 
         dictationConnectTask?.cancel()
+        dictationConnectTask = Task { [weak self] in
+            await self?.establishRemoteDictation(attempt: attempt, target: target, buffer: buffer)
+        }
+    }
+
+    /// Points quick dictation at another project while the microphone stays open: the new host hears it from the start.
+    func retargetQuickDictation(to target: DictationTarget) {
+        guard let old = dictation.target, old.isQuick, old != target else { return }
+        if let pending = dictation.retryPending {
+            retainedDictation = retainedDictation?.withTarget(target)
+            dictation.target = target
+            dictation.phase = .retryPending(
+                PendingRetryDictation(
+                    target: target, bufferedBytes: pending.bufferedBytes,
+                    bufferedDurationMs: pending.bufferedDurationMs, reason: pending.reason))
+            return
+        }
+        guard dictation.phase == .recording, let buffer = dictationBuffer else { return }
+        dictationConnectTask?.cancel()
+        dictationUploadChain?.cancel()
+        dictationUploadChain = nil
+        dictationUploadError = nil
+        if let sessionId = dictation.sessionId,
+            let connection = VoiceDictationWireClient.openWritableConnection(core: old.core)
+        {
+            VoiceDictationWireClient.discardRemoteSession(connection: connection, sessionId: sessionId)
+        }
+        dictation.target = target
+        dictation.sessionId = nil
+        dictation.partialText = ""
+        dictation.connectingHost = VoiceDictationWireClient.openWritableConnection(core: target.core) == nil
+        buffer.rewind()
+        let attempt = dictationAttempt
         dictationConnectTask = Task { [weak self] in
             await self?.establishRemoteDictation(attempt: attempt, target: target, buffer: buffer)
         }
@@ -186,6 +219,7 @@ extension VoiceStore {
         target: DictationTarget,
         buffer: BufferedVoiceAudio
     ) async {
+        guard !Task.isCancelled, dictation.target == target else { return }
         dictationHostWatch?.cancel()
         dictationHostWatch = VoiceDictationWireClient.watchAndRetryHost(core: target.core)
         let outcome = await VoiceDictationWireClient.establishSession(
@@ -193,7 +227,8 @@ extension VoiceStore {
             waitSeconds: Self.listenConnectWaitSeconds
         ) { [weak self] in
             guard let self else { return false }
-            return dictationAttempt == attempt && dictation.phase == .recording
+            return !Task.isCancelled && dictationAttempt == attempt && dictation.phase == .recording
+                && dictation.target == target
         }
         switch outcome {
         case .started(let sessionId):
@@ -213,7 +248,6 @@ extension VoiceStore {
     private func handleDictationEvent(
         _ event: VoiceCaptureEvent,
         attempt: UInt64,
-        core: String,
         buffer: BufferedVoiceAudio
     ) {
         guard dictationAttempt == attempt, dictation.phase == .recording || dictation.phase == .polishing else {
@@ -226,7 +260,7 @@ extension VoiceStore {
             dictation.bufferedBytes = stats.bufferedBytes
             dictation.bufferedDurationMs = stats.durationMs
             dictation.bufferTruncated = stats.truncated
-            if shouldStream, let sessionId = dictation.sessionId {
+            if shouldStream, let sessionId = dictation.sessionId, let core = dictation.target?.core {
                 enqueueAudioChunk(chunk, core: core, sessionId: sessionId, attempt: attempt)
             }
         case .level(let rms):

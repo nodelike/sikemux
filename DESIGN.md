@@ -275,6 +275,13 @@ made for other apps.
   edge behind it; minimized, it is a one-line bar under the pane's header. The orb and the
   level bars are one shader each on Mac and one canvas each on phones, and stop when out of
   sight.
+- Quick dictation on a phone is one short sheet over whatever is open, in the colours of the
+  host it speaks to: `Dictate to` and a project pill, the heard words at 17, the level strip,
+  one quiet line saying where the audio stands, then Discard beside a filled Stop & Review.
+  The pill opens its projects in place of the words and listening goes on. While the sheet
+  holds speech only its own buttons close it, and its words land in the composer unsent.
+- Outside the app, dictation is one filled microphone: a widget, a control, and a 28 circle at
+  the end of the Live Activity's header, never a row of its own.
 - The composer's primary control (Send, Stop, Speak) is `--text-primary` with dark ink, never
   the accent; `--live` marks only a call that is on.
 - On a phone's sign-in screens, Continue on an address the person types is filled with the

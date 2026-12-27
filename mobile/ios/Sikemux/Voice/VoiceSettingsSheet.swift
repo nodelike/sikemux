@@ -157,6 +157,8 @@ struct VoiceSettingsSheet: View {
                     .padding(.horizontal, 4)
                     .padding(.top, 10)
             }
+
+            QuickDictationSettings()
         }
         .padding(.bottom, 16)
     }

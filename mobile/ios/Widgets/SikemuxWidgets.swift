@@ -8,7 +8,9 @@ struct SikemuxWidgets: WidgetBundle {
     var body: some Widget {
         NeedsYouWidget()
         LimitsWidget()
+        QuickDictateWidget()
         AgentsLiveActivity()
+        if #available(iOS 18.0, *) { QuickDictateControl() }
     }
 }
 

@@ -89,12 +89,14 @@ struct ComposerDictation: View {
 }
 
 /// The draft as it was in full ink, what is heard after it quieter, and the newest line always in sight.
-private struct DictatedWords: View {
+struct DictatedWords: View {
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let kept: String
     let heard: String
     let polishing: Bool
+    var size: CGFloat = 14.5
+    var inset: CGFloat = 8
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.5)) { timeline in
@@ -124,10 +126,10 @@ private struct DictatedWords: View {
             }
         return
             line
-            .font(Theme.ui(14.5))
+            .font(Theme.ui(size))
             .lineSpacing(2.5)
             .frame(maxWidth: .infinity, minHeight: 20, alignment: .topLeading)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, inset)
             .padding(.vertical, 12)
     }
 
