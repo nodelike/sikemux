@@ -1,4 +1,4 @@
-import { useAppAuth, useAppUser } from "./auth/context.tsx";
+import { useAppAuth, useAppUser, useAuthConfig } from "./auth/context.tsx";
 import type { Org } from "@sikemux/protocol";
 import { ApiProblem, connectApi } from "./shared/account/api";
 import { IconArrowLeft } from "@shared/ui/Icons";
@@ -10,6 +10,7 @@ import { Avatar } from "./Avatar.tsx";
 import { useClient } from "./client.ts";
 import { config } from "./config.ts";
 import { Gate, GateActions, GateWho, Loading } from "./Frame.tsx";
+import { buildJoinDeepLink } from "./joinLink.ts";
 import { loadLogos } from "./logos.ts";
 import { HOSTS, JOIN } from "./navigation.ts";
 import { ROLE_WORDS } from "./orgs.ts";
@@ -61,6 +62,7 @@ export function JoinPage({
   onJoined: (orgId: string) => Promise<void>;
 }) {
   const client = useClient();
+  const { apiOrigin } = useAuthConfig();
   const { getToken, signOut } = useAppAuth();
   const { user } = useAppUser();
   const signIns = useSignInWays();
@@ -181,7 +183,10 @@ export function JoinPage({
               ? `Join ${orgName}`
               : "Join the org"}
         </Btn>
-        <a className={btnClass({})} href={`sikemux://join#${token}`}>
+        <a
+          className={btnClass({})}
+          href={buildJoinDeepLink(token, apiOrigin || config.apiUrl)}
+        >
           Open in Sikemux
         </a>
         <Btn disabled={action.busy} onClick={onHome}>
