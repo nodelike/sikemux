@@ -1,5 +1,5 @@
-//! Plan limits: a ring in the rail's footer that fills with the tightest limit in use, and the
-//! popover it opens, which lists every account and turns to the one pressed.
+//! Plan limits: a button in the rail's footer and the popover it opens, which lists every account
+//! and turns to the one pressed.
 
 use crate::ui::Clicks;
 use std::cell::Cell;
@@ -7,12 +7,12 @@ use std::f32::consts::TAU;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::base::{Button as BaseButton, Popover};
+use gpui_kit::base::Popover;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, Anchor, Animation, AnimationExt, AnyElement, App, Context, Div, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, RenderOnce, Role, SharedString, Stateful,
+    InteractiveElement, IntoElement, ParentElement, Role, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Task, Transformation, WeakEntity, Window,
 };
 use sikemux_calls::agent_accounts::AccountUsage;
@@ -78,8 +78,8 @@ pub struct Reveal {
     /// The reset being spent, by account and kind.
     resetting: Option<Resetting>,
     done: Option<Done>,
-    /// Whether the rail's last draw held the ring, which only drawing it can say.
-    ring_drawn: Cell<bool>,
+    /// Whether the rail's last draw held the button, which only drawing it can say.
+    button_drawn: Cell<bool>,
 }
 
 /// A pick, offered back for a few seconds with the chats it moved.
@@ -361,24 +361,6 @@ fn agents(bench: &Workbench) -> Vec<Agent<'_>> {
         .collect()
 }
 
-/// How full the fullest session or week is among the accounts new chats start on.
-fn tightest(agents: &[Agent], now: u64) -> Option<f64> {
-    (agents.iter())
-        .filter_map(|agent| agent.accounts.get(agent.in_use))
-        .filter(|shown| shown.has_limits())
-        .flat_map(|shown| {
-            [shown.session(), shown.week()]
-                .into_iter()
-                .flatten()
-                .filter_map(|window| match shown.reading(window, now) {
-                    Reading::Used(used, _) => Some(used),
-                    Reading::Refilling => Some(0.),
-                    Reading::Old(_) => None,
-                })
-        })
-        .reduce(f64::max)
-}
-
 type Dismiss = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// What every piece of the popover draws from.
@@ -425,21 +407,25 @@ impl View<'_> {
     }
 }
 
-/// The ring at the end of the rail's footer, once some agent reports limits.
-pub(crate) fn ring(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<impl IntoElement> {
-    let agents = agents(bench);
-    if agents.is_empty() {
+/// The button at the end of the rail's footer, once some agent reports limits.
+pub(crate) fn button(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<impl IntoElement> {
+    if agents(bench).is_empty() {
         return None;
     }
-    bench.accounts.limits.ring_drawn.set(true);
-    let used = tightest(&agents, ui::time::now_ms());
+    bench.accounts.limits.button_drawn.set(true);
     let this = cx.weak_entity();
     let told = this.clone();
     Some(
         Popover::new("plan-limits")
             .anchor(Anchor::BottomRight)
             .offset(SPACE_2)
-            .trigger_with(move |open, _, _| Ring { used, open }.into_any_element())
+            .trigger_with(|open, _, _| {
+                IconButton::new("plan-limits-button", Icon::ChartColumn, t!("Plan limits"))
+                    .width(32.)
+                    .pressed(open)
+                    .tipped(!open)
+                    .into_any_element()
+            })
             .on_open_change(move |open: &bool, _, cx| {
                 let open = *open;
                 let _ = told.update(cx, |bench, cx| opened_or_closed(bench, open, cx));
@@ -468,51 +454,6 @@ fn opened_or_closed(bench: &mut Workbench, open: bool, cx: &mut Context<Workbenc
         }
     }
     redraw(bench, cx);
-}
-
-/// How full the tightest limit is, as a glyph that fills clockwise from the top.
-#[derive(IntoElement)]
-struct Ring {
-    used: Option<f64>,
-    open: bool,
-}
-
-impl RenderOnce for Ring {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let id = gpui_kit::ElementId::from("plan-limits-ring");
-        let t = Tokens::get(cx).clone();
-        let (over, keep_over) = motion::hovered(&id, window, cx);
-        let ink = match self.used {
-            Some(used) if used >= 70. => signal(used, &t),
-            _ if over || self.open => t.text_primary,
-            _ => t.icon_quiet,
-        };
-        let wash = match (over, self.open) {
-            (true, _) => t.surface_hover,
-            (_, true) => t.surface_chosen,
-            _ => t.surface_hover.opacity(0.),
-        };
-        let wash = motion::fade(&id, "wash", wash, motion::CONTROL_TINT, window, cx);
-        let ink = motion::fade(&id, "ink", ink, motion::CONTROL_TINT, window, cx);
-        // Even an unused plan shows where the ring starts filling.
-        let filled = self.used.map(|used| (used.max(3.4), ink));
-        BaseButton::new(id)
-            .accessibility_label(t!("Plan limits"))
-            .when(!self.open, |button| {
-                button.tooltip(ui::tooltip(t!("Plan limits")))
-            })
-            .w(px(32.))
-            .h(px(26.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(radius_2())
-            .bg(wash)
-            .cursor_pointer()
-            .on_hover(keep_over)
-            .child(ui::ring(filled, 12.5, 1.25, ink.opacity(0.32)))
-    }
 }
 
 fn popover(
@@ -1837,7 +1778,7 @@ fn undo_pick(bench: &mut Workbench, cx: &mut Context<Workbench>) {
 
 impl Reveal {
     pub(crate) fn drawing_rail(&mut self) {
-        *self.ring_drawn.get_mut() = false;
+        *self.button_drawn.get_mut() = false;
     }
 }
 
@@ -1920,14 +1861,14 @@ pub(crate) fn reset_at(window: &UsageWindow) -> Option<chrono::DateTime<chrono::
 }
 
 impl Workbench {
-    /// Whether the rail is up and its last draw held the ring. On an SSH host the rail draws
+    /// Whether the rail is up and its last draw held the button. On an SSH host the rail draws
     /// something else, and a peeking rail draws it with the rail kept closed.
     pub(crate) fn limits_shown(&self) -> bool {
         (self.rails.tab_open || self.rails.peeking == Some(Rail::Agents))
-            && self.accounts.limits.ring_drawn.get()
+            && self.accounts.limits.button_drawn.get()
     }
 
-    /// Notes that the popover went with its ring, which it never hears itself.
+    /// Notes that the popover went with its button, which it never hears itself.
     pub(crate) fn settle_limits(&mut self) {
         if !self.limits_shown() {
             self.accounts.limits.shown = false;
@@ -2041,19 +1982,19 @@ mod tests {
         let shown = |window: &mut VisualTestContext| {
             window.update(|_, cx| bench.read(cx).accounts.limits.shown)
         };
-        let ring = bounds_of("plan-limits-ring", window)
-            .expect("ring drawn")
+        let button = bounds_of("plan-limits-button", window)
+            .expect("button drawn")
             .center();
-        let outside = [point(px(600.), px(300.)), point(px(100.), px(100.)), ring];
+        let outside = [point(px(600.), px(300.)), point(px(100.), px(100.)), button];
         for at in outside {
-            click(ring, window);
+            click(button, window);
             assert!(shown(window), "opens before {at:?}");
-            click(ring - point(px(20.), px(60.)), window);
+            click(button - point(px(20.), px(60.)), window);
             assert!(shown(window), "stays open on a press inside");
             click(at, window);
             assert!(!shown(window), "closes on {at:?}");
         }
-        click(ring, window);
+        click(button, window);
         window.simulate_keystrokes("escape");
         settle(window);
         assert!(!shown(window), "closes on Escape");

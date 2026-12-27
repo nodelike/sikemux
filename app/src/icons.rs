@@ -67,6 +67,7 @@ icons!(
     Camera => "camera",
     Captions => "captions",
     Video => "video",
+    ChartColumn => "chart-column",
     Check => "check",
     Grip => "grip",
     Checkout => "checkout",

@@ -157,6 +157,7 @@ const DRAWN = {
   swipe: [ICONS, "IconSwipe"],
   tabs: [ICONS, "IconTabs"],
   presentation: [ICONS, "IconPresentation"],
+  "chart-column": [ICONS, "IconChartColumn"],
   puzzle: [ICONS, "IconPuzzle"],
   tap: [ICONS, "IconTap"],
   "touch-path": [ICONS, "IconTouchPath"],

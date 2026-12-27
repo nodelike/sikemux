@@ -157,8 +157,8 @@ pub(super) fn pages(bench: &Workbench, cx: &mut Context<Workbench>) -> impl Into
             cx,
         ))
         .children(
-            super::limits::ring(bench, cx)
-                .map(|ring| div().absolute().top(SPACE_1).right(SPACE_2).child(ring)),
+            super::limits::button(bench, cx)
+                .map(|button| div().absolute().top(SPACE_1).right(SPACE_2).child(button)),
         )
 }
 
