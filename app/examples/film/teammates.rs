@@ -432,19 +432,19 @@ impl Teammates {
         Ok(Self { signer, members })
     }
 
-    /// `name`'s agent `agent` asks the core about task `task` of the project known by `origin`,
-    /// and hears what it answers.
+    /// `name`'s agent `agent` asks the core about task `task` of the org project whose identity is
+    /// `project`, and hears what it answers.
     pub(super) async fn ask(
         &self,
         core: &CoreClient,
-        origin: &str,
+        project: &str,
         name: &str,
         agent: &str,
         task: u64,
         question: &str,
     ) -> anyhow::Result<Value> {
         let mut link = self.link(core, name).await?;
-        let project = hex::encode(sha2::Sha256::digest(known_by(origin).as_bytes()));
+        let project = hex::encode(sha2::Sha256::digest(project.as_bytes()));
         for say in [
             PeerSay::Read { project },
             PeerSay::Ask {
@@ -619,10 +619,4 @@ impl Link {
         self.endpoint.close().await;
         Ok(heard)
     }
-}
-
-/// What the accounts server knows a project by, for the remote the film gives every project.
-fn known_by(origin: &str) -> &str {
-    let address = origin.split_once("://").map_or(origin, |(_, rest)| rest);
-    address.strip_suffix(".git").unwrap_or(address)
 }

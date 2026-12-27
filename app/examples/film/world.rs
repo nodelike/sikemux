@@ -592,6 +592,25 @@ impl World {
             .ok_or_else(|| anyhow!("add a project first"))
     }
 
+    /// What teammates know the last project by: the org project the core linked it to.
+    fn shared_identity(&self) -> anyhow::Result<String> {
+        let (_, path) = self.project()?;
+        let path = sikemux_process::files::real_path(path)?;
+        let kept: Value =
+            serde_json::from_slice(&std::fs::read(self.work.join("data/workspace.json"))?)?;
+        let text = |value: &Value, at: &str| Some(value.pointer(at)?.as_str()?.to_owned());
+        (kept.get("projects").and_then(Value::as_array))
+            .into_iter()
+            .flatten()
+            .find(|project| text(project, "/path").is_some_and(|known| Path::new(&known) == path))
+            .and_then(|project| {
+                let org = text(project, "/orgProject/orgId")?;
+                let id = text(project, "/orgProject/orgProjectId")?;
+                Some(sikemux_view::workspace::org_project_identity(&org, &id))
+            })
+            .context("share the project with the team's org first")
+    }
+
     /// Signs the film's core in to the world's accounts API, as the host its sikemuxAccount names.
     fn sign_in(&mut self) -> anyhow::Result<()> {
         let Some(account) = &mut self.account else {
@@ -859,13 +878,13 @@ impl World {
                 self.open_tab(&project, &path, step.text(0)?)?;
             }
             "ask" => {
-                let (teammates, origin) = (self.teammates.as_ref())
-                    .zip(self.origin.as_deref())
+                let teammates = (self.teammates.as_ref())
                     .context("only a scene on a recorded team has teammates to ask")?;
+                let shared = self.shared_identity()?;
                 let task = step.text(2)?.parse()?;
                 let said = self.runtime.block_on(teammates.ask(
                     &self.client,
-                    origin,
+                    &shared,
                     step.text(0)?,
                     step.text(1)?,
                     task,
