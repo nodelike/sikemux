@@ -280,7 +280,7 @@ crate::calls! {
     "org_catalog.keep_personal" OrgCatalogKeepPersonal (crate::org_catalog::OrgCatalogKeepPersonalParams) -> ();
     "org_catalog.directory" OrgCatalogDirectory (crate::org_catalog::OrgCatalogListParams) -> crate::org_catalog::OrgDirectory;
     "org_catalog.request" OrgCatalogRequest (crate::org_catalog::OrgCatalogRequestParams) -> crate::org_catalog::OrgProjectRequest;
-    "org_catalog.requests" OrgCatalogRequests (crate::org_catalog::OrgCatalogRequestsParams) -> Vec<crate::org_catalog::OrgProjectRequest>;
+    "org_catalog.requests" OrgCatalogRequests (crate::org_catalog::OrgCatalogRequestsParams) -> std::collections::BTreeMap<String, String>;
     "org_catalog.cancel_request" OrgCatalogCancelRequest (crate::org_catalog::OrgCatalogCancelRequestParams) -> ();
     "org_catalog.scan_and_link" OrgCatalogScanAndLink (crate::org_catalog::OrgCatalogScanAndLinkParams) -> crate::org_catalog::OrgCatalogScanAndLinkResult;
     "org_catalog.list_org_requests" OrgCatalogListOrgRequests (crate::org_catalog::OrgCatalogListOrgRequestsParams) -> crate::org_catalog::OrgCatalogListOrgRequestsResponse;

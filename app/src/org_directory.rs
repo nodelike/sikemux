@@ -18,6 +18,8 @@ use sikemux_calls::org_catalog::{
     OrgProjectAsk, OrgProjectRequest,
 };
 
+use sikemux_view::workspace::ProjectInfo;
+
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
@@ -30,7 +32,8 @@ use crate::workbench::Workbench;
 
 /// The core refuses a shorter reason, since the audit log keeps it.
 const SHORTEST_REASON: usize = 5;
-const LIST_HEIGHT: f32 = 336.;
+/// Cuts the last row in half, so a longer list shows that it scrolls.
+const LIST_HEIGHT: f32 = 320.;
 
 /// What the list is open for.
 #[derive(Clone, PartialEq)]
@@ -76,6 +79,18 @@ impl Directory {
             })
             .collect()
     }
+}
+
+/// Whether an org could be asked to add `project`'s code. A repository without a remote is known
+/// by its first commit, which has no `/`.
+fn has_remote(project: &ProjectInfo) -> bool {
+    project.repos.iter().any(|repo| {
+        let known = repo
+            .identity
+            .as_deref()
+            .and_then(|id| id.split("//").next());
+        repo.remote_url.is_some() || known.is_some_and(|id| id.contains('/'))
+    })
 }
 
 /// Closes the list once the project it was to link has left the rail or is in a catalog.
@@ -209,12 +224,15 @@ impl Workbench {
             return;
         };
         let target_project_id = project.to_owned();
+        let shared = (open.read.iter().flatten())
+            .flat_map(|read| &read.projects)
+            .any(|row| row.id == project && row.has_access);
         let ask = match &open.purpose {
-            Purpose::Browse => OrgProjectAsk::AccessProject { target_project_id },
-            Purpose::Link(project_id) => OrgProjectAsk::AttachRepo {
+            Purpose::Link(project_id) if shared => OrgProjectAsk::AttachRepo {
                 project_id: project_id.clone(),
                 target_project_id,
             },
+            _ => OrgProjectAsk::AccessProject { target_project_id },
         };
         let asked = Target::new(&self.asks, open.place.clone())
             .request_typed::<call::OrgCatalogRequest>(OrgCatalogRequestParams {
@@ -251,7 +269,7 @@ impl Workbench {
 
     fn start_entering(&mut self, project: &str, window: &mut Window, cx: &mut Context<Self>) {
         let reason = cx.new(|cx| {
-            let state = InputState::new(window, cx).placeholder(t!("Why you need to get in"));
+            let state = InputState::new(window, cx).placeholder(t!("Reason for access"));
             state.focus(window, cx);
             state
         });
@@ -282,7 +300,7 @@ impl Workbench {
         self.change_row(
             &project,
             asked,
-            t!("You were not let in"),
+            t!("Couldn't open as admin"),
             |row, _| {
                 row.has_access = true;
                 row.pending_request_id = None;
@@ -338,6 +356,7 @@ fn row(
     open: &Directory,
     project: &OrgDirectoryProject,
     admin: bool,
+    remote: bool,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
@@ -363,7 +382,19 @@ fn row(
         )
     } else {
         match &open.purpose {
-            Purpose::Link(local) if project.has_access && project.can_manage => {
+            _ if !project.has_access => {
+                let enter = admin.then(|| {
+                    let id = id.clone();
+                    small("enter", t!("Enter as admin…").to_owned(), Variant::Ghost).on_click(
+                        cx.listener(move |bench, _, window, cx| {
+                            bench.start_entering(&id, window, cx)
+                        }),
+                    )
+                });
+                ends.children(enter)
+                    .child(ask(t!("Request access").to_owned()))
+            }
+            Purpose::Link(local) if project.can_manage => {
                 let (place, local) = (open.place.clone(), local.clone());
                 let into = (
                     open.org_id.clone(),
@@ -379,25 +410,21 @@ fn row(
                     )),
                 )
             }
-            Purpose::Link(_) => ends.child(ask(t!("Ask to add").to_owned())),
-            Purpose::Browse if project.has_access => ends.child(
+            Purpose::Link(_) => {
+                let ask = ask(t!("Ask to add").to_owned());
+                ends.child(match remote {
+                    true => ask,
+                    false => ask
+                        .disabled(true)
+                        .tooltip(t!("Your project has no repository with a remote to add")),
+                })
+            }
+            Purpose::Browse => ends.child(
                 small("open", t!("Open").to_owned(), Variant::Outline).on_click({
                     let id = id.clone();
                     cx.listener(move |bench, _, _, cx| bench.open_org_project(&id, cx))
                 }),
             ),
-            Purpose::Browse => {
-                let enter = admin.then(|| {
-                    let id = id.clone();
-                    small("enter", t!("Enter as admin…").to_owned(), Variant::Ghost).on_click(
-                        cx.listener(move |bench, _, window, cx| {
-                            bench.start_entering(&id, window, cx)
-                        }),
-                    )
-                });
-                ends.children(enter)
-                    .child(ask(t!("Request access").to_owned()))
-            }
         }
     };
     let repos = match project.repo_count {
@@ -497,8 +524,11 @@ fn entering_block(reason: &Entity<InputState>, cx: &mut Context<Workbench>) -> A
 pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
     let open = bench.overlays.org_directory.as_ref()?;
     let t = Tokens::get(cx).clone();
-    let admin = (crate::servers::orgs(bench).iter())
-        .any(|org| org.id == open.org_id && org.role.is_admin());
+    let admin = crate::servers::is_org_admin(bench, &open.org_id);
+    let remote = match &open.purpose {
+        Purpose::Browse => false,
+        Purpose::Link(id) => bench.project_on(&open.place, id).is_some_and(has_remote),
+    };
     let query = open.query.read(cx).value();
     let found = open.found(&query);
     let empty = |icon, title: String, why: Option<String>| {
@@ -550,7 +580,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
                     .when(at > 0, |held| {
                         held.border_t(theme::border()).border_color(t.border)
                     })
-                    .child(row(open, project, admin, cx))
+                    .child(row(open, project, admin, remote, cx))
             }))
             .into_any_element(),
     };

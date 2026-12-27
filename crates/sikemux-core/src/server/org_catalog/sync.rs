@@ -3,7 +3,7 @@
 //! Zero startup/SSE disk walks or git subprocesses: repo bindings are resolved strictly
 //! against already-known workspace projects and cached in-memory share identities.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -194,6 +194,13 @@ pub(crate) fn org_ids_match(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether the person keeps `project` out of everything in `org_id`.
+fn kept_away(project: &ProjectInfo, org_id: &str) -> bool {
+    (project.kept_separate.iter())
+        .filter_map(|kept| kept.strip_prefix(ORG_KEPT_AWAY_PREFIX))
+        .any(|kept| org_ids_match(kept, org_id))
+}
+
 impl CatalogSync {
     /// Acquires the single serialization lock protecting catalog sync and project binding mutations.
     pub(crate) async fn lock_run(&self) -> MutexGuard<'_, ()> {
@@ -248,6 +255,13 @@ impl CatalogSync {
             .iter()
             .filter(|((org, _), count)| org_ids_match(org, canonical_org) && **count > 0)
             .map(|((_, id), _)| id.clone())
+            .collect()
+    }
+
+    /// Whether the person may add projects to each org whose catalog is here.
+    pub(crate) fn creates_in(&self) -> BTreeMap<String, bool> {
+        (self.catalogs.locked().iter())
+            .map(|(org, cached)| (org.clone(), cached.catalog.can_create_projects))
             .collect()
     }
 
@@ -1028,6 +1042,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                             || candidate.path == existing_path
                             || candidate.repos.len() > 1
                             || candidate.kept_separate.contains(&stable_identity)
+                            || kept_away(candidate, canonical_org)
                             || absorbed_source_ids.contains(&candidate.id)
                             || hints
                                 .busy_project_ids
@@ -1160,6 +1175,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                 if project.org_project.is_some()
                     || project.space_home
                     || project.kept_separate.contains(&stable_identity)
+                    || kept_away(project, canonical_org)
                 {
                     continue;
                 }
@@ -1204,6 +1220,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                     project.org_project.is_none()
                         && !project.space_home
                         && !project.kept_separate.contains(&stable_identity)
+                        && !kept_away(project, canonical_org)
                         && is_in_space(project, space_id)
                 })
                 .filter(|(_, project)| {
@@ -1743,10 +1760,7 @@ pub(crate) fn compute_org_affinity_from_catalogs(
     }
 
     for (org_id, catalog) in ordered {
-        let kept_away = (project.kept_separate.iter())
-            .filter_map(|kept| kept.strip_prefix(ORG_KEPT_AWAY_PREFIX))
-            .any(|kept| org_ids_match(kept, org_id));
-        if kept_away || catalog.org_vcs_boundaries.is_empty() {
+        if kept_away(project, org_id) || catalog.org_vcs_boundaries.is_empty() {
             continue;
         }
         for remote in &remotes {
@@ -2312,6 +2326,8 @@ pub(crate) async fn sync_all(
                     }
                 }
                 Ok(super::CatalogFetch::Modified { catalog, etag }) => {
+                    let known = core.org_catalog_sync().creates_in();
+                    any_changed |= known.get(&canonical_org) != Some(&catalog.can_create_projects);
                     core.org_catalog_sync().store_cached(
                         canonical_org.clone(),
                         catalog.clone(),

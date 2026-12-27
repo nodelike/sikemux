@@ -501,6 +501,7 @@ impl DeviceViewCore for Core {
             swarm_safety: Some(super::swarm_safety::summary(self)),
             shed: self.host_mode().shed_meta(),
             voice_call: self.voice().active_call(),
+            org_creation: self.org_catalog_sync().creates_in(),
             thoughts_need_you: self.intake().receipts.needs_you_count(),
         };
         (view, moving)

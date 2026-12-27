@@ -194,12 +194,16 @@ made for other apps.
   and leaves out terminals, processes and file buttons rather than showing them empty.
 - A project whose code sits under an org's repositories but isn't in its catalog says so on that
   same 40px line, `Local · not in <Org>`, neutral and never a warning, with **Publish** or
-  **Ask to add** and a way to put it away for good. Nothing in it waits on the org.
+  **Ask to add** as a filled button and a quiet way to put it away for good. Nothing in it waits
+  on the org.
 - What a project may do with an org is one short list, the same in the rail's menu, the project's
   settings and Settings → Team; with several orgs each gets its own submenu. A way out names what
-  is kept: **Keep as my own**.
+  is kept: **Keep as my own**. Once asked, every one of them says **Cancel request** instead.
+- A project its org put away or stopped sharing leaves by **Close project**, the one way out any
+  project has, and asks first.
 - The org's other projects are never rows in the rail. They are in one sheet, **Browse <Org>
-  projects**: 40px-led rows of name and one faint line, with a single button each.
+  projects**: rows at least 48px high of name and one faint line, with at most two
+  buttons, and the last row in view cut in half when the list goes on.
 - Renaming a project changes its name, for everyone when an org holds it, and sits in its menu
   and Settings. Renaming the folder is the pencil beside the path in Settings, nowhere else.
 - When repositories of a project are also projects in the rail, one 35px line under the tiles

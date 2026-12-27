@@ -157,11 +157,7 @@ pub(super) fn project_tree(
     let key = folded.key();
     let front = bench.front_copy(folded).cloned();
     let closing = (front.clone())
-        .filter(|copy| {
-            bench
-                .view_at(&copy.place)
-                .is_some_and(|view| view.workspace.projects.len() > 1)
-        })
+        .filter(|copy| bench.can_close_projects(&copy.place))
         .and_then(|copy| {
             let project = bench.project_on(&copy.place, &copy.project)?.clone();
             Some((copy.place, project))
@@ -358,7 +354,6 @@ fn project_menu(
     let steady = held.filter(|held| !held.space_home && held.cloning.is_none());
     let attaches = steady
         .filter(|held| Access::of(held) == Access::Open)
-        .filter(|held| held.org_project.as_ref().is_none_or(|link| link.can_manage))
         .map(|held| held.id.clone());
     let relocates = steady.filter(|_| !kept).map(|held| held.id.clone());
     let named = (front.as_ref())
