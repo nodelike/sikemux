@@ -880,7 +880,13 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
             .gap(SPACE_1H)
             .text_size(theme::ui_text(TEXT_XS))
             .child(ui::icon(icon, 12.).flex_none().text_color(mark))
-            .child(div().min_w_0().truncate().child(name))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .line_height(gpui_kit::relative(1.5))
+                    .child(name),
+            )
             .when(opens, |place| {
                 place.child(ui::icon(Icon::ChevronDown, 10.).text_color(t.text_tertiary))
             })
@@ -946,6 +952,7 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
                     .truncate()
                     .font_family(theme::mono_font())
                     .text_size(theme::ui_text(TEXT_3XS_H))
+                    .line_height(gpui_kit::relative(1.5))
                     .child(name),
             )
             .into_any_element()

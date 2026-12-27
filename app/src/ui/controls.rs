@@ -266,6 +266,8 @@ impl RenderOnce for IconButton {
 impl Selectable for IconButton {
     fn selected(mut self, selected: bool) -> Self {
         self.pressed = selected;
+        // The menu it opens would sit under its tooltip.
+        self.tipped &= !selected;
         self
     }
 
