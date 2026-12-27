@@ -227,10 +227,7 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         .map(|recent| recent_row(bench, recent, cx))
         .collect();
     let recent_count = recent.len();
-    if bench.has_older()
-        && !recent.is_empty()
-        && (!bench.rails.folded(RECENT) || !bench.filter_text().is_empty())
-    {
+    if bench.has_older() && !recent.is_empty() && shows(bench, RECENT) {
         recent.push(older_when_seen(bench, cx));
     }
     if !tagged {
@@ -313,6 +310,29 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
             .map_or(recent_count, |total| total.max(recent_count));
         all.push(section(t!("Recent"), RECENT, total, recent, bench, cx));
     }
+    let tail_first = !all
+        .iter()
+        .any(|section| section.open && section.key != RECENT);
+    let batons_first = tail_first && snoozed.is_empty();
+    let tail = (!snoozed.is_empty() || !batons.is_empty()).then(|| {
+        div()
+            .flex_none()
+            .when(!snoozed.is_empty(), |tail| {
+                tail.child(
+                    folding(Group::new(t!("Snoozed"), ""), SNOOZED, bench, cx)
+                        .when(tail_first, Group::first)
+                        .children(snoozed),
+                )
+            })
+            .when(!batons.is_empty(), |tail| {
+                tail.child(
+                    folding(Group::new(t!("Batons"), ""), BATONS, bench, cx)
+                        .when(batons_first, Group::first)
+                        .children(batons),
+                )
+            })
+            .into_any_element()
+    });
     page_body()
         .child(header(bench, cx))
         .children(tags::pill(bench, cx))
@@ -362,25 +382,19 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 .overflow_y_scroll(),
             empty,
             all,
-            div()
-                .flex_none()
-                .when(!snoozed.is_empty(), |scroll| {
-                    scroll.child(
-                        folding(Group::new(t!("Snoozed"), ""), SNOOZED, bench, cx)
-                            .children(snoozed),
-                    )
-                })
-                .when(!batons.is_empty(), |scroll| {
-                    scroll.child(
-                        folding(Group::new(t!("Batons"), ""), BATONS, bench, cx).children(batons),
-                    )
-                }),
+            tail,
+            RECENT,
             [unseen.chip(true, cx), unseen.chip(false, cx)]
                 .into_iter()
                 .flatten()
                 .collect(),
         ))
         .into_any_element()
+}
+
+/// Whether the rail lists the rows of section `key`: unfolded, or opened by a filter.
+pub(super) fn shows(bench: &Workbench, key: &str) -> bool {
+    !bench.rails.folded(key) || !bench.filter_text().is_empty()
 }
 
 /// A section of the rail's list that docks at its foot when folded.
@@ -392,11 +406,16 @@ fn section(
     bench: &Workbench,
     cx: &mut Context<Workbench>,
 ) -> sections::Section {
-    let open = !bench.rails.folded(key) || !bench.filter_text().is_empty();
+    let open = shows(bench, key);
     let heading = Group::new(label, "")
         .folds(
             !open,
             cx.listener(move |bench, _, _, cx| {
+                // A filter opens every section; folding them then would only change what
+                // clearing it shows.
+                if !bench.filter_text().is_empty() {
+                    return;
+                }
                 bench.rails.sections.moving(key, bench.rails.folded(key));
                 bench.fold_group(key, cx)
             }),

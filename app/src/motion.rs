@@ -365,6 +365,17 @@ impl Sprung {
         };
     }
 
+    /// Moves it `by` at `now`, keeping its target and its speed.
+    pub fn nudge(&mut self, by: f32, now: Instant) {
+        let (value, speed) = self.at(now);
+        *self = Sprung {
+            away: value + by - self.target,
+            speed,
+            since: now,
+            ..*self
+        };
+    }
+
     /// Whether it is within `within` of its target and all but still.
     pub fn settled(&self, now: Instant, within: f32) -> bool {
         let (value, speed) = self.at(now);

@@ -11,7 +11,7 @@ use sikemux_view::device::RecentInfo;
 
 use super::agent_row::ChiefLink;
 use super::derive::FeedTree;
-use super::{derived_pins, PINNED};
+use super::{derived_pins, shows, OPEN, PINNED};
 use crate::hosts::Place;
 use crate::motion;
 use crate::rail::Rail;
@@ -81,7 +81,7 @@ fn numbered(bench: &Workbench) -> Vec<(String, Leads)> {
         (row.id.clone(), leads)
     };
     let mut rows = Vec::new();
-    if !bench.rails.folded(PINNED) {
+    if shows(bench, PINNED) {
         for pin in pins {
             let held = (pin.agent_id.as_deref()).filter(|id| derived.held_ids.contains(*id));
             match held {
@@ -96,7 +96,8 @@ fn numbered(bench: &Workbench) -> Vec<(String, Leads)> {
             }
         }
     }
-    for tree in &derived.trees {
+    let open = shows(bench, OPEN);
+    for tree in derived.trees.iter().filter(|_| open) {
         if rows.len() >= NUMBERED {
             break;
         }
