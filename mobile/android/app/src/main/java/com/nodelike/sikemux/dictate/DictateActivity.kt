@@ -27,9 +27,13 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
 import com.nodelike.sikemux.haptics.LocalHaptics
 import com.nodelike.sikemux.voice.DictateRequest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /** Listens the moment it opens, over the lock screen too, and leaves the words in a chat's composer. */
@@ -52,9 +56,8 @@ class DictateActivity : ComponentActivity() {
         if (staged == null) {
             hideFromScreenshots(true)
             lifecycleScope.launch { model.effects.collect(::follow) }
-            lifecycleScope.launch {
-                repeatOnLifecycle(Lifecycle.State.STARTED) { model.state.collect { hideFromScreenshots(it.hidden) } }
-            }
+            lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { guardScreenshots() } }
+            lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { keepScreenOnWhileHearing() } }
         }
         setContent { Content() }
     }
@@ -77,12 +80,13 @@ class DictateActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (staged != null || !allowed(Manifest.permission.RECORD_AUDIO)) return
+        if (staged != null) return
+        if (phoneLocked) deps.plumbing.oemStore.markLockScreenDictateStarted()
+        if (!allowed(Manifest.permission.RECORD_AUDIO)) return
         model.phoneLockChanged(phoneLocked)
         val next = pending ?: if (model.state.value.step is DictateStep.NeedsMic) intent.dictateRequest() else null
         pending = null
         if (next == null) return
-        if (phoneLocked) deps.plumbing.oemStore.markLockScreenDictateStarted()
         Haptics.current().select()
         model.start(next)
     }
@@ -106,9 +110,11 @@ class DictateActivity : ComponentActivity() {
         val state = staged ?: live
         val actions = remember { actions() }
         CompositionLocalProvider(LocalHaptics provides Haptics.current()) {
-            deps.hostTheme(state.target?.core) {
-                BackHandler { goBack(state) }
-                DictateSheet(state, actions, still = staged != null)
+            SikemuxTheme {
+                deps.hostTheme(state.target?.core) {
+                    BackHandler { goBack(state) }
+                    DictateSheet(state, actions, still = staged != null)
+                }
             }
         }
     }
@@ -187,10 +193,25 @@ class DictateActivity : ComponentActivity() {
         ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
 
     private fun showOverLockScreen() {
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
+        }
+    }
+
+    private suspend fun guardScreenshots() =
+        combine(model.state, deps.lockStore.state) { now, lock -> now.hidden || lock.on }
+            .collect(::hideFromScreenshots)
+
+    private suspend fun keepScreenOnWhileHearing() {
+        val screenOn = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        try {
+            model.state
+                .map { it.step.hearing }
+                .distinctUntilChanged()
+                .collect { hearing -> window.setFlags(if (hearing) screenOn else 0, screenOn) }
+        } finally {
+            window.clearFlags(screenOn)
         }
     }
 

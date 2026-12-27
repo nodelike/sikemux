@@ -9,6 +9,7 @@ import com.nodelike.sikemux.core.WireJson
 import com.nodelike.sikemux.dictate.DictateStage
 import com.nodelike.sikemux.home.HomeTab
 import com.nodelike.sikemux.voice.DictationTarget
+import com.nodelike.sikemux.voice.PendingDictationDraft
 import com.nodelike.sikemux.voice.VoiceUiState
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -23,7 +24,9 @@ internal data class ShowcaseLaunch(
     val openUrl: Uri? = null,
     val voice: VoiceUiState? = null,
     val dictate: DictateStage? = null,
+    val draft: PendingDictationDraft? = null,
     val palette: Map<String, String>? = null,
+    val homeHost: String? = null,
 )
 
 internal object ShowcaseHarness {
@@ -76,7 +79,9 @@ internal object ShowcaseHarness {
         val palette = ShowcasePalette.LIGHT.takeIf { intent.getBooleanExtra(EXTRA_LIGHT, false) }
         val painted = palette?.let { ShowcasePalette.paint(world, it) } ?: world
         val dictate = ShowcaseDictate.scene(scene)
-        return ShowcaseLaunch(painted, servers, route, tab, settings, openUrl, voice, dictate, palette)
+        val draft = ShowcaseDictate.draft(scene)
+        val homeHost = ShowcaseDictate.target.core.takeIf { palette != null }
+        return ShowcaseLaunch(painted, servers, route, tab, settings, openUrl, voice, dictate, draft, palette, homeHost)
     }
 
     private fun composerOf(

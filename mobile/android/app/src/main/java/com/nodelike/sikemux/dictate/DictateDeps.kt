@@ -32,4 +32,5 @@ class DictateDeps(
 data class DictateStage(
     val sheet: DictateUiState? = null,
     val oem: OemDictationState? = null,
+    val blockedBanner: Boolean = false,
 )

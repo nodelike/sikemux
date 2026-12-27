@@ -239,7 +239,7 @@ object OemDictationEnv {
         brand: String,
         hyperOs: HyperOsInfo,
     ): OemFamily {
-        if (hyperOs.isHyperOs) return OemFamily.XIAOMI_HYPEROS
+        if (hyperOs.isXiaomiFamily) return OemFamily.XIAOMI_HYPEROS
         val lowerMfr = manufacturer.lowercase()
         val lowerBrand = brand.lowercase()
         return when {
@@ -297,6 +297,16 @@ class OemDictationStore internal constructor(
         return elapsed in minDelayMs..windowMs
     }
 
+    /** Whether HyperOS dropped a tap the person has not been told about yet. */
+    suspend fun hasUnseenDrop(): Boolean =
+        wasLockedTileSilentlyDropped() &&
+            prefs.getLong(KEY_LAST_LOCKED_TILE_TAP_MS, 0L) > prefs.getLong(KEY_LAST_SEEN_DROP_MS, 0L) &&
+            OemDictationEnv.detect().family == OemFamily.XIAOMI_HYPEROS
+
+    fun markDropSeen() {
+        prefs.edit { putLong(KEY_LAST_SEEN_DROP_MS, prefs.getLong(KEY_LAST_LOCKED_TILE_TAP_MS, 0L)) }
+    }
+
     fun resetLockScreenVerification() {
         prefs.edit {
             remove(KEY_LAST_LOCKED_TILE_TAP_MS)
@@ -321,6 +331,7 @@ class OemDictationStore internal constructor(
         const val PREFS_NAME = "sikemux-oem-dictation"
         const val KEY_LAST_LOCKED_TILE_TAP_MS = "last_locked_tile_tap_ms"
         const val KEY_LAST_LOCK_SCREEN_START_MS = "last_lock_screen_start_ms"
+        const val KEY_LAST_SEEN_DROP_MS = "last_seen_drop_ms"
         const val DROP_MIN_DELAY_MS = 1_500L
         const val DROP_WINDOW_MS = 5 * 60_000L
     }

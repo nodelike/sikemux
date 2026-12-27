@@ -82,6 +82,7 @@ class DictationPlumbing(
 
     private fun firstUnanswered(hosts: List<Pair<PairedDevice, DeviceView?>>): ResolvedDictationTarget? =
         hosts
+            .filter { (_, view) -> view == null }
             .map { it.first }
             .filter { it.access == DeviceAccess.FULL }
             .maxByOrNull { it.lastSeen ?: 0L }
