@@ -121,7 +121,7 @@ jobs:
 
       - name: Pinch a page in a window, and lay a parked one out
         if: ${{ !cancelled() }}
-        run: cargo test -p sikemux-browser --no-fail-fast --test page_pinch --test parked_page_size
+        run: cargo test -p sikemux-browser --test integration -- a_pinched_page_zooms_and_pans a_parked_page_lays_out_at_its_own_size
 
       - name: Show sccache stats
         if: always() && steps.sccache.outputs.enabled == 'true'
