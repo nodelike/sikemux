@@ -305,13 +305,22 @@ fn validation_required_and_3501_classify_as_payment_and_suppress_canned_warnings
 }
 
 #[test]
-fn launch_env_sets_140k_auto_compact_override() {
-    let env = launch_env(&std::collections::BTreeMap::new(), Some("gemini-4-neon"));
+fn launch_env_sets_auto_compact_override_above_idle_cap() {
+    let key = crate::server::chat::cap::ANTIGRAVITY_COMPACT_ENV_KEY;
+
+    let gemini_env = launch_env(&std::collections::BTreeMap::new(), Some("gemini-4-neon"));
     assert!(
-        env.iter().any(|(k, v)| {
-            k == crate::server::chat::cap::ANTIGRAVITY_COMPACT_ENV_KEY && v == "140K"
-        }),
-        "expected 140K auto-compact override in launch_env, got {env:?}"
+        gemini_env.iter().any(|(k, v)| k == key && v == "240K"),
+        "expected 240K mid-turn override above 140K idle cap for 1M models, got {gemini_env:?}"
+    );
+
+    let claude_env = launch_env(
+        &std::collections::BTreeMap::new(),
+        Some("claude-sonnet-4-6"),
+    );
+    assert!(
+        claude_env.iter().any(|(k, v)| k == key && v == "180K"),
+        "expected 180K mid-turn override above 140K idle cap for 200K models, got {claude_env:?}"
     );
 }
 

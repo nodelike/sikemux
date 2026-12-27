@@ -41,7 +41,7 @@ pub(crate) use seat::{
 };
 
 #[cfg(test)]
-use digest::can_start_key;
+use digest::{can_start_key, hosts_key};
 #[cfg(test)]
 pub(crate) use digest::{workspace_directory_untold, WORKSPACE_DIR_CHARS};
 #[cfg(test)]

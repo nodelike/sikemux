@@ -535,15 +535,27 @@ impl Driver {
                     }
                 } else if let Some((session, before)) = self.turns.locked().log.take() {
                     let driver = self.clone();
+                    let was_manual_compact = manual_compact.is_some();
                     tokio::spawn(async move {
-                        let read = tokio::task::spawn_blocking(move || {
-                            let error = sessions::antigravity::turn_error(&session, before)?;
-                            let last = sessions::antigravity::last_step(&session);
-                            Some((error, (session, last)))
+                        let log = tokio::task::spawn_blocking(move || {
+                            let log = sessions::antigravity::turn_log(&session, before)?;
+                            Some((log, session))
                         })
                         .await
                         .ok()
                         .flatten();
+                        let (compacted, read) = match log {
+                            Some((log, session)) => (
+                                log.compacted,
+                                log.error.map(|error| (error, (session, log.last_step))),
+                            ),
+                            None => (false, None),
+                        };
+                        driver.note_antigravity_mid_turn_compaction(
+                            cancelled,
+                            was_manual_compact,
+                            compacted,
+                        );
                         driver.finish_antigravity_turn(turn, response, read).await;
                     });
                     return;
@@ -658,6 +670,18 @@ impl Driver {
             }
         };
         self.sink.end_turn(turn, end);
+    }
+
+    pub(super) fn note_antigravity_mid_turn_compaction(
+        &self,
+        cancelled: bool,
+        manual_compact: bool,
+        compacted: bool,
+    ) {
+        if compacted && !cancelled && !manual_compact {
+            let used = self.turns.locked().last_used;
+            self.sink.compacted(used);
+        }
     }
 
     pub(super) async fn finish_antigravity_turn(

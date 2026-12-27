@@ -259,6 +259,43 @@ pub struct TurnError {
     pub ran_tools: bool,
 }
 
+/// Post-turn log inspection for an Antigravity conversation after step `after`.
+#[derive(Debug, PartialEq)]
+pub struct TurnLog {
+    pub error: Option<TurnError>,
+    pub compacted: bool,
+    pub last_step: i64,
+}
+
+/// Inspects conversation `session`'s steps after `after` in a single read, capturing both
+/// any trailing error step and whether `agy` ran an unrequested mid-turn `CHECKPOINT` step.
+pub fn turn_log(session: &str, after: i64) -> Option<TurnLog> {
+    Some(turn_log_in(&steps_db(session)?, after))
+}
+
+fn turn_log_in(conn: &Connection, after: i64) -> TurnLog {
+    let last_step = conn
+        .query_row("SELECT max(idx) FROM steps", [], |row| {
+            row.get::<_, Option<i64>>(0)
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(-1);
+    let compacted = conn
+        .query_row(
+            "SELECT 1 FROM steps WHERE idx > ?1 AND step_type = ?2 LIMIT 1",
+            [after, CHECKPOINT_STEP],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    let error = turn_error_in(conn, after);
+    TurnLog {
+        error,
+        compacted,
+        last_step,
+    }
+}
+
 /// The error that ended conversation `session`'s turn, when its last step after step `after`
 /// is one. Antigravity answers such a turn as ended normally, its error said only as text.
 pub fn turn_error(session: &str, after: i64) -> Option<TurnError> {

@@ -453,6 +453,27 @@ fn a_400_after_google_streamed_the_answer_reads_as_a_dropped_answer() {
     assert!(!mid_turn_404.after_answer);
     assert!(mid_turn_404.had_response_id);
     assert!(mid_turn_404.ran_tools);
+
+    // Mid-turn SYSTEM checkpoint step (23) after an unanswered user input is detected by turn_log_in.
+    write_turn(
+        &conn,
+        &[
+            (173, PLANNER_STEP, metadata, b""),
+            (174, USER_INPUT_STEP, b"", b""),
+            (175, CHECKPOINT_STEP, b"", b""),
+            (176, PLANNER_STEP, metadata, b""),
+        ],
+    );
+    let compacted_turn = turn_log_in(&conn, 173);
+    assert!(compacted_turn.compacted);
+    assert_eq!(compacted_turn.error, None);
+    assert_eq!(compacted_turn.last_step, 176);
+
+    // Earlier checkpoint before `after` is not re-reported on subsequent turns.
+    let next_turn = turn_log_in(&conn, 175);
+    assert!(!next_turn.compacted);
+    assert_eq!(next_turn.error, None);
+    assert_eq!(next_turn.last_step, 176);
 }
 
 #[test]
