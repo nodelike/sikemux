@@ -14,6 +14,7 @@ pub use sikemux_view::org_catalog::{
     ProjectDefaultAccess, ProjectExecutionPolicy, ProjectRequestKind, ProjectRequestResolutionKind,
     ProjectRequestStatus, ProjectRole, ProposedProjectRepo,
 };
+use sikemux_view::teammates::Teammate;
 use sikemux_view::workspace::ProjectInfo;
 
 /// Caller-requested delivery path when minting a short-lived Git credential.
@@ -489,6 +490,12 @@ pub struct OrgDirectory {
 pub enum OrgProjectAsk {
     /// A new org project made from a local one.
     CreateProject { project_id: String },
+    /// A new org project with no local one behind it, over the repositories linked to.
+    NewProject {
+        name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remotes: Vec<String>,
+    },
     /// A local project's repositories added to an org project.
     AttachRepo {
         project_id: String,
@@ -623,6 +630,9 @@ pub struct OrgProjectRequest {
     pub decided_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_decide: Option<bool>,
+    /// Who asked, filled in by the core when it knows them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester: Option<Teammate>,
 }
 
 /// Params for `org_catalog.list_org_requests`.
@@ -669,6 +679,9 @@ pub struct OrgCatalogApproveRequestParams {
     pub discoverable: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repos: Option<Vec<ProposedProjectRepo>>,
+    /// Links to more repositories, which the core reads and adds after `repos`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_remotes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_override: Option<ProjectRole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

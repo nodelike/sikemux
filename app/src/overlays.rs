@@ -104,6 +104,8 @@ overlays! {
     connecting_project: crate::org_projects::Connecting => ConnectingProject, Dialog, true, crate::org_projects::connect_view;
     publishing: crate::org_sharing::Publishing => Publishing, Dialog, true, crate::org_sharing::view;
     org_directory: crate::org_directory::Directory => OrgDirectory, Dialog, true, crate::org_directory::view;
+    asking_for_project: crate::org_requests::Asking => AskingForProject, Dialog, true, crate::org_requests::ask_view;
+    reviewing_request: crate::org_requests::Reviewing => ReviewingRequest, Dialog, true, crate::org_requests::review_view;
     getting_code: crate::get_code::GettingCode => GettingCode, Dialog, true, crate::get_code::view;
     renaming_folder: crate::rename_folder::Renaming => RenamingFolder, Dialog, true, crate::rename_folder::view;
     /// The bug report the person is writing, and then the issue it was filed as.
@@ -145,6 +147,7 @@ impl Workbench {
             self.overlays.connecting_project = None;
         }
         crate::org_directory::close_if_gone(self);
+        crate::org_requests::follow_asks(self, cx);
         crate::org_sharing::close_if_gone(self);
         let mut open = Vec::new();
         if self.over_shown() {

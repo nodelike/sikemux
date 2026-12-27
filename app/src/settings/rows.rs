@@ -88,13 +88,15 @@ pub fn section_with(
             heading.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap(SPACE_3)
+                    .gap_x(SPACE_3)
+                    .gap_y(SPACE_2)
                     .min_h(px(22.))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(if named { 120. } else { 0. }))
                             .flex()
                             .flex_wrap()
                             .items_baseline()
@@ -113,7 +115,7 @@ pub fn section_with(
                                     .child(meta)
                             })),
                     )
-                    .children(action.map(|action| div().flex_none().child(action))),
+                    .children(action.map(|action| div().flex_none().max_w_full().child(action))),
             )
         })
         .children(sub.map(|sub| {

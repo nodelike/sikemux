@@ -555,16 +555,21 @@ pub(super) fn card(
             })
         }
     };
-    let rows =
-        (call.options.iter()).map(|option| option_row(call, option, &chosen, sending, cards, &t));
-    let hint = match call.is_work_request() {
+    // An org request is answered from the buttons, so its card holds only the note.
+    let org_request = call.org_project_request.as_ref();
+    let options = match org_request {
+        Some(_) => &[],
+        None => call.options.as_slice(),
+    };
+    let rows = (options.iter()).map(|option| option_row(call, option, &chosen, sending, cards, &t));
+    let hint = match call.is_work_request() || org_request.is_some() {
         true => t!("Add a note (optional)…"),
         false => note_hint(call, &chosen),
     };
     let note = match &field {
         Some(field) => {
             let focused = field.read(cx).focus_handle(cx).is_focused(window);
-            note_row(field, hint, focused || typed, !call.options.is_empty(), &t).into_any_element()
+            note_row(field, hint, focused || typed, !options.is_empty(), &t).into_any_element()
         }
         None => div()
             .h(px(crate::theme::dense(ROW_HEIGHT)))
@@ -582,9 +587,9 @@ pub(super) fn card(
         .action
         .as_ref()
         .map(|action| what_runs(call, action, action_open, cards, &t));
-    let ready = match &call.work {
-        Some(_) => notice || !chosen.is_empty(),
-        None => !chosen.is_empty() || typed,
+    let ready = match call.settles_on_a_pick() {
+        true => notice || !chosen.is_empty(),
+        false => !chosen.is_empty() || typed,
     };
     let takeover_state = call.tab.as_ref().and_then(|tab| {
         bench
@@ -620,6 +625,46 @@ pub(super) fn card(
                 .ok();
         })
     });
+    let settle = |option: &'static str, words: &'static str, variant: Variant| {
+        let (bench, id) = (bench.clone(), call.id.clone());
+        Button::new(
+            SharedString::from(format!("call-{option}-{}", call.id)),
+            words,
+            variant,
+        )
+        .sized(26., 11., 12.)
+        .disabled(sending)
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            bench
+                .update(cx, |bench, cx| {
+                    bench.calls.update(cx, |cards, cx| {
+                        cards.set_chosen(&id, option.to_owned(), cx);
+                    });
+                    bench.go_with(&id, cx);
+                })
+                .ok();
+        })
+    };
+    let change = org_request
+        .filter(|request| crate::org_requests::can_change(request))
+        .map(|_| {
+            let (bench, id, dismiss) = (bench.clone(), call.id.clone(), dismiss.clone());
+            Button::new(
+                SharedString::from(format!("call-change-{}", call.id)),
+                t!("Change & Approve…"),
+                Variant::Ghost,
+            )
+            .sized(26., 9., 12.)
+            .disabled(sending)
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                dismiss(window, cx);
+                bench
+                    .update(cx, |bench, cx| bench.review_asked_request(&id, window, cx))
+                    .ok();
+            })
+        });
     let buttons = match (call.tab.as_ref(), takeover_state) {
         (Some(_), Some(TabTakeoverState::Waiting)) => {
             let (bench_take, id_take, dismiss_take) =
@@ -701,7 +746,13 @@ pub(super) fn card(
             .items_center()
             .gap(SPACE_1)
             .children(open_ask)
-            .child(go),
+            .map(|buttons| match org_request {
+                Some(_) => buttons
+                    .child(settle("reject", t!("Reject"), Variant::Ghost))
+                    .children(change)
+                    .child(settle("approve", t!("Approve"), Variant::Primary)),
+                None => buttons.child(go),
+            }),
     };
     let snooze = snooze_control(call, bench, "call-card", 26., cx);
     let foot = div()

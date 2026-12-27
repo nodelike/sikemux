@@ -823,22 +823,32 @@ fn org_section(
     }
     let meta: SharedString = meta_parts.join(" · ").into();
 
-    let (browse, org_id, org_name) = (this.clone(), org.id.clone(), org.name.clone());
-    let browse = ui::Button::new(
-        SharedString::from(format!("team-org-browse-{}", org.id)),
-        t!("Browse projects"),
-        ui::Variant::Outline,
-    )
-    .on_click(move |_, window, cx| {
-        browse.update(cx, |bench, cx| {
-            bench.open_org_directory(Place::This, &org_id, &org_name, Purpose::Browse, window, cx);
-        });
-    });
+    let opens = |id: &str, label: String, purpose: Purpose| {
+        let (this, org_id, org_name) = (this.clone(), org.id.clone(), org.name.clone());
+        ui::Button::new(
+            SharedString::from(format!("team-org-{id}-{}", org.id)),
+            label,
+            ui::Variant::Outline,
+        )
+        .on_click(move |_, window, cx| {
+            this.update(cx, |bench, cx| {
+                let purpose = purpose.clone();
+                bench.open_org_directory(Place::This, &org_id, &org_name, purpose, window, cx);
+            });
+        })
+    };
+    let browse = opens("browse", t!("Browse projects").to_owned(), Purpose::Browse);
+    let requests = match crate::org_requests::asked_in(bench, &org.id).len() {
+        0 => t!("Requests").to_owned(),
+        waiting => t!("Requests · {count}", count = waiting),
+    };
+    let requests = opens("requests", requests, Purpose::Requests);
     let header_actions = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(SPACE_2)
-        .when(org.active, |row| row.child(browse))
+        .when(org.active, |row| row.child(browse).child(requests))
         .when(team.is_some(), |row| {
             row.child(open_web(
                 format!("team-org-console-{}", org.id),
@@ -1064,7 +1074,10 @@ pub fn render(
     if let Some(data) = told {
         let many = data.orgs.len() > 1;
         let manages_any = data.orgs.iter().any(|org| org.role.is_admin());
-        if !data.approvals.is_empty() || manages_any {
+        // Never says nothing waits above an org whose requests do.
+        let asked =
+            (orgs.iter()).any(|org| !crate::org_requests::asked_in(bench, &org.id).is_empty());
+        if !data.approvals.is_empty() || (manages_any && !asked) {
             let lit = lit("Waiting for you");
             let waiting = waiting_section(&data.approvals, many, &fields.busy, lit, this, cx);
             sections.push(waiting);

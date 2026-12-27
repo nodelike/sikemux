@@ -7,9 +7,8 @@ use std::rc::Rc;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::PopupMenu;
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, AppContext, ClickEvent, Context, Entity, FontWeight, IntoElement,
+    div, px, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, IntoElement,
     ParentElement, SharedString, Styled, Subscription, WeakEntity, Window,
 };
 use sikemux_calls::board::SetSharePausedParams;
@@ -809,71 +808,89 @@ pub(crate) fn close_if_gone(bench: &mut Workbench) {
     }
 }
 
+/// The small words under a part of a sheet.
+pub(crate) fn small_note(words: impl Into<SharedString>, t: &Tokens) -> Div {
+    div()
+        .text_size(theme::ui_text(TEXT_XS))
+        .line_height(theme::ui_text(TEXT_LG))
+        .text_color(t.text_tertiary)
+        .child(words.into())
+}
+
+/// A sheet's choice of who in `org` sees a project, and whether the others can find it.
+pub(crate) fn who_sees(
+    id: &'static str,
+    org: &str,
+    (access, discoverable): (ProjectDefaultAccess, bool),
+    change: impl Fn((ProjectDefaultAccess, bool), &mut App) + 'static,
+    cx: &App,
+) -> Div {
+    let assigned = access == ProjectDefaultAccess::AssignedOnly;
+    let change = Rc::new(change);
+    let words = [
+        t!("Everyone in {org}", org = org),
+        t!("People you add").to_owned(),
+    ];
+    let picker = Segmented::words(
+        SharedString::from(format!("{id}-access")),
+        words.map(|word| (word.into(), None)).to_vec(),
+        usize::from(assigned),
+    )
+    .on_select({
+        let change = change.clone();
+        move |&index, _, cx| {
+            let access = match index {
+                0 => ProjectDefaultAccess::AllMembers,
+                _ => ProjectDefaultAccess::AssignedOnly,
+            };
+            change((access, discoverable), cx)
+        }
+    });
+    let listed = assigned.then(|| {
+        Checkbox::new(SharedString::from(format!("{id}-discoverable")))
+            .checked(discoverable)
+            .label(t!("Others can find it and ask for access"))
+            .on_click(move |on, _, cx| change((access, *on), cx))
+    });
+    dialog::group(t!("Who sees it"), cx)
+        .child(div().flex().child(picker))
+        .children(listed)
+}
+
 pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
     let open = bench.overlays.publishing.as_ref()?;
     let t = Tokens::get(cx).clone();
     let this = cx.entity();
-    let assigned = open.access == ProjectDefaultAccess::AssignedOnly;
-    let picker = {
+    let who = {
         let this = this.clone();
-        let words = [
-            t!("Everyone in {org}", org = open.org),
-            t!("People you add").to_owned(),
-        ];
-        Segmented::words(
-            "publish-access",
-            words.map(|word| (word.into(), None)).to_vec(),
-            usize::from(assigned),
-        )
-        .on_select(move |&index, _, cx| {
-            this.update(cx, |bench, cx| {
-                bench.change_publishing(cx, |open| {
-                    open.access = match index {
-                        0 => ProjectDefaultAccess::AllMembers,
-                        _ => ProjectDefaultAccess::AssignedOnly,
-                    }
-                })
-            });
-        })
-    };
-    let listed = {
-        let this = this.clone();
-        Checkbox::new("publish-discoverable")
-            .checked(open.discoverable)
-            .label(t!("Others can find it and ask for access"))
-            .on_click(move |on, _, cx| {
-                let on = *on;
+        who_sees(
+            "publish",
+            &open.org,
+            (open.access, open.discoverable),
+            move |(access, discoverable), cx| {
                 this.update(cx, |bench, cx| {
-                    bench.change_publishing(cx, |open| open.discoverable = on)
-                })
-            })
-    };
-    let note = |words: SharedString| {
-        div()
-            .text_size(theme::ui_text(TEXT_XS))
-            .line_height(theme::ui_text(TEXT_LG))
-            .text_color(t.text_tertiary)
-            .child(words)
-    };
-    let who = div()
-        .flex()
-        .flex_col()
-        .gap(SPACE_2)
-        .child(
-            ui::text(t!("Who sees it"), TEXT_XS, FontWeight::MEDIUM).text_color(t.text_secondary),
+                    bench.change_publishing(cx, |open| {
+                        open.access = access;
+                        open.discoverable = discoverable;
+                    })
+                });
+            },
+            cx,
         )
-        .child(div().flex().child(picker))
-        .when(assigned, |block| block.child(listed))
-        .child(note(
-            t!("They see its tasks, asks and decisions. Your chats and folders stay on this computer.").into(),
-        ));
+        .child(
+            small_note(
+                t!("They see its tasks, asks and decisions. Your chats and folders stay on this computer."),
+                &t,
+            ),
+        )
+    };
     let body = dialog::marked_body()
         .pt(SPACE_3)
         .gap(SPACE_3)
         .child(dialog::field(t!("Name"), &open.name, false, cx))
         .child(dialog::field(t!("Description"), &open.about, false, cx))
         .child(who)
-        .children((open.refused.clone()).map(|why| note(why).text_color(t.danger)))
+        .children((open.refused.clone()).map(|why| small_note(why, &t).text_color(t.danger)))
         .into_any_element();
     let close: dialog::Answer = {
         let this = this.clone();

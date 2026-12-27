@@ -480,9 +480,11 @@ impl Page {
         };
         let (id, option, label) = (id.clone(), option.to_owned(), choice.label.clone());
         let _ = self.bench.update(cx, |bench, cx| {
-            let work = (bench.call_at(&id)).is_some_and(|(_, call)| call.work.is_some());
-            if work {
-                return bench.take_work_call(&id, Some(&option), window, cx);
+            let request = bench
+                .call_at(&id)
+                .is_some_and(|(_, call)| call.settles_on_a_pick());
+            if request {
+                return bench.take_request_call(&id, Some(&option), window, cx);
             }
             let params = AnswerCallParams {
                 id,
@@ -629,7 +631,7 @@ impl Page {
         }
         if let Some(id) = &item.call {
             let (_, call) = bench.call_at(id)?;
-            let hint = match call.is_work_request() {
+            let hint = match call.is_work_request() || call.is_org_project_request() {
                 true => crate::calls::reply_hint(call, &[]).into(),
                 false => t!("Answer @{name}…", name = call.asker.name),
             };
