@@ -571,7 +571,8 @@ impl Chat {
     }
 
     fn follow_activity(&self, cx: &mut App) {
-        let live = self.live_work(cx);
+        let held = self.live_rows();
+        let live = self.live_work(held.as_ref(), cx);
         let turn = (self.state.as_ref())
             .and_then(|head| head.turn.as_ref())
             .filter(|_| !self.is_new(cx));
@@ -583,12 +584,9 @@ impl Chat {
             (reading.live_work.clone(), reading.live_open)
         };
         let open = was_open && self.same_work(was_work.as_deref(), from.as_deref(), cx);
-        let core_from = (self.state.as_ref())
-            .and_then(|head| head.live_work.as_ref())
-            .map(|work| &work.from);
-        if self.reader.read(cx).live_from.as_ref() != core_from {
+        if self.reader.read(cx).live_rows != held {
             self.reader.update(cx, |reading, cx| {
-                reading.live_from = core_from.cloned();
+                reading.live_rows = held;
                 cx.notify();
             });
         }
@@ -601,7 +599,12 @@ impl Chat {
         let named = turn.is_some_and(|turn| turn.on.is_some());
         let waits = turn
             .filter(|turn| turn.state == sikemux_view::turn::TurnPhase::NeedsYou)
-            .map(|turn| turn.since);
+            .map(|turn| turn.since)
+            // The permission can come before the turn says since when it waits.
+            .or_else(|| {
+                let head = self.state.as_ref()?;
+                (!head.permissions.is_empty()).then_some(0)
+            });
         let headed = live.is_some();
         self.working.update(cx, |working, cx| {
             working.set(live, doing.clone().filter(|_| !named), waits, cx)
@@ -635,14 +638,27 @@ impl Chat {
         was == now || at(was).is_none_or(|was| at(now).is_some_and(|now| now < was))
     }
 
+    /// The rows the core says are running work, unless the rows held stop short of the latest.
+    fn live_rows(&self) -> Option<reading::LiveRows> {
+        if self.detached || self.newer_after.is_some() {
+            return None;
+        }
+        let work = self.state.as_ref()?.live_work.as_ref()?;
+        Some(reading::LiveRows {
+            from: work.from.clone(),
+            last: self.narrowed.is_some().then(|| work.last.clone()),
+            more_above: self.older_before.is_some(),
+        })
+    }
+
     /// The work `Quiet` folds away while the turn runs, when the core says it has any.
-    fn live_work(&self, cx: &App) -> Option<working::Live> {
+    fn live_work(&self, held: Option<&reading::LiveRows>, cx: &App) -> Option<working::Live> {
         if detail::current(cx) != sikemux_view::prefs::ChatDetail::Quiet {
             return None;
         }
         let work = self.state.as_ref()?.live_work.as_ref()?;
         let rows = self.transcript.read(cx).rows();
-        let first = rows.get(rows::live_from(rows, &work.from)?)?;
+        let first = rows.get(rows::live_from(rows, held?)?)?;
         Some(working::Live {
             from: first.message.id.clone(),
             began: work.began,

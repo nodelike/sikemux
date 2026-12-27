@@ -17,8 +17,20 @@ const HELD_ROWS: usize = 400;
 const SUBAGENT_ROWS: usize = 40;
 
 impl Chat {
+    /// The core no longer holds this chat, so nothing in it runs any more.
+    fn stopped(&mut self, cx: &mut App) {
+        let Some(head) = self.state.as_mut() else {
+            return;
+        };
+        self.head_moved |= head.running;
+        head.running = false;
+        (head.live_work, head.activity) = (None, None);
+        self.follow_head(cx);
+    }
+
     fn attached(&mut self, agent: &str, attachment: ChatAttached, cx: &mut App) -> Option<ChatAsk> {
         if let ChatAttached::Missing = attachment {
+            self.stopped(cx);
             if self.detached {
                 let feed = self.mark.as_ref()?.feed.clone();
                 return Some(ChatAsk::Latest {
@@ -27,12 +39,6 @@ impl Chat {
                 });
             }
             self.mark = None;
-            if let Some(head) = self.state.as_mut() {
-                if head.running {
-                    head.running = false;
-                    self.head_moved = true;
-                }
-            }
             return None;
         }
         (self.detached, self.newer_after, self.asked_later) = (false, None, false);
@@ -47,6 +53,7 @@ impl Chat {
             ChatAttached::Resumed { changes, mark } => match changes {
                 Ok(changes) => {
                     self.apply_all(changes, cx);
+                    self.follow_activity(cx);
                     self.mark = Some(mark);
                 }
                 Err(error) => {
@@ -106,10 +113,10 @@ impl Chat {
         self.state = Some(view.head);
         self.head_moved = true;
         self.resuming = false;
-        self.follow_head(cx);
         self.older_before = view.older_before;
         self.asked_earlier = false;
         (self.detached, self.newer_after, self.asked_later) = (false, None, false);
+        self.follow_head(cx);
         let rows = self.of_ask(view.rows);
         self.transcript.update(cx, |transcript, cx| {
             transcript.push(Change::Reset(rows), cx)
@@ -165,12 +172,7 @@ impl Chat {
             }
             ChatNews::AttachFailed => {
                 self.mark = None;
-                if let Some(head) = self.state.as_mut() {
-                    if head.running {
-                        head.running = false;
-                        self.head_moved = true;
-                    }
-                }
+                self.stopped(cx);
             }
             ChatNews::Taken(attachment) => {
                 if let Some(composing) = self.composer.as_mut() {
@@ -344,6 +346,7 @@ impl Chat {
         self.older_before = page.older_before;
         self.newer_after = page.newer_after;
         (self.detached, self.asked_earlier, self.asked_later) = (true, false, false);
+        self.follow_activity(cx);
         let rows = self.of_ask(page.rows);
         self.transcript.update(cx, |transcript, cx| {
             transcript.push(Change::Place(rows), cx)
@@ -354,6 +357,7 @@ impl Chat {
         self.older_before = page.older_before.filter(|_| !self.before_ask(&page.rows));
         (self.detached, self.newer_after) = (false, None);
         (self.asked_earlier, self.asked_later) = (false, false);
+        self.follow_activity(cx);
         let rows = self.of_ask(page.rows);
         self.transcript.update(cx, |transcript, cx| {
             transcript.push(Change::Reset(rows), cx);
@@ -433,6 +437,8 @@ impl Chat {
         self.reader.update(cx, |reading, _| {
             reading.streamed = streamed.into_iter().collect();
         });
+        // The rows let go may hold where the running work starts.
+        self.follow_activity(cx);
         self.transcript
             .update(cx, |transcript, cx| transcript.extend(drops, cx));
     }
@@ -562,7 +568,9 @@ fn rows_by_session(
 mod tests {
     use gpui_kit::{px, size, AppContext, Entity, VisualTestContext};
     use serde_json::json;
-    use sikemux_view::chat::{ChatCapabilities, ChatConnection, ChatHead, ChatLiveWork};
+    use sikemux_view::chat::{
+        ChatActivity, ChatCapabilities, ChatConnection, ChatHead, ChatLiveWork, ChatPage,
+    };
     use sikemux_view::device::DeviceView;
     use sikemux_view::layout::{Layout, Pane, PaneKind, ProjectLayout, Tab};
     use sikemux_view::prefs::Motion;
@@ -848,20 +856,41 @@ mod tests {
         json!({ "id": format!("m{at}"), "role": "assistant", "parts": [part], "fromEvent": at })
     }
 
-    /// Opens the chat on the last `held` of `whole` rows of that turn.
+    /// Row `at` of that turn once `whole` rows of it are there: the core has folded the work before
+    /// the last line the agent wrote.
+    fn held(at: u64, writes: u64, whole: u64) -> serde_json::Value {
+        let mut row = worked(at, writes);
+        let line = at / writes * writes;
+        if at != line && line + writes < whole {
+            row["fold"] = json!({
+                "id": format!("m{}", line + 1), "last": format!("m{}", line + writes - 1),
+                "from": 1, "shown": [], "calls": 0, "thought": true,
+            });
+        }
+        row
+    }
+
+    /// Opens the chat on the last `latest` of `whole` rows of that turn.
     fn open_long_turn(
         updates: &mpsc::UnboundedSender<Update>,
         whole: u64,
-        held: u64,
+        latest: u64,
         writes: u64,
         window: &mut VisualTestContext,
     ) {
         updates
             .send(Update::Connected("test".into()))
             .expect("connected");
-        let from = whole - held;
-        let rows = (from..whole).map(|at| worked(at, writes)).collect();
-        attach(updates, true, rows, (from > 0).then_some(from), window);
+        let from = whole - latest;
+        let rows = (from..whole).map(|at| held(at, writes, whole)).collect();
+        let work = live_work((whole - 1) / writes * writes + 1, whole - 1);
+        attach(
+            updates,
+            Some(work),
+            rows,
+            (from > 0).then_some(from),
+            window,
+        );
     }
 
     fn live_work(from: u64, last: u64) -> ChatLiveWork {
@@ -877,15 +906,16 @@ mod tests {
     /// Hands the chat `rows`, as the core does when it attaches.
     fn attach(
         updates: &mpsc::UnboundedSender<Update>,
-        running: bool,
+        work: Option<ChatLiveWork>,
         rows: Vec<serde_json::Value>,
         older_before: Option<u64>,
         window: &mut VisualTestContext,
     ) {
         let head = ChatHead {
             connection: ChatConnection::Ready,
-            running,
-            live_work: running.then(|| live_work(0, 2999)),
+            running: work.is_some(),
+            activity: work.is_some().then_some(ChatActivity::Thinking),
+            live_work: work,
             ..ChatHead::default()
         };
         updates
@@ -924,7 +954,7 @@ mod tests {
             };
             let from = before.saturating_sub(15);
             let page = serde_json::from_value(json!({
-                "rows": (from..before).map(|at| worked(at, writes)).collect::<Vec<_>>(),
+                "rows": (from..before).map(|at| held(at, writes, 3000)).collect::<Vec<_>>(),
                 "olderBefore": (from > 0).then_some(from),
             }))
             .expect("page");
@@ -971,7 +1001,7 @@ mod tests {
     #[gpui::test]
     fn opened_work_stays_open_while_older_rows_load(cx: &mut gpui::TestAppContext) {
         let (bench, updates, mut asked, window) = chatting(cx);
-        open_long_turn(&updates, 3000, 20, 20, window);
+        open_long_turn(&updates, 3000, 20, 3000, window);
         let reader = window.update(|_, cx| {
             let chat = bench.read(cx).chats.open.get("worker-1").expect("chat");
             chat.reader.clone()
@@ -982,7 +1012,7 @@ mod tests {
         });
         settle(window);
         let first = reader.read_with(window, |reading, _| reading.live_work.clone());
-        assert!(answer_older(&updates, &mut asked, 20, 2, window) > 0);
+        assert!(answer_older(&updates, &mut asked, 3000, 2, window) > 0);
         reader.read_with(window, |reading, _| {
             assert_ne!(reading.live_work, first);
             assert!(reading.live_open);
@@ -996,7 +1026,7 @@ mod tests {
         });
         let changes = json!([
             { "op": "row", "row": asks },
-            { "op": "row", "row": worked(3001, 20) },
+            { "op": "row", "row": worked(3001, 3000) },
             { "op": "head", "set": { "liveWork": live_work(3001, 3001) } },
         ]);
         updates
@@ -1013,6 +1043,157 @@ mod tests {
             assert_eq!(reading.live_work.as_deref(), Some("m3001"));
             assert!(!reading.live_open, "the next message's work starts folded");
         });
+    }
+
+    /// The first row the running work's line heads, and how many rows the draw folds behind it.
+    fn live_rows(bench: &Entity<Workbench>, window: &mut VisualTestContext) -> (bool, usize) {
+        settle(window);
+        window.update(|_, cx| {
+            let chat = bench.read(cx).chats.open.get("worker-1").expect("chat");
+            let reading = chat.reader.read(cx);
+            let rows = chat.transcript.read(cx).rows();
+            let from = (reading.live_rows.as_ref())
+                .and_then(|work| crate::chat::rows::live_from(rows, work));
+            let folded = from.map_or(0, |from| rows.len() - from);
+            (reading.live_work.is_some(), folded)
+        })
+    }
+
+    fn thought(at: u64) -> serde_json::Value {
+        worked(at, u64::MAX)
+    }
+
+    #[gpui::test]
+    fn work_whose_start_is_not_held_never_heads_other_rows(cx: &mut gpui::TestAppContext) {
+        let (bench, updates, _asked, window) = chatting(cx);
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("connected");
+        let work = || Some(live_work(100, 120));
+
+        attach(
+            &updates,
+            work(),
+            (110..=120).map(thought).collect(),
+            Some(110),
+            window,
+        );
+        assert_eq!(live_rows(&bench, window), (true, 11), "its start is above");
+
+        attach(
+            &updates,
+            work(),
+            (110..=120).map(thought).collect(),
+            None,
+            window,
+        );
+        assert_eq!(live_rows(&bench, window), (false, 0), "nothing is above");
+
+        let past_text = (105..=120).map(|at| worked(at, 110)).collect();
+        attach(&updates, work(), past_text, Some(105), window);
+        assert_eq!(
+            live_rows(&bench, window),
+            (false, 0),
+            "a reply is in between"
+        );
+
+        attach(
+            &updates,
+            work(),
+            (110..=120).map(thought).collect(),
+            Some(110),
+            window,
+        );
+        let around: ChatPage = serde_json::from_value(json!({
+            "rows": (10..20).map(thought).collect::<Vec<_>>(),
+            "olderBefore": 10,
+            "newerAfter": 19,
+        }))
+        .expect("page");
+        updates
+            .send(Update::Chat("worker-1".into(), ChatNews::Around(around)))
+            .expect("around");
+        assert_eq!(
+            live_rows(&bench, window),
+            (false, 0),
+            "older rows shown alone"
+        );
+        let changes = json!([{ "op": "head", "set": { "liveWork": live_work(100, 121) } }]);
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Changes {
+                    seq: 2,
+                    changes: crate::chat::changes::read(changes),
+                },
+            ))
+            .expect("changed");
+        assert_eq!(
+            live_rows(&bench, window),
+            (false, 0),
+            "and as the work goes on"
+        );
+    }
+
+    #[gpui::test]
+    fn an_ask_shown_alone_heads_only_its_own_work(cx: &mut gpui::TestAppContext) {
+        let (bench, updates, _asked, window) = chatting(cx);
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("connected");
+        let work = || Some(live_work(100, 120));
+        bench.update(window, |bench, _| {
+            let chat = bench.chats.open.get_mut("worker-1").expect("chat");
+            chat.narrow(
+                "worker-1",
+                Some(crate::chat::narrowed::Narrowed {
+                    id: 7,
+                    at: 1,
+                    title: "An ask".into(),
+                }),
+            );
+        });
+        let of_ask = |mine: std::ops::Range<u64>| {
+            (mine.start..=120)
+                .map(|at| {
+                    let mut row = thought(at);
+                    row["ask"] = json!(if mine.contains(&at) { 7 } else { 8 });
+                    row
+                })
+                .collect::<Vec<_>>()
+        };
+        attach(&updates, work(), of_ask(110..115), Some(110), window);
+        assert_eq!(live_rows(&bench, window), (false, 0), "another ask's work");
+        attach(&updates, work(), of_ask(110..121), Some(110), window);
+        assert_eq!(live_rows(&bench, window), (true, 11), "its own work");
+    }
+
+    #[gpui::test]
+    fn a_chat_the_core_lets_go_stops_working(cx: &mut gpui::TestAppContext) {
+        let (bench, updates, _asked, window) = chatting(cx);
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("connected");
+        for (lost, how) in [
+            (ChatNews::AttachFailed, "a failed attach"),
+            (ChatNews::Attached(ChatAttached::Missing), "a missing chat"),
+        ] {
+            let rows = (0..3).map(thought).collect();
+            attach(&updates, Some(live_work(0, 2)), rows, None, window);
+            assert_eq!(live_rows(&bench, window), (true, 3));
+            updates
+                .send(Update::Chat("worker-1".into(), lost))
+                .expect("lost");
+            assert_eq!(live_rows(&bench, window), (false, 0), "{how}");
+            window.update(|_, cx| {
+                let chat = bench.read(cx).chats.open.get("worker-1").expect("chat");
+                assert!(
+                    !chat.running() && !chat.reader.read(cx).running.get(),
+                    "{how}"
+                );
+                assert!(chat.activity().is_none(), "{how}");
+            });
+        }
     }
 
     /// How many calls the transcript draws.
@@ -1055,7 +1236,7 @@ mod tests {
             )
         };
         let rows = vec![failed(0), worked(1, 2), failed(2)];
-        attach(&updates, true, rows.clone(), None, window);
+        attach(&updates, Some(live_work(0, 2)), rows.clone(), None, window);
         let reader = window.update(|_, cx| {
             let chat = bench.read(cx).chats.open.get("worker-1").expect("chat");
             chat.reader.clone()
@@ -1076,7 +1257,7 @@ mod tests {
                 row
             })
             .collect();
-        attach(&updates, false, folded, None, window);
+        attach(&updates, None, folded, None, window);
         assert_eq!(calls_drawn(window), 0, "a finished turn's shut fold");
         reader.update(window, |reading, cx| {
             reading.opened.insert("m0".into());

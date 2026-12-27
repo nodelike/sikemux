@@ -5,6 +5,7 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::{ClickEvent, ElementId, Pixels, StyledText};
 
 use super::draft::Quoted;
+use super::reading::LiveRows;
 use super::*;
 use crate::calls::answered::{self, Answered};
 use crate::ui::Clicks;
@@ -20,24 +21,37 @@ use crate::theme::{
     TEXT_3XS_H, TEXT_XS, TEXT_XS_H,
 };
 
-/// Where the running work that starts at row `first` begins among the rows held, which may not
-/// reach back that far.
-pub(super) fn live_from(rows: &[ChatRow], first: &str) -> Option<usize> {
-    let mut from = rows.len();
-    while let Some(message) = from
-        .checked_sub(1)
-        .and_then(|at| rows.get(at))
-        .map(|row| &row.message)
-    {
-        if message.role != ChatRole::Assistant || message.fold.is_some() || message.team.is_some() {
-            break;
-        }
-        from -= 1;
-        if message.id == first {
-            break;
-        }
+/// Where the running work begins among the rows held. When its first row is not held, the work is
+/// every row held or none of them, as it is one unbroken run up to its last row.
+pub(super) fn live_from(rows: &[ChatRow], work: &LiveRows) -> Option<usize> {
+    let is_work = |row: &&ChatRow| {
+        let message = &row.message;
+        message.role == ChatRole::Assistant && message.fold.is_none() && message.team.is_none()
+    };
+    let run = || rows.iter().rev().take_while(is_work);
+    if let Some(back) = run().position(|row| row.message.id == work.from) {
+        return Some(rows.len() - 1 - back);
     }
-    (from < rows.len()).then_some(from)
+    let reaches_up = work.more_above
+        && (work.last.as_ref()).is_none_or(|last| run().any(|row| row.message.id == *last))
+        && rows
+            .iter()
+            .all(|row| is_work(&row) && row.message.opens_turn.is_none() && !replies(&row.message));
+    reaches_up.then_some(0)
+}
+
+/// Whether the row is text the agent wrote, which running work never reaches back past.
+fn replies(message: &ChatMessage) -> bool {
+    let says =
+        |part: &ChatPart| matches!(part, ChatPart::Text { text, .. } if !text.trim().is_empty());
+    let runs = |part: &ChatPart| {
+        matches!(
+            part,
+            ChatPart::Tool { tool, gif: None, .. }
+                if tool.status.is_none_or(sikemux_view::chat::ToolStatus::running)
+        )
+    };
+    message.parts.iter().any(says) && !message.parts.iter().any(runs)
 }
 
 /// Parts tucked while an agent is actively streaming in `Quiet` mode until the reader clicks the
@@ -132,9 +146,9 @@ pub(super) fn row(
         .filter(|_| team.is_none() && (quiet || stretch.is_some()));
     // The work of the turn still running folds like a finished turn's, behind the line that
     // says what the agent is doing, until the reader opens it.
-    let live = (looks.reading.live_from.as_deref())
+    let live = (looks.reading.live_rows.as_ref())
         .filter(|_| quiet && team.is_none())
-        .and_then(|first| live_from(rows, first))
+        .and_then(|work| live_from(rows, work))
         .filter(|from| ix >= *from);
     let folded = quiet
         && match fold {

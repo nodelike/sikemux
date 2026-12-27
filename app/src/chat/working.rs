@@ -217,7 +217,10 @@ impl Render for Working {
                 (matrix, says)
             }
         };
-        let aria = (self.said.whole()).unwrap_or_else(|| t!("Working").into());
+        let aria = match self.waits {
+            Some(_) => t!("Waiting for you").into(),
+            None => (self.said.whole()).unwrap_or_else(|| t!("Working").into()),
+        };
         let says = [line_slot(slot)].into_iter().chain(says).collect();
         let line = fold_line(&format!("live:{}", live.from), open, says, &looks)
             .clicks(move |_, _, cx| {
@@ -229,7 +232,9 @@ impl Render for Working {
             .role(gpui::Role::Button)
             .aria_label(aria)
             .test_support();
-        let thought = (!open).then(|| self.thought.line(window, cx)).flatten();
+        let thought = (!open && self.waits.is_none())
+            .then(|| self.thought.line(window, cx))
+            .flatten();
         // Drawn again on its own, it only fits its place at the full width.
         line_ruled(line, looks.rule)
             .w_full()
