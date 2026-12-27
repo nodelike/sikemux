@@ -523,25 +523,6 @@ pub struct OrgCatalogCancelRequestParams {
     pub request_id: String,
 }
 
-/// A request waiting on an org's project managers.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrgProjectRequest {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_project_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proposed_slug: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub proposed_repos: Vec<OrgProposedRepo>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrgProposedRepo {
-    pub remote_url: String,
-}
-
 /// Params for `org_catalog.scan_and_link`: explicitly scans a user-chosen root folder for git
 /// checkouts matching cached org catalog repos and binds them locally without re-cloning.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

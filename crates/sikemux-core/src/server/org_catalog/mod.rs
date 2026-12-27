@@ -22,12 +22,12 @@ use sikemux_calls::org_catalog::{
     OrgCatalogCloneRepoParams, OrgCatalogCloneRepoResult, OrgCatalogConnectProjectParams,
     OrgCatalogConnectProjectResult, OrgCatalogGitTokenParams, OrgCatalogGitTokenResponse,
     OrgCatalogKeepPersonalParams, OrgCatalogLinkRepoCandidate, OrgCatalogLinkRepoParams,
-    OrgCatalogLinkRepoResult, OrgCatalogListParams, OrgCatalogProjectParams,
-    OrgCatalogRbacSettingsParams, OrgCatalogRepo, OrgCatalogRequestParams,
+    OrgCatalogLinkRepoResult, OrgCatalogListOrgRequestsParams, OrgCatalogListParams,
+    OrgCatalogProjectParams, OrgCatalogRbacSettingsParams, OrgCatalogRepo, OrgCatalogRequestParams,
     OrgCatalogRequestsParams, OrgCatalogResponse, OrgCatalogScanAndLinkParams,
     OrgCatalogScanAndLinkResult, OrgCatalogSyncParams, OrgCatalogSyncResult, OrgDirectory,
     OrgProjectAsk, OrgProjectRequest, OrgProjectStatus, OrgRbacSettings, OrgRbacSettingsUpdated,
-    ScannedLinkedRepo, ScannedUncatalogedRepo, UpdateOrgRbacSettingsParams,
+    ProjectRequestStatus, ScannedLinkedRepo, ScannedUncatalogedRepo, UpdateOrgRbacSettingsParams,
 };
 use sikemux_calls::project_roots::ScanParams;
 use sikemux_git::git_command;
@@ -720,18 +720,13 @@ pub(crate) async fn requests(
     core: &Arc<Core>,
     params: OrgCatalogRequestsParams,
 ) -> CoreResult<BTreeMap<String, String>> {
-    #[derive(serde::Deserialize)]
-    struct Asked {
-        requests: Vec<OrgProjectRequest>,
-    }
-    let mut asked: Asked = as_host_for_org(
-        core,
-        &params.org_id,
-        Method::GET,
-        "/project-requests?mine=true&status=pending",
-        None,
-    )
-    .await?;
+    let mine = OrgCatalogListOrgRequestsParams {
+        org_id: params.org_id,
+        status: Some(ProjectRequestStatus::Pending),
+        kind: None,
+        mine: Some(true),
+    };
+    let mut asked = requests::list_org_requests(core, mine).await?;
     (asked.requests).retain(|request| request.target_project_id.is_none());
     let mut waiting = BTreeMap::new();
     if asked.requests.is_empty() {
