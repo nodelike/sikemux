@@ -83,6 +83,12 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.gpui-pre-macos]
 opt-level = 3
+[profile.release.package.gpui-pre-linux]
+opt-level = 3
+[profile.release.package.gpui-pre-wgpu]
+opt-level = 3
+[profile.release.package.gpui-pre-windows]
+opt-level = 3
 [profile.release.package.gpui-pre-platform]
 opt-level = 3
 [profile.release.package.gpui-pre-collections]

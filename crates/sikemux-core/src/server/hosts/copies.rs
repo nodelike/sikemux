@@ -372,32 +372,35 @@ impl Copies {
             host: me.as_str(),
         });
         let links = core.remote().links();
-        let heard = self.heard.locked();
-        let mut home = None;
-        for link in &links {
-            for held in heard.get(&link.id).into_iter().flatten().filter(|held| {
-                (held.identity.as_deref()).is_some_and(|known| identities.contains(&known))
-            }) {
-                let Some(chief) = held.chief.as_ref() else {
-                    continue;
-                };
-                let theirs = Rank {
-                    count: held.chief_count,
-                    wrote: held.chief_wrote,
-                    host: &link.id,
-                };
-                if best.as_ref().is_none_or(|best| theirs.over(best)) {
-                    best = Some(theirs);
-                    home = Some((link, chief));
+        let winner = {
+            let heard = self.heard.locked();
+            let mut home = None;
+            for link in &links {
+                for held in heard.get(&link.id).into_iter().flatten().filter(|held| {
+                    (held.identity.as_deref()).is_some_and(|known| identities.contains(&known))
+                }) {
+                    let Some(chief) = held.chief.as_ref() else {
+                        continue;
+                    };
+                    let theirs = Rank {
+                        count: held.chief_count,
+                        wrote: held.chief_wrote,
+                        host: &link.id,
+                    };
+                    if best.as_ref().is_none_or(|best| theirs.over(best)) {
+                        best = Some(theirs);
+                        home = Some((link.id.clone(), link.name.clone(), chief.clone()));
+                    }
                 }
             }
-        }
-        let (link, chief) = home?;
+            home
+        };
+        let (host, host_name, agent_id) = winner?;
         Some(ChiefHome {
-            host: link.id.clone(),
-            host_name: link.name.clone(),
-            agent_id: chief.clone(),
-            away_since: core.hosts().away_since(&link.id),
+            away_since: core.hosts().away_since(&host),
+            host,
+            host_name,
+            agent_id,
         })
     }
 }
@@ -967,5 +970,114 @@ mod tests {
             None,
             Some("terraform"),
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn settle_and_home_by_do_not_deadlock() {
+        use crate::server::serving::ServeParts as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir.path()),
+        )
+        .expect("core");
+        core.remote().stand_in(
+            iroh::SecretKey::generate(),
+            Some("user_2deadlockTest"),
+            Vec::new(),
+        );
+        core.remote().listen_on_loopback();
+        crate::server::remote::set_enabled(&core, true)
+            .await
+            .expect("enable remote");
+        let (window, _frames) =
+            crate::server::connection::ClientConn::inside(&core, crate::server::access::Peer::App);
+        core.window().register(window);
+
+        let peer_id = iroh::SecretKey::generate().public().to_string();
+        core.remote()
+            .add_link(
+                StoredLink {
+                    id: peer_id.clone(),
+                    name: "temple".into(),
+                    platform: "linux".into(),
+                    kind: None,
+                    linked_at: 1,
+                    last_seen: Some(1),
+                    addresses: Vec::new(),
+                },
+                AdmittedBy::ThisHost,
+            )
+            .expect("add link");
+        let mut peer_project = held(
+            "proj-1",
+            "sikemux",
+            "/tmp/sikemux",
+            Some("github.com/nodelike/sikemux"),
+            false,
+        );
+        peer_project.chief = Some("agent-chief-1".into());
+        peer_project.chief_count = 5;
+        peer_project.chief_wrote = 100;
+        core.hosts()
+            .copies
+            .set_held_for_test(&peer_id, vec![peer_project]);
+        // Prevent settle from spawning real dials while still exercising the full
+        // `hosts.state` + `copies.holds` / `copies.heard_from` path.
+        core.hosts().state.locked().dialing.insert(peer_id.clone());
+
+        let local_repo = dir.path().join("sikemux");
+        std::fs::create_dir_all(&local_repo).expect("local repo dir");
+        let added = crate::server::workspace::add_project(&core, AddProjectParams::at(local_repo))
+            .await
+            .expect("add local project");
+        core.workspaces().set_identities(vec![(
+            added.path.clone(),
+            Some("github.com/nodelike/sikemux".into()),
+        )]);
+        let project = core
+            .workspaces()
+            .view()
+            .projects
+            .into_iter()
+            .next()
+            .expect("local project");
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let core_a = core.clone();
+        let barrier_a = barrier.clone();
+        let settler = tokio::task::spawn_blocking(move || {
+            barrier_a.wait();
+            for _ in 0..2_000 {
+                crate::server::hosts::settle(&core_a);
+            }
+        });
+
+        let core_b = core.clone();
+        let barrier_b = barrier.clone();
+        let reader = tokio::task::spawn_blocking(move || {
+            barrier_b.wait();
+            for _ in 0..2_000 {
+                let home = core_b.hosts().copies.home_by(
+                    &core_b,
+                    &project,
+                    &["github.com/nodelike/sikemux"],
+                );
+                assert_eq!(
+                    home.as_ref().map(|h| h.host.as_str()),
+                    Some(peer_id.as_str())
+                );
+            }
+        });
+
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (a, b) = tokio::join!(settler, reader);
+            a.expect("settler panicked");
+            b.expect("reader panicked");
+        })
+        .await;
+        crate::server::remote::set_enabled(&core, false).await.ok();
+        assert!(joined.is_ok(), "settle and home_by deadlocked");
     }
 }

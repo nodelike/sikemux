@@ -27,6 +27,7 @@ pub mod copies;
 pub mod core;
 mod desk;
 mod diagram;
+pub(crate) mod display_power;
 mod drag;
 #[cfg(feature = "drive")]
 pub mod drive;

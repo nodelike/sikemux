@@ -1001,9 +1001,11 @@ pub(crate) fn goes_now(core: &Core, host: &str, about: &str) -> bool {
 /// once, so one post that cannot go yet holds up only those behind it in its lane.
 fn flush(core: &Arc<Core>, host: &str) {
     let now = epoch_ms();
+    let pending = core.hosts().outbox.lanes(host);
     let lanes: Vec<String> = {
         let mut state = core.hosts().state.locked();
-        (core.hosts().outbox.lanes(host).into_iter())
+        pending
+            .into_iter()
             .filter(|lane| {
                 let key = (host.to_owned(), lane.clone());
                 let held = state.held.get(&key).is_some_and(|until| *until > now);
@@ -1398,8 +1400,22 @@ pub(crate) fn settle(core: &Arc<Core>) {
     let mut next = None;
     let mut redial = Vec::new();
     let window = core.window().is_open();
+    let listed = core.hosts().listed.load(Ordering::Acquire);
+    // Read sibling locks before taking `hosts.state` so it stays a leaf lock and cannot deadlock
+    // against `copies::home_by`.
+    let link_needs: Vec<(bool, bool, bool)> = links
+        .iter()
+        .map(|link| {
+            let has_team = core.hosts().team.has_host(&link.id);
+            let needed = core.hosts().outbox.has(&link.id) || has_team || listed;
+            let for_copies = window
+                && (core.hosts().copies.holds(&link.id)
+                    || !core.hosts().copies.heard_from(&link.id));
+            (has_team, needed, for_copies)
+        })
+        .collect();
     let mut tell = Vec::new();
-    let mut flushes = Vec::new();
+    let connected: Vec<String>;
     {
         let mut state = core.hosts().state.locked();
         state.down.retain(|host, _| linked.contains(host));
@@ -1407,18 +1423,8 @@ pub(crate) fn settle(core: &Arc<Core>) {
             .held
             .retain(|(host, _), until| linked.contains(host) && *until > now);
         next = (state.held.values()).fold(next, |next, until| sooner(next, Some(*until)));
-        flushes.extend(
-            (state.connections.keys())
-                .filter(|host| core.hosts().outbox.has(host))
-                .cloned(),
-        );
-        for link in &links {
-            let needed = core.hosts().outbox.has(&link.id)
-                || core.hosts().team.has_host(&link.id)
-                || core.hosts().listed.load(Ordering::Acquire);
-            let for_copies = window
-                && (core.hosts().copies.holds(&link.id)
-                    || !core.hosts().copies.heard_from(&link.id));
+        connected = state.connections.keys().cloned().collect();
+        for (link, &(has_team, needed, for_copies)) in links.iter().zip(&link_needs) {
             if !(needed || for_copies)
                 || state.connections.contains_key(&link.id)
                 || state.dialing.contains(&link.id)
@@ -1436,7 +1442,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
             if down.last == Some(DialFailure::NotLinked) {
                 continue;
             }
-            if !down.told && core.hosts().team.has_host(&link.id) {
+            if !down.told && has_team {
                 if now >= down.since + OUT_OF_REACH_MS {
                     down.told = true;
                     tell.push(link.id.clone());
@@ -1460,6 +1466,10 @@ pub(crate) fn settle(core: &Arc<Core>) {
             }
         }
     }
+    let flushes: Vec<String> = connected
+        .into_iter()
+        .filter(|host| core.hosts().outbox.has(host))
+        .collect();
     for (link, backoff) in redial {
         let core = core.clone();
         tokio::spawn(async move {

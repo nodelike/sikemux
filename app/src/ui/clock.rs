@@ -4,14 +4,21 @@
 //! ProMotion screen, and only while something moving was drawn. Views hold still while the
 //! window is behind others or out of sight, and start again when it comes back.
 
+#[cfg(not(target_os = "linux"))]
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "linux"))]
+use gpui::WindowId;
 use gpui::{
     AnyElement, AnyWeakEntity, App, Bounds, Context, Element, ElementId, Entity, Global,
     GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Render, Task, Window,
-    WindowId,
 };
+
+/// Linux has no separate ground layer, so every repaint presents the whole Vulkan scene;
+/// 20 fps keeps working indicators smooth without spinning a CPU core on fanless laptops.
+#[cfg(target_os = "linux")]
+const LINUX_TICK: Duration = Duration::from_millis(50);
 
 /// How long the clock has run, which every moving view reads where it is from.
 pub fn seconds() -> f32 {
@@ -27,38 +34,56 @@ pub fn seconds() -> f32 {
 
 /// Starts what moves again when the window comes back to the front or into sight.
 pub fn follow<V: 'static>(window: &mut Window, cx: &mut Context<V>) {
-    cx.observe_window_activation(window, |_, _, cx| wake(cx))
-        .detach();
-    cx.observe_window_visibility(window, |_, _, _, cx| wake(cx))
-        .detach();
+    cx.observe_window_activation(window, |_, _, cx| {
+        crate::display_power::recheck();
+        wake(cx);
+    })
+    .detach();
+    cx.observe_window_visibility(window, |_, _, _, cx| {
+        crate::display_power::recheck();
+        wake(cx);
+    })
+    .detach();
+    crate::display_power::follow(window, cx, |_, _, cx| {
+        if crate::display_power::awake() {
+            wake(cx);
+        }
+    });
 }
 
 /// Has the clock draw the view `cx` draws again on its next tick, or once the window is back
 /// when it is behind others or out of sight; answers whether the view moves now.
 pub fn tick<V: 'static>(window: &Window, cx: &mut Context<V>) -> bool {
-    let view = AnyWeakEntity::from(cx.weak_entity());
-    let clock = cx.default_global::<Clock>();
-    if !(window.is_window_active() && window.is_visible()) {
-        add(&mut clock.resting, view);
-        return false;
+    #[cfg(target_os = "linux")]
+    {
+        beat(window, cx, |clock| &mut clock.ticks, LINUX_TICK)
     }
-    let id = window.window_handle().window_id();
-    let frame = clock.frames.entry(id).or_default();
-    add(&mut frame.drawn, view);
-    if !frame.asked {
-        frame.asked = true;
-        window.on_next_frame(move |_, cx| {
-            let Some(frame) = cx.default_global::<Clock>().frames.get_mut(&id) else {
-                return;
-            };
-            frame.asked = false;
-            let drawn = std::mem::take(&mut frame.drawn);
-            for view in drawn.iter().filter_map(AnyWeakEntity::upgrade) {
-                cx.repaint(view.entity_id());
-            }
-        });
+    #[cfg(not(target_os = "linux"))]
+    {
+        let view = AnyWeakEntity::from(cx.weak_entity());
+        let clock = cx.default_global::<Clock>();
+        if !crate::display_power::window_animating(window) {
+            add(&mut clock.resting, view);
+            return false;
+        }
+        let id = window.window_handle().window_id();
+        let frame = clock.frames.entry(id).or_default();
+        add(&mut frame.drawn, view);
+        if !frame.asked {
+            frame.asked = true;
+            window.on_next_frame(move |_, cx| {
+                let Some(frame) = cx.default_global::<Clock>().frames.get_mut(&id) else {
+                    return;
+                };
+                frame.asked = false;
+                let drawn = std::mem::take(&mut frame.drawn);
+                for view in drawn.iter().filter_map(AnyWeakEntity::upgrade) {
+                    cx.repaint(view.entity_id());
+                }
+            });
+        }
+        true
     }
-    true
 }
 
 /// As `tick`, for a view that changes once a second, such as a count of seconds.
@@ -79,7 +104,7 @@ fn beat<V: 'static>(
 ) -> bool {
     let view = AnyWeakEntity::from(cx.weak_entity());
     let clock = cx.default_global::<Clock>();
-    if !(window.is_window_active() && window.is_visible()) {
+    if !crate::display_power::window_animating(window) {
         add(&mut clock.resting, view);
         return false;
     }
@@ -107,11 +132,15 @@ fn beat<V: 'static>(
 /// last frame and whether the next is asked for; and the views drawn since the last second.
 #[derive(Default)]
 struct Clock {
+    #[cfg(not(target_os = "linux"))]
     frames: HashMap<WindowId, Frame>,
+    #[cfg(target_os = "linux")]
+    ticks: Beat,
     seconds: Beat,
     resting: Vec<AnyWeakEntity>,
 }
 
+#[cfg(not(target_os = "linux"))]
 #[derive(Default)]
 struct Frame {
     drawn: Vec<AnyWeakEntity>,

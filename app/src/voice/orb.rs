@@ -115,7 +115,7 @@ pub fn frames_moved() -> u64 {
 
 /// Keeps the window's shaders moving for something just painted with them.
 fn keep_moving(moves: Moves, window: &mut Window, cx: &mut App) {
-    if cx.reduce_motion() || !(window.is_window_active() && window.is_visible()) {
+    if cx.reduce_motion() || !crate::display_power::window_animating(window) {
         return;
     }
     let pump = (cx.default_global::<Moving>().windows)
@@ -137,7 +137,7 @@ pub fn rest(moves: Moves, window: &Window, cx: &mut App) {
 }
 
 fn next_frame(window: &mut Window, cx: &mut App) {
-    let in_front = window.is_window_active() && window.is_visible();
+    let in_front = crate::display_power::window_animating(window);
     let id = window.window_handle().window_id();
     let Some(pump) = cx.default_global::<Moving>().windows.get_mut(&id) else {
         return;
