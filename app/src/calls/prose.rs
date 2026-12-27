@@ -536,7 +536,7 @@ fn split_long_headline(call: &PersonCall, headline: &str, rest: &str) -> (String
         };
         (!body.is_empty()).then_some(body)
     };
-    let sentence_end = first_sentence_end(headline);
+    let sentence_end = sikemux_markdown::first_sentence_end(headline);
     let long = headline.chars().count() > HEADLINE_MAX_CHARS || sentence_end.is_some();
     if !long {
         return (headline.to_owned(), join("", rest));
@@ -552,31 +552,6 @@ fn split_long_headline(call: &PersonCall, headline: &str, rest: &str) -> (String
         }
         None => (headline.to_owned(), join("", rest)),
     }
-}
-
-/// Where the first sentence of `line` ends when another sentence follows it, outside inline code.
-fn first_sentence_end(line: &str) -> Option<usize> {
-    let mut in_code = false;
-    for (at, ch) in line.char_indices() {
-        match ch {
-            '`' => in_code = !in_code,
-            '.' | '?' | '!' if !in_code => {
-                let end = at + ch.len_utf8();
-                let after = line.get(end..).unwrap_or_default();
-                let next = after.trim_start();
-                let spaced = after.len() > next.len();
-                let starts_sentence = next.chars().next().is_some_and(|first| {
-                    !first.is_lowercase() && first.is_alphanumeric()
-                        || matches!(first, '*' | '`' | '@' | '[')
-                });
-                if spaced && starts_sentence {
-                    return Some(end);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 /// The first line of `text` with markdown syntax stripped, for single-line ask previews.

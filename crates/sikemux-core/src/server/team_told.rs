@@ -30,7 +30,7 @@ fn format_open_call_line(call: &sikemux_view::calls::PersonCall, now: u64) -> St
         )
     });
     let question = crate::text::clipped(
-        &crate::text::one_line(&call.question),
+        &crate::text::one_line(&call.whole_text()),
         MAX_OPEN_CALL_QUESTION_CHARS,
     );
     format!(

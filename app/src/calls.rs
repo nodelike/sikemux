@@ -202,12 +202,6 @@ impl Cards {
         cx.notify();
     }
 
-    pub(crate) fn clear_chosen(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.chosen.remove(id).is_some() {
-            cx.notify();
-        }
-    }
-
     pub(crate) fn is_answered_optimistically(&self, id: &str) -> bool {
         self.optimistic.contains_key(id)
     }

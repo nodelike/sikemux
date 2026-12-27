@@ -57,6 +57,7 @@ mod reply;
 mod store;
 #[cfg(test)]
 mod tests;
+mod wording;
 
 pub(crate) use answers::{answer, answer_all, answer_from_client, lead_answered, views};
 pub(crate) use escalation::{
@@ -112,7 +113,7 @@ fn check_question_budget(text: &str) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "question is too long for an ask card ({words} visible words / {chars} visible chars; max {MAX_QUESTION_VISIBLE_WORDS} words and {MAX_QUESTION_VISIBLE_CHARS} chars). Keep question to 3 short lines (~60 words: question, pick + why, strongest point against) and put background details in an artifact via page_show, linked with page."
+        "question is too long for an ask card ({words} visible words / {chars} visible chars; max {MAX_QUESTION_VISIBLE_WORDS} words and {MAX_QUESTION_VISIBLE_CHARS} chars). Keep the question to ~50 words: what's happening and the strongest point against. Give each substantive choice a `detail` and mark the recommendation with `pick`; never write \"Pick:\" in the question. Put background in an artifact via page_show, linked with page."
     ))
 }
 
