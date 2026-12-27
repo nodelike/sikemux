@@ -5,12 +5,12 @@
 use sikemux_fold::update::{agent_text, notice, session_title, text_content, thought};
 use sikemux_fold::UpdateKind;
 use std::collections::{HashMap, HashSet};
-use std::convert::Infallible;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::acp::failure::{Failure, FailureKind};
+use crate::acp::failure::{clean_retry_detail, sounds_offline, Failure, FailureKind};
 
 use super::super::super::reset::{month_day, twelve_hour, WallClock, Zone};
 use super::super::super::states::{self, Outcome, Subagent};
@@ -18,12 +18,49 @@ use super::super::json::text_or_empty as text;
 use super::super::rpc_driver::{self, RpcSession};
 use super::super::turns::{Ended, Prompted, Started, Turns};
 use super::approvals::{self, Question};
+use super::config;
 use super::items::{self, Items};
 use super::notifications::{self, EndedTurn, Notification};
 use super::running::Running;
 use super::subagents::{Route, Subagents};
 
-pub type Effect = rpc_driver::Effect<Infallible>;
+/// Bounded recovery ceilings for a single Codex reconnect episode so a turn
+/// never spins indefinitely in `Reconnecting`.
+pub(super) const MAX_CONNECTION_REFUSED_RETRIES: u64 = 3;
+pub(super) const RECONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn default_reconnect_timeout() -> Duration {
+    RECONNECT_TIMEOUT
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Own {
+    WatchReconnect {
+        turn_id: String,
+        generation: u64,
+        after: Duration,
+    },
+}
+
+pub type Effect = rpc_driver::Effect<Own>;
+
+struct Watchdog(tokio::task::AbortHandle);
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct ReconnectState {
+    turn_id: String,
+    generation: u64,
+    started_at: Instant,
+    attempts: u64,
+    refused_seen: bool,
+    refused_count: u64,
+    last_detail: Option<String>,
+}
 
 pub enum Reply {
     Ask(Question),
@@ -68,8 +105,26 @@ pub struct Session {
     pub latest_turn: Option<String>,
     /// The chat's own tool servers that have not reported starting yet.
     pub starting_servers: HashSet<String>,
+    /// Custom model endpoint from Codex config or `OPENAI_BASE_URL`, sanitized for errors.
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(skip)]
+    reconnect: Option<ReconnectState>,
+    #[serde(skip)]
+    reconnect_gen: u64,
+    #[serde(skip, default = "default_reconnect_timeout")]
+    pub(super) reconnect_timeout: Duration,
+    #[serde(skip)]
+    watchdog: Option<Watchdog>,
     questions: u64,
 }
+
+const NETWORK_ERROR_INFOS: &[&str] = &[
+    "httpConnectionFailed",
+    "responseStreamConnectionFailed",
+    "responseStreamDisconnected",
+    "responseTooManyFailedAttempts",
+];
 
 /// What Codex's error info says a failed turn needs.
 fn failure_kind(info: &Value) -> FailureKind {
@@ -85,6 +140,7 @@ fn failure_kind(info: &Value) -> FailureKind {
     }
     match info.as_str() {
         Some("usageLimitExceeded" | "rateLimitExceeded") => FailureKind::Limit,
+        Some(_) if cut_off(info) => FailureKind::Network,
         Some(_) => FailureKind::Other,
         None if cut_off(info) => FailureKind::Network,
         None => FailureKind::Other,
@@ -93,26 +149,126 @@ fn failure_kind(info: &Value) -> FailureKind {
 
 /// Whether Codex lost its connection to the model provider.
 fn cut_off(info: &Value) -> bool {
-    info.as_object().is_some_and(|info| {
-        [
-            "httpConnectionFailed",
-            "responseStreamConnectionFailed",
-            "responseStreamDisconnected",
-            "responseTooManyFailedAttempts",
-        ]
-        .iter()
-        .any(|key| info.contains_key(*key))
-    })
+    info.as_str()
+        .is_some_and(|key| NETWORK_ERROR_INFOS.contains(&key))
+        || info.as_object().is_some_and(|info| {
+            NETWORK_ERROR_INFOS
+                .iter()
+                .any(|key| info.contains_key(*key))
+        })
 }
 
-/// The failure a turn ended with, from Codex's error for it.
-pub fn failure(error: &Value) -> Failure {
+/// Whether an error or warning describes a refused TCP connection (`ECONNREFUSED`).
+pub(super) fn is_connection_refused(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("econnrefused")
+        || lower.contains("os error 61")
+        || lower.contains("os error 111")
+        || lower.contains("os error 10061")
+}
+
+fn truncate_detail(raw: &str) -> String {
+    let trimmed = raw.trim();
+    const LIMIT: usize = 400;
+    if trimmed.chars().count() <= LIMIT {
+        return trimmed.to_owned();
+    }
+    let prefix: String = trimmed.chars().take(LIMIT - 1).collect();
+    format!("{prefix}…")
+}
+
+fn error_text(error: &Value) -> String {
+    fn push<'a>(parts: &mut Vec<&'a str>, value: Option<&'a str>) {
+        if let Some(text) = value.map(str::trim).filter(|text| !text.is_empty()) {
+            if !parts.contains(&text) {
+                parts.push(text);
+            }
+        }
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    push(&mut parts, error.get("message").and_then(Value::as_str));
+    push(
+        &mut parts,
+        error.get("additionalDetails").and_then(Value::as_str),
+    );
+    if let Some(info) = error.get("codexErrorInfo") {
+        push(&mut parts, info.as_str());
+        if let Some(map) = info.as_object() {
+            for value in map.values() {
+                push(&mut parts, value.as_str());
+                if let Some(inner) = value.as_object() {
+                    for field in inner.values() {
+                        push(&mut parts, field.as_str());
+                    }
+                }
+            }
+        }
+    }
+    parts.join(": ")
+}
+
+fn useful_retry_detail(error: &Value) -> Option<String> {
+    let additional = error
+        .get("additionalDetails")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let chosen = additional
+        .filter(|text| !text.starts_with("Reconnecting"))
+        .or_else(|| message.filter(|text| !text.starts_with("Reconnecting")))
+        .or(additional)
+        .or(message)?;
+    Some(truncate_detail(chosen))
+}
+
+fn connection_refused_failure(base_url: Option<&str>, raw_detail: &str) -> Failure {
+    let title = match base_url {
+        Some(endpoint) if config::is_loopback_endpoint(endpoint) => format!(
+            "Codex could not reach {endpoint} (connection refused). Check that the local proxy is running or remove `openai_base_url` / `OPENAI_BASE_URL` from your Codex config."
+        ),
+        Some(endpoint) => format!(
+            "Codex could not reach {endpoint} (connection refused). Check that the endpoint is running or update your Codex config."
+        ),
+        None => "Codex could not connect to its model endpoint (connection refused). Check that any configured local proxy or `openai_base_url` / `OPENAI_BASE_URL` is running.".to_owned(),
+    };
+    let details = (!raw_detail.trim().is_empty()).then(|| truncate_detail(raw_detail));
+    Failure {
+        kind: FailureKind::Other,
+        title,
+        details,
+        resets_at: None,
+        verify_at: None,
+    }
+}
+
+fn failure_with_base(
+    error: &Value,
+    base_url: Option<&str>,
+    refused_detail: Option<&str>,
+) -> Failure {
     let kind = failure_kind(&error["codexErrorInfo"]);
     let title = error["message"]
         .as_str()
         .filter(|message| !message.is_empty())
         .unwrap_or("Turn failed");
-    if kind == FailureKind::Network {
+    let combined = error_text(error);
+    if is_connection_refused(&combined)
+        || (refused_detail.is_some() && matches!(kind, FailureKind::Network | FailureKind::Other))
+    {
+        let detail = if is_connection_refused(&combined) {
+            combined.as_str()
+        } else {
+            refused_detail.unwrap_or(title)
+        };
+        return connection_refused_failure(base_url, detail);
+    }
+    if kind == FailureKind::Network || (kind == FailureKind::Other && sounds_offline(title)) {
         return Failure::lost_connection(title);
     }
     if title.contains("adapter_eof") {
@@ -131,6 +287,47 @@ pub fn failure(error: &Value) -> Failure {
         resets_at: (kind == FailureKind::Limit)
             .then(|| resets_at(title))
             .flatten(),
+        verify_at: None,
+    }
+}
+
+/// The failure a turn ended with, from Codex's error for it.
+#[cfg(test)]
+pub fn failure(error: &Value) -> Failure {
+    failure_with_base(error, None, None)
+}
+
+fn reconnect_timeout_failure(base_url: Option<&str>, state: &ReconnectState) -> Failure {
+    if state.refused_seen {
+        return connection_refused_failure(
+            base_url,
+            state.last_detail.as_deref().unwrap_or("Connection refused"),
+        );
+    }
+    let elapsed = state.started_at.elapsed();
+    let waited = if elapsed.as_secs() > 0 {
+        format!("{}s", elapsed.as_secs())
+    } else {
+        format!("{}ms", elapsed.as_millis().max(1))
+    };
+    let attempts = if state.attempts == 1 {
+        "1 retry".to_owned()
+    } else {
+        format!("{} retries", state.attempts)
+    };
+    let title = match base_url {
+        Some(endpoint) => format!(
+            "Codex stayed stuck reconnecting to {endpoint} for {waited} ({attempts}) and was stopped."
+        ),
+        None => format!(
+            "Codex stayed stuck reconnecting for {waited} ({attempts}) and was stopped."
+        ),
+    };
+    Failure {
+        kind: FailureKind::Other,
+        title,
+        details: state.last_detail.clone(),
+        resets_at: None,
         verify_at: None,
     }
 }
@@ -182,25 +379,166 @@ impl Session {
             token_usage: None,
             latest_turn: None,
             starting_servers: HashSet::new(),
+            base_url: None,
+            reconnect: None,
+            reconnect_gen: 0,
+            reconnect_timeout: RECONNECT_TIMEOUT,
+            watchdog: None,
             questions: 0,
         }
     }
 
-    fn finish_prompted(&mut self, turn: Prompted, ended: &EndedTurn) -> Vec<Effect> {
+    pub(super) fn clear_reconnect(&mut self) {
+        self.reconnect = None;
+        self.watchdog = None;
+    }
+
+    pub(super) fn set_watchdog(&mut self, generation: u64, handle: tokio::task::AbortHandle) {
+        if self
+            .reconnect
+            .as_ref()
+            .is_some_and(|state| state.generation == generation)
+        {
+            self.watchdog = Some(Watchdog(handle));
+        } else {
+            handle.abort();
+        }
+    }
+
+    fn ensure_reconnect(&mut self, turn_id: &str) -> (&mut ReconnectState, Option<Own>) {
+        let same = self.reconnect.as_ref().is_some_and(|state| {
+            state.turn_id.is_empty() || turn_id.is_empty() || state.turn_id == turn_id
+        });
+        if !same {
+            self.reconnect = None;
+            self.watchdog = None;
+        }
+        let resolved_turn = if !turn_id.is_empty() {
+            turn_id.to_owned()
+        } else {
+            self.turns.active().unwrap_or_default()
+        };
+        let mut watch = None;
+        let state = self.reconnect.get_or_insert_with(|| {
+            self.reconnect_gen += 1;
+            let generation = self.reconnect_gen;
+            watch = Some(Own::WatchReconnect {
+                turn_id: resolved_turn.clone(),
+                generation,
+                after: self.reconnect_timeout,
+            });
+            ReconnectState {
+                turn_id: resolved_turn,
+                generation,
+                started_at: Instant::now(),
+                attempts: 0,
+                refused_seen: false,
+                refused_count: 0,
+                last_detail: None,
+            }
+        });
+        if state.turn_id.is_empty() && !turn_id.is_empty() {
+            state.turn_id = turn_id.to_owned();
+        }
+        (state, watch)
+    }
+
+    fn abort_reconnecting_turn(&mut self, fallback_turn_id: &str, failure: Failure) -> Vec<Effect> {
+        self.clear_reconnect();
+        let active_id = self
+            .turns
+            .active()
+            .or_else(|| (!fallback_turn_id.is_empty()).then(|| fallback_turn_id.to_owned()));
+        if let Some(id) = &active_id {
+            self.retries.remove(id);
+            self.errors.remove(id);
+        }
+        if let Some(turn) = self.turns.give_up() {
+            let mut effects = Vec::new();
+            if let Some(id) = active_id {
+                self.turns.mark_stale(&id);
+                effects.push(Effect::Interrupt(id));
+            }
+            let payload = self.payload();
+            effects.extend(self.end_prompted(turn, Outcome::Failed, payload, || failure));
+            return effects;
+        }
+        if let Some(id) = active_id {
+            if matches!(self.turns.interrupted(&id), Ended::Unprompted) {
+                let mut effects = vec![
+                    Effect::Interrupt(id),
+                    Effect::Update(
+                        self.thread_id.clone(),
+                        notice("error", &failure.title, failure.details.as_deref()),
+                    ),
+                ];
+                effects.extend(self.end_unprompted(Outcome::Failed));
+                return effects;
+            }
+        }
+        Vec::new()
+    }
+
+    pub(super) fn reconnect_timed_out(&mut self, turn_id: &str, generation: u64) -> Vec<Effect> {
+        let Some(state) = self.reconnect.as_ref() else {
+            return Vec::new();
+        };
+        if state.generation != generation
+            || (!turn_id.is_empty() && !state.turn_id.is_empty() && state.turn_id != turn_id)
+        {
+            return Vec::new();
+        }
+        if !self.turns.in_flight() {
+            self.clear_reconnect();
+            return Vec::new();
+        }
+        let active_turn_id = if !state.turn_id.is_empty() {
+            state.turn_id.clone()
+        } else {
+            turn_id.to_owned()
+        };
+        let failure = reconnect_timeout_failure(self.base_url.as_deref(), state);
+        self.abort_reconnecting_turn(&active_turn_id, failure)
+    }
+
+    fn finish_prompted(
+        &mut self,
+        turn: Prompted,
+        ended: &EndedTurn,
+        refused_detail: Option<String>,
+    ) -> Vec<Effect> {
         let error = self.errors.remove(&ended.id);
         let outcome = states::outcome(&ended.status).unwrap_or(Outcome::Failed);
         let payload = self.payload();
+        let base_url = self.base_url.clone();
         self.end_prompted(turn, outcome, payload, || {
             let error = error
                 .or_else(|| ended.error.clone().filter(|error| !error.is_null()))
                 .unwrap_or_else(|| json!({ "message": "Turn failed", "codexErrorInfo": null }));
-            failure(&error)
+            failure_with_base(&error, base_url.as_deref(), refused_detail.as_deref())
         })
     }
 
     fn turn_completed(&mut self, ended: &EndedTurn) -> Vec<Effect> {
         let id = ended.id.as_str();
         self.retries.remove(id);
+        let refused_detail = self
+            .reconnect
+            .as_ref()
+            .filter(|state| state.refused_seen && (state.turn_id.is_empty() || state.turn_id == id))
+            .map(|state| {
+                state
+                    .last_detail
+                    .clone()
+                    .unwrap_or_else(|| "Connection refused".to_owned())
+            });
+        if self
+            .reconnect
+            .as_ref()
+            .is_some_and(|state| state.turn_id.is_empty() || state.turn_id == id)
+        {
+            self.clear_reconnect();
+        }
         let unnamed = self.turns.unnamed();
         match self.turns.completed(id) {
             Ended::Unprompted => {
@@ -210,7 +548,7 @@ impl Session {
                 }
                 self.end_unprompted(states::outcome(&ended.status).unwrap_or(Outcome::Failed))
             }
-            Ended::Prompted(turn) => self.finish_prompted(turn, ended),
+            Ended::Prompted(turn) => self.finish_prompted(turn, ended, refused_detail),
             Ended::Neither => {
                 self.errors.remove(id);
                 Vec::new()
@@ -271,6 +609,13 @@ impl Session {
             Notification::TurnStarted(started) => {
                 let id = started.turn.id;
                 self.latest_turn = Some(id.to_owned());
+                if let Some(state) = self.reconnect.as_mut() {
+                    if state.turn_id.is_empty() {
+                        state.turn_id = id.to_owned();
+                    } else if state.turn_id != id {
+                        self.clear_reconnect();
+                    }
+                }
                 match self.turns.began(id) {
                     Started::Prompted { cancelled: true } => vec![Effect::Interrupt(id.to_owned())],
                     Started::Unprompted => vec![Effect::WorkStarted],
@@ -278,6 +623,36 @@ impl Session {
                 }
             }
             Notification::TurnCompleted(completed) => self.turn_completed(&completed.turn),
+            Notification::MessageDelta(_)
+            | Notification::ReasoningDelta(_)
+            | Notification::ReasoningPartAdded(_)
+            | Notification::PlanUpdated(_) => {
+                self.clear_reconnect();
+                Vec::new()
+            }
+            Notification::ItemStarted(item) | Notification::ItemCompleted(item)
+                if item.item.kind != "userMessage" =>
+            {
+                self.clear_reconnect();
+                Vec::new()
+            }
+            Notification::Warning(warning)
+                if self.turns.in_flight() && is_connection_refused(warning.message) =>
+            {
+                let active = self.turns.active().unwrap_or_default();
+                let detail = truncate_detail(warning.message);
+                let (state, watch) = self.ensure_reconnect(&active);
+                state.refused_seen = true;
+                state.refused_count += 1;
+                state.last_detail = Some(detail.clone());
+                let exceeded = state.refused_count >= MAX_CONNECTION_REFUSED_RETRIES;
+                let turn_id = state.turn_id.clone();
+                if exceeded {
+                    let failure = connection_refused_failure(self.base_url.as_deref(), &detail);
+                    return self.abort_reconnecting_turn(&turn_id, failure);
+                }
+                watch.map(Effect::Own).into_iter().collect()
+            }
             Notification::Error(notice) if notice.will_retry => {
                 let turn = notice.turn_id.unwrap_or_default().to_owned();
                 if self.turns.is_stale(&turn) {
@@ -285,24 +660,72 @@ impl Session {
                 }
                 let attempt = self.retries.entry(turn.clone()).or_default();
                 *attempt += 1;
-                let category = match failure_kind(
-                    notice.error.get("codexErrorInfo").unwrap_or(&Value::Null),
-                ) {
-                    FailureKind::Network => "connection",
-                    _ => "service",
-                };
-                let detail = notice
+                let attempt = *attempt;
+                let raw = notice
                     .error
                     .get("message")
                     .and_then(Value::as_str)
-                    .unwrap_or("Codex is retrying");
+                    .unwrap_or_default();
+                let combined = error_text(&notice.error);
+                let kind = failure_kind(notice.error.get("codexErrorInfo").unwrap_or(&Value::Null));
+                let refused = is_connection_refused(&combined);
+                let connection = refused
+                    || kind == FailureKind::Network
+                    || (kind == FailureKind::Other && sounds_offline(raw));
+                let category = if connection { "connection" } else { "service" };
+                let detail = clean_retry_detail(category, raw);
                 let update = crate::acp::failure::retrying(
                     &format!("{turn}:retry"),
                     category,
-                    *attempt,
-                    detail,
+                    attempt,
+                    &detail,
                 );
-                vec![Effect::Update(self.thread_id.clone(), update)]
+                let active = self.turns.active();
+                let matches_active = active
+                    .as_deref()
+                    .is_none_or(|id| turn.is_empty() || id == turn);
+                let mut watch = None;
+                if self.turns.in_flight() && matches_active {
+                    let useful = useful_retry_detail(&notice.error);
+                    let timeout = self.reconnect_timeout;
+                    let base_url = self.base_url.clone();
+                    let (state, armed) = self.ensure_reconnect(&turn);
+                    watch = armed;
+                    state.attempts += 1;
+                    if let Some(useful) = useful {
+                        if !state.refused_seen
+                            || is_connection_refused(&useful)
+                            || state.last_detail.is_none()
+                        {
+                            state.last_detail = Some(useful);
+                        }
+                    }
+                    if refused {
+                        state.refused_seen = true;
+                        state.refused_count += 1;
+                    } else if connection && state.refused_seen {
+                        state.refused_count += 1;
+                    }
+                    if state.refused_count >= MAX_CONNECTION_REFUSED_RETRIES {
+                        let raw_detail = state
+                            .last_detail
+                            .clone()
+                            .unwrap_or_else(|| combined.clone());
+                        let turn_id = state.turn_id.clone();
+                        let failure = connection_refused_failure(base_url.as_deref(), &raw_detail);
+                        return self.abort_reconnecting_turn(&turn_id, failure);
+                    }
+                    if state.started_at.elapsed() >= timeout {
+                        let turn_id = state.turn_id.clone();
+                        let failure = reconnect_timeout_failure(base_url.as_deref(), state);
+                        return self.abort_reconnecting_turn(&turn_id, failure);
+                    }
+                }
+                let mut effects = vec![Effect::Update(self.thread_id.clone(), update)];
+                if let Some(watch) = watch {
+                    effects.push(Effect::Own(watch));
+                }
+                effects
             }
             Notification::Error(notice) => {
                 if let Some(turn) = notice.turn_id {
@@ -505,7 +928,7 @@ impl Default for Session {
 }
 
 impl RpcSession for Session {
-    type Own = Infallible;
+    type Own = Own;
     const NAME: &'static str = "Codex";
 
     fn id(&self) -> &str {
@@ -514,6 +937,35 @@ impl RpcSession for Session {
 
     fn turns(&mut self) -> &mut Turns {
         &mut self.turns
+    }
+
+    fn cancel(&mut self) -> Vec<Effect> {
+        self.clear_reconnect();
+        self.turns
+            .cancel()
+            .map(Effect::Interrupt)
+            .into_iter()
+            .collect()
+    }
+
+    fn interrupted(&mut self, id: &str) -> Vec<Effect> {
+        if self
+            .reconnect
+            .as_ref()
+            .is_some_and(|state| state.turn_id.is_empty() || state.turn_id == id)
+        {
+            self.clear_reconnect();
+        }
+        match self.turns.interrupted(id) {
+            Ended::Prompted(turn) => {
+                let payload = self.payload();
+                self.end_prompted(turn, Outcome::Stopped, payload, || {
+                    Failure::other("Turn failed")
+                })
+            }
+            Ended::Unprompted => self.end_unprompted(Outcome::Stopped),
+            Ended::Neither => Vec::new(),
+        }
     }
 
     fn finish_subagents(&mut self, state: Subagent) -> Vec<Effect> {
@@ -546,7 +998,7 @@ impl RpcSession for Session {
         }
         if let Some(ended) = self.last_ended.take().filter(|turn| turn.id == id) {
             if let Ended::Prompted(turn) = self.turns.completed(id) {
-                effects.extend(self.finish_prompted(turn, &ended));
+                effects.extend(self.finish_prompted(turn, &ended, None));
             }
         }
         effects

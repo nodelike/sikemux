@@ -2,18 +2,23 @@
 //! roots, the SSH hosts, or both.
 
 use sikemux_calls::project_roots::ScanParams;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
+use std::rc::Rc;
 
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::{
     div, AnyElement, App, Context, IntoElement, ParentElement, PathPromptOptions, Styled, Window,
 };
 use sikemux_calls::ssh::SshHost;
+use sikemux_view::device::HostKind;
 use sikemux_view::prefs::{PreferenceChange, ProjectRoot, MAX_PROJECT_DEPTH};
 
 use crate::core::Target;
 use crate::icons::Icon;
 use crate::palette::{Mark, Row, Spec};
+use crate::rail::PlaceMark;
 use crate::reads::Read;
 use crate::theme::{SPACE_2, SPACE_3, TEXT_3XS_H};
 use crate::toast;
@@ -25,8 +30,8 @@ use sikemux_calls::move_agent::MoveParams;
 use sikemux_calls::move_agent::MoveToFolder;
 use sikemux_calls::new_project;
 use sikemux_calls::new_project::CloneProjectParams;
-use sikemux_calls::new_project::NewProjectParams;
 use sikemux_calls::workspace::AddProjectParams;
+use sikemux_view::tailscale::TailnetPeer;
 use sikemux_view::workspace::ProjectInfo;
 
 const PROJECT: &str = "project:";
@@ -88,11 +93,52 @@ fn host_line(host: &SshHost) -> String {
     format!("{user}{name}{port}")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathProbe {
+    Dir,
+    NotDir,
+    Creatable,
+    Missing,
+}
+
+#[derive(Default)]
+struct PathProbes {
+    known: HashMap<String, PathProbe>,
+    pending: HashSet<String>,
+}
+
+fn probe_path(path: &Path) -> PathProbe {
+    if path.is_dir() {
+        PathProbe::Dir
+    } else if path.symlink_metadata().is_ok() {
+        PathProbe::NotDir
+    } else if can_make(path) {
+        PathProbe::Creatable
+    } else {
+        PathProbe::Missing
+    }
+}
+
+fn resolve_typed_path(query: &str) -> Option<(String, Option<String>)> {
+    let home = this_home();
+    let path = match query.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            format!("{}{rest}", home.as_deref()?)
+        }
+        Some(_) => return None,
+        None if query.starts_with('/') => query.to_owned(),
+        None => return None,
+    };
+    let path = path.trim_end_matches('/');
+    let path = if path.is_empty() { "/" } else { path };
+    Some((path.to_owned(), home))
+}
+
 /// What typing offers past the projects: a folder its path names, a clone of the repository
 /// its address names, or else a new project of that name.
-fn typed(query: &str, make: bool) -> Option<Row> {
-    if let Some(row) = folder_typed(query, make) {
-        return Some(row);
+fn typed(query: &str, make: bool, probes: &RefCell<PathProbes>) -> Option<Row> {
+    if resolve_typed_path(query).is_some() {
+        return folder_typed(query, make, probes);
     }
     if let Some(name) = new_project::repo_name(query) {
         let web = match query.split_once('@') {
@@ -113,7 +159,7 @@ fn typed(query: &str, make: bool) -> Option<Row> {
             format!("{NEW}{query}"),
             t!("New project “{name}”", name = query),
         )
-        .meta(t!("new git repository in your projects folder"))
+        .meta(t!("with or without a repository"))
         .mark(Mark::Place(Icon::FolderPlus))
         .trailing()
     })
@@ -135,6 +181,28 @@ fn host_typed(query: &str, known: &[String]) -> Option<Row> {
     })
 }
 
+/// A machine on the person's tailnet, reached over SSH by its tailnet name.
+fn tailnet_row(peer: &TailnetPeer) -> Row {
+    let kind = match peer.os.as_str() {
+        "macos" => HostKind::Laptop,
+        _ => HostKind::Server,
+    };
+    let (tone, state) = match peer.online {
+        true => (ui::Tone::Ok, t!("Online")),
+        false => (ui::Tone::Idle, t!("Offline")),
+    };
+    let address = peer.dns_name.clone();
+    Row::new(format!("{HOST}{address}"), peer.name.clone())
+        .tone(tone)
+        .meta(state)
+        .mark(Mark::Icon(crate::hosts::host_icon(kind)))
+        .group(t!("On your tailnet"))
+        .also(&peer.dns_name)
+        .also_does(Icon::Server, t!("Install Sikemux here"), move |bench| {
+            bench.open_install_pane(&address)
+        })
+}
+
 fn edit_ssh_config_row(hosts: usize) -> Row {
     let count = match hosts {
         1 => t!("1 host").to_owned(),
@@ -146,36 +214,26 @@ fn edit_ssh_config_row(hosts: usize) -> Row {
 }
 
 /// The folder a typed absolute or `~` path names, to open as a project, or to make first
-/// when `make` and nothing is there yet.
-fn folder_typed(query: &str, make: bool) -> Option<Row> {
-    let home = this_home();
-    let path = match query.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            format!("{}{rest}", home.as_deref()?)
-        }
-        Some(_) => return None,
-        None if query.starts_with('/') => query.to_owned(),
-        None => return None,
-    };
-    let path = path.trim_end_matches('/');
-    let path = if path.is_empty() { "/" } else { path };
-    let there = Path::new(path);
+/// when `make` and nothing is there yet. Reads only background-probed results so typing never
+/// blocks the GPUI main thread on `std::fs`.
+fn folder_typed(query: &str, make: bool, probes: &RefCell<PathProbes>) -> Option<Row> {
+    let (path, home) = resolve_typed_path(query)?;
+    let probe = probes.borrow().known.get(&path).copied()?;
     let row = |key: &str| {
-        Row::new(format!("{key}{path}"), tilde(path, home.as_deref()))
+        Row::new(format!("{key}{path}"), tilde(&path, home.as_deref()))
             .mark(Mark::Place(Icon::FolderPlus))
     };
-    Some(if there.is_dir() {
-        row(FOLDER).meta(if make && query.ends_with('/') {
+    Some(match probe {
+        PathProbe::Dir => row(FOLDER).meta(if make && query.ends_with('/') {
             t!("open, or type a new folder's name")
         } else {
             t!("open as project")
-        })
-    } else if there.symlink_metadata().is_ok() {
-        row(FOLDER).meta(t!("a file, not a folder")).disabled(true)
-    } else if make && can_make(there) {
-        row(CREATE).meta(t!("create & open folder")).after_whole()
-    } else {
-        row(FOLDER).meta(t!("no folder here")).disabled(true)
+        }),
+        PathProbe::NotDir => row(FOLDER).meta(t!("a file, not a folder")).disabled(true),
+        PathProbe::Creatable if make => row(CREATE).meta(t!("create & open folder")).after_whole(),
+        PathProbe::Creatable | PathProbe::Missing => {
+            row(FOLDER).meta(t!("no folder here")).disabled(true)
+        }
     })
 }
 
@@ -271,7 +329,12 @@ impl Workbench {
 
     /// The project folder the chosen row lies in, with its two settings, or a typed folder
     /// that is not one yet.
-    fn picker_foot(&self, row: &Row, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn picker_foot(
+        &self,
+        row: &Row,
+        probes: &RefCell<PathProbes>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if self.picking_place() != crate::hosts::Place::This {
             return None;
         }
@@ -283,9 +346,16 @@ impl Workbench {
             .max_by_key(|root| root.path.len())
             .cloned();
         let listed = held.is_some();
+        let is_known_dir = !row.disabled
+            && (probes.borrow().known.get(&path) == Some(&PathProbe::Dir)
+                || self
+                    .reads
+                    .picker_folders
+                    .iter()
+                    .any(|found| found.path == path));
         let root = match held {
             Some(root) => root,
-            None if row.key.starts_with(FOLDER) && Path::new(&path).is_dir() => ProjectRoot {
+            None if row.key.starts_with(FOLDER) && is_known_dir => ProjectRoot {
                 path,
                 depth: 0,
                 self_index: false,
@@ -460,63 +530,108 @@ impl Workbench {
             true if make => spec.aside(
                 Icon::FolderPlus,
                 t!("New project…"),
-                |bench, window, cx| {
-                    let start = bench.new_folder_start();
-                    bench.type_in_palette(start, window, cx);
+                move |bench, window, cx| {
+                    bench.close_palette(window, cx);
+                    bench.new_project("", then, window, cx);
                 },
             ),
             _ => spec,
         };
         let spec = match picking.projects() {
-            true => spec
-                .typed(move |query| match moving {
-                    true => folder_typed(query, false),
-                    false => typed(query, make),
-                })
-                .foot(|row, bench, cx| bench.picker_foot(row, cx))
-                .aside(Icon::Folder, t!("Open folder"), move |bench, window, cx| {
-                    bench.close_palette(window, cx);
-                    let picked = cx.prompt_for_paths(PathPromptOptions {
-                        files: false,
-                        directories: true,
-                        multiple: false,
-                        prompt: None,
+            true => {
+                let probes = Rc::new(RefCell::new(PathProbes::default()));
+                let typed_probes = Rc::clone(&probes);
+                let foot_probes = Rc::clone(&probes);
+                let typing_probes = Rc::clone(&probes);
+                let palette_id = picking.id();
+                let mut spec = spec
+                    .typed(move |query| match moving {
+                        true => folder_typed(query, false, &typed_probes),
+                        false => typed(query, make, &typed_probes),
+                    })
+                    .foot(move |row, bench, cx| bench.picker_foot(row, &foot_probes, cx))
+                    .aside(Icon::Folder, t!("Open folder"), move |bench, window, cx| {
+                        bench.close_palette(window, cx);
+                        let picked = cx.prompt_for_paths(PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: None,
+                        });
+                        cx.spawn_in(window, async move |bench, cx| {
+                            let Ok(Ok(Some(paths))) = picked.await else {
+                                return;
+                            };
+                            let Some(path) = paths.first() else {
+                                return;
+                            };
+                            let key = format!("{FOLDER}{}", path.to_string_lossy());
+                            let _ = bench.update_in(cx, |bench, window, cx| {
+                                bench.open_place(&key, then, window, cx)
+                            });
+                        })
+                        .detach();
                     });
-                    cx.spawn_in(window, async move |bench, cx| {
-                        let Ok(Ok(Some(paths))) = picked.await else {
+                spec.typing = Some(Rc::new(move |bench, _window, cx| {
+                    let Some(query) = bench
+                        .overlays
+                        .palette
+                        .as_ref()
+                        .filter(|palette| palette.id() == palette_id)
+                        .map(|palette| palette.query(cx))
+                    else {
+                        return;
+                    };
+                    let Some((path, _)) = resolve_typed_path(query.trim()) else {
+                        return;
+                    };
+                    {
+                        let mut state = typing_probes.borrow_mut();
+                        if state.known.contains_key(&path) || !state.pending.insert(path.clone()) {
                             return;
-                        };
-                        let Some(path) = paths.first() else {
-                            return;
-                        };
-                        let key = format!("{FOLDER}{}", path.to_string_lossy());
-                        let _ = bench.update_in(cx, |bench, window, cx| {
-                            bench.open_place(&key, then, window, cx)
+                        }
+                    }
+                    let probe_target = path.clone();
+                    let probed = cx
+                        .background_executor()
+                        .spawn(async move { probe_path(Path::new(&probe_target)) });
+                    let probes_done = Rc::clone(&typing_probes);
+                    cx.spawn(async move |bench, cx| {
+                        let result = probed.await;
+                        let _ = bench.update(cx, |bench, cx| {
+                            {
+                                let mut state = probes_done.borrow_mut();
+                                state.pending.remove(&path);
+                                state.known.insert(path, result);
+                            }
+                            if let Some(palette) = bench
+                                .overlays
+                                .palette
+                                .as_mut()
+                                .filter(|palette| palette.id() == palette_id)
+                            {
+                                palette.refilter(cx);
+                                bench.parts.redraw(&bench.parts.finder, cx);
+                            }
                         });
                     })
                     .detach();
-                }),
+                }));
+                spec
+            }
             false => spec,
         };
         let spec = match picking {
             Picking::Hosts => {
-                let known: Vec<String> = (self.reads.ssh_hosts.iter())
-                    .map(|host| host.alias.clone())
-                    .collect();
+                let aliases = self.reads.ssh_hosts.iter().map(|host| &host.alias);
+                let peers = self.reads.tailscale.peers.iter().map(|peer| &peer.dns_name);
+                let known: Vec<String> = aliases.chain(peers).cloned().collect();
                 spec.typed(move |query| host_typed(query, &known))
                     .last(edit_ssh_config_row(self.reads.ssh_hosts.len()))
             }
             _ => spec,
         };
         self.toggle_palette(spec, window, cx);
-    }
-
-    /// Where the path of a new project folder starts, for the person to type its name after.
-    fn new_folder_start(&self) -> String {
-        let home = this_home();
-        let root = self.preferences().project_roots.first();
-        let parent = root.map(|root| tilde(root.path.trim_end_matches('/'), home.as_deref()));
-        format!("{}/", parent.as_deref().unwrap_or("~"))
     }
 
     /// Lists what the core answered since the picker opened.
@@ -553,15 +668,14 @@ impl Workbench {
                 .filter(|project| Some(project.path.as_path()) != from)
             {
                 let path = tilde(&project.path.to_string_lossy(), home.as_deref());
-                let folder = project
-                    .path
-                    .parent()
+                let folder = (project.path.parent())
+                    .filter(|_| !project.kept_by_sikemux())
                     .map(|folder| tilde(&folder.to_string_lossy(), home.as_deref()))
                     .unwrap_or_default();
                 rows.push(
                     Row::new(format!("{PROJECT}{}", project.id), project.name.clone())
                         .path(folder)
-                        .mark(Mark::Place(Icon::Folder))
+                        .mark(Mark::Project(PlaceMark::of_project(self, Some(project))))
                         .group(t!("Projects"))
                         .also(&path),
                 );
@@ -600,13 +714,12 @@ impl Workbench {
                 rows.push(
                     Row::new(format!("{HOST}{alias}"), alias.to_owned())
                         .meta(line.clone())
-                        .mark(Mark::Icon(crate::hosts::host_icon(
-                            sikemux_view::device::HostKind::Server,
-                        )))
+                        .mark(Mark::Icon(crate::hosts::host_icon(HostKind::Server)))
                         .group(t!("SSH hosts"))
                         .also(&line),
                 );
             }
+            rows.extend(self.reads.tailscale.peers.iter().map(tailnet_row));
         }
         rows
     }
@@ -638,7 +751,7 @@ impl Workbench {
         }
         if let Some(project) = key.strip_prefix(PROJECT) {
             let opens_on_chat = self.opens_on_chat(project);
-            self.activate_project(project);
+            self.activate_project(project, cx);
             self.follow_space_of(project, cx);
             if then == ThenPicked::StartChat && !opens_on_chat {
                 self.start_chat_in(project, window, cx);
@@ -651,7 +764,7 @@ impl Workbench {
                 };
                 let _ = bench.update_in(cx, |bench, window, cx| {
                     let opens_on_chat = bench.opens_on_chat(&project);
-                    bench.activate_project(&project);
+                    bench.activate_project(&project, cx);
                     if then == ThenPicked::StartChat && !opens_on_chat {
                         bench.start_chat_in(&project, window, cx);
                     }
@@ -661,16 +774,7 @@ impl Workbench {
         } else if let Some(path) = key.strip_prefix(CREATE) {
             self.make_folder(path.to_owned(), then, window, cx);
         } else if let Some(name) = key.strip_prefix(NEW) {
-            let space = (self.place() == crate::hosts::Place::This)
-                .then(|| self.shown_space())
-                .flatten();
-            let made = self
-                .target()
-                .request_typed::<call::NewProject>(NewProjectParams {
-                    name: name.to_owned(),
-                    space,
-                });
-            self.made_project(made, then, window, cx);
+            self.new_project(name, then, window, cx);
         } else if let Some(url) = key.strip_prefix(CLONE) {
             let space = (self.place() == crate::hosts::Place::This)
                 .then(|| self.shown_space())
@@ -718,7 +822,6 @@ impl Workbench {
         .detach();
     }
 
-    /// Brings forward the project the core made, saying where, or says why it was not made.
     fn made_project(
         &mut self,
         made: impl std::future::Future<Output = Result<ProjectInfo, String>> + 'static,
@@ -728,27 +831,40 @@ impl Workbench {
     ) {
         cx.spawn_in(window, async move |bench, cx| {
             let made = made.await;
-            let _ = bench.update_in(cx, |bench, window, cx| match made {
-                Ok(project) => {
-                    let home = bench.home_at(&bench.place());
-                    let path = tilde(&project.path.to_string_lossy(), home.as_deref());
-                    let said = match project.cloning {
-                        Some(_) => t!("Cloning into {path}", path = path),
-                        None => t!("Made {path}", path = path),
-                    };
-                    bench.notify(toast::success(said), cx);
-                    let opens_on_chat = bench.opens_on_chat(&project.id);
-                    bench.activate_project(&project.id);
-                    if then == ThenPicked::StartChat && !opens_on_chat {
-                        bench.start_chat_in(&project.id, window, cx);
-                    }
-                }
-                Err(error) => bench.notify(
-                    toast::error(t!("No project made: {error}", error = error)),
-                    cx,
-                ),
+            let _ = bench.update_in(cx, |bench, window, cx| {
+                bench.show_made(made, then, window, cx)
             });
         })
         .detach();
+    }
+
+    /// Brings forward the project the core made, saying where, or says why it was not made.
+    pub(crate) fn show_made(
+        &mut self,
+        made: Result<ProjectInfo, String>,
+        then: ThenPicked,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match made {
+            Ok(project) => {
+                let home = self.home_at(&self.place());
+                let path = tilde(&project.path.to_string_lossy(), home.as_deref());
+                let said = match project.cloning {
+                    Some(_) => t!("Cloning into {path}", path = path),
+                    None => t!("Made {path}", path = path),
+                };
+                self.notify(toast::success(said), cx);
+                let opens_on_chat = self.opens_on_chat(&project.id);
+                self.activate_project(&project.id, cx);
+                if then == ThenPicked::StartChat && !opens_on_chat {
+                    self.start_chat_in(&project.id, window, cx);
+                }
+            }
+            Err(error) => self.notify(
+                toast::error(t!("No project made: {error}", error = error)),
+                cx,
+            ),
+        }
     }
 }

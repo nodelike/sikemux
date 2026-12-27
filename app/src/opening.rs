@@ -4,7 +4,6 @@
 
 use crate::core::Target;
 use crate::hosts::Place;
-use crate::tabs::shows;
 use crate::toast;
 use crate::workbench::Strip;
 use gpui_kit::Window;
@@ -85,10 +84,11 @@ impl Workbench {
             let (outcome, tabs) = opening.await;
             answer(serde_json::to_value(outcome).map_err(|error| error.to_string()));
             if wait {
-                let _ = bench.update(cx, |bench, _| {
+                let _ = bench.update(cx, |bench, cx| {
                     let tabs = tabs.into_iter().map(|tab| (tab, false)).collect();
-                    bench.open_waits.push((call_id, tabs));
-                    bench.settle_open_waits();
+                    bench.store.update(cx, |store, _| {
+                        store.add_open_wait(call_id, tabs);
+                    });
                 });
             }
         })
@@ -134,34 +134,6 @@ impl Workbench {
             });
         })
         .detach();
-    }
-
-    /// Tells the core of each waiting `open` whose tabs have all closed. A tab counts as closed
-    /// once the layout has shown it and then lost it, since the layout that shows a new tab
-    /// arrives after the core says it opened.
-    pub(crate) fn settle_open_waits(&mut self) {
-        let Some(view) = &self.feeds.this.view else {
-            return;
-        };
-        let shown: HashSet<&str> = view
-            .layout
-            .projects
-            .values()
-            .flat_map(|strip| strip.tabs.iter().map(|tab| tab.id.as_str()))
-            .collect();
-        let asks = &self.asks;
-        self.open_waits.retain_mut(|(call, tabs)| {
-            tabs.retain(|tab, seen| {
-                let open = shown.contains(tab.as_str());
-                *seen |= open;
-                open || !*seen
-            });
-            let closed = tabs.is_empty();
-            if closed {
-                let _ = asks.send(Ask::WindowOpenClosed(*call));
-            }
-            !closed
-        });
     }
 
     /// What an agent's `theme_set` changed, said with Undo, which wears the theme, scroll
@@ -276,9 +248,10 @@ impl Workbench {
                 .detach();
             }
             "terminal"
-                if params["session"]
-                    .as_u64()
-                    .is_some_and(|session| self.show_desk_terminal(session, cx).is_some()) =>
+                if params["session"].as_u64().is_some_and(|session| {
+                    self.show_desk_terminal(&crate::hosts::Place::This, session, cx)
+                        .is_some()
+                }) =>
             {
                 self.parts.redraw_stage(cx);
                 answer(Ok(json!({ "kind": kind, "agentId": request.agent_id })));
@@ -1122,13 +1095,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.launcher() {
-            Some(launcher) => {
-                let launcher = self.new_chat_launcher(launcher);
-                Target::new(&self.asks, place).open_new_chat(launcher, project.to_owned(), None)
-            }
-            None => self.toggle_agent_palette(window, cx),
-        }
+        self.start_usual_chat(place, project, window, cx)
     }
 
     /// Takes up a saved chat again, in the project it ran in, and brings its tab forward.
@@ -1204,6 +1171,10 @@ impl Workbench {
         let Some(project) = self.project_on(&place, project) else {
             return Task::ready(None);
         };
+        if !self.runs_there(&place, &project.id) {
+            self.say_kept(&place, &project.id, cx);
+            return Task::ready(None);
+        }
         let asked = SessionChoice {
             provider,
             session_id,
@@ -1258,7 +1229,7 @@ impl Workbench {
         self.bring_agent_from(id, Target::here(&self.asks), cx)
     }
 
-    fn bring_agent_from(
+    pub(crate) fn bring_agent_from(
         &mut self,
         id: &str,
         from: Target,
@@ -1267,13 +1238,17 @@ impl Workbench {
         match self.plan_open_agent(id, from.place()) {
             OpenAgentPlan::InFront { project } => {
                 let strip = Strip::Project(project.clone());
-                let shown = (self.tabs(&strip).iter())
-                    .find(|tab| shows(tab, PaneKind::Agent).is_some_and(|shown| shown == id))
-                    .map(|tab| tab.id.clone());
+                let shown = (self.tabs(&strip).iter()).find_map(|tab| {
+                    let mut views = crate::panes::views(&tab.pane);
+                    let chat =
+                        views.find(|view| view.kind == PaneKind::Agent && view.target == id)?;
+                    Some((tab.id.clone(), chat.id.clone()))
+                });
                 match shown {
-                    Some(shown) => {
-                        self.activate_project(&project);
-                        self.activate_tab(&strip, &shown);
+                    Some((tab, view)) => {
+                        self.activate_project(&project, cx);
+                        self.activate_tab(&strip, &tab);
+                        self.focus_pane(view, cx);
                     }
                     None => {
                         self.open_in_front(OpenTab::new(At::project(&project), PaneKind::Agent, id))
@@ -1349,11 +1324,14 @@ impl Workbench {
 
     /// Opens the chief of `project`, a project of the core `target`, as [`Self::open_chief`].
     pub fn open_chief_on(&self, target: Target, project: &str, cx: &mut Context<Self>) {
+        let Some((target, project)) = self.work_target(target.place().clone(), project, cx) else {
+            return;
+        };
         let opening =
             target.request_typed::<call::OpenChief>(sikemux_calls::chief::OpenChiefParams {
-                project: project.to_owned(),
+                project: project.clone(),
             });
-        self.show_chief(target, project, opening, cx);
+        self.show_chief(target, &project, opening, cx);
     }
 
     /// Opens the top-level entourage `@Chief` for `space`, creating its managed folder if needed.
@@ -1462,7 +1440,7 @@ impl Workbench {
         let hosts: Vec<(&str, bool, Option<&DeviceView>)> = self
             .feeds
             .hosts()
-            .map(|(host, feed)| (host.as_str(), feed.reached, feed.view.as_ref()))
+            .map(|(host, feed)| (host.as_str(), feed.reached, feed.view.as_deref()))
             .collect();
         let own_key = self.remote.as_ref().map(|remote| remote.core_id.as_str());
         resolve_open_agent(
@@ -1682,6 +1660,7 @@ mod tests {
             shed: None,
             voice_call: None,
             thoughts_need_you: 0,
+            org_creation: Default::default(),
         }
     }
 
@@ -1711,6 +1690,7 @@ mod tests {
             face: None,
             pty_id: None,
             terminal: false,
+            group: None,
             created_at: 1,
         }
     }

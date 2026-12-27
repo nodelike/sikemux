@@ -15,6 +15,11 @@ pub const COLD_REWRITE_MIN_CONTEXT: u64 = 100_000;
 const MAX_TRACKED_TOOL_AGENTS: usize = 256;
 const MAX_TRACKED_FAILED_TOOLS: usize = 16;
 
+pub(super) const COORDINATION_COLUMNS: &[(&str, &str)] = &[
+    ("chief_wakes", "INTEGER NOT NULL DEFAULT 0"),
+    ("workers_done", "INTEGER NOT NULL DEFAULT 0"),
+];
+
 pub(super) const TABLE: &str = "
 CREATE TABLE IF NOT EXISTS harness_calibration_daily (
     day INTEGER NOT NULL,
@@ -61,6 +66,8 @@ pub struct CalibrationDelta {
     pub cold_rewrites: i64,
     pub guard_blocks: i64,
     pub guard_false_blocks: i64,
+    pub chief_wakes: i64,
+    pub workers_done: i64,
 }
 
 impl CalibrationDelta {
@@ -83,6 +90,8 @@ impl CalibrationDelta {
             && self.cold_rewrites == 0
             && self.guard_blocks == 0
             && self.guard_false_blocks == 0
+            && self.chief_wakes == 0
+            && self.workers_done == 0
     }
 
     pub fn add_turn_tokens(
@@ -130,6 +139,8 @@ pub struct ReportedCalibration {
     pub cold_rewrites: i64,
     pub guard_blocks: i64,
     pub guard_false_blocks: i64,
+    pub chief_wakes: i64,
+    pub workers_done: i64,
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -152,6 +163,10 @@ pub struct CalibrationKpis {
     pub cache_cliff_rate: Option<f64>,
     /// 7. Guard false-block rate (`guard_false_blocks / guard_blocks`).
     pub guard_false_block_rate: Option<f64>,
+    /// 8. Chief wakes per completed worker (`chief_wakes / workers_done`).
+    pub chief_wakes_per_worker_done: Option<f64>,
+    /// 9. Aggregate prompt cache hit ratio (`cache_read_tokens / (fresh_input_tokens + cache_read_tokens)`).
+    pub cache_hit_ratio: Option<f64>,
 }
 
 impl ReportedCalibration {
@@ -174,6 +189,8 @@ impl ReportedCalibration {
         self.cold_rewrites += other.cold_rewrites;
         self.guard_blocks += other.guard_blocks;
         self.guard_false_blocks += other.guard_false_blocks;
+        self.chief_wakes += other.chief_wakes;
+        self.workers_done += other.workers_done;
     }
 
     pub fn effective_tokens(&self) -> f64 {
@@ -203,6 +220,12 @@ impl ReportedCalibration {
             effective_tokens_per_work: ratio(self.effective_tokens(), self.completed_works),
             cache_cliff_rate: ratio(self.cache_cliff_turns as f64, self.cache_eligible_turns),
             guard_false_block_rate: ratio(self.guard_false_blocks as f64, self.guard_blocks),
+            chief_wakes_per_worker_done: ratio(self.chief_wakes as f64, self.workers_done),
+            cache_hit_ratio: ratio(
+                self.cache_read_tokens as f64,
+                self.fresh_input_tokens
+                    .saturating_add(self.cache_read_tokens),
+            ),
         }
     }
 }
@@ -267,7 +290,8 @@ pub(super) fn upsert(
              tool_calls, tool_failures, tool_retries_after_error,
              fresh_input_tokens, cache_read_tokens, output_tokens,
              cache_eligible_turns, cache_cliff_turns, cold_rewrites,
-             guard_blocks, guard_false_blocks
+             guard_blocks, guard_false_blocks,
+             chief_wakes, workers_done
          ) VALUES (
              ?1, ?2,
              ?3, ?4, ?5, ?6,
@@ -275,7 +299,8 @@ pub(super) fn upsert(
              ?10, ?11, ?12,
              ?13, ?14, ?15,
              ?16, ?17, ?18,
-             ?19, ?20
+             ?19, ?20,
+             ?21, ?22
          )
          ON CONFLICT(day, harness) DO UPDATE SET
              asks_opened = asks_opened + excluded.asks_opened,
@@ -295,7 +320,9 @@ pub(super) fn upsert(
              cache_cliff_turns = cache_cliff_turns + excluded.cache_cliff_turns,
              cold_rewrites = cold_rewrites + excluded.cold_rewrites,
              guard_blocks = guard_blocks + excluded.guard_blocks,
-             guard_false_blocks = guard_false_blocks + excluded.guard_false_blocks",
+             guard_false_blocks = guard_false_blocks + excluded.guard_false_blocks,
+             chief_wakes = chief_wakes + excluded.chief_wakes,
+             workers_done = workers_done + excluded.workers_done",
     )?
     .execute(params![
         day,
@@ -318,6 +345,8 @@ pub(super) fn upsert(
         delta.cold_rewrites,
         delta.guard_blocks,
         delta.guard_false_blocks,
+        delta.chief_wakes,
+        delta.workers_done,
     ])?;
     Ok(())
 }
@@ -334,7 +363,8 @@ pub(super) fn reported(
                 tool_calls, tool_failures, tool_retries_after_error,
                 fresh_input_tokens, cache_read_tokens, output_tokens,
                 cache_eligible_turns, cache_cliff_turns, cold_rewrites,
-                guard_blocks, guard_false_blocks
+                guard_blocks, guard_false_blocks,
+                chief_wakes, workers_done
          FROM harness_calibration_daily
          WHERE day >= ?1 AND day < ?2",
     )?;
@@ -364,6 +394,8 @@ pub(super) fn reported(
                 cold_rewrites: row.get(17)?,
                 guard_blocks: row.get(18)?,
                 guard_false_blocks: row.get(19)?,
+                chief_wakes: row.get(20)?,
+                workers_done: row.get(21)?,
             },
         );
     }
@@ -472,6 +504,26 @@ impl ActivityLog {
             harness,
             CalibrationDelta {
                 guard_false_blocks: 1,
+                ..CalibrationDelta::default()
+            },
+        );
+    }
+
+    pub fn record_chief_wake(self: &Arc<Self>, harness: &str) {
+        self.record_calibration(
+            harness,
+            CalibrationDelta {
+                chief_wakes: 1,
+                ..CalibrationDelta::default()
+            },
+        );
+    }
+
+    pub fn record_worker_done(self: &Arc<Self>, harness: &str) {
+        self.record_calibration(
+            harness,
+            CalibrationDelta {
+                workers_done: 1,
                 ..CalibrationDelta::default()
             },
         );

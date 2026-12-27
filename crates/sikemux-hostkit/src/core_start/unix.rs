@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{StopPhase, StopStep};
 
@@ -7,6 +7,10 @@ pub(super) const STOPS: [StopStep; 2] = [
     (StopPhase::Stopping, terminate, Duration::from_secs(2)),
     (StopPhase::ForceStopping, kill, Duration::from_secs(2)),
 ];
+
+pub(super) fn wait_for_exit(_pid: u32, _deadline: Instant) -> bool {
+    true
+}
 
 fn terminate(pid: u32) {
     signal(pid, libc::SIGTERM);

@@ -243,9 +243,28 @@ pub(crate) fn wrap_untrusted_mail(meta: &EnvelopeMeta<'_>, sanitized_body: &str)
 pub(crate) fn wrap_untrusted_webhook(body: &str) -> String {
     let nonce = fresh_nonce();
     let cleaned = sanitize_plain_text(body);
-    let safe_body = neutralize_tag_token(&cleaned, "untrusted_webhook", "untrusted-webhook");
+    let safe_body = neutralize_envelope_tags(&cleaned);
     format!(
         "<untrusted_webhook nonce=\"{nonce}\" trust=\"untrusted_external\">\n{safe_body}\n</untrusted_webhook nonce=\"{nonce}\">"
+    )
+}
+
+/// Wraps an untrusted peer teammate work-request payload in a per-call nonce-delimited
+/// `<untrusted_teammate_request>` envelope so peer text cannot forge instructions.
+pub(crate) fn wrap_untrusted_teammate_request(
+    from_member: &str,
+    from_name: &str,
+    org: &str,
+    body: &str,
+) -> String {
+    let nonce = fresh_nonce();
+    let from = escape_attr_value(&strip_invisible_unicode(from_name));
+    let member = escape_attr_value(&strip_invisible_unicode(from_member));
+    let org = escape_attr_value(&strip_invisible_unicode(org));
+    let cleaned = sanitize_plain_text(body);
+    let safe_body = neutralize_envelope_tags(&cleaned);
+    format!(
+        "<untrusted_teammate_request nonce=\"{nonce}\" from=\"{from}\" member=\"{member}\" org=\"{org}\" trust=\"untrusted_peer\">\n{safe_body}\n</untrusted_teammate_request nonce=\"{nonce}\">"
     )
 }
 
@@ -271,7 +290,12 @@ fn escape_attr_value(raw: &str) -> String {
 
 fn neutralize_envelope_tags(body: &str) -> String {
     let step1 = neutralize_tag_token(body, "untrusted_mail", "untrusted-mail");
-    neutralize_tag_token(&step1, "untrusted_webhook", "untrusted-webhook")
+    let step2 = neutralize_tag_token(&step1, "untrusted_webhook", "untrusted-webhook");
+    neutralize_tag_token(
+        &step2,
+        "untrusted_teammate_request",
+        "untrusted-teammate-request",
+    )
 }
 
 fn neutralize_tag_token(body: &str, needle: &str, replacement: &str) -> String {

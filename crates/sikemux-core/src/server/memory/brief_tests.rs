@@ -1,5 +1,6 @@
 use super::*;
 use crate::server::memory::Held;
+use crate::server::ServerCore;
 use sikemux_view::memory::{Knowledge, MemoryRule};
 
 fn person_learned(at: u64) -> Learned {
@@ -627,8 +628,15 @@ async fn turn1_static_prefix_precedes_on_board_stays_immutable_and_respects_hard
         prefix_a.contains("Rules:")
             && prefix_a.contains("Pinned decisions:")
             && prefix_a.contains("Pinned knowledge:")
-            && prefix_a.contains("Topics (pull details via memory_list):"),
-        "static prefix must include Rules, Pinned decisions, Pinned knowledge, and Topics before on_board: {prefix_a}"
+            && prefix_a.contains("Research mirror (read-only):")
+            && prefix_a.contains("$SIKEMUX_RESEARCH_DIR")
+            && prefix_a.contains("INDEX.md")
+            && prefix_a.contains("page(show, derivedFrom)"),
+        "static prefix must include Rules, Pinned decisions, Pinned knowledge, and frozen Research mirror pointer before on_board: {prefix_a}"
+    );
+    assert!(
+        !prefix_a.contains("Topics (pull details via memory_list):"),
+        "dynamic topic catalog must be replaced by frozen static mirror pointer: {prefix_a}"
     );
     assert!(
         prefix_a.trim_end().chars().count() <= MAX_STATIC_PREFIX_CHARS,
@@ -834,7 +842,6 @@ fn more_hints_are_count_free_for_prefix_cache_stability() {
             more_pinned_knowledge_hint(1),
             more_pinned_knowledge_hint(99),
         ),
-        ("topics", more_topics_hint(1), more_topics_hint(99)),
     ] {
         assert_eq!(small, large, "{label} hint must be count-free");
         assert!(
@@ -1100,43 +1107,642 @@ async fn active_thesis_slot_and_non_code_topic_source_jit() {
         "Active Thesis entry must not duplicate in Pinned knowledge: {prefix}"
     );
 
-    // 3. Generalized jit_for_text works on non-code org text (zero file paths), matches both
-    //    Signal topics[] and Layer 1 source_chunks_fts, wraps untrusted excerpts, marks taint,
-    //    and deduplicates on repeat calls in the same session.
+    // 3. Frozen Turn-1 mirror pointer replaces dynamic topic/source JIT dumps so non-code text
+    //    never injects untrusted prose or invalidates KV cache while Active Thesis stays intact.
+    assert!(
+        prefix.contains("Research mirror (read-only):")
+            && prefix.contains("$SIKEMUX_RESEARCH_DIR")
+            && prefix.contains("INDEX.md")
+            && prefix.contains("topics/ & sources/trusted/")
+            && prefix.contains("page(show, derivedFrom)"),
+        "expected frozen 2-line static mirror pointer in prefix: {prefix}"
+    );
+    let _ = (signal_id, ingested.source.source_id);
     let agent_id = "agent-non-code-jit";
-    let jit1 = jit_for_text(
+    let jit = jit_for_text(
         &core,
         agent_id,
         project,
         "Prepare healthcare procurement checklist for the hospital pilot",
-    )
-    .expect("non-code topic/source JIT");
-    assert!(jit1.starts_with("Topic & source context:"));
-    assert!(jit1.chars().count() <= MAX_TOPIC_JIT_CHARS);
-    assert!(
-        jit1.contains(&format!("#{signal_id}")),
-        "expected topic signal: {jit1}"
     );
     assert!(
-        jit1.contains(&format!(
-            "<source-excerpt untrusted=\"true\" ref=\"src:{}@00:21:10\">",
-            ingested.source.source_id
-        )),
-        "expected untrusted source excerpt framing: {jit1}"
+        jit.is_none(),
+        "dynamic topic/source JIT dumps must be replaced by static mirror pointer: {jit:?}"
     );
     assert!(
-        core.space().taint().state(agent_id).read_untrusted,
-        "reading untrusted source chunk via JIT must taint the agent"
+        !core.space().taint().state(agent_id).read_untrusted,
+        "non-code text without explicit research(read) must not taint agent via JIT"
+    );
+}
+
+fn org_link_for_test(
+    org_id: &str,
+    org_name: Option<&str>,
+    org_project_id: &str,
+    slug: &str,
+    role: ProjectRole,
+    sync_state: sikemux_view::org_catalog::OrgSyncState,
+) -> OrgProjectLink {
+    let can_write = role != ProjectRole::Viewer;
+    let git_permission = if can_write {
+        GitPermission::Write
+    } else {
+        GitPermission::Read
+    };
+    OrgProjectLink {
+        org_id: org_id.to_owned(),
+        org_name: org_name.map(str::to_owned),
+        org_logo: None,
+        org_project_id: org_project_id.to_owned(),
+        slug: slug.to_owned(),
+        role,
+        can_write,
+        can_manage: role == ProjectRole::Lead,
+        can_approve_production: role == ProjectRole::Lead,
+        git_permission,
+        org_sync_state: sync_state,
+        execution_policy: None,
+        access_source: None,
+        via_break_glass: false,
+        vault_epoch: None,
+        last_synced_at: None,
+        discoverable: false,
+        paused: false,
+    }
+}
+
+fn attached_repo_for_test(
+    id: &str,
+    name: &str,
+    path: Option<std::path::PathBuf>,
+    primary: bool,
+    org_repo_id: Option<&str>,
+    provider: Option<GitProvider>,
+    remote_url: Option<&str>,
+) -> sikemux_view::workspace::AttachedRepo {
+    sikemux_view::workspace::AttachedRepo {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        path,
+        primary,
+        identity: None,
+        git: None,
+        code_host: None,
+        org_repo_id: org_repo_id.map(str::to_owned),
+        remote_url: remote_url.map(str::to_owned),
+        repo_slug: Some(format!("swish/{name}")),
+        provider,
+        default_branch: Some("main".to_owned()),
+        suggested_local_path: None,
+        existing_project: None,
+    }
+}
+
+fn register_project_for_test(core: &Core, info: ProjectInfo) {
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            projects.push(info);
+            Ok(())
+        })
+        .expect("register project");
+}
+
+#[test]
+fn normal_local_project_gets_zero_org_project_context_bytes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    let local_dir = dir.path().join("local-repo");
+    let revoked_dir = dir.path().join("revoked-org");
+    let archived_dir = dir.path().join("archived-org");
+    let single_cloned_org_dir = dir.path().join("single-cloned-org");
+    for path in [
+        &local_dir,
+        &revoked_dir,
+        &archived_dir,
+        &single_cloned_org_dir,
+    ] {
+        std::fs::create_dir_all(path).expect("mkdir");
+    }
+
+    let core = Core::new(Default::default(), Some(&data)).expect("core");
+    register_project_for_test(
+        &core,
+        ProjectInfo {
+            id: "proj-local".to_owned(),
+            name: "Local App".to_owned(),
+            path: local_dir.clone(),
+            ..Default::default()
+        },
+    );
+    register_project_for_test(
+        &core,
+        ProjectInfo {
+            id: "proj-revoked".to_owned(),
+            name: "Old Infra".to_owned(),
+            path: revoked_dir.clone(),
+            org_project: Some(org_link_for_test(
+                "org-swish",
+                Some("Swish"),
+                "op-revoked",
+                "old-infra",
+                ProjectRole::Viewer,
+                sikemux_view::org_catalog::OrgSyncState::Revoked,
+            )),
+            repos: vec![attached_repo_for_test(
+                "r-revoked",
+                "terraform",
+                None,
+                true,
+                Some("org-r-revoked"),
+                Some(GitProvider::BitbucketCloud),
+                None,
+            )],
+            ..Default::default()
+        },
+    );
+    register_project_for_test(
+        &core,
+        ProjectInfo {
+            id: "proj-archived".to_owned(),
+            name: "Archived Infra".to_owned(),
+            path: archived_dir.clone(),
+            org_project: Some(org_link_for_test(
+                "org-swish",
+                Some("Swish"),
+                "op-archived",
+                "archived-infra",
+                ProjectRole::Contributor,
+                sikemux_view::org_catalog::OrgSyncState::Archived,
+            )),
+            repos: vec![attached_repo_for_test(
+                "r-archived",
+                "terraform",
+                None,
+                true,
+                Some("org-r-archived"),
+                Some(GitProvider::BitbucketCloud),
+                None,
+            )],
+            ..Default::default()
+        },
+    );
+    register_project_for_test(
+        &core,
+        ProjectInfo {
+            id: "proj-single-cloned".to_owned(),
+            name: "Single Org Repo".to_owned(),
+            path: single_cloned_org_dir.clone(),
+            org_project: Some(org_link_for_test(
+                "org-swish",
+                Some("Swish"),
+                "op-single",
+                "single-org-repo",
+                ProjectRole::Contributor,
+                sikemux_view::org_catalog::OrgSyncState::Active,
+            )),
+            repos: vec![attached_repo_for_test(
+                "r-single",
+                "single-org-repo",
+                Some(single_cloned_org_dir.clone()),
+                true,
+                Some("org-r-single"),
+                Some(GitProvider::Github),
+                None,
+            )],
+            ..Default::default()
+        },
     );
 
-    let jit2 = jit_for_text(
-        &core,
-        agent_id,
-        project,
-        "Prepare healthcare procurement checklist for the hospital pilot",
+    assert!(
+        for_chat(&core, &local_dir).is_none(),
+        "normal local project with no memory must get zero extra prompt bytes"
     );
     assert!(
-        jit2.is_none(),
-        "repeat mention in same session must deduplicate delivered signals and sources: {jit2:?}"
+        for_chat(&core, &revoked_dir).is_none(),
+        "revoked org project must not inject org project context"
     );
+    assert!(
+        for_chat(&core, &archived_dir).is_none(),
+        "archived org project must not inject org project context"
+    );
+    assert!(
+        for_chat(&core, &single_cloned_org_dir).is_none(),
+        "single-repo cloned writable org project must get zero extra prompt bytes"
+    );
+
+    // Even when memory rules exist on a normal local project, zero org-project context is added.
+    let canonical_local = core.workspaces().project_of(&local_dir);
+    {
+        let mut state = core.memory().state.locked();
+        let mut own = Held::new(&canonical_local, Store::Project);
+        own.rules.push(MemoryRule {
+            id: 1,
+            text: "Keep commits atomic.".to_owned(),
+            sensitive: false,
+            learned: person_learned(10),
+            was: None,
+            moved: None,
+            pinned: true,
+            supersedes: None,
+            superseded_by: None,
+            sync_id: None,
+            updated_at: None,
+            anchored_paths: Vec::new(),
+            anchored_sha: None,
+            stale: None,
+        });
+        state.held.insert(canonical_local.clone(), own);
+        core.memory().save(&mut state, &canonical_local);
+    }
+    let rendered = for_chat(&core, &local_dir).expect("local project rule brief");
+    assert!(rendered.contains("Keep commits atomic."));
+    assert!(!rendered.contains("Org project context:"));
+}
+
+#[test]
+fn uncloned_org_project_stub_injects_repo_availability_and_role() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    let stub_dir = dir.path().join("managed").join("proj-infra");
+    std::fs::create_dir_all(&stub_dir).expect("mkdir");
+
+    let core = Core::new(Default::default(), Some(&data)).expect("core");
+    register_project_for_test(
+        &core,
+        ProjectInfo {
+            id: "proj-infra".to_owned(),
+            name: "Infra".to_owned(),
+            path: stub_dir.clone(),
+            org_project: Some(org_link_for_test(
+                "org-swish",
+                Some("Swish"),
+                "op-infra",
+                "infra",
+                ProjectRole::Contributor,
+                sikemux_view::org_catalog::OrgSyncState::Active,
+            )),
+            repos: vec![attached_repo_for_test(
+                "org-repo-tf",
+                "terraform",
+                None,
+                true,
+                Some("r-tf"),
+                Some(GitProvider::BitbucketCloud),
+                Some("https://x-token-auth:SUPER_SECRET_TOKEN@bitbucket.org/swish/terraform.git"),
+            )],
+            ..Default::default()
+        },
+    );
+
+    let chat_brief = for_chat(&core, &stub_dir).expect("uncloned org stub brief");
+    assert!(chat_brief.contains("Org project context:"));
+    assert!(chat_brief.contains("- Project: Infra (org: Swish, slug: infra) | role: contributor"));
+    assert!(chat_brief.contains("- Local repos on this host: none (empty workspace stub)"));
+    assert!(chat_brief.contains("- Not cloned on this host: terraform (bitbucket_cloud)"));
+    assert!(chat_brief.contains("Do not search the empty stub folder"));
+    assert!(chat_brief.contains("Clone"));
+    assert!(chat_brief.contains("Link folder…"));
+    assert!(chat_brief.contains("host/shed"));
+    assert!(
+        !chat_brief.contains("SUPER_SECRET_TOKEN")
+            && !chat_brief.contains("x-token-auth")
+            && !chat_brief.contains("bitbucket.org/swish/terraform.git"),
+        "raw remote URLs and credentials must never leak into agent context: {chat_brief}"
+    );
+
+    // Worker brief is deterministic across tasks (KV-cache-friendly) and preserved after compaction.
+    let project_key = core.workspaces().project_of(&stub_dir);
+    core.names().give(
+        crate::server::names::Starting {
+            agent_id: "agent-infra-1",
+            project: project_key,
+            provider: None,
+            resume_id: None,
+        },
+        HashSet::new(),
+    );
+    let brief_a =
+        brief(&core, "agent-infra-1", Some("inspect terraform modules")).expect("brief a");
+    let brief_b = brief(&core, "agent-infra-1", Some("check vpc peering")).expect("brief b");
+    assert_eq!(
+        brief_a, brief_b,
+        "org project context must stay cache-identical across tasks"
+    );
+    assert!(brief_a.contains("- Not cloned on this host: terraform (bitbucket_cloud)"));
+
+    let compacted = after_compaction(&core, "agent-infra-1").expect("after compaction");
+    assert!(compacted.contains("Org project context:"));
+    assert!(compacted.contains("- Not cloned on this host: terraform (bitbucket_cloud)"));
+}
+
+#[test]
+fn partially_cloned_multi_root_org_project_separates_local_and_missing_repos() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    let workspace_dir = dir.path().join("managed").join("proj-platform");
+    let api_dir = dir.path().join("repos").join("api");
+    let web_dir = dir.path().join("repos").join("web");
+    let full_multi_dir = dir.path().join("managed").join("proj-full-multi");
+    for path in [&workspace_dir, &api_dir, &web_dir, &full_multi_dir] {
+        std::fs::create_dir_all(path).expect("mkdir");
+    }
+
+    let core = Core::new(Default::default(), Some(&data)).expect("core");
+    // Seed cached org catalog with an extra repo (`helm-charts`) not yet in ProjectInfo.repos
+    // and a duplicate (`terraform`) to verify deduplication + in-memory catalog enrichment.
+    core.org_catalog_sync().store_cached(
+        "org-swish".to_owned(),
+        sikemux_calls::org_catalog::OrgCatalogResponse {
+            org_id: "org-swish".to_owned(),
+            org_role: sikemux_view::device::OrgRole::Admin,
+            project_creation: sikemux_view::org_catalog::ProjectCreationPolicy::EveryMember,
+            can_create_projects: true,
+            revocation_epoch: 1,
+            bitbucket_local_mode: sikemux_view::org_catalog::BitbucketLocalMode::Proxy,
+            projects: vec![sikemux_calls::org_catalog::OrgCatalogProject {
+                id: "op-platform".to_owned(),
+                org_id: "org-swish".to_owned(),
+                slug: "platform".to_owned(),
+                name: "Platform".to_owned(),
+                description: String::new(),
+                default_access: sikemux_view::org_catalog::ProjectDefaultAccess::AssignedOnly,
+                default_project_role: ProjectRole::Contributor,
+                execution_policy: sikemux_view::org_catalog::ProjectExecutionPolicy::Any,
+                production_approval_quorum: 1,
+                discoverable: false,
+                status: sikemux_view::org_catalog::OrgProjectStatus::Active,
+                created_by: "user-1".to_owned(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                archived_at: None,
+                repos: vec![
+                    sikemux_calls::org_catalog::OrgCatalogRepo {
+                        id: "r-tf".to_owned(),
+                        alias: "terraform".to_owned(),
+                        provider: GitProvider::BitbucketCloud,
+                        remote_url: "https://secret@bitbucket.org/swish/terraform.git".to_owned(),
+                        repo_slug: "swish/terraform".to_owned(),
+                        default_branch: Some("main".to_owned()),
+                        project_hash: None,
+                        is_primary: false,
+                        created_at: String::new(),
+                    },
+                    sikemux_calls::org_catalog::OrgCatalogRepo {
+                        id: "r-helm".to_owned(),
+                        alias: "helm-charts".to_owned(),
+                        provider: GitProvider::Gitlab,
+                        remote_url: "https://secret@gitlab.com/swish/helm-charts.git".to_owned(),
+                        repo_slug: "swish/helm-charts".to_owned(),
+                        default_branch: Some("main".to_owned()),
+                        project_hash: None,
+                        is_primary: false,
+                        created_at: String::new(),
+                    },
+                ],
+                effective_role: ProjectRole::Lead,
+                can_write: true,
+                can_manage: true,
+                can_approve_production: true,
+                git_permission: GitPermission::Write,
+                access_source: sikemux_view::org_catalog::ProjectAccessSource::Direct,
+                via_break_glass: false,
+                vault_epoch: 1,
+            }],
+            org_vcs_boundaries: Vec::new(),
+        },
+        None,
+        100,
+    );
+
+    register_project_for_test(
+        &core,
+        ProjectInfo {
+            id: "proj-platform".to_owned(),
+            name: "Platform".to_owned(),
+            path: workspace_dir.clone(),
+            org_project: Some(org_link_for_test(
+                "org-swish",
+                Some("Swish"),
+                "op-platform",
+                "platform",
+                ProjectRole::Lead,
+                sikemux_view::org_catalog::OrgSyncState::Active,
+            )),
+            repos: vec![
+                attached_repo_for_test(
+                    "org-repo-tf",
+                    "terraform",
+                    None,
+                    false,
+                    Some("r-tf"),
+                    None, // backfilled from cached catalog
+                    None,
+                ),
+                attached_repo_for_test(
+                    "org-repo-api",
+                    "api",
+                    Some(api_dir.clone()),
+                    true,
+                    Some("r-api"),
+                    Some(GitProvider::Github),
+                    None,
+                ),
+            ],
+            ..Default::default()
+        },
+    );
+
+    let partial = for_chat(&core, &workspace_dir).expect("partially cloned multi-root brief");
+    let expected_local = format!("- Local repos on this host: api ({})", api_dir.display());
+    assert!(
+        partial.contains("- Project: Platform (org: Swish, slug: platform) | role: lead"),
+        "expected lead role header: {partial}"
+    );
+    assert!(
+        partial.contains(&expected_local),
+        "expected local api repo path: {partial}"
+    );
+    assert!(
+        partial.contains(
+            "- Not cloned on this host: helm-charts (gitlab), terraform (bitbucket_cloud)"
+        ),
+        "expected deterministic missing repo list with deduplicated catalog fallback: {partial}"
+    );
+    assert!(
+        !partial.contains("none (empty workspace stub)"),
+        "partially cloned workspace should not claim empty stub: {partial}"
+    );
+    assert!(
+        !partial.contains("https://secret@"),
+        "remote URLs must never appear in brief: {partial}"
+    );
+
+    // Fully cloned multi-root org project lists all local roots without a missing-repo line.
+    register_project_for_test(
+        &core,
+        ProjectInfo {
+            id: "proj-full-multi".to_owned(),
+            name: "Full Multi".to_owned(),
+            path: full_multi_dir.clone(),
+            org_project: Some(org_link_for_test(
+                "org-swish",
+                Some("Swish"),
+                "op-full-multi",
+                "full-multi",
+                ProjectRole::Contributor,
+                sikemux_view::org_catalog::OrgSyncState::Active,
+            )),
+            repos: vec![
+                attached_repo_for_test(
+                    "r-web",
+                    "web",
+                    Some(web_dir.clone()),
+                    false,
+                    Some("org-r-web"),
+                    Some(GitProvider::Github),
+                    None,
+                ),
+                attached_repo_for_test(
+                    "r-api",
+                    "api",
+                    Some(api_dir.clone()),
+                    true,
+                    Some("org-r-api"),
+                    Some(GitProvider::Github),
+                    None,
+                ),
+            ],
+            ..Default::default()
+        },
+    );
+    let full = for_chat(&core, &full_multi_dir).expect("fully cloned multi-root brief");
+    let expected_both = format!(
+        "- Local repos on this host: api ({}), web ({})",
+        api_dir.display(),
+        web_dir.display()
+    );
+    assert!(
+        full.contains(&expected_both),
+        "expected primary-first sorted local repos: {full}"
+    );
+    assert!(!full.contains("Not cloned on this host:"));
+}
+
+#[test]
+fn viewer_role_org_project_reflects_read_only_access_clarity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    let viewer_cloned_dir = dir.path().join("viewer-cloned");
+    let viewer_uncloned_dir = dir.path().join("viewer-uncloned");
+    let viewer_zero_repo_dir = dir.path().join("viewer-ops");
+    for path in [
+        &viewer_cloned_dir,
+        &viewer_uncloned_dir,
+        &viewer_zero_repo_dir,
+    ] {
+        std::fs::create_dir_all(path).expect("mkdir");
+    }
+
+    let core = Core::new(Default::default(), Some(&data)).expect("core");
+    register_project_for_test(
+        &core,
+        ProjectInfo {
+            id: "proj-viewer-cloned".to_owned(),
+            name: "Billing".to_owned(),
+            path: viewer_cloned_dir.clone(),
+            org_project: Some(org_link_for_test(
+                "org-swish",
+                Some("Swish"),
+                "op-billing",
+                "billing",
+                ProjectRole::Viewer,
+                sikemux_view::org_catalog::OrgSyncState::Active,
+            )),
+            repos: vec![attached_repo_for_test(
+                "r-billing",
+                "billing-svc",
+                Some(viewer_cloned_dir.clone()),
+                true,
+                Some("org-r-billing"),
+                Some(GitProvider::Github),
+                None,
+            )],
+            ..Default::default()
+        },
+    );
+    register_project_for_test(
+        &core,
+        ProjectInfo {
+            id: "proj-viewer-uncloned".to_owned(),
+            name: "Secrets".to_owned(),
+            path: viewer_uncloned_dir.clone(),
+            org_project: Some(org_link_for_test(
+                "org-swish",
+                Some("Swish"),
+                "op-secrets",
+                "secrets",
+                ProjectRole::Viewer,
+                sikemux_view::org_catalog::OrgSyncState::Active,
+            )),
+            repos: vec![attached_repo_for_test(
+                "r-secrets",
+                "vault-config",
+                None,
+                true,
+                Some("org-r-secrets"),
+                Some(GitProvider::BitbucketCloud),
+                None,
+            )],
+            ..Default::default()
+        },
+    );
+    register_project_for_test(
+        &core,
+        ProjectInfo {
+            id: "proj-viewer-ops".to_owned(),
+            name: "Finance Ops".to_owned(),
+            path: viewer_zero_repo_dir.clone(),
+            org_project: Some(org_link_for_test(
+                "org-swish",
+                Some("Swish"),
+                "op-finance",
+                "finance-ops",
+                ProjectRole::Viewer,
+                sikemux_view::org_catalog::OrgSyncState::Active,
+            )),
+            ..Default::default()
+        },
+    );
+
+    let cloned_brief = for_chat(&core, &viewer_cloned_dir).expect("viewer cloned brief");
+    assert!(
+        cloned_brief
+            .contains("- Project: Billing (org: Swish, slug: billing) | role: viewer (read-only)"),
+        "viewer role must be clearly shown: {cloned_brief}"
+    );
+    assert!(cloned_brief.contains(&format!(
+        "- Local repos on this host: billing-svc ({})",
+        viewer_cloned_dir.display()
+    )));
+    assert!(!cloned_brief.contains("Not cloned on this host:"));
+    assert!(cloned_brief.contains("read-only"));
+    assert!(cloned_brief.contains("authorized project teammate"));
+
+    let uncloned_brief = for_chat(&core, &viewer_uncloned_dir).expect("viewer uncloned brief");
+    assert!(
+        uncloned_brief
+            .contains("- Project: Secrets (org: Swish, slug: secrets) | role: viewer (read-only)"),
+        "viewer role on uncloned stub must be shown: {uncloned_brief}"
+    );
+    assert!(uncloned_brief.contains("- Local repos on this host: none (empty workspace stub)"));
+    assert!(uncloned_brief.contains("- Not cloned on this host: vault-config (bitbucket_cloud)"));
+    assert!(uncloned_brief.contains("Do not search the empty stub folder"));
+    assert!(uncloned_brief.contains("role is read-only"));
+
+    let ops_brief = for_chat(&core, &viewer_zero_repo_dir).expect("viewer zero-repo brief");
+    assert!(ops_brief.contains(
+        "- Project: Finance Ops (org: Swish, slug: finance-ops) | role: viewer (read-only)"
+    ));
+    assert!(!ops_brief.contains("Local repos on this host:"));
+    assert!(!ops_brief.contains("Not cloned on this host:"));
 }

@@ -111,6 +111,24 @@ pub fn signed_in(server: &ServerAccountView) -> bool {
         )
 }
 
+/// What the org `id` is called, when this host is signed in to it.
+pub(crate) fn org_name<'a>(bench: &'a Workbench, id: &str) -> Option<&'a str> {
+    let account = bench.this_view().and_then(|view| view.account.as_deref());
+    let elsewhere = (bench.servers.listed.iter()).flat_map(|server| &server.orgs);
+    (sikemux_accounts::shown_orgs(account).find(|org| org.id == id))
+        .map(|org| org.name.as_str())
+        .or_else(|| {
+            (elsewhere.into_iter())
+                .find(|org| org.id == id || org.org_id == id)
+                .map(|org| org.name.as_str())
+        })
+}
+
+/// Whether the person is an owner or an admin of the org `id`.
+pub(crate) fn is_org_admin(bench: &Workbench, id: &str) -> bool {
+    (orgs(bench).iter()).any(|org| org.id == id && org.role.is_admin())
+}
+
 /// The orgs shown in the app: the default server's as its account tells them, then every other
 /// server's. Two orgs of one name also carry their server's name.
 pub fn orgs(bench: &Workbench) -> Vec<AccountOrg> {
@@ -151,8 +169,8 @@ pub fn offline_for<'a>(
     bench: &'a Workbench,
     project: &ProjectInfo,
 ) -> Option<&'a ServerAccountView> {
-    let org = match &project.shared {
-        Some(shared) => &shared.org,
+    let org = match &project.org_project {
+        Some(link) => &link.org_id,
         None => {
             let spaces = &bench.this_view()?.workspace.spaces;
             let space = spaces
@@ -593,7 +611,8 @@ impl Workbench {
         new: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.adding_server_in(run).is_some() {
+        let waited = self.adding_server_in(run).is_some();
+        if waited {
             self.overlays.adding_server = None;
         }
         let others: Vec<String> = (self.servers.signed_in())
@@ -618,6 +637,7 @@ impl Workbench {
         if server.primary || others.is_empty() {
             crate::pairing::offer_account_phones(self, cx);
         }
+        crate::screens::welcome::signed_in(self, waited, cx);
         self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
         cx.notify();
     }
@@ -750,7 +770,10 @@ impl Workbench {
                 .detach();
             }
         }
-        self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
+        self.redraw(
+            PartSet::SIDE | PartSet::STAGE | PartSet::SHELL | PartSet::OVER,
+            cx,
+        );
         cx.notify();
     }
 }

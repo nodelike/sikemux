@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.LauncherInfo
 import com.nodelike.sikemux.core.ProjectInfo
+import com.nodelike.sikemux.core.need
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SheetLabel
@@ -99,6 +100,7 @@ fun NewChatAccountSheet(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                launcher.need?.let { Text(it.mark, style = typography.meta, color = palette.tertiary, maxLines = 1) }
             }
         }
     }

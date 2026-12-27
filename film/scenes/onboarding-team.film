@@ -1,0 +1,20 @@
+# The first run of a person whose team already shares projects with them.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer onboardingComplete false
+team acme https://acme.invalid/storefront.git
+org-catalog org-projects.json
+settle 6
+snap onboarding-team
+prefer themeId aura-day
+settle 1
+snap onboarding-team-light
+prefer themeId aura-noir
+settle 1
+key down
+settle 1
+key enter
+settle 4
+snap onboarding-team-opened

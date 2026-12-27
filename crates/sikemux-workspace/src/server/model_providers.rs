@@ -10,13 +10,14 @@ pub use sikemux_calls::model_providers::{
     CheckParams, Choices, ConnectParams, HelperParams, ModelFacts, ModelRoute, ProviderParams,
     RoutesParams,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
+use sikemux_process::sync::Locked;
 
 use crate::launch::model_feed::Snapshot;
 use crate::launch::providers::{
@@ -37,6 +38,18 @@ pub use checks::Check;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const RUNNER_TIMEOUT: Duration = Duration::from_secs(2);
+const SERVED_MODELS_TTL: Duration = Duration::from_secs(300);
+
+type ServedCache = HashMap<String, (Instant, Vec<String>, Choices)>;
+
+fn served_cache() -> &'static Mutex<ServedCache> {
+    static CACHE: OnceLock<Mutex<ServedCache>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+pub(super) fn forget_served_models(id: &str) {
+    served_cache().locked().remove(id);
+}
 
 fn keyed(core: &Core, id: &str) -> CoreResult<Arc<Provider>> {
     let provider = known(core, id)?;
@@ -310,6 +323,13 @@ async fn listed_models(
 /// manifests on this host are probed freshly via `LocalModelWatcher`.
 pub async fn list(core: &Arc<Core>) -> CoreResult<Vec<ModelProvider>> {
     let snapshot = core.workspaces().local_models.probe_now(core).await;
+    list_with_snapshot(core, snapshot).await
+}
+
+async fn list_with_snapshot(
+    core: &Arc<Core>,
+    snapshot: super::local_models::LocalDiscoverySnapshot,
+) -> CoreResult<Vec<ModelProvider>> {
     let (all, saved, feed, local_models) = on_store(core, |store| {
         (
             store.all(),
@@ -417,13 +437,22 @@ pub fn on_hand(core: &Core, cwd: &Path) -> Vec<OnHand> {
 }
 
 async fn served_models(core: &Arc<Core>, id: String) -> CoreResult<(Vec<String>, Choices)> {
+    if let Some((at, models, choices)) = served_cache().locked().get(&id).cloned() {
+        if at.elapsed() < SERVED_MODELS_TTL {
+            return Ok((models, choices));
+        }
+    }
     let provider = keyed(core, &id)?;
-    let (key, feed) = on_store(core, move |store| (store.key(&id), store.feed())).await?;
+    let key_id = id.clone();
+    let (key, feed) = on_store(core, move |store| (store.key(&key_id), store.feed())).await?;
     let key = key.ok_or_else(|| format!("Connect {} first", provider.label))?;
     let models = listed_models(&provider, Some(&key), CHECK_TIMEOUT)
         .await
         .ok_or_else(|| format!("{} did not list its models", provider.label))?;
     let choices = choices(&provider, &feed, Some(&models), None);
+    served_cache()
+        .locked()
+        .insert(id, (Instant::now(), models.clone(), choices.clone()));
     Ok((models, choices))
 }
 
@@ -434,7 +463,9 @@ pub async fn routes(core: &Arc<Core>, params: RoutesParams) -> CoreResult<Vec<Mo
     if providers::picks_own_models(&params.agent) {
         return Ok(Vec::new());
     }
-    let listed = list(core).await?;
+    let snapshot = core.workspaces().local_models.snapshot();
+    core.workspaces().local_models.trigger_if_stale();
+    let listed = list_with_snapshot(core, snapshot).await?;
     let org = match &params.project {
         Some(project) => project_org(core, &core.workspaces().project_path(project)?),
         None => None,
@@ -543,6 +574,7 @@ pub async fn connect(core: &Arc<Core>, params: ConnectParams) -> CoreResult<()> 
         return Err("Paste the key first".into());
     }
     check_key(&provider, &resolved(key.clone()).await?).await?;
+    forget_served_models(&provider.id);
     Ok(on_store(core, move |store| store.save_key(&provider.id, key)).await??)
 }
 
@@ -559,6 +591,7 @@ pub async fn disconnect(core: &Arc<Core>, params: ProviderParams) -> CoreResult<
     if provider.custom {
         return Err(format!("Remove {} rather than disconnect it", provider.label).into());
     }
+    forget_served_models(&provider.id);
     Ok(on_store(core, move |store| {
         sikemux_keychain::delete(KEY_SERVICE, &provider.id).map_err(|error| error.to_string())?;
         store.remember_key(&provider.id, None);

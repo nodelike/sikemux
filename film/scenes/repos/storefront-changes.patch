@@ -1,0 +1,41 @@
+diff --git a/src/cart/money.js b/src/cart/money.js
+new file mode 100644
+index 0000000..f79ddaa
+--- /dev/null
++++ b/src/cart/money.js
+@@ -0,0 +1,4 @@
++/** Rounds half a cent up, the way the payment provider does. */
++export function round(amount) {
++  return Math.round((amount + Number.EPSILON) * 100) / 100;
++}
+diff --git a/src/cart/summary.js b/src/cart/summary.js
+index 41003e7..82caefd 100644
+--- a/src/cart/summary.js
++++ b/src/cart/summary.js
+@@ -2,5 +2,6 @@ import { cartTotal, format } from "./totals.js";
+ 
+ export function summary(cart) {
+   const total = cartTotal(cart.lines, cart.discount);
+-  return { total: format(total), count: cart.lines.length };
++  const count = cart.lines.reduce((sum, line) => sum + line.quantity, 0);
++  return { total: format(total), count };
+ }
+diff --git a/src/cart/totals.js b/src/cart/totals.js
+index 1af78b2..02e619d 100644
+--- a/src/cart/totals.js
++++ b/src/cart/totals.js
+@@ -1,10 +1,12 @@
++import { round } from "./money.js";
++
+ export function lineTotal(line) {
+-  return line.price * line.quantity;
++  return round(line.price * line.quantity);
+ }
+ 
+ export function cartTotal(lines, discount = 0) {
+   const sum = lines.reduce((total, line) => total + lineTotal(line), 0);
+-  return sum - sum * discount;
++  return round(sum * (1 - discount));
+ }
+ 
+ export function format(amount, currency = "EUR") {

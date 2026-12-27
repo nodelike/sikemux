@@ -4,12 +4,11 @@
 
 use std::sync::Arc;
 
-use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
-use gpui_kit::component::menu::DropdownMenu;
-use gpui_kit::component::Disableable;
+use gpui_kit::base::Button as BaseButton;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, Context, Image, IntoElement, ParentElement, SharedString,
-    Styled,
+    div, px, relative, Anchor, AnyElement, App, Context, Image, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
 use sikemux_calls::agent_accounts::ChatAccounts;
 use sikemux_view::agent_accounts::AccountStatus;
@@ -18,7 +17,7 @@ use std::rc::Rc;
 
 use crate::accounts;
 use crate::icons::Icon;
-use crate::theme::{Tokens, SPACE_1H, SPACE_2, TEXT_2XS};
+use crate::theme::{Tokens, SPACE_1H, TEXT_XS};
 use crate::ui;
 use crate::workbench::Workbench;
 
@@ -82,18 +81,23 @@ pub fn picker(
         }
         (None, false) => label.clone(),
     };
-    let trigger = KitButton::new(SharedString::from(format!("account-picker-{key}")))
-        .ghost()
-        .compact()
+    let ink = match started {
+        Some(_) => t.text_tertiary,
+        None => t.text_secondary,
+    };
+    let trigger = BaseButton::new(SharedString::from(format!("account-picker-{key}")))
+        .accessibility_label(t!("Account"))
         .disabled(disabled)
-        .h(px(26.))
+        .h(px(24.))
+        .min_w_0()
         .max_w(px(200.))
-        .px(SPACE_2)
         .gap(SPACE_1H)
-        .rounded_full()
-        .text_size(crate::theme::ui_text(TEXT_2XS))
-        .text_color(t.text_secondary)
-        .tooltip(about)
+        .text_size(crate::theme::ui_text(TEXT_XS))
+        .text_color(ink)
+        .when(!disabled, |trigger| {
+            trigger.hover(move |style| style.text_color(t.text_primary))
+        })
+        .tooltip(ui::tooltip(about))
         .child(accounts::face(
             bench.accounts.avatar(&current),
             provider,
@@ -106,9 +110,10 @@ pub fn picker(
                 .overflow_hidden()
                 .text_ellipsis()
                 .whitespace_nowrap()
+                .line_height(relative(1.5))
                 .child(label),
         )
-        .child(ui::icon(Icon::Chevron, 10.).text_color(t.text_tertiary));
+        .child(ui::icon(Icon::ChevronDown, 10.).text_color(t.text_tertiary));
     if disabled {
         return Some(trigger.opacity(0.45).into_any_element());
     }
@@ -123,41 +128,42 @@ pub fn picker(
         .collect();
     let on = current.id;
     Some(
-        trigger
-            .dropdown_menu_with_anchor(
-                Anchor::BottomRight,
-                ui::menu(move |mut popup, _, _| {
-                    popup = popup.min_w(px(280.));
-                    for Row {
+        ui::menu_button(
+            SharedString::from(format!("account-menu-{key}")),
+            Anchor::BottomRight,
+            trigger,
+            move |mut popup, _, _| {
+                popup = popup.min_w(px(280.));
+                for Row {
+                    profile,
+                    name,
+                    picture,
+                    used,
+                } in &rows
+                {
+                    let here = profile.id == on;
+                    let item = accounts::popup_item(
                         profile,
                         name,
-                        picture,
-                        used,
-                    } in &rows
-                    {
-                        let here = profile.id == on;
-                        let item = accounts::popup_item(
-                            profile,
-                            name,
-                            picture.clone(),
-                            *used,
-                            here,
-                            smart.as_deref() == Some(profile.id.as_str()),
-                        );
-                        if here {
-                            popup = popup.item(item);
-                            continue;
-                        }
-                        let (pick, chosen) = (pick.clone(), profile.clone());
-                        popup = popup.item(item.on_click(move |_, _, cx| pick(&chosen, cx)));
+                        picture.clone(),
+                        *used,
+                        here,
+                        smart.as_deref() == Some(profile.id.as_str()),
+                    );
+                    if here {
+                        popup = popup.item(item);
+                        continue;
                     }
-                    if let Some(why) = &none_because {
-                        popup = popup.separator().label(why.clone());
-                    }
-                    popup
-                }),
-            )
-            .into_any_element(),
+                    let (pick, chosen) = (pick.clone(), profile.clone());
+                    popup = popup.item(item.on_click(move |_, _, cx| pick(&chosen, cx)));
+                }
+                if let Some(why) = &none_because {
+                    popup = popup.separator().label(why.clone());
+                }
+                popup
+            },
+        )
+        .into_any_element(),
     )
 }
 

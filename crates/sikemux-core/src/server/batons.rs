@@ -38,6 +38,7 @@ use crate::server::launching;
 use crate::server::layout;
 use crate::server::parts::Parts;
 use crate::server::peer;
+use crate::server::project_move::{Items, ProjectMove};
 use crate::server::remote_state::RemoteParts;
 use crate::server::workspace::{self, ChatChoice};
 use crate::server::workspace_state::WorkspaceParts;
@@ -85,6 +86,31 @@ impl Batons {
                 kept.batons.truncate(MAX_BATONS);
             }
             self.file.prepare(&*kept)
+        };
+        if let Some(save) = save {
+            save.write_blocking();
+        }
+    }
+
+    /// Moves a merging project's handoffs; the folder each picks up from stays.
+    pub(crate) fn move_project(
+        &self,
+        moving: &ProjectMove,
+        items: &mut Items,
+        identity: Option<&str>,
+    ) {
+        let save = {
+            let mut kept = self.kept.locked();
+            let mut changed = false;
+            for baton in &mut kept.batons {
+                if moving.takes(items, &baton.project, &baton.id) {
+                    baton.project.clone_from(&moving.into.folder);
+                    baton.project_name.clone_from(&moving.into.name);
+                    baton.workspace_identity = identity.map(str::to_owned);
+                    changed = true;
+                }
+            }
+            changed.then(|| self.file.prepare(&*kept)).flatten()
         };
         if let Some(save) = save {
             save.write_blocking();
@@ -394,11 +420,11 @@ fn collect_verifications(
         .into_iter()
         .take(MAX_VERIFICATIONS)
         .filter_map(|receipt| {
-            let cmd = scrub_one_line(&receipt.command, 140)?;
+            let subject = scrub_one_line(receipt.display_subject(), 140)?;
             let status = if receipt.passed { "passed" } else { "failed" };
             Some(BatonVerification {
-                kind: format!("{:?}", receipt.kind).to_lowercase(),
-                summary: format!("{cmd} ({status})"),
+                kind: receipt.kind.as_str().to_owned(),
+                summary: format!("{subject} ({status})"),
                 passed: receipt.passed,
                 commit: receipt.commit,
                 at: receipt.ran_at,

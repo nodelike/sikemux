@@ -4,9 +4,10 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::playbook::{DismissGraduationParams, GraduateRuleParams};
+use sikemux_view::attention::AttentionPolicy;
 use sikemux_view::playbook::{GraduationCandidate, Playbook};
 
-use super::attention::{current_attention_policy, cycle_u32, save_attention_policy};
+use super::super::memory::all_entries;
 use super::layout::{clickable_pill, match_row, setting_row};
 use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, TEXT_2XS_H, TEXT_SM};
 use crate::toast;
@@ -37,9 +38,7 @@ pub(super) fn trust_group(
             rows.push(graduation_offer_row(candidate, folder, this, cx));
         }
 
-        let delegated: Vec<&sikemux_view::playbook::Entry> = playbook
-            .rules
-            .iter()
+        let delegated: Vec<&sikemux_view::playbook::Entry> = all_entries(playbook)
             .filter(|entry| !entry.knowledge && !entry.stale)
             .take(5)
             .collect();
@@ -91,7 +90,7 @@ pub(super) fn trust_group(
                     save_attention_policy(
                         bench,
                         next,
-                        t!("Graduation threshold set to {count} picks", count = n),
+                        t!("Auto-rule threshold set to {count} picks", count = n),
                         cx,
                     );
                 });
@@ -143,7 +142,7 @@ fn graduation_offer_row(
                 });
             bench.report(
                 asked,
-                t!("Could not dismiss graduation offer"),
+                t!("Could not dismiss rule suggestion"),
                 move |bench, playbook, cx| {
                     bench.apply_playbook(&folder, playbook, cx);
                     bench.notify(toast::info(t!("Kept with you")), cx);
@@ -173,10 +172,10 @@ fn graduation_offer_row(
                     });
             bench.report(
                 asked,
-                t!("Could not graduate rule"),
+                t!("Could not add rule"),
                 move |bench, playbook, cx| {
                     bench.apply_playbook(&folder, playbook, cx);
-                    bench.notify(toast::success(t!("Graduated to Playbook")), cx);
+                    bench.notify(toast::success(t!("Added to Home rules")), cx);
                 },
                 cx,
             );
@@ -232,4 +231,38 @@ fn graduation_offer_row(
                 .child(yes_btn),
         )
         .into_any_element()
+}
+
+fn current_attention_policy(bench: &Workbench) -> AttentionPolicy {
+    bench
+        .shown()
+        .and_then(|view| view.attention.as_ref())
+        .map(|snap| snap.policy.clone())
+        .unwrap_or_default()
+}
+
+fn save_attention_policy(
+    bench: &mut Workbench,
+    policy: AttentionPolicy,
+    saved_toast: String,
+    cx: &mut Context<Workbench>,
+) {
+    let asked = bench
+        .target()
+        .request_typed::<call::SetAttentionPolicy>(policy);
+    bench.report(
+        asked,
+        t!("Attention settings were not saved"),
+        move |bench, _, cx| {
+            bench.notify(toast::success(saved_toast.clone()), cx);
+            bench.parts.redraw_stage(cx);
+        },
+        cx,
+    );
+}
+
+fn cycle_u32(current: u32, choices: &[u32]) -> u32 {
+    let at = choices.iter().position(|&choice| choice == current);
+    let next = at.map_or(0, |at| (at + 1) % choices.len());
+    choices.get(next).copied().unwrap_or(current)
 }

@@ -29,7 +29,9 @@ mod store;
 mod tests;
 mod tools;
 
-pub(crate) use tools::{tool_fill, tool_list, tool_request};
+pub(crate) use tools::{
+    tool_fill, tool_fill_local, tool_list, tool_list_dispatch, tool_request, tool_request_local,
+};
 
 #[derive(Default)]
 pub(crate) struct FlowState {
@@ -55,6 +57,12 @@ impl AgentVault {
             personal_wake: tokio::sync::Notify::new(),
             personal_turn: tokio::sync::Mutex::new(()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_test_key(&self, data_dir: Option<&Path>) {
+        let key = crypto::random_key().expect("random vault test key");
+        *self.store.locked() = store::VaultStore::new(data_dir, Some(key));
     }
 
     pub(crate) fn has_open_for(&self, agent_id: &str) -> bool {

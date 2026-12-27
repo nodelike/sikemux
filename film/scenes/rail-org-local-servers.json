@@ -1,0 +1,29 @@
+[
+  {
+    "serverId": "srv_acme",
+    "serverName": "Acme",
+    "serverUrl": "https://acme.invalid",
+    "appOrigin": "https://acme.invalid",
+    "isCloud": false,
+    "primary": false,
+    "authMode": "oidc",
+    "providerKind": "microsoft",
+    "providerLabel": "Microsoft",
+    "status": "connected",
+    "signedIn": true,
+    "userName": "Edon Ramos",
+    "orgs": [
+      {
+        "id": "org_acme",
+        "orgId": "org_acme",
+        "name": "Acme",
+        "role": "user",
+        "active": true,
+        "logo": "org-logo-orange.png",
+        "serverId": "srv_acme",
+        "serverName": "Acme",
+        "serverReach": "connected"
+      }
+    ]
+  }
+]

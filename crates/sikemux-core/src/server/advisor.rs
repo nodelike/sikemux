@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sikemux_agents::launch::providers::{AnthropicAuth, Kind, Provider, Providers};
 use sikemux_board::server::board::grader::{
-    detect_model_lab, parse_judge_json, record_advisor_use_on_board, record_grade_receipt,
+    detect_model_lab, parse_judge_json, record_advisor_use_on_board, record_grade_outcome,
     select_cross_lab_grader_model, snapshot_agent_work, snapshot_card_for_grading,
     DeliverableArtifact, DeterministicCheckKind, DeterministicContext, GradeRequest, JudgeFuture,
     ModelLab, RubricInput, RubricJudge, WorkGrader,
@@ -38,6 +38,7 @@ use sikemux_workspace::server::activity_log::CalibrationDelta;
 use crate::cli::protocol::HarnessRequest;
 use crate::server::parts::Parts;
 use crate::server::pii_scrub::scrub_pii;
+use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 
@@ -1382,6 +1383,13 @@ pub fn grade_completed_card_unlocked(
     } else {
         RiskTier::Standard
     };
+    let host_key = core.remote().host_key().map(|key| key.public().to_string());
+    let deliverables = vec![DeliverableArtifact {
+        label: format!("work-{}-result.md", snap.card_id),
+        media_type: Some("text/markdown".to_owned()),
+        content: Some(effective_result.to_owned()),
+        path: None,
+    }];
     let det_ctx = DeterministicContext {
         work_id: snap.card_id,
         workspace_root: workspace_path.exists().then_some(workspace_path),
@@ -1393,14 +1401,9 @@ pub fn grade_completed_card_unlocked(
             .as_deref()
             .is_some_and(|id| core.space().taint().state(id).read_untrusted),
         human_signoff_recorded: false,
-        deliverables: vec![DeliverableArtifact {
-            label: format!("work-{}-result.md", snap.card_id),
-            media_type: Some("text/markdown".to_owned()),
-            content: Some(effective_result.to_owned()),
-            path: None,
-        }],
+        deliverables,
         repo_checks: Vec::new(),
-        host_key: None,
+        host_key: host_key.clone(),
     };
 
     let acceptance_rubric = if snap.acceptance.trim().is_empty() {
@@ -1436,7 +1439,17 @@ pub fn grade_completed_card_unlocked(
     };
 
     let outcome = WorkGrader::grade_layer1_only(&request, &[]);
-    let _ = record_grade_receipt(core, project, card_id, outcome.receipt, &harness_name);
+    let _ = record_grade_outcome(
+        core,
+        project,
+        card_id,
+        outcome,
+        snap.owner_agent_id.as_deref(),
+        risk_tier,
+        &request.deterministic.deliverables,
+        host_key,
+        &harness_name,
+    );
 }
 
 /// Runs full Layer 1 + Layer 2 independent cross-lab [`WorkGrader`] on a card when a connected
@@ -1470,6 +1483,7 @@ pub async fn grade_work_with_providers(
     } else {
         RiskTier::Standard
     };
+    let host_key = core.remote().host_key().map(|key| key.public().to_string());
     let det_ctx = DeterministicContext {
         work_id: snap.card_id,
         workspace_root: workspace_path.exists().then_some(workspace_path),
@@ -1483,7 +1497,7 @@ pub async fn grade_work_with_providers(
         human_signoff_recorded: false,
         deliverables,
         repo_checks: Vec::new(),
-        host_key: None,
+        host_key: host_key.clone(),
     };
 
     let available_models: Vec<String> = core
@@ -1540,7 +1554,17 @@ pub async fn grade_work_with_providers(
         has_grader_model.then_some(&judge as &dyn RubricJudge),
     )
     .await?;
-    record_grade_receipt(core, project, card_id, outcome.receipt, &harness_name)
+    record_grade_outcome(
+        core,
+        project,
+        card_id,
+        outcome,
+        snap.owner_agent_id.as_deref(),
+        risk_tier,
+        &request.deterministic.deliverables,
+        host_key,
+        &harness_name,
+    )
 }
 
 #[cfg(test)]
@@ -1940,5 +1964,151 @@ mod tests {
         // Escape outside project root is rejected.
         let outside = read_bounded_evidence_paths(dir.path(), &["/etc/passwd".to_owned()]);
         assert!(outside.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn record_grade_outcome_emits_org_verifier_receipts_and_badge_for_non_code_work() {
+        use crate::server::board::grader::{
+            DeterministicCheckKind, DeterministicContext, GradeRequest, JudgeFuture,
+            RawJudgeResponse, RubricInput, RubricJudge, WorkGrader,
+        };
+        use crate::server::board::verifier;
+        use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+        use crate::server::ServerCore;
+        use sikemux_view::proof::{
+            CriterionResult, CriterionSeverity, GradeVerdict, ProofKind, ProofState, RiskTier,
+        };
+        use sikemux_view::work::WorkTrustTier;
+
+        struct PassingLegalJudge;
+        impl RubricJudge for PassingLegalJudge {
+            fn evaluate<'a>(&'a self, _model: &'a str, _input: &'a RubricInput) -> JudgeFuture<'a> {
+                Box::pin(async {
+                    Ok(RawJudgeResponse {
+                        verdict: GradeVerdict::Pass,
+                        confidence: 0.95,
+                        criteria: vec![CriterionResult {
+                            name: "Clause coverage".to_owned(),
+                            passed: true,
+                            severity: CriterionSeverity::Nit,
+                            evidence: "Limitation of Liability and Confidentiality present"
+                                .to_owned(),
+                        }],
+                    })
+                })
+            }
+        }
+
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = crate::server::workspace::add_project(
+            &core,
+            AddProjectParams::at(dir.path().to_owned()),
+        )
+        .await
+        .unwrap();
+        let path = project.path.to_string_lossy().into_owned();
+        let (card_id, _) = crate::server::board::add_card(
+            &core,
+            &path,
+            &crate::server::board::By::Person,
+            crate::server::board::Adding {
+                title: "Vendor MSA Final Review".into(),
+                acceptance: "Include Limitation of Liability and Confidentiality".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+        let deliverables = vec![DeliverableArtifact {
+            label: "vendor-msa.md".to_owned(),
+            path: None,
+            content: Some(
+                "# Master Services Agreement\nLimitation of Liability: 12 months fees.\nConfidentiality: mutual 3-year NDA.\n"
+                    .to_owned(),
+            ),
+            media_type: Some("text/markdown".to_owned()),
+        }];
+        let req = GradeRequest {
+            work_id: card_id,
+            work_title: "Vendor MSA Final Review".to_owned(),
+            work_prompt: "Finalize vendor MSA clauses.".to_owned(),
+            acceptance_rubric: vec!["Include Limitation of Liability and Confidentiality".into()],
+            active_rules: Vec::new(),
+            executor_model: "gemini-2.5-flash".to_owned(),
+            available_models: vec!["claude-opus-4-6".to_owned(), "gemini-4-neon".to_owned()],
+            deterministic: DeterministicContext {
+                work_id: card_id,
+                workspace_root: None,
+                workspace_is_git_repo: false,
+                trust_tier: WorkTrustTier::Internal,
+                risk_tier: RiskTier::Standard,
+                tainted_external_input: false,
+                human_signoff_recorded: false,
+                deliverables: deliverables.clone(),
+                repo_checks: Vec::new(),
+                host_key: Some("host-legal".to_owned()),
+            },
+            built_in_checks: vec![DeterministicCheckKind::RequiredClauses {
+                clauses: vec![
+                    "Limitation of Liability".to_owned(),
+                    "Confidentiality".to_owned(),
+                ],
+                case_sensitive: false,
+            }],
+            prior_receipts: Vec::new(),
+        };
+
+        let judge = PassingLegalJudge;
+        let outcome = WorkGrader::grade(&req, &[], Some(&judge)).await.unwrap();
+        let stored_grade = record_grade_outcome(
+            &core,
+            &path,
+            card_id,
+            outcome,
+            Some("agent-legal"),
+            RiskTier::Standard,
+            &deliverables,
+            Some("host-legal".to_owned()),
+            "gemini",
+        )
+        .unwrap();
+        assert_eq!(stored_grade.verdict, GradeVerdict::Pass);
+
+        let receipts = verifier::by_card(&core, &path, card_id);
+        assert_eq!(receipts.len(), 2);
+        let rubric = receipts
+            .iter()
+            .find(|r| r.kind == ProofKind::RubricGrade)
+            .expect("rubric receipt");
+        assert!(rubric.verify_signature());
+        assert!(rubric.fresh_context);
+        assert!(rubric.passed);
+        assert!(rubric.command.is_empty());
+        assert!(rubric.exit_code.is_none());
+        assert!(rubric.commit.is_none());
+        assert_eq!(rubric.verifier_actor.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(rubric.grade_receipt_id, Some(stored_grade.id));
+        assert_eq!(rubric.artifact_refs, vec!["vendor-msa.md".to_owned()]);
+        assert!(rubric.subject_hash.starts_with("sha256:"));
+
+        let det = receipts
+            .iter()
+            .find(|r| r.kind == ProofKind::DeterministicCheck)
+            .expect("layer1 receipt");
+        assert!(det.verify_signature());
+        assert!(det.fresh_context);
+        assert_eq!(det.verifier_actor.as_deref(), Some("deterministic"));
+        assert_eq!(det.grade_receipt_id, Some(stored_grade.id));
+
+        let badge = verifier::badge_for_agent(&core, &path, "agent-legal", None)
+            .expect("org agent proof badge");
+        assert_eq!(badge.state, ProofState::Verified);
+        assert_eq!(badge.kind, ProofKind::RubricGrade);
+        assert_eq!(badge.label, "rubric grade");
+        assert_eq!(badge.passed, 2);
+        assert_eq!(badge.failed, 0);
+        assert!(badge.commit.is_none());
     }
 }

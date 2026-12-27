@@ -1,0 +1,31 @@
+# The order of a running turn, as in live-work-order, by day.
+stage 1440 900
+window 1440 900
+replies live-work-order.json
+prefer paneImage null
+prefer starAsked true
+prefer keptRunningNoticeShown true
+prefer themeId aura-day
+project storefront shop
+chat Mira
+title "Fix the login button"
+say "On phones the login button is cut off. Fix the layout."
+settle 9
+snap live-below-light
+settle 14
+snap settled-light
+say "Check the signup form for the same problem."
+settle 6
+snap thinking-below-light
+settle 16
+say "Now run every test."
+settle 6
+snap text-first-light
+settle 16
+say "Check the build too."
+settle 6
+snap no-text-yet-light
+settle 16
+say "Should the two forms share one width?"
+settle 8
+snap waiting-below-light

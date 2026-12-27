@@ -10,7 +10,10 @@ use sikemux_core::cli::manifest::{
     compact_family_action_signature, compact_tool_signature, format_tool_line_with_signature,
     gateway_instructions_with_list, is_tool_offered, GATEWAY_CALL, GUIDE, TOOLS,
 };
-use sikemux_core::cli::protocol::{ADVISOR_OFFER, GIT_OFFER, RESOURCES_OFFER};
+use sikemux_core::cli::protocol::{
+    ADVISOR_OFFER, GIT_OFFER, ORG_PROJECT_CHIEF_OFFER, ORG_SPACE_CHIEF_OFFER, RESOURCES_OFFER,
+    SPACE_CHIEF_OFFER,
+};
 
 use super::family::{self, Chosen, Family};
 
@@ -176,6 +179,48 @@ impl Manifest {
                 true
             }
             Some(ADVISOR_OFFER) => false,
+            _ => true,
+        });
+        self
+    }
+
+    /// Offers Space `@Chief`-only tools (folded `project` workspace management) only to Space
+    /// `@Chief` sessions so workers and Project `@Chief` never pay for the schema.
+    pub fn with_space_chief(mut self, space_chief: bool) -> Self {
+        self.tools.retain_mut(|tool| match tool.offered.as_deref() {
+            Some(SPACE_CHIEF_OFFER) if space_chief => {
+                tool.offered = None;
+                true
+            }
+            Some(SPACE_CHIEF_OFFER) => false,
+            _ => true,
+        });
+        self
+    }
+
+    /// Offers Org Space `@Chief`-only tools (folded `org` governance) ONLY to Org Space `@Chief`
+    /// sessions (`0 B` for Personal Space `@Chief`, Project `@Chief`, and regular workers).
+    pub fn with_org_space_chief(mut self, org_space_chief: bool) -> Self {
+        self.tools.retain_mut(|tool| match tool.offered.as_deref() {
+            Some(ORG_SPACE_CHIEF_OFFER) if org_space_chief => {
+                tool.offered = None;
+                true
+            }
+            Some(ORG_SPACE_CHIEF_OFFER) => false,
+            _ => true,
+        });
+        self
+    }
+
+    /// Offers the lazy `gatewayOnly` `org_project_access` slice ONLY to org-linked Project
+    /// `@Chief` sessions (`0 B` upfront in `tools/list`, and `0 B` everywhere else).
+    pub fn with_org_project_chief(mut self, org_project_chief: bool) -> Self {
+        self.tools.retain_mut(|tool| match tool.offered.as_deref() {
+            Some(ORG_PROJECT_CHIEF_OFFER) if org_project_chief => {
+                tool.offered = None;
+                true
+            }
+            Some(ORG_PROJECT_CHIEF_OFFER) => false,
             _ => true,
         });
         self
@@ -1567,7 +1612,7 @@ fn check_object(
         ) {
             (Some(described), _) => check(value, described, &field, true)?,
             (None, Some(Value::Bool(false))) => {
-                return Err(format!("{field}: is not allowed here"))
+                return Err(format!("{field}: is not allowed here"));
             }
             (None, Some(rest)) if rest.is_object() => check(value, rest, &field, true)?,
             _ => {}
@@ -1612,8 +1657,12 @@ fn variant_note(tool_name: &str, prop: &str) -> Option<&'static str> {
         ("agent_spawn", "checkout") => Some("omit with resume"),
         ("process_start", "label" | "cwd" | "needs") => Some("only with command"),
         ("ask", "withdraw") => Some("only with edit"),
-        ("vault_request", "fields") => Some("omit for category defaults; kind: text|email|phone|address|secret|password|totp|cardNumber|expiry|cvc|taxId|accountNumber|document|url"),
-        ("vault_request", "waitMs") => Some("wait inline ms; 0=return now, default 50000, max 55000; card stays open on timeout"),
+        ("vault_request", "fields") => Some(
+            "omit for category defaults; kind: text|email|phone|address|secret|password|totp|cardNumber|expiry|cvc|taxId|accountNumber|document|url",
+        ),
+        ("vault_request", "waitMs") => Some(
+            "wait inline ms; 0=return now, default 50000, max 55000; card stays open on timeout",
+        ),
         _ => None,
     }
 }

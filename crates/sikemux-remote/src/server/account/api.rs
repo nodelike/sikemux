@@ -100,6 +100,82 @@ pub async fn host_request(
     host_request_on(core, &primary, method, path, body).await
 }
 
+/// Dual-actor audit headers parsed by `sikemux-ee` on verified `SikemuxHost` requests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentAuditHeaders {
+    pub agent_id: String,
+    pub agent_name: Option<String>,
+    pub agent_role: Option<String>,
+    pub plan_id: Option<String>,
+}
+
+fn sanitize_audit_token(raw: &str, max_len: usize) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '@' | '/' | '+' | '-')
+        })
+        .take(max_len)
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn sanitize_audit_label(raw: &str, max_len: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in raw.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        prev_space = false;
+        out.push(ch);
+        if out.chars().count() >= max_len {
+            break;
+        }
+    }
+    let trimmed = out.trim().to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+impl AgentAuditHeaders {
+    pub fn to_http_headers(&self) -> Vec<(&'static str, String)> {
+        let mut headers = Vec::with_capacity(4);
+        if let Some(id) = sanitize_audit_token(&self.agent_id, 128) {
+            headers.push(("x-sikemux-agent-id", id));
+        }
+        if let Some(name) = self
+            .agent_name
+            .as_deref()
+            .and_then(|v| sanitize_audit_label(v, 64))
+        {
+            headers.push(("x-sikemux-agent-name", name));
+        }
+        if let Some(role) = self
+            .agent_role
+            .as_deref()
+            .and_then(|v| sanitize_audit_label(v, 64))
+        {
+            headers.push(("x-sikemux-agent-role", role));
+        }
+        if let Some(plan_id) = self
+            .plan_id
+            .as_deref()
+            .and_then(|v| sanitize_audit_token(v, 128))
+        {
+            headers.push(("x-sikemux-plan-id", plan_id));
+        }
+        headers
+    }
+}
+
 /// Calls `server`'s accounts API as this host, signed with `server`'s isolated Ed25519 key.
 pub async fn host_request_on(
     core: &Core,
@@ -107,6 +183,19 @@ pub async fn host_request_on(
     method: Method,
     path: &str,
     body: Option<Value>,
+) -> CoreResult<reqwest::Response> {
+    host_request_on_with_headers(core, server, method, path, body, &[]).await
+}
+
+/// Like [`host_request_on`], attaching extra headers (such as dual-actor agent audit headers)
+/// even when `body` is `None`.
+pub async fn host_request_on_with_headers(
+    core: &Core,
+    server: &ServerContext,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+    extra_headers: &[(&'static str, String)],
 ) -> CoreResult<reqwest::Response> {
     let body = body
         .map(|body| serde_json::to_vec(&body))
@@ -116,7 +205,7 @@ pub async fn host_request_on(
             content_type: "application/json".into(),
             headers: Vec::new(),
         });
-    host_send_on(core, server, method, path, body).await
+    host_send_on_with_headers(core, server, method, path, body, extra_headers).await
 }
 
 /// A body sent as it is, such as a file's bytes, with what the server reads about it.
@@ -145,7 +234,19 @@ pub async fn host_send_on(
     path: &str,
     body: Option<Upload>,
 ) -> CoreResult<reqwest::Response> {
-    let response = host_send_any_on(server, method, path, body).await?;
+    host_send_on_with_headers(core, server, method, path, body, &[]).await
+}
+
+/// Like [`host_send_on`], attaching `extra_headers` regardless of whether `body` is present.
+pub async fn host_send_on_with_headers(
+    core: &Core,
+    server: &ServerContext,
+    method: Method,
+    path: &str,
+    body: Option<Upload>,
+    extra_headers: &[(&'static str, String)],
+) -> CoreResult<reqwest::Response> {
+    let response = host_send_any_on_with_headers(server, method, path, body, extra_headers).await?;
     if !response.status().is_success() {
         let status = response.status();
         let said = response.text().await.unwrap_or_default();
@@ -171,6 +272,11 @@ fn error_message(status: reqwest::StatusCode, body: &str) -> String {
         if !message.is_empty() {
             return message.to_owned();
         }
+    }
+    let flat = serde_json::from_str::<Value>(body).ok();
+    let said = flat.as_ref().and_then(|said| said.get("message")?.as_str());
+    if let Some(message) = said.map(str::trim).filter(|message| !message.is_empty()) {
+        return message.to_owned();
     }
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -241,6 +347,17 @@ pub async fn host_send_any_on(
     path: &str,
     body: Option<Upload>,
 ) -> CoreResult<reqwest::Response> {
+    host_send_any_on_with_headers(server, method, path, body, &[]).await
+}
+
+/// Like [`host_send_any_on`], attaching `extra_headers` regardless of whether `body` is present.
+pub async fn host_send_any_on_with_headers(
+    server: &ServerContext,
+    method: Method,
+    path: &str,
+    body: Option<Upload>,
+    extra_headers: &[(&'static str, String)],
+) -> CoreResult<reqwest::Response> {
     let body_bytes = body
         .as_ref()
         .map(|body| body.bytes.as_slice())
@@ -251,6 +368,9 @@ pub async fn host_send_any_on(
         .http_client()?
         .request(method, format!("{base}{path}"))
         .header("authorization", authorization);
+    for (name, value) in extra_headers {
+        sent = sent.header(*name, value);
+    }
     if let Some(body) = body {
         sent = sent
             .header("content-type", body.content_type)

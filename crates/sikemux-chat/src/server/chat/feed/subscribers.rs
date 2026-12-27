@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sikemux_view::chat::ChatChange;
+use sikemux_view::chat::{ChatChange, ChatView};
 
 use super::super::super::connection::{ClientConn, ClientId};
 use super::super::history::History;
@@ -57,28 +57,74 @@ enum DirectAttachment<'a, T: Serialize + ?Sized> {
     Resumed { changes: &'a T, mark: ChatMark },
 }
 
-fn send_direct_attachment<T: Serialize + ?Sized>(
-    client: &ClientConn,
-    request_id: RequestId,
-    attachment: DirectAttachment<'_, T>,
-) {
-    let Ok(frame) = encode_control(&AttachResponseEnvelope {
-        kind: "response",
-        request_id,
-        response: AttachResponseKind {
-            kind: "chatAttached",
-            attachment,
-        },
-    }) else {
-        return;
+enum AttachSnapshot {
+    Resumed {
+        changes: Vec<ChatChange>,
+        mark: ChatMark,
+    },
+    Live {
+        view: Box<ChatView>,
+        mark: ChatMark,
+    },
+}
+
+enum EncodedAttachment {
+    Frame(Arc<[u8]>),
+    TooLarge,
+    Failed,
+}
+
+fn encode_direct_attachment(request_id: RequestId, snapshot: &AttachSnapshot) -> EncodedAttachment {
+    let encoded = match snapshot {
+        AttachSnapshot::Resumed { changes, mark } => encode_control(&AttachResponseEnvelope {
+            kind: "response",
+            request_id,
+            response: AttachResponseKind {
+                kind: "chatAttached",
+                attachment: DirectAttachment::Resumed {
+                    changes: changes.as_slice(),
+                    mark: mark.clone(),
+                },
+            },
+        }),
+        AttachSnapshot::Live { view, mark } => encode_control(&AttachResponseEnvelope {
+            kind: "response",
+            request_id,
+            response: AttachResponseKind {
+                kind: "chatAttached",
+                attachment: DirectAttachment::Live {
+                    view: view.as_ref(),
+                    mark: mark.clone(),
+                },
+            },
+        }),
+    };
+    let Ok(frame) = encoded else {
+        return EncodedAttachment::Failed;
     };
     if fits(&frame) {
-        client.send(frame.into());
+        EncodedAttachment::Frame(frame.into())
     } else {
-        client.respond(
-            request_id,
-            Err("the answer is larger than a connection to the core carries".into()),
-        );
+        EncodedAttachment::TooLarge
+    }
+}
+
+fn deliver_encoded_attachment(
+    client: &ClientConn,
+    request_id: RequestId,
+    encoded: EncodedAttachment,
+) {
+    match encoded {
+        EncodedAttachment::Frame(frame) => {
+            client.send(frame);
+        }
+        EncodedAttachment::TooLarge => {
+            client.respond(
+                request_id,
+                Err("the answer is larger than a connection to the core carries".into()),
+            );
+        }
+        EncodedAttachment::Failed => {}
     }
 }
 
@@ -86,7 +132,7 @@ fn send_direct_attachment<T: Serialize + ?Sized>(
 /// behind: a slow client is sent only how the chat stands once it catches up.
 pub struct Subscriber {
     pub client: Arc<ClientConn>,
-    behind: Option<u64>,
+    pub(super) behind: Option<u64>,
 }
 
 /// Past this much waiting to go out to a client, it is not sent each change
@@ -183,12 +229,21 @@ impl Feed {
     }
 
     /// Sends every client the chat as it stands, in place of what each holds.
-    pub fn send_view(&self, inner: &mut Inner) {
+    pub fn send_view(&self, inner: &mut Inner) -> u64 {
         if inner.subscribers.is_empty() {
-            return;
+            if let Some(fold) = inner.fold.as_mut() {
+                fold.flush();
+            }
+            let seq = inner.replay.delivered();
+            if let Some(fold) = inner.fold.as_mut() {
+                fold.number(seq + 1);
+            }
+            return seq;
         }
-        self.flush_locked(inner);
-        let seq = inner.replay.seq;
+        self.fold(inner).flush();
+        let seq = inner.replay.delivered();
+        self.fold(inner).number(seq + 1);
+        inner.flushed_at = Some(Instant::now());
         let older = Self::holds_older(inner);
         let view = self.fold(inner).view(older);
         let Some(frame) = self.frame(
@@ -197,12 +252,13 @@ impl Feed {
                 view: Box::new(view),
             }],
         ) else {
-            return;
+            return seq;
         };
         inner.subscribers.retain(|_, subscriber| {
             subscriber.behind = None;
             subscriber.client.send(frame.clone())
         });
+        seq
     }
 
     fn catch_up_later(&self, inner: &mut Inner) {
@@ -241,13 +297,17 @@ impl Feed {
             .collect();
         for (id, since) in ready {
             let changes = {
+                let must_view = inner.earlier_seq.is_some_and(|at| since < at);
                 let older = Self::holds_older(&inner);
                 let fold = self.fold(&mut inner);
-                fold.catch_up(since).unwrap_or_else(|| {
-                    vec![ChatChange::View {
-                        view: Box::new(fold.view(older)),
-                    }]
-                })
+                (!must_view)
+                    .then(|| fold.catch_up(since))
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        vec![ChatChange::View {
+                            view: Box::new(fold.view(older)),
+                        }]
+                    })
             };
             let frame = self.frame(seq, &changes);
             if let Some(subscriber) = inner.subscribers.get_mut(&id) {
@@ -358,44 +418,55 @@ impl Feed {
     ) {
         self.viewed();
         self.clear_warm();
+        let (snapshot, mark_seq) = {
+            let mut inner = self.inner.locked();
+            if inner.closed {
+                drop(inner);
+                client.answer::<ask::AcpAttach>(request_id, Ok(ChatAttachment::Missing));
+                return;
+            }
+            let fold = self.fold(&mut inner);
+            fold.set_turned(standing.turned);
+            fold.set_draft(standing.draft);
+            self.flush_locked(&mut inner);
+            let resumed = since
+                .filter(|since| {
+                    since.feed == self.id
+                        && since.seq <= inner.replay.seq
+                        && !inner.earlier_seq.is_some_and(|at| since.seq < at)
+                })
+                .and_then(|since| self.fold(&mut inner).catch_up(since.seq));
+            let mark = self.mark(&inner);
+            let mark_seq = mark.seq;
+            let snapshot = match resumed {
+                Some(changes) => AttachSnapshot::Resumed { changes, mark },
+                None => {
+                    let older = Self::holds_older(&inner);
+                    let view = Box::new(self.fold(&mut inner).view(older));
+                    AttachSnapshot::Live { view, mark }
+                }
+            };
+            (snapshot, mark_seq)
+        };
+        // Serialize the attach payload off-lock so streaming turns never stall on JSON encoding.
+        let encoded = encode_direct_attachment(request_id, &snapshot);
         let mut inner = self.inner.locked();
         if inner.closed {
+            drop(inner);
             client.answer::<ask::AcpAttach>(request_id, Ok(ChatAttachment::Missing));
             return;
         }
-        let fold = self.fold(&mut inner);
-        fold.set_turned(standing.turned);
-        fold.set_draft(standing.draft);
-        self.flush_locked(&mut inner);
-        let resumed = since
-            .filter(|since| since.feed == self.id && since.seq <= inner.replay.seq)
-            .and_then(|since| self.fold(&mut inner).catch_up(since.seq));
-        let mark = self.mark(&inner);
-        match resumed {
-            Some(changes) => send_direct_attachment(
-                client,
-                request_id,
-                DirectAttachment::Resumed {
-                    changes: changes.as_slice(),
-                    mark,
-                },
-            ),
-            None => {
-                let older = Self::holds_older(&inner);
-                let view = self.fold(&mut inner).view(older);
-                send_direct_attachment(
-                    client,
-                    request_id,
-                    DirectAttachment::Live { view: &view, mark },
-                );
-            }
-        }
+        deliver_encoded_attachment(client, request_id, encoded);
+        let behind = (inner.replay.seq > mark_seq).then_some(mark_seq);
         inner.subscribers.insert(
             client.id,
             Subscriber {
                 client: client.clone(),
-                behind: None,
+                behind,
             },
         );
+        if behind.is_some() {
+            self.catch_up_later(&mut inner);
+        }
     }
 }

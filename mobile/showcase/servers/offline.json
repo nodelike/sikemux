@@ -21,17 +21,83 @@
           "projects": [
             {
               "name": "payments-api",
-              "org": {
-                "org": "org_fernhill",
-                "name": "Fernhill"
+              "orgProject": {
+                "orgId": "org_fernhill",
+                "orgName": "Fernhill",
+                "orgProjectId": "op_payments_api",
+                "slug": "payments-api",
+                "role": "contributor",
+                "canWrite": true,
+                "gitPermission": "write",
+                "orgSyncState": "active"
               }
             },
             {
               "name": "field-reports",
-              "org": {
-                "org": "org_fernhill",
-                "name": "Fernhill"
+              "orgProject": {
+                "orgId": "org_fernhill",
+                "orgName": "Fernhill",
+                "orgProjectId": "op_field_reports",
+                "slug": "field-reports",
+                "role": "contributor",
+                "canWrite": true,
+                "gitPermission": "write",
+                "orgSyncState": "active"
               }
+            },
+            {
+              "name": "soil-atlas",
+              "orgProject": {
+                "orgId": "org_fernhill",
+                "orgName": "Fernhill",
+                "orgProjectId": "op_soil_atlas",
+                "slug": "soil-atlas",
+                "role": "viewer",
+                "canWrite": false,
+                "gitPermission": "read",
+                "orgSyncState": "active"
+              }
+            },
+            {
+              "name": "harvest-2025",
+              "orgProject": {
+                "orgId": "org_fernhill",
+                "orgName": "Fernhill",
+                "orgProjectId": "op_harvest_2025",
+                "slug": "harvest-2025",
+                "role": "contributor",
+                "canWrite": false,
+                "gitPermission": "read",
+                "orgSyncState": "archived"
+              }
+            },
+            {
+              "name": "seed-vault",
+              "orgProject": {
+                "orgId": "org_fernhill",
+                "orgName": "Fernhill",
+                "orgProjectId": "op_seed_vault",
+                "slug": "seed-vault",
+                "role": "contributor",
+                "canWrite": false,
+                "gitPermission": "read",
+                "orgSyncState": "revoked"
+              }
+            },
+            {
+              "name": "scratch"
+            },
+            {
+              "name": "Fernhill",
+              "spaceHome": true
+            }
+          ],
+          "spaces": [
+            {
+              "id": "space-fernhill",
+              "name": "Fernhill",
+              "icon": "",
+              "orgId": "org_fernhill"
             }
           ]
         },
@@ -40,11 +106,42 @@
           "name": "fern-gpu-01",
           "projects": [
             {
-              "name": "crop-models",
-              "org": {
-                "org": "org_fernhill",
-                "name": "Fernhill"
+              "name": "payments-api",
+              "orgProject": {
+                "orgId": "org_fernhill",
+                "orgName": "Fernhill",
+                "orgProjectId": "op_payments_api",
+                "slug": "payments-api",
+                "role": "contributor",
+                "canWrite": true,
+                "gitPermission": "write",
+                "orgSyncState": "active"
               }
+            },
+            {
+              "name": "crop-models",
+              "orgProject": {
+                "orgId": "org_fernhill",
+                "orgName": "Fernhill",
+                "orgProjectId": "op_crop_models",
+                "slug": "crop-models",
+                "role": "contributor",
+                "canWrite": true,
+                "gitPermission": "write",
+                "orgSyncState": "active"
+              }
+            },
+            {
+              "name": "Fernhill",
+              "spaceHome": true
+            }
+          ],
+          "spaces": [
+            {
+              "id": "space-fernhill",
+              "name": "Fernhill",
+              "icon": "",
+              "orgId": "org_fernhill"
             }
           ]
         }

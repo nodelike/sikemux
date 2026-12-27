@@ -318,7 +318,9 @@ impl Workbench {
         let focus = self.desks.update(cx, |desks, cx| {
             let floating = desks.floating.take()?;
             cx.notify();
-            let page = desks.pages.get(&floating.agent).filter(|_| to_page)?;
+            let page = desks
+                .page(self.window_id, &floating.agent)
+                .filter(|_| to_page)?;
             Some(page.focus.clone())
         });
         if let Some(focus) = focus {

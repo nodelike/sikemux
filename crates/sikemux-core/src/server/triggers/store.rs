@@ -6,13 +6,14 @@ use sikemux_view::chat::{ChatTrigger, TriggerWhen};
 use sikemux_view::turn::{TurnWait, TurnWaitKind};
 
 use super::super::kept::Kept;
+use super::super::project_move::{Items, ProjectMove};
 use super::super::wake::Wake;
 use super::super::workspace::{Held, HeldChat};
 use super::super::Core;
 use super::dispatch::next_after;
 use super::{
-    check, dedupe, on_mod, park, rundeck, Due, Firing, FiringGuard, Late, ReplicatedTrigger, Saved,
-    Trigger, Triggers, FILE, LATE_GRACE_MS, MIRRORED_FILE,
+    check, cloud, dedupe, on_mod, park, rundeck, Due, Firing, FiringGuard, Late, ReplicatedTrigger,
+    Saved, Trigger, Triggers, FILE, LATE_GRACE_MS, MIRRORED_FILE,
 };
 
 impl Triggers {
@@ -105,6 +106,84 @@ impl Triggers {
         }
     }
 
+    /// Moves what a merging project's triggers belong to; the folders they look at stay.
+    pub(crate) fn move_project(&self, moving: &ProjectMove, items: &mut Items) {
+        let follow = |saved: &mut Saved, items: &mut Items| {
+            for trigger in &mut saved.triggers {
+                let id = trigger.id;
+                let mut ours = false;
+                if let Some(board) = &mut trigger.board {
+                    if moving.takes(items, board, &format!("{id}/board")) {
+                        board.clone_from(&moving.into.folder);
+                        ours = true;
+                    }
+                }
+                if let Some(project) = &mut trigger.work_project {
+                    if moving.takes(items, project, &format!("{id}/work")) {
+                        project.clone_from(&moving.into.folder);
+                        trigger.work_id = trigger.work_id.map(|work| moving.card(work));
+                        ours = true;
+                    }
+                }
+                if let Some(paused) = &mut trigger.paused {
+                    let project = paused.project.to_string_lossy().into_owned();
+                    if moving.takes(items, &project, &format!("{id}/paused")) {
+                        paused.project = moving.into.folder.clone().into();
+                        ours = true;
+                    }
+                }
+                if ours || items.looking() || moving.back {
+                    if let Some(chief) =
+                        moving.answers_to(items, &trigger.agent_id, &id.to_string())
+                    {
+                        chief.clone_into(&mut trigger.agent_id);
+                    }
+                }
+            }
+        };
+        if items.looking() {
+            follow(&mut self.state.locked(), items);
+        } else {
+            self.change(|saved| follow(saved, items));
+        }
+    }
+
+    /// Removes all local and mirrored triggers bound to a revoked/archived org project.
+    pub(crate) fn purge_org_project(
+        &self,
+        folder: &str,
+        org_id: &str,
+        org_project_id: &str,
+    ) -> usize {
+        let identity = sikemux_view::workspace::org_project_identity(org_id, org_project_id);
+        let project_key = crate::server::shares::org_project_key(org_id, org_project_id);
+        let folder_path = std::path::Path::new(folder);
+        let removed = self.change(|saved| {
+            let before = saved.triggers.len();
+            saved.triggers.retain(|trigger| {
+                let matches_folder = !folder.is_empty()
+                    && (trigger.board.as_deref() == Some(folder)
+                        || trigger.work_project.as_deref() == Some(folder)
+                        || trigger
+                            .paused
+                            .as_ref()
+                            .is_some_and(|paused| paused.project == folder_path));
+                let matches_scope = trigger.scope_id.as_deref().is_some_and(|scope| {
+                    scope == org_project_id || scope == identity || scope == project_key
+                });
+                !(matches_folder || matches_scope)
+            });
+            before.saturating_sub(saved.triggers.len())
+        });
+        if !folder.is_empty() {
+            let mut mirrored = self.mirrored.locked();
+            if mirrored.remove(folder).is_some() {
+                self.mirrored_kept.save(&*mirrored);
+            }
+        }
+        removed
+    }
+
     pub(crate) fn new(data_dir: Option<&std::path::Path>) -> Self {
         let kept = Kept::new(data_dir, FILE);
         let saved: Saved = kept.load();
@@ -128,6 +207,8 @@ impl Triggers {
             parked,
             ci_looking: Mutex::default(),
             ci_recently_fired: Mutex::default(),
+            scope_keys: Mutex::default(),
+            scope_revocation_epochs: Mutex::default(),
         }
     }
 
@@ -450,6 +531,13 @@ impl Triggers {
         out
     }
 
+    pub(super) fn has_mirrored_hook(&self, hook_id: &str) -> bool {
+        self.mirrored.locked().values().any(|list| {
+            list.iter()
+                .any(|trigger| trigger.hook_id.as_deref() == Some(hook_id))
+        })
+    }
+
     /// Pops due triggers and advances repeating schedules to their next fire time.
     pub(super) fn take_due(&self, core: Option<&Arc<Core>>, now: u64) -> Due {
         let mut state = self.state.locked();
@@ -505,14 +593,25 @@ impl Triggers {
             if trigger.check.is_some() {
                 looking.push(trigger.id);
                 moved.push(trigger.clone());
-            } else if !late || (last && trigger.paused.is_none()) {
-                firing.push(Firing {
-                    trigger: trigger.clone(),
-                    late: late.then_some(Late::HostOff(due)),
-                    last,
-                    request: None,
-                    in_flight: None,
-                });
+            } else if !late || (last && (trigger.paused.is_none() || trigger.reopens_chat())) {
+                let is_fresh = match (&trigger.scope_id, &trigger.cloud_id) {
+                    (Some(scope_id), Some(cloud_id)) => {
+                        let key = cloud::schedule_idempotency_key(cloud_id, due);
+                        self.dedupe.check_and_record(scope_id, 0, &key, now)
+                    }
+                    _ => true,
+                };
+                if is_fresh {
+                    firing.push(Firing {
+                        trigger: trigger.clone(),
+                        late: late.then_some(Late::HostOff(due)),
+                        last,
+                        request: None,
+                        in_flight: None,
+                    });
+                } else {
+                    moved.push(trigger.clone());
+                }
             } else {
                 moved.push(trigger.clone());
             }

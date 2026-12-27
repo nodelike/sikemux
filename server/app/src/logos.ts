@@ -3,8 +3,6 @@ import { useSyncExternalStore } from "react";
 
 import { bytesApi, signedInToken } from "./api.ts";
 import type { GetToken } from "./auth/context.tsx";
-import { orgSvg } from "./avatarSvg.ts";
-import type { Picture } from "./dots.ts";
 
 type Logo =
   | { state: "loading" }
@@ -13,7 +11,6 @@ type Logo =
 
 type HasLogo = Pick<Org, "id" | "logo">;
 
-const BLANK = { svg: '<svg xmlns="http://www.w3.org/2000/svg"/>' };
 const SIDE = 512;
 const DARK = 70;
 
@@ -60,16 +57,6 @@ export function useLogo(org: HasLogo | undefined): Logo | undefined {
   return useSyncExternalStore(watch, () =>
     org?.logo ? logos.get(org.logo) : undefined,
   );
-}
-
-/** What the dots draw for an org: its logo, or its marble when it has none. */
-export function useOrgMark(org: HasLogo | undefined): Picture {
-  const logo = useLogo(org);
-  if (!org || logo?.state === "loading") return BLANK;
-  const fallback = orgSvg(org.id, "mark");
-  return logo?.state === "ready"
-    ? { image: logo.url, fallback }
-    : { svg: fallback };
 }
 
 /** Sends an org its new logo, and answers the org with it. */

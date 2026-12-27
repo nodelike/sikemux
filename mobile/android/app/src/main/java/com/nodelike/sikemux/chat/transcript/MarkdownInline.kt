@@ -1,14 +1,9 @@
 package com.nodelike.sikemux.chat.transcript
 
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.Placeholder
@@ -33,6 +28,7 @@ import com.nodelike.sikemux.design.JetBrainsMonoFamily
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.appendInline
+import com.nodelike.sikemux.design.inlineLinkMark
 import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.Haptics
 
@@ -87,16 +83,11 @@ internal class InlineMarkdownBuilder(
     private fun registerIcon(
         vector: ImageVector,
         tint: Color,
-    ): String =
-        registerInline(pillSizer.iconPlaceholder()) {
-            val iconSize = with(LocalDensity.current) { (fontSizeSp * 0.83f).sp.toDp() }
-            Box(
-                contentAlignment = Alignment.BottomStart,
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                BrandMark(vector = vector, size = iconSize, tint = tint)
-            }
-        }
+    ): String {
+        val id = "inl_${inlineSeq++}"
+        inlines[id] = inlineLinkMark(pillSizer, vector, tint, fontSizeSp)
+        return id
+    }
 
     private fun AnnotatedString.Builder.appendPlain(
         text: String,
@@ -181,14 +172,21 @@ internal class InlineMarkdownBuilder(
     private fun AnnotatedString.Builder.appendWebLink(
         url: String,
         content: () -> Unit,
+    ) = appendMarkedLink(
+        url = url,
+        mark = HostFileRules.serviceMarkIcon(url)?.let(PhoneIcons::named),
+        onOpen = { callbacks.onOpenUrl(url) },
+        content = content,
+    )
+
+    private fun AnnotatedString.Builder.appendMarkedLink(
+        url: String,
+        mark: ImageVector?,
+        onOpen: () -> Unit,
+        content: () -> Unit,
     ) {
         val linkInk = palette.accent.mixedWith(palette.ink, 0.5f)
-        HostFileRules.serviceMarkIcon(url)?.let { iconName ->
-            PhoneIcons.named(iconName)?.let { vector ->
-                val id = registerIcon(vector = vector, tint = linkInk)
-                appendInline(id, "")
-            }
-        }
+        mark?.let { appendInline(registerIcon(vector = it, tint = linkInk), "") }
         pushLink(
             LinkAnnotation.Clickable(
                 tag = url,
@@ -196,7 +194,7 @@ internal class InlineMarkdownBuilder(
                     TextLinkStyles(
                         SpanStyle(color = linkInk, textDecoration = TextDecoration.Underline, letterSpacing = 0.sp),
                     ),
-            ) { callbacks.onOpenUrl(url) },
+            ) { onOpen() },
         )
         content()
         pop()
@@ -333,8 +331,16 @@ internal class InlineMarkdownBuilder(
         }
         val web = HostFileRules.openableUrl(el.href)
         val imgPath = if (el.file == true && allowPaths) HostFileRules.imagePath(el.href) else null
+        val artifact = ArtifactLink.page(el.href)
+        val openArtifact = callbacks.onOpenArtifact
         when {
             web != null -> appendWebLink(web) { appendNodes(el.c, false) }
+            artifact != null && openArtifact != null -> {
+                val title = el.title ?: FindText.words(MdElement.P(el.c), false)
+                appendMarkedLink(el.href, PhoneIcons.Presentation, { openArtifact(artifact, title) }) {
+                    appendNodes(el.c, false)
+                }
+            }
             imgPath != null -> {
                 val iconId = registerIcon(vector = PhoneIcons.File, tint = palette.inkDim)
                 appendInline(iconId, "")

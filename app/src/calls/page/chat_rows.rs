@@ -33,6 +33,7 @@ pub(crate) fn chat_fold(
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .line_height(relative(ui::LABEL_LINE))
                 .text_color(t.text_secondary)
                 .child(t!(
                     "Newest: {question}",
@@ -43,7 +44,7 @@ pub(crate) fn chat_fold(
                 .text_size(theme::ui_text(11.5))
                 .font_features(theme::tabular())
                 .text_color(t.text_tertiary)
-                .child(ui::time::age(newest.raised_at))
+                .child(prose::age(newest))
                 .into_any_element(),
         ]
     });
@@ -131,7 +132,7 @@ pub(crate) fn chat_row(
             .gap(SPACE_1)
             .whitespace_nowrap()
             .text_size(theme::ui_text(12.))
-            .child(t!("Open in Asks"))
+            .child(t!("Open ask"))
             .child(ui::icon(Icon::Chevron, 10.))
     };
     let room_for_label = open_in_label().invisible();
@@ -154,7 +155,7 @@ pub(crate) fn chat_row(
         .font_features(theme::tabular())
         .text_color(t.text_tertiary)
         .group_hover(CHAT_ROW, |style| style.opacity(0.))
-        .child(ui::time::age(call.raised_at));
+        .child(prose::age(call));
     let bell = (frame == RowFrame::Own).then(|| ui::icon(Icon::Bell, 12.).text_color(t.warn));
     let headline = prose::plain_headline(call);
     let (tab_profile, tab_action) =
@@ -191,7 +192,14 @@ pub(crate) fn chat_row(
         })
         .children(bell)
         .child(list::asker_pill(call, through.target, through.bench, cx))
-        .child(div().flex_1().min_w_0().truncate().child(headline))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .line_height(relative(ui::LABEL_LINE))
+                .child(headline),
+        )
         .children(super::work_tag(call, true, t))
         .children(tab_profile)
         .map(|row| match tab_action {

@@ -1,7 +1,6 @@
 import { useAppAuth } from "../auth/context.tsx";
 import { useEffect } from "react";
 
-import { Field } from "../Field.tsx";
 import { SignIn } from "../SignIn.tsx";
 import "../app.css";
 
@@ -21,8 +20,6 @@ export default function ShareSignIn({
   }, [isSignedIn]);
 
   return (
-    <Field>
-      <SignIn ready={isLoaded} intro={{ title: "Sign in to Sikemux", lede }} />
-    </Field>
+    <SignIn ready={isLoaded} intro={{ title: "Sign in to Sikemux", lede }} />
   );
 }

@@ -1,0 +1,76 @@
+[
+  {
+    "when": "store console",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__task",
+        "call": "task.add",
+        "input": {
+          "title": "Store console redesign",
+          "group": "Web",
+          "claim": true
+        },
+        "ms": 300
+      },
+      {
+        "tool": "mcp__sikemux-tools__ask",
+        "call": "agent.ask",
+        "input": {
+          "title": "Store console mockup",
+          "question": "`@Yuno` updated the mockup with all 4 changes: a 56px icon strip, live `dots.js` particles, personal connectors, and shared [sheds](https://example.com/sheds) across every project.\n\n**Pick:** Option A with ambient particles.\n**Against:** Particles stay lightly active behind the cards during long sessions. Hero only is calmer if you want no motion on dense tables.",
+          "kind": "taste",
+          "choices": [
+            {
+              "label": "Option A + ambient particles"
+            },
+            {
+              "label": "Option A + hero particles"
+            },
+            {
+              "label": "Option B + ambient particles"
+            },
+            {
+              "label": "Request more changes"
+            }
+          ],
+          "pick": "Option A + ambient particles"
+        },
+        "ms": 400
+      }
+    ]
+  },
+  {
+    "when": "annual plan",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__task",
+        "call": "task.add",
+        "input": {
+          "title": "Annual plan price to $96",
+          "group": "Billing",
+          "claim": true
+        },
+        "ms": 300
+      },
+      {
+        "tool": "mcp__sikemux-tools__ask",
+        "call": "agent.ask",
+        "input": {
+          "title": "Annual plan price to $96",
+          "question": "Finance signed off on **$96 a year**. Should current plans move to it at `renewal`, or keep their price?",
+          "kind": "taste",
+          "choices": [
+            {
+              "label": "Move at renewal"
+            },
+            {
+              "label": "Keep their price"
+            }
+          ],
+          "pick": "Keep their price"
+        },
+        "ms": 400
+      }
+    ]
+  }
+]

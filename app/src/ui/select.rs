@@ -6,11 +6,11 @@ use std::rc::Rc;
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, radians, Anchor, AnyElement, App, InteractiveElement, IntoElement, ParentElement,
-    Pixels, SharedString, Styled, Transformation, Window,
+    div, px, radians, relative, Anchor, AnyElement, App, InteractiveElement, IntoElement,
+    ParentElement, Pixels, SharedString, Styled, Transformation, Window,
 };
 
-use super::{icon, menu_button, MenuRow};
+use super::{icon, menu_button, MenuRow, LABEL_LINE};
 use crate::icons::Icon;
 use crate::theme::{radius_2, Tokens, SPACE_1H, SPACE_2, TEXT_SM, TEXT_XS};
 
@@ -82,7 +82,12 @@ pub fn select_field(
             field.hover(move |style| style.border_color(t.border_strong))
         })
         .children(lead)
-        .child(div().truncate().child(shown))
+        .child(
+            div()
+                .truncate()
+                .line_height(relative(LABEL_LINE))
+                .child(shown),
+        )
         .child(
             icon(Icon::Chevron, 9.)
                 .with_transformation(Transformation::rotate(radians(FRAC_PI_2)))

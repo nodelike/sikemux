@@ -16,7 +16,11 @@ use super::sign_in::{signed_in, SignIn};
 use crate::launch::account_environment;
 
 /// How long a refused plan keeps its account off new chats, so a bill paid since is tried again.
-const HOLD_MS: u64 = 24 * 60 * 60 * 1000;
+pub const HOLD_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Shorter hold for Google account verification checks, since the person may verify in browser
+/// and resume within minutes; any successful turn or re-sign-in lifts it immediately.
+pub const VERIFICATION_HOLD_MS: u64 = 2 * 60 * 60 * 1000;
 
 /// Who the account was signed in as when its plan was refused, and when.
 #[derive(Clone, Serialize, Deserialize)]
@@ -26,6 +30,8 @@ struct Refusal {
     at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hold_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -86,10 +92,20 @@ pub fn mark(provider: &str, config_path: Option<&str>) {
 }
 
 pub fn mark_with_reason(provider: &str, config_path: Option<&str>, reason: impl Into<String>) {
+    mark_for(provider, config_path, reason, HOLD_MS);
+}
+
+pub fn mark_for(
+    provider: &str,
+    config_path: Option<&str>,
+    reason: impl Into<String>,
+    hold_ms: u64,
+) {
     let refusal = Refusal {
         signed_in: sign_in_of(provider, config_path),
         at_ms: epoch_ms(),
         reason: Some(reason.into()),
+        hold_ms: (hold_ms != HOLD_MS).then_some(hold_ms),
     };
     let mut held = held().locked();
     held.by_account.insert(key(provider, config_path), refusal);
@@ -125,7 +141,7 @@ pub fn reason(provider: &str, config_path: Option<&str>) -> Option<String> {
     let refusal = held().locked().by_account.get(&key).cloned()?;
     let now = sign_in_of(provider, config_path);
     let signed_in_anew = now.is_some() && refusal.signed_in.is_some() && now != refusal.signed_in;
-    let lapsed = epoch_ms().saturating_sub(refusal.at_ms) >= HOLD_MS;
+    let lapsed = epoch_ms().saturating_sub(refusal.at_ms) >= refusal.hold_ms.unwrap_or(HOLD_MS);
     if !signed_in_anew && !lapsed {
         return Some(
             refusal

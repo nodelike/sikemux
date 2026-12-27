@@ -97,22 +97,10 @@ pub(crate) fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
         .into_any_element()
 }
 
-fn shorten_home(path: &Path) -> String {
-    let full = path.display().to_string();
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            if let Some(rest) = full.strip_prefix(&home) {
-                return format!("~{rest}");
-            }
-        }
-    }
-    full
-}
-
 fn folder_footer(folder: &Path, cx: &mut Context<Workbench>) -> AnyElement {
     let t = Tokens::get(cx);
     let full = folder.display().to_string();
-    let shown = shorten_home(folder);
+    let shown = ui::path::tilde(&full, ui::path::this_home().as_deref());
     let copy_path = full.clone();
     let reveal_path = folder.to_path_buf();
     let this = cx.weak_entity();

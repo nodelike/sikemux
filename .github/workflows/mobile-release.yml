@@ -581,7 +581,7 @@ jobs:
           archive="$RUNNER_TEMP/Sikemux.xcarchive"
           settings=(CURRENT_PROJECT_VERSION="$BUILD" SIKEMUX_COMMIT="$COMMIT" SIKEMUX_SENTRY_DSN="$SENTRY_DSN")
           xcodebuild -project Sikemux.xcodeproj -scheme Sikemux -configuration Release -destination generic/platform=iOS \
-            -archivePath "$archive" "${settings[@]}" CODE_SIGNING_ALLOWED=NO archive
+            -derivedDataPath build/derived -archivePath "$archive" "${settings[@]}" CODE_SIGNING_ALLOWED=NO archive
           entitlements="$RUNNER_TEMP/entitlements"
           xcodebuild -project Sikemux.xcodeproj -alltargets -configuration Release -sdk iphoneos \
             "${settings[@]}" -showBuildSettings -json >"$RUNNER_TEMP/settings.json"

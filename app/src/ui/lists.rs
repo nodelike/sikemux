@@ -57,8 +57,10 @@ pub struct Row {
     /// What shows in place of the title, such as a field while it is edited.
     title_view: Option<AnyElement>,
     quiet: bool,
+    disabled: bool,
     bold: bool,
     chosen: bool,
+    held: bool,
     /// The chosen surface is a copy gliding onto the row, which draws none of its own yet.
     glided: bool,
     compact: bool,
@@ -87,8 +89,10 @@ impl Row {
             title: title.into(),
             title_view: None,
             quiet: false,
+            disabled: false,
             bold: false,
             chosen: false,
+            held: false,
             glided: false,
             compact: false,
             centered: false,
@@ -110,6 +114,12 @@ impl Row {
     pub fn mark(mut self, slot: f32, mark: impl IntoElement) -> Self {
         self.slot = slot;
         self.mark = Some(mark.into_any_element());
+        self
+    }
+
+    /// Dims the row and leaves it unlit under the pointer.
+    pub fn disabled(mut self) -> Self {
+        self.disabled = true;
         self
     }
 
@@ -144,6 +154,12 @@ impl Row {
 
     pub fn chosen(mut self, chosen: bool) -> Self {
         self.chosen = chosen;
+        self
+    }
+
+    /// Lit as if the pointer were on it, while what it opened is showing.
+    pub fn held(mut self, held: bool) -> Self {
+        self.held = held;
         self
     }
 
@@ -224,7 +240,11 @@ impl RenderOnce for Row {
         let hovered = ElementId::NamedChild(Arc::new(self.id.clone()), "hover".into());
         let lit = motion::follow(
             hovered,
-            if over && !self.chosen { 1. } else { 0. },
+            if (over || self.held) && !self.chosen && !self.disabled {
+                1.
+            } else {
+                0.
+            },
             motion::ROW_TINT,
             window,
             cx,
@@ -278,6 +298,7 @@ impl RenderOnce for Row {
             .rounded(radius_2())
             .text_color(ink)
             .bg(tint)
+            .when(self.disabled, |row| row.opacity(0.5))
             .on_hover(keep_over)
             .when_some(self.tip, |row, tip| row.tooltip(super::tooltip(tip)))
             .when_some(on_click, |row, handler| {
@@ -863,5 +884,5 @@ pub fn with_menu(
         .into_any_element()
 }
 
-/// The hover group of such a row, whose ⋯ shows on hover.
-const MENU_ROW: &str = "menu-row";
+/// The hover group of a row with buttons or a ⋯ that show on hover.
+pub const MENU_ROW: &str = "menu-row";

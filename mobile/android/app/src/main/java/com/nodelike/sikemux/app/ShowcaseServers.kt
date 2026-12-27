@@ -19,12 +19,13 @@ import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.DiscoveredServer
 import com.nodelike.sikemux.core.OidcAuthConfig
 import com.nodelike.sikemux.core.OidcProviderKind
+import com.nodelike.sikemux.core.OrgProjectLink
 import com.nodelike.sikemux.core.PairedDevice
 import com.nodelike.sikemux.core.ServerDiscoveryException
 import com.nodelike.sikemux.core.ServerId
 import com.nodelike.sikemux.core.ServerInviteUri
-import com.nodelike.sikemux.core.SharedOrg
 import com.nodelike.sikemux.core.ShowcaseWorld
+import com.nodelike.sikemux.core.SpaceInfo
 import com.nodelike.sikemux.core.WireJson
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -71,12 +72,14 @@ internal data class ShowcaseServerFile(
         val core: String,
         val name: String,
         val projects: List<Project>,
+        val spaces: List<SpaceInfo> = emptyList(),
     )
 
     @Serializable
     data class Project(
         val name: String,
-        val org: SharedOrg? = null,
+        val orgProject: OrgProjectLink? = null,
+        val spaceHome: Boolean = false,
     )
 
     @Serializable
@@ -150,13 +153,17 @@ internal data class ShowcaseServerFile(
     ): String {
         val main = WireJson.parseToJsonElement(world.viewFor(world.paired.first().core)).jsonObject
         val workspace = main.getValue("workspace").jsonObject
-        val projects = host.projects.map(::projectOf)
+        val shown =
+            mapOf(
+                "projects" to JsonArray(host.projects.map(::projectOf)),
+                "spaces" to WireJson.encodeToJsonElement(host.spaces),
+            )
         val none = JsonArray(emptyList())
         val quiet = listOf("calls", "sessions", "chats", "attentions", "recent").filter(main::containsKey)
         return JsonObject(
             main + quiet.associateWith { none } +
                 mapOf(
-                    "workspace" to JsonObject(workspace + ("projects" to JsonArray(projects))),
+                    "workspace" to JsonObject(workspace + shown),
                     "inbox" to WireJson.parseToJsonElement(EMPTY_INBOX),
                 ),
         ).toString()
@@ -168,7 +175,8 @@ internal data class ShowcaseServerFile(
             put("name", project.name)
             put("path", "/home/dev/${project.name}")
             put("agents", 0)
-            project.org?.let { put("shared", WireJson.encodeToJsonElement(it)) }
+            put("spaceHome", project.spaceHome)
+            project.orgProject?.let { put("orgProject", WireJson.encodeToJsonElement(it)) }
         }
 
     companion object {

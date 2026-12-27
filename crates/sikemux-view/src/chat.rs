@@ -118,6 +118,21 @@ pub enum ChatActivity {
     Connecting,
 }
 
+/// The trailing work of a turn still running, after any text the turn already showed:
+/// clients draw its live header at `from`, never hoisting it above earlier text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatLiveWork {
+    pub from: String,
+    pub last: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub began: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peek: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub calls: u64,
+}
+
 fn one_u32() -> u32 {
     1
 }
@@ -280,6 +295,8 @@ pub struct ChatHead {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<ChatActivity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_work: Option<ChatLiveWork>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<crate::turn::TurnState>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chief: bool,
@@ -384,6 +401,9 @@ pub struct SessionEnded {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<FailureKind>,
+    /// The ways the agent offered to be signed in, when it would not start until it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sign_in_methods: Vec<SignInMethod>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

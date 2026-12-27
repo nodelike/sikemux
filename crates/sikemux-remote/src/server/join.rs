@@ -93,6 +93,18 @@ pub async fn serve(core: Arc<Core>, connection: Connection) {
         }
         Ok(paired) => paired,
     };
+    if core.remote().tailnet_only() {
+        if let Err(reason) =
+            (core.remote_above().tailscale_check_peer)(core.clone(), connection.clone()).await
+        {
+            eprintln!(
+                "sikemux core: refused a tailnet-only join from {}: {reason}",
+                phone.get(..8).unwrap_or(&phone)
+            );
+            finish(&mut writer, &connection, &JoinReply::Refused { reason }).await;
+            return;
+        }
+    }
     if hello.ticket.hands_only == Some(true) {
         if let Err(error) = core.remote().keep_hands_only(&phone) {
             let reply = JoinReply::Refused {

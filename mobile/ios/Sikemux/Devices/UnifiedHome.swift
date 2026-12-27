@@ -21,7 +21,7 @@ private struct UnifiedItem {
     let host: HostData
     let lead: String?
     let project: String?
-    let projectName: String?
+    let place: ProjectPlace?
     let snoozed: Bool
     let away: Bool
     let chiefLed: Bool
@@ -303,10 +303,15 @@ struct UnifiedHome: View {
 
         if !hasTeams && away.isEmpty && data.recent.isEmpty {
             if noHostViews && allOffline {
+                let phoneOffline = Hub.shared.phoneOffline
                 Prompt(
                     icon: Icons.laptop,
-                    title: String(localized: "Can't reach your hosts"),
-                    detail: String(localized: "They may be asleep, offline, or have remote access turned off."),
+                    title: phoneOffline
+                        ? String(localized: "This phone is offline")
+                        : String(localized: "Can't reach your hosts"),
+                    detail: phoneOffline
+                        ? String(localized: "Connect to Wi-Fi or cellular to reach your hosts.")
+                        : String(localized: "They may be asleep, offline, or have remote access turned off."),
                     fill: false
                 ) {
                     ActionButton("Try again") {
@@ -345,7 +350,7 @@ struct UnifiedHome: View {
         let lead = placed.leadApart.flatMap { names[$0] }
         let fold = folds && placed.below > 0 ? placed.below : nil
         let shutNeedsYou = fold != nil && !Folded.shared.isTeamOpen(item.id) && needingAbove.contains(item.id)
-        let projectTag: String? = showProject && placed.depth == 0 ? item.projectName : nil
+        let projectTag: ProjectPlace? = showProject && placed.depth == 0 ? item.place : nil
         let onHold: (() -> Void)? = item.host.full ? { snoozing = (item.host.core, item.id) } : nil
         let rowKey = "\(item.host.core):\(item.id)"
         let closeTarget: CloseAgentTarget? =
@@ -471,7 +476,7 @@ struct UnifiedHome: View {
         var names: [String: String] = [:]
         var openProjectsByHost: [String: Set<String>] = [:]
         var recent: [HostRecentItem] = []
-        var projectNames: [String: String] = [:]
+        var places: [String: ProjectPlace] = [:]
 
         for host in hosts {
             guard let view = host.view else { continue }
@@ -488,46 +493,39 @@ struct UnifiedHome: View {
             }
             openProjectsByHost[host.core] = openProjects
 
-            let projectById = Dictionary(
-                view.workspace.projects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-            for (projectId, projectName) in projectById {
-                projectNames["\(host.core):\(projectId)"] = projectName
+            let placeById = view.places
+            for (projectId, place) in placeById {
+                places["\(host.core):\(projectId)"] = place
             }
             for chat in view.recent where chat.agentId == nil {
-                recent.append(HostRecentItem(host: host, chat: chat, projectName: projectById[chat.project]))
+                recent.append(HostRecentItem(host: host, chat: chat, projectName: placeById[chat.project]?.name))
             }
         }
 
         var foldedGroups: [FoldedGroup] = []
-        var byIdentity: [String: Int] = [:]
+        var byFoldKey: [String: Int] = [:]
         var copyToGroupKey: [String: String] = [:]
 
         for (hostIndex, host) in hosts.enumerated() {
             guard let view = host.view else { continue }
             let openProjects = openProjectsByHost[host.core] ?? []
-            for (projectIndex, project) in view.workspace.projects.enumerated() {
-                let shown =
-                    project.chief != nil || project.chiefHome != nil || (project.agents ?? 0) > 0
-                    || openProjects.contains(project.id)
-                guard shown else { continue }
+            for (projectIndex, project) in view.workspace.shownProjects.enumerated() {
+                guard project.hasAgents || openProjects.contains(project.id) else { continue }
 
                 let copy = Copy(host: host, hostIndex: hostIndex, project: project, projectIndex: projectIndex)
                 let projectRank = rank(project)
-                if let identity = project.identity, !identity.isEmpty, let existingIndex = byIdentity[identity] {
+                if let foldKey = project.foldKey, let existingIndex = byFoldKey[foldKey] {
                     foldedGroups[existingIndex].copies.append(copy)
                     if projectRank < foldedGroups[existingIndex].rank {
                         foldedGroups[existingIndex].rank = projectRank
                     }
                     copyToGroupKey["\(host.core):\(project.id)"] = foldedGroups[existingIndex].key
                 } else {
-                    let key =
-                        project.identity.flatMap { $0.isEmpty ? nil : "id:\($0)" } ?? "\(host.core):\(project.id)"
+                    let key = project.foldKey ?? "\(host.core):\(project.id)"
                     let group = FoldedGroup(
                         key: key, copies: [copy], rank: projectRank,
                         firstHostIndex: hostIndex, firstProjectIndex: projectIndex)
-                    if let identity = project.identity, !identity.isEmpty {
-                        byIdentity[identity] = foldedGroups.count
-                    }
+                    if let foldKey = project.foldKey { byFoldKey[foldKey] = foldedGroups.count }
                     foldedGroups.append(group)
                     copyToGroupKey["\(host.core):\(project.id)"] = key
                 }
@@ -554,7 +552,8 @@ struct UnifiedHome: View {
         }
 
         for group in foldedGroups {
-            projectNames[group.key] = pickPrimary(group).project.name
+            let primary = pickPrimary(group)
+            places[group.key] = places["\(primary.host.core):\(primary.project.id)"]
         }
 
         var remoteLeadByAgent: [String: (lead: String?, projectKey: String?)] = [:]
@@ -581,13 +580,13 @@ struct UnifiedHome: View {
                 let groupKey =
                     shown.project.flatMap { copyToGroupKey["\(host.core):\($0)"] }
                     ?? remoteLeadByAgent[shown.agentId]?.projectKey
-                let resolvedName =
-                    groupKey.flatMap { projectNames[$0] }
-                    ?? shown.project.flatMap { projectNames["\(host.core):\($0)"] }
-                    ?? shown.projectName
+                let place =
+                    groupKey.flatMap { places[$0] }
+                    ?? shown.project.flatMap { places["\(host.core):\($0)"] }
+                    ?? shown.projectName.map { ProjectPlace(name: $0, mark: .folder) }
                 allItems.append(
                     UnifiedItem(
-                        id: shown.agentId, host: host, lead: lead, project: groupKey, projectName: resolvedName,
+                        id: shown.agentId, host: host, lead: lead, project: groupKey, place: place,
                         snoozed: shown.snoozedUntil != nil,
                         away: shown.snoozedUntil != nil || shown.settledAt != nil,
                         chiefLed: isChiefLed, startedAt: shown.startedAt, agent: shown))
@@ -602,13 +601,13 @@ struct UnifiedHome: View {
                 let isChiefLed = rawLead.map { chiefs.contains($0) } == true
                 let lead = rawLead.flatMap { chiefs.contains($0) ? nil : $0 }
                 let groupKey = worker.project.flatMap { copyToGroupKey["\(host.core):\($0)"] }
-                let resolvedName =
-                    groupKey.flatMap { projectNames[$0] }
-                    ?? worker.project.flatMap { projectNames["\(host.core):\($0)"] }
-                    ?? worker.projectName
+                let place =
+                    groupKey.flatMap { places[$0] }
+                    ?? worker.project.flatMap { places["\(host.core):\($0)"] }
+                    ?? worker.projectName.map { ProjectPlace(name: $0, mark: .folder) }
                 allItems.append(
                     UnifiedItem(
-                        id: worker.agentId, host: host, lead: lead, project: groupKey, projectName: resolvedName,
+                        id: worker.agentId, host: host, lead: lead, project: groupKey, place: place,
                         snoozed: worker.snoozedUntil != nil,
                         away: worker.snoozedUntil != nil || worker.settledAt != nil,
                         chiefLed: isChiefLed, startedAt: worker.startedAt, worker: worker))
@@ -692,7 +691,7 @@ struct UnifiedHome: View {
 
         var distinctProjects = Set(foldedGroups.map(\.key))
         for item in main {
-            if let key = item.project ?? item.projectName, !key.isEmpty {
+            if let key = item.project ?? item.place?.name, !key.isEmpty {
                 distinctProjects.insert(key)
             }
         }

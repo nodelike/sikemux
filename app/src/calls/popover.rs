@@ -3,12 +3,12 @@
 use gpui_kit::base::{Button as BaseButton, Popover};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, Context, Entity, InteractiveElement, IntoElement,
+    div, px, relative, Anchor, AnyElement, App, Context, Entity, InteractiveElement, IntoElement,
     ParentElement, SharedString, Styled, Subscription, WeakEntity, Window,
 };
 use sikemux_view::calls::PersonCall;
 
-use super::card::{asker_mark, card, notice, Through, SPACE_3_PX};
+use super::card::{asker_mark, card, notice, Through};
 use super::{list, page, prose, CallsOf, Cards, CARD_WIDTH};
 use crate::chat::Press;
 use crate::core::Target;
@@ -149,8 +149,8 @@ pub(super) fn answered_in_chat<'a>(
 /// window reaches, with their count, which opens them; dimmed with no badge when only snoozed
 /// calls exist, and none while nothing is open.
 pub(crate) fn chip(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
-    let count = bench.count_everywhere();
-    let snoozed = bench.snoozed_count_everywhere();
+    let count = bench.count_everywhere(cx);
+    let snoozed = bench.snoozed_count_everywhere(cx);
     if count == 0 && snoozed == 0 {
         return None;
     }
@@ -224,13 +224,13 @@ pub(super) fn popover(
     let asks = bench.read(cx).asks.clone();
     let (calls, snoozed) = {
         let read = bench.read(cx);
-        let active: Vec<_> = (read.calls_everywhere().into_iter())
+        let active: Vec<_> = (read.calls_everywhere(cx).into_iter())
             .map(|(place, call)| {
                 let named = read.call_place(&place, call);
                 (Target::new(&asks, place), named, call.clone())
             })
             .collect();
-        let deferred: Vec<_> = (read.snoozed_everywhere().into_iter())
+        let deferred: Vec<_> = (read.snoozed_everywhere(cx).into_iter())
             .map(|(place, call)| {
                 let named = read.call_place(&place, call);
                 (Target::new(&asks, place), named, call.clone())
@@ -310,14 +310,7 @@ pub(super) fn popover(
             .rounded(radius_4())
             .shadow(t.shadow_float())
             .child(head)
-            .child(
-                div()
-                    .px(px(10.))
-                    .py(SPACE_3_PX)
-                    .text_size(theme::ui_text(12.5))
-                    .text_color(t.text_tertiary)
-                    .child(t!("Nothing waits on you")),
-            )
+            .child(super::list::nothing_asked())
             .children(snoozed_block)
             .into_any_element();
     };
@@ -478,23 +471,9 @@ pub(super) fn teammate_chip(
 }
 
 /// Subtle badge naming when a snoozed ask resurfaces.
-pub(super) fn snoozed_pill(call: &PersonCall, t: &Tokens) -> Option<gpui_kit::Div> {
+pub(super) fn snoozed_pill(call: &PersonCall) -> Option<ui::Tag> {
     let until = call.snoozed_until.filter(|_| call.snoozed())?;
-    Some(
-        div()
-            .h(px(19.))
-            .px(px(7.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(4.))
-            .rounded(radius_2())
-            .bg(t.surface_hover)
-            .text_size(theme::ui_text(11.5))
-            .text_color(t.text_tertiary)
-            .child(ui::icon(Icon::Clock, 10.5).text_color(t.text_tertiary))
-            .child(t!("Until {time}", time = ui::time::clock(until))),
-    )
+    Some(ui::Tag::new(t!("Until {time}", time = ui::time::clock(until))).icon(Icon::Clock))
 }
 
 /// Collapsed-by-default `Snoozed (N)` disclosure section shared between the Asks page and popover.
@@ -632,6 +611,7 @@ pub(super) fn snoozed_row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .line_height(relative(ui::LABEL_LINE))
                 .child(prose::plain_headline(call)),
         )
         .children(elsewhere.map(|named| named.tag(11., cx).flex_none().max_w(px(120.))))
@@ -703,6 +683,7 @@ pub(super) fn folded(
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .line_height(relative(ui::LABEL_LINE))
                 .child(prose::plain_headline(call)),
         )
         .children(page::work_tag(call, false, t))
@@ -716,30 +697,31 @@ pub(super) fn folded(
                 .text_size(theme::ui_text(11.5))
                 .font_features(theme::tabular())
                 .text_color(t.text_tertiary)
-                .child(ui::time::age(call.raised_at)),
+                .child(prose::age(call)),
         )
         .into_any_element()
 }
 
-/// Where a call waits: its project's name, and its host's when that is not this one.
+/// Where a call waits: its project or the workspace whose chief asks, and its host when that is not this one.
 #[derive(Clone, PartialEq)]
 pub(super) struct CallPlace {
-    pub(super) project: String,
+    pub(super) project: SharedString,
+    pub(super) mark: crate::rail::PlaceMark,
     pub(super) host: Option<String>,
     pub(super) host_kind: sikemux_view::device::HostKind,
 }
 
 impl CallPlace {
     /// The place in `size` text, each name after the mark its rail row carries.
-    fn tag(&self, size: f32, cx: &App) -> gpui_kit::Div {
-        let named = |glyph: gpui_kit::Svg, name: &str| {
+    pub(super) fn tag(&self, size: f32, cx: &App) -> gpui_kit::Div {
+        let named = |glyph: AnyElement, name: SharedString| {
             div()
                 .min_w_0()
                 .flex()
                 .items_center()
                 .gap(px(4.))
                 .child(glyph)
-                .child(div().min_w_0().truncate().child(name.to_owned()))
+                .child(div().min_w_0().truncate().child(name))
         };
         div()
             .min_w_0()
@@ -748,11 +730,11 @@ impl CallPlace {
             .gap(px(8.))
             .text_size(theme::ui_text(size))
             .text_color(Tokens::get(cx).text_tertiary)
-            .child(named(crate::rail::project_glyph(size, cx), &self.project))
-            .children((self.host.as_deref()).map(|host| {
+            .child(named(self.mark.draw(size + 1., cx), self.project.clone()))
+            .children(self.host.clone().map(|host| {
                 named(
-                    crate::hosts::host_glyph(size, self.host_kind, true, cx),
-                    host,
+                    crate::hosts::host_glyph(size, self.host_kind, true, cx).into_any_element(),
+                    host.into(),
                 )
             }))
     }

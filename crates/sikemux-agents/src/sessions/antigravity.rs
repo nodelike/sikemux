@@ -259,6 +259,43 @@ pub struct TurnError {
     pub ran_tools: bool,
 }
 
+/// Post-turn log inspection for an Antigravity conversation after step `after`.
+#[derive(Debug, PartialEq)]
+pub struct TurnLog {
+    pub error: Option<TurnError>,
+    pub compacted: bool,
+    pub last_step: i64,
+}
+
+/// Inspects conversation `session`'s steps after `after` in a single read, capturing both
+/// any trailing error step and whether `agy` ran an unrequested mid-turn `CHECKPOINT` step.
+pub fn turn_log(session: &str, after: i64) -> Option<TurnLog> {
+    Some(turn_log_in(&steps_db(session)?, after))
+}
+
+fn turn_log_in(conn: &Connection, after: i64) -> TurnLog {
+    let last_step = conn
+        .query_row("SELECT max(idx) FROM steps", [], |row| {
+            row.get::<_, Option<i64>>(0)
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(-1);
+    let compacted = conn
+        .query_row(
+            "SELECT 1 FROM steps WHERE idx > ?1 AND step_type = ?2 LIMIT 1",
+            [after, CHECKPOINT_STEP],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    let error = turn_error_in(conn, after);
+    TurnLog {
+        error,
+        compacted,
+        last_step,
+    }
+}
+
 /// The error that ended conversation `session`'s turn, when its last step after step `after`
 /// is one. Antigravity answers such a turn as ended normally, its error said only as text.
 pub fn turn_error(session: &str, after: i64) -> Option<TurnError> {
@@ -403,6 +440,83 @@ pub fn valid_verify_url(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+fn valid_account_email(email: &str) -> Option<&str> {
+    let trimmed = email.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 254
+        || !trimmed.contains('@')
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Targets Google's verification link at the specific Antigravity account email so
+/// multi-account browsers do not fall back to bare `&authuser` (`authuser=0`) and bounce to
+/// `sessionexpired`. Wraps non-`AccountChooser` URLs through `accounts.google.com/AccountChooser`
+/// (matching Google's own `loadCodeAssist` account links).
+pub fn enrich_verify_url(raw: &str, email: Option<&str>) -> Option<String> {
+    let valid = valid_verify_url(raw)?;
+    let Some(email) = email.and_then(valid_account_email) else {
+        return Some(valid);
+    };
+    let mut inner = url::Url::parse(&valid).ok()?;
+    if inner.path().eq_ignore_ascii_case("/AccountChooser") {
+        let pairs: Vec<(String, String)> = inner
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let has_email = pairs
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("email") && !v.trim().is_empty());
+        if !has_email {
+            inner.query_pairs_mut().clear();
+            for (k, v) in pairs {
+                if !k.eq_ignore_ascii_case("email") {
+                    inner.query_pairs_mut().append_pair(&k, &v);
+                }
+            }
+            inner.query_pairs_mut().append_pair("Email", email);
+        }
+        return valid_verify_url(inner.as_str()).or(Some(valid));
+    }
+    let pairs: Vec<(String, String)> = inner
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let mut replaced_authuser = false;
+    inner.query_pairs_mut().clear();
+    for (k, v) in pairs {
+        if k.eq_ignore_ascii_case("authuser") {
+            if !replaced_authuser {
+                let value = if v.trim().is_empty() {
+                    email
+                } else {
+                    v.as_str()
+                };
+                inner.query_pairs_mut().append_pair(&k, value);
+                replaced_authuser = true;
+            }
+        } else {
+            inner.query_pairs_mut().append_pair(&k, &v);
+        }
+    }
+    if !replaced_authuser {
+        inner.query_pairs_mut().append_pair("authuser", email);
+    }
+    let mut chooser = url::Url::parse("https://accounts.google.com/AccountChooser").ok()?;
+    chooser
+        .query_pairs_mut()
+        .append_pair("Email", email)
+        .append_pair("continue", inner.as_str());
+    valid_verify_url(chooser.as_str())
+        .or_else(|| valid_verify_url(inner.as_str()))
+        .or(Some(valid))
+}
+
 /// `validation_url` of the `google.rpc.ErrorInfo` Google sends with reason `VALIDATION_REQUIRED`,
 /// kept in the error's `details` (field 10) as JSON.
 fn verify_url(payload: &[u8]) -> Option<String> {
@@ -485,7 +599,24 @@ fn token_from_json(doc: &serde_json::Value) -> Option<String> {
         .or_else(|| valid_oauth_token(doc.get("access_token")))
 }
 
-fn oauth_access_token_in(base: &Path) -> Option<String> {
+fn email_from_json(doc: &serde_json::Value) -> Option<String> {
+    [
+        doc.get("id_token_email"),
+        doc.pointer("/token/id_token_email"),
+        doc.get("email"),
+        doc.pointer("/user/email"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(serde_json::Value::as_str)
+    .find_map(valid_account_email)
+    .map(str::to_owned)
+}
+
+fn oauth_field_in(
+    base: &Path,
+    extract: fn(&serde_json::Value) -> Option<String>,
+) -> Option<String> {
     let candidates = [
         base.join("antigravity-cli/antigravity-oauth-token"),
         base.join("antigravity-acp/antigravity-oauth-token"),
@@ -494,13 +625,23 @@ fn oauth_access_token_in(base: &Path) -> Option<String> {
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
             if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                if let Some(token) = token_from_json(&doc) {
-                    return Some(token);
+                if let Some(value) = extract(&doc) {
+                    return Some(value);
                 }
             }
         }
     }
     None
+}
+
+#[cfg(test)]
+fn oauth_access_token_in(base: &Path) -> Option<String> {
+    oauth_field_in(base, token_from_json)
+}
+
+#[cfg(test)]
+fn oauth_account_email_in(base: &Path) -> Option<String> {
+    oauth_field_in(base, email_from_json)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -538,21 +679,24 @@ fn decode_go_keyring_secret(raw: &str) -> Option<String> {
     None
 }
 
-async fn oauth_access_token(config_path: Option<&str>) -> Option<String> {
+async fn oauth_field(
+    config_path: Option<&str>,
+    extract: fn(&serde_json::Value) -> Option<String>,
+) -> Option<String> {
     if let Some(folder) = config_path.map(str::trim).filter(|path| !path.is_empty()) {
         let dir = sikemux_process::paths::account_dir(folder);
-        return tokio::task::spawn_blocking(move || oauth_access_token_in(&dir))
+        return tokio::task::spawn_blocking(move || oauth_field_in(&dir, extract))
             .await
             .ok()
             .flatten();
     }
     let default_base = home()?.join(".gemini");
-    if let Some(token) = tokio::task::spawn_blocking(move || oauth_access_token_in(&default_base))
+    if let Some(value) = tokio::task::spawn_blocking(move || oauth_field_in(&default_base, extract))
         .await
         .ok()
         .flatten()
     {
-        return Some(token);
+        return Some(value);
     }
     #[cfg(target_os = "macos")]
     {
@@ -566,8 +710,8 @@ async fn oauth_access_token(config_path: Option<&str>) -> Option<String> {
                     if let Ok(raw) = String::from_utf8(output.stdout) {
                         if let Some(decoded) = decode_go_keyring_secret(&raw) {
                             if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&decoded) {
-                                if let Some(token) = token_from_json(&doc) {
-                                    return Some(token);
+                                if let Some(value) = extract(&doc) {
+                                    return Some(value);
                                 }
                             }
                         }
@@ -577,6 +721,16 @@ async fn oauth_access_token(config_path: Option<&str>) -> Option<String> {
         }
     }
     None
+}
+
+async fn oauth_access_token(config_path: Option<&str>) -> Option<String> {
+    oauth_field(config_path, token_from_json).await
+}
+
+/// Reads the signed-in Google account email from the Antigravity profile's OAuth token store,
+/// used to target `Verify account` URLs at the right Google session.
+pub async fn oauth_account_email(config_path: Option<&str>) -> Option<String> {
+    oauth_field(config_path, email_from_json).await
 }
 
 fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {

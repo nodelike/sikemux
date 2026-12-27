@@ -5,6 +5,7 @@ mod actions;
 mod chat_rows;
 mod header;
 mod opened;
+mod org_request;
 mod queue;
 mod snooze;
 mod story;
@@ -12,7 +13,7 @@ mod work;
 
 pub(super) use chat_rows::{chat_fold, chat_row, RowFrame};
 pub(crate) use snooze::next_deck_until;
-pub(super) use work::{work_files, work_stands, work_tag};
+pub(super) use work::{turns_down, work_files, work_stands, work_tag, ACCEPT};
 
 use std::rc::Rc;
 
@@ -42,20 +43,20 @@ pub(crate) fn project_of(bench: &Workbench, agent: &str) -> Option<String> {
 }
 
 pub(crate) fn waiting_on_desk(bench: &Workbench, agent: &str, cx: &App) -> usize {
-    bench.open_calls(&bench.place(), agent).len()
+    bench.open_calls(&bench.place(), agent, cx).len()
         + crate::chat::sign_in_card::pending_count_for(bench, agent, cx)
         + crate::chat::vault_cards::pending_count_for(bench, agent)
         + crate::chat::bug_cards::pending_count_for(bench, agent)
 }
 
-pub(crate) fn on_desk(bench: &Workbench, agent: &str) -> Vec<PersonCall> {
-    (bench.open_calls(&bench.place(), agent).into_iter())
+pub(crate) fn on_desk(bench: &Workbench, agent: &str, cx: &App) -> Vec<PersonCall> {
+    (bench.open_calls(&bench.place(), agent, cx).into_iter())
         .cloned()
         .collect()
 }
 
-pub(crate) fn snoozed_on_desk(bench: &Workbench, agent: &str) -> Vec<PersonCall> {
-    (bench.snoozed_calls(&bench.place(), agent).into_iter())
+pub(crate) fn snoozed_on_desk(bench: &Workbench, agent: &str, cx: &App) -> Vec<PersonCall> {
+    (bench.snoozed_calls(&bench.place(), agent, cx).into_iter())
         .cloned()
         .collect()
 }
@@ -159,11 +160,7 @@ impl Page {
 
     fn neighbour(&self, id: &str, forward: bool, cx: &App) -> Option<String> {
         let bench = self.bench.upgrade()?;
-        let cards = self.cards.read(cx);
-        let calls: Vec<PersonCall> = on_desk(bench.read(cx), &self.agent)
-            .into_iter()
-            .filter(|call| !cards.is_pending(&call.id))
-            .collect();
+        let calls = on_desk(bench.read(cx), &self.agent, cx);
         let pos = calls.iter().position(|call| call.id == id)?;
         let to = match forward {
             true => pos + 1,
@@ -240,20 +237,20 @@ impl Page {
             }
         }
         match key {
-            "enter" if open.work.is_some() => {
+            "enter" if open.settles_on_a_pick() => {
                 let id = open.id.clone();
-                let _ = self
-                    .bench
-                    .update(cx, |bench, cx| bench.take_work_call(&id, None, window, cx));
+                let _ = self.bench.update(cx, |bench, cx| {
+                    bench.take_request_call(&id, None, window, cx)
+                });
                 cx.stop_propagation();
             }
-            "space" if open.work.is_some() => {}
+            "space" if open.settles_on_a_pick() => {}
             "enter" => {
                 if composer_busy {
-                    let id = open.id.clone();
+                    let owner = reply::owner(&open.id);
                     let _ = self
                         .bench
-                        .update(cx, |bench, cx| bench.reply(&id, window, cx));
+                        .update(cx, |bench, cx| bench.send(&owner, false, window, cx));
                 } else if open.tab.is_some() && self.cards.read(cx).chosen(open).is_empty() {
                     let id = open.id.clone();
                     let _ = self
@@ -305,11 +302,11 @@ impl Render for Page {
         let Some(bench) = self.bench.upgrade() else {
             return div().into_any_element();
         };
-        let (all_calls, snoozed, forwarded, target, vault_cards) = {
+        let (calls, snoozed, forwarded, target, vault_cards) = {
             let read = bench.read(cx);
             (
-                on_desk(read, &self.agent),
-                snoozed_on_desk(read, &self.agent),
+                on_desk(read, &self.agent, cx),
+                snoozed_on_desk(read, &self.agent, cx),
                 forwarded_on_desk(read, &self.agent),
                 read.target(),
                 (crate::chat::sign_in_card::cards_for(read, &self.agent, bench.downgrade(), cx)
@@ -328,13 +325,6 @@ impl Render for Page {
                 ))
                 .collect::<Vec<_>>(),
             )
-        };
-        let calls: Vec<PersonCall> = {
-            let cards = self.cards.read(cx);
-            all_calls
-                .into_iter()
-                .filter(|call| !cards.is_pending(&call.id))
-                .collect()
         };
         let through = Through {
             target: &target,
@@ -481,7 +471,23 @@ impl Render for Page {
         let prose = Prose::new(&rendered, styles, self.select.clone(), self.focus.clone());
         let card = match work::card(&open, self.tight.get(), through, &prose, window, cx) {
             Some(card) => card,
-            None => story_card(&open, self.why_open, &this, through, &prose, window, cx),
+            None => {
+                let beside = bench.read(cx).chat_beside_desk(&self.agent);
+                let chat = story::Chat {
+                    of: &self.agent,
+                    beside,
+                };
+                story_card(
+                    &open,
+                    self.why_open,
+                    chat,
+                    &this,
+                    through,
+                    &prose,
+                    window,
+                    cx,
+                )
+            }
         };
         let answering = Answering::new(&open, &this, through, &self.tight, window, cx);
         let key_page = this.clone();
@@ -558,7 +564,7 @@ impl Workbench {
     pub(crate) fn asked_about(&self, page: &str, agent: &str, cx: &App) -> Option<PersonCall> {
         let asks = |call: &PersonCall| call.pages().any(|linked| linked.id == page);
         let opened = self.calls.read(cx).opened.as_deref();
-        let mut listed = on_desk(self, agent);
+        let mut listed = on_desk(self, agent, cx);
         listed.retain(asks);
         match listed
             .iter()
@@ -571,25 +577,14 @@ impl Workbench {
 
     pub(crate) fn open_in_asks(&mut self, id: &str, agent: &str, cx: &mut Context<Self>) {
         let elsewhere = (self.call_at(id))
-            .filter(|(_, call)| self.is_child_agent(agent) || !listed_in(call, agent))
-            .map(|(_, call)| call.desk().to_owned());
-        self.calls.update(cx, |cards, cx| cards.open(id, cx));
-        match elsewhere {
-            Some(desk) => {
-                let target = self.root_desk_of(&desk).unwrap_or(desk);
-                if !self.is_child_agent(&target) {
-                    self.open_agent(&target, cx);
-                    self.show_calls(&target, cx);
-                    let page = crate::desk::call_page(self, &target, cx);
-                    page.update(cx, |page, cx| page.open_detail(id, cx));
-                }
-            }
-            None => {
-                self.show_calls(agent, cx);
-                let page = crate::desk::call_page(self, agent, cx);
-                page.update(cx, |page, cx| page.open_detail(id, cx));
-            }
+            .is_some_and(|(_, call)| self.is_child_agent(agent) || !listed_in(call, agent));
+        if elsewhere {
+            return self.open_ask(id, cx);
         }
+        self.calls.update(cx, |cards, cx| cards.open(id, cx));
+        self.show_calls(agent, cx);
+        let page = crate::desk::call_page(self, agent, cx);
+        page.update(cx, |page, cx| page.open_detail(id, cx));
     }
 }
 
@@ -736,17 +731,15 @@ pub(crate) fn takes_files(
 ) -> AnyElement {
     let area = crate::chat::takes_drops(area.occlude(), owner, bench.clone());
     area.when(cx.has_active_drag(), |area| {
-        let hint = bench
-            .upgrade()
-            .map(|bench| crate::chat::drop_hint(words, owner, bench.read(cx), cx));
-        area.children(hint.map(gpui_kit::deferred))
+        area.child(gpui_kit::deferred(crate::chat::drop_hint(words, cx)))
     })
     .into_any_element()
 }
 
-fn reply_hint(call: &PersonCall, chosen: &[String]) -> SharedString {
-    if let (true, Some(person)) = (call.is_work_request(), &call.from_person) {
-        let who = person.name.split_whitespace().next().unwrap_or_default();
+pub(crate) fn reply_hint(call: &PersonCall, chosen: &[String]) -> SharedString {
+    let request = call.is_work_request() || call.is_org_project_request();
+    if let (true, Some(person)) = (request, &call.from_person) {
+        let who = work::first_name(&person.name);
         return t!("Add a note for {who} (optional)…", who = who).into();
     }
     let worded = call.options.is_empty();
@@ -759,21 +752,9 @@ fn reply_hint(call: &PersonCall, chosen: &[String]) -> SharedString {
 }
 
 pub(super) fn kbd_chip(key: &str, on_accent: bool, t: &Tokens) -> gpui_kit::Div {
-    let (bg, border, fg) = if on_accent {
-        (
-            gpui_kit::transparent_black(),
-            Hsla {
-                a: 0.35,
-                ..t.on_accent
-            },
-            t.on_accent,
-        )
-    } else {
-        (
-            gpui_kit::transparent_black(),
-            t.border_strong,
-            t.text_tertiary,
-        )
+    let (border, fg) = match on_accent {
+        true => (t.on_accent.opacity(0.35), t.on_accent),
+        false => (t.border_strong, t.text_tertiary),
     };
     div()
         .h(px(17.))
@@ -784,7 +765,6 @@ pub(super) fn kbd_chip(key: &str, on_accent: bool, t: &Tokens) -> gpui_kit::Div 
         .items_center()
         .justify_center()
         .rounded(px(4.))
-        .bg(bg)
         .border(theme::border())
         .border_color(border)
         .text_size(theme::ui_text(10.5))

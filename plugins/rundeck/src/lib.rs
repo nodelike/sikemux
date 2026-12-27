@@ -17,7 +17,9 @@ mod watch;
 
 use serde::Deserialize;
 use serde_json::Value;
-use sikemux_plugin_api::{answer, params, reply, Plugin, PluginContext, PluginError, PluginFuture};
+use sikemux_plugin_api::{
+    boxed_answer, params, reply, Plugin, PluginContext, PluginError, PluginFuture,
+};
 
 use crate::client::Session;
 use crate::config::Saved;
@@ -62,6 +64,56 @@ async fn signed_in(ctx: &PluginContext) -> RundeckResult<(Session, Saved)> {
     Ok((Session::of(&saved)?, saved))
 }
 
+async fn dispatch_signed_in(
+    session: &Session,
+    saved: &Saved,
+    method: &str,
+    input: Value,
+) -> sikemux_plugin_api::PluginResult<Value> {
+    let branch_options = &saved.settings.branch_options;
+    let work: PluginFuture<'_, Value> = match method {
+        "projects" => boxed_answer(projects::projects(session)),
+        "abort" => {
+            let ExecutionParams { execution_id } = params(input)?;
+            boxed_answer(executions::abort(session, execution_id))
+        }
+        "agentJobs" => {
+            let FindJobsParams { project, filter } = params(input)?;
+            boxed_answer(agent::find_jobs(session, project, filter))
+        }
+        "agentRun" => boxed_answer(agent::run(session, params(input)?)),
+        "agentExport" => boxed_answer(definition::export(session, params(input)?)),
+        "agentImport" => boxed_answer(definition::import(session, params(input)?)),
+        "agentCreate" => boxed_answer(definition::create(session, params(input)?)),
+        "agentEdit" => boxed_answer(definition::edit(session, params(input)?)),
+        "agentDelete" => boxed_answer(definition::delete(session, params(input)?)),
+        "agentExecutions" => boxed_answer(agent::history(session, params(input)?, branch_options)),
+        "agentExecution" => {
+            let OutcomeParams { execution_id, wait } = params(input)?;
+            boxed_answer(agent::execution(session, execution_id, wait))
+        }
+        "agentLogs" => {
+            let ExcerptParams {
+                execution_id,
+                tail,
+                grep,
+            } = params(input)?;
+            Box::pin(async move {
+                sikemux_plugin_api::answer(logs::excerpt(
+                    session,
+                    execution_id,
+                    tail.unwrap_or(100),
+                    grep.as_deref(),
+                ))
+                .await
+            })
+        }
+        "agentPlan" => boxed_answer(agent::plan(session, params(input)?, branch_options)),
+        _ => return Err(PluginError::unknown_method(method)),
+    };
+    work.await
+}
+
 impl Plugin for Rundeck {
     fn vault(&self) -> Option<&'static dyn sikemux_plugin_api::vault::Book> {
         Some(&config::BOOK)
@@ -75,60 +127,19 @@ impl Plugin for Rundeck {
     ) -> PluginFuture<'a, Value> {
         Box::pin(async move {
             let data_dir = ctx.data_dir();
-            match method {
-                "status" => return reply(auth::status(data_dir).await),
-                "login" => return answer(auth::login(data_dir, params(input)?)).await,
-                "signInWithToken" => {
-                    return answer(auth::login_with_token(data_dir, params(input)?)).await
-                }
-                "signOut" => return answer(auth::logout(data_dir)).await,
-                "lists" => return answer(auth::lists(data_dir)).await,
-                "setLists" => return answer(auth::set_lists(data_dir, params(input)?)).await,
-                _ => {}
-            }
-            let (session, saved) = signed_in(ctx).await?;
-            let session = &session;
-            let branch_options = &saved.settings.branch_options;
-            match method {
-                "projects" => answer(projects::projects(session)).await,
-                "abort" => {
-                    let ExecutionParams { execution_id } = params(input)?;
-                    answer(executions::abort(session, execution_id)).await
-                }
-                "agentJobs" => {
-                    let FindJobsParams { project, filter } = params(input)?;
-                    answer(agent::find_jobs(session, project, filter)).await
-                }
-                "agentRun" => answer(agent::run(session, params(input)?)).await,
-                "agentExport" => answer(definition::export(session, params(input)?)).await,
-                "agentImport" => answer(definition::import(session, params(input)?)).await,
-                "agentCreate" => answer(definition::create(session, params(input)?)).await,
-                "agentEdit" => answer(definition::edit(session, params(input)?)).await,
-                "agentDelete" => answer(definition::delete(session, params(input)?)).await,
-                "agentExecutions" => {
-                    answer(agent::history(session, params(input)?, branch_options)).await
-                }
-                "agentExecution" => {
-                    let OutcomeParams { execution_id, wait } = params(input)?;
-                    answer(agent::execution(session, execution_id, wait)).await
-                }
-                "agentLogs" => {
-                    let ExcerptParams {
-                        execution_id,
-                        tail,
-                        grep,
-                    } = params(input)?;
-                    answer(logs::excerpt(
-                        session,
-                        execution_id,
-                        tail.unwrap_or(100),
-                        grep.as_deref(),
-                    ))
-                    .await
-                }
-                "agentPlan" => answer(agent::plan(session, params(input)?, branch_options)).await,
-                _ => Err(PluginError::unknown_method(method)),
-            }
+            let work: PluginFuture<'_, Value> = match method {
+                "status" => Box::pin(async move { reply(auth::status(data_dir).await) }),
+                "login" => boxed_answer(auth::login(data_dir, params(input)?)),
+                "signInWithToken" => boxed_answer(auth::login_with_token(data_dir, params(input)?)),
+                "signOut" => boxed_answer(auth::logout(data_dir)),
+                "lists" => boxed_answer(auth::lists(data_dir)),
+                "setLists" => boxed_answer(auth::set_lists(data_dir, params(input)?)),
+                _ => Box::pin(async move {
+                    let (session, saved) = signed_in(ctx).await?;
+                    dispatch_signed_in(&session, &saved, method, input).await
+                }),
+            };
+            work.await
         })
     }
 

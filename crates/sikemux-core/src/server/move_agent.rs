@@ -87,7 +87,7 @@ pub(crate) async fn move_agent(core: &Arc<Core>, params: MoveParams) -> CoreResu
         .await
         .map_err(CoreError::from)?;
     } else if chat {
-        core.chats().stop(&agent.id);
+        core.chats().stop_and_wait(&agent.id).await;
     }
     let moved = core.workspaces().edit_agent(&agent.id, |moved| {
         moved.project = to.id.clone();

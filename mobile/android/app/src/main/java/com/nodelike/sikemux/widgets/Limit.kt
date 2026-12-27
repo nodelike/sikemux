@@ -3,6 +3,7 @@ package com.nodelike.sikemux.widgets
 import com.nodelike.sikemux.core.AccountUsage
 import com.nodelike.sikemux.core.UsageResetAt
 import com.nodelike.sikemux.core.formatAgeShort
+import com.nodelike.sikemux.core.maskedEmail
 import kotlinx.serialization.Serializable
 import java.time.Instant
 import java.time.format.DateTimeParseException
@@ -39,10 +40,11 @@ data class Limit(
             return newest.values
                 .sortedWith(compareBy<AccountUsage> { it.provider }.thenBy { it.label })
                 .flatMap { account ->
+                    val name = account.label.split(' ').joinToString(" ") { if ("@" in it) maskedEmail(it) else it }
                     account.usage?.windows.orEmpty().map { window ->
                         val place = window.scope?.let { "${window.label} · $it" } ?: window.label
                         Limit(
-                            label = "${account.label} · $place",
+                            label = "$name · $place",
                             used = window.usedPercent,
                             resets =
                                 resetsAtMs(

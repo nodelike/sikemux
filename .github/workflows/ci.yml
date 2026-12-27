@@ -209,7 +209,7 @@ jobs:
           gpui=false
           backdrop=false
 
-          if matches core '^(crates/|plugins/|helpers/desktop/|app/(crates/textmate-highlight/|Cargo\.toml$|assets/icons/(check|close)\.svg$)|server/protocol/(vectors|fixtures|fixtures-core)/|shared/(signin/|chat/defaultPalette\.json$)|tools/|brand/(mark|wordmark|windows)/|packaging/(linux/build-packages\.txt$|windows/resources\.rs$)|\.github/triage/PLAYBOOK\.md$|Cargo\.(toml|lock)$|\.cargo/|\.config/(hakari|nextest)\.toml$|clippy\.toml$|rust-toolchain\.toml$|scripts/(check-rust\.sh|check-phone-deps\.mjs)$)'; then
+          if matches core '^(crates/|plugins/|patches/|helpers/(desktop|browserd)/|app/(crates/textmate-highlight/|Cargo\.toml$|assets/icons/(check|close)\.svg$)|server/protocol/(vectors|fixtures|fixtures-core)/|shared/(signin/|chat/defaultPalette\.json$)|tools/|brand/(mark|wordmark|windows)/|packaging/(linux/build-packages\.txt$|windows/resources\.rs$)|\.github/triage/PLAYBOOK\.md$|Cargo\.(toml|lock)$|\.cargo/|\.config/(hakari|nextest)\.toml$|clippy\.toml$|rust-toolchain\.toml$|scripts/(check-rust\.sh|check-phone-deps\.mjs)$)'; then
             core=true
           fi
 
@@ -221,7 +221,7 @@ jobs:
           # Any other or newly added crate under crates/ defaults to triggering GPUI.
           non_gpui_crates='^crates/sikemux-(agents|board|chat|core|drivers|git|host|kernel|markdown-wasm|mobile|remote|repo|serve|tui|workspace)/'
           if [ "$backdrop" = true ] ||
-            matches gpui '^(app/|crates/sikemux-core/src/assets/(faces|keybindings)\.json$|server/protocol/(vectors|fixtures)/|shared/(fonts|backdrop)/|helpers/notch/Fonts/|tools/|brand/(mark|wordmark|windows)/|brand/icon/icon-dark-square-1024\.png$|packaging/(linux/build-packages\.txt$|windows/resources\.rs$)|Cargo\.(toml|lock)$|\.cargo/|\.config/(hakari|nextest)\.toml$|clippy\.toml$|rust-toolchain\.toml$|scripts/(check-rust\.sh|backdrop-stills\.mjs)$)' ||
+            matches gpui '^(app/|patches/|crates/sikemux-core/src/assets/(faces|keybindings)\.json$|server/protocol/(vectors|fixtures)/|shared/(fonts|backdrop)/|helpers/notch/Fonts/|tools/|brand/(mark|wordmark|windows)/|brand/icon/icon-dark-square-1024\.png$|packaging/(linux/build-packages\.txt$|windows/resources\.rs$)|Cargo\.(toml|lock)$|\.cargo/|\.config/(hakari|nextest)\.toml$|clippy\.toml$|rust-toolchain\.toml$|scripts/(check-rust\.sh|backdrop-stills\.mjs)$)' ||
             printf '%s\n' "$changed" | grep -E '^crates/' | grep -qvE "$non_gpui_crates"; then
             gpui=true
           fi
@@ -229,8 +229,8 @@ jobs:
           rust=false
           if [ "$core" = true ] || [ "$gpui" = true ] || [ "$backdrop" = true ]; then
             rust=true
-            # Main pushes and manual/reusable runs always run full Rust coverage when any Rust area triggers.
-            if [ "$EVENT" != pull_request ]; then
+            # Manual/reusable runs always run full Rust coverage when any Rust area triggers.
+            if [ "$EVENT" != pull_request ] && [ "$EVENT" != push ]; then
               core=true
               gpui=true
               backdrop=true
@@ -252,7 +252,7 @@ jobs:
           }
           area simulator '^(helpers/sim/|crates/sikemux-simulator/|crates/helper_build\.rs$|scripts/build-sim-(helper|fixture)\.mjs$|scripts/lib/build\.mjs$|rust-toolchain\.toml$)'
           area helpers '^(helpers/(notch|voice|desktop)/|scripts/build-(notch|voice|desktop)-helper\.mjs$|scripts/generate-(notch-icons|notch-sources|wire-types)\.mjs$|crates/sikemux-(wire|view)/src/|shared/(ui|buddies|assets/agent-logos)/|brand/mark/|app/assets/icons/|crates/sikemux-core/src/assets/agent-catalog\.json$|scripts/lib/build\.mjs$|scripts/app-metadata\.mjs$)'
-          area packaging '^(scripts/build-linux\.sh$|scripts/build-core\.mjs$|scripts/smoke-core\.mjs$|scripts/app-metadata\.mjs$|scripts/lib/build\.mjs$|scripts/install\.sh$|scripts/package-host\.sh$|scripts/smoke-host-install\.sh$|brand/linux/|packaging/linux/|crates/sikemux-agents/resources/sikemux_pi_tools\.ts$)'
+          area packaging '^(scripts/build-linux\.sh$|scripts/build-core\.mjs$|scripts/smoke-core\.mjs$|scripts/app-metadata\.mjs$|scripts/lib/build\.mjs$|scripts/install\.sh$|scripts/package-host\.sh$|scripts/package-browserd\.sh$|scripts/smoke-host-install\.sh$|brand/linux/|packaging/(linux|shed)/|crates/sikemux-agents/resources/sikemux_pi_tools\.ts$)'
 
   frontend:
     name: Frontend quality, build, and tests
@@ -466,6 +466,8 @@ jobs:
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
+        with:
+          cache: "true"
 
       - *setup_sccache
 
@@ -500,6 +502,8 @@ jobs:
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
+        with:
+          cache: "true"
 
       - *setup_sccache
 
@@ -597,6 +601,8 @@ jobs:
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
+        with:
+          cache: "true"
 
       - *setup_sccache
 
@@ -661,6 +667,8 @@ jobs:
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
+        with:
+          cache: "true"
 
       - *setup_sccache
 

@@ -37,6 +37,7 @@ use crate::flights::{shared, Flights};
 use crate::launch::discovery;
 use sikemux_agents::custom_agents;
 use sikemux_process::sync::Locked;
+use sikemux_view::turn::AccountHold;
 use sikemux_wire::protocol::ChatAccount;
 
 /// The program the account's agent runs as, found afresh.
@@ -404,15 +405,19 @@ pub(super) async fn set_in_project(core: &Arc<Core>, setting: InProject) -> Core
 }
 
 /// The person's accounts with `provider`'s agent that could take a new chat now: signed in,
-/// each with its last reading. Empty while smart is off or fewer than two could, so one account
-/// costs nothing.
+/// each with its last reading. Empty while smart is off, or when only the already-chosen account
+/// is available (so a single healthy account costs nothing). Still returns a single healthy
+/// sibling when the chosen account is currently unavailable.
 fn candidates(book: &Book, provider: &str) -> Vec<(Profile, Option<usage::Reading>)> {
     if !book.smart_for(provider) {
         return Vec::new();
     }
     let signed_in = signed_in(book, provider);
-    if signed_in.len() < 2 {
-        return Vec::new();
+    let chosen = book.chosen(provider);
+    match signed_in.as_slice() {
+        [] => return Vec::new(),
+        [only] if only.id == chosen => return Vec::new(),
+        _ => {}
     }
     (signed_in.into_iter())
         .map(|profile| {
@@ -571,11 +576,19 @@ pub(crate) fn placement(
     let placed = allocate::place(&offered, placing, now);
     let chosen = book.chosen(provider);
     let chosen_allowed = (book.clone().with_built_ins().profile(&chosen)).is_some_and(allowed);
+    let chosen_available = candidates.iter().any(|(profile, _)| profile.id == chosen);
     placed.or_else(|| {
-        let first = candidates.first().filter(|_| !chosen_allowed)?;
+        let first = candidates
+            .first()
+            .filter(|_| !chosen_allowed || !chosen_available)?;
+        let why = if !chosen_allowed {
+            "It is an account this project uses"
+        } else {
+            "The chosen account is currently unavailable"
+        };
         Some(Placement {
             id: first.0.id.clone(),
-            why: "It is an account this project uses".into(),
+            why: why.into(),
         })
     })
 }
@@ -651,7 +664,7 @@ pub(crate) async fn freshen(core: Arc<Core>, book: Book, provider: String) {
 }
 
 pub(super) async fn add(adding: Adding) -> CoreResult<String> {
-    blocking(move || Ok(folders::add(&adding.provider, &adding.name)?)).await
+    blocking(move || Ok(folders::add(&adding.provider, "account")?)).await
 }
 
 /// Asks an account again, once however many ask together, and tells every
@@ -1050,15 +1063,56 @@ pub(super) fn mark_signed_out(core: &Core, account: Account) {
     signed_out(core, &account.provider, account.config_path.as_deref());
 }
 
+/// What the provider holds the account for, read off what it said as it refused a turn.
+pub(super) fn hold_said(said: &str) -> AccountHold {
+    let said = said.to_lowercase();
+    let says = |signs: &[&str]| signs.iter().any(|sign| said.contains(sign));
+    if says(&[
+        "validation_required",
+        "verify your account",
+        "confirm this account is yours",
+    ]) {
+        AccountHold::Verification
+    } else if says(&[
+        "subscription_required",
+        "do not have a valid license",
+        "(#3501)",
+    ]) {
+        AccountHold::License
+    } else {
+        AccountHold::Unpaid
+    }
+}
+
+fn payment_refusal_reason(failure: &crate::acp::failure::Failure) -> (&'static str, u64) {
+    let details = failure.details.as_deref().unwrap_or_default();
+    let hold = match failure.verify_at {
+        Some(_) => AccountHold::Verification,
+        None => hold_said(&format!("{}\n{details}", failure.title)),
+    };
+    match hold {
+        AccountHold::Verification => (
+            usage::ACCOUNT_NEEDS_VERIFICATION,
+            unpaid::VERIFICATION_HOLD_MS,
+        ),
+        AccountHold::License => (usage::LICENSE_REQUIRED, unpaid::HOLD_MS),
+        AccountHold::Unpaid | AccountHold::Unknown => {
+            (usage::SUBSCRIPTION_PAST_DUE, unpaid::HOLD_MS)
+        }
+    }
+}
+
 /// How a turn of a chat on `account`, one of the person's profiles or the default one when
-/// absent, ended: answered, which shows its plan is paid, or refused for its sign-in or plan.
+/// absent, ended: answered, which shows the account is usable, or refused for its sign-in,
+/// verification, license, or unpaid plan.
 pub(crate) fn turn_ended(
     core: &Arc<Core>,
     provider: &str,
     account: Option<&str>,
-    refused: Option<FailureKind>,
+    refused: Option<&crate::acp::failure::Failure>,
 ) {
-    let stopped = match refused {
+    let kind = refused.map(|failure| failure.kind);
+    let stopped = match kind {
         Some(FailureKind::SignIn | FailureKind::Payment) => true,
         Some(FailureKind::Limit) => by_hand(provider),
         _ => false,
@@ -1085,9 +1139,12 @@ pub(crate) fn turn_ended(
             core.changed(What::View);
             core.changed(What::Read(Topic::Usage));
         }
-        Some(FailureKind::SignIn) => signed_out(core, provider, config_path),
-        Some(FailureKind::Payment) => {
-            unpaid::mark(provider, config_path);
+        Some(failure) if failure.kind == FailureKind::SignIn => {
+            signed_out(core, provider, config_path);
+        }
+        Some(failure) if failure.kind == FailureKind::Payment => {
+            let (reason, hold_ms) = payment_refusal_reason(failure);
+            unpaid::mark_for(provider, config_path, reason, hold_ms);
             usage::forget_lookup(provider, config_path);
             core.changed(What::View);
             core.changed(What::Read(Topic::Usage));
@@ -1260,17 +1317,17 @@ async fn usages_read(core: &Arc<Core>, ask: bool) -> Vec<AccountUsage> {
         let unpaid_reason = unpaid::reason(&account.provider, config_path);
         let (read_at, usage, problem) =
             resolved_account_usage(&account.provider, reading, problem, unpaid_reason);
-        let only_when_read =
-            !crate::agent_catalog::agent(&account.provider).is_some_and(|agent| agent.accounts);
-        let unread = usage.is_none()
-            || problem.as_deref() == Some(crate::agent_accounts::plan_limits::NO_LIMITS);
-        if only_when_read && unread {
+        let has_accounts =
+            crate::agent_catalog::agent(&account.provider).is_some_and(|agent| agent.accounts);
+        if !include_account_usage(has_accounts, usage.is_some()) {
             continue;
         }
+        let email = account_usage_email(&account.provider, config_path);
         found.push(AccountUsage {
             launcher: account.launcher,
             provider: account.provider,
             label: account.label,
+            email,
             signed_in: account.signed_in,
             read_at,
             usage,
@@ -1281,6 +1338,24 @@ async fn usages_read(core: &Arc<Core>, ask: bool) -> Vec<AccountUsage> {
     }
     mark_next(core, &mut found);
     found
+}
+
+/// Single-account agents without an accounts roster stay hidden until they have a reading,
+/// but never disappear once a reading exists — ephemeral refresh errors must not flap them out.
+fn include_account_usage(has_accounts: bool, has_usage: bool) -> bool {
+    has_accounts || has_usage
+}
+
+fn account_usage_email(provider: &str, config_path: Option<&str>) -> Option<String> {
+    status::known(provider, config_path)
+        .and_then(|(checked, _)| checked.account)
+        .and_then(Result::ok)
+        .and_then(|account| account.email)
+        .or_else(|| {
+            (provider == "grok")
+                .then(|| crate::agent_accounts::plan_limits::grok_email(config_path))
+                .flatten()
+        })
 }
 
 /// Prevents a cached paid-plan reading (such as a stale Ultra snapshot) from leaking through
@@ -1915,5 +1990,211 @@ mod tests {
         assert!(offered[1].usage.is_some());
         let picked = allocate::place(&offered, allocate::Chat::default(), now).expect("placed");
         assert_eq!(picked.id, "fresh");
+    }
+
+    #[test]
+    fn blocked_antigravity_account_is_skipped_for_new_spawns_without_mid_chat_auto_switch() {
+        let healthy_dir = tempfile::tempdir().expect("healthy dir");
+        let blocked_dir = tempfile::tempdir().expect("blocked dir");
+        for dir in [&healthy_dir, &blocked_dir] {
+            let tokens = dir.path().join("antigravity-cli");
+            std::fs::create_dir_all(&tokens).expect("tokens dir");
+            std::fs::write(dir.path().join(".sikemux-account"), "").expect("account marker");
+            std::fs::write(tokens.join("antigravity-oauth-token"), "tok").expect("oauth token");
+        }
+        let healthy_path = healthy_dir.path().to_string_lossy().into_owned();
+        let blocked_path = blocked_dir.path().to_string_lossy().into_owned();
+
+        status::remember(
+            "antigravity",
+            Some(&healthy_path),
+            status::AgentStatus::Ready { account: None },
+        );
+        status::remember(
+            "antigravity",
+            Some(&blocked_path),
+            status::AgentStatus::Ready { account: None },
+        );
+
+        let mut book = Book {
+            profiles: vec![
+                Profile {
+                    id: "builtin-antigravity".into(),
+                    name: "Antigravity".into(),
+                    provider: "antigravity".into(),
+                    accent: "#4285f4".into(),
+                    executable_path: None,
+                    config_path: Some(healthy_path.clone()),
+                    environment_keys: Vec::new(),
+                },
+                Profile {
+                    id: "profile-ruby".into(),
+                    name: "Kishore Ruby".into(),
+                    provider: "antigravity".into(),
+                    accent: "#ef4444".into(),
+                    executable_path: None,
+                    config_path: Some(blocked_path.clone()),
+                    environment_keys: Vec::new(),
+                },
+            ],
+            selected: BTreeMap::from([("antigravity".into(), "profile-ruby".into())]),
+            smart: true,
+            projects: BTreeMap::new(),
+        };
+
+        assert!(
+            !book.auto_switches("antigravity"),
+            "Antigravity must keep accounts_by_hand mid-chat protection"
+        );
+
+        let verify_failure = crate::acp::failure::Failure {
+            kind: FailureKind::Payment,
+            title: "Google wants to confirm this account is yours".into(),
+            details: Some("PERMISSION_DENIED (code 403): Verify your account to continue.".into()),
+            resets_at: None,
+            verify_at: Some("https://accounts.google.com/v3/signin/continue?plt=TOK".into()),
+        };
+        assert_eq!(
+            payment_refusal_reason(&verify_failure),
+            (
+                usage::ACCOUNT_NEEDS_VERIFICATION,
+                unpaid::VERIFICATION_HOLD_MS
+            )
+        );
+        let license_failure = crate::acp::failure::Failure {
+            kind: FailureKind::Payment,
+            title: "You do not have a valid license of this product. (#3501)".into(),
+            details: Some(
+                "PERMISSION_DENIED (code 403): You do not have a valid license of this product. (#3501)"
+                    .into(),
+            ),
+            resets_at: None,
+            verify_at: None,
+        };
+        assert_eq!(
+            payment_refusal_reason(&license_failure),
+            (usage::LICENSE_REQUIRED, unpaid::HOLD_MS)
+        );
+
+        for (reason, hold_ms) in [
+            (
+                usage::ACCOUNT_NEEDS_VERIFICATION,
+                unpaid::VERIFICATION_HOLD_MS,
+            ),
+            (usage::LICENSE_REQUIRED, unpaid::HOLD_MS),
+        ] {
+            unpaid::mark_for("antigravity", Some(&blocked_path), reason, hold_ms);
+            assert!(
+                !crate::agent_accounts::can_keep(
+                    &book,
+                    "antigravity",
+                    "profile-ruby",
+                    Path::new("/tmp"),
+                ),
+                "blocked profile must fail can_keep for {reason}"
+            );
+            assert!(crate::agent_accounts::can_keep(
+                &book,
+                "antigravity",
+                "builtin-antigravity",
+                Path::new("/tmp"),
+            ));
+
+            let placing = Placing {
+                model: Some("gemini-4-neon".into()),
+                person: false,
+                cwd: Some(PathBuf::from("/tmp")),
+            };
+            assert_eq!(
+                placement(&book, "antigravity", &placing, |_| true)
+                    .map(|p| p.id)
+                    .as_deref(),
+                Some("builtin-antigravity"),
+                "new spawns must skip blocked chosen account ({reason}) and pick healthy sibling"
+            );
+            assert_eq!(
+                with_quota(&book, "antigravity", &placing)
+                    .map(|p| p.id)
+                    .as_deref(),
+                Some("builtin-antigravity"),
+            );
+
+            let from_blocked =
+                crate::agent_accounts::takers(&book, "antigravity", Some("profile-ruby"), false);
+            assert_eq!(
+                from_blocked
+                    .others
+                    .iter()
+                    .map(|other| other.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["builtin-antigravity"]
+            );
+            let from_healthy = crate::agent_accounts::takers(
+                &book,
+                "antigravity",
+                Some("builtin-antigravity"),
+                false,
+            );
+            assert!(from_healthy.others.is_empty());
+            assert_eq!(
+                from_healthy.none_because.as_deref(),
+                Some("The other Antigravity accounts are currently unavailable")
+            );
+        }
+
+        // Manual mode (smart = false) still respects accounts_by_hand.
+        book.smart = false;
+        assert_eq!(
+            placement(&book, "antigravity", &Placing::default(), |_| true),
+            None
+        );
+
+        unpaid::clear("antigravity", Some(&blocked_path));
+        status::forget(Some("antigravity"), Some(&healthy_path));
+        status::forget(Some("antigravity"), Some(&blocked_path));
+    }
+
+    #[test]
+    fn grok_stays_visible_across_expired_token_and_transient_failures_without_flapping() {
+        // Before any reading exists, single-account agents without an accounts roster stay hidden.
+        assert!(!include_account_usage(false, false));
+
+        // Once a persisted reading exists, Grok stays stably included whether a refresh just
+        // returned GROK_EXPIRED, NO_LIMITS, a network error, or cleared after FAILED_TTL.
+        let cached = usage::Reading {
+            usage: usage::Usage {
+                provider: "grok".into(),
+                plan: None,
+                tier: None,
+                windows: vec![usage::UsageWindow::new(
+                    None,
+                    "7d",
+                    32.0,
+                    Some(usage::UsageResetAt::Iso("2026-12-30T00:00:00Z".into())),
+                    Some(7 * 24 * 60),
+                )],
+                unavailable_reason: None,
+                resets: None,
+                light: true,
+            },
+            read_at: 1_700_000_000_000,
+        };
+
+        for problem in [
+            None,
+            Some(crate::agent_accounts::plan_limits::GROK_EXPIRED.to_owned()),
+            Some(crate::agent_accounts::plan_limits::NO_LIMITS.to_owned()),
+            Some("Could not reach the usage service".to_owned()),
+        ] {
+            let (read_at, usage, resolved_problem) =
+                resolved_account_usage("grok", Some(cached.clone()), problem.clone(), None);
+            assert_eq!(read_at, Some(cached.read_at));
+            assert!(usage.is_some());
+            assert_eq!(resolved_problem, problem);
+            assert!(
+                include_account_usage(false, usage.is_some()),
+                "Grok must stay visible when cached reading exists (problem={problem:?})"
+            );
+        }
     }
 }

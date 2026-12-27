@@ -682,3 +682,41 @@ fn build_report_inlines_large_local_jpegs_and_records_original_references() {
         assert_eq!(asset.data_prefix, expected_prefix);
     }
 }
+
+#[test]
+fn markdown_remote_images_load_lazily_and_decode_asynchronously() {
+    let dir = tempfile::tempdir().unwrap();
+    let local_png = dir.path().join("local.png");
+    std::fs::write(
+        &local_png,
+        [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ],
+    )
+    .unwrap();
+    let md = dir.path().join("report.md");
+    std::fs::write(
+        &md,
+        "# Report\n\n![Remote](https://raw.githubusercontent.com/example/a.png \"Shot\")\n\n![Local](local.png)\n",
+    )
+    .unwrap();
+
+    let built = build_report(&md, None, Some(&[dir.path()])).unwrap();
+    assert!(
+        built.html.contains(
+            "<img src=\"https://raw.githubusercontent.com/example/a.png\" alt=\"Remote\" title=\"Shot\" loading=\"lazy\" decoding=\"async\">"
+        ),
+        "remote image should be lazy + async: {}",
+        built.html
+    );
+    assert!(
+        built.html.contains("<img src=\"data:image/png;base64,")
+            && !built.html.contains("alt=\"Local\" loading=\"lazy\""),
+        "inlined local image should stay eager: {}",
+        built.html
+    );
+}

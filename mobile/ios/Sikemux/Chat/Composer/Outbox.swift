@@ -466,7 +466,7 @@ final class Outbox {
             emit()
         } catch {
             guard epoch == generation else { return }
-            if !entry.steers, connection?.isOpen() != true {
+            if !entry.steers, connection?.isOpen() != true || isOfflineTransportError(error) {
                 for at in entries.indices where entries[at].state == .sending && !entries[at].steers {
                     entries[at].waiting = true
                     entries[at].kept = true

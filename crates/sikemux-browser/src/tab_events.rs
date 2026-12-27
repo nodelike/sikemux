@@ -122,6 +122,9 @@ impl TabEvents for TabListener {
                 page.favicon = None;
             }
             page.loading = started;
+            if !started {
+                page.document_ready = true;
+            }
             page.url = url;
             page.can_go_back = can_go_back;
             page.can_go_forward = can_go_forward;
@@ -260,6 +263,7 @@ impl TabEvents for TabListener {
             return;
         };
         let started = matches!(event, DocumentEvent::Started { .. });
+        let ready = matches!(event, DocumentEvent::Ready);
         let failed = {
             let mut tabs = manager.tabs.locked();
             let facts = tabs.entry(self.tab_id.clone()).or_default();
@@ -269,11 +273,38 @@ impl TabEvents for TabListener {
             facts.documents.note(event)
         };
         if started {
-            self.note(|page| page.loading = true);
+            self.note(|page| {
+                page.loading = true;
+                page.document_ready = false;
+            });
             manager.load_changed.notify_waiters();
         }
+        if ready {
+            self.note(|page| page.document_ready = true);
+            let owner = self.current_owner(&manager);
+            let revealed = manager
+                .agents
+                .locked()
+                .get_mut(&owner)
+                .map(|agent| {
+                    agent.cleared.take_if(|(tab, _)| *tab == self.tab_id);
+                    agent.strip.revealing.remove(&self.tab_id).is_some()
+                })
+                .unwrap_or(false);
+            let desk = manager
+                .display_desk(&self.tab_id)
+                .unwrap_or_else(|| owner.clone());
+            if revealed {
+                manager.relayout(&desk);
+            } else {
+                manager.clear_foot(&desk);
+            }
+        }
         if failed {
-            self.note(|page| page.loading = false);
+            self.note(|page| {
+                page.loading = false;
+                page.document_ready = true;
+            });
         }
     }
 
@@ -291,6 +322,7 @@ impl TabEvents for TabListener {
             manager.clear_staged_uploads(&self.tab_id);
             self.note(|page| {
                 page.loading = false;
+                page.document_ready = true;
                 page.playing_audio = false;
             });
         }

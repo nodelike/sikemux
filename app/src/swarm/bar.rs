@@ -26,7 +26,7 @@ pub(crate) fn chip(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
         ),
         None => t!("Swarm: your agents, what they spend, and the brake").to_owned(),
     };
-    let glyph = crate::tabs::glyph_chip("swarm", Icon::Agents, tip)
+    let glyph = crate::tabs::glyph_chip("swarm", Icon::Agent, tip)
         .pressed(bench.swarm_in_front())
         .on_click(cx.listener(|bench, _, window, cx| bench.toggle_swarm(window, cx)));
     div()

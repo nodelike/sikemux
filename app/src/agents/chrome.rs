@@ -14,8 +14,7 @@ use crate::agents::tags;
 use crate::icons::Icon;
 use crate::rail::Rail;
 use crate::theme::{
-    self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_6, TEXT_3XS, TEXT_SM,
-    TEXT_XS,
+    self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, TEXT_3XS, TEXT_XS,
 };
 use crate::ui::{self, Clicks, IconButton, Segmented};
 use crate::workbench::actions::{self, CommandId};
@@ -25,6 +24,8 @@ use crate::workbench::Workbench;
 pub(crate) const EDGE_FADE: f32 = 14.;
 
 pub(super) fn header(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let blocked = bench.no_chat_reason();
+    let add = (blocked.clone()).unwrap_or_else(|| t!("Choose agent").into());
     header_frame(
         picker(bench, cx),
         tags::button(bench, cx).into_iter().chain([
@@ -35,7 +36,8 @@ pub(super) fn header(bench: &Workbench, cx: &mut Context<Workbench>) -> impl Int
                     bench.redraw_rail(Rail::Agents, cx);
                 }))
                 .into_any_element(),
-            IconButton::new("start-agent", Icon::Plus, t!("Choose agent"))
+            IconButton::new("start-agent", Icon::Plus, add)
+                .disabled(blocked.is_some())
                 .on_click(|_, window, cx| {
                     crate::keymap::dispatch(actions::ChooseAgent::ID, window, cx)
                 })
@@ -103,6 +105,7 @@ pub(super) fn pages(bench: &Workbench, cx: &mut Context<Workbench>) -> impl Into
             }))
     };
     div()
+        .relative()
         .flex_none()
         .h(px(35.))
         .px(SPACE_2)
@@ -119,27 +122,34 @@ pub(super) fn pages(bench: &Workbench, cx: &mut Context<Workbench>) -> impl Into
             TabRailPage::Agents,
             cx,
         ))
-        .child(
-            div()
-                .relative()
-                .child(page(
-                    "page-terminals",
-                    Icon::Terminal,
-                    t!("Terminals").into(),
-                    TabRailPage::Terminals,
-                    cx,
-                ))
-                .when(super::terminal_pages::any_failed(bench), |page| {
-                    page.child(ui::corner_dot(Tokens::get(cx).danger, cx))
+        .children(
+            bench
+                .rail_pages()
+                .contains(&TabRailPage::Terminals)
+                .then(|| {
+                    div()
+                        .relative()
+                        .child(page(
+                            "page-terminals",
+                            Icon::Terminal,
+                            t!("Terminals").into(),
+                            TabRailPage::Terminals,
+                            cx,
+                        ))
+                        .when(super::terminal_pages::any_failed(bench), |page| {
+                            page.child(ui::corner_dot(Tokens::get(cx).danger, cx))
+                        })
                 }),
         )
-        .child(page(
-            "page-files",
-            Icon::File,
-            t!("Files").into(),
-            TabRailPage::Files,
-            cx,
-        ))
+        .children(bench.rail_pages().contains(&TabRailPage::Files).then(|| {
+            page(
+                "page-files",
+                Icon::File,
+                t!("Files").into(),
+                TabRailPage::Files,
+                cx,
+            )
+        }))
         .child(page(
             "page-pages",
             Icon::Library,
@@ -154,6 +164,10 @@ pub(super) fn pages(bench: &Workbench, cx: &mut Context<Workbench>) -> impl Into
             TabRailPage::Mods,
             cx,
         ))
+        .children(
+            super::limits::button(bench, cx)
+                .map(|button| div().absolute().top(SPACE_1).right(SPACE_2).child(button)),
+        )
 }
 
 pub(super) fn files_header(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
@@ -208,7 +222,6 @@ pub(crate) fn rail_empty(
     press: Option<(CommandId, &'static str)>,
     cx: &App,
 ) -> AnyElement {
-    let t = Tokens::get(cx).clone();
     let press = press.and_then(|(command, doing)| {
         let keys = crate::keymap::hint(command, cx)?;
         Some(
@@ -217,23 +230,17 @@ pub(crate) fn rail_empty(
                 .items_center()
                 .gap(SPACE_1)
                 .text_size(crate::theme::ui_text(TEXT_XS))
-                .text_color(t.text_tertiary)
+                .text_color(Tokens::get(cx).text_tertiary)
                 .child(t!("Press"))
                 .child(ui::kbd(keys, cx))
                 .child(doing),
         )
     });
-    div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(SPACE_2)
-        .pt(px(40.))
-        .pb(SPACE_6)
-        .child(ui::icon(glyph, 20.).text_color(t.text_tertiary))
-        .child(ui::text(title, TEXT_SM, FontWeight::MEDIUM).text_color(t.text_secondary))
-        .children(press)
-        .into_any_element()
+    let mut state = ui::EmptyState::new(glyph, title);
+    if let Some(press) = press {
+        state = state.action(press);
+    }
+    state.into_any_element()
 }
 
 #[derive(Default)]
@@ -406,7 +413,12 @@ pub(super) fn scope_switch(bench: &Workbench, cx: &mut Context<Workbench>) -> im
         ),
         (Icon::Stack, SharedString::from(t!("All projects"))),
     ];
+    let org = (bench.project())
+        .filter(|project| project.org_project.is_some())
+        .and_then(|project| crate::org_projects::org_of(bench, project))
+        .map(|(id, name)| ui::org_mark(name, id, 13., cx).into_any_element());
     Segmented::new("scope", scope, usize::from(bench.rails.all_projects))
+        .mark(0, org)
         .waiting(1, waiting_elsewhere(bench))
         .on_select(cx.listener(|bench, all: &usize, _, cx| {
             bench.rails.all_projects = *all == 1;

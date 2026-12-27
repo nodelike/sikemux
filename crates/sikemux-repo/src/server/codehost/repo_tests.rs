@@ -237,3 +237,86 @@ fn pull_request_urls_only_point_at_known_hosts() {
         }
     }
 }
+
+#[test]
+fn parse_run_url_accepts_valid_cross_repo_urls_and_rejects_malformed_ones() {
+    let github = host(include_str!("../../../../../plugins/github/manifest.json"));
+    let gitlab = host(include_str!("../../../../../plugins/gitlab/manifest.json"));
+    let bitbucket = host(include_str!(
+        "../../../../../plugins/bitbucket/manifest.json"
+    ));
+    let forgejo = host(include_str!("../../../../../plugins/forgejo/manifest.json"));
+    let run_paths = [
+        github.spec.run_path.as_str(),
+        gitlab.spec.run_path.as_str(),
+        bitbucket.spec.run_path.as_str(),
+        forgejo.spec.run_path.as_str(),
+    ];
+
+    let valid = [
+        (
+            "https://github.com/nodelike/sikemux-ee/actions/runs/51698652689",
+            "https://github.com/nodelike/sikemux-ee",
+            "51698652689",
+        ),
+        (
+            "https://github.com/nodelike/sikemux-ee/actions/runs/51698652689/job/999?pr=1#step:1:1",
+            "https://github.com/nodelike/sikemux-ee",
+            "51698652689",
+        ),
+        (
+            "  https://GitHub.com/nodelike/sikemux.core/actions/runs/42/  ",
+            "https://github.com/nodelike/sikemux.core",
+            "42",
+        ),
+        (
+            "https://gitlab.acme.dev/platform/payments/billing-api/-/pipelines/987654",
+            "https://gitlab.acme.dev/platform/payments/billing-api",
+            "987654",
+        ),
+        (
+            "https://bitbucket.org/team/app/pipelines/results/77",
+            "https://bitbucket.org/team/app",
+            "77",
+        ),
+        (
+            "https://git.internal:8443/org/repo/actions/runs/12",
+            "https://git.internal:8443/org/repo",
+            "12",
+        ),
+    ];
+    for (input, expected_repo, expected_id) in valid {
+        let parsed = parse_run_url_with_paths(input, run_paths)
+            .unwrap_or_else(|| panic!("expected valid run URL: {input}"));
+        assert_eq!(parsed.repo_url, expected_repo, "repo_url for {input}");
+        assert_eq!(parsed.run_id, json!(expected_id), "run_id for {input}");
+    }
+
+    let invalid = [
+        "file:///nodelike/sikemux-ee/actions/runs/51698652689",
+        "javascript://github.com/nodelike/sikemux-ee/actions/runs/1",
+        "https://user:pass@github.com/nodelike/sikemux-ee/actions/runs/51698652689",
+        "https://github.com/nodelike/actions/runs/51698652689",
+        "https://github.com/nodelike//sikemux-ee/actions/runs/51698652689",
+        "https://github.com/nodelike/../evil/actions/runs/51698652689",
+        "https://github.com/nodelike/./sikemux-ee/actions/runs/51698652689",
+        "https://github.com/nodelike/%2e%2e/evil/actions/runs/51698652689",
+        "https://github.com/nodelike/sikemux-ee/actions/runs/",
+        "https://github.com/nodelike/sikemux-ee/actions/runs/123abc",
+        "https://github.com/nodelike/sikemux-ee/actions/runs/123;rm",
+        "https://github.com/nodelike/sikemux-ee/actions/runs/123$(id)",
+        "https://github.com/nodelike/sikemux-ee/actions/runs/123\nid",
+        "https://github.com/node$like/sikemux-ee/actions/runs/123",
+        "https://github.com/-bad/sikemux-ee/actions/runs/123",
+        "https://github.com/nodelike/sikemux-ee/pull/42",
+        "51698652689",
+        "nodelike/sikemux-ee/actions/runs/51698652689",
+    ];
+    for input in invalid {
+        assert_eq!(
+            parse_run_url_with_paths(input, run_paths),
+            None,
+            "expected malformed run URL to be rejected: {input:?}"
+        );
+    }
+}

@@ -1002,18 +1002,73 @@ pub(crate) async fn read(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         let project = super::caller::project_of(core, request);
         match super::peer::resolve_teammate(core, &project, &agent) {
             super::peer::TeammateLookup::Task(task) => {
-                let name = core.names().name(&caller).unwrap_or_else(|| caller.clone());
-                let cli = super::agent_now::AgentNowCore::agent_now(&**core, &caller).cli();
-                return super::peer::ask(core, &project, &task, question.clone(), name, cli).await;
+                let target_handle = format!("{}#@Chief", task.task.person.member);
+                let body = match task.task.row.of {
+                    sikemux_view::task_list::TaskOf::Task { id } => {
+                        format!("[Re: task #{id} — {}]\n{question}", task.task.row.title)
+                    }
+                    _ => format!("[Re: {}]\n{question}", task.task.row.title),
+                };
+                if let Some(res) = super::messages::try_send_peer_a2a(
+                    core,
+                    request,
+                    &caller,
+                    &target_handle,
+                    body,
+                    None,
+                    false,
+                )
+                .await
+                {
+                    return res;
+                }
+                return Err(format!(
+                    "could not reach {} via active A2A for that task",
+                    task.task.person.name
+                ));
             }
             super::peer::TeammateLookup::Board(board) => {
-                let name = core.names().name(&caller).unwrap_or_else(|| caller.clone());
-                let cli = super::agent_now::AgentNowCore::agent_now(&**core, &caller).cli();
-                return super::peer::ask_board(core, &project, &board, question.clone(), name, cli)
-                    .await;
+                let to_agent = board
+                    .focus
+                    .as_deref()
+                    .map(|focus| focus.trim().trim_start_matches('@'))
+                    .filter(|focus| !focus.is_empty())
+                    .unwrap_or("Chief");
+                let target_handle = format!("{}#@{to_agent}", board.person.member);
+                if let Some(res) = super::messages::try_send_peer_a2a(
+                    core,
+                    request,
+                    &caller,
+                    &target_handle,
+                    question.clone(),
+                    None,
+                    false,
+                )
+                .await
+                {
+                    return res;
+                }
+                return Err(format!(
+                    "could not reach {} via active A2A",
+                    board.person.name
+                ));
             }
             super::peer::TeammateLookup::Error(error) => return Err(error),
-            super::peer::TeammateLookup::NotFound => {}
+            super::peer::TeammateLookup::NotFound => {
+                if let Some(res) = super::messages::try_send_peer_a2a(
+                    core,
+                    request,
+                    &caller,
+                    &agent,
+                    question.clone(),
+                    None,
+                    false,
+                )
+                .await
+                {
+                    return res;
+                }
+            }
         }
     }
     super::hosts::peers::find(core, &agent).await;

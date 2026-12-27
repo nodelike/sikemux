@@ -242,6 +242,7 @@ impl BrowserManager {
                                     page.can_go_forward = false;
                                     if agent.views.contains_key(&tab_id) {
                                         page.loading = true;
+                                        page.document_ready = false;
                                     }
                                     agent.scroll_y.remove(&tab_id);
                                 }

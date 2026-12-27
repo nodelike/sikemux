@@ -52,7 +52,11 @@ function resolveBase() {
     const ref = process.argv[at + 1];
     if (!ref) return null;
     if (tryGit("rev-parse", "--verify", `${ref}^{commit}`)) return ref;
-    tryGit("fetch", "-q", "--depth=1", "origin", ref);
+    const depth =
+      tryGit("rev-parse", "--is-shallow-repository") === "true"
+        ? ["--depth=1"]
+        : [];
+    tryGit("fetch", "-q", "--no-tags", ...depth, "origin", ref);
     return tryGit("rev-parse", "--verify", `${ref}^{commit}`) ? ref : null;
   }
   return (

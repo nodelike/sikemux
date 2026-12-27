@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use serde_json::{json, Value};
 use sikemux_fold::{ChatEvent, ChatEventKind, PageOf, UpdateKind, TAIL_TURNS};
 
-use super::super::super::history::{History, Recovered, MAX_HISTORY_BYTES};
+use super::super::super::history::{History, Recovered, RecoveredStep, MAX_HISTORY_BYTES};
 use super::super::{MAX_REPLAY_BYTES, MAX_REPLAY_EVENTS, PAGE_BYTES};
 use super::{stamp, Entry, Replay, PIECE_BYTES};
 
@@ -17,10 +17,28 @@ impl Replay {
     pub(in super::super) fn recovered(dir: &std::path::Path, name: &str) -> Self {
         let mut replay = Self::new(MAX_REPLAY_BYTES, MAX_REPLAY_EVENTS, None);
         let mut highest = 0;
-        let history = History::recover(dir, name, MAX_HISTORY_BYTES, |recovered| {
-            highest = highest.max(recovered.seq);
-            replay.restore(recovered);
-        });
+        let history = History::recover_replay(
+            dir,
+            name,
+            MAX_HISTORY_BYTES,
+            MAX_REPLAY_BYTES as u64,
+            |step| match step {
+                RecoveredStep::Event(recovered) => {
+                    highest = highest.max(recovered.seq);
+                    replay.restore(recovered);
+                }
+                RecoveredStep::Skipped { index, seq } => {
+                    highest = highest.max(seq);
+                    replay.next_index = index + 1;
+                    replay.trimmed = true;
+                    replay.last_from_user = false;
+                }
+                RecoveredStep::Reset => {
+                    replay = Self::new(MAX_REPLAY_BYTES, MAX_REPLAY_EVENTS, None);
+                    highest = 0;
+                }
+            },
+        );
         replay.history = Some(history);
         replay.seq = highest;
         replay
@@ -61,6 +79,13 @@ impl Replay {
     /// Writes every event not yet on disk to the history and lets go of them in memory, for a
     /// chat that sleeps; answers how many bytes the history keeps.
     pub(in super::super) fn rest(&mut self) -> u64 {
+        self.evict_to_disk();
+        self.history.as_mut().map_or(0, History::compress)
+    }
+
+    /// Writes unsettled events to plain history and frees in-memory replay entries without
+    /// zstd-compressing disk history so re-opening an evicted tab stays seekable and fast.
+    pub(in super::super) fn evict_to_disk(&mut self) {
         for entry in &mut self.entries {
             Self::write(&mut self.history, entry);
         }
@@ -72,7 +97,6 @@ impl Replay {
             self.entries.clear();
             self.bytes = 0;
         }
-        self.history.as_mut().map_or(0, History::compress)
     }
 
     /// Holds the chat's latest turns again, read from its history, once it let go of them to

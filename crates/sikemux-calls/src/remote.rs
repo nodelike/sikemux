@@ -10,6 +10,12 @@ pub struct ApprovalSetting {
     pub require_approval: bool,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TailnetOnlySetting {
+    pub tailnet_only: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemotePairing {

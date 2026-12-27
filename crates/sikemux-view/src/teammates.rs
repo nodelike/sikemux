@@ -182,6 +182,16 @@ pub enum TeammateTrustState {
     Revoked,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkIntakeMode {
+    /// Ask the person before handing incoming work requests to `@Chief`.
+    #[default]
+    AskFirst,
+    /// Wake `@Chief` directly under untrusted taint so it can inspect, route, or raise a dynamic ask.
+    AutoTriageChief,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeammateTrust {
@@ -198,6 +208,10 @@ pub struct TeammateTrust {
     pub ask_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_asked_at: Option<u64>,
+    #[serde(default)]
+    pub work_intake: WorkIntakeMode,
+    #[serde(default)]
+    pub org_auto_triage_allowed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

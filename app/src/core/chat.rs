@@ -15,7 +15,7 @@ use sikemux_wire::protocol::{ask, ChatAttachment, ChatMark, ErrorKind};
 use tokio::sync::{mpsc, oneshot};
 
 use super::target::CallError;
-use super::types::{ChatAsk, ChatNews, NewChat, Update};
+use super::types::{ChatAsk, ChatAttached, ChatNews, NewChat, Update};
 
 pub(super) struct Beginning {
     pub(super) launcher: String,
@@ -491,13 +491,21 @@ async fn attach(
     client: &CoreClient,
     agent: &str,
     since: Option<ChatMark>,
-) -> Result<ChatAttachment, ClientError> {
-    client
+) -> Result<ChatAttached, ClientError> {
+    let attachment = client
         .ask(ask::AcpAttach {
             agent_id: agent.to_owned(),
             since,
         })
-        .await
+        .await?;
+    if matches!(attachment, ChatAttachment::Missing) {
+        return Ok(ChatAttached::Missing);
+    }
+    Ok(
+        tokio::task::spawn_blocking(move || ChatAttached::from_wire(attachment))
+            .await
+            .unwrap_or(ChatAttached::Missing),
+    )
 }
 
 pub(super) fn report(what: &str, done: Result<(), ClientError>) {

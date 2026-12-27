@@ -1,7 +1,6 @@
 import type { Org, OrgAuditEntry, OrgRole } from "@sikemux/protocol";
-import { formatDay } from "./shared/lib/format";
 import {
-  IconActivity,
+  IconCreditCard,
   IconGit,
   IconGlobe,
   IconLock,
@@ -14,35 +13,36 @@ import { useState, type ReactNode } from "react";
 
 import { problemText } from "./api.ts";
 import { useClient } from "./client.ts";
-import { JOINING_WORDS } from "./Domains.tsx";
-import { iconMark } from "./marks.ts";
-import { possessive, ROLE_WORDS, RULE_WORDS, useLoad } from "./orgs.ts";
-import { orgScene } from "./scenes.ts";
-import "./settings.css";
+import { useAuditWords, type AuditPart } from "./extensions.tsx";
+import {
+  JOINING_WORDS,
+  possessive,
+  ROLE_WORDS,
+  RULE_WORDS,
+  useLoad,
+} from "./orgs.ts";
+import { formatDay } from "./shared/lib/format";
 import {
   Btn,
-  Nothing,
+  Card,
+  EmptyState,
   Page,
   Problem,
-  Search,
+  Row,
+  Rows,
+  SearchBar,
   Section,
+  Skeleton,
+  SkeletonRows,
   Tile,
+  Toolbar,
   useAction,
-} from "./ui.tsx";
-
-const DAYS = 14;
-const LEDE = "Every change, and who made it.";
-
-const dayStart = (back: number) => {
-  const day = new Date();
-  day.setHours(0, 0, 0, 0);
-  day.setDate(day.getDate() - back);
-  return day.getTime();
-};
+} from "./kit/index.ts";
 
 export function AuditLogPage({ org }: { org: Org }) {
   const client = useClient();
   const more = useAction();
+  const wordsOf = useAuditWords(org);
   const [query, setQuery] = useState("");
   const [older, setOlder] = useState<{
     entries: OrgAuditEntry[];
@@ -52,204 +52,145 @@ export function AuditLogPage({ org }: { org: Org }) {
     async () => (await client("see the org's log")).listOrgAudit(org.id, {}),
     org.role,
   );
+  const page = (children: ReactNode) => (
+    <Page title="Audit log" sub={`Changes in ${org.name}, newest first.`}>
+      {children}
+    </Page>
+  );
 
-  const scene = orgScene(org.id);
-  const mark = iconMark("scroll");
   if (loaded.problem)
-    return (
-      <Page
-        title="Audit log"
-        lede={LEDE}
-        mark={mark}
-        scene={scene}
-        tone="failed"
-      >
-        <Nothing
+    return page(
+      <Card>
+        <EmptyState
           title="The log didn't load"
           actions={
-            <Btn quiet onClick={loaded.again}>
+            <Btn small onClick={loaded.again}>
               <IconRefresh size={14} />
               Try again
             </Btn>
           }
         >
           {loaded.problem} Entries are still being written.
-        </Nothing>
-      </Page>
+        </EmptyState>
+      </Card>,
     );
 
-  const entries = loaded.data && [
-    ...loaded.data.entries,
-    ...(older?.entries ?? []),
-  ];
-  const next = older ? older.next : loaded.data?.next;
-  if (entries?.length === 0)
-    return (
-      <Page title="Audit log" lede={LEDE} mark={mark} scene={scene}>
-        <Nothing title="Nothing has happened yet">
-          The first invite will be the first line.
-        </Nothing>
-      </Page>
+  const search = (
+    <Toolbar>
+      <SearchBar label="Filter entries" value={query} onChange={setQuery} />
+    </Toolbar>
+  );
+  if (!loaded.data)
+    return page(
+      <>
+        {search}
+        <Section label={<Skeleton shape="line" size={60} />}>
+          <SkeletonRows
+            rows={6}
+            lead="squircle"
+            end={<Skeleton shape="line" size={34} />}
+          />
+        </Section>
+      </>,
+    );
+
+  const entries = [...loaded.data.entries, ...(older?.entries ?? [])];
+  const next = older ? older.next : loaded.data.next;
+  if (entries.length === 0)
+    return page(
+      <Card>
+        <EmptyState title="Nothing here yet">
+          Changes to people, policies and settings show up here.
+        </EmptyState>
+      </Card>,
     );
 
   const needle = query.trim().toLowerCase();
-  const rows = (entries ?? []).map((entry) => {
-    const who = entry.by ?? "Someone";
-    const line = auditLine(entry, org);
-    const day = new Date(entry.at).setHours(0, 0, 0, 0);
-    const label = dayName(day);
-    return { entry, who, line, day, label };
-  });
-  const filtered = needle
-    ? rows.filter(
-        ({ who, line, label }) =>
-          who.toLowerCase().includes(needle) ||
-          line.text.toLowerCase().includes(needle) ||
-          label.toLowerCase().includes(needle),
-      )
-    : rows;
-  const oldest = entries?.[entries.length - 1];
-  const coversWindow =
-    entries !== undefined &&
-    (!next ||
-      (oldest !== undefined && Date.parse(oldest.at) < dayStart(DAYS - 1)));
-
+  const rows = entries
+    .map((entry) => {
+      const day = new Date(entry.at).setHours(0, 0, 0, 0);
+      const added = wordsOf(entry);
+      return {
+        entry,
+        added,
+        who: entry.by ?? "Someone",
+        line: added ? renderParts(added.words) : auditLine(entry, org),
+        day,
+        label: dayName(day),
+      };
+    })
+    .filter(({ who, line, label }) =>
+      `${who} ${line.text} ${label}`.toLowerCase().includes(needle),
+    );
   const loadOlder = () =>
     void more.run(async () => {
       if (!next) return;
-      const page = await (
+      const further = await (
         await client("see the org's log")
       ).listOrgAudit(org.id, { cursor: next });
       setOlder((shown) => ({
-        entries: [...(shown?.entries ?? []), ...page.entries],
-        next: page.next,
+        entries: [...(shown?.entries ?? []), ...further.entries],
+        next: further.next,
       }));
     }, problemText);
 
-  const days = groupByDay(filtered);
-
-  return (
-    <Page
-      title="Audit log"
-      lede={LEDE}
-      tools={
-        entries ? (
-          <Search
-            label="Find a person or change"
-            value={query}
-            onChange={setQuery}
-          />
-        ) : undefined
-      }
-      mark={mark}
-      scene={scene}
-    >
-      {!entries ? (
-        <Section busy />
-      ) : (
-        <div className="aud">
-          {filtered.length === 0 ? (
-            <Nothing
-              title={`Nothing matches “${query.trim()}”`}
-              actions={
-                <Btn quiet onClick={() => setQuery("")}>
-                  Clear
-                </Btn>
-              }
-            >
-              Try a different person or change.
-            </Nothing>
-          ) : (
-            <>
-              {coversWindow ? (
-                <ActivityChart entries={filtered.map((row) => row.entry)} />
-              ) : null}
-              {days.map(([day, label, list]) => (
-                <section key={day} className="aud-day">
-                  <h2>{label}</h2>
-                  <ul>
-                    {list.map(({ entry, who, line }) => (
-                      <li key={entry.id}>
-                        <Tile>
-                          <Glyph action={entry.action} />
-                        </Tile>
-                        <span className="aud-line">
-                          <b>{who}</b> {line.nodes}
-                        </span>
-                        <time dateTime={entry.at}>
-                          {new Date(entry.at).toLocaleTimeString(undefined, {
-                            timeStyle: "short",
-                          })}
-                        </time>
-                      </li>
-                    ))}
-                  </ul>
-                </section>
-              ))}
-            </>
-          )}
-          {next ? (
-            <div className="aud-more">
-              <Btn quiet small busy={more.busy} onClick={loadOlder}>
-                {more.busy ? "Loading" : "Older entries"}
+  return page(
+    <>
+      {search}
+      {groupByDay(rows).map(([day, label, list]) => (
+        <Section key={day} label={label}>
+          <Rows>
+            {list.map(({ entry, added, who, line }) => (
+              <Row
+                key={entry.id}
+                lead={
+                  <Tile>{added?.icon ?? <Glyph action={entry.action} />}</Tile>
+                }
+                name={
+                  <span className="deed">
+                    <b>{who}</b> {line.nodes} {added?.badge}
+                  </span>
+                }
+                end={
+                  <time className="dim" dateTime={entry.at}>
+                    {new Date(entry.at).toLocaleTimeString(undefined, {
+                      hour: "numeric",
+                      minute: "2-digit",
+                    })}
+                  </time>
+                }
+              />
+            ))}
+          </Rows>
+        </Section>
+      ))}
+      {rows.length === 0 ? (
+        <Card>
+          <EmptyState
+            title="Nothing matches"
+            actions={
+              <Btn small onClick={() => setQuery("")}>
+                Clear search
               </Btn>
-              <Problem>{more.problem}</Problem>
-            </div>
-          ) : null}
-        </div>
-      )}
-    </Page>
-  );
-}
-
-function ActivityChart({ entries }: { entries: OrgAuditEntry[] }) {
-  const counts = Array.from({ length: DAYS }, (_, at) => {
-    const back = DAYS - 1 - at;
-    const from = dayStart(back);
-    const to = dayStart(back - 1);
-    return entries.filter((entry) => {
-      const when = Date.parse(entry.at);
-      return when >= from && when < to;
-    }).length;
-  });
-  const total = counts.reduce((sum, each) => sum + each, 0);
-  const max = Math.max(...counts);
-  const firstLabel = new Date(dayStart(DAYS - 1)).toLocaleDateString(
-    undefined,
-    { day: "numeric", month: "short" },
-  );
-  return (
-    <div
-      className="aud-heat"
-      role="img"
-      aria-label={
-        total > 0
-          ? `${total} ${total === 1 ? "change" : "changes"} in the last ${DAYS} days, most ${max} in one`
-          : `No changes in the last ${DAYS} days`
-      }
-    >
-      <div className="aud-bars">
-        {counts.map((count, at) => (
-          <i
-            key={at}
-            data-zero={count === 0 || undefined}
-            title={`${count} ${count === 1 ? "change" : "changes"}`}
-            style={{
-              height: count === 0 ? 3 : Math.round(10 + (count / max) * 50),
-            }}
-          />
-        ))}
+            }
+          >
+            {next
+              ? "Try a shorter word, or load older entries."
+              : "Try a shorter word."}
+          </EmptyState>
+        </Card>
+      ) : null}
+      <div className="more-below">
+        {next ? (
+          <Btn busy={more.busy} onClick={loadOlder}>
+            Load older entries
+          </Btn>
+        ) : (
+          <p className="fine">That's everything.</p>
+        )}
+        <Problem>{more.problem}</Problem>
       </div>
-      <p className="aud-cap">
-        <span>{firstLabel}</span>
-        <span>
-          {total > 0
-            ? `${total} ${total === 1 ? "change" : "changes"} in ${DAYS} days, most ${max} in one`
-            : `No changes in the last ${DAYS} days`}
-        </span>
-        <span>Today</span>
-      </p>
-    </div>
+    </>,
   );
 }
 
@@ -269,6 +210,13 @@ function groupByDay<T extends { day: number; label: string }>(
   ]);
 }
 
+const dayStart = (back: number) => {
+  const day = new Date();
+  day.setHours(0, 0, 0, 0);
+  day.setDate(day.getDate() - back);
+  return day.getTime();
+};
+
 function dayName(day: number): string {
   if (day === dayStart(0)) return "Today";
   if (day === dayStart(1)) return "Yesterday";
@@ -282,22 +230,22 @@ function dayName(day: number): string {
 }
 
 function Glyph({ action }: { action: OrgAuditEntry["action"] }) {
-  if (action.startsWith("team_")) return <IconStack size={14} />;
-  if (action.startsWith("domain_")) return <IconGlobe size={14} />;
+  if (action.startsWith("team_")) return <IconStack size={16} />;
+  if (action.startsWith("domain_")) return <IconGlobe size={16} />;
   if (action.startsWith("repo_rule_") || action.startsWith("repo_request_"))
-    return <IconGit size={14} />;
-  if (action === "policy_changed") return <IconShieldCheck size={14} />;
-  if (action.startsWith("vault_")) return <IconLock size={14} />;
+    return <IconGit size={16} />;
+  if (action === "policy_changed") return <IconShieldCheck size={16} />;
+  if (action.startsWith("vault_")) return <IconLock size={16} />;
   if (action.startsWith("plan_") || action === "seats_changed")
-    return <IconActivity size={14} />;
-  return <IconUsers size={14} />;
+    return <IconCreditCard size={16} />;
+  return <IconUsers size={16} />;
 }
 
-type Part = string | { b: string };
+const article = (word: string) => (/^[aeiou]/i.test(word) ? "an" : "a");
 
-const strong = (value: string): Part => ({ b: value });
+const strong = (value: string): AuditPart => ({ b: value });
 
-function renderParts(parts: Part[]): { nodes: ReactNode; text: string } {
+function renderParts(parts: AuditPart[]): { nodes: ReactNode; text: string } {
   return {
     nodes: parts.map((part, at) =>
       typeof part === "string" ? part : <b key={at}>{part.b}</b>,
@@ -356,14 +304,17 @@ function auditLine(
       return entry.to === "owner"
         ? renderParts(["handed ", strong(about), " ownership"])
         : renderParts([
-            "made ",
+            "changed ",
             strong(about),
-            " ",
+            ...(entry.from ? [" from ", role(entry.from)] : []),
+            " to ",
             strong(role(entry.to)),
-            ...(entry.from ? [", was ", role(entry.from)] : []),
           ]);
     case "invite_created":
-      return renderParts(["invited a ", strong(role(entry.role))]);
+      return renderParts([
+        entry.role ? `invited ${article(role(entry.role))} ` : "invited ",
+        strong(role(entry.role)),
+      ]);
     case "invite_revoked":
       return renderParts(["revoked an invite"]);
     case "seats_changed":

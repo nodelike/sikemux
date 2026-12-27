@@ -1,0 +1,6 @@
+{
+  "spaces": [
+    { "id": "work", "name": "Acme", "icon": "briefcase", "orgId": "org_acme" },
+    { "id": "personal", "name": "Personal", "icon": "home" }
+  ]
+}

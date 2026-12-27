@@ -157,3 +157,124 @@ impl Pace {
         self.last = Instant::now();
     }
 }
+
+/// Streaming 64-bit FNV-1a digest for benchmark output-parity checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Digest(u64);
+
+impl Default for Digest {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Digest {
+    pub const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    #[inline]
+    pub fn bytes(&mut self, data: &[u8]) {
+        let mut h = self.0;
+        for &byte in data {
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    pub fn u64(&mut self, value: u64) {
+        self.bytes(&value.to_le_bytes());
+    }
+
+    #[inline]
+    pub fn usize(&mut self, value: usize) {
+        self.u64(value as u64);
+    }
+
+    #[inline]
+    pub fn str(&mut self, value: &str) {
+        self.usize(value.len());
+        self.bytes(value.as_bytes());
+    }
+
+    #[inline]
+    pub const fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+/// Summary of an ABBA-interleaved A/B benchmark with output-digest parity.
+#[derive(Clone, Copy, Debug)]
+pub struct AbbaSummary {
+    pub pairs: usize,
+    pub a_p50_ms: f64,
+    pub b_p50_ms: f64,
+    pub digest_a: u64,
+    pub digest_b: u64,
+    pub parity: bool,
+}
+
+impl AbbaSummary {
+    pub fn speedup(&self) -> f64 {
+        if self.b_p50_ms > 0. {
+            self.a_p50_ms / self.b_p50_ms
+        } else {
+            1.
+        }
+    }
+}
+
+fn median_ms(mut samples: Vec<f64>) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    samples
+        .get((samples.len().max(1) - 1) / 2)
+        .copied()
+        .unwrap_or(0.)
+}
+
+/// Runs `pairs` ABBA-interleaved blocks (`A, B, B, A`) to cancel linear drift
+/// (thermal throttling, background noise) and verifies that every `A` and `B`
+/// invocation produces the exact same 64-bit output digest.
+pub fn abba_interleave(
+    pairs: usize,
+    mut run_a: impl FnMut() -> u64,
+    mut run_b: impl FnMut() -> u64,
+) -> AbbaSummary {
+    let mut a_ms = Vec::with_capacity(pairs * 2);
+    let mut b_ms = Vec::with_capacity(pairs * 2);
+    let mut digest_a = 0u64;
+    let mut digest_b = 0u64;
+    let mut parity = true;
+
+    let measure = |f: &mut dyn FnMut() -> u64, samples: &mut Vec<f64>| -> u64 {
+        let began = Instant::now();
+        let digest = f();
+        samples.push(began.elapsed().as_secs_f64() * 1e3);
+        digest
+    };
+
+    for pair in 0..pairs {
+        let da1 = measure(&mut run_a, &mut a_ms);
+        let db1 = measure(&mut run_b, &mut b_ms);
+        let db2 = measure(&mut run_b, &mut b_ms);
+        let da2 = measure(&mut run_a, &mut a_ms);
+        if pair == 0 {
+            digest_a = da1;
+            digest_b = db1;
+        }
+        if da1 != db1 || da1 != db2 || da1 != da2 || da1 != digest_a {
+            parity = false;
+        }
+    }
+
+    AbbaSummary {
+        pairs,
+        a_p50_ms: median_ms(a_ms),
+        b_p50_ms: median_ms(b_ms),
+        digest_a,
+        digest_b,
+        parity,
+    }
+}

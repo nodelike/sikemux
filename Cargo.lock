@@ -493,6 +493,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "argon2"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "134c52ddac6d63c576bef8168db10c83c49c26444ecbc68060fef078925a901c"
+dependencies = [
+ "base64ct",
+ "blake2",
+ "cpufeatures 0.3.1",
+ "password-hash",
+ "zeroize",
+]
+
+[[package]]
 name = "arraydeque"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1088,6 +1101,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7eff00be299a18769011411c9def0d827e8f2d7bf0c3dbf53633147a8867fd1f"
 dependencies = [
  "no_std_io2",
+]
+
+[[package]]
+name = "blake2"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
+dependencies = [
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -3539,14 +3561,13 @@ dependencies = [
 
 [[package]]
 name = "git2"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddddbf932745a6be37109b6112d3ee09696106f848449069d3a57bba937ab82e"
+checksum = "c497be5cd0f0d090cea6eb2dfc4a241900a884379509ab78d7cca2a30f5b8150"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
  "libgit2-sys",
- "log",
 ]
 
 [[package]]
@@ -3720,7 +3741,7 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.8.1"
-source = "git+https://github.com/sikemux/gpui-kit?rev=7183be41b34d66a68bdb0f0f25483185d51c5631#7183be41b34d66a68bdb0f0f25483185d51c5631"
+source = "git+https://github.com/sikemux/gpui-kit?rev=03b284413b01316eeceaf855d98df61a6ad6db42#03b284413b01316eeceaf855d98df61a6ad6db42"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -3768,7 +3789,7 @@ dependencies = [
 [[package]]
 name = "gpui-component"
 version = "0.8.1"
-source = "git+https://github.com/sikemux/gpui-kit?rev=7183be41b34d66a68bdb0f0f25483185d51c5631#7183be41b34d66a68bdb0f0f25483185d51c5631"
+source = "git+https://github.com/sikemux/gpui-kit?rev=03b284413b01316eeceaf855d98df61a6ad6db42#03b284413b01316eeceaf855d98df61a6ad6db42"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3815,7 +3836,7 @@ dependencies = [
 [[package]]
 name = "gpui-component-macros"
 version = "0.8.1"
-source = "git+https://github.com/sikemux/gpui-kit?rev=7183be41b34d66a68bdb0f0f25483185d51c5631#7183be41b34d66a68bdb0f0f25483185d51c5631"
+source = "git+https://github.com/sikemux/gpui-kit?rev=03b284413b01316eeceaf855d98df61a6ad6db42#03b284413b01316eeceaf855d98df61a6ad6db42"
 dependencies = [
  "proc-macro-crate 3.5.0",
  "proc-macro2",
@@ -3907,7 +3928,7 @@ dependencies = [
 [[package]]
 name = "gpui-kit"
 version = "0.8.1"
-source = "git+https://github.com/sikemux/gpui-kit?rev=7183be41b34d66a68bdb0f0f25483185d51c5631#7183be41b34d66a68bdb0f0f25483185d51c5631"
+source = "git+https://github.com/sikemux/gpui-kit?rev=03b284413b01316eeceaf855d98df61a6ad6db42#03b284413b01316eeceaf855d98df61a6ad6db42"
 dependencies = [
  "gpui-base",
  "gpui-component",
@@ -3920,7 +3941,7 @@ dependencies = [
 [[package]]
 name = "gpui-kit-assets"
 version = "0.8.1"
-source = "git+https://github.com/sikemux/gpui-kit?rev=7183be41b34d66a68bdb0f0f25483185d51c5631#7183be41b34d66a68bdb0f0f25483185d51c5631"
+source = "git+https://github.com/sikemux/gpui-kit?rev=03b284413b01316eeceaf855d98df61a6ad6db42#03b284413b01316eeceaf855d98df61a6ad6db42"
 dependencies = [
  "anyhow",
  "gpui-pre",
@@ -3951,7 +3972,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -4023,7 +4044,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-apple"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "anyhow",
  "async-task",
@@ -4064,7 +4085,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-bench-metrics"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "anyhow",
  "criterion",
@@ -4075,7 +4096,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-collections"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "gpui-pre-util",
  "indexmap 2.14.2",
@@ -4085,7 +4106,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-derive-refineable"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4095,7 +4116,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-http-client"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4113,7 +4134,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-linux"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -4157,7 +4178,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-macos"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -4195,7 +4216,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-macros"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -4206,7 +4227,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-platform"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "anyhow",
  "gpui-pre",
@@ -4219,7 +4240,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-refineable"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "gpui-pre-derive-refineable",
 ]
@@ -4277,7 +4298,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-scheduler"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "async-task",
  "backtrace",
@@ -4293,7 +4314,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-shared-string"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "schemars 1.2.2",
  "serde",
@@ -4303,7 +4324,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-sum-tree"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "gpui-pre-ztracing",
  "heapless",
@@ -4314,7 +4335,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-util"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "anyhow",
  "log",
@@ -4354,7 +4375,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-wgpu"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4382,7 +4403,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-windows"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -4412,7 +4433,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-ztracing"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 dependencies = [
  "gpui-pre-ztracing-macro",
  "tracing",
@@ -4421,7 +4442,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-ztracing-macro"
 version = "0.3.10"
-source = "git+https://github.com/sikemux/gpui?rev=a9ffb98c2e310047785f5982f43440fc86577210#a9ffb98c2e310047785f5982f43440fc86577210"
+source = "git+https://github.com/sikemux/gpui?rev=2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb#2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb"
 
 [[package]]
 name = "gpui-terminal-grid"
@@ -5831,9 +5852,9 @@ dependencies = [
 
 [[package]]
 name = "libgit2-sys"
-version = "0.18.8+1.9.7"
+version = "0.19.0+2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f7c568b25d7489bc3fb2988ed69ab111d2944d2f5fec3d5c987fe545ea97b50"
+checksum = "0124c60fca92c1c21f68e342143c8f40e8731af94856c6bfde41ef0ee2de0750"
 dependencies = [
  "cc",
  "libc",
@@ -7973,6 +7994,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "password-hash"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
+dependencies = [
+ "phc",
+]
+
+[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8143,6 +8173,16 @@ checksum = "e9567389417feee6ce15dd6527a8a1ecac205ef62c2932bcf3d9f6fc5b78b414"
 dependencies = [
  "futures",
  "rustc_version",
+]
+
+[[package]]
+name = "phc"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44dc769b75f93afdddd8c7fa12d685292ddeff1e66f7f0f3a234cf1818afe892"
+dependencies = [
+ "base64ct",
+ "ctutils",
 ]
 
 [[package]]
@@ -9417,18 +9457,18 @@ dependencies = [
 
 [[package]]
 name = "rquickjs"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0a22bf72f515cc4189dd7c63d016f6de92a11eee98ddf7dd64794198f6eb34e"
+checksum = "7a4dcc7db1e888829a16605ecec1c3a9a77aced8f768f2edd8206aabfeeef5eb"
 dependencies = [
  "rquickjs-core",
 ]
 
 [[package]]
 name = "rquickjs-core"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6657979a24d543e5fc66f32cef2f47ca82ce8eb55cec5f7d59a12b7b570bbf24"
+checksum = "4e1d41096cc0f517c0549e590c4aeca7ddde905b5e8db4a30b184210378f5bc5"
 dependencies = [
  "async-lock",
  "hashbrown 0.17.1",
@@ -9438,9 +9478,9 @@ dependencies = [
 
 [[package]]
 name = "rquickjs-sys"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cee271d0eeba64f0915b846cb7ae02e16faf3dfdffdca91731101d9d30fe3423"
+checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
 dependencies = [
  "cc",
 ]
@@ -9656,8 +9696,6 @@ dependencies = [
 [[package]]
 name = "rustls-platform-verifier"
 version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1167586491e2b18b8bfbb293e8180ec17c201c4f076d7cb3070ca964e7598f98"
 dependencies = [
  "core-foundation 0.10.1",
  "core-foundation-sys",
@@ -10399,7 +10437,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-app"
-version = "0.6.8"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -10422,6 +10460,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-web-kit",
+ "serde",
  "serde_json",
  "sha2 0.11.0",
  "sikemux-accounts",
@@ -10525,8 +10564,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "sikemux-browserd"
+version = "0.6.2"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sikemux-base",
+ "sikemux-browser",
+ "sikemux-calls",
+ "sikemux-client",
+ "sikemux-pages",
+ "sikemux-process",
+ "sikemux-view",
+ "sikemux-wire",
+ "tokio",
+]
+
+[[package]]
 name = "sikemux-buildinfo"
-version = "0.6.8"
+version = "0.6.2"
 dependencies = [
  "hex",
  "sha2 0.11.0",
@@ -10595,6 +10652,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "sikemux-crypto",
  "sikemux-wire",
  "socket2",
  "thiserror 1.0.69",
@@ -10641,6 +10699,7 @@ dependencies = [
  "sikemux-chat",
  "sikemux-client",
  "sikemux-corekit",
+ "sikemux-crypto",
  "sikemux-drivers",
  "sikemux-fold",
  "sikemux-git",
@@ -10714,8 +10773,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sikemux-crypto"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "curve25519-dalek",
+ "hex",
+ "icu_normalizer",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "zeroize",
+]
+
+[[package]]
 name = "sikemux-desktop"
-version = "0.6.8"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -10732,7 +10807,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-desktop-helper"
-version = "0.6.8"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "block2 0.6.2",
@@ -10826,7 +10901,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-gpui"
-version = "0.6.8"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -10916,7 +10991,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-host"
-version = "0.6.8"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -10967,7 +11042,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-hostkit"
-version = "0.6.8"
+version = "0.6.2"
 dependencies = [
  "backtrace",
  "crash-context",
@@ -11338,7 +11413,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-release"
-version = "0.6.8"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "minisign-verify",
@@ -11348,12 +11423,11 @@ dependencies = [
 
 [[package]]
 name = "sikemux-remote"
-version = "0.6.8"
+version = "0.6.2"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "block2 0.6.2",
- "curve25519-dalek",
  "futures-util",
  "hex",
  "iroh",
@@ -11369,6 +11443,7 @@ dependencies = [
  "sikemux-chat",
  "sikemux-client",
  "sikemux-corekit",
+ "sikemux-crypto",
  "sikemux-fold",
  "sikemux-keychain",
  "sikemux-loopback",
@@ -11464,7 +11539,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-simulator"
-version = "0.6.8"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -11506,7 +11581,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-trust"
-version = "0.6.8"
+version = "0.6.2"
 dependencies = [
  "getrandom 0.3.4",
  "hex",
@@ -11519,7 +11594,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-trust-service"
-version = "0.6.8"
+version = "0.6.2"
 dependencies = [
  "minisign-verify",
  "semver",
@@ -11533,7 +11608,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-tui"
-version = "0.6.8"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
@@ -11572,7 +11647,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-voice"
-version = "0.6.8"
+version = "0.6.2"
 dependencies = [
  "hex",
  "objc2-foundation 0.3.2",
@@ -15486,7 +15561,7 @@ dependencies = [
  "indexmap 2.14.2",
  "libc",
  "memchr",
- "nix 0.31.3",
+ "nix 0.32.0",
  "typed-path",
  "windows-sys 0.61.2",
  "zeroize",

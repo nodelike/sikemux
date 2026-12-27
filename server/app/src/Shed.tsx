@@ -7,7 +7,7 @@ import type {
 } from "@sikemux/protocol";
 import { formatDay } from "./shared/lib/format";
 import { IconCube, IconLock } from "@shared/ui/Icons";
-import { useEffect, useState, type MouseEvent } from "react";
+import { useEffect, useState } from "react";
 
 import {
   NOT_OPEN,
@@ -20,8 +20,16 @@ import { useClient } from "./client.ts";
 import { BilledSwitch } from "./BilledSwitch.tsx";
 import { money, priceOf, productOf, SHED_WORDS, times } from "./money.ts";
 import { BILLING } from "./navigation.ts";
-import { Btn, btnClass, Section, Problem, Row, Rows, Tile } from "./ui.tsx";
-import "./billing.css";
+import {
+  Btn,
+  btnClass,
+  Problem,
+  Row,
+  Rows,
+  Section,
+  Tile,
+  type Follow,
+} from "./kit/index.ts";
 
 type Loaded = {
   catalog: BillingCatalog;
@@ -82,10 +90,8 @@ export function ShedBoxes({
   const forSale = buying && boxes.length > 0;
   const [interval, setInterval] = useState<BillingInterval>("month");
   if (!forSale && bought.length === 0) return null;
-  const one = bought.length === 1 && bought[0]?.quantity === 1;
   return (
     <Section
-      className="shed-boxes"
       label="Shed boxes"
       aside={
         forSale ? (
@@ -97,13 +103,12 @@ export function ShedBoxes({
         ) : null
       }
       foot={
-        <span className="staff-only">
-          <IconLock size={12} />
-          Staff only until boxes are provisioned.
-          {bought.length > 0
-            ? ` Nothing is provisioned behind ${one ? "this box" : "these boxes"} yet: no machine runs, and nothing is used. Boxes join your Hosts the day they ship.`
-            : " Nothing runs behind a bought box yet."}
-        </span>
+        buying ? (
+          <span className="staff-only fine">
+            <IconLock size={12} />
+            Staff preview. No machine runs behind a box yet.
+          </span>
+        ) : null
       }
     >
       <Rows>
@@ -154,13 +159,13 @@ function Buy({
             wrap
             lead={
               <Tile>
-                <IconCube size={14} />
+                <IconCube size={15} />
               </Tile>
             }
             name={
               <>
                 {product.name}
-                {words ? <span className="soft">{words.tag}</span> : null}
+                {words ? <span className="dim">{words.tag}</span> : null}
               </>
             }
             detail={words?.line}
@@ -192,7 +197,7 @@ function Buy({
           picked ? (
             `${picked.count} × ${picked.product.name}`
           ) : (
-            <span className="soft">
+            <span className="dim">
               {canBuy ? "Pick how many boxes you want" : NOT_OPEN}
             </span>
           )
@@ -214,7 +219,6 @@ function Buy({
             ) : null}
             <Btn
               small
-              quiet={!ready}
               disabled={!ready}
               busy={checkout.busy}
               onClick={() => {
@@ -240,27 +244,20 @@ function Buy({
 }
 
 /** On Hosts (staff only): bought Shed boxes, or the sizes for sale. */
-export function ShedNotHost({
-  follow,
-}: {
-  follow: (to: string) => (event: MouseEvent<HTMLAnchorElement>) => void;
-}) {
+export function ShedNotHost({ follow }: { follow: Follow }) {
   const load = useShed();
   const checkout = useCheckout();
   const [buyingId, setBuyingId] = useState<string>();
   if (!load) return null;
   const bought = boxesOf(load);
-  const aside = (
-    <span className="note">Staff only until boxes are provisioned</span>
-  );
+  const aside = <span className="fine">Staff preview</span>;
   if (bought.length > 0) {
-    const one = bought.length === 1 && bought[0]?.quantity === 1;
     return (
       <Section
         label="Shed"
         count={bought.length}
         aside={aside}
-        foot={`Nothing is provisioned behind ${one ? "this box" : "these boxes"} yet. ${one ? "It joins" : "They join"} this list once boxes ship.`}
+        foot="No machine runs behind a box yet."
       >
         <Rows>
           {bought.map((sub) => {
@@ -280,16 +277,20 @@ export function ShedNotHost({
             return (
               <Row
                 key={sub.id}
-                lead={<IconCube size={22} className="host-ic" />}
+                lead={
+                  <Tile>
+                    <IconCube size={15} />
+                  </Tile>
+                }
                 name={product?.name ?? sub.product}
                 detail={detail || undefined}
                 end={
                   <>
-                    <span className="note">
+                    <span className="fine">
                       Next bill {formatDay(sub.currentPeriodEnd, "long")}
                     </span>
                     <a
-                      className={btnClass({ small: true, quiet: true })}
+                      className={btnClass({ small: true })}
                       href={BILLING}
                       onClick={follow(BILLING)}
                     >
@@ -310,43 +311,54 @@ export function ShedNotHost({
   if (boxes.length === 0) return null;
   return (
     <Section label="Shed" aside={aside}>
-      <div className="shed-grid">
-        {boxes.map((product, index) => {
+      <Rows>
+        {boxes.map((product) => {
           const price = priceOf(product, "month");
           const words = SHED_WORDS[product.id];
           return (
-            <div key={product.id}>
-              <b>{product.name}</b>
-              {words ? <span>{words.tag}</span> : null}
-              {words ? <span>{words.line}</span> : null}
-              {price ? (
-                <strong>
-                  {money(price, { cents: false })}
-                  <small> a month</small>
-                </strong>
-              ) : null}
-              <Btn
-                small
-                quiet={index !== 1}
-                disabled={!load.overview.canBuy || !price}
-                busy={buyingId === product.id && checkout.busy}
-                onClick={() => {
-                  setBuyingId(product.id);
-                  void checkout.go((routes) =>
-                    routes.startCheckout({
-                      product: product.id,
-                      interval: "month",
-                      quantity: 1,
-                    }),
-                  );
-                }}
-              >
-                {load.overview.canBuy ? "Buy" : NOT_OPEN}
-              </Btn>
-            </div>
+            <Row
+              key={product.id}
+              wrap
+              lead={
+                <Tile>
+                  <IconCube size={15} />
+                </Tile>
+              }
+              name={
+                <>
+                  {product.name}
+                  {words ? <span className="dim">{words.tag}</span> : null}
+                </>
+              }
+              detail={words?.line}
+              end={
+                <>
+                  {price ? (
+                    <span>{money(price, { cents: false })} a month</span>
+                  ) : null}
+                  <Btn
+                    small
+                    disabled={!load.overview.canBuy || !price}
+                    busy={buyingId === product.id && checkout.busy}
+                    onClick={() => {
+                      setBuyingId(product.id);
+                      void checkout.go((routes) =>
+                        routes.startCheckout({
+                          product: product.id,
+                          interval: "month",
+                          quantity: 1,
+                        }),
+                      );
+                    }}
+                  >
+                    {load.overview.canBuy ? "Buy" : NOT_OPEN}
+                  </Btn>
+                </>
+              }
+            />
           );
         })}
-      </div>
+      </Rows>
       <Problem>{checkout.problem}</Problem>
     </Section>
   );

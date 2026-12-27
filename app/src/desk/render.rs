@@ -82,7 +82,7 @@ pub(super) fn idle_blank(tab: &sikemux_browser::BrowserTab) -> bool {
 }
 
 fn loading_artifact(tab: &sikemux_browser::BrowserTab) -> bool {
-    tab.loading && tab.local_file.as_deref().and_then(page_id_of).is_some()
+    tab.loading && !tab.document_ready && tab.local_file.as_deref().and_then(page_id_of).is_some()
 }
 
 fn artifact_loading(focus: Option<&FocusHandle>, cx: &App) -> AnyElement {
@@ -149,7 +149,9 @@ fn elsewhere(bench: &Workbench, host: &str, cx: &mut Context<Workbench>) -> AnyE
 pub(crate) fn page_focus(bench: &Workbench, agent: &str, cx: &App) -> Option<FocusHandle> {
     let desks = bench.desks.read(cx);
     match bench.desk_kind(agent, cx) {
-        DeskKind::Pages => desks.pages.get(agent).map(|page| page.focus.clone()),
+        DeskKind::Pages => desks
+            .page(bench.window_id, agent)
+            .map(|page| page.focus.clone()),
         DeskKind::Tasks => {
             (desks.work_pages.get(agent)).map(|page| crate::work::focus_of(page, cx))
         }
@@ -166,7 +168,10 @@ pub fn pane(
 ) -> AnyElement {
     if let crate::hosts::Place::Account(host) = drawn.place {
         let desks = bench.desks.read(cx);
-        if desks.mods_on(agent).next().is_none() && !desks.has_tabs(agent) {
+        if desks.mods_on(agent).next().is_none()
+            && desks.terminals_on(agent).next().is_none()
+            && !desks.has_tabs(agent)
+        {
             return elsewhere(bench, host, cx);
         }
     }
@@ -518,17 +523,27 @@ fn head(
                 );
                 (crate::files::file_glyph(&name, cx), name)
             }
-            DeskItem::Terminal { session, title } => {
-                let id = session.to_string();
+            DeskItem::Terminal {
+                place,
+                session,
+                title,
+            } => {
                 let (icon, tint) =
-                    crate::tabs::view_mark(bench, PaneKind::Terminal, &id, Tokens::get(cx));
-                let shell = (bench.desks.read(cx).shells.contains(session))
-                    .then(|| bench.session(&id))
-                    .flatten();
-                (
-                    ui::picture(icon, 13., tint),
-                    shell.map_or_else(|| title.clone(), crate::terminal::name_of),
-                )
+                    crate::tabs::terminal_mark(bench, place, *session, Tokens::get(cx));
+                let shell = (bench
+                    .desks
+                    .read(cx)
+                    .shells
+                    .contains(&(place.clone(), *session)))
+                .then(|| bench.session_at(place, *session))
+                .flatten();
+                let port = shell.and_then(|shell| bench.served_by(place, shell.id));
+                let name = shell.map_or_else(|| title.clone(), crate::terminal::desk_name_of);
+                let label = match port {
+                    Some((port, _)) => format!("{name} :{port}"),
+                    None => name,
+                };
+                (ui::picture(icon, 13., tint), label)
             }
             DeskItem::Mod(id) => {
                 let info = bench.mod_info(id);
@@ -728,7 +743,9 @@ fn add_menu(agent: &str, cx: &Context<Workbench>) -> impl IntoElement {
             };
             let here = workbench.read(cx).place() == crate::hosts::Place::This;
             let mods = mods_for(workbench.read(cx));
-            let popup = (Opening::all().filter(|_| here)).fold(popup, |popup, opening| {
+            let openings = Opening::all()
+                .filter(|opening| here || matches!(opening, Opening::Browser | Opening::Terminal));
+            let popup = openings.fold(popup, |popup, opening| {
                 let (bench, agent) = (bench.clone(), agent.clone());
                 popup.item(
                     ui::MenuRow::new(opening.label())
@@ -741,9 +758,9 @@ fn add_menu(agent: &str, cx: &Context<Workbench>) -> impl IntoElement {
                         }),
                 )
             });
-            let popup = match here && !mods.is_empty() {
-                true => popup.separator(),
-                false => popup,
+            let popup = match mods.is_empty() {
+                true => popup,
+                false => popup.separator(),
             };
             mods.into_iter().fold(popup, |popup, (id, name, icon)| {
                 let (bench, agent) = (bench.clone(), agent.clone());
@@ -986,10 +1003,10 @@ fn pages_desk(
                 window,
                 cx,
             ),
-            DeskItem::Terminal { session, .. } => crate::terminal::pane_for_desk(
+            DeskItem::Terminal { place, session, .. } => crate::terminal::pane_for_desk(
                 bench,
                 &cx.entity(),
-                &crate::hosts::Place::This,
+                &place,
                 &session.to_string(),
                 cx,
             ),
@@ -1027,15 +1044,14 @@ fn pages_desk(
                 Some((id.to_owned(), title, Some(tab.id.clone())))
             })
         });
-    let older_bar = artifact.as_ref().and_then(|(id, _, tab)| {
+    let older = artifact.as_ref().and_then(|(id, _, tab)| {
         let standing = bench.pages.standing(id).filter(|standing| standing.older)?;
         let shown = versions::Shown {
             agent: agent.to_owned(),
             id: id.clone(),
             tab: tab.clone()?,
         };
-        let narrow = desks.bar_narrow(agent);
-        Some(versions::banner(shown, &standing, narrow, cx))
+        Some((shown, standing, desks.bar_narrow(agent)))
     });
     let shown = opening
         .as_ref()
@@ -1062,32 +1078,34 @@ fn pages_desk(
     let asked = (shown.as_deref()).and_then(|page| bench.asked_about(page, agent, cx));
     let shown_front = front.filter(|_| opening.is_none());
     let is_projected = projected_front.is_some();
-    let bar = second_row(cx)
-        .map(|bar| match artifact {
-            Some((id, title, tab_id)) => artifact_bar::populate(
-                bar,
-                bench,
-                agent,
-                artifact_bar::ArtifactBarInput {
-                    id,
-                    title,
-                    owner: front_owner.to_owned(),
-                    tab_id,
-                    asked_call_id: asked.map(|call| call.id),
-                },
-                cx,
-            ),
-            None => navigation(
-                bar,
-                bench,
-                agent,
-                front_owner,
-                is_projected,
-                shown_front,
-                window,
-                cx,
-            ),
-        })
+    let snip = (opening.is_none()).then(|| snip_toggle(bench, agent, cx));
+    let external = shown_front.and_then(external_address);
+    let bar = second_row(cx).map(|bar| match artifact {
+        Some((id, title, tab_id)) => artifact_bar::populate(
+            bar,
+            bench,
+            agent,
+            artifact_bar::ArtifactBarInput {
+                id,
+                title,
+                owner: front_owner.to_owned(),
+                tab_id,
+                asked_call_id: asked.map(|call| call.id),
+                snip,
+                external,
+            },
+            cx,
+        ),
+        None => navigation(
+            bar,
+            bench,
+            agent,
+            front_owner,
+            is_projected,
+            shown_front,
+            window,
+            cx,
+        )
         .children(shown_front.map(|tab| width::chip(bench, front_owner, &tab.id, cx)))
         .children(handoff_pill(
             bench,
@@ -1097,10 +1115,8 @@ fn pages_desk(
             cx,
         ))
         .children(blind_fill_pill(bench, front_owner, shown_front, cx))
-        .when(opening.is_none(), |bar| {
-            bar.child(snip_toggle(bench, agent, cx))
-        })
-        .children(shown_front.and_then(external_address).map(|address| {
+        .children(snip)
+        .children(external.map(|address| {
             IconButton::new(
                 "desk-open-external",
                 Icon::ExternalLink,
@@ -1108,17 +1124,31 @@ fn pages_desk(
             )
             .glyph(13.)
             .on_click(move |_, _, cx| cx.open_url(&address))
-        }));
-    let ribbon = projected_front
-        .as_ref()
-        .filter(|_| opening.is_none())
-        .map(|item| takeover_ribbon(bench, item, cx))
-        .or_else(|| {
-            received_sender
-                .as_ref()
-                .filter(|_| opening.is_none())
-                .map(|(page_id, sender)| received_item_ribbon(bench, page_id, sender, cx))
-        });
+        })),
+    });
+    let dialog = shown_front.filter(|tab| tab.dialog.is_some());
+    let takeover = projected_front.as_ref().filter(|_| opening.is_none());
+    let received = received_sender.as_ref().filter(|_| opening.is_none());
+    let more = [
+        dialog.is_some(),
+        takeover.is_some(),
+        older.is_some(),
+        received.is_some(),
+    ]
+    .into_iter()
+    .filter(|waiting| *waiting)
+    .count()
+    .saturating_sub(1);
+    // The page is held until its dialog is answered, so that comes first. Who sent it can wait.
+    let notice = if dialog.is_some() {
+        dialog::banner(bench, front_owner, dialog, more, cx)
+    } else if let Some(item) = takeover {
+        Some(takeover_ribbon(bench, item, more, cx))
+    } else if let Some((shown, standing, narrow)) = older {
+        Some(versions::banner(shown, &standing, narrow, more, cx))
+    } else {
+        received.map(|(page_id, sender)| received_item_ribbon(bench, page_id, sender, cx))
+    };
     let borrowed_view = match (
         opening.is_none() && !no_pages,
         borrowed_target.as_deref(),
@@ -1126,8 +1156,7 @@ fn pages_desk(
         bench
             .desks
             .read(cx)
-            .pages
-            .get(agent)
+            .page(bench.window_id, agent)
             .map(|page| page.focus.clone()),
     ) {
         (true, Some(target_desk), Some(tab), Some(focus)) => {
@@ -1135,7 +1164,7 @@ fn pages_desk(
         }
         _ => None,
     };
-    let page = bench.desks.read(cx).pages.get(agent);
+    let page = bench.desks.read(cx).page(bench.window_id, agent);
     let show_bar = !no_pages || opening.is_some();
     let body = div()
         .flex_1()
@@ -1193,16 +1222,13 @@ fn pages_desk(
         .children(foot)
         .children(find::bar(bench, agent, cx))
         .children(address::overlay(bench, agent, cx));
-    let dialog_bar = dialog::banner(bench, front_owner, shown_front, cx);
     div()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
         .when(show_bar, |content| content.child(bar))
-        .children(ribbon)
-        .children(older_bar)
-        .children(dialog_bar)
+        .children(notice)
         .child(body)
         .into_any_element()
 }
@@ -1235,6 +1261,16 @@ pub(super) fn handover_tooltip(handle: Option<&str>) -> String {
         Some(who) => t!("Handed over by @{who}", who = who),
         None => t!("Handed over by an agent").to_owned(),
     }
+}
+
+/// How many notices wait behind the one shown, said beside its buttons.
+pub(super) fn more_notices(more: usize, cx: &App) -> Option<impl IntoElement> {
+    let label = match more {
+        0 => return None,
+        1 => t!("1 more notice").to_owned(),
+        count => t!("{count} more notices", count = count),
+    };
+    Some(ui::meta(label, cx).flex_none())
 }
 
 /// Quiet inline attribution ribbon above an artifact or read-only chat snapshot sent by a teammate.
@@ -1336,6 +1372,7 @@ fn received_item_ribbon(
 fn takeover_ribbon(
     bench: &Workbench,
     projected: &ProjectedTab,
+    more: usize,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
@@ -1399,6 +1436,7 @@ fn takeover_ribbon(
                 .flex()
                 .items_center()
                 .gap(SPACE_1H)
+                .children(more_notices(more, cx))
                 .child(
                     ui::Button::new(
                         SharedString::from(format!("takeover-return-{tab_id}")),
@@ -1508,7 +1546,7 @@ fn navigation(
     cx: &Context<Workbench>,
 ) -> gpui_kit::Div {
     let t = Tokens::get(cx).clone();
-    let page = bench.desks.read(cx).pages.get(agent);
+    let page = bench.desks.read(cx).page(bench.window_id, agent);
     let front_tab_id = front.map(|tab| tab.id.clone());
     let (back_owner, back_tab) = (front_owner.to_owned(), front_tab_id.clone());
     let (fwd_owner, fwd_tab) = (front_owner.to_owned(), front_tab_id.clone());
@@ -1891,7 +1929,6 @@ fn work_page(
 }
 
 fn tasks_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> AnyElement {
-    let sheet = crate::task_sheet::sheet_over(bench, cx);
     let page = work_page(bench, agent, cx);
     div()
         .relative()
@@ -1911,16 +1948,12 @@ fn tasks_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> An
                         .px(SPACE_2)
                         .gap(SPACE_2)
                         .child(crate::work::band(&page, bench, cx))
-                        .child(
-                            crate::task_share::button(bench, agent, cx)
-                                .unwrap_or_else(|| div().flex_1().into_any_element()),
-                        )
+                        .child(div().flex_1())
                         .children(crate::work::search_of(&page, cx))
                         .children(crate::work::more(&page, bench, cx)),
                 )
                 .child(div().flex_1().min_h_0().child(page)),
         )
-        .children(sheet)
         .into_any_element()
 }
 
@@ -1968,7 +2001,7 @@ mod tests {
     use gpui_kit::prelude::FluentBuilder;
     use sikemux_browser::BrowserTab;
 
-    use super::{drop_hint, tab_shows_agent_driving};
+    use super::{drop_hint, loading_artifact, tab_shows_agent_driving};
 
     fn browser_tab(id: &str, acting: bool) -> BrowserTab {
         BrowserTab {
@@ -1977,6 +2010,7 @@ mod tests {
             url: format!("https://{id}.example.com"),
             active: false,
             loading: false,
+            document_ready: false,
             can_go_back: false,
             can_go_forward: false,
             favicon: None,
@@ -2162,5 +2196,27 @@ mod tests {
         });
         assert_eq!(*desk_drops.borrow(), vec![vec![doc]]);
         assert_eq!(composer_drops.borrow().len(), 1);
+    }
+
+    #[test]
+    fn loading_artifact_unmasks_once_document_is_ready_even_while_subresources_load() {
+        let mut artifact = browser_tab("artifact", false);
+        artifact.local_file = Some(PathBuf::from(
+            "/tmp/pages/14cc51e298c84e87b06f23baaac7f481.html",
+        ));
+        artifact.loading = true;
+        artifact.document_ready = false;
+        assert!(loading_artifact(&artifact));
+
+        artifact.document_ready = true;
+        assert!(!loading_artifact(&artifact));
+
+        artifact.loading = false;
+        assert!(!loading_artifact(&artifact));
+
+        let mut web = browser_tab("web", false);
+        web.loading = true;
+        web.document_ready = false;
+        assert!(!loading_artifact(&web));
     }
 }

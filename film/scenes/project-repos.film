@@ -1,0 +1,59 @@
+# Projects with several repositories and with none: Changes and its switcher, the project's
+# settings, and the New project sheet.
+stage 1440 900
+window 1440 900
+prefer paneImage null
+project storefront line-shop
+chat Flint
+title "Fix the rounding in cart totals"
+project warehouse line-shop
+core attachProjectRepo {"projectId":"storefront","path":"$project"}
+core removeProject {"path":"$project"}
+project payments line-shop
+core attachProjectRepo {"projectId":"storefront","path":"$project"}
+core removeProject {"path":"$project"}
+core newProject {"name":"Finance"}
+core activateProject {"project":"storefront"}
+settle 6
+click 100,255
+settle 8
+snap project-repos-changes
+click 390,68
+move 700,700
+settle 2
+snap project-repos-switcher
+key escape
+settle 1
+key cmd-alt-6
+settle 2
+click 751,69
+move 700,860
+settle 2
+snap project-repos-settings
+click 74,393
+settle 3
+move 700,860
+settle 1
+snap project-repos-none
+key cmd-alt-3
+settle 3
+snap project-repos-none-changes
+key cmd-alt-6
+settle 2
+click 673,69
+move 700,860
+settle 2
+snap project-repos-none-settings
+key cmd-o
+settle 2
+click "New project…"
+settle 2
+type "Hiring"
+settle 1
+snap project-repos-new
+click "None"
+settle 1
+snap project-repos-new-none
+click "Existing"
+settle 1
+snap project-repos-new-existing

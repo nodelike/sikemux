@@ -123,6 +123,7 @@ pub(crate) async fn terminal_agent(
         }
     }
     let profile = command.profile.as_ref();
+    let mirror_provider = agent_type.clone();
     let spec = AgentSpec {
         provider: agent_type,
         executable_path: None,
@@ -151,6 +152,16 @@ pub(crate) async fn terminal_agent(
     spawn.env.extend(launch.env);
     let cwd = PathBuf::from(spawn.cwd.clone().unwrap_or_default());
     super::yolo_policy::enforce_terminal_args(core, &cwd, &mut command.args);
+    let mirror_dirs = super::memory::mirror::ensure_permitted_scope_dirs_for_project(
+        core,
+        &cwd.to_string_lossy(),
+    );
+    sikemux_agents::launch::skills::apply_research_mirrors(
+        &mirror_provider,
+        &mirror_dirs,
+        &mut command.args,
+        &mut listed,
+    );
     let grant = core
         .model_proxy()
         .grant(
@@ -244,9 +255,7 @@ async fn launch_terminal(
     if by_hand(&agent.provider) && !first {
         return Err(TERMINAL_FIRST_ONLY.into());
     }
-    if let Some(reason) =
-        super::yolo_policy::check_cli_provider(core, &agent.cwd, &agent.provider).denied_reason()
-    {
+    if let Some(reason) = super::yolo_policy::refuses_agent(core, &agent.cwd, &agent.provider) {
         return Err(CoreError::from(reason));
     }
     let (permission_mode, _) =
@@ -335,6 +344,16 @@ pub(crate) fn own_tools(core: &Core, launch: &mut ChatLaunch) {
         .insert(vars::AGENT_ID.into(), launch.agent_id.clone());
     let temp = own_temp(core, &launch.agent_id);
     launch.env.extend(temp);
+    let mirror_dirs = super::memory::mirror::ensure_permitted_scope_dirs_for_project(
+        core,
+        &launch.cwd.to_string_lossy(),
+    );
+    sikemux_agents::launch::skills::apply_research_mirrors(
+        &launch.provider,
+        &mirror_dirs,
+        &mut launch.args,
+        &mut launch.env,
+    );
     let Some(tools) = tools(core) else {
         return;
     };
@@ -451,9 +470,7 @@ pub(crate) async fn start(
     mut chosen: Launch,
 ) -> CoreResult<Arc<chat::Chat>> {
     let provider_kind = LauncherId::parse(&chosen.launcher).kind;
-    if let Some(reason) =
-        super::yolo_policy::check_cli_provider(core, &chosen.cwd, provider_kind).denied_reason()
-    {
+    if let Some(reason) = super::yolo_policy::refuses_agent(core, &chosen.cwd, provider_kind) {
         return Err(CoreError::from(reason));
     }
     let notice = place(core, &mut chosen).await;
@@ -523,7 +540,7 @@ pub(crate) async fn start(
     }
     let started = chat::begin_as(core, launch, by, Some(launcher_id), starting)?;
     core.changed(What::Event(&Event::ChatBegun {
-        chat: started.info(),
+        chat: Box::new(started.info()),
     }));
     Ok(started)
 }
@@ -588,6 +605,11 @@ async fn place(core: &Arc<Core>, chosen: &mut Launch) -> Option<Value> {
         person: false,
         cwd: Some(chosen.cwd.clone()),
     };
+    let chosen_id = book.chosen(&kind);
+    let chosen_stuck = || {
+        !crate::agent_accounts::can_keep(&book, &kind, &chosen_id, &chosen.cwd)
+            || super::agent_accounts::is_full(&book, &kind, &chosen_id, model.as_deref())
+    };
     let placed = if book.smart {
         let freshening = super::agent_accounts::freshen(core.clone(), book.clone(), kind.clone());
         match chosen.waits_for_person {
@@ -595,16 +617,14 @@ async fn place(core: &Arc<Core>, chosen: &mut Launch) -> Option<Value> {
             false => freshening.await,
         }
         super::agent_accounts::placement(&book, &kind, &chat, |_| true).or_else(|| {
-            let chosen_id = book.chosen(&kind);
-            super::agent_accounts::is_full(&book, &kind, &chosen_id, model.as_deref())
+            chosen_stuck()
                 .then(|| super::agent_accounts::with_quota(&book, &kind, &chat))
                 .flatten()
         })
     } else if by_hand(&kind) {
         None
     } else {
-        let chosen_id = book.chosen(&kind);
-        super::agent_accounts::is_full(&book, &kind, &chosen_id, model.as_deref())
+        chosen_stuck()
             .then(|| super::agent_accounts::with_quota(&book, &kind, &chat))
             .flatten()
     }?;
@@ -618,7 +638,7 @@ async fn place(core: &Arc<Core>, chosen: &mut Launch) -> Option<Value> {
     let label = book
         .with_built_ins()
         .profile(&placed.id)
-        .map_or(launcher.label, |profile| profile.name.clone());
+        .map_or(launcher.label, crate::agent_accounts::known_name);
     Some(json!({
         "sessionUpdate": UpdateKind::AccountSwitched,
         "account": placed.id,
@@ -673,9 +693,12 @@ pub(crate) async fn start_agent(
             briefed: true,
             notice: None,
         };
+        if let Some(why) = super::yolo_policy::kept_elsewhere(core, &launch.cwd) {
+            return Err(why.into());
+        }
         let started = chat::start(core, launch, origin, None, starting)?;
         core.changed(What::Event(&Event::ChatBegun {
-            chat: started.info(),
+            chat: Box::new(started.info()),
         }));
         core.changed(What::View);
         super::hosts::route::rows_moved(core);
@@ -722,9 +745,7 @@ pub(crate) async fn restart_untracked(
     core: &Arc<Core>,
     plan: crate::server::chat_above::RestartChat,
 ) -> CoreResult<()> {
-    if let Some(reason) =
-        super::yolo_policy::check_cli_provider(core, &plan.cwd, &plan.provider).denied_reason()
-    {
+    if let Some(reason) = super::yolo_policy::refuses_agent(core, &plan.cwd, &plan.provider) {
         return Err(CoreError::from(reason));
     }
     let same_kind_launcher = plan
@@ -771,7 +792,7 @@ pub(crate) async fn restart_untracked(
         super::yolo_policy::enforce_launch(core, &launch.cwd, plan.permission_mode);
     launch.permission_mode = clamped_mode;
     core.chats().resets.cancel(&plan.agent_id);
-    core.chats().stop(&plan.agent_id);
+    core.chats().stop_and_wait(&plan.agent_id).await;
     let origin = chat::Origin {
         started_by: plan.started_by,
         launcher,
@@ -783,7 +804,7 @@ pub(crate) async fn restart_untracked(
     };
     let started = chat::start(core, launch, origin, None, starting)?;
     core.changed(What::Event(&Event::ChatBegun {
-        chat: started.info(),
+        chat: Box::new(started.info()),
     }));
     core.changed(What::View);
     super::hosts::route::rows_moved(core);
@@ -798,7 +819,7 @@ pub(crate) async fn restart_untracked(
 pub(crate) async fn start_asked(core: &Arc<Core>, params: StartParams) -> CoreResult<()> {
     let waiting = (core.chats().running(&params.agent_id)).is_ok_and(|chat| chat.unstarted());
     if params.again && waiting {
-        core.chats().stop(&params.agent_id);
+        core.chats().stop_and_wait(&params.agent_id).await;
     }
     start_saved(core, &params.agent_id, params.waits_for_person).await
 }
@@ -864,7 +885,7 @@ pub(crate) async fn wake_chat(core: &Arc<Core>, agent_id: String) -> CoreResult<
             let _ = core
                 .workspaces()
                 .edit_agent(&agent_id, |agent| agent.resume_id = None);
-            core.chats().stop(&agent_id);
+            core.chats().stop_and_wait(&agent_id).await;
             wake_chat_once(core, &agent_id).await
         }
         Err(error) => Err(error),
@@ -1031,8 +1052,7 @@ pub(crate) async fn start_new(
     let (cwd, worktree) = resumed.as_ref().map_or((project, None), |resumed| {
         (resumed.cwd.clone(), resumed.worktree.clone())
     });
-    if let Some(reason) = super::yolo_policy::check_cli_provider(core, &cwd, &kind).denied_reason()
-    {
+    if let Some(reason) = super::yolo_policy::refuses_agent(core, &cwd, &kind) {
         return Err(CoreError::from(reason));
     }
     let terminal = (core.workspaces().terminal_launcher(&choice.launcher)).or_else(|| {
@@ -1198,6 +1218,18 @@ pub(crate) async fn spawn(
     mut target: Box<SpawnTarget>,
     started_by: Option<String>,
 ) -> CoreResult<PendingStart> {
+    let folder = match target.as_ref() {
+        SpawnTarget::Task { request } => Some(request.cwd.clone()),
+        SpawnTarget::Terminal(spawn) => (spawn.context.as_ref())
+            .and_then(|context| context.project.clone())
+            .filter(|project| !project.is_empty())
+            .or_else(|| spawn.cwd.clone()),
+    };
+    if let Some(why) =
+        folder.and_then(|folder| super::yolo_policy::kept_elsewhere(&core, Path::new(&folder)))
+    {
+        return Err(why.into());
+    }
     let mut model_grant = None;
     if let SpawnTarget::Terminal(spawn) = target.as_mut() {
         core.spares().note_size(spawn.cols, spawn.rows);
@@ -1336,6 +1368,7 @@ async fn prepare_containment(
     } else {
         cwd
     };
+    let workspace_root_str = workspace_root.to_string_lossy().into_owned();
     let mut policy = match mode {
         sikemux_sandbox::SandboxMode::ReadOnly => {
             sikemux_sandbox::SandboxPolicy::read_only(workspace_root)
@@ -1347,7 +1380,13 @@ async fn prepare_containment(
     };
     policy = policy
         .with_network(network)
-        .with_require_enforced(org_policy.enforce_fail_closed);
+        .with_require_enforced(org_policy.enforce_fail_closed)
+        .with_isolated_readable_parent(super::memory::mirror::mirrors_root());
+    for mirror_dir in
+        super::memory::mirror::ensure_permitted_scope_dirs_for_project(core, &workspace_root_str)
+    {
+        policy = policy.with_extra_readable_root(mirror_dir);
+    }
     if let Some(account_dir) = core.config().data_dir.as_deref() {
         policy = policy.with_sikemux_account_dir(account_dir);
     }

@@ -316,21 +316,52 @@ export interface Tables {
   hooks: {
     id: string;
     user_id: string;
-    host_key: string;
+    host_key: string | null;
     token_sha256: Buffer;
     created_at: CreatedAt;
+    scope_id: string | null;
+    trigger_id: string | null;
+    seal_pubkey_id: string | null;
+    seal_pubkey: string | null;
+    required_capabilities: ColumnType<string[], string[] | undefined, string[]>;
+    ttl_seconds: ColumnType<number, number | undefined, number>;
   };
   hook_deliveries: {
     id: Generated<string>;
     hook_id: string;
-    host_key: string;
+    host_key: string | null;
     received_at: CreatedAt;
     method: HookMethod;
-    headers: ColumnType<HookHeader[], string, never>;
+    headers: ColumnType<HookHeader[], string, string>;
     query: string;
     body: Buffer;
     attempts: ColumnType<number, never, number>;
-    retry_at: ColumnType<Date | null, never, Date | null>;
+    retry_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    scope_id: string | null;
+    status: ColumnType<
+      "queued" | "leased" | "waiting_capability" | "acked" | "dead_letter",
+      | "queued"
+      | "leased"
+      | "waiting_capability"
+      | "acked"
+      | "dead_letter"
+      | undefined,
+      "queued" | "leased" | "waiting_capability" | "acked" | "dead_letter"
+    >;
+    lease_holder_host_key: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    lease_until: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    fencing_epoch: ColumnType<number, number | undefined, number>;
+    required_capabilities: ColumnType<string[], string[] | undefined, string[]>;
+    sealed_payload: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    expires_at: ColumnType<Date, Date | undefined, Date>;
   };
   vaults: {
     user_id: string;
@@ -783,6 +814,216 @@ export interface Tables {
   auth_taken_signatures: {
     signature: string;
     expires_at: Date;
+  };
+  account_keybags: {
+    user_id: string;
+    version: ColumnType<number, number | undefined, number>;
+    ark_fingerprint: string;
+    updated_by: string;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
+  };
+  account_key_slots: {
+    id: string;
+    user_id: string;
+    slot_type: "device" | "prf" | "recovery" | "passphrase" | "web_session";
+    slot_ref: string | null;
+    wrapped_ark: string;
+    kdf_params: ColumnType<Record<string, unknown>, string | undefined, string>;
+    aad_context: string;
+    created_by: string;
+    revoked_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
+  };
+  user_identity_keys: {
+    user_id: string;
+    key_version: ColumnType<number, number | undefined, number>;
+    ed25519_pub: string;
+    x25519_pub: string;
+    pq_pub: string | null;
+    binding_signature: string;
+    created_at: CreatedAt;
+    rotated_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+  };
+  key_transparency_log: {
+    id: Generated<string>;
+    scope_id: string | null;
+    user_id: string;
+    event_type: "bind" | "rotate" | "revoke";
+    key_version: number;
+    ed25519_pub: string;
+    x25519_pub: string;
+    pq_pub: string | null;
+    binding_signature: string;
+    prev_hash: string;
+    entry_hash: string;
+    actor_user_id: string;
+    created_at: CreatedAt;
+  };
+  scope_epochs: {
+    scope_id: string;
+    epoch: number;
+    owner_user_id: string;
+    share_history: ColumnType<boolean, boolean | undefined, boolean>;
+    rotate_required: ColumnType<boolean, boolean | undefined, boolean>;
+    org_recovery_slot: string | null;
+    epoch_history_blob: string | null;
+    created_by: string;
+    created_at: CreatedAt;
+    rotated_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+  };
+  scope_members: {
+    scope_id: string;
+    user_id: string;
+    role: "owner" | "member";
+    added_by: string;
+    added_at: CreatedAt;
+    revoked_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    revoked_by: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+  };
+  scope_epoch_wraps: {
+    scope_id: string;
+    epoch: number;
+    member_user_id: string;
+    recipient_key_version: number;
+    wrapped_epoch_key: string;
+    wrapped_by: string;
+    revoked_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    created_at: CreatedAt;
+  };
+  cloud_state_objects: {
+    object_id: string;
+    scope_id: string;
+    owner_user_id: string;
+    tier: "brain" | "archive" | "media";
+    epoch: number;
+    wrapped_dek: string | null;
+    r2_key: string;
+    size_bytes: ColumnType<string, number, number>;
+    content_hmac: string;
+    ttl_expires_at: ColumnType<
+      Date | null,
+      Date | null | undefined,
+      Date | null
+    >;
+    deleted_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    r2_deleted_at: ColumnType<
+      Date | null,
+      Date | null | undefined,
+      Date | null
+    >;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
+  };
+  cloud_state_uploads: {
+    upload_id: string;
+    object_id: string;
+    scope_id: string;
+    owner_user_id: string;
+    tier: "brain" | "archive" | "media";
+    epoch: number;
+    r2_key: string;
+    declared_size_bytes: ColumnType<string, number, number>;
+    expires_at: Date;
+    created_at: CreatedAt;
+  };
+  cloud_state_deltas: {
+    id: Generated<string>;
+    object_id: string;
+    scope_id: string;
+    owner_user_id: string;
+    seq: number;
+    epoch: number;
+    sealed_delta: string;
+    size_bytes: number;
+    compacted_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    created_at: CreatedAt;
+  };
+  scope_triggers: {
+    trigger_id: string;
+    scope_id: string;
+    user_id: string;
+    kind:
+      | "once"
+      | "daily"
+      | "every"
+      | "webhook"
+      | "mod"
+      | "mail"
+      | "ci"
+      | "rundeck";
+    schedule_spec: ColumnType<unknown, unknown, unknown>;
+    timezone: string;
+    next_fire_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    misfire_policy: "fire_once" | "skip" | "catch_up_bounded";
+    required_capabilities: ColumnType<string[], string[] | undefined, string[]>;
+    preferred_host_key: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    target_kind: "chief" | "role" | "work" | "board" | "chat";
+    epoch: number;
+    sealed_spec: Buffer;
+    enabled: ColumnType<boolean, boolean | undefined, boolean>;
+    paused_reason: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
+    deleted_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+  };
+  trigger_deliveries: {
+    id: Generated<string>;
+    trigger_id: string;
+    scope_id: string;
+    idempotency_key: string;
+    due_at: Date;
+    status:
+      "queued" | "leased" | "waiting_capability" | "acked" | "dead_letter";
+    lease_holder_host_key: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    lease_until: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    fencing_epoch: ColumnType<number, number | undefined, number>;
+    required_capabilities: ColumnType<string[], string[] | undefined, string[]>;
+    preferred_host_key: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    attempts: ColumnType<number, number | undefined, number>;
+    retry_at: ColumnType<Date, Date | undefined, Date>;
+    expires_at: Date;
+    waiting_notified_at: ColumnType<
+      Date | null,
+      Date | null | undefined,
+      Date | null
+    >;
+    created_at: CreatedAt;
+    acked_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+  };
+  scope_poller_leases: {
+    scope_id: string;
+    poller_key: string;
+    holder_host_key: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    lease_until: Date;
+    fencing_epoch: ColumnType<string, number | undefined, number>;
+    required_capabilities: ColumnType<string[], string[] | undefined, string[]>;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
   };
 }
 

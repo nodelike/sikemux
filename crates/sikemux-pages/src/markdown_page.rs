@@ -13,14 +13,14 @@ use pulldown_cmark::{
 use regex::Regex;
 
 #[derive(Default)]
-struct Frontmatter {
-    title: Option<String>,
-    subtitle: Option<String>,
-    eyebrow: Option<String>,
-    date: Option<String>,
-    author: Option<String>,
+pub(crate) struct Frontmatter {
+    pub(crate) title: Option<String>,
+    pub(crate) subtitle: Option<String>,
+    pub(crate) eyebrow: Option<String>,
+    pub(crate) date: Option<String>,
+    pub(crate) author: Option<String>,
     /// `Some(dark)` when the frontmatter picks a theme; otherwise the reader's theme decides.
-    dark: Option<bool>,
+    pub(crate) dark: Option<bool>,
 }
 
 pub(crate) fn render(markdown: &str) -> String {
@@ -87,7 +87,7 @@ pub(crate) fn render(markdown: &str) -> String {
     doc
 }
 
-fn parse_frontmatter(source: &str) -> (Frontmatter, &str) {
+pub(crate) fn parse_frontmatter(source: &str) -> (Frontmatter, &str) {
     let rest = if let Some(after) = source.strip_prefix("---\r\n") {
         after
     } else if let Some(after) = source.strip_prefix("---\n") {
@@ -217,6 +217,9 @@ fn markdown_to_html(body: &str, dark: Option<bool>) -> String {
                         );
                         if !img.title.is_empty() {
                             let _ = write!(target, " title=\"{}\"", escape_attr(&img.title));
+                        }
+                        if is_remote_url(&safe_src) {
+                            target.push_str(" loading=\"lazy\" decoding=\"async\"");
                         }
                         target.push('>');
                     }
@@ -698,6 +701,14 @@ fn sanitize_url(url: &str) -> String {
         return String::new();
     }
     trimmed.to_owned()
+}
+
+fn is_remote_url(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
 
 fn slugify(text: &str) -> String {

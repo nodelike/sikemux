@@ -14,7 +14,6 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.util.Base64
-import java.util.concurrent.atomic.AtomicInteger
 
 class ArtifactMediaTest {
     @Test
@@ -100,63 +99,13 @@ class ArtifactMediaTest {
         @TempDir tempDir: File,
     ) {
         val payload = ByteArray(100) { idx -> (idx * 3).toByte() }
-        val fetchCount = AtomicInteger(0)
-        val source =
-            object : ArtifactSource {
-                override suspend fun list(
-                    core: String,
-                    params: PagesParams,
-                ): List<ListedPage> = emptyList()
-
-                override suspend fun read(
-                    core: String,
-                    id: String,
-                    timeoutMs: Long,
-                ): PageHtml = PageHtml(html = "")
-
-                override suspend fun readAsset(
-                    core: String,
-                    id: String,
-                    asset: String,
-                    offset: Long,
-                    length: Long,
-                    timeoutMs: Long,
-                ): PageAsset {
-                    fetchCount.incrementAndGet()
-                    val start = offset.toInt().coerceAtMost(payload.size)
-                    val end = (offset + length).toInt().coerceAtMost(payload.size)
-                    val slice = payload.copyOfRange(start, end)
-                    return PageAsset(
-                        bytesB64 = Base64.getEncoder().encodeToString(slice),
-                        contentType = "video/mp4",
-                        offset = offset,
-                        totalSize = payload.size.toLong(),
-                        etag = "\"e1\"",
-                    )
-                }
-
-                override suspend fun pin(
-                    core: String,
-                    id: String,
-                    pinned: Boolean,
-                ) = Unit
-
-                override suspend fun share(
-                    core: String,
-                    params: SharePageParams,
-                ): PageShare = throw UnsupportedOperationException()
-
-                override suspend fun stopShare(
-                    core: String,
-                    id: String,
-                ) = Unit
-            }
-
+        val source = FakeAssets(payload)
         val cache = ArtifactChunkCache(directory = tempDir, maxBytes = 1024L)
         val firstRead =
             ArtifactAssetStream(
                 host = "core-a",
                 pageId = "page-1",
+                shownAt = 1L,
                 asset = "0-clip.mp4",
                 startOffset = 10L,
                 endInclusive = 79L,
@@ -167,13 +116,14 @@ class ArtifactMediaTest {
             ).use { it.readBytes() }
 
         assertArrayEquals(payload.copyOfRange(10, 80), firstRead)
-        assertEquals(3, fetchCount.get())
+        assertEquals(3, source.fetches)
 
         // Re-reading a subrange inside the same chunks hits disk cache with zero RPC calls.
         val cachedRead =
             ArtifactAssetStream(
                 host = "core-a",
                 pageId = "page-1",
+                shownAt = 1L,
                 asset = "0-clip.mp4",
                 startOffset = 20L,
                 endInclusive = 60L,
@@ -184,6 +134,93 @@ class ArtifactMediaTest {
             ).use { it.readBytes() }
 
         assertArrayEquals(payload.copyOfRange(20, 61), cachedRead)
-        assertEquals(3, fetchCount.get())
+        assertEquals(3, source.fetches)
+    }
+
+    @Test
+    fun `an overwritten artifact asks again for an image that kept its name`(
+        @TempDir tempDir: File,
+    ) {
+        val cache = ArtifactChunkCache(directory = tempDir, maxBytes = 1024L)
+        val source = FakeAssets(byteArrayOf(1, 1), etag = "\"v1\"")
+
+        fun etagAt(shownAt: Long) =
+            ArtifactAssetResponder.resolveMeta(
+                host = "core-a",
+                pageId = "page-1",
+                shownAt = shownAt,
+                asset = "0-shot.png",
+                source = source,
+                cache = cache,
+                chunkSize = 32L,
+                timeoutMs = 1_000L,
+            )?.etag
+
+        assertEquals("\"v1\"", etagAt(100L))
+        source.payload = byteArrayOf(2, 2)
+        source.etag = "\"v2\""
+        assertEquals("\"v2\"", etagAt(200L))
+        assertEquals("\"v2\"", etagAt(200L))
+        assertEquals(2, source.fetches)
+        assertEquals("no-cache", ArtifactRange.headers(RangeOutcome.Full(2L), "image/png")["Cache-Control"])
+    }
+
+    private class FakeAssets(
+        var payload: ByteArray,
+        var etag: String = "\"e1\"",
+    ) : ArtifactSource {
+        var fetches = 0
+
+        override suspend fun list(
+            core: String,
+            params: PagesParams,
+        ): List<ListedPage> = emptyList()
+
+        override suspend fun read(
+            core: String,
+            id: String,
+            timeoutMs: Long,
+        ): PageHtml = PageHtml(html = "")
+
+        override suspend fun latest(
+            core: String,
+            id: String,
+        ): ListedPage? = null
+
+        override suspend fun readAsset(
+            core: String,
+            id: String,
+            asset: String,
+            offset: Long,
+            length: Long,
+            timeoutMs: Long,
+        ): PageAsset {
+            fetches++
+            val start = offset.toInt().coerceAtMost(payload.size)
+            val end = (offset + length).toInt().coerceAtMost(payload.size)
+            return PageAsset(
+                bytesB64 = Base64.getEncoder().encodeToString(payload.copyOfRange(start, end)),
+                contentType = "video/mp4",
+                offset = offset,
+                totalSize = payload.size.toLong(),
+                etag = etag,
+            )
+        }
+
+        override suspend fun pin(
+            core: String,
+            id: String,
+            pinned: Boolean,
+        ) = Unit
+
+        override suspend fun share(
+            core: String,
+            params: SharePageParams,
+        ): PageShare = throw UnsupportedOperationException()
+
+        override suspend fun stopShare(
+            core: String,
+            id: String,
+        ) = Unit
     }
 }

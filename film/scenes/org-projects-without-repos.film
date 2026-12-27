@@ -1,0 +1,25 @@
+# An org project that has no code and runs its chats on this host.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+org-catalog org-projects.json
+settle 6
+click "Brand refresh"
+settle 3
+snap org-projects-without-repos-agents
+prefer themeId aura-day
+settle 1
+snap org-projects-without-repos-agents-light
+prefer themeId aura-noir
+settle 1
+key cmd-alt-6
+settle 3
+snap org-projects-without-repos
+prefer themeId aura-day
+settle 1
+snap org-projects-without-repos-light
+prefer themeId aura-noir
+settle 1

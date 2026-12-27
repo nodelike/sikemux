@@ -22,6 +22,16 @@ pub struct DedupeEntry {
     pub seen_at: u64,
 }
 
+/// Scope/project-qualified trigger dedupe entry exported into Tier-1 E2EE cloud sync.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedDedupeEntry {
+    pub scope_or_project: String,
+    pub trigger_id: u64,
+    pub dedupe_key: String,
+    pub seen_at: u64,
+}
+
 pub struct DedupeStore {
     conn: Mutex<Connection>,
 }
@@ -129,6 +139,71 @@ impl DedupeStore {
                  VALUES (?1, ?2, ?3, ?4)",
                 params![
                     project_identity,
+                    entry.trigger_id as i64,
+                    entry.dedupe_key,
+                    entry.seen_at as i64
+                ],
+            ) {
+                inserted += changed;
+            }
+        }
+        let _ = tx.commit();
+        inserted
+    }
+
+    /// Prunes expired dedupe keys and exports the newest `limit` entries across all scopes/projects
+    /// within `DEDUPE_EXPORT_WINDOW_MS` so Tier-1 E2EE sync stays strictly bounded and fast.
+    pub fn export_all_recent(&self, now: u64, limit: usize) -> Vec<ScopedDedupeEntry> {
+        self.prune(now);
+        let since = now.saturating_sub(DEDUPE_EXPORT_WINDOW_MS) as i64;
+        let conn = self.conn.locked();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT project_identity, trigger_id, dedupe_key, seen_at
+             FROM trigger_dedupe
+             WHERE seen_at >= ?1
+             ORDER BY seen_at DESC, project_identity ASC, trigger_id ASC, dedupe_key ASC
+             LIMIT ?2",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![since, limit as i64], |row| {
+            Ok(ScopedDedupeEntry {
+                scope_or_project: row.get(0)?,
+                trigger_id: row.get::<_, i64>(1)?.max(0) as u64,
+                dedupe_key: row.get(2)?,
+                seen_at: row.get::<_, i64>(3)?.max(0) as u64,
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
+    /// Merges scope-qualified dedupe entries from a decrypted Tier-1 E2EE snapshot, skipping
+    /// entries older than `DEDUPE_RETENTION_MS` before `now` and pruning any expired local rows.
+    pub fn merge_all_recent(&self, entries: &[ScopedDedupeEntry], now: u64) -> usize {
+        self.prune(now);
+        if entries.is_empty() {
+            return 0;
+        }
+        let cutoff = now.saturating_sub(DEDUPE_RETENTION_MS);
+        let mut conn = self.conn.locked();
+        let Ok(tx) = conn.transaction() else {
+            return 0;
+        };
+        let mut inserted = 0usize;
+        for entry in entries.iter().take(DEDUPE_EXPORT_LIMIT) {
+            if entry.scope_or_project.is_empty()
+                || entry.dedupe_key.is_empty()
+                || entry.seen_at < cutoff
+            {
+                continue;
+            }
+            if let Ok(changed) = tx.execute(
+                "INSERT OR IGNORE INTO trigger_dedupe (project_identity, trigger_id, dedupe_key, seen_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    entry.scope_or_project,
                     entry.trigger_id as i64,
                     entry.dedupe_key,
                     entry.seen_at as i64

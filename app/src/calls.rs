@@ -35,14 +35,16 @@ mod page;
 mod popover;
 mod prose;
 pub(crate) mod reply;
+pub(crate) use actions::AskWanted;
 use card::*;
 pub(crate) use page::{
-    composer_column, next_deck_until, project_of, takes_files, waiting_on_desk, Foot, Page,
+    composer_column, next_deck_until, project_of, reply_hint, takes_files, waiting_on_desk, Foot,
+    Page,
 };
 pub(crate) use popover::chip;
 pub use popover::InChat;
 use popover::*;
-pub(crate) use prose::{install, plain_line, plain_name};
+pub(crate) use prose::{install, plain_line, plain_name, AskProse};
 
 /// Whether agent `agent`'s chat lists `call`, as the core places it.
 pub(crate) fn listed_in(call: &PersonCall, agent: &str) -> bool {
@@ -113,6 +115,8 @@ const PICTURE_SIZE: f32 = 800.;
 const MAX_RATIOS: usize = 256;
 const MAX_PAGE_PICTURES: usize = 64;
 const PICTURE_RETRY_AFTER: Duration = Duration::from_secs(30);
+/// Safety bound for an optimistically answered call whose `DeviceView` removal never arrived.
+const OPTIMISTIC_TTL: Duration = Duration::from_secs(5);
 
 /// What the person has done on each open call's card, so the chat and the popover show the same
 /// choice and the same words while the call waits.
@@ -121,8 +125,8 @@ pub struct Cards {
     held: HashMap<String, Held>,
     /// The options explicitly chosen by the person on each call (never pre-bound to the agent's pick).
     chosen: HashMap<String, Vec<String>>,
-    sending: HashSet<String>,
-    pending: HashMap<String, PendingCommit>,
+    /// Calls answered locally whose authoritative `DeviceView` removal has not yet arrived.
+    optimistic: HashMap<String, OptimisticAnswer>,
     session_outcomes: Vec<DeckOutcome>,
     /// The call picked in the popover, shown open there and answered by its agent's chat; with
     /// none picked the popover shows the newest and a chat answers its agent's oldest.
@@ -151,8 +155,10 @@ struct Held {
     _typed: Subscription,
 }
 
-struct PendingCommit {
-    _timer: gpui_kit::Task<()>,
+struct OptimisticAnswer {
+    call: PersonCall,
+    in_flight: bool,
+    settled_at: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -184,6 +190,10 @@ impl Cards {
                 return Some(opt);
             }
         }
+        // Never auto-arm option 0 on a gated action approval without an explicit choice.
+        if call.action.is_some() {
+            return None;
+        }
         call.options.first()
     }
 
@@ -198,8 +208,34 @@ impl Cards {
         }
     }
 
-    pub(crate) fn is_pending(&self, id: &str) -> bool {
-        self.pending.contains_key(id)
+    pub(crate) fn is_answered_optimistically(&self, id: &str) -> bool {
+        self.optimistic.contains_key(id)
+    }
+
+    pub(crate) fn optimistic_answer(&self, id: &str) -> Option<&PersonCall> {
+        self.optimistic.get(id).map(|entry| &entry.call)
+    }
+
+    pub(crate) fn optimistic_insert(&mut self, id: String, call: PersonCall) {
+        self.optimistic.insert(
+            id,
+            OptimisticAnswer {
+                call,
+                in_flight: true,
+                settled_at: Instant::now(),
+            },
+        );
+    }
+
+    pub(crate) fn optimistic_confirmed(&mut self, id: &str) {
+        if let Some(entry) = self.optimistic.get_mut(id) {
+            entry.in_flight = false;
+            entry.settled_at = Instant::now();
+        }
+    }
+
+    pub(crate) fn optimistic_rollback(&mut self, id: &str) -> bool {
+        self.optimistic.remove(id).is_some()
     }
 
     pub(crate) fn record_outcome(&mut self, outcome: DeckOutcome, cx: &mut Context<Self>) {
@@ -241,7 +277,7 @@ impl Cards {
     }
 
     fn sending(&self, id: &str) -> bool {
-        self.sending.contains(id)
+        self.optimistic.get(id).is_some_and(|entry| entry.in_flight)
     }
 
     /// Chooses an option, or clears the one chosen.
@@ -322,7 +358,8 @@ impl Cards {
             let ratio = cx
                 .background_executor()
                 .spawn(async move {
-                    let (width, height) = image::image_dimensions(&reading).ok()?;
+                    let (width, height) =
+                        crate::picture::file_dimensions(std::path::Path::new(&reading))?;
                     (height > 0).then(|| width as f32 / height as f32)
                 })
                 .await;
@@ -406,12 +443,12 @@ impl Cards {
         let typed = (!typed.is_empty()).then_some(typed);
         let id = call.id.clone();
         let chosen = self.chosen(call);
-        // A notice has one answer; a work request must be given one, as words alone read as a yes.
+        // A notice has one answer; a request must be given one, as words alone read as a yes.
         let only = (call.work.as_ref())
             .filter(|_| !call.is_work_request())
             .and_then(|_| call.options.first().map(|option| &option.id));
         match chosen.first().or(only) {
-            None if call.work.is_some() => None,
+            None if call.settles_on_a_pick() => None,
             None => typed.map(|words| AnswerCallParams {
                 id,
                 words: Some(words),
@@ -460,9 +497,12 @@ impl Cards {
 
     /// Lets go of what was held for calls no longer open anywhere.
     pub(crate) fn keep(&mut self, open: &HashSet<&str>) {
+        self.optimistic.retain(|id, entry| {
+            open.contains(id.as_str())
+                && (entry.in_flight || entry.settled_at.elapsed() < OPTIMISTIC_TTL)
+        });
         self.held.retain(|id, _| open.contains(id.as_str()));
         self.chosen.retain(|id, _| open.contains(id.as_str()));
-        self.sending.retain(|id| open.contains(id.as_str()));
         if self.opened.as_deref().is_some_and(|id| !open.contains(id)) {
             self.opened = None;
         }
@@ -609,12 +649,18 @@ mod tests {
         .unwrap();
         let mut cards = Cards::default();
         assert!(cards.chosen(&gate).is_empty());
+        assert!(cards.effective_pick(&gate).is_none());
 
         cards.toggle(&gate, "allow");
         assert_eq!(cards.chosen(&gate), ["allow"]);
+        assert_eq!(
+            cards.effective_pick(&gate).map(|opt| opt.id.as_str()),
+            Some("allow")
+        );
 
         cards.toggle(&gate, "allow");
         assert!(cards.chosen(&gate).is_empty());
+        assert!(cards.effective_pick(&gate).is_none());
     }
 
     #[test]
@@ -688,5 +734,36 @@ mod tests {
             None,
             "https://com/",
         ));
+    }
+
+    #[test]
+    fn optimistic_answer_hides_call_across_rpc_confirmation_until_view_catches_up() {
+        let mut cards = Cards::default();
+        let settled = answered(250, None);
+        cards.optimistic_insert("ask".into(), settled.clone());
+
+        assert!(cards.is_answered_optimistically("ask"));
+        assert!(cards.sending("ask"));
+        assert_eq!(cards.optimistic_answer("ask"), Some(&settled));
+        assert!(stands_after(&settled, 200));
+
+        // RPC completes before the authoritative DeviceView removes "ask" from open calls:
+        // keep() must not drop the optimistic entry early and flash the ask back into the list.
+        cards.optimistic_confirmed("ask");
+        assert!(!cards.sending("ask"));
+        assert!(cards.is_answered_optimistically("ask"));
+        let still_open: HashSet<&str> = ["ask"].into_iter().collect();
+        cards.keep(&still_open);
+        assert!(cards.is_answered_optimistically("ask"));
+
+        // Once DeviceView drops "ask" from open calls, keep() retires the optimistic entry.
+        let now_closed: HashSet<&str> = HashSet::new();
+        cards.keep(&now_closed);
+        assert!(!cards.is_answered_optimistically("ask"));
+
+        // Failed RPC rolls back immediately so the ask reappears.
+        cards.optimistic_insert("ask-2".into(), settled);
+        assert!(cards.optimistic_rollback("ask-2"));
+        assert!(!cards.is_answered_optimistically("ask-2"));
     }
 }

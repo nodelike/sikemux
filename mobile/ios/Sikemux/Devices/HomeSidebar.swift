@@ -41,7 +41,7 @@ enum ProjectSidebarStanding: Hashable {
 struct SidebarProject: Identifiable, Hashable {
     let key: String
     let name: String
-    let shared: SharedOrg?
+    let org: ProjectOrg?
     let agentCount: Int
     let asksCount: Int
     let artifactsCount: Int
@@ -50,6 +50,8 @@ struct SidebarProject: Identifiable, Hashable {
     let pathsByCore: [String: Set<String>]
     let projectIdsByCore: [String: Set<String>]
     let primaryProject: ProjectInfo?
+    /// Its server can't be reached, so this is how it last stood.
+    var lastSynced = false
 
     var id: String { key }
 }
@@ -99,11 +101,15 @@ struct HomeSidebarData {
 @MainActor
 enum HomeSidebarBuilder {
     static func projects(devices: [PairedDevice], activeCore: String?) -> [SidebarProject] {
+        LastSynced.mark(listed(devices: devices, activeCore: activeCore))
+    }
+
+    private static func listed(devices: [PairedDevice], activeCore: String?) -> [SidebarProject] {
         if let activeCore {
             guard let view = Hub.shared.live(activeCore).view else { return [] }
             let calls = HostCalls.of(activeCore)
             let artifacts = HostArtifacts.of(activeCore).items
-            return view.workspace.projects.map { project in
+            return view.workspace.shownProjects.map { project in
                 let openAgents = view.inbox.agents.filter {
                     $0.chief != true && $0.snoozedUntil == nil && $0.settledAt == nil && $0.project == project.id
                 }
@@ -123,7 +129,7 @@ enum HomeSidebarBuilder {
                 return SidebarProject(
                     key: project.id,
                     name: project.name,
-                    shared: project.shared,
+                    org: view.workspace.org(of: project),
                     agentCount: count,
                     asksCount: asksCount,
                     artifactsCount: artifactsCount,
@@ -374,25 +380,15 @@ enum HomeSidebarBuilder {
         return .quiet
     }
 
-    private static func standingRank(_ project: ProjectInfo) -> Int {
-        switch project.standing {
-        case .needsYou: 0
-        case .atWork: 1
-        case .atRest, .unknown, nil: 2
-        }
-    }
-
+    /// Each host's projects in the order its core sent them, one host after another, as the Mac's rail lists them.
     private static func unifiedProjects(devices: [PairedDevice]) -> [SidebarProject] {
         struct Group {
             let key: String
             var name: String
-            var shared: SharedOrg?
-            var rank: Int
+            var org: ProjectOrg?
             var chiefCount: Int
             var hasOwner: Bool
             var primaryProject: ProjectInfo
-            let firstHostIndex: Int
-            let firstProjectIndex: Int
             var pathsByCore: [String: Set<String>]
             var projectIdsByCore: [String: Set<String>]
             var openAgentIds: Set<String>
@@ -403,9 +399,9 @@ enum HomeSidebarBuilder {
         }
 
         var groups: [Group] = []
-        var byIdentity: [String: Int] = [:]
+        var byFoldKey: [String: Int] = [:]
 
-        for (hostIndex, device) in devices.enumerated() {
+        for device in devices {
             guard let view = Hub.shared.live(device.core).view else { continue }
             var openAgentsByProject: [String: [AgentShown]] = [:]
             for agent in view.inbox.agents {
@@ -414,9 +410,9 @@ enum HomeSidebarBuilder {
                 else { continue }
                 openAgentsByProject[projectId, default: []].append(agent)
             }
-            for (projectIndex, project) in view.workspace.projects.enumerated() {
-                let identity = project.identity.flatMap { $0.isEmpty ? nil : $0 }
-                let rank = standingRank(project)
+            for project in view.workspace.shownProjects {
+                let foldKey = project.foldKey
+                let org = view.workspace.org(of: project)
                 let projectAgents = openAgentsByProject[project.id] ?? []
                 let openIds = Set(projectAgents.map(\.agentId))
                 let isOwner = project.chief != nil && project.chiefHome == nil
@@ -424,17 +420,14 @@ enum HomeSidebarBuilder {
                 let needsYou = project.standing == .needsYou
                 let working = project.standing == .atWork
 
-                if let identity, let existingIdx = byIdentity[identity] {
-                    if rank < groups[existingIdx].rank { groups[existingIdx].rank = rank }
+                if let foldKey, let existingIdx = byFoldKey[foldKey] {
                     if isOwner && (!groups[existingIdx].hasOwner || chiefCount > groups[existingIdx].chiefCount) {
                         groups[existingIdx].name = project.name
-                        groups[existingIdx].shared = project.shared ?? groups[existingIdx].shared
                         groups[existingIdx].primaryProject = project
                         groups[existingIdx].chiefCount = chiefCount
                         groups[existingIdx].hasOwner = true
-                    } else if groups[existingIdx].shared == nil, let shared = project.shared {
-                        groups[existingIdx].shared = shared
                     }
+                    groups[existingIdx].org = ProjectOrg.better(groups[existingIdx].org, org)
                     groups[existingIdx].pathsByCore[device.core, default: []].insert(project.path)
                     groups[existingIdx].projectIdsByCore[device.core, default: []].insert(project.id)
                     groups[existingIdx].openAgentIds.formUnion(openIds)
@@ -443,17 +436,14 @@ enum HomeSidebarBuilder {
                     groups[existingIdx].hasNeedsYou = groups[existingIdx].hasNeedsYou || needsYou
                     groups[existingIdx].hasWorking = groups[existingIdx].hasWorking || working
                 } else {
-                    let key = identity.map { "id:\($0)" } ?? "\(device.core):\(project.id)"
+                    let key = foldKey ?? "\(device.core):\(project.id)"
                     let group = Group(
                         key: key,
                         name: project.name,
-                        shared: project.shared,
-                        rank: rank,
+                        org: org,
                         chiefCount: chiefCount,
                         hasOwner: isOwner,
                         primaryProject: project,
-                        firstHostIndex: hostIndex,
-                        firstProjectIndex: projectIndex,
                         pathsByCore: [device.core: [project.path]],
                         projectIdsByCore: [device.core: [project.id]],
                         openAgentIds: openIds,
@@ -462,15 +452,12 @@ enum HomeSidebarBuilder {
                         hasNeedsYou: needsYou,
                         hasWorking: working
                     )
-                    if let identity { byIdentity[identity] = groups.count }
+                    if let foldKey { byFoldKey[foldKey] = groups.count }
                     groups.append(group)
                 }
             }
         }
 
-        groups.sort {
-            ($0.rank, $0.firstHostIndex, $0.firstProjectIndex) < ($1.rank, $1.firstHostIndex, $1.firstProjectIndex)
-        }
         let asksTargets = asksDevices(devices)
         return groups.map { group in
             let asksCount = asksTargets.reduce(0) { sum, device in
@@ -497,7 +484,7 @@ enum HomeSidebarBuilder {
             return SidebarProject(
                 key: group.key,
                 name: group.name,
-                shared: group.shared,
+                org: group.org,
                 agentCount: max(0, max(group.openAgentIds.count, group.fallbackCount)),
                 asksCount: asksCount,
                 artifactsCount: artifactKeys.count,
@@ -515,65 +502,6 @@ enum HomeSidebarBuilder {
     }
 }
 
-struct ProjectGlyph: View {
-    @Environment(\.palette) private var palette
-    let shared: SharedOrg?
-    let size: CGFloat
-
-    var body: some View {
-        if let shared, !shared.name.isEmpty {
-            let hue = Self.orgHue(shared.org)
-            let letter = String(shared.name.prefix(1)).uppercased()
-            let logo = shared.logo.flatMap { OrgLogos.shared.logos[$0] }
-            Group {
-                if let logo {
-                    Image(uiImage: logo)
-                        .resizable()
-                        .scaledToFill()
-                        .accessibilityLabel(shared.name)
-                } else {
-                    Text(letter)
-                        .font(Theme.ui(size * 0.54, .semibold))
-                        .foregroundStyle(Self.hslColor(hue: hue, saturation: 0.6, lightness: 0.68, alpha: 1))
-                }
-            }
-            .frame(width: size, height: size)
-            .background(logo == nil ? Self.hslColor(hue: hue, saturation: 0.5, lightness: 0.5, alpha: 0.2) : .clear)
-            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-            .task(id: shared.logo) {
-                if let wanted = shared.logo, !wanted.isEmpty { OrgLogos.shared.want(wanted) }
-            }
-        } else {
-            IconView(icon: Icons.folder, size: size)
-                .foregroundStyle(palette.live)
-        }
-    }
-
-    private static func orgHue(_ key: String) -> Double {
-        var hash: UInt32 = 0
-        for scalar in key.unicodeScalars {
-            hash = hash &* 31 &+ scalar.value
-        }
-        return Double(hash % 360) / 360.0
-    }
-
-    private static func hslColor(hue: Double, saturation: Double, lightness: Double, alpha: Double) -> Color {
-        let c = (1 - abs(2 * lightness - 1)) * saturation
-        let x = c * (1 - abs((hue * 6).truncatingRemainder(dividingBy: 2) - 1))
-        let m = lightness - c / 2
-        let (r, g, b): (Double, Double, Double) =
-            switch hue * 6 {
-            case 0..<1: (c, x, 0)
-            case 1..<2: (x, c, 0)
-            case 2..<3: (0, c, x)
-            case 3..<4: (0, x, c)
-            case 4..<5: (x, 0, c)
-            default: (c, 0, x)
-            }
-        return Color(red: r + m, green: g + m, blue: b + m, opacity: alpha)
-    }
-}
-
 struct ActiveProjectScopeBar: View {
     @Environment(\.palette) private var palette
     let project: SidebarProject
@@ -588,7 +516,7 @@ struct ActiveProjectScopeBar: View {
                     onOpenSidebar()
                 } label: {
                     HStack(spacing: 6) {
-                        ProjectGlyph(shared: project.shared, size: 14)
+                        ProjectGlyph(org: project.org, size: 14)
                         Text(project.name)
                             .font(Theme.ui(13, .medium))
                             .foregroundStyle(palette.ink)
@@ -654,6 +582,13 @@ struct SidebarProjectTrailing: View {
 
     var body: some View {
         HStack(spacing: 8) {
+            if let word = project.org?.access.word {
+                Text(verbatim: word)
+                    .font(Theme.ui(12.5))
+                    .foregroundStyle(palette.tertiary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
             if !project.crew.isEmpty {
                 HStack(spacing: 5) {
                     ForEach(Array(project.crew.enumerated()), id: \.offset) { _, provider in
@@ -661,7 +596,10 @@ struct SidebarProjectTrailing: View {
                     }
                 }
             }
-            if project.standing != .quiet || !project.crew.isEmpty {
+            if project.lastSynced, project.standing != .quiet {
+                LastSyncedRing().frame(width: 16, height: 16)
+            }
+            if project.standing != .quiet || !project.crew.isEmpty || project.lastSynced {
                 standingMark
                     .frame(minWidth: 22, alignment: .trailing)
             }
@@ -687,12 +625,17 @@ struct SidebarProjectTrailing: View {
             Dot(color: palette.accent, size: 7)
                 .frame(width: 16, height: 16)
         case .quiet:
-            EmptyView()
+            if project.lastSynced {
+                LastSyncedRing().frame(width: 16, height: 16)
+            }
         }
     }
 }
 
-private enum HomeSidebarMetrics {
+enum HomeSidebarMetrics {
+    /// Rows touch, so each is as tall as its tap target.
+    static let rowHeight: CGFloat = 38
+    static let treeChildRowHeight: CGFloat = 34
     static let glide: Animation = .timingCurve(0.22, 0.9, 0.24, 1, duration: 0.34)
     static let maxDrawerWidth: CGFloat = 340
     static let edgeWidth: CGFloat = 28
@@ -950,9 +893,9 @@ struct HomeSidebarOverlay<Content: View>: View {
                     )
                 }
 
-                SidebarOrgs(projects: data.projects) { project, underHeading in
+                ForEach(data.projects) { project in
                     let selected = data.selectedProjectKey == project.key
-                    projectRow(project, selected: selected, plain: underHeading)
+                    projectRow(project, selected: selected)
                     if selected {
                         treeChildren(
                             agentsCount: project.agentCount,
@@ -961,6 +904,7 @@ struct HomeSidebarOverlay<Content: View>: View {
                         )
                     }
                 }
+                if data.projects.contains(where: \.lastSynced) { LastSyncedNote() }
 
                 if !data.hosts.isEmpty {
                     hostsHeader
@@ -997,7 +941,7 @@ struct HomeSidebarOverlay<Content: View>: View {
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 44)
+            .frame(height: HomeSidebarMetrics.rowHeight)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(selected ? palette.active : .clear)
@@ -1010,7 +954,7 @@ struct HomeSidebarOverlay<Content: View>: View {
         .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
     }
 
-    private func projectRow(_ project: SidebarProject, selected: Bool, plain: Bool) -> some View {
+    private func projectRow(_ project: SidebarProject, selected: Bool) -> some View {
         Button {
             Haptics.select()
             if selected {
@@ -1020,14 +964,17 @@ struct HomeSidebarOverlay<Content: View>: View {
             }
         } label: {
             HStack(spacing: 12) {
-                ProjectGlyph(shared: plain ? nil : project.shared, size: 17)
-                SidebarProjectName(name: project.name)
+                ProjectGlyph(org: project.org, size: 17)
+                Text(verbatim: project.name)
+                    .font(Theme.ui(14.5, .medium))
+                    .tracking(-0.15)
+                    .foregroundStyle(project.lastSynced ? palette.secondary : palette.ink)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 SidebarProjectTrailing(project: project)
             }
             .padding(.horizontal, 10)
-            .frame(height: 44)
+            .frame(height: HomeSidebarMetrics.rowHeight)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(selected ? palette.active : .clear)
@@ -1080,7 +1027,7 @@ struct HomeSidebarOverlay<Content: View>: View {
             }
             .padding(.leading, 10)
             .padding(.trailing, 10)
-            .frame(height: 44)
+            .frame(height: HomeSidebarMetrics.treeChildRowHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(RowPressStyle())
@@ -1164,7 +1111,7 @@ struct HomeSidebarOverlay<Content: View>: View {
                     .frame(width: 16, height: 16)
             }
             .padding(.horizontal, 10)
-            .frame(height: 44)
+            .frame(height: HomeSidebarMetrics.rowHeight)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(highlighted ? palette.active : .clear)

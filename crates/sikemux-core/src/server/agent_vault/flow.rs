@@ -7,7 +7,7 @@ use sikemux_calls::vault::{
     VaultApprovalAnswerParams, VaultApprovalsParams, VaultAuditStatus, VaultCategory,
     VaultDeliveryMode, VaultDocumentInput, VaultEntrySummary, VaultFieldKind, VaultPendingApproval,
     VaultPendingRequest, VaultRequestCancelParams, VaultRequestSubmitParams, VaultRequestsParams,
-    VaultResolveBrowserParams, VaultResolvedBrowser, VaultSource, VaultUpsertParams,
+    VaultResolveBrowserParams, VaultResolvedBrowser, VaultScope, VaultSource, VaultUpsertParams,
 };
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
@@ -449,11 +449,19 @@ pub(crate) async fn resolve_for_browser(
             })?
     };
 
+    if core.host_mode().is_org_shed() && matches!(entry.scope, VaultScope::Personal) {
+        core.host_mode()
+            .forbid_personal_scope("vault")
+            .map_err(CoreError::from)?;
+    }
+
+    let real_agent_id =
+        crate::server::hosts::browser_mesh::unwrap_remote_agent_id(&params.agent_id);
     let actor = core
         .names()
-        .get(&params.agent_id)
+        .get(real_agent_id)
         .map(|named| format!("@{}", named.name))
-        .unwrap_or_else(|| params.agent_id.clone());
+        .unwrap_or_else(|| real_agent_id.to_owned());
     let norm_domain = normalize_domain(&params.domain);
 
     let is_doc_file = targets_document_file(&entry, parsed.field_key.as_deref());
@@ -496,7 +504,7 @@ pub(crate) async fn resolve_for_browser(
         let _ephemeral = gate_fill(
             core,
             &entry,
-            &params.agent_id,
+            real_agent_id,
             &actor,
             &norm_domain,
             vec!["document".to_owned()],
@@ -550,7 +558,7 @@ pub(crate) async fn resolve_for_browser(
             return resolve_credentials_for_browser(
                 core,
                 &entry,
-                &params.agent_id,
+                real_agent_id,
                 &actor,
                 &norm_domain,
                 &params.tool,
@@ -586,7 +594,7 @@ pub(crate) async fn resolve_for_browser(
     let ephemeral = gate_fill(
         core,
         &entry,
-        &params.agent_id,
+        real_agent_id,
         &actor,
         &norm_domain,
         vec![field.key.clone()],

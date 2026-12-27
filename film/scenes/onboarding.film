@@ -1,9 +1,36 @@
-# The first run's two steps, agents then projects.
+# The first run: join a team or start on this host, then agents and projects.
 stage 1440 900
 window 1440 900
+prefer themeId aura-noir
 prefer onboardingComplete false
 settle 8
+key right
+settle 1
+snap onboarding-start
+prefer themeId aura-day
+settle 1
+snap onboarding-start-light
+prefer themeId aura-noir
+settle 1
+key enter
+settle 2
+snap onboarding-sign-in
+key escape
+settle 2
+key right
+key enter
+settle 3
 snap onboarding-agents
+prefer themeId aura-day
+settle 1
+snap onboarding-agents-light
+prefer themeId aura-noir
+settle 1
 key enter
 settle 3
 snap onboarding-projects
+prefer themeId aura-day
+settle 1
+snap onboarding-projects-light
+prefer themeId aura-noir
+settle 1

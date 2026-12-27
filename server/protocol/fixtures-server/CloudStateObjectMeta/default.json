@@ -1,0 +1,13 @@
+{
+  "objectId": "11111111-2222-4333-8444-555555555555",
+  "scopeId": "personal:user_1",
+  "tier": "brain",
+  "epoch": 1,
+  "wrappedDek": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+  "r2Key": "cloud-state/personal:user_1/11111111-2222-4333-8444-555555555555/v1",
+  "sizeBytes": 4096,
+  "contentHmac": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "ttlExpiresAt": null,
+  "createdAt": "2026-12-26T12:00:00.000Z",
+  "updatedAt": "2026-12-26T12:00:00.000Z"
+}

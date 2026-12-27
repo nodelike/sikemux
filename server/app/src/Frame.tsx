@@ -1,20 +1,13 @@
 import type { ReactNode } from "react";
 
-import lockup from "../../../brand/wordmark/lockup-purple.svg";
-
-import type { Picture, Tone } from "./dots.ts";
-import { Mark } from "./Field.tsx";
+import mark from "../../../brand/mark/mark-purple.svg";
 import "./gate.css";
-import { brandMark } from "./marks.ts";
-import type { SceneName } from "./scenes.ts";
 
 /** One layout for every standalone page outside the rail. */
 export function Gate({
   title,
   lede,
-  mark = brandMark,
-  scene = "sign",
-  tone,
+  waiting,
   back,
   say,
   foot = true,
@@ -22,9 +15,7 @@ export function Gate({
 }: {
   title: ReactNode;
   lede?: ReactNode;
-  mark?: Picture;
-  scene?: SceneName;
-  tone?: Tone;
+  waiting?: boolean;
   back?: ReactNode;
   say?: ReactNode;
   foot?: boolean | ReactNode;
@@ -33,14 +24,12 @@ export function Gate({
   return (
     <div className="gt">
       <div className="gtop">{back ?? null}</div>
-      <main className="gin">
-        <div className="gtx" data-quiet="">
-          <h1>{title}</h1>
-          {lede ? <p className="gl">{lede}</p> : null}
-          <div className="gb">{children}</div>
-          {say ? <p className="gs">{say}</p> : null}
-        </div>
-        <Mark hero picture={mark} scene={scene} tone={tone} />
+      <main className={waiting ? "gin waiting" : "gin"}>
+        <img className="gmark" src={mark} alt="" />
+        <h1>{title}</h1>
+        {lede ? <p className="gl">{lede}</p> : null}
+        <div className="gb">{children}</div>
+        {say ? <p className="gs">{say}</p> : null}
       </main>
       {foot === false ? (
         <div className="gfoot" />
@@ -106,7 +95,7 @@ export function GateWho({
 export function Foot() {
   return (
     <>
-      <img src={lockup} alt="Sikemux" />
+      <b>Sikemux</b>
       <a href="https://sikemux.com/privacy">Privacy</a>
       <a href="https://sikemux.com/terms">Terms</a>
     </>
@@ -114,13 +103,5 @@ export function Foot() {
 }
 
 export function Loading({ title = "Loading…" }: { title?: string }) {
-  return (
-    <Gate
-      title={title}
-      mark={brandMark}
-      scene="sign"
-      tone="waiting"
-      foot={false}
-    />
-  );
+  return <Gate title={title} waiting foot={false} />;
 }

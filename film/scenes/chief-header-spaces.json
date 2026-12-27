@@ -1,0 +1,7 @@
+{
+  "spaces": [
+    { "id": "personal", "name": "Personal", "icon": "home" },
+    { "id": "nodelike", "name": "NODELIKE", "icon": "briefcase", "orgId": "srv_nodelike/org_1" },
+    { "id": "northwind", "name": "Northwind", "icon": "briefcase", "orgId": "srv_nodelike/org_2" }
+  ]
+}

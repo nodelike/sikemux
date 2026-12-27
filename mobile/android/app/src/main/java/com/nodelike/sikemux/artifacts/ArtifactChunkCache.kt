@@ -30,19 +30,22 @@ class ArtifactChunkCache(
     private var totalBytes = 0L
     private var initialized = false
 
+    /** [shownAt] is the revision of the page asking: an overwrite can reuse an asset's name. */
     fun meta(
         host: String,
         pageId: String,
+        shownAt: Long,
         asset: String,
-    ): ArtifactAssetMeta? = metas[metaKey(host, pageId, asset)]
+    ): ArtifactAssetMeta? = metas[metaKey(host, pageId, shownAt, asset)]
 
     fun putMeta(
         host: String,
         pageId: String,
+        shownAt: Long,
         asset: String,
         meta: ArtifactAssetMeta,
     ) {
-        metas[metaKey(host, pageId, asset)] = meta
+        metas[metaKey(host, pageId, shownAt, asset)] = meta
     }
 
     fun get(key: ArtifactChunkKey): ByteArray? =
@@ -132,8 +135,9 @@ class ArtifactChunkCache(
     private fun metaKey(
         host: String,
         pageId: String,
+        shownAt: Long,
         asset: String,
-    ): String = "$host\u0000$pageId\u0000$asset"
+    ): String = "$host\u0000$pageId\u0000$shownAt\u0000$asset"
 
     private fun fileName(key: ArtifactChunkKey): String {
         val digest = MessageDigest.getInstance("SHA-256")

@@ -341,7 +341,10 @@ pub(crate) fn repo_slug_of(project: &ProjectInfo) -> Option<String> {
         }
     }
     let identity = project.identity.as_deref()?.trim();
-    if identity.is_empty() || identity.starts_with("ws:") {
+    if identity.is_empty()
+        || sikemux_view::workspace::is_workspace_identity(identity)
+        || sikemux_view::workspace::is_org_project_identity(identity)
+    {
         return None;
     }
     let cleaned = identity

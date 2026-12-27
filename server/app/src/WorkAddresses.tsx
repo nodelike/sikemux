@@ -1,32 +1,34 @@
-import { useAppUser } from "./auth/context.tsx";
+import { IconShieldCheck } from "@shared/ui/Icons";
 import type {
   OrgOffer,
   TeamAccess,
   WorkAddress,
   WorkAddressProven,
 } from "@sikemux/protocol";
-import { formatDay } from "./shared/lib/format";
-import { IconShieldCheck } from "@shared/ui/Icons";
 import { useEffect, useRef, useState } from "react";
 
-import "./account.css";
 import { problemText } from "./api.ts";
+import { useAppUser } from "./auth/context.tsx";
 import { OrgAvatar } from "./Avatar.tsx";
 import { useClient } from "./client.ts";
 import { GoogleMark } from "./icons.tsx";
-import { WORK_ADDRESS } from "./navigation.ts";
 import {
   Btn,
+  Card,
   Confirm,
+  EmptyState,
+  Notice,
   Problem,
   Row,
   Rows,
   Section,
+  SkeletonRows,
   Tile,
-  Txt,
   useAction,
   useToast,
-} from "./ui.tsx";
+} from "./kit/index.ts";
+import { WORK_ADDRESS } from "./navigation.ts";
+import { formatDay } from "./shared/lib/format";
 
 /** Addresses the person proved through Google are theirs at a domain an org verified, so they can join it. */
 export function WorkAddressesCard({ team }: { team: TeamAccess }) {
@@ -39,9 +41,11 @@ export function WorkAddressesCard({ team }: { team: TeamAccess }) {
   const [removing, setRemoving] = useState<WorkAddress>();
   const [addresses, setAddresses] = useState<WorkAddress[]>();
   const [verifying, setVerifying] = useState(false);
+  const [failed, setFailed] = useState(false);
   const [proven, setProven] = useState<WorkAddressProven>();
   const returned = useRef(false);
-  const open = verifying && (team === "sold" || team === "preview");
+  const orgsOpen = team === "sold" || team === "preview";
+  const open = verifying && orgsOpen;
 
   useEffect(() => {
     void (async () => {
@@ -50,7 +54,7 @@ export function WorkAddressesCard({ team }: { team: TeamAccess }) {
       ).listWorkAddresses();
       setAddresses(list.workAddresses);
       setVerifying(list.verifying);
-    })().catch(() => undefined);
+    })().catch(() => setFailed(true));
   }, [client]);
 
   useEffect(() => {
@@ -97,36 +101,47 @@ export function WorkAddressesCard({ team }: { team: TeamAccess }) {
     }, problemText);
   };
 
+  if (!addresses && !failed && orgsOpen)
+    return (
+      <Section
+        label="Work addresses"
+        foot="Your personal sign-in stays separate."
+      >
+        <SkeletonRows rows={1} lead="squircle" />
+      </Section>
+    );
   if (!addresses || (addresses.length === 0 && !open && !action.problem))
     return null;
+
+  const verify = (
+    <Btn
+      small
+      busy={action.busy && working === "start"}
+      disabled={action.busy}
+      onClick={() => void start()}
+    >
+      <GoogleMark />
+      Verify a work address
+    </Btn>
+  );
 
   return (
     <>
       <Section
         label="Work addresses"
         count={addresses.length || undefined}
-        aside={
-          open ? (
-            <Btn
-              small
-              quiet
-              busy={action.busy && working === "start"}
-              disabled={action.busy}
-              onClick={() => void start()}
-            >
-              <GoogleMark />
-              Verify a work address
-            </Btn>
-          ) : undefined
-        }
-        foot={
-          addresses.length > 0
-            ? "Verified work addresses let you join orgs at your work domain. Your personal sign-in stays separate."
-            : "Verify a work Google account to join orgs at your work domain without changing your personal sign-in."
-        }
+        aside={open && addresses.length > 0 ? verify : undefined}
+        foot="Your personal sign-in stays separate."
       >
         {addresses.length === 0 ? (
-          <p className="note">None. Verify one to find orgs at your work.</p>
+          <Card>
+            <EmptyState
+              title="No work addresses yet"
+              actions={open ? verify : undefined}
+            >
+              Verify a work Google account to join orgs at your work domain.
+            </EmptyState>
+          </Card>
         ) : (
           <Rows>
             {addresses.map((address) => (
@@ -134,13 +149,15 @@ export function WorkAddressesCard({ team }: { team: TeamAccess }) {
                 key={address.id}
                 lead={
                   <Tile>
-                    <IconShieldCheck size={16} />
+                    <IconShieldCheck size={15} />
                   </Tile>
                 }
                 name={address.domain}
-                detail={`Verified ${formatDay(address.provenAt)}${address.orgName ? ` · ${address.orgName}` : ""}`}
+                detail={`Verified ${formatDay(address.provenAt, "short")}.${address.orgName ? ` Lets you join ${address.orgName}.` : ""}`}
                 end={
-                  <Txt
+                  <Btn
+                    quiet
+                    small
                     aria-label={`Remove ${address.domain}`}
                     disabled={action.busy}
                     onClick={() => {
@@ -149,7 +166,7 @@ export function WorkAddressesCard({ team }: { team: TeamAccess }) {
                     }}
                   >
                     Remove
-                  </Txt>
+                  </Btn>
                 }
               />
             ))}
@@ -214,27 +231,25 @@ function OfferBanner({
     );
   return (
     <>
-      <div className="acc-offer">
-        <OrgAvatar org={{ id: offer.orgId }} size={34} />
-        <span>
-          <b>
-            {offer.name} uses {offer.domain}
-          </b>
-          <small>
-            {offer.seatFree
-              ? "You can join now, on a free seat."
-              : "Every seat is taken. Ask its owner to add one."}
-          </small>
-        </span>
-        <Btn
-          small
-          busy={action.busy}
-          disabled={!offer.seatFree}
-          onClick={() => void join()}
-        >
-          Join
-        </Btn>
-      </div>
+      <Notice
+        icon={<OrgAvatar org={{ id: offer.orgId }} size={28} />}
+        title={`${offer.name} uses ${offer.domain}`}
+        actions={
+          <Btn
+            primary
+            small
+            busy={action.busy}
+            disabled={!offer.seatFree}
+            onClick={() => void join()}
+          >
+            Join
+          </Btn>
+        }
+      >
+        {offer.seatFree
+          ? "You can join now, on a free seat."
+          : "Every seat is taken. Ask its owner to add one."}
+      </Notice>
       <Problem>{action.problem}</Problem>
     </>
   );

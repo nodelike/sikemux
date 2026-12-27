@@ -1,8 +1,8 @@
 import Foundation
 
 /// The project chiefs and where the accounts server is, as the app writes them down for its share extension.
-struct ShareSnapshot: Codable, Equatable {
-    struct Chief: Codable, Equatable, Identifiable {
+struct ShareSnapshot: Codable, Equatable, Sendable {
+    struct Chief: Codable, Equatable, Identifiable, Sendable {
         let host: String
         let hostName: String
         let projectId: String

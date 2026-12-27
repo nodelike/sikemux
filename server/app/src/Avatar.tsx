@@ -5,11 +5,8 @@ import { useId, useMemo, useState, type CSSProperties } from "react";
 
 import { useAppUser, type AppUser } from "./auth/context.tsx";
 
-import { memberSvg, orgSvg, personSvg } from "./avatarSvg.ts";
-import type { Picture } from "./dots.ts";
+import { memberSvg, orgSvg } from "./avatarSvg.ts";
 import { logoFailed, useLogo } from "./logos.ts";
-
-const MARK_SIZE = 512;
 
 const sized = (size: number | undefined) =>
   size ? ({ "--z": `${size}px` } as CSSProperties) : undefined;
@@ -25,19 +22,6 @@ function userAvatar(user: AppUser | null) {
 export function Avatar({ size }: { size?: number }) {
   const { id, imageUrl } = userAvatar(useAppUser().user);
   return <PersonAvatar seed={avatarSeed(id)} imageUrl={imageUrl} size={size} />;
-}
-
-/** What the dots draw for the signed-in person: their profile picture, or their marble when they have none. */
-export function usePersonMark(): Picture {
-  const { id, imageUrl } = userAvatar(useAppUser().user);
-  const fallback = personSvg(id, "mark");
-  if (imageUrl)
-    return {
-      image: clerkImageUrl(imageUrl, MARK_SIZE),
-      round: true,
-      fallback,
-    };
-  return { svg: fallback };
 }
 
 export function PersonAvatar({

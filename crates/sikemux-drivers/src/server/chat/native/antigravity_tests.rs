@@ -240,3 +240,120 @@ fn turn_failure_classifies_usage_limit_and_auth_required() {
     assert_eq!(auth.kind, FailureKind::SignIn);
     assert_eq!(auth.title, "Authentication required");
 }
+
+#[test]
+fn validation_required_and_3501_classify_as_payment_and_suppress_canned_warnings() {
+    let verify_step = step_failure(TurnError {
+        said: "PERMISSION_DENIED (code 403): Verify your account to continue.".to_owned(),
+        verify_at: Some("https://accounts.google.com/v3/signin/continue?plt=TOK".to_owned()),
+        after_answer: false,
+        had_response_id: false,
+        ran_tools: false,
+    });
+    assert_eq!(verify_step.kind, FailureKind::Payment);
+    assert_eq!(verify_step.title, VERIFICATION_REQUIRED_TITLE);
+    assert!(verify_step.verify_at.is_some());
+
+    let bare_verify_step = step_failure(TurnError {
+        said: "PERMISSION_DENIED (code 403): Verify your account to continue.".to_owned(),
+        verify_at: None,
+        after_answer: false,
+        had_response_id: false,
+        ran_tools: false,
+    });
+    assert_eq!(bare_verify_step.kind, FailureKind::Payment);
+    assert_eq!(bare_verify_step.title, VERIFICATION_REQUIRED_TITLE);
+
+    let raw_3501 = "PERMISSION_DENIED (code 403): You do not have a valid license of this product. Please contact your administrator to request a license. If you are not an enterprise user and believe you are receiving this message as an error, please try using the latest version and logging in again. (#3501)";
+    let license_turn = turn_failure(raw_3501.to_owned());
+    assert_eq!(license_turn.kind, FailureKind::Payment);
+    assert!(license_turn.title.contains("(#3501)"));
+    assert_eq!(license_turn.details.as_deref(), Some(raw_3501));
+
+    let license_step = step_failure(TurnError {
+        said: raw_3501.to_owned(),
+        verify_at: None,
+        after_answer: false,
+        had_response_id: false,
+        ran_tools: false,
+    });
+    assert_eq!(license_step.kind, FailureKind::Payment);
+
+    for suppressed in [
+        "\n⚠ Verification Required\n",
+        "⚠ Verification Required",
+        "\n⚠ You do not have a valid license of this product. Please contact your administrator to request a license. (#3501)\n",
+    ] {
+        let update = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": suppressed }
+        });
+        assert!(
+            is_suppressed_error_notice(&update),
+            "must suppress canned warning {suppressed:?}"
+        );
+    }
+
+    let normal = json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {
+            "type": "text",
+            "text": "The bug happens when Antigravity prints ⚠ Verification Required or (#3501)."
+        }
+    });
+    assert!(!is_suppressed_error_notice(&normal));
+}
+
+#[test]
+fn launch_env_sets_auto_compact_override_above_idle_cap() {
+    let key = crate::server::chat::cap::ANTIGRAVITY_COMPACT_ENV_KEY;
+
+    let gemini_env = launch_env(&std::collections::BTreeMap::new(), Some("gemini-4-neon"));
+    assert!(
+        gemini_env.iter().any(|(k, v)| k == key && v == "240K"),
+        "expected 240K mid-turn override above 140K idle cap for 1M models, got {gemini_env:?}"
+    );
+
+    let claude_env = launch_env(
+        &std::collections::BTreeMap::new(),
+        Some("claude-sonnet-4-6"),
+    );
+    assert!(
+        claude_env.iter().any(|(k, v)| k == key && v == "180K"),
+        "expected 180K mid-turn override above 140K idle cap for 200K models, got {claude_env:?}"
+    );
+}
+
+#[test]
+fn six_harness_supports_instructions_matrix() {
+    use crate::server::chat::native::{
+        acp::Acp, claude::Claude, codex::Codex, muse::Muse, opencode::Opencode, pi::Pi,
+        session::Backend,
+    };
+
+    let launch_for = |provider: &str| sikemux_wire::protocol::ChatLaunch {
+        agent_id: format!("agent-{provider}"),
+        provider: provider.to_owned(),
+        program: PathBuf::from(provider),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        cwd: PathBuf::from("/tmp"),
+        permission_mode: crate::launch::PermissionMode::Bypass,
+        model: None,
+        model_provider: None,
+        effort: None,
+        resume_id: None,
+        mcp_servers: Vec::new(),
+        account: None,
+        fallbacks: Vec::new(),
+    };
+
+    assert!(Claude::supports_instructions(&launch_for("claude")));
+    assert!(Codex::supports_instructions(&launch_for("codex")));
+    assert!(Acp::supports_instructions(&launch_for("antigravity")));
+    assert!(!Opencode::supports_instructions(&launch_for("opencode")));
+    assert!(!Acp::supports_instructions(&launch_for("grok")));
+    assert!(!Acp::supports_instructions(&launch_for("empryo")));
+    assert!(!Pi::supports_instructions(&launch_for("pi")));
+    assert!(!Muse::supports_instructions(&launch_for("muse")));
+}

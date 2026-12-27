@@ -2,6 +2,7 @@
 //! long Sikemux keeps them. Each opens as a tab on an agent's desk.
 
 mod cards;
+pub(crate) mod find;
 pub(crate) mod library;
 pub(crate) mod list;
 mod versions;
@@ -802,6 +803,7 @@ impl Workbench {
                 if bench.pages.listed_gen.get(&key).copied() != Some(rev) {
                     return;
                 }
+                let first = bench.pages.listed_in(&key.0, &key.1).is_none();
                 match reply {
                     Ok(pages) => {
                         bench.notify_new_received_pages(&pages, cx);
@@ -809,7 +811,7 @@ impl Workbench {
                             .pages
                             .missing_refresh
                             .retain(|(place, f, _)| *place != key.0 || *f != key.1);
-                        bench.pages.listed.insert(key, Some(pages));
+                        bench.pages.listed.insert(key.clone(), Some(pages));
                         bench.redraw_pages(cx);
                     }
                     Err(_) => {
@@ -817,6 +819,9 @@ impl Workbench {
                             bench.pages.listed.remove(&key);
                         }
                     }
+                }
+                if first {
+                    bench.library_listed(&key.0, &key.1, cx);
                 }
             });
         })
@@ -1002,6 +1007,8 @@ mod tests {
             shared: None,
             from_teammate: None,
             kind: String::new(),
+            is_stale: false,
+            derived_from: Vec::new(),
         }
     }
 

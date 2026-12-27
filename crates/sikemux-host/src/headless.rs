@@ -56,7 +56,7 @@ pub fn run(command: &str, args: &[String]) -> i32 {
     match result {
         Ok(()) => 0,
         Err(message) => {
-            eprintln!("  {} {message}", style::red("✗"));
+            sikemux_hostkit::errln!("  {} {message}", style::red("✗"));
             1
         }
     }
@@ -97,13 +97,14 @@ fn running_pid(socket: &Path) -> Option<u32> {
     probe(socket, PROBE_TIMEOUT).ok().map(|hello| hello.pid)
 }
 
-/// Whether the core at `socket` stopped within the time a core takes to settle.
-fn stopped(socket: &Path) -> bool {
+/// Whether the core at `socket` stopped, released its lock, and exited within the time a core takes to settle.
+fn stopped(socket: &Path, pid: u32) -> bool {
     let deadline = Instant::now() + SETTLE_TIMEOUT;
-    waiting::wait_until(socket, deadline, || {
-        running_pid(socket).is_none().then_some(())
+    let settled = waiting::wait_until(socket, deadline, || {
+        (running_pid(socket).is_none() && core_start::stuck(socket).is_none()).then_some(())
     })
-    .is_ok_and(|stopped| stopped.is_some())
+    .is_ok_and(|stopped| stopped.is_some());
+    settled && core_start::wait_for_exit(pid, deadline)
 }
 
 /// Starts the core, through the service that starts it at boot when there is
@@ -169,7 +170,7 @@ fn stop() -> Result<(), String> {
         Ok(Err(error)) => return Err(error.to_string()),
         Err(_) => return end_stuck(pid, &socket),
     }
-    if !stopped(&socket) {
+    if !stopped(&socket, pid) {
         return Err(format!("the core, pid {pid}, is still running"));
     }
     style::done(
@@ -303,7 +304,7 @@ fn with_core(work: Work) -> Result<(), String> {
                 }
                 core.set_owner(None)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| app_only_hint("logout", error.to_string()))?;
                 style::done("Signed out", "devices already paired stay paired");
                 Ok(())
             }
@@ -352,6 +353,20 @@ fn socket_owner(_socket: &Path) -> Option<u32> {
     None
 }
 
+fn app_only_hint(command: &str, error: String) -> String {
+    if error.contains(sikemux_core::server::APP_ONLY) {
+        let action = if command == "logout" {
+            "sign out"
+        } else {
+            "sign in"
+        };
+        return format!(
+            "{error} — {action} from Sikemux's window, or run `sudo sikemux {command}` here"
+        );
+    }
+    error
+}
+
 async fn login(core: &CoreClient) -> Result<(), String> {
     let owner = core
         .remote_status()
@@ -364,14 +379,15 @@ async fn login(core: &CoreClient) -> Result<(), String> {
         return Ok(());
     }
     let account = crate::account::sign_in_by_code(core, |signing| {
-        println!(
+        sikemux_hostkit::outln!(
             "\n  Open this link to add the host to your account:\n\n    {}\n\n  and enter the code {}, or enter it in Sikemux on your phone.\n",
             style::accent(&signing.url),
             style::bold(&signing.code)
         );
         style::note("Waiting for approval…");
     })
-    .await?;
+    .await
+    .map_err(|error| app_only_hint("login", error))?;
     style::done("Signed in", &account);
     style::note(
         "Your devices and hosts on this account reach it now: it shows in Sikemux on each of them.",
@@ -390,16 +406,17 @@ async fn login_json(core: &CoreClient) -> Result<(), String> {
         .owner;
     if owner.is_none() {
         crate::account::sign_in_by_code(core, |signing| {
-            println!("{}", json!({ "code": signing.code, "url": signing.url }));
+            sikemux_hostkit::outln!("{}", json!({ "code": signing.code, "url": signing.url }));
         })
-        .await?;
+        .await
+        .map_err(|error| app_only_hint("login", error))?;
     }
     let account = core
         .remote_status()
         .await
         .map_err(|error| error.to_string())?
         .owner;
-    println!(
+    sikemux_hostkit::outln!(
         "{}",
         json!({ "signedIn": account.is_some(), "account": account })
     );
@@ -441,19 +458,12 @@ struct Status {
 }
 
 fn status(json: bool) -> i32 {
-    // Rust ignores SIGPIPE, so `sikemux status | head` panicked on the closed pipe instead of
-    // stopping as other commands do.
-    #[cfg(unix)]
-    // SAFETY: restoring the default action of a signal has no other effect.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
     let Some(status) = gather_status() else {
-        eprintln!("sikemux status: HOME is not set");
+        sikemux_hostkit::errln!("sikemux status: HOME is not set");
         return 1;
     };
     if json {
-        println!(
+        sikemux_hostkit::outln!(
             "{}",
             serde_json::to_string_pretty(&status).unwrap_or_default()
         );
@@ -549,8 +559,9 @@ fn gather_status() -> Option<Status> {
 }
 
 fn print_status(status: &Status) {
-    let row =
-        |label: &str, value: String| println!("  {} {value}", style::dim(&format!("{label:<9}")));
+    let row = |label: &str, value: String| {
+        sikemux_hostkit::outln!("  {} {value}", style::dim(&format!("{label:<9}")));
+    };
     match (status.pid, &status.version) {
         (Some(pid), Some(version)) => row("Core", format!("running, pid {pid}, version {version}")),
         (Some(pid), None) => row(
@@ -722,7 +733,7 @@ async fn plugin_login(socket: &Path, plugin: &str) -> Result<(), String> {
                     continue;
                 };
                 for url in items.iter().filter_map(|item| item["url"].as_str()) {
-                    println!(
+                    sikemux_hostkit::outln!(
                         "\n  Open this link in a browser on any machine to sign in:\n\n    {}\n\n  If the browser then lands on a page that does not load, paste its address here.\n",
                         style::accent(url)
                     );
@@ -749,7 +760,7 @@ async fn plugin_login(socket: &Path, plugin: &str) -> Result<(), String> {
                     continue;
                 }
                 if let Err(error) = core.call("signInCallback", json!({ "target": landed })).await {
-                    eprintln!("  {} {error}", style::red("✗"));
+                    sikemux_hostkit::errln!("  {} {error}", style::red("✗"));
                 }
             }
         }
@@ -791,5 +802,26 @@ async fn about(
             Ok((remote, name, updates, trust))
         }
         _ => Err("the core answered with something else".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::app_only_hint;
+
+    #[test]
+    fn app_only_hint_explains_window_and_sudo_fallback() {
+        let login = app_only_hint("login", sikemux_core::server::APP_ONLY.into());
+        assert!(login.contains(sikemux_core::server::APP_ONLY));
+        assert!(login.contains("sudo sikemux login"));
+
+        let logout = app_only_hint("logout", sikemux_core::server::APP_ONLY.into());
+        assert!(logout.contains(sikemux_core::server::APP_ONLY));
+        assert!(logout.contains("sudo sikemux logout"));
+
+        assert_eq!(
+            app_only_hint("login", "network error".into()),
+            "network error"
+        );
     }
 }

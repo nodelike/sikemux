@@ -204,6 +204,10 @@ struct WorkCallDock: View {
     let canAnswer: Bool
     let onCommitOption: (CallOption?) -> Void
 
+    @StateObject private var focus = ComposerFocus()
+
+    private var target: DictationTarget { .ask(core: core, callId: call.id, agentId: call.asker.agentId) }
+
     private var armedId: String? {
         draft.explicitChosen.first ?? call.pick ?? call.options.first?.id
     }
@@ -232,20 +236,18 @@ struct WorkCallDock: View {
             who.isEmpty
             ? String(localized: "Add a note (optional)…")
             : String(localized: "Add a note for \(who) (optional)…")
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        return TextField(placeholder, text: $draft.typed, axis: .vertical)
-            .lineLimit(1...3)
-            .font(Theme.ui(14.5))
-            .foregroundStyle(palette.ink)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(shape.fill(palette.composer))
-            .overlay(shape.strokeBorder(palette.border, lineWidth: 1))
-            .disabled(!canAnswer || draft.sending)
+        return ComposerBox(
+            draft: draft.composer, focus: focus, target: target, placeholder: placeholder, onSend: nil,
+            editable: canAnswer && !draft.sending
+        ) {
+        } primary: {
+        }
+        .id(call.id)
     }
 
     private var requestButtons: some View {
-        let enabled = canAnswer && !draft.sending
+        // The words being spoken are not in the note yet.
+        let enabled = canAnswer && !draft.sending && VoiceStore.shared.dictation(in: target) == nil
         return HStack(spacing: 8) {
             ForEach(call.options, id: \.id) { option in
                 let armed = option.id == armedId

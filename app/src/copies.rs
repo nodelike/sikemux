@@ -14,7 +14,6 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::hosts::{MoveChatToHostParams, Reach};
-use sikemux_calls::layout::ActivateProjectParams;
 use sikemux_calls::workspace::MoveProjectParams;
 use sikemux_view::layout::{At, OpenTab, PaneKind};
 use sikemux_view::prefs::{PreferenceChange, ProjectSort};
@@ -327,12 +326,8 @@ impl Workbench {
 
     /// Puts `copy` of the project known as `identity` in front: its host, then the project there.
     pub fn go_to_copy(&mut self, copy: &HostCopy, identity: Option<&str>, cx: &mut Context<Self>) {
-        self.choose_host(copy.choice(), cx);
-        Target::new(&self.asks, copy.place.clone()).call_typed::<call::ActivateProject>(
-            ActivateProjectParams {
-                project: copy.project.clone(),
-            },
-        );
+        let host_changed = self.choose_host_only(copy.choice(), cx);
+        self.activate_project_impl(&copy.project, host_changed, cx);
         self.remember_copy(identity, copy);
     }
 
@@ -986,6 +981,8 @@ mod tests {
             space_unassigned: false,
             code_hosts: BTreeMap::new(),
             identity: Some(identity.into()),
+            repos: Vec::new(),
+            attached_folders: Vec::new(),
             copies: Vec::new(),
             git: None,
             launcher: None,
@@ -1004,6 +1001,10 @@ mod tests {
             space_home: false,
             execution_lease: None,
             work_badge: None,
+            org_project: None,
+            org_match_hint: None,
+            org_affinity: None,
+            kept_separate: Vec::new(),
         }
     }
 

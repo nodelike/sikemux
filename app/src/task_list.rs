@@ -1,9 +1,7 @@
 //! The project's task list as the core sends it, and what teammates sharing the project asked of
 //! its agents. The Work page (`crate::work`) draws the tasks themselves.
 
-use std::cell::Cell;
 use std::collections::HashSet;
-use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -15,12 +13,11 @@ use sikemux_calls::board::{
 };
 use sikemux_calls::call;
 use sikemux_view::task_list::{
-    AskingOff, ProjectTasks, SharedBy, TaskOf, TaskRow, TaskSection, TeammateAsk, TeammateAsks,
+    AskingOff, ProjectTasks, SharedBy, TaskOf, TaskSection, TeammateAsk, TeammateAsks,
 };
 use sikemux_view::teammates::{Teammate, TeammateTrust, TeammateTrustState};
-use tokio::sync::mpsc::UnboundedSender;
 
-use crate::core::{Ask, Target};
+use crate::core::{Asks, Target};
 use crate::icons::Icon;
 use crate::picture::{Picture, Remote};
 use crate::reads::Read;
@@ -38,18 +35,15 @@ pub(crate) struct View {
     teammates_unfolded: bool,
     /// Teammate member ids expanded to reveal their recent Q&As.
     open_teammates: HashSet<String>,
-    /// Which of the Share button's labels fits in the Tasks bar, longest first.
-    pub(crate) share_fit: Rc<Cell<usize>>,
-    /// Child repositories unchecked in the Share menu before sharing starts.
-    pub(crate) share_unchecked: Rc<std::cell::RefCell<HashSet<String>>>,
 }
 
 pub(crate) fn watch(target: &Target, folder: &str) {
-    let of_folder = || BoardParams {
-        project: folder.to_owned(),
-    };
-    target.watch_folder::<call::ProjectTasks>(Read::TaskList, of_folder(), folder.to_owned());
-    target.watch_folder::<call::ProjectSharing>(Read::Sharing, of_folder(), folder.to_owned());
+    let project = folder.to_owned();
+    target.watch_folder::<call::ProjectTasks>(
+        Read::TaskList,
+        BoardParams { project },
+        folder.to_owned(),
+    );
 }
 
 /// Reads the list again, as after the person's calls moved.
@@ -621,6 +615,7 @@ fn set_teammate_trust(
             member,
             allow,
             name: Some(name),
+            work_intake: None,
         },
     );
     bench.report(
@@ -714,12 +709,7 @@ pub(crate) fn teammate_pill(
 }
 
 /// A person's picture, or their initials when they have none.
-pub(crate) fn face(
-    person: &Teammate,
-    size: f32,
-    asks: &UnboundedSender<Ask>,
-    cx: &App,
-) -> AnyElement {
+pub(crate) fn face(person: &Teammate, size: f32, asks: &Asks, cx: &App) -> AnyElement {
     match &person.picture {
         Some(url) => ui::photo(
             Picture::Remote(Remote::new(url.clone(), asks.clone())).source_at(px(size)),
@@ -753,31 +743,19 @@ fn folder(bench: &Workbench) -> Option<String> {
     (bench.project()).map(|project| project.path.to_string_lossy().into_owned())
 }
 
-/// Opens what a row stands for: a call on the Calls page, a task the person asked on its sheet,
-/// else the chat of the agent holding it. Finished work counts as opened from then on.
-pub(crate) fn open(bench: &mut Workbench, agent: &str, row: &TaskRow, cx: &mut Context<Workbench>) {
-    let id = match &row.of {
-        TaskOf::Call { id } => return bench.open_in_asks(id, agent, cx),
-        TaskOf::Task { id } => *id,
-    };
-    if matches!(row.section, TaskSection::Finished | TaskSection::Verified) {
-        if let Some(project) = folder(bench) {
-            (bench.target()).call_typed::<call::BoardUpdate>(BoardUpdateParams {
-                opened: true,
-                ..update(project, id)
-            });
-        }
-    }
-    if row.asked {
-        if let Some(project) = bench.project() {
-            let (project, folder) = (
-                project.id.clone(),
-                project.path.to_string_lossy().into_owned(),
-            );
-            return bench.open_sheet(project, folder, id, cx);
-        }
-    }
-    if let Some(holder) = &row.holder {
-        bench.open_agent(&holder.agent_id, cx);
+/// Finished task `id` on `agent`'s desk counts as opened from now on.
+pub(crate) fn seen_finished(bench: &Workbench, agent: &str, id: u64) {
+    let waiting = of_desk(bench, agent).is_some_and(|list| {
+        (list.rows.iter()).any(|row| {
+            row.of == TaskOf::Task { id }
+                && matches!(row.section, TaskSection::Finished | TaskSection::Verified)
+        })
+    });
+    let project = crate::calls::project_of(bench, agent).filter(|_| waiting);
+    if let Some(project) = project {
+        (bench.target()).call_typed::<call::BoardUpdate>(BoardUpdateParams {
+            opened: true,
+            ..update(project, id)
+        });
     }
 }

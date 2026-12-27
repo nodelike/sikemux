@@ -245,7 +245,6 @@ struct HomeScreen: View {
                     }
                 }
             }
-            .environment(\.palette, activePalette)
             .watchingHosts(devices.map(\.core))
             .task(id: nextSnoozeExpiryMs) {
                 guard let expiry = nextSnoozeExpiryMs else { return }
@@ -269,6 +268,7 @@ struct HomeScreen: View {
                     onClose: { limitsShown = false })
             }
             .accountSheet(shown: $accountShown)
+            .environment(\.palette, activePalette)
         }
     }
 

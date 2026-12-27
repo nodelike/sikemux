@@ -25,6 +25,7 @@ use crate::server::chat::Fault;
 use super::SessionEnd;
 use sikemux_fold::update::turn_answer;
 use sikemux_fold::{ChatEventKind, UpdateKind};
+use sikemux_process::sync::Locked;
 use sikemux_view::chat::{
     ContextHandoff, HandoffSide, RotationReason, SessionRotation, SignInMethod, StopReason,
 };
@@ -247,7 +248,7 @@ impl Told for ChatTelling {
     }
 
     fn rotates(&self) -> bool {
-        self.chat.chief()
+        self.chat.is_persistent()
             && (self.chat.core.upgrade()).is_some_and(|core| super::super::rotation::on(&core))
     }
 
@@ -395,14 +396,16 @@ impl SinkPort for ChatSink {
                     payload.get("stopReason") == Some(&json!(StopReason::Cancelled)),
                 );
                 chat.finish_turn(payload);
-                if let Some(core) = chat.core.upgrade() {
-                    let account = self.account.as_deref();
-                    (core.chat_above().agent_accounts_turn_ended)(
-                        &core,
-                        chat.provider(),
-                        account,
-                        None,
-                    );
+                if chat.launch.model_provider.is_none() {
+                    if let Some(core) = chat.core.upgrade() {
+                        let account = self.account.as_deref();
+                        (core.chat_above().agent_accounts_turn_ended)(
+                            &core,
+                            chat.provider(),
+                            account,
+                            None,
+                        );
+                    }
                 }
             }
             TurnEnd::Failed { failure, response } if failure.kind != FailureKind::Other => {
@@ -529,8 +532,8 @@ impl SinkPort for ChatSink {
         let _ = self.broken.send(reason);
     }
 
-    fn needs_sign_in(&self) {
-        self.chat.needs_sign_in.store(true, Ordering::Release);
+    fn needs_sign_in(&self, offered: Vec<SignInMethod>) {
+        *self.chat.needs_sign_in.locked() = Some(offered);
     }
 
     fn approves(&self) -> bool {
@@ -752,7 +755,7 @@ pub async fn run<B: Backend>(
             let first = rebind.is_none();
             chat.emit(ChatEventKind::Status, json!({ "state": "starting" }));
             let signed_in_at_start = sign_in::signed_in(&provider, &launch.env);
-            chat.needs_sign_in.store(false, Ordering::Release);
+            *chat.needs_sign_in.locked() = None;
             let Carried {
                 replay,
                 exhausted,
@@ -970,13 +973,31 @@ pub async fn run<B: Backend>(
                 return Ok(running.hand_over(reply).await);
             }
             Woke::Command(Some(ChatCommand::TakeHandoff)) => {
-                if !running.chat.working() {
+                if running.chat.working()
+                    || running.chat.prompted()
+                    || running.chat.feed.has_queued()
+                    || !commands.is_empty()
+                {
+                    running.chat.meter.compaction_failed();
+                } else if running.backend.supports_handoff() {
                     match running.take_note(commands).await {
-                        Ok(note) => running.chat.rotation.note_handoff(note),
-                        Err(error) => eprintln!("sikemux core: no handoff note was taken: {error}"),
+                        Ok(note) => {
+                            running.chat.rotation.note_handoff(note);
+                            running.chat.meter.compaction_over();
+                        }
+                        Err(error) => {
+                            running.chat.meter.compaction_failed();
+                            eprintln!("sikemux core: no handoff note was taken: {error}");
+                        }
                     }
+                } else if running.backend.supports_compact() {
+                    if let Err(error) = running.backend.compact().await {
+                        running.chat.meter.compaction_failed();
+                        eprintln!("sikemux core: an idle chat was not compacted: {error}");
+                    }
+                } else {
+                    running.chat.meter.compaction_failed();
                 }
-                running.chat.meter.compaction_over();
                 ControlFlow::Continue(())
             }
             Woke::Command(Some(ChatCommand::Compact)) => {
@@ -985,9 +1006,9 @@ pub async fn run<B: Backend>(
                     || running.chat.feed.has_queued()
                     || !commands.is_empty()
                 {
-                    running.chat.meter.compaction_over();
+                    running.chat.meter.compaction_failed();
                 } else if let Err(error) = running.backend.compact().await {
-                    running.chat.meter.compaction_over();
+                    running.chat.meter.compaction_failed();
                     eprintln!("sikemux core: an idle chat was not compacted: {error}");
                 }
                 ControlFlow::Continue(())
@@ -1006,6 +1027,7 @@ pub async fn run<B: Backend>(
         }
     };
     running.tell_reach();
+    running.backend.stop().await;
     Ok(end)
 }
 
@@ -1081,11 +1103,15 @@ impl<B: Backend> Running<'_, B> {
         {
             return;
         }
-        let note = self.take_note(commands).await.ok();
+        let note = if self.backend.supports_handoff() {
+            self.take_note(commands).await.ok()
+        } else {
+            None
+        };
         rotation::readied(&self.chat, &session, note);
     }
 
-    /// Compacts an Antigravity chat that finished a turn at or past its 150K cap while its
+    /// Compacts an Antigravity chat that finished a turn at or past its cap while its
     /// prompt cache is still hot.
     async fn compact_over_cap(&mut self) {
         let Some(core) = self.chat.core.upgrade() else {
@@ -1095,8 +1121,8 @@ impl<B: Backend> Running<'_, B> {
             return;
         }
         if let Err(error) = self.backend.compact().await {
-            self.chat.meter.compaction_over();
-            eprintln!("sikemux core: an Antigravity chat over 150K was not compacted: {error}");
+            self.chat.meter.compaction_failed();
+            eprintln!("sikemux core: an Antigravity chat over cap was not compacted: {error}");
         }
     }
 
@@ -1137,6 +1163,8 @@ impl<B: Backend> Running<'_, B> {
         let Some(reason) = rotation::due(&core, &self.chat, &self.footing()) else {
             return;
         };
+        let started_at = sikemux_process::clock::epoch_ms();
+        let before_tokens = self.chat.meter.context();
         let moved = (reason == RotationReason::Model).then(|| {
             let side = |model: Option<String>| {
                 handoff::side(Some(&self.chat.feed), self.provider, model.as_deref())
@@ -1147,7 +1175,7 @@ impl<B: Backend> Running<'_, B> {
             )
         });
         let brief_rev = (core.chat_above().memory_revision)(&core);
-        let brief = rotation::brief(&core, &self.chat);
+        let brief = rotation::brief_for(&core, &self.chat, B::supports_instructions(self.launch));
         if !rotation::pays(&core, &self.chat, reason, &brief.whole) {
             rotation::stays(&self.chat, self.footing());
             return;
@@ -1195,12 +1223,23 @@ impl<B: Backend> Running<'_, B> {
         let from = std::mem::replace(&mut self.state.session_id, opened.session_id);
         self.state.setup = opened.setup;
         self.state.capabilities = opened.capabilities;
-        self.backend = backend;
+        let old = std::mem::replace(&mut self.backend, backend);
+        old.stop().await;
         self.state.reloadable = self.backend.reloadable();
         self.chat.note_agent(self.backend.pid());
         // Until the fresh session has answered, a restart takes the old one up again.
         rotation::rotated(&self.chat, from.clone(), self.footing());
         let at = sikemux_process::clock::epoch_ms();
+        let project = core.workspaces().project_of(&self.chat.launch.cwd);
+        core.activity_log().session_rotated(
+            self.chat.agent_id(),
+            &project,
+            reason,
+            at,
+            before_tokens,
+            brief.whole.tokens,
+            at.saturating_sub(started_at),
+        );
         rotation::keep(&core, self.chat.agent_id(), at, &brief.whole);
         if let Some((from, to)) = moved {
             self.handed_off(from, to);
@@ -1259,13 +1298,13 @@ impl<B: Backend> Running<'_, B> {
     /// Summarises a big chat whose prompt cache expired before its message goes, unless the
     /// person keeps the full history, so the message reads the summary rather than all of it.
     async fn summarise_first(&mut self) -> Summarise {
-        if !cap::summarises_first(&self.chat) {
+        if !self.backend.supports_compact() || !cap::summarises_first(&self.chat) {
             return Summarise::Ready;
         }
         cap::summarising(&self.chat);
         if let Err(error) = self.backend.compact().await {
             eprintln!("sikemux core: the chat goes as it is, as it was not summarised: {error}");
-            self.chat.meter.compaction_over();
+            self.chat.meter.compaction_failed();
             return Summarise::Ready;
         }
         self.wait_for_compaction().await
@@ -1343,6 +1382,20 @@ impl<B: Backend> Running<'_, B> {
                         .context
                         .extend(cap::after_compaction_context(&core, &self.chat));
                 }
+                // Attach the frozen PinnedBrief before any dynamic per-turn sideband (`memory-delta`,
+                // `memory-jit`, `turn_digest`) so the prompt cache prefix stays 100% hot on Turn 1.
+                let carries = !B::supports_instructions(self.launch)
+                    && replay.context.len() < MAX_CONTEXT_ITEMS
+                    && !replay.context.iter().any(rotation::is_brief);
+                if carries {
+                    if let Some(brief) = self.chat.take_brief() {
+                        let now_rev = (core.chat_above().memory_revision)(&core);
+                        if self.chat.seen_mem_rev() == 0 {
+                            self.chat.set_seen_mem_rev(now_rev);
+                        }
+                        replay.context.push(brief_context(brief));
+                    }
+                }
                 let project = core.workspaces().project_of(&self.chat.launch.cwd);
                 let seen = self.chat.seen_mem_rev();
                 if seen > 0 {
@@ -1360,39 +1413,36 @@ impl<B: Backend> Running<'_, B> {
                         self.chat.set_seen_mem_rev(now_rev);
                     }
                 }
-                if let Some(jit) = (core.chat_above().memory_jit)(
-                    &core,
-                    self.chat.agent_id(),
-                    &project,
-                    &replay.text,
-                ) {
-                    replay
-                        .context
-                        .push(crate::sessions::for_agent::sikemux_context(
-                            "memory-jit",
-                            "Path-scoped context",
-                            &jit,
-                        ));
-                }
-                replay
-                    .context
-                    .extend((core.chat_above().turn_digest)(&core, self.chat.agent_id()).await);
-            }
-        }
-        // A slash command takes what follows it as its arguments, so the brief waits for
-        // the next message. Kept on the replay, it goes again with the message.
-        let carries = !B::supports_instructions(self.launch)
-            && replay.context.len() < MAX_CONTEXT_ITEMS
-            && !crate::server::chat::prompt::is_command(&replay.text);
-        if carries {
-            if let Some(brief) = self.chat.take_brief() {
-                if let Some(core) = self.chat.core.upgrade() {
-                    let now_rev = (core.chat_above().memory_revision)(&core);
-                    if self.chat.seen_mem_rev() == 0 {
-                        self.chat.set_seen_mem_rev(now_rev);
+                if is_raw_user_message(&replay) {
+                    if let Some(jit) = (core.chat_above().memory_jit)(
+                        &core,
+                        self.chat.agent_id(),
+                        &project,
+                        &replay.text,
+                    ) {
+                        replay
+                            .context
+                            .push(crate::sessions::for_agent::sikemux_context(
+                                "memory-jit",
+                                "Path-scoped context",
+                                &jit,
+                            ));
                     }
                 }
-                replay.context.push(brief_context(brief));
+                let carries_carryover = replay.context.iter().any(rotation::is_brief);
+                replay.context.extend(
+                    (core.chat_above().turn_digest)(&core, self.chat.agent_id(), carries_carryover)
+                        .await,
+                );
+            } else {
+                let carries = !B::supports_instructions(self.launch)
+                    && replay.context.len() < MAX_CONTEXT_ITEMS
+                    && !replay.context.iter().any(rotation::is_brief);
+                if carries {
+                    if let Some(brief) = self.chat.take_brief() {
+                        replay.context.push(brief_context(brief));
+                    }
+                }
             }
         }
         let prompt_res = self
@@ -1532,13 +1582,15 @@ impl<B: Backend> Running<'_, B> {
             self.chat.finish_turn(response);
         }
         self.chat.fail_turn(payload);
-        if let Some(core) = self.chat.core.upgrade() {
-            (core.chat_above().agent_accounts_turn_ended)(
-                &core,
-                self.provider,
-                current.as_deref(),
-                Some(FailureKind::Network),
-            );
+        if self.launch.model_provider.is_none() {
+            if let Some(core) = self.chat.core.upgrade() {
+                (core.chat_above().agent_accounts_turn_ended)(
+                    &core,
+                    self.provider,
+                    current.as_deref(),
+                    Some(&failure),
+                );
+            }
         }
         if self.state.failed_prompt.is_some() {
             self.chat.offline_failed.store(true, Ordering::Release);
@@ -1839,13 +1891,15 @@ impl<B: Backend> Running<'_, B> {
             chat.finish_turn(response);
         }
         chat.fail_turn(failure);
-        if let Some(core) = chat.core.upgrade() {
-            (core.chat_above().agent_accounts_turn_ended)(
-                &core,
-                self.provider,
-                current.as_deref(),
-                Some(failed.failure.kind),
-            );
+        if self.launch.model_provider.is_none() {
+            if let Some(core) = chat.core.upgrade() {
+                (core.chat_above().agent_accounts_turn_ended)(
+                    &core,
+                    self.provider,
+                    current.as_deref(),
+                    Some(&failed.failure),
+                );
+            }
         }
         if failed.failure.kind == FailureKind::Network && state.failed_prompt.is_some() {
             chat.offline_failed.store(true, Ordering::Release);
@@ -2023,7 +2077,7 @@ impl<B: Backend> Running<'_, B> {
                     let _ = reply.send(asking.await);
                 });
             }
-            ChatCommand::Compact => self.chat.meter.compaction_over(),
+            ChatCommand::Compact => self.chat.meter.compaction_failed(),
             ChatCommand::Suggest => {
                 if !self.chat.turn_running() {
                     self.backend.suggest();
@@ -2032,7 +2086,7 @@ impl<B: Backend> Running<'_, B> {
             ChatCommand::HandOver { reply } => {
                 let _ = reply.send(Err("the chat's loop hands it over itself".into()));
             }
-            ChatCommand::TakeHandoff => self.chat.meter.compaction_over(),
+            ChatCommand::TakeHandoff => self.chat.meter.compaction_failed(),
         }
         ControlFlow::Continue(())
     }
@@ -2748,6 +2802,30 @@ fn offers_sign_in(capabilities: &Value, method_id: &str) -> bool {
     methods
         .iter()
         .any(|method| matches!(method, SignInMethod::Agent { id, .. } if id == method_id))
+}
+
+/// Whether `replay` is a raw message typed by the person (not a slash command,
+/// agent-message envelope, system prompt, trigger, or wrapped tool output).
+pub(crate) fn is_raw_user_message(replay: &Replay) -> bool {
+    if !replay.person {
+        return false;
+    }
+    let trimmed = replay.text.trim_start();
+    if trimmed.is_empty() || crate::server::chat::prompt::is_command(trimmed) {
+        return false;
+    }
+    const ENVELOPE_PREFIXES: &[&str] = &[
+        "<agent-message",
+        "<question-answer",
+        "<system",
+        "<sikemux-",
+        "<carry-on",
+        "<trigger-",
+        "Content of sikemux://",
+    ];
+    !ENVELOPE_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
 }
 
 #[cfg(test)]

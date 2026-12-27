@@ -300,6 +300,41 @@ impl Tab {
         });
     }
 
+    /// Moves the live page view into `parent`. Returns `false` if skipped (e.g. HTML5 fullscreen).
+    pub fn reparent(&self, parent: ParentView) -> bool {
+        let view_ptr = parent.view as usize;
+        let beneath = parent.beneath;
+        if view_ptr == 0 {
+            return false;
+        }
+        if MainThreadMarker::new().is_some() {
+            let Some(webview) = self.view.0.as_deref() else {
+                return false;
+            };
+            // SAFETY: main thread, and `view_ptr` is a live window `NSView` while registered.
+            let parent_view: &NSView = unsafe { &*(view_ptr as *const NSView) };
+            return crate::macos::reparent(
+                webview,
+                crate::macos::Parent {
+                    view: parent_view,
+                    beneath,
+                },
+            );
+        }
+        self.run(move |webview| {
+            // SAFETY: `run` executes on the main thread, and `view_ptr` stays valid while registered.
+            let parent_view: &NSView = unsafe { &*(view_ptr as *const NSView) };
+            let _ = crate::macos::reparent(
+                webview,
+                crate::macos::Parent {
+                    view: parent_view,
+                    beneath,
+                },
+            );
+        });
+        true
+    }
+
     /// Runs `script` in the page and hands back its value as JSON, or an empty
     /// string when it has none.
     pub async fn eval(&self, script: &str) -> Result<String, String> {

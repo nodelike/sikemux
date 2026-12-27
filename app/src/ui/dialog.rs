@@ -5,17 +5,17 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, AnyElement, App, Div, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Pixels, RenderOnce, Role, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px, AnyElement, App, Div, Entity, FocusHandle, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, RenderOnce, Role,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledText, Subscription, Window,
 };
 
-use super::{icon, text};
+use super::{icon, text, Clicks as _};
 use crate::icons::Icon;
 use crate::theme::{
     self, radius_2, radius_4, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3,
-    SPACE_3H, SPACE_4, SPACE_5, TEXT_2XS, TEXT_2XS_H, TEXT_3XS, TEXT_3XS_H, TEXT_MD, TEXT_SM,
-    TEXT_XL, TEXT_XS,
+    SPACE_3H, SPACE_4, SPACE_5, TEXT_2XS, TEXT_2XS_H, TEXT_3XS, TEXT_3XS_H, TEXT_LG, TEXT_MD,
+    TEXT_SM, TEXT_XL, TEXT_XS,
 };
 
 pub(crate) type Answer = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -124,27 +124,44 @@ pub(crate) fn hinted_foot(note: impl IntoElement, cx: &App) -> Div {
 
 /// A one-line field of a sheet's body, under its name, in the mono face for what the machine
 /// reads, such as a command or a URL.
-pub(crate) fn field(name: &'static str, input: &Entity<InputState>, mono: bool, cx: &App) -> Div {
+pub(crate) fn field(
+    name: impl Into<SharedString>,
+    input: &Entity<InputState>,
+    mono: bool,
+    cx: &App,
+) -> Div {
     let t = Tokens::get(cx);
     div()
         .flex()
         .flex_col()
         .gap(SPACE_1H)
         .child(text(name, TEXT_XS, FontWeight::MEDIUM).text_color(t.text_secondary))
-        .child(
-            div()
-                .h(px(32.))
-                .px(SPACE_2H)
-                .flex()
-                .items_center()
-                .border(crate::theme::border())
-                .border_color(t.border_strong)
-                .rounded(radius_2())
-                .bg(t.surface_sunken)
-                .text_size(crate::theme::ui_text(TEXT_XS))
-                .when(mono, |field| field.font_family(theme::mono_font()))
-                .child(Input::new(input).appearance(false)),
-        )
+        .child(boxed(input, mono, cx))
+}
+
+/// The box of a [`field`], where what is around it already says what it takes.
+pub(crate) fn boxed(input: &Entity<InputState>, mono: bool, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    div()
+        .h(px(32.))
+        .flex()
+        .items_center()
+        .border(crate::theme::border())
+        .border_color(t.border_strong)
+        .rounded(radius_2())
+        .bg(t.surface_sunken)
+        .text_size(crate::theme::ui_text(TEXT_XS))
+        .when(mono, |field| field.font_family(theme::mono_font()))
+        .child(Input::new(input).appearance(false))
+}
+
+/// A part of a sheet that is more than one box, under its name.
+pub(crate) fn group(name: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(SPACE_2)
+        .child(text(name, TEXT_XS, FontWeight::MEDIUM).text_color(Tokens::get(cx).text_secondary))
 }
 
 /// What Escape does, as a foot's note says it.
@@ -171,12 +188,104 @@ pub(crate) fn marked_body() -> Div {
         .flex_col()
 }
 
+/// A sheet's body that scrolls once it is `tallest`, or once the window has no more room.
+#[derive(IntoElement)]
+pub(crate) struct LongBody {
+    pub body: Stateful<Div>,
+    pub tallest: Pixels,
+}
+
+impl RenderOnce for LongBody {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        // The head, the foot and the space around the sheet.
+        let room = window.viewport_size().height - px(150.);
+        self.body.max_h(self.tallest.min(room)).overflow_y_scroll()
+    }
+}
+
 pub(crate) fn prose(words: impl Into<SharedString>, t: &Tokens) -> Div {
     div()
         .text_size(crate::theme::ui_text(TEXT_SM))
         .line_height(crate::theme::ui_text(TEXT_XL))
         .text_color(t.text_tertiary)
         .child(words.into())
+}
+
+/// Small print under what a sheet asks, with the parts between `**` standing out.
+pub(crate) fn fine_print(words: &str, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    let strong = HighlightStyle {
+        color: Some(t.text_secondary),
+        font_weight: Some(FontWeight::MEDIUM),
+        ..Default::default()
+    };
+    let (mut said, mut runs) = (String::with_capacity(words.len()), Vec::new());
+    for (at, part) in words.split("**").enumerate() {
+        let from = said.len();
+        said.push_str(part);
+        if at % 2 == 1 && !part.is_empty() {
+            runs.push((from..said.len(), strong));
+        }
+    }
+    div()
+        .text_size(theme::ui_text(TEXT_XS))
+        .line_height(theme::ui_text(TEXT_LG))
+        .text_color(t.text_tertiary)
+        .child(StyledText::new(said).with_highlights(runs))
+}
+
+/// What a sheet offers to choose between, one picked: a title each, with small words under it.
+pub(crate) fn choices<const N: usize>(
+    id: &'static str,
+    offered: [(SharedString, SharedString); N],
+    picked: usize,
+    pick: impl Fn(usize, &mut App) + 'static,
+    cx: &App,
+) -> Div {
+    let t = Tokens::get(cx).clone();
+    let pick = Rc::new(pick);
+    div()
+        .flex()
+        .flex_col()
+        .children(
+            offered
+                .into_iter()
+                .enumerate()
+                .map(move |(at, (title, words))| {
+                    let pick = pick.clone();
+                    div()
+                        .id((id, at))
+                        .flex()
+                        .gap(SPACE_2)
+                        .py(px(9.))
+                        .when(at > 0, |row| {
+                            row.border_t(crate::theme::border()).border_color(t.border)
+                        })
+                        .clicks(move |_, _, cx| pick(at, cx))
+                        .child(
+                            div()
+                                .flex_none()
+                                .child(crate::chat::radio(at == picked, &t)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(SPACE_1)
+                                .child(
+                                    text(title, TEXT_SM, FontWeight::MEDIUM)
+                                        .text_color(t.text_primary),
+                                )
+                                .child(
+                                    text(words, TEXT_XS, FontWeight::NORMAL)
+                                        .line_height(crate::theme::ui_text(TEXT_LG))
+                                        .text_color(t.text_tertiary),
+                                ),
+                        )
+                }),
+        )
 }
 
 /// A sheet's head: its title, after `tile` when it has one.
@@ -229,6 +338,7 @@ pub(crate) fn framed(
             .pl(SPACE_4)
             .border_t(crate::theme::border())
             .border_color(t.border)
+            .rounded_b(radius_4() - px(1.))
             .bg(t.surface_sunken),
     );
     floating(width, content, yes, no)
@@ -334,22 +444,9 @@ fn float(
     cx: &mut App,
 ) -> AlertDialog {
     let t = Tokens::get(cx).clone();
-    let scrim = if flat {
-        Hsla {
-            a: 0.62,
-            ..t.surface_sunken
-        }
-    } else {
-        Hsla {
-            h: 0.,
-            s: 0.,
-            l: 0.,
-            a: 0.55,
-        }
-    };
     AlertDialog::new(cx)
         .open(true)
-        .backdrop(div().size_full().bg(scrim))
+        .backdrop(div().size_full().bg(crate::theme::scrim()))
         .on_cancel(move |_, window, cx| {
             no(window, cx);
             true
@@ -484,6 +581,7 @@ pub struct Confirm {
     title: SharedString,
     body: SharedString,
     yes: SharedString,
+    no: SharedString,
     destructive: bool,
     marked: bool,
     on_yes: Answer,
@@ -501,6 +599,7 @@ impl Confirm {
             title: title.into(),
             body: body.into(),
             yes: yes.into(),
+            no: t!("Cancel").into(),
             destructive: false,
             marked: false,
             on_yes: Rc::new(|_, _| {}),
@@ -511,6 +610,12 @@ impl Confirm {
 
     pub fn destructive(mut self, destructive: bool) -> Self {
         self.destructive = destructive;
+        self
+    }
+
+    /// What the button that changes nothing says, in place of Cancel.
+    pub fn no(mut self, label: impl Into<SharedString>) -> Self {
+        self.no = label.into();
         self
     }
 
@@ -560,7 +665,7 @@ impl RenderOnce for Confirm {
             let foot = hinted_foot(escape(t!("cancel"), cx), cx)
                 .child(button(
                     "confirm-no",
-                    t!("Cancel").into(),
+                    self.no.clone(),
                     None,
                     on_no.clone(),
                     cx,

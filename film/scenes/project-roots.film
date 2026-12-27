@@ -1,0 +1,124 @@
+# A project over three repositories here, one elsewhere and a plain folder: its Home, Files,
+# Changes, finder and `+` menu, then a project with no repository and one with none of them here.
+stage 1440 900
+window 1440 900
+prefer paneImage null
+prefer themeId aura-noir
+prefer starAsked true
+team acme https://acme.invalid/storefront.git
+project storefront line-shop
+patch repos/storefront-base.patch
+git add src
+git commit -q -m "Price the cart"
+patch repos/storefront-changes.patch
+chat Senku
+title "Round the cart totals"
+org-catalog org-projects.json
+settle 3
+project warehouse line-shop https://acme.invalid/warehouse.git
+patch repos/warehouse-base.patch
+git add src
+git commit -q -m "Reserve stock"
+patch repos/warehouse-changes.patch
+core attachProjectRepo {"projectId":"storefront","path":"$project"}
+project payments line-shop https://acme.invalid/payments.git
+core attachProjectRepo {"projectId":"storefront","path":"$project"}
+project handbook shop-site
+git checkout-index -a --prefix=../../team-handbook/
+core removeProject {"path":"$project"}
+core attachProjectFolder {"projectId":"storefront","path":"$project/../../team-handbook","name":"handbook"}
+settle 5
+org-catalog org-projects.json
+settle 5
+click 110,176
+settle 3
+click 92,305
+settle 6
+snap project-roots-home
+prefer themeId aura-day
+settle 1
+snap project-roots-home-light
+prefer themeId aura-noir
+settle 1
+click 92,204
+settle 5
+snap project-roots-files
+prefer themeId aura-day
+settle 1
+snap project-roots-files-light
+prefer themeId aura-noir
+settle 1
+key cmd-alt-3
+settle 6
+snap project-roots-changes
+prefer themeId aura-day
+settle 1
+snap project-roots-changes-light
+prefer themeId aura-noir
+settle 1
+key cmd-p
+settle 2
+type "read"
+settle 2
+snap project-roots-finder
+prefer themeId aura-day
+settle 1
+snap project-roots-finder-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+key cmd-alt-4
+settle 2
+click 710,435
+settle 1
+type "+read"
+settle 2
+snap project-roots-mention
+prefer themeId aura-day
+settle 1
+snap project-roots-mention-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+click "Brand refresh"
+settle 2
+move 900,600
+settle 1
+snap project-roots-none
+prefer themeId aura-day
+settle 1
+snap project-roots-none-light
+prefer themeId aura-noir
+settle 1
+key cmd-p
+settle 2
+snap project-roots-none-finder
+prefer themeId aura-day
+settle 1
+snap project-roots-none-finder-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+click "Mobile app"
+settle 2
+move 900,600
+settle 1
+snap project-roots-elsewhere
+prefer themeId aura-day
+settle 1
+snap project-roots-elsewhere-light
+prefer themeId aura-noir
+settle 1
+click 92,204
+settle 2
+move 900,300
+settle 1
+snap project-roots-elsewhere-files
+prefer themeId aura-day
+settle 1
+snap project-roots-elsewhere-files-light
+prefer themeId aura-noir
+settle 1

@@ -2,6 +2,7 @@ package com.nodelike.sikemux.app
 
 import android.app.Activity
 import android.content.Context
+import android.graphics.Bitmap
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -20,6 +21,7 @@ import com.nodelike.sikemux.auth.SignedOutCleanup
 import com.nodelike.sikemux.auth.accountHttpClient
 import com.nodelike.sikemux.chat.composer.DraftStore
 import com.nodelike.sikemux.chat.composer.OutboxStore
+import com.nodelike.sikemux.core.ActiveHostSelection
 import com.nodelike.sikemux.core.AndroidSecureKeyStore
 import com.nodelike.sikemux.core.ChatDetailStore
 import com.nodelike.sikemux.core.DeviceIdentityStore
@@ -40,6 +42,8 @@ import com.nodelike.sikemux.core.ServerId
 import com.nodelike.sikemux.core.resolveAndroidDeviceName
 import com.nodelike.sikemux.core.resolveAndroidInstallationId
 import com.nodelike.sikemux.design.ToastState
+import com.nodelike.sikemux.design.isPale
+import com.nodelike.sikemux.dictate.WideMicWidget
 import com.nodelike.sikemux.lock.LockStore
 import com.nodelike.sikemux.notify.AnswerFailures
 import com.nodelike.sikemux.notify.NotifyHooks
@@ -54,6 +58,7 @@ import com.nodelike.sikemux.stash.StashStore
 import com.nodelike.sikemux.updates.PrefsDismissedUpdateStore
 import com.nodelike.sikemux.updates.UpdateController
 import com.nodelike.sikemux.updates.createUpdateBackend
+import com.nodelike.sikemux.voice.DictationPlumbing
 import com.nodelike.sikemux.voice.VoiceStore
 import com.nodelike.sikemux.widgets.LimitsWidgetStore
 import kotlinx.coroutines.CoroutineScope
@@ -181,8 +186,9 @@ internal class AppContainer(
             deviceResolver = serverRegistry,
         )
 
+    val hostForeground = HostForeground(hub, serverRegistry) { _showcaseMode.value }
     val hostFiles = HostFiles(File(context.cacheDir, "host-files"), hub, appScope)
-    val orgLogos = OrgLogos(hub, appScope)
+    val orgLogos = OrgLogos(hub, appScope, Bitmap::isPale)
     val artifactChunkCache = ArtifactChunkCache(File(context.cacheDir, "artifact-chunks"))
     val artifactStore = ArtifactStore(HubArtifactSource(hub), keptView, appScope, artifactChunkCache)
     val callStore =
@@ -221,10 +227,11 @@ internal class AppContainer(
             dismissStore = PrefsDismissedUpdateStore(context),
         ).also { updateControllerRef = it }
 
-    val limitsStore = LimitsStore(hub)
+    val limitsStore = LimitsStore(hub, appScope)
     val limitsWidgetStore = LimitsWidgetStore(context)
     val chatDetailStore = ChatDetailStore(context, hub, appScope)
     val voiceStore = VoiceStore(context, hub, appScope)
+    val dictation = DictationPlumbing(context, hub, voiceStore)
 
     val notifySwitch = NotifySwitch(context, hub, notifyHooks, notifyPrefs, serverAttachments::syncAllPushTokens)
 
@@ -274,9 +281,7 @@ internal class AppContainer(
         observeAccountLifecycle()
         observeNetworkAndLock()
         appScope.launch {
-            serverRegistry.planes.forEach { plane ->
-                runCatching { (plane.deviceSigner as? CoreDeviceSigner)?.prime() }
-            }
+            serverRegistry.planes.forEach { runCatching { (it.deviceSigner as? CoreDeviceSigner)?.prime() } }
             serverRegistry.loadAll()
             hub.reloadDevices()
             notifySwitch.syncWithSystem()
@@ -284,9 +289,7 @@ internal class AppContainer(
     }
 
     fun syncNotifications() {
-        appScope.launch {
-            notifySwitch.syncWithSystem()
-        }
+        appScope.launch { notifySwitch.syncWithSystem() }
     }
 
     fun startUpdatesIfNeeded() {
@@ -312,10 +315,12 @@ internal class AppContainer(
         router.setLocked(false)
         appScope.launch {
             hub.enterShowcase(launch.world)
+            launch.homeHost?.let { hub.selectHost(ActiveHostSelection.Single(it)) }
             router.resetToHome(launch.initialTab)
             if (launch.initialRoute != Route.Home) router.push(launch.initialRoute)
             if (launch.openSettings) router.openAccountSheet()
             launch.openUrl?.let { router.openUri(it) }
+            launch.draft?.let { router.handoffDictationDraft(it.core, it.agentId, it.text, it.project) }
         }
     }
 
@@ -336,9 +341,7 @@ internal class AppContainer(
                 if (accounts != lastSignedInAccounts) {
                     lastSignedInAccounts = accounts
                     hostJoins.followAccounts(accounts)
-                    if (accounts.isNotEmpty()) {
-                        serverAttachments.syncAllPushTokens()
-                    }
+                    if (accounts.isNotEmpty()) serverAttachments.syncAllPushTokens()
                 }
                 val descriptors = registeredHostDescriptors(serverRegistry)
                 if (descriptors.isNotEmpty()) hostJoins.joinNew(descriptors)
@@ -348,19 +351,15 @@ internal class AppContainer(
 
     private fun observeNetworkAndLock() {
         appScope.launch {
-            networkMonitor.changes.collect { transition ->
-                if (transition.kind != NetworkChangeKind.Lost) serverRegistry.networkBackAll()
+            networkMonitor.changes.collect {
+                if (it.kind != NetworkChangeKind.Lost) serverRegistry.networkBackAll()
             }
         }
         appScope.launch {
-            lockStore.state.collect { lockState ->
-                router.setLocked(!lockState.isOpen && !_showcaseMode.value)
-            }
+            lockStore.state.collect { router.setLocked(!it.isOpen && !_showcaseMode.value) }
         }
         appScope.launch {
-            relayDirectory.updateRequired.collect { req ->
-                if (req != null) identityStore.goOffline()
-            }
+            relayDirectory.updateRequired.collect { if (it != null) identityStore.goOffline() }
         }
     }
 
@@ -386,6 +385,8 @@ internal class AppContainer(
             hostFiles.trimMemory()
             limitsStore.forget()
             limitsWidgetStore.forget()
+            dictation.clearOnSignOut()
+            WideMicWidget.redraw(context)
             crashReports.account(null)
             crashReports.forget()
             lockStore.setEnabled(false)

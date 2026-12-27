@@ -19,13 +19,23 @@
 //!                               its orgs, what teammates share and its copies of their boards;
 //!                               each project step without its own REMOTE gets ORIGIN
 //!   project NAME FOLDER [REMOTE] copies FOLDER, beside the scene, into a new git project
+//!   org-catalog FILE [SLUG=CHANGE]... has the team's org list the projects in FILE, beside the
+//!                               scene, and the core sync with it. A CHANGE is archived, gone
+//!                               or viewer; ORG=asks has the person ask to add a project and
+//!                               ORG=decides has them answer the requests FILE lists
 //!   signed-in                   signs the film's core in to a local accounts API, as the
 //!                               person and host the world's sikemuxAccount names; a
 //!                               scene with a host step and none of these signs in first
 //!   signed-out                  signs Antigravity out; its sign-in in a terminal asks for a
 //!                               code: 4821 signs it in, 0000 ends well but leaves it signed out
+//!   antigravity-account "NAME"  signs in one more Antigravity account called NAME
 //!   slow S                      has Antigravity take S seconds to start from here on
 //!   claude-version V            has the stand-in Claude say it is release V, as an old one
+//!   tailnet [signed-out|no-https|no-funnel|no-operator]
+//!                               has Tailscale run beside the film's core, on the tailnet the
+//!                               world names: signed out of it, with its HTTPS or public links
+//!                               off, or on a Linux host that may not change what it serves; a
+//!                               later step changes which
 //!   pick CONFIG VALUE           picks VALUE for the last chat's CONFIG, such as its model
 //!   host NAME                   signs in another host on the same account, a throwaway core
 //!                               of its own holding a copy of the last project
@@ -58,6 +68,7 @@
 //!   prefer KEY [VALUE]          sets a preference, VALUE as JSON or else as text, or puts
 //!                               back the world's; $projects stands for the projects' folder
 //!   settle S                    lets the core and the window catch up, unfilmed
+//!   use-window N                goes on in the Nth window open, 1 being the first
 //!   hold S                      gives the core S real seconds with the film's time stopped, so
 //!                               an answer that takes a round trip lands between two frames
 //!   record                      starts filming; the steps before it play unseen
@@ -68,6 +79,7 @@
 //!   js "SCRIPT"                 runs SCRIPT in every web page showing, as a hand on it would
 //!   type "TEXT" [PER_SECOND]    types at a person's pace
 //!   key NAME                    presses a key such as enter or cmd-k
+//!   modifiers cmd|ctrl|none     holds those keys down alone, or lets them go
 //!   zoom P SCALE [S] / zoom BOX [S] / zoom out [S]    moves the camera
 //!   pinch FACTOR [S]            pinches at the cursor, above 1 to zoom in
 //!   pan DX,DY [S] / scroll DY [S]          two-finger scrolls at the cursor
@@ -90,24 +102,31 @@
 //!                               trust mode or model changes
 //!   toast "TEXT"                shows a toast saying TEXT, as a finished download does
 //!   voice dictate "WORDS" / voice cleaning / voice off
-//!                               dictation into the chat in front as the mic hears WORDS, then as
-//!                               they are cleaned up, then done
+//!                               dictation into the composer with the keyboard, else the chat in
+//!                               front, as the mic hears WORDS, then as they are cleaned up, then
+//!                               done
 //!   voice call STATE ["STATUS"] a live call with the chat in front that is listening, thinking
 //!                               (doing STATUS), speaking, barge or muted; minimized, open or end;
 //!                               or `says WHO "NOW" ["BEFORE"]` for its captions
 //!   calls FILE                  puts the calls FILE lists, as the core's view writes them, to
 //!                               the person: each asked by the agent of its asker's name, in the
 //!                               project of its project's name, raised its raisedAt ms ago
+//!   shared PROJECT ORG          shows a project as shared with an org of the scene's servers
 //!   servers FILE                shows the servers FILE lists, as the core lists them, in place of
-//!                               the core's own
+//!                               the core's own; an org's logo is a PNG beside the scene
 //!   server-card CARD FILE       opens the add-server card on what FILE says a server answered:
 //!                               found, trust or waiting; no browser opens
+//!   limits FILE                 shows the accounts FILE lists, with their plan limits and resets,
+//!                               in place of the core's own
 
 mod director;
+#[cfg(feature = "drive")]
+mod limits;
 mod linked;
 #[cfg(target_os = "macos")]
 mod native;
 mod scene;
+mod tailnet;
 mod teammates;
 mod world;
 
@@ -244,6 +263,11 @@ fn main() -> anyhow::Result<()> {
         let claude = args.work.join("home/.claude");
         std::fs::create_dir_all(&claude)?;
         std::fs::write(claude.join("fake-version"), step.text(0)?)?;
+    }
+    if let Some(step) = header("tailnet") {
+        let machines =
+            (args.world.get("tailnet")).ok_or_else(|| anyhow!("the world names no tailnet"))?;
+        tailnet::serve(&args.work.join("home"), machines, step)?;
     }
     let clock = args.work.join("clock");
     std::fs::write(&clock, "0")?;
@@ -414,8 +438,14 @@ fn main() -> anyhow::Result<()> {
         stand_in,
         calls: Vec::new(),
         servers: Vec::new(),
+        logos: Vec::new(),
+        shares: Vec::new(),
+        published: Vec::new(),
+        #[cfg(feature = "drive")]
+        limits: None,
         scenes: (scene_dir, args.scenes_dir.clone()),
         update: None,
+        least: None,
         signed_in: (world.account.is_none())
             .then(|| args.world.pointer("/signedIn/name"))
             .flatten()

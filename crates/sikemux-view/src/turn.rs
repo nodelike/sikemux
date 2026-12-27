@@ -155,12 +155,26 @@ pub struct TurnStopped {
 #[serde(rename_all = "camelCase")]
 pub struct TurnFailed {
     pub why: FailureKind,
+    /// What the provider holds the account for, when `why` is the account's payment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<AccountHold>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub can: Vec<Remedy>,
+}
+
+/// Why a provider refuses an account until the person sorts it out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AccountHold {
+    Unpaid,
+    Verification,
+    License,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

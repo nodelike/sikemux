@@ -15,6 +15,7 @@ private const val ASSET_CHUNK_TIMEOUT_MS: Long = 30_000L
 class ArtifactAssetStream(
     private val host: String,
     private val pageId: String,
+    private val shownAt: Long,
     private val asset: String,
     private val startOffset: Long,
     private val endInclusive: Long,
@@ -81,7 +82,8 @@ class ArtifactAssetStream(
         if (fetched.etag == etag) {
             cache?.put(key, decoded)
         } else {
-            cache?.putMeta(host, pageId, asset, ArtifactAssetMeta(fetched.totalSize, fetched.contentType, fetched.etag))
+            val meta = ArtifactAssetMeta(fetched.totalSize, fetched.contentType, fetched.etag)
+            cache?.putMeta(host, pageId, shownAt, asset, meta)
             cache?.put(key.copy(etag = fetched.etag), decoded)
         }
         activeChunkIndex = chunkIndex
@@ -98,6 +100,7 @@ object ArtifactAssetResponder {
     fun respond(
         host: String,
         pageId: String,
+        shownAt: Long,
         asset: String,
         rangeHeader: String?,
         source: ArtifactSource,
@@ -106,7 +109,7 @@ object ArtifactAssetResponder {
         timeoutMs: Long = ASSET_CHUNK_TIMEOUT_MS,
     ): WebResourceResponse {
         val meta =
-            resolveMeta(host, pageId, asset, source, cache, chunkSize, timeoutMs)
+            resolveMeta(host, pageId, shownAt, asset, source, cache, chunkSize, timeoutMs)
                 ?: return emptyResponse(STATUS_NOT_FOUND, "Not Found")
         val outcome = ArtifactRange.resolve(rangeHeader, meta.totalSize)
         val headers = ArtifactRange.headers(outcome, meta.contentType, meta.etag)
@@ -122,6 +125,7 @@ object ArtifactAssetResponder {
                         ArtifactAssetStream(
                             host = host,
                             pageId = pageId,
+                            shownAt = shownAt,
                             asset = asset,
                             startOffset = 0L,
                             endInclusive = outcome.totalSize - 1L,
@@ -136,6 +140,7 @@ object ArtifactAssetResponder {
                     ArtifactAssetStream(
                         host = host,
                         pageId = pageId,
+                        shownAt = shownAt,
                         asset = asset,
                         startOffset = outcome.range.start,
                         endInclusive = outcome.range.endInclusive,
@@ -169,16 +174,17 @@ object ArtifactAssetResponder {
             ByteArrayInputStream(ByteArray(0)),
         )
 
-    private fun resolveMeta(
+    internal fun resolveMeta(
         host: String,
         pageId: String,
+        shownAt: Long,
         asset: String,
         source: ArtifactSource,
         cache: ArtifactChunkCache?,
         chunkSize: Long,
         timeoutMs: Long,
     ): ArtifactAssetMeta? {
-        cache?.meta(host, pageId, asset)?.let { return it }
+        cache?.meta(host, pageId, shownAt, asset)?.let { return it }
         val first =
             try {
                 runBlocking { source.readAsset(host, pageId, asset, 0L, chunkSize, timeoutMs) }
@@ -186,7 +192,7 @@ object ArtifactAssetResponder {
                 return null
             }
         val meta = ArtifactAssetMeta(first.totalSize, first.contentType, first.etag)
-        cache?.putMeta(host, pageId, asset, meta)
+        cache?.putMeta(host, pageId, shownAt, asset, meta)
         val decoded = decodeBase64(first.bytesB64)
         if (decoded.isNotEmpty()) {
             cache?.put(ArtifactChunkKey(host, pageId, asset, first.etag, 0L), decoded)

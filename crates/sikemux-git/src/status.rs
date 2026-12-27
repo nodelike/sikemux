@@ -68,7 +68,7 @@ fn read_head(repo: &Repository) -> GitStatus {
         }
         if let Ok(branch) = repo.find_branch(&status.branch, BranchType::Local) {
             if let Ok(up) = branch.upstream() {
-                if let Some(n) = up.name().ok().flatten() {
+                if let Ok(n) = up.name() {
                     status.upstream = Some(n.to_string());
                 }
                 if let (Some(local_oid), Some(up_oid)) = (head.target(), up.get().target()) {
@@ -107,7 +107,7 @@ fn read_files(repo: &Repository, paths: &[String]) -> Result<Vec<GitFile>, Strin
     if !paths.is_empty() {
         opts.disable_pathspec_match(true);
         for path in paths {
-            opts.pathspec(path);
+            opts.pathspec(path).map_err(|e| e.message().to_string())?;
         }
     }
     let mut files = Vec::new();
@@ -389,6 +389,7 @@ pub async fn git_discover_repos(root: String) -> Result<Vec<DiscoveredRepo>, Str
                 path,
                 name,
                 branch: status.branch,
+                upstream: status.upstream.is_some(),
                 ahead: status.ahead,
                 behind: status.behind,
                 changes: status.files.len(),
@@ -434,6 +435,7 @@ pub async fn git_project_repo(
                 path,
                 name,
                 branch: String::new(),
+                upstream: false,
                 ahead: 0,
                 behind: 0,
                 changes: 0,
@@ -456,6 +458,7 @@ pub async fn git_chip(repo: String) -> Result<sikemux_view::workspace::ProjectGi
     let status = git_status(repo).await?;
     Ok(sikemux_view::workspace::ProjectGit {
         branch: status.branch,
+        upstream: status.upstream.is_some(),
         ahead: u32::try_from(status.ahead).unwrap_or(0),
         behind: u32::try_from(status.behind).unwrap_or(0),
         dirty: !status.files.is_empty(),

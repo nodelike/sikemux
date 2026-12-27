@@ -2,9 +2,10 @@
 //! fired triggers, and subagents. Runs of messages between agents are in `team`.
 
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::{ClickEvent, ElementId, Pixels};
+use gpui_kit::{ClickEvent, ElementId, Pixels, StyledText};
 
 use super::draft::Quoted;
+use super::reading::LiveRows;
 use super::*;
 use crate::calls::answered::{self, Answered};
 use crate::ui::Clicks;
@@ -20,48 +21,41 @@ use crate::theme::{
     TEXT_3XS_H, TEXT_XS, TEXT_XS_H,
 };
 
-/// A clean one-line peek of a thinking block for the live status bar and collapsed Compact folds.
-pub(super) fn thought_preview(text: &str) -> Option<SharedString> {
-    let plain = sikemux_markdown::words(text);
-    let line = sikemux_base::text::one_line(&plain);
-    if line.is_empty() {
-        return None;
-    }
-    const MAX_CHARS: usize = 88;
-    let clipped = if line.chars().count() > MAX_CHARS {
-        let head: String = line.chars().take(MAX_CHARS - 1).collect();
-        format!("{}…", head.trim_end())
-    } else {
-        line
+/// Where the running work begins among the rows held. When its first row is not held, the work is
+/// every row held or none of them, as it is one unbroken run up to its last row.
+pub(super) fn live_from(rows: &[ChatRow], work: &LiveRows) -> Option<usize> {
+    let is_work = |row: &&ChatRow| {
+        let message = &row.message;
+        message.role == ChatRole::Assistant && message.fold.is_none() && message.team.is_none()
     };
-    Some(SharedString::from(clipped))
+    let run = || rows.iter().rev().take_while(is_work);
+    if let Some(back) = run().position(|row| row.message.id == work.from) {
+        return Some(rows.len() - 1 - back);
+    }
+    let reaches_up = work.more_above
+        && (work.last.as_ref()).is_none_or(|last| run().any(|row| row.message.id == *last))
+        && rows
+            .iter()
+            .all(|row| is_work(&row) && row.message.opens_turn.is_none() && !replies(&row.message));
+    reaches_up.then_some(0)
 }
 
-/// Where the work of the turn still running starts: the agent's rows at the end of the chat
-/// that no fold has taken yet, back to where the agent began them.
-pub(super) fn live_from(rows: &[ChatRow], running: bool) -> Option<usize> {
-    if !running {
-        return None;
-    }
-    let mut from = rows.len();
-    while let Some(message) = from
-        .checked_sub(1)
-        .and_then(|at| rows.get(at))
-        .map(|row| &row.message)
-    {
-        if message.role != ChatRole::Assistant || message.fold.is_some() || message.team.is_some() {
-            break;
-        }
-        from -= 1;
-        if message.opens_turn.is_some() {
-            break;
-        }
-    }
-    (from < rows.len()).then_some(from)
+/// Whether the row is text the agent wrote, which running work never reaches back past.
+fn replies(message: &ChatMessage) -> bool {
+    let says =
+        |part: &ChatPart| matches!(part, ChatPart::Text { text, .. } if !text.trim().is_empty());
+    let runs = |part: &ChatPart| {
+        matches!(
+            part,
+            ChatPart::Tool { tool, gif: None, .. }
+                if tool.status.is_none_or(sikemux_view::chat::ToolStatus::running)
+        )
+    };
+    message.parts.iter().any(says) && !message.parts.iter().any(runs)
 }
 
 /// Parts tucked while an agent is actively streaming in `Quiet` mode until the reader clicks the
-/// live bar to expand them (replies, artifacts, failures, and system dividers always stay visible).
+/// live bar to expand them (replies, artifacts, and system dividers always stay visible).
 pub(super) fn tucked_while_live(part: &ChatPart) -> bool {
     matches!(
         part,
@@ -71,7 +65,6 @@ pub(super) fn tucked_while_live(part: &ChatPart) -> bool {
                 deliverables: None,
                 app: None,
                 gif: None,
-                failure: None,
                 ..
             }
     )
@@ -153,14 +146,16 @@ pub(super) fn row(
         .filter(|_| team.is_none() && (quiet || stretch.is_some()));
     // The work of the turn still running folds like a finished turn's, behind the line that
     // says what the agent is doing, until the reader opens it.
-    let live = live_from(rows, looks.reading.running.get())
-        .filter(|from| quiet && team.is_none() && ix >= *from);
+    let live = (looks.reading.live_rows.as_ref())
+        .filter(|_| quiet && team.is_none())
+        .and_then(|work| live_from(rows, work))
+        .filter(|from| ix >= *from);
     let folded = quiet
         && match fold {
             Some(fold) => !looks.reading.opened.contains(&fold.id),
             None => live.is_some() && !looks.reading.live_open,
         };
-    let live_head = (live == Some(ix) && looks.reading.live_work.is_some())
+    let live_head = (live == Some(ix))
         .then(|| looks.reading.live_head.clone())
         .flatten();
     let opens = fold.filter(|fold| {
@@ -894,23 +889,20 @@ fn event_card(
         )
         .children(when);
     let summary = request.summary.as_ref().map(|summary| {
-        let (subject, happened) = match summary.split_once(" · ") {
-            Some((subject, happened)) => (subject.to_owned(), format!(" · {happened}")),
-            None => (summary.clone(), String::new()),
-        };
+        let happened = summary
+            .find(" · ")
+            .map(|at| (at..summary.len(), HighlightStyle::color(looks.faint)));
         div()
+            .w_full()
             .min_w_0()
             .pl(CARD_INDENT)
-            .flex()
             .font_family(theme::mono_font())
             .text_size(crate::theme::ui_text(TEXT_3XS_H))
-            .child(div().flex_none().text_color(looks.quiet).child(subject))
+            .text_color(looks.quiet)
             .child(
                 div()
-                    .min_w_0()
                     .truncate()
-                    .text_color(looks.faint)
-                    .child(happened),
+                    .child(StyledText::new(summary.clone()).with_highlights(happened)),
             )
     });
     let prompt_key = format!("fired:{id}:prompt");
@@ -924,7 +916,8 @@ fn event_card(
     let folds = div()
         .pl(CARD_INDENT)
         .flex()
-        .gap(px(18.))
+        .flex_wrap()
+        .gap_x(px(18.))
         .when(has_prompt, |folds| {
             folds.child(card_fold(&prompt_key, t!("Prompt").to_string(), looks))
         })
@@ -1031,11 +1024,13 @@ fn request_payload(
             .child(
                 div()
                     .flex_none()
+                    .max_w(relative(0.5))
                     .text_color(looks.faint)
                     .child(header.name.clone()),
             )
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .text_color(looks.ink)
                     .child(header.value.clone()),

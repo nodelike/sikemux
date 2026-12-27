@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use sikemux_calls::call;
 use sikemux_calls::plugins::{Disabled, PluginCall, StreamCall};
 use sikemux_view::plugins::{Listed, RemoteConnectorInfo, RemoteTrustLevel};
+use sikemux_view::tailscale::{TailscaleState, TailscaleView};
 
 use crate::connector_sign_in::{ask, connector_picture, mark, on, stand, Stand, AWS};
 use crate::core::Target;
@@ -23,7 +24,7 @@ use crate::settings::index::{section, Entry};
 use crate::settings::rows;
 use crate::theme::{
     self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS,
-    TEXT_3XS, TEXT_SM, TEXT_XS,
+    TEXT_SM, TEXT_XS,
 };
 use crate::toast;
 use crate::ui::{self, sign_in, Clicks, MenuRow, Tone};
@@ -38,14 +39,14 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     section(
         Connectors,
         "Connectors",
-        "aws bitbucket cloudflare dns zones workers pages database postgres postgresql mysql sqlite sql github gitlab forgejo gitea codeberg google play jira linear rundeck signoz slack vercel notion sentry atlassian stripe supabase posthog datadog intercom neon netlify railway prisma workos todoist huggingface context7 figma asana hubspot gmail google drive google calendar google docs google sheets google workspace microsoft 365 outlook teams onedrive paypal webflow canva mcp remote oauth sign in sign out connect configure integrations plugins connectors",
+        "aws bitbucket cloudflare dns zones workers pages database postgres postgresql mysql sqlite sql github gitlab forgejo gitea codeberg google play jira linear rundeck signoz slack tailscale tailnet vercel notion sentry atlassian stripe supabase posthog datadog intercom neon netlify railway prisma workos todoist huggingface context7 figma asana hubspot gmail google drive google calendar google docs google sheets google workspace microsoft 365 outlook teams onedrive paypal webflow canva mcp remote oauth sign in sign out connect configure integrations plugins connectors",
     ),
 ];
 
 const RUNDECK: &str = "sikemux.rundeck";
 const DATABASE: &str = "sikemux.database";
 const GITHUB: &str = "sikemux.github";
-const REMOTE_MCP_MGMT: &str = "sikemux.remote_mcp";
+const REMOTE_MCP_MGMT: &str = "sikemux.remote-mcp";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Category {
@@ -507,6 +508,13 @@ fn matches_query(plugin: &Listed, query: &str) -> bool {
 }
 
 fn tile(plugin: &Listed, cx: &App) -> AnyElement {
+    let picture = connector_picture(plugin, 16., Tokens::get(cx).text_primary);
+    picture_tile(picture, cx)
+        .when(!plugin.enabled, |tile| tile.opacity(0.55))
+        .into_any_element()
+}
+
+fn picture_tile(picture: impl IntoElement, cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .flex_none()
@@ -518,51 +526,17 @@ fn tile(plugin: &Listed, cx: &App) -> AnyElement {
         .bg(t.surface_raised)
         .border(crate::theme::border())
         .border_color(t.border)
-        .when(!plugin.enabled, |tile| tile.opacity(0.55))
-        .child(connector_picture(plugin, 16., t.text_primary))
-        .into_any_element()
+        .child(picture)
 }
 
-fn chip(text: SharedString, mono: bool, warn: bool, cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    div()
-        .max_w(px(200.))
-        .truncate()
-        .px(SPACE_1H)
-        .py(px(1.))
-        .rounded(theme::radius_1())
-        .border(crate::theme::border())
-        .border_color(if warn { t.warn.opacity(0.35) } else { t.border })
-        .bg(if warn {
-            t.warn.opacity(0.08)
-        } else {
-            t.surface_raised
-        })
-        .when(mono, |chip| chip.font_family(theme::mono_font()))
-        .text_size(theme::ui_text(TEXT_2XS))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(if warn { t.warn } else { t.text_secondary })
-        .child(text)
-}
-
-fn local_pill(plugin_id: &str, cx: &App) -> AnyElement {
-    let t = Tokens::get(cx);
+fn local_tag(plugin_id: &str) -> impl IntoElement {
     div()
         .id(SharedString::from(format!(
-            "connector-local-pill-{plugin_id}"
+            "connector-local-tag-{plugin_id}"
         )))
         .flex_none()
-        .px(px(5.))
-        .py(px(1.))
-        .rounded(theme::radius_1())
-        .border(crate::theme::border())
-        .border_color(t.border)
-        .text_size(theme::ui_text(TEXT_3XS))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(t.text_tertiary)
         .tooltip(ui::tooltip(t!("Kept on this host only")))
-        .child(t!("THIS HOST"))
-        .into_any_element()
+        .child(ui::Tag::new(t!("This host")))
 }
 
 fn toolbar(plugins: &[&Listed], fields: &Fields, this: &Entity<Workbench>, cx: &App) -> AnyElement {
@@ -577,7 +551,8 @@ fn toolbar(plugins: &[&Listed], fields: &Fields, this: &Entity<Workbench>, cx: &
             let count = plugins
                 .iter()
                 .filter(|plugin| matches_category(plugin, cat))
-                .count();
+                .count()
+                + usize::from(tailscale_in(cat));
             let active = fields.category == cat;
             let picking = this.clone();
             div()
@@ -672,17 +647,6 @@ pub fn render(
         return Vec::new();
     };
     let all: Vec<&Listed> = plugins.all().collect();
-    if all.is_empty() {
-        return vec![rows::section(
-            n!("Connectors"),
-            None,
-            None,
-            lit("Connectors"),
-            rows::note(t!("No connectors in this build."), cx),
-            cx,
-        )];
-    }
-
     let query = fields.search.read(cx).value().trim().to_lowercase();
     let visible: Vec<&Listed> = all
         .iter()
@@ -692,6 +656,12 @@ pub fn render(
     let (connected, available): (Vec<&Listed>, Vec<&Listed>) = visible
         .into_iter()
         .partition(|plugin| is_connected(plugin, fields));
+    let tailscale = &bench.reads.tailscale;
+    let tailscale_shown = tailscale_in(fields.category) && tailscale_matches(tailscale, &query);
+    let on_tailnet = tailscale.state == TailscaleState::Connected;
+    let tailscale_connected = (tailscale_shown && on_tailnet).then(|| tailscale_row(tailscale, cx));
+    let tailscale_available =
+        (tailscale_shown && !on_tailnet).then(|| tailscale_row(tailscale, cx));
 
     let mut sections: Vec<AnyElement> = Vec::new();
 
@@ -703,17 +673,15 @@ pub fn render(
 
     sections.push(toolbar(&all, fields, this, cx));
 
-    if !connected.is_empty() {
-        let count = SharedString::from(connected.len().to_string());
-        let body = div()
-            .flex()
-            .flex_col()
-            .children(
-                connected
-                    .into_iter()
-                    .map(|plugin| connected_row(bench, plugin, fields, this, cx)),
-            )
-            .into_any_element();
+    let connected_count = connected.len() + usize::from(tailscale_connected.is_some());
+    if connected_count > 0 {
+        let count = SharedString::from(connected_count.to_string());
+        let at = tailscale_place(&connected);
+        let mut listed: Vec<AnyElement> = (connected.into_iter())
+            .map(|plugin| connected_row(bench, plugin, fields, this, cx))
+            .collect();
+        listed.splice(at..at, tailscale_connected);
+        let body = div().flex().flex_col().children(listed).into_any_element();
         sections.push(rows::section(
             n!("Connected"),
             Some(count),
@@ -724,17 +692,15 @@ pub fn render(
         ));
     }
 
-    if !available.is_empty() {
-        let count = SharedString::from(available.len().to_string());
-        let body = div()
-            .flex()
-            .flex_col()
-            .children(
-                available
-                    .into_iter()
-                    .map(|plugin| available_row(bench, plugin, this, cx)),
-            )
-            .into_any_element();
+    let available_count = available.len() + usize::from(tailscale_available.is_some());
+    if available_count > 0 {
+        let count = SharedString::from(available_count.to_string());
+        let at = tailscale_place(&available);
+        let mut listed: Vec<AnyElement> = (available.into_iter())
+            .map(|plugin| available_row(bench, plugin, this, cx))
+            .collect();
+        listed.splice(at..at, tailscale_available);
+        let body = div().flex().flex_col().children(listed).into_any_element();
         sections.push(rows::section(
             n!("Available"),
             Some(count),
@@ -745,11 +711,7 @@ pub fn render(
         ));
     }
 
-    if sections.len() == 1
-        || (all
-            .iter()
-            .all(|p| !matches_category(p, fields.category) || !matches_query(p, &query)))
-    {
+    if connected_count + available_count == 0 {
         let msg: SharedString = if query.is_empty() {
             t!("No connectors in this category.").into()
         } else {
@@ -824,21 +786,27 @@ fn connected_row(
         .map(|problem| rows::about_line(problem.into(), t.danger));
 
     let scope_chip = if locked {
-        Some(chip(t!("Locked on this host").into(), false, true, cx).into_any_element())
+        Some(
+            ui::Tag::new(t!("Locked on this host"))
+                .ink(Tokens::get(cx).warn)
+                .into_any_element(),
+        )
     } else if drift_count > 0 {
         Some(
-            chip(
-                t!("{count} schema changed", count = drift_count).into(),
-                false,
-                true,
-                cx,
-            )
-            .into_any_element(),
+            ui::Tag::new(t!("{count} schema changed", count = drift_count))
+                .ink(Tokens::get(cx).warn)
+                .into_any_element(),
         )
     } else if !plugin.enabled {
-        Some(chip(t!("Off for agents").into(), false, false, cx).into_any_element())
+        Some(ui::Tag::new(t!("Off for agents")).into_any_element())
     } else {
-        scope(plugin, fields).map(|text| chip(text, plugin.id == AWS, false, cx).into_any_element())
+        scope(plugin, fields).map(|text| {
+            let tag = ui::Tag::new(text);
+            match plugin.id == AWS {
+                true => tag.mono().into_any_element(),
+                false => tag.into_any_element(),
+            }
+        })
     };
 
     let configure_btn = {
@@ -981,7 +949,7 @@ fn connected_row(
         .items_center()
         .gap(SPACE_1H)
         .children(scope_chip)
-        .when(kept_local && !locked, |row| row.child(local_pill(&id, cx)))
+        .when(kept_local && !locked, |row| row.child(local_tag(&id)))
         .child(configure_btn)
         .child(more_menu);
 
@@ -996,6 +964,75 @@ fn connected_row(
         .children(asking)
         .children(inline)
         .into_any_element()
+}
+
+fn tailscale_in(category: Category) -> bool {
+    matches!(category, Category::All | Category::Cloud)
+}
+
+/// Where Tailscale goes among `plugins`, which are listed by name.
+fn tailscale_place(plugins: &[&Listed]) -> usize {
+    (plugins.iter())
+        .position(|plugin| plugin.name.to_lowercase().as_str() > "tailscale")
+        .unwrap_or(plugins.len())
+}
+
+fn tailscale_matches(tailscale: &TailscaleView, query: &str) -> bool {
+    let tailnet = tailscale.tailnet.as_deref().unwrap_or("");
+    let haystack = format!(
+        "tailscale {} {} {tailnet}",
+        tailscale_summary(),
+        Category::Cloud.label()
+    )
+    .to_lowercase();
+    query.split_whitespace().all(|word| haystack.contains(word))
+}
+
+fn tailscale_summary() -> &'static str {
+    t!("SSH to the machines on your tailnet.")
+}
+
+/// Tailscale as its own app on this host has it: Sikemux only reads it, so the row has nothing
+/// to configure and says how it stands instead.
+fn tailscale_row(tailscale: &TailscaleView, cx: &App) -> AnyElement {
+    let t = Tokens::get(cx);
+    let state = match tailscale.state {
+        TailscaleState::Connected => t!("Connected"),
+        TailscaleState::SignedOut => t!("Signed out"),
+        TailscaleState::NotFound => t!("Not found"),
+    };
+    let dot = match tailscale.state {
+        TailscaleState::Connected => ui::dot(Tone::Ok, cx),
+        TailscaleState::SignedOut => ui::dot(Tone::Idle, cx),
+        TailscaleState::NotFound => div().w(px(7.)).flex_none(),
+    };
+    let lead = div()
+        .flex()
+        .items_center()
+        .gap(SPACE_2H)
+        .child(dot)
+        .child(picture_tile(
+            ui::picture(Icon::Tailscale, 16., t.text_primary),
+            cx,
+        ))
+        .into_any_element();
+    let name = div()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.text_primary)
+        .child("Tailscale");
+    let controls = div()
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .children((tailscale.tailnet.clone()).map(|tailnet| ui::Tag::new(tailnet).mono()))
+        .child(
+            div()
+                .text_size(theme::ui_text(TEXT_XS))
+                .text_color(t.text_tertiary)
+                .child(state),
+        );
+    let about = rows::about_line(tailscale_summary().into(), t.text_tertiary);
+    rows::row_parts(Some(lead), name, Some(about), controls, cx).into_any_element()
 }
 
 fn available_row(
@@ -1844,12 +1881,9 @@ fn aws_settings(fields: &Fields, this: &Entity<Workbench>, cx: &App) -> Vec<AnyE
         return Vec::new();
     };
     if aws.profiles.is_empty() {
-        return vec![setting(
-            t!("No profiles yet"),
-            Some(t!("Add one to ~/.aws/config, then open this page again.").into()),
-            div(),
-            cx,
-        )];
+        return vec![ui::EmptyState::new(Icon::User, t!("No profiles yet"))
+            .why(t!("Add one to ~/.aws/config, then open this page again."))
+            .into_any_element()];
     }
     let picks = |automatic: Option<&str>| {
         automatic

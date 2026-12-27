@@ -7,6 +7,7 @@ mod menus;
 pub mod page;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt;
@@ -35,15 +36,15 @@ use crate::core::Target;
 use crate::hosts::install_pane::Words;
 use crate::icons::Icon;
 use crate::reads::Drafts;
+use crate::store::{LocalFront, WindowScope};
 use crate::toast;
-use crate::workbench::{Strip, Workbench};
+use crate::workbench::{PartSet, Strip, Workbench};
 use sikemux_calls::account::DeviceParams;
 use sikemux_calls::hosts::InstallParams;
 use sikemux_calls::hosts::OpenOnParams;
 use sikemux_calls::hosts::SendParams;
 use sikemux_calls::hosts::SessionSent;
 use sikemux_calls::layout::ActivateProjectParams;
-use sikemux_calls::layout::HostParams;
 use sikemux_calls::spare::NewTerminal;
 use sikemux_calls::updates::HostUpdatesParams;
 use sikemux_view::updates::{UpdateOutcomeState, UpdateState, UpdateStatus};
@@ -80,7 +81,7 @@ pub enum Place {
 /// holds, on either kind of core.
 #[derive(Default)]
 pub struct Feed {
-    pub view: Option<DeviceView>,
+    pub view: Option<Arc<DeviceView>>,
     pub trust: Vec<TrustQuestion>,
     pub drafts: Option<Drafts>,
     pub questions: Vec<Question>,
@@ -90,7 +91,6 @@ pub struct Feed {
     pub skills: Vec<sikemux_view::skills::Skill>,
     pub tasks: Option<TaskList>,
     pub task_list: Option<sikemux_view::task_list::ProjectTasks>,
-    pub sharing: Option<sikemux_view::teammates::ProjectSharing>,
     pub batons: Vec<sikemux_calls::baton::BatonPacket>,
     pub runs: Vec<RunView>,
     pub ports: Vec<ProjectPort>,
@@ -124,9 +124,23 @@ pub struct Feed {
 /// How long numbers a host sent last count as now; it sends them every few seconds while watched.
 pub const STATS_FRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How many recently visited projects keep their feed snapshots warm across switches.
+const PROJECT_FEED_CACHE_LIMIT: usize = 16;
+
+struct ProjectFeed {
+    tasks: Option<TaskList>,
+    task_list: Option<sikemux_view::task_list::ProjectTasks>,
+    batons: Vec<sikemux_calls::baton::BatonPacket>,
+    runs: Vec<RunView>,
+    activity: Option<ActivitySummary>,
+    git_project_repo: Option<ProjectRepo>,
+    git_status: Option<Result<GitStatus, String>>,
+    worktree_pulls: Option<PullList>,
+}
+
 impl Feed {
     fn is_call(&self, id: &str) -> bool {
-        (self.view.as_ref()).is_some_and(|view| view.calls.iter().any(|call| call.id == id))
+        (self.view.as_deref()).is_some_and(|view| view.calls.iter().any(|call| call.id == id))
     }
 
     /// The host's numbers while they are recent, from a host this window reaches.
@@ -135,17 +149,46 @@ impl Feed {
         self.stats.as_ref().filter(|_| recent)
     }
 
-    /// Lets go of what the project in front held, as this core stops being in front.
-    pub fn leave(&mut self) {
+    /// Clears what the project in front held without dropping host-level feeds.
+    pub fn clear_project(&mut self) {
         self.tasks = None;
+        self.task_list = None;
         self.batons.clear();
         self.runs.clear();
-        self.ports.clear();
         self.activity = None;
-        self.mods = None;
         self.git_project_repo = None;
         self.git_status = None;
         self.worktree_pulls = None;
+    }
+
+    fn take_project(&mut self) -> ProjectFeed {
+        ProjectFeed {
+            tasks: self.tasks.take(),
+            task_list: self.task_list.take(),
+            batons: std::mem::take(&mut self.batons),
+            runs: std::mem::take(&mut self.runs),
+            activity: self.activity.take(),
+            git_project_repo: self.git_project_repo.take(),
+            git_status: self.git_status.take(),
+            worktree_pulls: self.worktree_pulls.take(),
+        }
+    }
+
+    fn put_project(&mut self, saved: ProjectFeed) {
+        self.tasks = saved.tasks;
+        self.task_list = saved.task_list;
+        self.batons = saved.batons;
+        self.runs = saved.runs;
+        self.activity = saved.activity;
+        self.git_project_repo = saved.git_project_repo;
+        self.git_status = saved.git_status;
+        self.worktree_pulls = saved.worktree_pulls;
+    }
+
+    /// Lets go of what the project in front held, as this core stops being in front.
+    pub fn leave(&mut self) {
+        self.clear_project();
+        self.mods = None;
     }
 }
 
@@ -160,9 +203,42 @@ pub struct Feeds {
     pub unavailable: Option<String>,
     /// This app's own key on the network, empty until it is there.
     pub app_key: String,
+    /// Per-project feed LRU (most recent last) for instant frame-1 project switching.
+    project_cache: Vec<((Place, String), ProjectFeed)>,
 }
 
 impl Feeds {
+    pub fn save_project(&mut self, place: &Place, project: &str) {
+        let saved = match place {
+            Place::This => self.this.take_project(),
+            Place::Account(host) => match self.hosts.get_mut(host) {
+                Some(feed) => feed.take_project(),
+                None => return,
+            },
+        };
+        let key = (place.clone(), project.to_owned());
+        self.project_cache.retain(|(existing, _)| *existing != key);
+        self.project_cache.push((key, saved));
+        if self.project_cache.len() > PROJECT_FEED_CACHE_LIMIT {
+            let overflow = self.project_cache.len() - PROJECT_FEED_CACHE_LIMIT;
+            self.project_cache.drain(..overflow);
+        }
+    }
+
+    pub fn restore_project(&mut self, place: &Place, project: &str) -> bool {
+        let Some(pos) =
+            self.project_cache
+                .iter()
+                .position(|((cached_place, cached_project), _)| {
+                    cached_place == place && cached_project == project
+                })
+        else {
+            return false;
+        };
+        let (_, saved) = self.project_cache.remove(pos);
+        self.at_mut(place).put_project(saved);
+        true
+    }
     pub fn host(&self, key: &str) -> Option<&Feed> {
         self.hosts.get(key)
     }
@@ -190,6 +266,17 @@ impl Feeds {
         match place {
             Place::This => &mut self.this,
             Place::Account(host) => self.host_mut(host),
+        }
+    }
+
+    /// Takes from `other`, another window's, how each account host is reached, which their
+    /// cores only say as it changes.
+    pub(crate) fn catch_up(&mut self, other: &Self) {
+        for (key, known) in &other.hosts {
+            let feed = self.host_mut(key);
+            feed.reached = known.reached;
+            feed.home.clone_from(&known.home);
+            feed.away_since = known.away_since;
         }
     }
 
@@ -319,7 +406,7 @@ impl Workbench {
 
     pub fn host_kind_by_key(&self, key: &str) -> HostKind {
         if let Some(feed) = self.feeds.host(key) {
-            if let Some(view) = &feed.view {
+            if let Some(view) = feed.view.as_deref() {
                 return view.host_kind;
             }
             if let Some(stats) = &feed.stats {
@@ -376,11 +463,17 @@ impl Workbench {
             .map_or_else(|| t!("another host").into(), |option| option.label)
     }
 
-    /// The host in front, as the core's layout says.
+    /// The host in front, from this window's local state else the core's layout.
     pub fn chosen_host(&self) -> HostChoice {
-        (self.this_view())
-            .and_then(|view| view.layout.chosen_host.clone())
-            .map_or(HostChoice::This, HostChoice::Account)
+        self.local_front
+            .chosen_host
+            .clone()
+            .or_else(|| {
+                (self.this_view())
+                    .and_then(|view| view.layout.chosen_host.clone())
+                    .map(HostChoice::Account)
+            })
+            .unwrap_or(HostChoice::This)
     }
 
     /// The home folder of the host at `place`, once its core has said it.
@@ -405,8 +498,16 @@ impl Workbench {
     pub fn copy_to(&mut self, copying: Copying, cx: &mut Context<Self>) {
         let (from, label) = (&copying.from.host, &copying.label);
         let said = match copying.uncommitted {
-            true => t!("{label} makes a new checkout of it from its remote, or from {from} when it cannot reach the remote, with the uncommitted changes there as a commit on top.", label = label, from = from),
-            false => t!("{label} makes a new checkout of it from its remote, or from {from} when it cannot reach the remote. Only what is committed goes over; uncommitted changes stay there.", label = label, from = from),
+            true => t!(
+                "{label} makes a new checkout of it from its remote, or from {from} when it cannot reach the remote, with the uncommitted changes there as a commit on top.",
+                label = label,
+                from = from
+            ),
+            false => t!(
+                "{label} makes a new checkout of it from its remote, or from {from} when it cannot reach the remote. Only what is committed goes over; uncommitted changes stay there.",
+                label = label,
+                from = from
+            ),
         };
         self.confirm(
             t!(
@@ -815,7 +916,7 @@ impl Workbench {
     /// A new chat on the account host `host`, in the project in front there, with the agent the
     /// rail is set to, and the person moved there to see it.
     pub fn new_chat_on(&mut self, host: &str, cx: &mut Context<Self>) {
-        let Some(view) = self.feeds.host(host).and_then(|feed| feed.view.as_ref()) else {
+        let Some(view) = self.feeds.host(host).and_then(|feed| feed.view.as_deref()) else {
             return;
         };
         let projects = &view.workspace.projects;
@@ -857,14 +958,15 @@ impl Workbench {
         self.prompt(
             t!("Rename {name}", name = name),
             name.to_owned(),
-            move |bench, typed, _, _| {
-                if !typed.trim().is_empty() {
-                    Target::here(&bench.asks).call_typed::<call::RenameAccountDevice>(
-                        DeviceParams {
+            move |bench, typed, _, cx| {
+                let next = typed.trim();
+                if !next.is_empty() {
+                    let asked = Target::here(&bench.asks)
+                        .request_typed::<call::RenameAccountDevice>(DeviceParams {
                             key: key.clone(),
-                            name: Some(typed.trim().to_owned()),
-                        },
-                    );
+                            name: Some(next.to_owned()),
+                        });
+                    bench.report(asked, t!("Could not rename device"), |_, _, _| {}, cx);
                 }
             },
             cx,
@@ -879,12 +981,14 @@ impl Workbench {
             t!("Every device and host on your account stops reaching it at once. Your account is signed out everywhere else too, phones included. To add it again, sign it in again."),
             t!("Remove"),
             true,
-            move |bench, yes, _, _| {
+            move |bench, yes, _, cx| {
                 if yes {
-                    Target::here(&bench.asks).call_typed::<call::RemoveAccountDevice>(DeviceParams {
-                        key: key.clone(),
-                        name: None,
-                    });
+                    let asked = Target::here(&bench.asks)
+                        .request_typed::<call::RemoveAccountDevice>(DeviceParams {
+                            key: key.clone(),
+                            name: None,
+                        });
+                    bench.report(asked, t!("Could not remove host"), |_, _, _| {}, cx);
                 }
             },
             cx,
@@ -1029,10 +1133,37 @@ impl Workbench {
 
     /// Puts the person on `choice`, which the rail and the tab list then follow.
     pub fn choose_host(&mut self, choice: HostChoice, cx: &mut Context<Self>) {
-        Target::here(&self.asks).call_typed::<call::ChooseHost>(HostParams {
-            host: choice.key().to_string(),
-        });
-        self.parts.redraw(&self.parts.side, cx);
+        if self.choose_host_only(choice, cx) {
+            self.show_front(cx);
+            self.redraw(
+                PartSet::SIDE | PartSet::BAR | PartSet::AGENTS | PartSet::STAGE,
+                cx,
+            );
+        }
+    }
+
+    /// Switches this window's chosen host without redrawing; returns true when the visible host
+    /// or scope changed.
+    pub(crate) fn choose_host_only(&mut self, choice: HostChoice, cx: &mut Context<Self>) -> bool {
+        let same_host = self.chosen_host() == choice;
+        let same_scope = self.scope == WindowScope::All;
+        let core_matches = self.this_view().map(crate::fronts::chosen_in).as_ref() == Some(&choice);
+        if same_host && same_scope {
+            if !core_matches {
+                self.push_host(&choice, cx);
+            }
+            return false;
+        }
+        self.set_scope(WindowScope::All, cx);
+        self.local_front = LocalFront {
+            chosen_host: Some(choice.clone()),
+            ..LocalFront::default()
+        };
+        self.optimistic_front = None;
+        if !same_host || !core_matches {
+            self.push_host(&choice, cx);
+        }
+        true
     }
 }
 
@@ -1131,7 +1262,7 @@ impl Workbench {
             .flat_map(|view| &view.alerts)
             .filter(|alerted| alerted.host.as_deref() == key);
         let own = (key.filter(|_| connected))
-            .and_then(|key| self.feeds.host(key)?.view.as_ref())
+            .and_then(|key| self.feeds.host(key)?.view.as_deref())
             .into_iter()
             .flat_map(|view| &view.alerts)
             .filter(|alerted| alerted.host.is_none());
@@ -1229,7 +1360,7 @@ pub(crate) fn failed_update(updates: &UpdateStatus) -> Option<(UpdateOutcomeStat
 pub fn updates_label(updates: &UpdateStatus) -> Option<String> {
     match failed_update(updates) {
         Some((UpdateOutcomeState::RolledBack, _)) => {
-            return Some(t!("update rolled back").to_owned())
+            return Some(t!("update rolled back").to_owned());
         }
         Some(_) => return Some(t!("update failed").to_owned()),
         None => {}
@@ -1259,7 +1390,7 @@ pub fn updates_items(
     match failed_update(updates) {
         Some((UpdateOutcomeState::RolledBack, reason)) => popup.item(PopupMenuItem::label(t!(
             "The last update was undone: {reason}",
-            reason = reason.unwrap_or(t!("the new core did not start well"))
+            reason = reason.unwrap_or(t!("the update didn't start properly"))
         ))),
         Some((_, Some(reason))) => popup.item(PopupMenuItem::label(t!(
             "The last update failed: {reason}",

@@ -226,6 +226,14 @@ impl Form {
         self.title.read(cx).value().trim().to_owned()
     }
 
+    pub(crate) fn draft_fields(&self, cx: &App) -> (String, String, BugReportArea) {
+        (
+            self.title.read(cx).value().to_string(),
+            self.body.read(cx).value().to_string(),
+            self.area,
+        )
+    }
+
     fn body(&self, cx: &App) -> String {
         self.body.read(cx).value().trim().to_owned()
     }
@@ -348,23 +356,10 @@ impl At {
 }
 
 /// Says that what is filed can be read by anyone.
-pub(crate) fn public_pill(cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    div()
-        .h(px(20.))
-        .px(SPACE_1H)
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(SPACE_1)
-        .rounded(theme::radius_1())
-        .bg(t.warn.opacity(0.12))
-        .text_size(theme::ui_text(TEXT_3XS_H))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(t.warn)
-        .whitespace_nowrap()
-        .child(ui::icon(Icon::Globe, 11.).text_color(t.warn))
-        .child(t!("Public on {repo}", repo = REPO))
+pub(crate) fn public_tag(cx: &App) -> ui::Tag {
+    ui::Tag::new(t!("Public on {repo}", repo = REPO))
+        .icon(Icon::Globe)
+        .ink(Tokens::get(cx).warn)
 }
 
 /// How much the host took out of the report before showing it, and of which kinds.
@@ -598,7 +593,7 @@ pub(crate) fn issue(
         .flex_wrap()
         .items_center()
         .gap(SPACE_1H)
-        .child(label("from-app", &t))
+        .child(ui::Tag::new("from-app").mono())
         .child(ui::menu_button(
             at.id("area"),
             Anchor::TopLeft,
@@ -621,9 +616,11 @@ pub(crate) fn issue(
         .children(
             diagnostics
                 .and_then(|found| os_label(&found.os))
-                .map(|os| label(os, &t)),
+                .map(|os| ui::Tag::new(os).mono()),
         )
-        .children(diagnostics.map(|found| label(format!("channel:{}", found.channel), &t)));
+        .children(
+            diagnostics.map(|found| ui::Tag::new(format!("channel:{}", found.channel)).mono()),
+        );
 
     let words = match form.editing {
         true => {

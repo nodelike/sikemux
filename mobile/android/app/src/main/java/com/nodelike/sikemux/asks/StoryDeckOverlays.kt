@@ -32,7 +32,12 @@ internal fun StoryDeckOverlays(
         StoryWhySheet(
             call = call,
             crew = crew,
-            onOpenLink = { url -> runCatching { uriHandler.openUri(url) } },
+            onOpenLink = { url ->
+                openAskLink(url, uriHandler) { pageId ->
+                    onDismissWhy()
+                    onOpenArtifact(core, pageId, "")
+                }
+            },
             onOpenAgent = { agentId ->
                 onDismissWhy()
                 onOpenChat(core, agentId)

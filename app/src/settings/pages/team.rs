@@ -1,39 +1,37 @@
-//! Settings -> Team: pending org rule approvals, local repo detection,
-//! connected projects (with Pause, Disconnect, and polyrepo child repos),
-//! and local-only projects.
+//! Settings -> Team: what waits on an org's admins, whose agents may ask yours, and which projects
+//! each org has beside the ones only you have.
 
 use std::collections::HashSet;
 
-use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::Disableable;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Styled, Window,
+    div, px, Anchor, AnyElement, App, Context, Entity, FontWeight, IntoElement, ParentElement,
+    SharedString, Styled, Window,
 };
 use sikemux_accounts as accounts;
-use sikemux_calls::board::{
-    BoardParams, DismissShareSuggestionParams, RequestOrgRepoApprovalParams, SetSharePausedParams,
-    SetTeammateAskTrustParams, ShareProjectParams,
-};
+use sikemux_calls::board::SetTeammateAskTrustParams;
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
 use sikemux_view::calls::AnswerCallParams;
-use sikemux_view::device::OrgRole;
+use sikemux_view::device::AccountOrg;
+use sikemux_view::org_catalog::{OrgProjectLink, OrgSyncState};
 use sikemux_view::teammates::{
-    ApprovalEntryKind, NoRepo, PendingOrgApproval, ProjectAskSummary, ProjectOrgAccess,
-    RepoAllowStatus, ShareSuggestion, SharedChildRepo, SuggestionReason, TeamOrg, TeamProject,
-    TeamSharing, TeammateTrust, TeammateTrustState,
+    ApprovalEntryKind, PendingOrgApproval, ProjectAskSummary, TeamOrg, TeamProject, TeamSharing,
+    TeammateTrust, TeammateTrustState, WorkIntakeMode,
 };
+use sikemux_view::workspace::ProjectInfo;
 
 use crate::core::Target;
+use crate::hosts::Place;
 use crate::icons::Icon;
+use crate::org_directory::Purpose;
+use crate::rail::PlaceMark;
 use crate::settings::index::Page::Team;
 use crate::settings::index::{row, section, Entry};
 use crate::settings::rows;
-use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, SPACE_4, TEXT_2XS_H, TEXT_SM};
+use crate::theme::{self, Tokens, SPACE_2, SPACE_4, TEXT_2XS_H};
 use crate::toast;
-use crate::ui::{self, MenuRow};
+use crate::ui;
 use crate::workbench::Workbench;
 
 pub(in crate::settings) const ENTRIES: &[Entry] = &[
@@ -45,22 +43,22 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     section(
         Team,
         "Teammates",
-        "team teammates trust allow revoke decline access asks",
+        "team teammates trust allow revoke decline access asks work requests auto triage chief",
     ),
     section(
         Team,
-        "Connected projects",
-        "team connect share project pause resume disconnect repositories polyrepo detected suggested auto-connect allowlist",
+        "Organization projects",
+        "team org share publish link browse projects directory archive disconnect connected pause resume",
     ),
     section(
         Team,
         "Only you",
-        "team unconnected unshared private local projects connect",
+        "team unshared private local projects publish link share",
     ),
     section(
         Team,
         "Orgs",
-        "orgs org team teams groups plan billing members console sso audit new org allowed repositories",
+        "orgs org team teams groups plan billing members console sso audit new org",
     ),
     row(Team, "Orgs", "Join org", "join org invite link token team"),
     row(
@@ -121,279 +119,6 @@ fn set_busy(bench: &Workbench, key: &str, on: bool, cx: &mut App) {
             }
         },
     );
-}
-
-fn sync_front_sharing(
-    bench: &mut Workbench,
-    sharing: sikemux_view::teammates::ProjectSharing,
-    cx: &mut Context<Workbench>,
-) {
-    let is_front = bench
-        .project()
-        .is_some_and(|project| project.path.to_string_lossy() == sharing.project);
-    if is_front {
-        let place = bench.place();
-        bench.feeds.at_mut(&place).sharing = Some(sharing);
-        bench.parts.redraw_stage(cx);
-    }
-}
-
-struct ShareAction {
-    project: String,
-    name: String,
-    org: String,
-    org_name: String,
-    children: Option<Vec<String>>,
-    joined_label: Option<String>,
-}
-
-fn share_project(this: &Entity<Workbench>, action: ShareAction, cx: &mut App) {
-    let ShareAction {
-        project,
-        name,
-        org,
-        org_name,
-        children,
-        joined_label,
-    } = action;
-    let busy_key = format!("share:{project}");
-    this.update(cx, |bench, cx| {
-        set_busy(bench, &busy_key, true, cx);
-        let target = Target::here(&bench.asks);
-        let asked = target.request_typed::<call::ShareProject>(ShareProjectParams {
-            project: project.clone(),
-            org,
-            children,
-        });
-        let busy_done = busy_key.clone();
-        cx.spawn(async move |bench, cx| {
-            let outcome = asked.await;
-            let _ = bench.update(cx, |bench, cx| {
-                set_busy(bench, &busy_done, false, cx);
-                match outcome {
-                    Ok(sharing) => {
-                        sync_front_sharing(bench, sharing, cx);
-                        let message = match joined_label {
-                            Some(repo) => {
-                                t!("Connected {repo} to {org}", repo = repo, org = org_name)
-                            }
-                            None => t!("{name} is connected to {org}", name = name, org = org_name),
-                        };
-                        bench.notify(toast::success(message), cx);
-                        read(bench, cx);
-                    }
-                    Err(error) => {
-                        bench.notify(
-                            toast::error(t!("Could not update connection: {error}", error = error)),
-                            cx,
-                        );
-                    }
-                }
-            });
-        })
-        .detach();
-    });
-}
-
-fn request_repo_approval(
-    this: &Entity<Workbench>,
-    project: String,
-    display_name: String,
-    org: String,
-    org_name: String,
-    repo: Option<String>,
-    cx: &mut App,
-) {
-    let busy_key = match &repo {
-        Some(slug) => format!("req:{org}:{project}:{slug}"),
-        None => format!("req:{org}:{project}"),
-    };
-    this.update(cx, |bench, cx| {
-        set_busy(bench, &busy_key, true, cx);
-        let target = Target::here(&bench.asks);
-        let asked =
-            target.request_typed::<call::RequestOrgRepoApproval>(RequestOrgRepoApprovalParams {
-                org,
-                project: project.clone(),
-                repo,
-            });
-        let busy_done = busy_key.clone();
-        cx.spawn(async move |bench, cx| {
-            let outcome = asked.await;
-            let _ = bench.update(cx, |bench, cx| {
-                set_busy(bench, &busy_done, false, cx);
-                match outcome {
-                    Ok(data) => {
-                        super::change_pages(bench, cx, |pages, _| {
-                            let fields = pages.team.get_or_insert_default();
-                            fields.data = Some(data);
-                            fields.stale = false;
-                        });
-                        bench.notify(
-                            toast::success(t!(
-                                "Requested approval for {name} in {org}",
-                                name = display_name,
-                                org = org_name
-                            )),
-                            cx,
-                        );
-                        if bench
-                            .project()
-                            .is_some_and(|open| open.path.to_string_lossy() == project)
-                        {
-                            let place = bench.place();
-                            let target = Target::here(&bench.asks);
-                            let asked = target
-                                .request_typed::<call::ProjectSharing>(BoardParams { project });
-                            cx.spawn(async move |bench, cx| {
-                                if let Ok(sharing) = asked.await {
-                                    let _ = bench.update(cx, |bench, cx| {
-                                        if bench.place() == place {
-                                            bench.feeds.at_mut(&place).sharing = Some(sharing);
-                                            bench.parts.redraw_stage(cx);
-                                        }
-                                    });
-                                }
-                            })
-                            .detach();
-                        }
-                    }
-                    Err(error) => {
-                        bench.notify(
-                            toast::error(t!("Could not request approval: {error}", error = error)),
-                            cx,
-                        );
-                    }
-                }
-            });
-        })
-        .detach();
-    });
-}
-
-fn unshare_project(this: &Entity<Workbench>, project: String, name: String, cx: &mut App) {
-    let busy_key = format!("share:{project}");
-    this.update(cx, |bench, cx| {
-        set_busy(bench, &busy_key, true, cx);
-        let target = Target::here(&bench.asks);
-        let asked = target.request_typed::<call::UnshareProject>(BoardParams { project });
-        let busy_done = busy_key.clone();
-        cx.spawn(async move |bench, cx| {
-            let outcome = asked.await;
-            let _ = bench.update(cx, |bench, cx| {
-                set_busy(bench, &busy_done, false, cx);
-                match outcome {
-                    Ok(sharing) => {
-                        sync_front_sharing(bench, sharing, cx);
-                        bench.notify(toast::success(t!("Disconnected {name}", name = name)), cx);
-                        read(bench, cx);
-                    }
-                    Err(error) => {
-                        bench.notify(
-                            toast::error(t!("Could not disconnect: {error}", error = error)),
-                            cx,
-                        );
-                    }
-                }
-            });
-        })
-        .detach();
-    });
-}
-
-fn toggle_pause(
-    this: &Entity<Workbench>,
-    project: String,
-    name: String,
-    org_name: String,
-    paused: bool,
-    cx: &mut App,
-) {
-    let busy_key = format!("pause:{project}");
-    this.update(cx, |bench, cx| {
-        set_busy(bench, &busy_key, true, cx);
-        let target = Target::here(&bench.asks);
-        let asked = target
-            .request_typed::<call::SetProjectSharePaused>(SetSharePausedParams { project, paused });
-        let busy_done = busy_key.clone();
-        cx.spawn(async move |bench, cx| {
-            let outcome = asked.await;
-            let _ = bench.update(cx, |bench, cx| {
-                set_busy(bench, &busy_done, false, cx);
-                match outcome {
-                    Ok(sharing) => {
-                        sync_front_sharing(bench, sharing, cx);
-                        let message = if paused {
-                            t!("{org} paused for {name}", org = org_name, name = name)
-                        } else {
-                            t!("{org} reads {name} again", org = org_name, name = name)
-                        };
-                        bench.notify(toast::success(message), cx);
-                        read(bench, cx);
-                    }
-                    Err(error) => {
-                        bench.notify(
-                            toast::error(t!(
-                                "Could not change pause state: {error}",
-                                error = error
-                            )),
-                            cx,
-                        );
-                    }
-                }
-            });
-        })
-        .detach();
-    });
-}
-
-fn dismiss_suggestion(
-    this: &Entity<Workbench>,
-    org: String,
-    project_key: String,
-    name: String,
-    cx: &mut App,
-) {
-    let busy_key = format!("dismiss:{org}:{project_key}");
-    this.update(cx, |bench, cx| {
-        set_busy(bench, &busy_key, true, cx);
-        let target = Target::here(&bench.asks);
-        let asked =
-            target.request_typed::<call::DismissShareSuggestion>(DismissShareSuggestionParams {
-                org,
-                project_key,
-            });
-        let busy_done = busy_key.clone();
-        cx.spawn(async move |bench, cx| {
-            let outcome = asked.await;
-            let _ = bench.update(cx, |bench, cx| {
-                set_busy(bench, &busy_done, false, cx);
-                match outcome {
-                    Ok(data) => {
-                        super::change_pages(bench, cx, |pages, _| {
-                            let fields = pages.team.get_or_insert_default();
-                            fields.data = Some(data);
-                            fields.stale = false;
-                        });
-                        bench.notify(
-                            toast::success(t!("{name} will not be suggested again", name = name)),
-                            cx,
-                        );
-                    }
-                    Err(error) => {
-                        bench.notify(
-                            toast::error(t!(
-                                "Could not dismiss suggestion: {error}",
-                                error = error
-                            )),
-                            cx,
-                        );
-                    }
-                }
-            });
-        })
-        .detach();
-    });
 }
 
 fn answer_approval(
@@ -469,6 +194,7 @@ fn set_teammate_trust(
             member,
             allow,
             name: Some(name),
+            work_intake: None,
         });
         let busy_done = busy_key.clone();
         cx.spawn(async move |bench, cx| {
@@ -503,6 +229,115 @@ fn set_teammate_trust(
         })
         .detach();
     });
+}
+
+/// Sets whether a trusted teammate's work requests ask the person first or go to the chief.
+fn set_work_intake(
+    this: &Entity<Workbench>,
+    teammate: &TeammateTrust,
+    mode: WorkIntakeMode,
+    cx: &mut App,
+) {
+    let (org, person) = (teammate.org.clone(), &teammate.person);
+    let busy_key = format!("trust:{org}:{}", person.member);
+    let first = first_name(&person.name).to_owned();
+    this.update(cx, |bench, cx| {
+        set_busy(bench, &busy_key, true, cx);
+        let asked = Target::here(&bench.asks).request_typed::<call::SetTeammateAskTrust>(
+            SetTeammateAskTrustParams {
+                org: Some(org),
+                member: person.member.clone(),
+                allow: true,
+                name: Some(person.name.clone()),
+                work_intake: Some(mode),
+            },
+        );
+        cx.spawn(async move |bench, cx| {
+            let outcome = asked.await;
+            let _ = bench.update(cx, |bench, cx| {
+                set_busy(bench, &busy_key, false, cx);
+                let said = match outcome {
+                    Ok(data) => {
+                        super::change_pages(bench, cx, |pages, _| {
+                            let fields = pages.team.get_or_insert_default();
+                            fields.data = Some(data);
+                            fields.stale = false;
+                        });
+                        toast::success(match mode {
+                            WorkIntakeMode::AskFirst => {
+                                t!("{name}'s work requests ask you first", name = first)
+                            }
+                            WorkIntakeMode::AutoTriageChief => {
+                                t!("{name}'s work requests go to @Chief", name = first)
+                            }
+                        })
+                    }
+                    Err(error) => {
+                        toast::error(t!("Could not update work requests: {error}", error = error))
+                    }
+                };
+                bench.notify(said, cx);
+            });
+        })
+        .detach();
+    });
+}
+
+/// Under a trusted teammate's row: what happens to the work they send.
+fn work_intake_line(
+    teammate: &TeammateTrust,
+    busy: bool,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let allowed = teammate.org_auto_triage_allowed;
+    let auto = allowed && teammate.work_intake == WorkIntakeMode::AutoTriageChief;
+    let locked = (!allowed).then(|| t!("Auto-triage is off by org policy"));
+    let choice = ui::Segmented::words(
+        SharedString::from(format!(
+            "team-work-intake-{}-{}",
+            teammate.org, teammate.person.member
+        )),
+        vec![
+            (t!("Ask first").into(), None),
+            (t!("Auto-triage with @Chief").into(), None),
+        ],
+        usize::from(auto),
+    )
+    .disabled_because(locked)
+    .when(!busy, |choice| {
+        let (this, teammate) = (this.clone(), teammate.clone());
+        choice.on_select(move |at: &usize, _, cx| {
+            let mode = match *at {
+                0 => WorkIntakeMode::AskFirst,
+                _ => WorkIntakeMode::AutoTriageChief,
+            };
+            if (mode == WorkIntakeMode::AutoTriageChief) != auto {
+                set_work_intake(&this, &teammate, mode, cx);
+            }
+        })
+    });
+    let quiet = |words: &'static str| {
+        div()
+            .text_size(theme::ui_text(TEXT_2XS_H))
+            .text_color(t.text_tertiary)
+            .child(words)
+    };
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(SPACE_2)
+        .pl(px(56.))
+        .pr(SPACE_4)
+        .pb(px(10.))
+        .border_b(theme::border())
+        .border_color(t.line_soft)
+        .child(quiet(t!("Work requests")).text_color(t.text_secondary))
+        .children(locked.map(quiet))
+        .child(div().flex_none().ml_auto().child(choice))
+        .into_any_element()
 }
 
 fn open_project_tasks(this: &Entity<Workbench>, folder: String, cx: &mut App) {
@@ -543,44 +378,6 @@ fn people_label(count: u32) -> String {
     }
 }
 
-fn join_names(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => one.clone(),
-        [first, second] => t!("{a} and {b}", a = first, b = second),
-        [first, rest @ ..] => t!("{a} and {n} others", a = first, n = rest.len()),
-    }
-}
-
-fn repo_kind_label(project: &TeamProject) -> String {
-    match project.no_repo {
-        Some(NoRepo::OrgSpace) => return t!("Org space, no repository needed").to_owned(),
-        Some(NoRepo::Folder) => return t!("Folder, no repository needed").to_owned(),
-        None => {}
-    }
-    if !project.shareable {
-        return t!("Not a git repository. Open a git repo or a folder of git repos to connect.")
-            .to_owned();
-    }
-    if project.is_polyrepo {
-        match project.children.len() {
-            1 => t!("Folder of 1 repository").to_owned(),
-            n => t!("Folder of {count} repositories", count = n),
-        }
-    } else {
-        t!("Repository").to_owned()
-    }
-}
-
-fn project_icon(project: &TeamProject) -> Icon {
-    match project.no_repo {
-        Some(NoRepo::OrgSpace) => Icon::Users,
-        Some(NoRepo::Folder) => Icon::Folder,
-        None if project.is_polyrepo || !project.shareable => Icon::Folder,
-        None => Icon::Git,
-    }
-}
-
 /// An org's people where the window has them in front: how many are online, with a quiet
 /// presence chip for each teammate.
 fn people_row(bench: &Workbench, org: &TeamOrg, cx: &App) -> Option<AnyElement> {
@@ -606,17 +403,6 @@ fn people_row(bench: &Workbench, org: &TeamOrg, cx: &App) -> Option<AnyElement> 
     Some(rows::row_parts(Some(mark), online, Some(chips), div(), cx).into_any_element())
 }
 
-fn git_host_icon(host: &str) -> Icon {
-    match host {
-        "github.com" => Icon::Github,
-        "gitlab.com" => Icon::Gitlab,
-        "bitbucket.org" => Icon::Bitbucket,
-        h if h.contains("forgejo") || h == "codeberg.org" => Icon::Forgejo,
-        h if h.contains("gitea") => Icon::Gitea,
-        _ => Icon::Git,
-    }
-}
-
 fn open_web(
     id: impl Into<SharedString>,
     label: &'static str,
@@ -636,11 +422,6 @@ fn open_web(
 
 fn initial_mark(name: &str, warm: bool, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
-    let letter: String = name
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "?".to_owned());
     let (bg, fg) = if warm {
         (t.warn.opacity(0.16), t.warn)
     } else {
@@ -657,7 +438,7 @@ fn initial_mark(name: &str, warm: bool, cx: &App) -> AnyElement {
         .justify_center()
         .text_size(theme::ui_text(TEXT_2XS_H))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(letter)
+        .child(ui::letters_of(name))
         .into_any_element()
 }
 
@@ -771,309 +552,6 @@ fn waiting_section(
     };
     let meta = (!approvals.is_empty()).then(|| approvals.len().to_string().into());
     rows::section(n!("Waiting for you"), meta, None, lit, body, cx)
-}
-
-fn child_rows(
-    project: &TeamProject,
-    org: &TeamOrg,
-    suggestions: &[&ShareSuggestion],
-    busy: &HashSet<String>,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let t = Tokens::get(cx);
-    let checked_now: Vec<String> = project
-        .children
-        .iter()
-        .filter(|child| child.checked)
-        .map(|child| child.rel_path.clone())
-        .collect();
-    let project_busy = busy.contains(&format!("share:{}", project.project));
-
-    div()
-        .flex()
-        .flex_col()
-        .pl(px(56.))
-        .pr(SPACE_4)
-        .pt(px(2.))
-        .pb(SPACE_2)
-        .border_b(theme::border())
-        .border_color(t.line_soft)
-        .children(project.children.iter().map(|child: &SharedChildRepo| {
-            let suggestion = (!child.checked && child.conflict_org.is_none())
-                .then(|| {
-                    suggestions.iter().copied().find(|s| {
-                        s.org == org.org
-                            && s.project == project.project
-                            && s.child_rel.as_deref() == Some(child.rel_path.as_str())
-                    })
-                })
-                .flatten();
-            let (hint_text, accent_hint): (String, bool) =
-                if let Some(conflict) = &child.conflict_org {
-                    (t!("Connected to {org}", org = conflict), false)
-                } else if child.checked {
-                    if !child.shared_by.is_empty() {
-                        (
-                            t!("You and {who}", who = join_names(&child.shared_by)),
-                            false,
-                        )
-                    } else {
-                        (t!("Connected").to_owned(), false)
-                    }
-                } else if child.allow_status == RepoAllowStatus::ApprovalRequired {
-                    (t!("Not on {org}'s allowed list", org = org.name), false)
-                } else if child.allow_status == RepoAllowStatus::ApprovalPending {
-                    (t!("Pending approval").to_owned(), false)
-                } else if child.allow_status == RepoAllowStatus::NoRemote {
-                    (t!("Add a git remote to request approval").to_owned(), false)
-                } else if let Some(found) = suggestion {
-                    match &found.reason {
-                        SuggestionReason::AdminApproved { .. } => {
-                            (t!("Allowed by {org}", org = org.name), true)
-                        }
-                        SuggestionReason::TeammateShared { teammates } => (
-                            t!(
-                                "{who} connected it to {org}",
-                                who = join_names(teammates),
-                                org = org.name
-                            ),
-                            true,
-                        ),
-                        SuggestionReason::SameGitOrg { sibling_name, .. } => {
-                            (t!("Same Git org as {repo}", repo = sibling_name), true)
-                        }
-                    }
-                } else {
-                    (t!("Not connected").to_owned(), false)
-                };
-
-            let check_this = this.clone();
-            let proj_path = project.project.clone();
-            let proj_name = project.name.clone();
-            let org_id = org.org.clone();
-            let org_name = org.name.clone();
-            let rel_path = child.rel_path.clone();
-            let child_name = child.name.clone();
-            let checked = child.checked;
-            let current_checked = checked_now.clone();
-            let allow_blocked = !checked && child.allow_status != RepoAllowStatus::Allowed;
-            let disabled =
-                project_busy || child.conflict_org.is_some() || !org.active || allow_blocked;
-
-            let checkbox = Checkbox::new(SharedString::from(format!(
-                "team-child-{}-{}-{}",
-                org.org, project.project, child.rel_path
-            )))
-            .checked(checked)
-            .disabled(disabled)
-            .on_click(move |_, _, cx| {
-                let mut next = current_checked.clone();
-                if checked {
-                    next.retain(|rel| rel != &rel_path);
-                    if next.is_empty() {
-                        check_this.update(cx, |bench, cx| {
-                            bench.notify(
-                                toast::error(t!(
-                                    "Keep one repository connected, or disconnect the folder"
-                                )),
-                                cx,
-                            );
-                        });
-                        return;
-                    }
-                } else if !next.contains(&rel_path) {
-                    next.push(rel_path.clone());
-                }
-                share_project(
-                    &check_this,
-                    ShareAction {
-                        project: proj_path.clone(),
-                        name: proj_name.clone(),
-                        org: org_id.clone(),
-                        org_name: org_name.clone(),
-                        children: Some(next),
-                        joined_label: (!checked).then(|| child_name.clone()),
-                    },
-                    cx,
-                );
-            });
-
-            let approval_action = (!checked && child.conflict_org.is_none() && org.active)
-                .then(|| match child.allow_status {
-                    RepoAllowStatus::ApprovalRequired => {
-                        let req_this = this.clone();
-                        let req_proj = project.project.clone();
-                        let req_child_name = child.name.clone();
-                        let req_org = org.org.clone();
-                        let req_org_name = org.name.clone();
-                        let req_slug = child.repo_slug.clone();
-                        let req_busy = match &req_slug {
-                            Some(slug) => busy
-                                .contains(&format!("req:{}:{}:{slug}", org.org, project.project)),
-                            None => busy.contains(&format!("req:{}:{}", org.org, project.project)),
-                        };
-                        Some(
-                            div()
-                                .ml_auto()
-                                .child(
-                                    ui::Button::new(
-                                        SharedString::from(format!(
-                                            "team-child-request-{}-{}-{}",
-                                            org.org, project.project, child.rel_path
-                                        )),
-                                        t!("Request approval"),
-                                        ui::Variant::Outline,
-                                    )
-                                    .icon(Icon::Lock)
-                                    .disabled(req_busy || project_busy)
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            request_repo_approval(
-                                                &req_this,
-                                                req_proj.clone(),
-                                                req_child_name.clone(),
-                                                req_org.clone(),
-                                                req_org_name.clone(),
-                                                req_slug.clone(),
-                                                cx,
-                                            );
-                                        },
-                                    ),
-                                )
-                                .into_any_element(),
-                        )
-                    }
-                    RepoAllowStatus::ApprovalPending => Some(
-                        div()
-                            .ml_auto()
-                            .flex()
-                            .items_center()
-                            .gap(SPACE_1H)
-                            .text_size(theme::ui_text(TEXT_2XS_H))
-                            .text_color(t.warn)
-                            .child(ui::dot(ui::Tone::Pending, cx))
-                            .child(t!("Pending approval"))
-                            .into_any_element(),
-                    ),
-                    _ => None,
-                })
-                .flatten();
-
-            let inline_actions = if approval_action.is_some() {
-                None
-            } else {
-                suggestion.map(|found| {
-                    let dismiss_this = this.clone();
-                    let join_this = this.clone();
-                    let dismiss_org = found.org.clone();
-                    let dismiss_key = found.project_key.clone();
-                    let dismiss_name = found.name.clone();
-                    let join_proj = project.project.clone();
-                    let join_proj_name = project.name.clone();
-                    let join_org = org.org.clone();
-                    let join_org_name = org.name.clone();
-                    let join_child_name = child.name.clone();
-                    let mut next_children = checked_now.clone();
-                    if !next_children.contains(&child.rel_path) {
-                        next_children.push(child.rel_path.clone());
-                    }
-                    let is_strong = matches!(
-                        found.reason,
-                        SuggestionReason::TeammateShared { .. }
-                            | SuggestionReason::AdminApproved { .. }
-                    );
-                    let dismiss_busy =
-                        busy.contains(&format!("dismiss:{}:{}", found.org, found.project_key));
-                    div()
-                        .ml_auto()
-                        .flex()
-                        .items_center()
-                        .gap(SPACE_1H)
-                        .child(
-                            ui::Button::new(
-                                SharedString::from(format!(
-                                    "team-child-dismiss-{}-{}",
-                                    found.org, found.project_key
-                                )),
-                                t!("Not now"),
-                                ui::Variant::Ghost,
-                            )
-                            .disabled(dismiss_busy || project_busy)
-                            .on_click(move |_, _, cx| {
-                                dismiss_suggestion(
-                                    &dismiss_this,
-                                    dismiss_org.clone(),
-                                    dismiss_key.clone(),
-                                    dismiss_name.clone(),
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(
-                            ui::Button::new(
-                                SharedString::from(format!(
-                                    "team-child-join-{}-{}",
-                                    found.org, found.project_key
-                                )),
-                                t!("Connect"),
-                                if is_strong {
-                                    ui::Variant::Primary
-                                } else {
-                                    ui::Variant::Outline
-                                },
-                            )
-                            .disabled(project_busy || !org.active)
-                            .on_click(move |_, _, cx| {
-                                share_project(
-                                    &join_this,
-                                    ShareAction {
-                                        project: join_proj.clone(),
-                                        name: join_proj_name.clone(),
-                                        org: join_org.clone(),
-                                        org_name: join_org_name.clone(),
-                                        children: Some(next_children.clone()),
-                                        joined_label: Some(join_child_name.clone()),
-                                    },
-                                    cx,
-                                );
-                            }),
-                        )
-                })
-            };
-
-            div()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(SPACE_2)
-                .min_h(px(30.))
-                .px(SPACE_2)
-                .mx(-SPACE_2)
-                .py(px(3.))
-                .rounded(theme::radius_2())
-                .hover(|style| style.bg(t.surface_hover))
-                .child(checkbox)
-                .child(
-                    div()
-                        .text_size(theme::ui_text(TEXT_SM))
-                        .text_color(t.text_primary)
-                        .child(child.name.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(theme::ui_text(TEXT_2XS_H))
-                        .text_color(if accent_hint {
-                            t.accent
-                        } else {
-                            t.text_tertiary
-                        })
-                        .child(hint_text),
-                )
-                .children(approval_action)
-                .children(inline_actions)
-        }))
-        .into_any_element()
 }
 
 fn teammates_section(
@@ -1264,13 +742,20 @@ fn teammates_section(
                         .into_any_element()
                     }
                 };
-                rows::row_parts(
+                let intake = (tm.state == TeammateTrustState::Allowed)
+                    .then(|| work_intake_line(tm, is_busy, this, cx));
+                let row = rows::row_parts(
                     Some(mark),
                     tm.person.name.clone(),
                     Some(about),
                     controls,
                     cx,
-                )
+                );
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(row.when(intake.is_some(), |row| row.border_b(px(0.))))
+                    .children(intake)
             }))
             .into_any_element()
     };
@@ -1282,14 +767,11 @@ fn project_asks_line(
     bench: &Workbench,
     project: &TeamProject,
     summary: &ProjectAskSummary,
-    paused: bool,
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx);
-    let text = if paused {
-        t!("Paused: teammates get nothing from this project").to_owned()
-    } else {
+    let text = {
         let count_label = match summary.today_count {
             1 => t!("1 ask today").to_owned(),
             n => t!("{count} asks today", count = n),
@@ -1360,7 +842,7 @@ fn project_asks_line(
         .child(
             ui::Button::new(
                 SharedString::from(format!("team-view-tasks-{}", project.project)),
-                t!("View in Tasks"),
+                t!("View in Work"),
                 ui::Variant::Ghost,
             )
             .on_click(move |_, _, cx| {
@@ -1370,302 +852,79 @@ fn project_asks_line(
         .into_any_element()
 }
 
-fn shared_project_row(
+/// A project in one of the page's lists, with what its organization menu offers.
+fn project_row(
     bench: &Workbench,
-    project: &TeamProject,
-    org: &TeamOrg,
-    suggestions: &[&ShareSuggestion],
-    busy: &HashSet<String>,
+    project: &ProjectInfo,
+    about: Option<SharedString>,
+    asks: Option<&TeamProject>,
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
-    let t = Tokens::get(cx);
-    let shared = project.shared.as_ref();
-    let paused = shared.is_some_and(|s| s.paused);
-    let share_busy = busy.contains(&format!("share:{}", project.project));
-    let pause_busy = busy.contains(&format!("pause:{}", project.project));
-
-    let state_pill: AnyElement = if !org.active {
-        div()
-            .flex()
-            .items_center()
-            .gap(SPACE_1H)
-            .text_size(theme::ui_text(TEXT_2XS_H))
-            .text_color(t.warn)
-            .child(ui::plan_lapsed_mark(10., cx))
-            .child(t!("Plan lapsed"))
-            .into_any_element()
-    } else if paused {
-        div()
-            .flex()
-            .items_center()
-            .gap(SPACE_1H)
-            .text_size(theme::ui_text(TEXT_2XS_H))
-            .text_color(t.warn)
-            .child(ui::dot(ui::Tone::Pending, cx))
-            .child(t!("Paused"))
-            .into_any_element()
-    } else {
-        div()
-            .flex()
-            .items_center()
-            .gap(SPACE_1H)
-            .text_size(theme::ui_text(TEXT_2XS_H))
-            .text_color(t.text_secondary)
-            .child(ui::dot(ui::Tone::Ok, cx))
-            .child(t!("Connected"))
-            .into_any_element()
-    };
-
-    let pause_button = org.active.then(|| {
-        let pause_this = this.clone();
-        let proj = project.project.clone();
-        let name = project.name.clone();
-        let org_name = org.name.clone();
-        ui::Button::new(
-            SharedString::from(format!("team-pause-{}-{}", org.org, project.project)),
-            if paused { t!("Resume") } else { t!("Pause") },
+    let mark = PlaceMark::of_project(bench, Some(project)).draw(15., cx);
+    let mark = ui::mark_box(24., mark).into_any_element();
+    let menu = crate::org_sharing::menu(bench, &Place::This, project, this.downgrade());
+    let control = menu.map(|items| {
+        let trigger = ui::Button::new(
+            SharedString::from(format!("team-manage-{}", project.id)),
+            t!("Manage"),
             ui::Variant::Ghost,
         )
-        .disabled(pause_busy || share_busy)
-        .on_click(move |_, _, cx| {
-            toggle_pause(
-                &pause_this,
-                proj.clone(),
-                name.clone(),
-                org_name.clone(),
-                !paused,
-                cx,
-            );
-        })
+        .trail(ui::icon(Icon::ChevronDown, 11.));
+        ui::menu_button(
+            SharedString::from(format!("team-manage-menu-{}", project.id)),
+            Anchor::TopRight,
+            trigger,
+            move |popup, window, cx| items(popup, window, cx),
+        )
     });
-
-    let unshare_this = this.clone();
-    let unshare_proj = project.project.clone();
-    let unshare_name = project.name.clone();
-    let disconnect_button = ui::Button::new(
-        SharedString::from(format!("team-disconnect-{}-{}", org.org, project.project)),
-        t!("Disconnect"),
-        ui::Variant::Ghost,
-    )
-    .disabled(share_busy || pause_busy)
-    .on_click(move |_, _, cx| {
-        unshare_project(
-            &unshare_this,
-            unshare_proj.clone(),
-            unshare_name.clone(),
-            cx,
-        );
-    });
-
-    let controls = div()
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .child(state_pill)
-        .children(pause_button)
-        .child(disconnect_button);
-
-    let mark = ui::mark_box(24., ui::icon(project_icon(project), 15.))
-        .text_color(t.text_tertiary)
-        .into_any_element();
-
-    let main_row = rows::row_with(
+    let row = rows::row_with(
         Some(mark),
         project.name.clone(),
-        Some(repo_kind_label(project).into()),
-        controls,
+        about,
+        div().children(control),
         cx,
     );
-
-    let asks_line = project
-        .asks
-        .as_ref()
-        .filter(|summary| summary.today_count > 0)
-        .map(|summary| project_asks_line(bench, project, summary, paused, this, cx));
-    let has_children = project.is_polyrepo && !project.children.is_empty();
-
-    if has_children || asks_line.is_some() {
-        div()
+    let asked = asks
+        .and_then(|told| told.asks.as_ref().map(|summary| (told, summary)))
+        .filter(|(_, summary)| summary.today_count > 0)
+        .map(|(told, summary)| project_asks_line(bench, told, summary, this, cx));
+    match asked {
+        Some(asked) => div()
             .flex()
             .flex_col()
-            .child(main_row)
-            .children(asks_line)
-            .when(has_children, |col| {
-                col.child(child_rows(project, org, suggestions, busy, this, cx))
-            })
-            .into_any_element()
-    } else {
-        main_row.into_any_element()
+            .child(row)
+            .child(asked)
+            .into_any_element(),
+        None => row.into_any_element(),
     }
 }
 
-fn suggestion_row(
-    suggestion: &ShareSuggestion,
-    busy: &HashSet<String>,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let t = Tokens::get(cx);
-    let is_strong = matches!(
-        suggestion.reason,
-        SuggestionReason::TeammateShared { .. } | SuggestionReason::AdminApproved { .. }
-    );
-    let share_busy = busy.contains(&format!("share:{}", suggestion.project));
-    let dismiss_busy = busy.contains(&format!(
-        "dismiss:{}:{}",
-        suggestion.org, suggestion.project_key
-    ));
-
-    let (mark, about): (AnyElement, String) = match &suggestion.reason {
-        SuggestionReason::AdminApproved {
-            git_host,
-            git_owner,
-            git_repo,
-        } => {
-            let slug = match git_repo {
-                Some(repo) => format!("{git_host}/{git_owner}/{repo}"),
-                None => format!("{git_host}/{git_owner}"),
-            };
-            (
-                ui::mark_box(24., ui::icon(git_host_icon(git_host), 15.))
-                    .text_color(t.accent)
-                    .into_any_element(),
-                t!(
-                    "Allowed by {org} ({slug})",
-                    org = suggestion.org_name,
-                    slug = slug
-                ),
-            )
+/// What the person may do in an organization's project, for the line under its name.
+fn standing(link: &OrgProjectLink) -> &'static str {
+    match link.org_sync_state {
+        OrgSyncState::Revoked => t!("No longer shared with you"),
+        OrgSyncState::Archived => t!("Archived"),
+        OrgSyncState::Active if link.paused => {
+            t!("Paused: teammates get nothing from this project")
         }
-        SuggestionReason::TeammateShared { teammates } => {
-            let first = teammates.first().map(String::as_str).unwrap_or("T");
-            (
-                initial_mark(first, true, cx),
-                t!(
-                    "Connected by {who} in {org}",
-                    who = join_names(teammates),
-                    org = suggestion.org_name
-                ),
-            )
-        }
-        SuggestionReason::SameGitOrg {
-            git_host,
-            git_owner,
-            sibling_name,
-        } => (
-            ui::mark_box(24., ui::icon(git_host_icon(git_host), 15.))
-                .text_color(t.text_primary)
-                .into_any_element(),
-            t!(
-                "Same Git org ({owner}) as {repo}. Nobody connected it yet.",
-                owner = git_owner,
-                repo = sibling_name
-            ),
-        ),
-    };
-
-    let dismiss_this = this.clone();
-    let dismiss_org = suggestion.org.clone();
-    let dismiss_key = suggestion.project_key.clone();
-    let dismiss_name = suggestion.name.clone();
-
-    let accept_this = this.clone();
-    let accept_proj = suggestion.project.clone();
-    let accept_name = suggestion.name.clone();
-    let accept_org = suggestion.org.clone();
-    let accept_org_name = suggestion.org_name.clone();
-    let accept_children = suggestion.child_rel.clone().map(|rel| vec![rel]);
-    let joined_label = Some(suggestion.name.clone());
-
-    let controls = div()
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .child(
-            ui::Button::new(
-                SharedString::from(format!(
-                    "team-suggest-dismiss-{}-{}",
-                    suggestion.org, suggestion.project_key
-                )),
-                t!("Not now"),
-                ui::Variant::Ghost,
-            )
-            .disabled(dismiss_busy || share_busy)
-            .on_click(move |_, _, cx| {
-                dismiss_suggestion(
-                    &dismiss_this,
-                    dismiss_org.clone(),
-                    dismiss_key.clone(),
-                    dismiss_name.clone(),
-                    cx,
-                );
-            }),
-        )
-        .child(
-            ui::Button::new(
-                SharedString::from(format!(
-                    "team-suggest-accept-{}-{}",
-                    suggestion.org, suggestion.project_key
-                )),
-                t!("Connect"),
-                if is_strong {
-                    ui::Variant::Primary
-                } else {
-                    ui::Variant::Outline
-                },
-            )
-            .disabled(share_busy || dismiss_busy)
-            .on_click(move |_, _, cx| {
-                share_project(
-                    &accept_this,
-                    ShareAction {
-                        project: accept_proj.clone(),
-                        name: accept_name.clone(),
-                        org: accept_org.clone(),
-                        org_name: accept_org_name.clone(),
-                        children: accept_children.clone(),
-                        joined_label: joined_label.clone(),
-                    },
-                    cx,
-                );
-            }),
-        );
-
-    rows::row_with(
-        Some(mark),
-        suggestion.name.clone(),
-        Some(about.into()),
-        controls,
-        cx,
-    )
-    .into_any_element()
-}
-
-struct OrgSectionData<'a> {
-    org: &'a TeamOrg,
-    shared_projects: &'a [&'a TeamProject],
-    top_suggestions: &'a [&'a ShareSuggestion],
-    child_suggestions: &'a [&'a ShareSuggestion],
-    busy: &'a HashSet<String>,
+        OrgSyncState::Active if link.can_manage => t!("You can manage"),
+        OrgSyncState::Active if link.can_write => t!("You can edit"),
+        OrgSyncState::Active => t!("You can view"),
+    }
 }
 
 fn org_section(
     bench: &Workbench,
-    section: OrgSectionData<'_>,
+    org: &AccountOrg,
+    told: Option<&TeamSharing>,
     lit: bool,
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
-    let OrgSectionData {
-        org,
-        shared_projects,
-        top_suggestions,
-        child_suggestions,
-        busy,
-    } = section;
+    let team = told.and_then(|told| told.orgs.iter().find(|team| team.org == org.id));
     let mut meta_parts: Vec<String> = vec![ui::org_role_name(org.role).to_owned()];
-    let people = people_label(org.people);
+    let people = team.map_or_else(String::new, |team| people_label(team.people));
     if !people.is_empty() {
         meta_parts.push(people);
     }
@@ -1676,328 +935,105 @@ fn org_section(
     }
     let meta: SharedString = meta_parts.join(" · ").into();
 
-    let can_manage = matches!(org.role, OrgRole::Owner | OrgRole::Admin);
+    let opens = |id: &str, label: String, purpose: Purpose| {
+        let (this, org_id, org_name) = (this.clone(), org.id.clone(), org.name.clone());
+        ui::Button::new(
+            SharedString::from(format!("team-org-{id}-{}", org.id)),
+            label,
+            ui::Variant::Outline,
+        )
+        .on_click(move |_, window, cx| {
+            this.update(cx, |bench, cx| {
+                let purpose = purpose.clone();
+                bench.open_org_directory(Place::This, &org_id, &org_name, purpose, window, cx);
+            });
+        })
+    };
+    let browse = opens("browse", t!("Browse projects").to_owned(), Purpose::Browse);
+    let requests = match crate::org_requests::asked_in(bench, &org.id).len() {
+        0 => t!("Requests").to_owned(),
+        waiting => t!("Requests · {count}", count = waiting),
+    };
+    let requests = opens("requests", requests, Purpose::Requests);
     let header_actions = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(SPACE_2)
-        .when(can_manage, |row| {
+        .when(org.active, |row| row.child(browse).child(requests))
+        .when(team.is_some(), |row| {
             row.child(open_web(
-                format!("team-org-repos-{}", org.org),
-                t!("Allowed repos"),
-                format!("/orgs/{}/repos", org.org),
+                format!("team-org-console-{}", org.id),
+                t!("Console"),
+                "/team",
                 ui::Variant::Outline,
                 this,
             ))
         })
-        .child(open_web(
-            format!("team-org-console-{}", org.org),
-            t!("Console"),
-            "/team",
-            ui::Variant::Outline,
-            this,
-        ))
         .into_any_element();
 
-    let people = people_row(bench, org, cx);
-    let body: AnyElement = if shared_projects.is_empty() && top_suggestions.is_empty() {
-        let none = rows::note(
-            t!(
-                "No projects on this host are connected to {org} yet.",
-                org = org.name
-            ),
+    let projects: Vec<AnyElement> = (projects(bench).iter())
+        .filter_map(|project| Some((project, project.org_project.as_ref()?)))
+        .filter(|(_, link)| link.org_id == org.id)
+        .map(|(project, link)| {
+            let folder = project.path.to_string_lossy();
+            let asks = told.and_then(|told| told.projects.iter().find(|p| p.project == folder));
+            project_row(bench, project, Some(standing(link).into()), asks, this, cx)
+        })
+        .collect();
+    let none = projects.is_empty().then(|| {
+        rows::note(
+            t!("No {org} projects on this host yet.", org = org.name),
             cx,
-        );
-        div()
-            .flex()
-            .flex_col()
-            .children(people)
-            .child(none)
-            .into_any_element()
-    } else {
-        div()
-            .flex()
-            .flex_col()
-            .children(people)
-            .children(shared_projects.iter().map(|project| {
-                shared_project_row(bench, project, org, child_suggestions, busy, this, cx)
-            }))
-            .children(
-                top_suggestions
-                    .iter()
-                    .map(|suggestion| suggestion_row(suggestion, busy, this, cx)),
-            )
-            .into_any_element()
-    };
+        )
+    });
+    let body = div()
+        .flex()
+        .flex_col()
+        .children(team.and_then(|team| people_row(bench, team, cx)))
+        .children(projects)
+        .children(none)
+        .into_any_element();
 
     rows::section_with(
         org.name.clone(),
-        Some(meta),
-        Some(header_actions),
         None,
+        Some(header_actions),
+        Some(meta),
         lit,
         body,
         cx,
     )
 }
 
+fn projects(bench: &Workbench) -> &[ProjectInfo] {
+    bench
+        .this_view()
+        .map_or(&[], |view| view.workspace.projects.as_slice())
+}
+
+/// The projects no organization has, each with what may be done about that.
 fn only_you_section(
-    projects: &[&TeamProject],
-    active_orgs: &[&TeamOrg],
-    busy: &HashSet<String>,
+    bench: &Workbench,
     lit: bool,
     this: &Entity<Workbench>,
     cx: &App,
-) -> AnyElement {
-    let t = Tokens::get(cx);
-    let body = div()
-        .flex()
-        .flex_col()
-        .children(projects.iter().map(|project| {
-            let share_busy = busy.contains(&format!("share:{}", project.project));
-            let mark = ui::mark_box(24., ui::icon(project_icon(project), 15.))
-                .text_color(t.text_tertiary)
-                .into_any_element();
-
-            let access_for = |org_id: &str| -> Option<&ProjectOrgAccess> {
-                project.org_access.iter().find(|entry| entry.org == org_id)
-            };
-
-            let mut subtitle = repo_kind_label(project);
-            let control: AnyElement = match (project.shareable, active_orgs) {
-                (false, _) | (true, []) => ui::Button::new(
-                    SharedString::from(format!("team-only-share-{}", project.project)),
-                    t!("Connect"),
-                    ui::Variant::Outline,
-                )
-                .icon(Icon::Share)
-                .disabled(true)
-                .into_any_element(),
-                (true, [org]) => {
-                    let status = access_for(&org.org)
-                        .map(|entry| entry.status)
-                        .unwrap_or(RepoAllowStatus::Allowed);
-                    match status {
-                        RepoAllowStatus::Allowed => {
-                            let share_this = this.clone();
-                            let proj = project.project.clone();
-                            let name = project.name.clone();
-                            let org_id = org.org.clone();
-                            let org_name = org.name.clone();
-                            ui::Button::new(
-                                SharedString::from(format!("team-only-share-{}", project.project)),
-                                t!("Connect"),
-                                ui::Variant::Outline,
-                            )
-                            .icon(Icon::Share)
-                            .disabled(share_busy)
-                            .on_click(move |_, _, cx| {
-                                share_project(
-                                    &share_this,
-                                    ShareAction {
-                                        project: proj.clone(),
-                                        name: name.clone(),
-                                        org: org_id.clone(),
-                                        org_name: org_name.clone(),
-                                        children: None,
-                                        joined_label: None,
-                                    },
-                                    cx,
-                                );
-                            })
-                            .into_any_element()
-                        }
-                        RepoAllowStatus::ApprovalRequired => {
-                            subtitle = t!("Not on {org}'s allowed list", org = org.name);
-                            let req_this = this.clone();
-                            let proj = project.project.clone();
-                            let name = project.name.clone();
-                            let org_id = org.org.clone();
-                            let org_name = org.name.clone();
-                            let req_busy =
-                                busy.contains(&format!("req:{}:{}", org.org, project.project));
-                            ui::Button::new(
-                                SharedString::from(format!(
-                                    "team-only-request-{}",
-                                    project.project
-                                )),
-                                t!("Request approval"),
-                                ui::Variant::Outline,
-                            )
-                            .icon(Icon::Lock)
-                            .disabled(req_busy || share_busy)
-                            .on_click(move |_, _, cx| {
-                                request_repo_approval(
-                                    &req_this,
-                                    proj.clone(),
-                                    name.clone(),
-                                    org_id.clone(),
-                                    org_name.clone(),
-                                    None,
-                                    cx,
-                                );
-                            })
-                            .into_any_element()
-                        }
-                        RepoAllowStatus::ApprovalPending => {
-                            subtitle = t!("Waiting for an admin in {org}", org = org.name);
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(SPACE_1H)
-                                .text_size(theme::ui_text(TEXT_2XS_H))
-                                .text_color(t.warn)
-                                .child(ui::dot(ui::Tone::Pending, cx))
-                                .child(t!("Pending approval"))
-                                .into_any_element()
-                        }
-                        RepoAllowStatus::NoRemote => {
-                            subtitle = t!(
-                                "Add a git remote to request approval for {org}",
-                                org = org.name
-                            );
-                            ui::Button::new(
-                                SharedString::from(format!("team-only-share-{}", project.project)),
-                                t!("Connect"),
-                                ui::Variant::Outline,
-                            )
-                            .icon(Icon::Share)
-                            .disabled(true)
-                            .into_any_element()
-                        }
-                    }
-                }
-                (true, many) => {
-                    let org_choices: Vec<(String, String, u32, RepoAllowStatus)> = many
-                        .iter()
-                        .map(|org| {
-                            let status = access_for(&org.org)
-                                .map(|entry| entry.status)
-                                .unwrap_or(RepoAllowStatus::Allowed);
-                            (org.org.clone(), org.name.clone(), org.people, status)
-                        })
-                        .collect();
-                    let any_allowed = org_choices
-                        .iter()
-                        .any(|(_, _, _, status)| *status == RepoAllowStatus::Allowed);
-                    let all_pending = org_choices
-                        .iter()
-                        .all(|(_, _, _, status)| *status == RepoAllowStatus::ApprovalPending);
-                    if all_pending {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(SPACE_1H)
-                            .text_size(theme::ui_text(TEXT_2XS_H))
-                            .text_color(t.warn)
-                            .child(ui::dot(ui::Tone::Pending, cx))
-                            .child(t!("Pending approval"))
-                            .into_any_element()
-                    } else {
-                        let share_this = this.clone();
-                        let proj = project.project.clone();
-                        let name = project.name.clone();
-                        let trigger = ui::Button::new(
-                            SharedString::from(format!("team-only-share-menu-{}", project.project)),
-                            if any_allowed {
-                                t!("Connect")
-                            } else {
-                                t!("Request approval")
-                            },
-                            ui::Variant::Outline,
-                        )
-                        .icon(if any_allowed { Icon::Share } else { Icon::Lock })
-                        .trail(ui::icon(Icon::ChevronDown, 12.))
-                        .disabled(share_busy);
-                        ui::menu_button(
-                            SharedString::from(format!("team-only-menu-{}", project.project)),
-                            Anchor::BottomRight,
-                            trigger,
-                            move |mut popup, _, cx| {
-                                popup = popup.label(t!("Connect to")).item(
-                                    MenuRow::new(t!("Only you"))
-                                        .item(cx)
-                                        .checked(true)
-                                        .disabled(true),
-                                );
-                                for (org_id, org_name, people, status) in &org_choices {
-                                    let share_this = share_this.clone();
-                                    let proj = proj.clone();
-                                    let name = name.clone();
-                                    let org_id = org_id.clone();
-                                    let org_name = org_name.clone();
-                                    match status {
-                                        RepoAllowStatus::Allowed => {
-                                            let mut row = MenuRow::new(org_name.clone());
-                                            let count = people_label(*people);
-                                            if !count.is_empty() {
-                                                row = row.hint(count);
-                                            }
-                                            popup = popup.item(row.item(cx).on_click(
-                                                move |_, _, cx| {
-                                                    share_project(
-                                                        &share_this,
-                                                        ShareAction {
-                                                            project: proj.clone(),
-                                                            name: name.clone(),
-                                                            org: org_id.clone(),
-                                                            org_name: org_name.clone(),
-                                                            children: None,
-                                                            joined_label: None,
-                                                        },
-                                                        cx,
-                                                    );
-                                                },
-                                            ));
-                                        }
-                                        RepoAllowStatus::ApprovalRequired => {
-                                            let row = MenuRow::new(org_name.clone())
-                                                .hint(t!("Request approval"))
-                                                .icon(Icon::Lock);
-                                            popup = popup.item(row.item(cx).on_click(
-                                                move |_, _, cx| {
-                                                    request_repo_approval(
-                                                        &share_this,
-                                                        proj.clone(),
-                                                        name.clone(),
-                                                        org_id.clone(),
-                                                        org_name.clone(),
-                                                        None,
-                                                        cx,
-                                                    );
-                                                },
-                                            ));
-                                        }
-                                        RepoAllowStatus::ApprovalPending => {
-                                            let row = MenuRow::new(org_name.clone())
-                                                .hint(t!("Pending approval"));
-                                            popup = popup.item(row.item(cx).disabled(true));
-                                        }
-                                        RepoAllowStatus::NoRemote => {
-                                            let row = MenuRow::new(org_name.clone())
-                                                .hint(t!("Needs a git remote"));
-                                            popup = popup.item(row.item(cx).disabled(true));
-                                        }
-                                    }
-                                }
-                                popup
-                            },
-                        )
-                        .into_any_element()
-                    }
-                }
-            };
-
-            rows::row_with(
-                Some(mark),
-                project.name.clone(),
-                Some(subtitle.into()),
-                control,
-                cx,
-            )
-        }));
-
-    rows::section(n!("Only you"), None, None, lit, body, cx)
+) -> Option<AnyElement> {
+    let own: Vec<AnyElement> = (projects(bench).iter())
+        .filter(|project| project.org_project.is_none() && !project.space_home)
+        .map(|project| {
+            let about = (!project.kept_by_sikemux()).then(|| {
+                let home = bench.home_at(&Place::This);
+                ui::path::tilde(&project.path.to_string_lossy(), home.as_deref()).into()
+            });
+            project_row(bench, project, about, None, this, cx)
+        })
+        .collect();
+    if own.is_empty() {
+        return None;
+    }
+    let body = div().flex().flex_col().children(own);
+    Some(rows::section(n!("Only you"), None, None, lit, body, cx))
 }
 
 fn orgs_management_section(
@@ -2134,112 +1170,50 @@ pub fn render(
     cx: &App,
 ) -> Vec<AnyElement> {
     let account = bench.this_view().and_then(|view| view.account.as_deref());
-    if account.is_none() {
+    let orgs = crate::servers::orgs(bench);
+    if account.is_none() && orgs.is_empty() {
         return vec![rows::note(
-            t!("Sign in on Account to join an org and connect projects."),
+            t!("Sign in on Account to join an org and share projects with it."),
             cx,
         )];
     }
-
     let Some(fields) = pages.team.as_ref() else {
-        return vec![rows::note(t!("Loading team connections…"), cx)];
+        return vec![rows::note(t!("Loading your team…"), cx)];
     };
-    let Some(data) = fields.data.as_ref() else {
-        return vec![rows::note(t!("Loading team connections…"), cx)];
-    };
-
+    let told = fields.data.as_ref();
     let mut sections = Vec::new();
 
-    let manages_any = data
-        .orgs
-        .iter()
-        .any(|org| matches!(org.role, OrgRole::Owner | OrgRole::Admin));
-    if !data.approvals.is_empty() || manages_any {
-        sections.push(waiting_section(
-            &data.approvals,
-            data.orgs.len() > 1,
-            &fields.busy,
-            lit("Waiting for you"),
-            this,
-            cx,
-        ));
+    if let Some(data) = told {
+        let many = data.orgs.len() > 1;
+        let manages_any = data.orgs.iter().any(|org| org.role.is_admin());
+        // Never says nothing waits above an org whose requests do.
+        let asked =
+            (orgs.iter()).any(|org| !crate::org_requests::asked_in(bench, &org.id).is_empty());
+        if !data.approvals.is_empty() || (manages_any && !asked) {
+            let lit = lit("Waiting for you");
+            let waiting = waiting_section(&data.approvals, many, &fields.busy, lit, this, cx);
+            sections.push(waiting);
+        }
+        if !data.teammates.is_empty() || !data.orgs.is_empty() {
+            sections.push(teammates_section(
+                bench,
+                &data.teammates,
+                many,
+                &fields.busy,
+                lit("Teammates"),
+                this,
+                cx,
+            ));
+        }
     }
-
-    if !data.teammates.is_empty() || !data.orgs.is_empty() {
-        sections.push(teammates_section(
-            bench,
-            &data.teammates,
-            data.orgs.len() > 1,
-            &fields.busy,
-            lit("Teammates"),
-            this,
-            cx,
-        ));
+    for org in &orgs {
+        let lit = lit("Organization projects");
+        sections.push(org_section(bench, org, told, lit, this, cx));
     }
-
-    let child_suggestions: Vec<&ShareSuggestion> = data
-        .suggestions
-        .iter()
-        .filter(|s| s.parent_shared)
-        .collect();
-    let top_suggestions: Vec<&ShareSuggestion> = data
-        .suggestions
-        .iter()
-        .filter(|s| !s.parent_shared)
-        .collect();
-    let suggested_projects: HashSet<&str> =
-        top_suggestions.iter().map(|s| s.project.as_str()).collect();
-
-    for org in &data.orgs {
-        let shared_here: Vec<&TeamProject> = data
-            .projects
-            .iter()
-            .filter(|p| p.shared.as_ref().is_some_and(|s| s.org == org.org))
-            .collect();
-        let org_top_suggestions: Vec<&ShareSuggestion> = top_suggestions
-            .iter()
-            .copied()
-            .filter(|s| s.org == org.org)
-            .collect();
-        sections.push(org_section(
-            bench,
-            OrgSectionData {
-                org,
-                shared_projects: &shared_here,
-                top_suggestions: &org_top_suggestions,
-                child_suggestions: &child_suggestions,
-                busy: &fields.busy,
-            },
-            lit("Connected projects"),
-            this,
-            cx,
-        ));
+    sections.extend(only_you_section(bench, lit("Only you"), this, cx));
+    if account.is_some() {
+        let lit = lit("Orgs");
+        sections.push(orgs_management_section(bench, orgs.len(), lit, this, cx));
     }
-
-    let only_you: Vec<&TeamProject> = data
-        .projects
-        .iter()
-        .filter(|p| p.shared.is_none() && !suggested_projects.contains(p.project.as_str()))
-        .collect();
-    let active_orgs: Vec<&TeamOrg> = data.orgs.iter().filter(|org| org.active).collect();
-    if !only_you.is_empty() {
-        sections.push(only_you_section(
-            &only_you,
-            &active_orgs,
-            &fields.busy,
-            lit("Only you"),
-            this,
-            cx,
-        ));
-    }
-
-    sections.push(orgs_management_section(
-        bench,
-        data.orgs.len(),
-        lit("Orgs"),
-        this,
-        cx,
-    ));
-
     sections
 }

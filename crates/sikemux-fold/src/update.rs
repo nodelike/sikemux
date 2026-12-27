@@ -48,6 +48,8 @@ pub enum UpdateKind {
     PromptSuggestion,
 }
 
+const _: () = assert!(std::mem::size_of::<UpdateKind>() <= 1);
+
 impl UpdateKind {
     pub fn as_str(self) -> &'static str {
         match self {

@@ -347,10 +347,7 @@ impl Workspaces {
                 offered.push(launcher(def.kind.into(), def.label.into(), agent));
             }
             for profile in &own {
-                let label = match own.len() {
-                    1 => def.label.to_owned(),
-                    _ => format!("{} · {}", def.label, profile.name),
-                };
+                let label = def.label.to_owned();
                 let id = LauncherId::on(def.kind, &profile.id).to_string();
                 offered.push(launcher(
                     id,
@@ -678,8 +675,9 @@ impl Workspaces {
         self.published.locked().saved.accounts.clone()
     }
 
-    pub fn set_accounts(&self, book: Book) -> CoreResult<()> {
+    pub fn set_accounts(&self, mut book: Book) -> CoreResult<()> {
         book.check()?;
+        book.strip_custom_names();
         self.change(|saved| {
             saved.accounts = Some(book);
             Ok(())

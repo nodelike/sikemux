@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub enum ProofKind {
     LandCheck,
-    RustCheck,
+    #[serde(alias = "rustCheck")]
+    BuildCheck,
     #[default]
     ProjectCheck,
     Ci,
@@ -23,7 +24,7 @@ impl ProofKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::LandCheck => "land_check",
-            Self::RustCheck => "rust_check",
+            Self::BuildCheck => "build_check",
             Self::ProjectCheck => "project_check",
             Self::Ci => "ci",
             Self::ProcessCheck => "process_check",
@@ -37,14 +38,47 @@ impl ProofKind {
         }
     }
 
+    pub fn default_label(self) -> &'static str {
+        match self {
+            Self::LandCheck => "land check",
+            Self::BuildCheck => "build check",
+            Self::ProjectCheck => "project check",
+            Self::Ci => "CI",
+            Self::ProcessCheck => "check",
+            Self::VisualCheck => "visual check",
+            Self::FastPath => "fast-path",
+            Self::DeterministicCheck => "deterministic check",
+            Self::RubricGrade => "rubric grade",
+            Self::PolicyCheck => "policy check",
+            Self::HumanSignoff => "sign-off",
+            Self::Unknown => "check",
+        }
+    }
+
     pub fn is_strong(self) -> bool {
         matches!(
             self,
             Self::LandCheck
-                | Self::RustCheck
+                | Self::BuildCheck
                 | Self::ProjectCheck
                 | Self::Ci
                 | Self::ProcessCheck
+                | Self::DeterministicCheck
+                | Self::RubricGrade
+                | Self::PolicyCheck
+                | Self::HumanSignoff
+        )
+    }
+
+    /// True when this proof mechanism normally executes in a fresh context isolated from the
+    /// executor's own conversation history.
+    pub fn is_fresh_context_default(self) -> bool {
+        matches!(
+            self,
+            Self::LandCheck
+                | Self::BuildCheck
+                | Self::ProjectCheck
+                | Self::Ci
                 | Self::DeterministicCheck
                 | Self::RubricGrade
                 | Self::PolicyCheck
@@ -423,5 +457,66 @@ mod tests {
             ),
             RiskTier::Low
         );
+    }
+
+    #[test]
+    fn proof_kind_org_native_and_legacy_build_alias_round_trip() {
+        for (kind, wire, as_str, fresh) in [
+            (ProofKind::BuildCheck, "\"buildCheck\"", "build_check", true),
+            (
+                ProofKind::DeterministicCheck,
+                "\"deterministicCheck\"",
+                "deterministic_check",
+                true,
+            ),
+            (
+                ProofKind::RubricGrade,
+                "\"rubricGrade\"",
+                "rubric_grade",
+                true,
+            ),
+            (
+                ProofKind::PolicyCheck,
+                "\"policyCheck\"",
+                "policy_check",
+                true,
+            ),
+            (
+                ProofKind::HumanSignoff,
+                "\"humanSignoff\"",
+                "human_signoff",
+                true,
+            ),
+            (
+                ProofKind::ProcessCheck,
+                "\"processCheck\"",
+                "process_check",
+                false,
+            ),
+            (
+                ProofKind::VisualCheck,
+                "\"visualCheck\"",
+                "visual_check",
+                false,
+            ),
+            (ProofKind::FastPath, "\"fastPath\"", "fast_path", false),
+        ] {
+            let encoded = serde_json::to_string(&kind).unwrap();
+            assert_eq!(encoded, wire);
+            let decoded: ProofKind = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, kind);
+            assert_eq!(kind.as_str(), as_str);
+            assert_eq!(kind.is_fresh_context_default(), fresh);
+            assert!(!kind.default_label().is_empty());
+        }
+
+        // Legacy persisted "rustCheck" deserializes cleanly to domain-agnostic BuildCheck.
+        let legacy: ProofKind = serde_json::from_str("\"rustCheck\"").unwrap();
+        assert_eq!(legacy, ProofKind::BuildCheck);
+        assert_eq!(legacy.default_label(), "build check");
+
+        // Unknown future proof kinds stay forward-compatible.
+        let future: ProofKind = serde_json::from_str("\"externalAudit\"").unwrap();
+        assert_eq!(future, ProofKind::Unknown);
     }
 }

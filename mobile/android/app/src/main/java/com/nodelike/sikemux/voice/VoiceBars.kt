@@ -33,6 +33,7 @@ internal fun SpeechStrip(
     listening: Boolean,
     ink: Color,
     modifier: Modifier = Modifier,
+    height: Dp = STRIP_HEIGHT,
 ) {
     val heard = remember { HeardLevels(levels) }
     val latest by rememberUpdatedState(levels.lastOrNull() ?: 0f)
@@ -43,7 +44,7 @@ internal fun SpeechStrip(
             heard.add(latest)
         }
     }
-    Canvas(modifier.height(STRIP_HEIGHT)) {
+    Canvas(modifier.height(height)) {
         val step = (BAR_WIDE + BAR_GAP).toPx()
         val newest = heard.added - 1
         var x = size.width - BAR_WIDE.toPx() / 2

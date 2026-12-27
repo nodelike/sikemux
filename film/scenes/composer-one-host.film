@@ -1,0 +1,31 @@
+# The composer and the line under it with one host, which the line then never names.
+stage 1440 900
+window 1440 900
+replies chat-headings.json
+prefer themeId aura-noir
+prefer paneBackdrop theme
+prefer starAsked true
+prefer keptRunningNoticeShown true
+project storefront shop
+account "edon Studio" 46 2
+chat Wren
+title "Plan the local model work"
+trigger "Check the nightly build" 3600
+core addTrigger "{\"prompt\":\"Read the failed checks\",\"when\":{\"kind\":\"every\",\"seconds\":7200},\"wakes\":{\"kind\":\"project\",\"project\":\"$project\"}}"
+say "Plan the local model work for the spare laptops."
+settle 6
+chat Mika
+title "Refund wording"
+settle 6
+front Wren
+settle 3
+snap composer-one-host-dark
+prefer themeId aura-day
+settle 3
+snap composer-one-host-light
+front Mika
+settle 3
+snap composer-one-host-new-light
+prefer themeId aura-noir
+settle 3
+snap composer-one-host-new-dark

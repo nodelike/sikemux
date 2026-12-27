@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::path::Path;
 use std::pin::pin;
 use std::rc::Rc;
 use std::task::Poll;
@@ -28,8 +29,9 @@ use sikemux_view::prefs::PreferenceChange;
 use sikemux_wire::protocol::{SessionId, TerminalSpawn};
 use tokio::sync::oneshot;
 
-use crate::core::{Ask, Target, TerminalAsk};
+use crate::core::{Ask, Asks, Target, TerminalAsk};
 use crate::hosts::Place;
+use crate::reads::Catalog;
 use crate::theme::{self, Tokens, SPACE_2};
 use crate::ui;
 use crate::ui::dialog;
@@ -448,7 +450,7 @@ fn redraw(bench: &mut Workbench, cx: &mut Context<Workbench>) {
 
 /// What the agent `kind` finds itself to be, on the account it runs on now.
 async fn availability(
-    asks: &tokio::sync::mpsc::UnboundedSender<Ask>,
+    asks: &Asks,
     kind: &str,
     config: Option<String>,
 ) -> (AgentStatus, Option<String>) {
@@ -540,12 +542,7 @@ pub fn read_host(bench: &Workbench, host: String, cx: &mut Context<Workbench>) {
     read_host_for(&bench.asks, host, generation, cx);
 }
 
-fn read_host_for(
-    asks: &tokio::sync::mpsc::UnboundedSender<Ask>,
-    host: String,
-    generation: u64,
-    cx: &mut Context<Workbench>,
-) {
+fn read_host_for(asks: &Asks, host: String, generation: u64, cx: &mut Context<Workbench>) {
     let asks = asks.clone();
     cx.spawn(async move |bench, cx| {
         let asked = Target::new(&asks, Place::Account(host.clone()))
@@ -934,8 +931,32 @@ pub fn sign_in(
     folder: Option<String>,
     cx: &mut Context<Workbench>,
 ) {
+    sign_in_as(bench, provider, cx, move |catalog, found| {
+        signing_in(catalog, found, folder.as_deref())
+    });
+}
+
+/// Runs a sign-in the agent offers itself in the sheet, as `sign_in` runs the catalog's.
+pub fn sign_in_offered(
+    bench: &mut Workbench,
+    provider: &str,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    cx: &mut Context<Workbench>,
+) {
+    sign_in_as(bench, provider, cx, move |_, found| {
+        signing_in_offered(found, args, env)
+    });
+}
+
+fn sign_in_as(
+    bench: &mut Workbench,
+    provider: &str,
+    cx: &mut Context<Workbench>,
+    sheet: impl FnOnce(&Catalog, &Found) -> Option<Sheet> + 'static,
+) {
     if bench.agent_setup.found.is_some() {
-        return start_sign_in(bench, provider, folder.as_deref(), cx);
+        return start_sign_in(bench, provider, sheet, cx);
     }
     let starting = t!(
         "Starting {agent}'s sign-in…",
@@ -956,7 +977,7 @@ pub fn sign_in(
             Ok(listed) => {
                 bench.agent_setup.load_error = None;
                 bench.agent_setup.found = Some(found_of(bench, listed));
-                start_sign_in(bench, &provider, folder.as_deref(), cx);
+                start_sign_in(bench, &provider, sheet, cx);
             }
             Err(why) => bench.notify(crate::toast::error(why), cx),
         });
@@ -967,13 +988,13 @@ pub fn sign_in(
 fn start_sign_in(
     bench: &mut Workbench,
     provider: &str,
-    folder: Option<&str>,
+    sheet: impl FnOnce(&Catalog, &Found) -> Option<Sheet>,
     cx: &mut Context<Workbench>,
 ) {
     let mut found = bench.agent_setup.found.iter().flatten();
     let sheet = found
         .find(|found| found.kind == provider)
-        .and_then(|found| signing_in(&bench.reads.catalog, found, folder));
+        .and_then(|found| sheet(&bench.reads.catalog, found));
     match sheet {
         Some(sheet) => run(bench, sheet, cx),
         None => {
@@ -988,54 +1009,67 @@ fn start_sign_in(
 
 /// The agent's own sign-in, on the account folder it runs on now. `None` for one Sikemux signs
 /// in, since the agent's own command would sign in the account it keeps itself.
-pub fn signing_in(
-    catalog: &crate::reads::Catalog,
-    agent: &Found,
-    folder: Option<&str>,
-) -> Option<Sheet> {
+pub fn signing_in(catalog: &Catalog, agent: &Found, folder: Option<&str>) -> Option<Sheet> {
     if folder.is_some() && catalog.by_hand(&agent.kind) {
         return None;
     }
     let args = agent.login.clone()?;
-    let program = agent.program.clone().unwrap_or_else(|| agent.kind.clone());
-    let shown = std::iter::once(agent.kind.clone())
-        .chain(args.iter().cloned())
+    let program = agent.program.as_ref().unwrap_or(&agent.kind);
+    let env = (catalog.account_variable(&agent.kind))
+        .zip(folder)
+        .map(|(variable, folder)| {
+            let dir = sikemux_process::paths::account_dir(folder);
+            (variable.to_owned(), dir.to_string_lossy().into_owned())
+        });
+    Some(Sheet {
+        config_path: folder.map(str::to_owned),
+        ..sign_in_sheet(agent, program, &agent.kind, args, env)
+    })
+}
+
+/// A sign-in the agent offers itself, always run as the program Sikemux found for it.
+pub fn signing_in_offered(
+    agent: &Found,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+) -> Option<Sheet> {
+    let program = agent.program.as_ref()?;
+    let called = Path::new(program).file_name()?.to_string_lossy();
+    Some(sign_in_sheet(agent, program, &called, args, env))
+}
+
+/// The sheet that runs `program`, shown to the person as `called`, with `args`.
+fn sign_in_sheet(
+    agent: &Found,
+    program: &str,
+    called: &str,
+    args: Vec<String>,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> Sheet {
+    let shown = std::iter::once(called)
+        .chain(args.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join(" ");
-    let variable = catalog.account_variable(&agent.kind);
     let words: Vec<String> = std::iter::once(program)
-        .chain(args)
-        .map(|word| quoted(&word))
+        .chain(args.iter().map(String::as_str))
+        .map(quoted)
         .collect();
-    let mut env: HashMap<String, String> = agent
-        .login_env
-        .iter()
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
-    if let (Some(variable), Some(folder)) = (variable, folder) {
-        env.insert(
-            variable.to_owned(),
-            sikemux_process::paths::account_dir(folder)
-                .to_string_lossy()
-                .into_owned(),
-        );
-    }
     #[cfg(windows)]
     let command = format!("& {}", words.join(" "));
     #[cfg(not(windows))]
     let command = words.join(" ");
-    Some(Sheet {
+    Sheet {
         install: false,
         kind: agent.kind.clone(),
         label: agent.label.clone(),
         shown,
         command,
-        config_path: folder.map(str::to_owned),
-        env,
+        config_path: None,
+        env: agent.login_env.clone().into_iter().chain(env).collect(),
         session: None,
         seen: false,
         phase: Phase::Running,
-    })
+    }
 }
 
 /// Starts the sheet's command in a terminal of its own, in the sheet over the window.

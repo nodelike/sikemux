@@ -7,13 +7,13 @@ use sikemux_calls::call;
 use sikemux_calls::workspace::PinnedParams;
 use sikemux_view::device::{DeviceView, RecentInfo};
 use sikemux_view::inbox::{AgentShown, RemoteAgent};
-use sikemux_view::layout::PaneKind;
+use sikemux_view::layout::{PaneKind, Tab as LayoutTab};
 use sikemux_view::workspace::{AgentFace, PinnedChat, ProjectInfo};
 use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
 use crate::copies::Folded;
 use crate::hosts::Place;
-use crate::tabs::shows;
+use crate::tabs::chats;
 use crate::workbench::Workbench;
 
 #[derive(Clone, PartialEq)]
@@ -93,7 +93,7 @@ impl Workbench {
     pub fn asked_at(&self, row: &AgentRow) -> Place {
         let views = std::iter::once((Place::This, &self.feeds.this))
             .chain((self.feeds.hosts()).map(|(host, feed)| (Place::Account(host.clone()), feed)))
-            .filter_map(|(place, feed)| Some((place, feed.view.as_ref()?)));
+            .filter_map(|(place, feed)| Some((place, feed.view.as_deref()?)));
         let lists = |view: &DeviceView| {
             (view.inbox.remote_agents.iter()).any(|worker| worker.shown.agent_id == row.id)
         };
@@ -110,11 +110,32 @@ impl Workbench {
         worker(workers.iter().find(|worker| worker.shown.agent_id == id)?)
     }
 
-    /// The agent the tab in front shows.
+    /// The agent in front: of the chats in the tab in front, the one last used.
     pub fn agent(&self) -> Option<AgentRow> {
         let project = self.project()?;
-        let target = shows(self.tab()?, PaneKind::Agent)?;
-        self.agent_in(&project.id, target)
+        self.agent_in(&project.id, self.chat_in(self.tab()?)?)
+    }
+
+    /// Every agent whose chat the tab in front shows.
+    pub fn agents_on_stage(&self) -> Vec<AgentRow> {
+        if self.stage_elsewhere.is_some() {
+            return Vec::new();
+        }
+        let (Some(project), Some(tab)) = (self.project(), self.tab()) else {
+            return Vec::new();
+        };
+        chats(tab)
+            .filter_map(|id| self.agent_in(&project.id, id))
+            .collect()
+    }
+
+    /// The agent of the chat or desk `tab` has in focus, else of its first chat.
+    pub(crate) fn chat_in<'a>(&self, tab: &'a LayoutTab) -> Option<&'a String> {
+        (self.panes.focused.as_deref())
+            .and_then(|focused| crate::panes::find_view(&tab.pane, focused))
+            .filter(|view| matches!(view.kind, PaneKind::Agent | PaneKind::Desk))
+            .and_then(|view| chats(tab).find(|agent| *agent == view.target))
+            .or_else(|| chats(tab).next())
     }
 
     /// The agent `id` of the project `project` on the host in front.
@@ -139,7 +160,7 @@ impl Workbench {
 
     pub fn agent_at(&self, place: &Place, project: &str, id: &str) -> Option<AgentRow> {
         let feed = self.feeds.at(place)?;
-        let view = feed.view.as_ref()?;
+        let view = feed.view.as_deref()?;
         if let Some(mut row) = rows_of(view)
             .find(|row| row.agent_id == id && row.project.as_deref() == Some(project))
             .and_then(|row| agent_row(row, place))
@@ -166,7 +187,7 @@ impl Workbench {
         places()
             .find_map(|place| {
                 let feed = self.feeds.at(&place)?;
-                let mut row = rows_of(feed.view.as_ref()?)
+                let mut row = rows_of(feed.view.as_deref()?)
                     .find(|row| row.agent_id == id)
                     .and_then(|row| agent_row(row, &place))?;
                 row.reachable = self.feeds.reaches(&place);
@@ -212,7 +233,7 @@ impl Workbench {
         let Some(feed) = self.feeds.at(place) else {
             return Vec::new();
         };
-        let Some(view) = feed.view.as_ref() else {
+        let Some(view) = feed.view.as_deref() else {
             return Vec::new();
         };
         let reachable = self.feeds.reaches(place);
@@ -696,6 +717,7 @@ mod tests {
             shed: None,
             voice_call: None,
             thoughts_need_you: 0,
+            org_creation: Default::default(),
         }
     }
 
@@ -799,6 +821,7 @@ mod tests {
                 work: None,
                 task_id: None,
                 work_id: None,
+                org_project_request: None,
             },
             sikemux_view::calls::PersonCall {
                 id: "call-2".into(),
@@ -848,6 +871,7 @@ mod tests {
                 work: None,
                 task_id: None,
                 work_id: None,
+                org_project_request: None,
             },
         ];
 

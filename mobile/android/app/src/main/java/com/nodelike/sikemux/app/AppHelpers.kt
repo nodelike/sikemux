@@ -32,6 +32,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.nodelike.sikemux.auth.WireDevice
+import com.nodelike.sikemux.core.ActiveHostSelection
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.MinimumVersionRequirement
 import com.nodelike.sikemux.design.ActionButton
@@ -253,6 +254,16 @@ internal fun HostScopedTheme(
     val published = snapshots[core]?.view?.workspace?.palette ?: device?.palette
     val palette = remember(published) { SikemuxPalette.fromPublished(published) }
     SikemuxTheme(palette = palette, content = content)
+}
+
+/** Home wears the picked host's colours. */
+@Composable
+internal fun HomeTheme(
+    container: AppContainer,
+    content: @Composable () -> Unit,
+) {
+    val selection by container.hub.selection.collectAsState()
+    HostScopedTheme(container, (selection as? ActiveHostSelection.Single)?.core, content)
 }
 
 internal fun hostThemes(container: AppContainer): HostTheme =

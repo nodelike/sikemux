@@ -8,7 +8,7 @@ use sikemux_wire::protocol::{PermissionMode, SessionId};
 
 use crate::prefs::{PaneCoverage, PanePattern};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectInfo {
     pub id: String,
@@ -34,6 +34,11 @@ pub struct ProjectInfo {
     pub copies: Vec<ProjectCopy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<ProjectGit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<AttachedRepo>,
+    /// Non-git local folders attached to this project for file indexing, search, and agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_folders: Vec<AttachedFolder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -66,6 +71,350 @@ pub struct ProjectInfo {
     pub execution_lease: Option<ExecutionLeaseSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_badge: Option<ProjectWorkBadge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_project: Option<crate::org_catalog::OrgProjectLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_match_hint: Option<crate::org_catalog::OrgMatchHint>,
+    /// In-memory org VCS affinity for an uncataloged local project whose remote matches an org's
+    /// advertised VCS boundaries. Never persisted; never sets `org_project`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_affinity: Option<crate::org_catalog::OrgAffinity>,
+    /// Projects the person chose not to merge into this one, by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_separate: Vec<String>,
+}
+
+/// Surfaced on an `AttachedRepo` when its local checkout path is also an open standalone project
+/// in the workspace rail, so the UI can offer "Merge vs Attach repo only".
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateProjectHint {
+    pub project_id: String,
+    pub project_name: String,
+    pub path: PathBuf,
+}
+
+/// A non-git local folder attached to a project so file search, Files, and agents can reach it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachedFolder {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// What kind of local directory a [`LocalRoot`] represents inside a project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalRootKind {
+    Repo,
+    Folder,
+    Project,
+}
+
+/// A local directory root belonging to a project (an attached git repo, an attached folder,
+/// or the project's own non-managed directory).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalRoot {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: LocalRootKind,
+}
+
+/// A git repository attached to a project. A project may have 0, 1, or N attached repositories.
+/// Repos synced from an org catalog start with `path: None` until linked or cloned locally.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachedRepo {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<ProjectGit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_host: Option<ProjectCodeHost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::org_catalog::GitProvider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_local_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_project: Option<DuplicateProjectHint>,
+}
+
+impl AttachedRepo {
+    pub fn is_local(&self) -> bool {
+        self.path.is_some()
+    }
+
+    pub fn local_path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
+}
+
+impl ProjectInfo {
+    /// Whether the project has no folder of the person's: Sikemux made one, named by its id.
+    pub fn kept_by_sikemux(&self) -> bool {
+        self.path
+            .file_name()
+            .is_some_and(|name| name == self.id.as_str())
+    }
+
+    /// Iterates only attached repositories that are cloned/linked locally on disk.
+    pub fn local_repos(&self) -> impl Iterator<Item = (&AttachedRepo, &std::path::Path)> {
+        self.repos
+            .iter()
+            .filter_map(|repo| repo.path.as_deref().map(|path| (repo, path)))
+    }
+
+    pub fn has_local_repos(&self) -> bool {
+        self.repos.iter().any(|repo| repo.path.is_some())
+    }
+
+    pub fn local_repo_count(&self) -> usize {
+        self.repos.iter().filter(|repo| repo.path.is_some()).count()
+    }
+
+    /// The primary attached repository if cloned locally, falling back to the first local repo.
+    pub fn primary_local_repo(&self) -> Option<(&AttachedRepo, &std::path::Path)> {
+        self.repos
+            .iter()
+            .find(|repo| repo.primary && repo.path.is_some())
+            .or_else(|| self.repos.iter().find(|repo| repo.path.is_some()))
+            .and_then(|repo| repo.path.as_deref().map(|path| (repo, path)))
+    }
+
+    /// The primary attached repository, falling back to the first local repository, then the
+    /// first attached repository. Returns `None` for 0-repo projects.
+    pub fn primary_repo(&self) -> Option<&AttachedRepo> {
+        self.repos
+            .iter()
+            .find(|repo| repo.primary)
+            .or_else(|| self.repos.iter().find(|repo| repo.path.is_some()))
+            .or_else(|| self.repos.first())
+    }
+
+    pub fn has_repos(&self) -> bool {
+        !self.repos.is_empty()
+    }
+
+    pub fn repo_count(&self) -> usize {
+        self.repos.len()
+    }
+
+    pub fn repo_by_id(&self, id: &str) -> Option<&AttachedRepo> {
+        self.repos
+            .iter()
+            .find(|repo| repo.id == id || repo.org_repo_id.as_deref() == Some(id))
+    }
+
+    pub fn folder_by_id(&self, id: &str) -> Option<&AttachedFolder> {
+        self.attached_folders.iter().find(|folder| folder.id == id)
+    }
+
+    pub fn has_attached_folders(&self) -> bool {
+        !self.attached_folders.is_empty()
+    }
+
+    /// All local directory roots for this project in deterministic priority order:
+    /// primary local repo first, remaining local repos, non-managed project folder (if distinct),
+    /// and attached folders. Returns empty for 0-repo managed projects with no attached folders.
+    pub fn local_roots(&self) -> Vec<LocalRoot> {
+        let mut roots = Vec::new();
+        let mut push_unique = |root: LocalRoot| {
+            if root.path.as_os_str().is_empty() {
+                return;
+            }
+            if roots
+                .iter()
+                .any(|existing: &LocalRoot| existing.path == root.path)
+            {
+                return;
+            }
+            roots.push(root);
+        };
+
+        if let Some((primary, path)) = self.primary_local_repo() {
+            push_unique(LocalRoot {
+                id: primary.id.clone(),
+                name: primary.name.clone(),
+                path: path.to_path_buf(),
+                kind: LocalRootKind::Repo,
+            });
+        }
+        for (repo, path) in self.local_repos() {
+            push_unique(LocalRoot {
+                id: repo.id.clone(),
+                name: repo.name.clone(),
+                path: path.to_path_buf(),
+                kind: LocalRootKind::Repo,
+            });
+        }
+        if !self.space_home && !self.kept_by_sikemux() && !self.path.as_os_str().is_empty() {
+            push_unique(LocalRoot {
+                id: self.id.clone(),
+                name: self.name.clone(),
+                path: self.path.clone(),
+                kind: LocalRootKind::Project,
+            });
+        }
+        for folder in &self.attached_folders {
+            push_unique(LocalRoot {
+                id: folder.id.clone(),
+                name: folder.name.clone(),
+                path: folder.path.clone(),
+                kind: LocalRootKind::Folder,
+            });
+        }
+        roots
+    }
+
+    /// Convenience helper returning just the paths of [`Self::local_roots`].
+    pub fn local_root_paths(&self) -> Vec<PathBuf> {
+        self.local_roots()
+            .into_iter()
+            .map(|root| root.path)
+            .collect()
+    }
+
+    pub fn repo_names_summary(&self) -> String {
+        self.repos
+            .iter()
+            .map(|repo| repo.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Resolves a repository specifier (`id`, `org_repo_id`, exact path, `repo_slug`,
+    /// alias/name, or directory basename) against this project's attached repositories.
+    pub fn resolve_repo(&self, query: &str) -> Result<&AttachedRepo, String> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err("repository name cannot be empty".into());
+        }
+        if self.repos.is_empty() {
+            return Err(format!(
+                "project \"{}\" has no attached repositories",
+                self.name
+            ));
+        }
+        if let Some(repo) = self
+            .repos
+            .iter()
+            .find(|repo| repo.id == query || repo.org_repo_id.as_deref() == Some(query))
+        {
+            return Ok(repo);
+        }
+        let query_path = std::path::Path::new(query);
+        if let Some(repo) = self.repos.iter().find(|repo| {
+            repo.path
+                .as_deref()
+                .is_some_and(|path| path == query_path || path.to_string_lossy() == query)
+        }) {
+            return Ok(repo);
+        }
+        if let Some(repo) = self.repos.iter().find(|repo| {
+            repo.repo_slug
+                .as_deref()
+                .is_some_and(|slug| slug.eq_ignore_ascii_case(query))
+                || repo
+                    .identity
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(query))
+        }) {
+            return Ok(repo);
+        }
+        let describe = |repo: &AttachedRepo| match &repo.path {
+            Some(path) => format!("{} ({})", repo.name, path.display()),
+            None => format!(
+                "{} ({})",
+                repo.name,
+                repo.repo_slug
+                    .as_deref()
+                    .or(repo.remote_url.as_deref())
+                    .unwrap_or("uncloned")
+            ),
+        };
+        let by_name: Vec<&AttachedRepo> = self
+            .repos
+            .iter()
+            .filter(|repo| repo.name.eq_ignore_ascii_case(query))
+            .collect();
+        match by_name.as_slice() {
+            [only] => return Ok(only),
+            many if many.len() > 1 => {
+                let choices = many
+                    .iter()
+                    .map(|repo| describe(repo))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "more than one repository in project \"{}\" matches \"{query}\": {choices}. Pass its id or path.",
+                    self.name
+                ));
+            }
+            _ => {}
+        }
+        let by_basename: Vec<&AttachedRepo> = self
+            .repos
+            .iter()
+            .filter(|repo| {
+                repo.path
+                    .as_deref()
+                    .and_then(|path| path.file_name())
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(query))
+            })
+            .collect();
+        match by_basename.as_slice() {
+            [only] => Ok(only),
+            many if many.len() > 1 => {
+                let choices = many
+                    .iter()
+                    .map(|repo| describe(repo))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(format!(
+                    "more than one repository in project \"{}\" matches \"{query}\": {choices}. Pass its id or path.",
+                    self.name
+                ))
+            }
+            _ => Err(format!(
+                "repository \"{query}\" is not attached to project \"{}\". Attached repositories: {}",
+                self.name,
+                self.repo_names_summary()
+            )),
+        }
+    }
+
+    /// Resolves a repository specifier and requires it to have a local checkout path on disk.
+    pub fn resolve_local_repo(
+        &self,
+        query: &str,
+    ) -> Result<(&AttachedRepo, &std::path::Path), String> {
+        let repo = self.resolve_repo(query)?;
+        let Some(path) = repo.path.as_deref() else {
+            return Err(format!(
+                "repository \"{}\" in project \"{}\" is not cloned on this machine yet",
+                repo.name, self.name
+            ));
+        };
+        Ok((repo, path))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -126,10 +475,32 @@ impl ProjectWorkBadge {
 }
 
 pub const WORKSPACE_IDENTITY_PREFIX: &str = "ws:";
+pub const ORG_PROJECT_IDENTITY_PREFIX: &str = "orgproj:";
 pub const SPACE_HOME_PROJECT_PREFIX: &str = "space-home:";
 
 pub fn is_workspace_identity(identity: &str) -> bool {
     identity.starts_with(WORKSPACE_IDENTITY_PREFIX)
+}
+
+pub fn is_org_project_identity(identity: &str) -> bool {
+    identity.starts_with(ORG_PROJECT_IDENTITY_PREFIX)
+}
+
+pub fn org_project_identity(org_id: &str, org_project_id: &str) -> String {
+    format!("{ORG_PROJECT_IDENTITY_PREFIX}{org_id}:{org_project_id}")
+}
+
+/// Marks, in `ProjectInfo::kept_separate`, an org the person keeps a local project out of.
+pub const ORG_KEPT_AWAY_PREFIX: &str = "org:";
+
+pub fn org_kept_away(org_id: &str) -> String {
+    format!("{ORG_KEPT_AWAY_PREFIX}{org_id}")
+}
+
+pub fn parse_org_project_identity(identity: &str) -> Option<(&str, &str)> {
+    let rest = identity.strip_prefix(ORG_PROJECT_IDENTITY_PREFIX)?;
+    let (org_id, org_project_id) = rest.split_once(':')?;
+    (!org_id.is_empty() && !org_project_id.is_empty()).then_some((org_id, org_project_id))
 }
 
 pub fn new_workspace_identity(uuid: &str) -> String {
@@ -174,7 +545,7 @@ pub fn is_worktree_path(path: &std::path::Path) -> bool {
 }
 
 fn identity_leaf_name(identity: &str) -> Option<&str> {
-    if is_workspace_identity(identity) {
+    if is_workspace_identity(identity) || is_org_project_identity(identity) {
         return None;
     }
     if let Some((_, within)) = identity.split_once("//") {
@@ -340,6 +711,9 @@ pub enum PullChecks {
 #[serde(rename_all = "camelCase")]
 pub struct ProjectGit {
     pub branch: String,
+    /// Whether the branch has been pushed, so ahead and behind mean something.
+    #[serde(default)]
+    pub upstream: bool,
     pub ahead: u32,
     pub behind: u32,
     pub dirty: bool,
@@ -543,6 +917,8 @@ pub struct WorkspaceAgent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_id: Option<String>,
@@ -645,10 +1021,74 @@ mod tests {
         let info: ProjectInfo = serde_json::from_str(v18).unwrap();
         assert_eq!(info.execution_lease, None);
         assert_eq!(info.work_badge, None);
+        assert!(info.repos.is_empty());
+        assert!(!info.has_repos());
+        assert_eq!(info.primary_repo(), None);
 
         let wire = serde_json::to_string(&info).unwrap();
         assert!(!wire.contains("executionLease"));
         assert!(!wire.contains("workBadge"));
+        assert!(!wire.contains("\"repos\""));
+    }
+
+    #[test]
+    fn project_repos_wire_round_trip_and_resolution() {
+        let raw = r#"{
+            "id": "proj-multi",
+            "name": "Payments",
+            "path": "/org/payments",
+            "pinned": false,
+            "addedAt": 1700000000000,
+            "repos": [
+                {
+                    "id": "repo-api",
+                    "name": "API",
+                    "path": "/code/payments-api",
+                    "primary": true,
+                    "identity": "github.com/acme/payments-api"
+                },
+                {
+                    "id": "repo-web",
+                    "name": "Web",
+                    "path": "/code/payments-web"
+                }
+            ]
+        }"#;
+        let info: ProjectInfo = serde_json::from_str(raw).unwrap();
+        assert_eq!(info.repo_count(), 2);
+        assert!(info.has_repos());
+        assert_eq!(info.primary_repo().map(|r| r.id.as_str()), Some("repo-api"));
+
+        // Resolves by id, exact path, case-insensitive name, and folder basename.
+        assert_eq!(info.resolve_repo("repo-web").unwrap().name, "Web");
+        assert_eq!(
+            info.resolve_repo("/code/payments-api").unwrap().id,
+            "repo-api"
+        );
+        assert_eq!(info.resolve_repo("api").unwrap().id, "repo-api");
+        assert_eq!(info.resolve_repo("payments-web").unwrap().id, "repo-web");
+
+        // Unknown repo returns error listing attached repos.
+        let missing = info.resolve_repo("mobile").unwrap_err();
+        assert!(missing.contains("API"));
+        assert!(missing.contains("Web"));
+
+        // Wire JSON preserves camelCase and omits unset optional fields.
+        let encoded = serde_json::to_string(&info).unwrap();
+        assert!(encoded.contains("\"repos\""));
+        assert!(encoded.contains("\"primary\":true"));
+        assert!(!encoded.contains("\"codeHost\""));
+        let decoded: ProjectInfo = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.repos, info.repos);
+
+        // Ambiguous name/basename returns clear error.
+        let mut dup = info.clone();
+        dup.repos[1].name = "API".into();
+        let err = dup.resolve_repo("API").unwrap_err();
+        assert!(
+            err.contains("more than one repository"),
+            "unexpected ambiguity error: {err}"
+        );
     }
 
     #[test]

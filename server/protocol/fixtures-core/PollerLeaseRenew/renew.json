@@ -1,0 +1,6 @@
+{
+  "scopeId": "personal:user_2abc",
+  "pollerKey": "mail:acct_gmail_01",
+  "fencingEpoch": 1,
+  "ttlMs": 30000
+}

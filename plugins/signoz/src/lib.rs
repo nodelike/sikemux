@@ -20,7 +20,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sikemux_plugin_api::{
-    answer, params, reply, Plugin, PluginContext, PluginError, PluginFuture, SignInStatus,
+    boxed_answer, params, reply, Plugin, PluginContext, PluginError, PluginFuture, SignInStatus,
     SignedInAs,
 };
 
@@ -108,33 +108,40 @@ impl Plugin for Signoz {
         Box::pin(async move {
             let data_dir = ctx.data_dir();
             let (method, input) = agent::route(method, input)?;
-            match method {
-                "status" => reply(status(data_dir).await),
+            let work: PluginFuture<'_, Value> = match method {
+                "status" => Box::pin(async move { reply(status(data_dir).await) }),
                 "signIn" => {
-                    auth::sign_in(data_dir, params(input)?).await?;
-                    reply(status(data_dir).await)
+                    let p = params(input)?;
+                    Box::pin(async move {
+                        auth::sign_in(data_dir, p).await?;
+                        reply(status(data_dir).await)
+                    })
                 }
                 "useApiKey" => {
-                    auth::use_api_key(data_dir, params(input)?).await?;
-                    reply(status(data_dir).await)
+                    let p = params(input)?;
+                    Box::pin(async move {
+                        auth::use_api_key(data_dir, p).await?;
+                        reply(status(data_dir).await)
+                    })
                 }
-                "signOut" => answer(auth::sign_out(data_dir)).await,
-                "searchLogs" => answer(logs::search(data_dir, params(input)?)).await,
-                "countLogs" => answer(logs::count(data_dir, params(input)?)).await,
-                "dashboards" => answer(dashboards::list(data_dir)).await,
-                "dashboard" => answer(dashboards::get(data_dir, params(input)?)).await,
-                "dashboardPanel" => answer(dashboards::saved_panel(data_dir, params(input)?)).await,
-                "services" => answer(services::health(data_dir, params(input)?)).await,
-                "serviceOverview" => answer(services::overview(data_dir, params(input)?)).await,
-                "operations" => answer(services::operations(data_dir, params(input)?)).await,
-                "errorGroups" => answer(services::errors(data_dir, params(input)?)).await,
-                "trace" => answer(traces::trace(data_dir, params(input)?)).await,
-                "searchTraces" => answer(traces::search(data_dir, params(input)?)).await,
-                "countTraces" => answer(traces::count(data_dir, params(input)?)).await,
-                "fieldKeys" => answer(fields::keys(data_dir, params(input)?)).await,
-                "fieldValues" => answer(fields::values(data_dir, params(input)?)).await,
-                _ => Err(PluginError::unknown_method(method)),
-            }
+                "signOut" => boxed_answer(auth::sign_out(data_dir)),
+                "searchLogs" => boxed_answer(logs::search(data_dir, params(input)?)),
+                "countLogs" => boxed_answer(logs::count(data_dir, params(input)?)),
+                "dashboards" => boxed_answer(dashboards::list(data_dir)),
+                "dashboard" => boxed_answer(dashboards::get(data_dir, params(input)?)),
+                "dashboardPanel" => boxed_answer(dashboards::saved_panel(data_dir, params(input)?)),
+                "services" => boxed_answer(services::health(data_dir, params(input)?)),
+                "serviceOverview" => boxed_answer(services::overview(data_dir, params(input)?)),
+                "operations" => boxed_answer(services::operations(data_dir, params(input)?)),
+                "errorGroups" => boxed_answer(services::errors(data_dir, params(input)?)),
+                "trace" => boxed_answer(traces::trace(data_dir, params(input)?)),
+                "searchTraces" => boxed_answer(traces::search(data_dir, params(input)?)),
+                "countTraces" => boxed_answer(traces::count(data_dir, params(input)?)),
+                "fieldKeys" => boxed_answer(fields::keys(data_dir, params(input)?)),
+                "fieldValues" => boxed_answer(fields::values(data_dir, params(input)?)),
+                _ => return Err(PluginError::unknown_method(method)),
+            };
+            work.await
         })
     }
 

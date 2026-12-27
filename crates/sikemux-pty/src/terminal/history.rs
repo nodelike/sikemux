@@ -212,6 +212,8 @@ struct Place {
     len: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<Place>() <= 16);
+
 pub(super) struct History {
     chunks: VecDeque<Vec<u8>>,
     /// The number of the chunk at the front of `chunks`.

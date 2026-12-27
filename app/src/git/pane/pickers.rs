@@ -14,7 +14,6 @@ use crate::icons::Icon;
 use crate::theme::{self, Tokens, SPACE_2, TEXT_2XS, TEXT_3XS, TEXT_XS, TEXT_XS_H};
 use crate::ui::list_picker::{self, Choose, Close, Dismiss, Next, PageDown, PageUp, Previous};
 use crate::ui::{self, Clicks};
-use crate::workbench::Workbench;
 
 const CONTEXT: &str = "GitBarPicker";
 const PAGE_STEP: isize = 10;
@@ -46,22 +45,21 @@ pub(super) fn file_jump_popover(
         })
 }
 
-pub(super) fn checkout_popover(
+pub(in crate::git) fn checkout_popover(
+    key: impl Into<SharedString>,
     trigger: impl Selectable + IntoElement + 'static,
     pane: WeakEntity<GitPane>,
-    bench: WeakEntity<Workbench>,
-    multi_repos: bool,
 ) -> Popover {
-    let key = SharedString::from("git-branch-menu");
+    let key = key.into();
     Popover::new(key.clone())
         .anchor(Anchor::TopLeft)
         .offset(px(6.))
         .trigger(trigger)
         .content(move |_, window, cx| {
             let close = list_picker::dismiss(cx.entity());
-            let (pane, bench) = (pane.clone(), bench.clone());
+            let pane = pane.clone();
             list_picker::view(key.clone(), window, cx, |window, cx| {
-                CheckoutPicker::new(pane, bench, multi_repos, close, window, cx)
+                CheckoutPicker::new(pane, close, window, cx)
             })
         })
 }
@@ -302,8 +300,6 @@ impl Render for FileJumpPicker {
 
 struct CheckoutPicker {
     pane: WeakEntity<GitPane>,
-    bench: WeakEntity<Workbench>,
-    multi_repos: bool,
     chosen: usize,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -320,8 +316,6 @@ impl Focusable for CheckoutPicker {
 impl CheckoutPicker {
     fn new(
         pane: WeakEntity<GitPane>,
-        bench: WeakEntity<Workbench>,
-        multi_repos: bool,
         close: Dismiss,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -346,8 +340,6 @@ impl CheckoutPicker {
         };
         Self {
             pane,
-            bench,
-            multi_repos,
             chosen,
             scroll,
             focus,
@@ -362,19 +354,12 @@ impl CheckoutPicker {
             .map_or(0, |pane| pane.read(cx).worktrees.len())
     }
 
-    fn total_count(&self, cx: &App) -> usize {
-        self.worktree_count(cx) + usize::from(self.multi_repos)
-    }
-
     fn step(&mut self, by: isize, cx: &mut Context<Self>) {
-        let total = self.total_count(cx);
-        if total > 0 {
-            self.chosen = list_picker::stepped(self.chosen.min(total - 1), by, total);
-            let worktrees = self.worktree_count(cx);
-            if self.chosen < worktrees {
-                self.scroll
-                    .scroll_to_item(self.chosen, ScrollStrategy::Nearest);
-            }
+        let count = self.worktree_count(cx);
+        if count > 0 {
+            self.chosen = list_picker::stepped(self.chosen.min(count - 1), by, count);
+            self.scroll
+                .scroll_to_item(self.chosen, ScrollStrategy::Nearest);
         }
         cx.notify();
     }
@@ -385,30 +370,20 @@ impl CheckoutPicker {
             .pane
             .update(cx, |pane, cx| pane.switch_checkout(path, cx));
     }
-
-    fn pick_all_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        (self.close)(window, cx);
-        let _ = self.bench.update(cx, |bench, cx| bench.list_git_repos(cx));
-    }
 }
 
 impl Render for CheckoutPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
         let width = (f32::from(viewport.width) - 32.).clamp(240., 340.);
-        let footer_h = if self.multi_repos { 40. } else { 0. };
-        let max_list_h = (f32::from(viewport.height) - 160. - footer_h).clamp(112., 360.);
+        let max_list_h = (f32::from(viewport.height) - 160.).clamp(112., 360.);
         let worktrees = self.worktree_count(cx);
-        let total = worktrees + usize::from(self.multi_repos);
-        if total > 0 && self.chosen >= total {
-            self.chosen = total - 1;
+        if worktrees > 0 && self.chosen >= worktrees {
+            self.chosen = worktrees - 1;
         }
         let content_h = (worktrees as f32) * list_picker::ROW_HEIGHT;
         let list_h = content_h.min(max_list_h);
         let overflows = content_h > max_list_h;
-
-        let t = Tokens::get(cx).clone();
-        let this = cx.entity();
 
         let list = (worktrees > 0).then(|| {
             let rows = uniform_list(
@@ -485,42 +460,6 @@ impl Render for CheckoutPicker {
                 })
         });
 
-        let footer = self.multi_repos.then(|| {
-            let picking = this.clone();
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(crate::theme::SPACE_1)
-                .when(worktrees > 0, |col| {
-                    col.child(div().w_full().h(crate::theme::border()).bg(t.border))
-                })
-                .child(
-                    list_picker::row(
-                        "git-branch-all-repos",
-                        worktrees,
-                        self.chosen == worktrees,
-                        &this,
-                        |list, at| list.chosen = at,
-                        cx,
-                    )
-                    .clicks(move |_, window, cx| {
-                        picking.update(cx, |picker, cx| picker.pick_all_repos(window, cx));
-                    })
-                    .child(
-                        ui::icon(Icon::Folder, 13.)
-                            .flex_none()
-                            .text_color(t.text_tertiary),
-                    )
-                    .child(list_picker::label(
-                        t!("All repositories…"),
-                        false,
-                        cx,
-                    )),
-                )
-        });
-
         list_picker::popup(width, cx)
             .key_context(CONTEXT)
             .track_focus(&self.focus)
@@ -529,23 +468,17 @@ impl Render for CheckoutPicker {
             .on_action(cx.listener(|picker, _: &PageUp, _, cx| picker.step(-PAGE_STEP, cx)))
             .on_action(cx.listener(|picker, _: &PageDown, _, cx| picker.step(PAGE_STEP, cx)))
             .on_action(cx.listener(|picker, _: &Choose, window, cx| {
-                let worktrees = picker.worktree_count(cx);
-                if picker.chosen < worktrees {
-                    let path = picker.pane.upgrade().and_then(|pane| {
-                        pane.read(cx)
-                            .worktrees
-                            .get(picker.chosen)
-                            .map(|wt| wt.path.clone())
-                    });
-                    if let Some(path) = path {
-                        picker.pick_worktree(path, window, cx);
-                    }
-                } else if picker.multi_repos && picker.chosen == worktrees {
-                    picker.pick_all_repos(window, cx);
+                let path = picker.pane.upgrade().and_then(|pane| {
+                    pane.read(cx)
+                        .worktrees
+                        .get(picker.chosen)
+                        .map(|wt| wt.path.clone())
+                });
+                if let Some(path) = path {
+                    picker.pick_worktree(path, window, cx);
                 }
             }))
             .on_action(cx.listener(|picker, _: &Close, window, cx| (picker.close)(window, cx)))
             .children(list)
-            .children(footer)
     }
 }

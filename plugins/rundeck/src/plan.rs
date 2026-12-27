@@ -226,7 +226,7 @@ fn inspect_repo(mut plan: PlanResult, repo_path: &str) -> RundeckResult<PlanResu
     if let Some(branch_name) = &plan.current_branch {
         if let Ok(branch) = repo.find_branch(branch_name, BranchType::Local) {
             if let Ok(upstream) = branch.upstream() {
-                if let Some(uname) = upstream.name().ok().flatten() {
+                if let Ok(uname) = upstream.name() {
                     plan.upstream = Some(uname.to_string());
                     if let (Some(local_oid), Some(up_oid)) = (
                         branch.into_reference().target(),

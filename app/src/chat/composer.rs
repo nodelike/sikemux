@@ -5,7 +5,7 @@ use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
 use gpui_kit::base::input::InlineTokenContext;
-use gpui_kit::base::{Button as BaseButton, Popover};
+use gpui_kit::base::{Button as BaseButton, Popover, Selectable};
 use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::menu::DropdownMenu;
@@ -25,7 +25,7 @@ use crate::icons::Icon;
 use crate::motion::{Curve, Ease};
 use crate::theme::{
     self, radius_3, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4,
-    TEXT_2XS, TEXT_2XS_H, TEXT_3XS_H, TEXT_SM, TEXT_XS, TEXT_XS_H,
+    TEXT_2XS, TEXT_2XS_H, TEXT_3XS_H, TEXT_SM, TEXT_XS,
 };
 use crate::ui::{self, DockMenu, IconButton};
 use crate::workbench::Workbench;
@@ -77,13 +77,17 @@ pub struct AsideRoom {
 pub struct Strip {
     /// The account host the chat runs on, or none for this one.
     pub host: Option<SharedString>,
+    /// Another host is linked, so the line says which one the chat runs on.
+    pub names_host: bool,
     pub host_kind: sikemux_view::device::HostKind,
     /// The picker the host opens, until the first message says where the work is.
     pub hosts: Option<ChipMenu>,
-    pub project: SharedString,
+    /// The project's name, until the first message says where the work is.
+    pub project: Option<SharedString>,
     /// The project's folder, which its name's tooltip gives.
     pub path: SharedString,
-    pub branch: Option<SharedString>,
+    /// The branch the chat works on, and what its tooltip says of it.
+    pub branch: Option<(SharedString, SharedString)>,
     /// The switcher the project's name opens, until the first message says where the work is.
     pub moves: Option<ChipMenu>,
     pub worktree: Option<AnyElement>,
@@ -103,6 +107,21 @@ pub struct Strip {
     pub fresh: bool,
     /// The project is on its way to another host, where the chat goes next: the host says so.
     pub sync: Option<HostSync>,
+}
+
+impl Strip {
+    /// Nothing in it is worth a line under the box.
+    fn is_empty(&self) -> bool {
+        !self.names_host
+            && self.project.is_none()
+            && self.branch.is_none()
+            && self.worktree.is_none()
+            && self.pull.is_none()
+            && self.asked_by.is_none()
+            && self.listening.is_none()
+            && self.account.is_none()
+            && self.sync.is_none()
+    }
 }
 
 /// A new chat's project going to another host, as its host chip says it until the chat is there.
@@ -144,7 +163,10 @@ pub struct Composer {
     attachments: Option<(Option<AnyElement>, Act, Paste, Chip)>,
     /// What the word at the caret is offered, docked over the top edge.
     menu: Option<DockMenu>,
-    /// The Stash's button: how many items are new, whether its tray is open, and what opens it.
+    /// The + picks folders as well as files.
+    folders: bool,
+    /// The Stash in the + menu: how many items are new, whether its tray is open, and what
+    /// opens it.
     stash: Option<(usize, bool, Act)>,
     /// The Stash's tray, docked over the top edge.
     tray: Option<AnyElement>,
@@ -177,6 +199,7 @@ pub struct Composer {
     /// Stands one line tall until more is written and lets nothing behind it show through, as
     /// under a page or in a modal.
     slim: bool,
+    lines: usize,
     /// Fills its container instead of capping at the chat column width.
     full_width: bool,
     /// Send takes a click of the mouse alone, never a key, as a step to production must.
@@ -209,6 +232,7 @@ impl Composer {
             compactions: None,
             expired: None,
             attachments: None,
+            folders: false,
             menu: None,
             stash: None,
             tray: None,
@@ -226,11 +250,18 @@ impl Composer {
             text_scale: 1.,
             suggestion: None,
             slim: false,
+            lines: 2,
             full_width: false,
             send_by_mouse: false,
             on_send,
             on_stop,
         }
+    }
+
+    /// How many lines tall its draft is while it holds fewer.
+    pub fn lines(mut self, lines: usize) -> Self {
+        self.lines = lines;
+        self
     }
 
     pub fn slim(mut self) -> Self {
@@ -340,6 +371,11 @@ impl Composer {
         self
     }
 
+    pub fn folders(mut self, folders: bool) -> Self {
+        self.folders = folders;
+        self
+    }
+
     pub fn snapshot(mut self, take: Act) -> Self {
         self.snapshot = Some(take);
         self
@@ -445,6 +481,10 @@ impl RenderOnce for Composer {
             cx,
         );
         let focused = self.draft.focus_handle(cx).contains_focused(window, cx);
+        // What a composer without a line under its box is laid over leaves no room for hints.
+        let hints = self.strip.is_some();
+        // The tallest of the bar's buttons: the mode chip where there is one, or else Send.
+        let bar = px(if self.modes.is_some() { 31. } else { 30. });
         let dictation = self.inline_dictation.map(|dictation| {
             let draft = self.draft.read(cx);
             let (value, caret) = (draft.value(), draft.selected_range().start);
@@ -452,32 +492,25 @@ impl RenderOnce for Composer {
             let key =
                 ElementId::NamedInteger("composer-heard".into(), self.draft.entity_id().as_u64());
             (
-                dictation.promise(cx),
-                dictation.words(
-                    (before, after),
-                    text_size,
-                    if self.slim { 1. } else { 2. },
-                    cx,
-                ),
-                dictation.controls(key, cx),
+                hints.then(|| dictation.promise(cx)).flatten(),
+                dictation.words((before, after), text_size, self.lines as f32, cx),
+                dictation.controls(key, bar, cx),
             )
         });
         let dictating = dictation.is_some();
         let edge = crate::motion::fade(
             &ElementId::NamedInteger("composer-edge".into(), self.draft.entity_id().as_u64()),
             "border",
-            match (focused, dictating) {
-                (true, _) => t.border_selected,
-                (false, true) => t.border_strong,
-                (false, false) => t.border,
+            if focused || dictating {
+                t.border_strong
+            } else {
+                t.border
             },
             FOCUS_EDGE,
             window,
             cx,
         );
         let settable = self.ready && !self.running;
-        let yolo_on =
-            (self.modes.as_ref()).is_some_and(|modes| modes.current == PermissionMode::Bypass);
         let width = window
             .use_keyed_state(
                 ElementId::NamedInteger("composer-width".into(), self.draft.entity_id().as_u64()),
@@ -488,7 +521,6 @@ impl RenderOnce for Composer {
             .clone();
         let aside_room = self.aside.as_ref().map(|(room, _)| *room);
         let missing = [
-            self.stash.is_some(),
             self.modes.is_some(),
             self.usage.is_some(),
             self.dictation.is_some(),
@@ -498,12 +530,7 @@ impl RenderOnce for Composer {
         .count() as f32;
         let crowd = (f32::from(u8::from(self.snapshot.is_some())) - missing) * CONTROL;
         let (room, labelled) = shape(width.get(), aside_room, crowd);
-        let attach = on_add.map(|on_add| {
-            IconButton::new("composer-attach", Icon::Plus, t!("Add files"))
-                .glyph(17.)
-                .width(31.)
-                .on_click(move |_, window, cx| on_add(window, cx))
-        });
+        let attach = on_add.map(|on_add| add_button(on_add, self.folders, self.stash));
         let mut bar = div()
             .min_h(px(34.))
             .pt(SPACE_2)
@@ -512,11 +539,7 @@ impl RenderOnce for Composer {
             .flex()
             .items_center()
             .gap(px(5.))
-            .children(attach)
-            .children(
-                self.stash
-                    .map(|(fresh, open, toggle)| stash_button(fresh, open, toggle, room, cx)),
-            );
+            .children(attach);
         if let Some(modes) = self.modes {
             let settable = settable && !modes.held;
             bar = bar.child(mode_chip(modes, settable, &self.agent_label, room, cx));
@@ -637,15 +660,14 @@ impl RenderOnce for Composer {
                 .into_any_element(),
             });
         let full_width = self.full_width;
-        let has_strip = self.strip.is_some();
         let offline = self.strip.as_mut().and_then(|strip| strip.offline.take());
+        let strip = self.strip.filter(|strip| dictating || !strip.is_empty());
+        let has_strip = strip.is_some();
         // While words are spoken in, the line under the box says dictation works elsewhere too.
-        let context = match dictating {
-            true => Some(crate::voice::dictation::anywhere(full_width, cx).into_any_element()),
-            false => {
-                (self.strip).map(|strip| context_line(strip, full_width, cx).into_any_element())
-            }
-        };
+        let context = strip.map(|strip| match dictating {
+            true => crate::voice::dictation::anywhere(full_width, cx).into_any_element(),
+            false => context_line(strip, full_width, cx).into_any_element(),
+        });
         div()
             .w_full()
             .px(SPACE_4)
@@ -689,14 +711,7 @@ impl RenderOnce for Composer {
                         .flex()
                         .flex_col()
                         .border(crate::theme::border())
-                        .border_color(if yolo_on {
-                            Hsla {
-                                a: YOLO_EDGE,
-                                ..t.accent
-                            }
-                        } else {
-                            edge
-                        })
+                        .border_color(edge)
                         .rounded(theme::radius_3())
                         .bg(fill)
                         .when(!self.slim, |box_| box_.backdrop_blur(px(COMPOSER_BLUR)))
@@ -784,9 +799,6 @@ fn tab_hint(suggestion: SharedString, text_size: gpui_kit::Pixels, cx: &App) -> 
 const COMPOSER_SOLID: f32 = 0.9;
 const COMPOSER_BLUR: f32 = 16.;
 
-/// How strongly the accent edges the box while YOLO is on.
-const YOLO_EDGE: f32 = 0.5;
-
 /// A one-line notice just above the box: a send refused, something waited on, or something
 /// just done with how to take it back.
 pub fn notice_line(notice: Notice, cx: &App) -> gpui_kit::Div {
@@ -842,13 +854,9 @@ fn offline_line(words: SharedString, cx: &App) -> gpui_kit::Div {
 }
 
 /// Where the chat runs, quietly under the box: its host, project and branch on the left,
-/// active triggers and its account at the right.
+/// active triggers and its account at the right, on a row of their own when both don't fit.
 fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
     let mut t = Tokens::get(cx).clone();
-    if strip.fresh {
-        t.text_secondary = t.text_primary;
-        t.text_tertiary = t.text_primary;
-    }
     let sync = strip.sync.map(|sync| host_sync(sync, &t, cx));
     if sync.is_some() {
         // Where the chat is leaves the eye to where it is going.
@@ -857,188 +865,151 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
         t.text_tertiary = t.text_tertiary.opacity(DIMMED);
         t.live = t.live.opacity(DIMMED);
     }
-    let name = |chevron: bool| {
+    let ink = if strip.fresh {
+        t.text_secondary
+    } else {
+        t.text_tertiary
+    };
+    let place = |icon: Icon, mark: Hsla, name: SharedString, opens: bool| {
         div()
             .h(px(24.))
             .min_w_0()
-            .px(SPACE_1H)
             .max_w(px(240.))
             .flex()
             .items_center()
             .gap(SPACE_1H)
-            .rounded_full()
-            .text_size(crate::theme::ui_text(TEXT_XS))
-            .text_color(t.text_tertiary)
-            .child(ui::icon(Icon::Folder, 12.).text_color(t.live))
+            .text_size(theme::ui_text(TEXT_XS))
+            .child(ui::icon(icon, 12.).flex_none().text_color(mark))
             .child(
                 div()
                     .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(strip.project.clone()),
+                    .truncate()
+                    .line_height(gpui_kit::relative(1.5))
+                    .child(name),
             )
-            .when(chevron, |name| {
-                name.child(
-                    ui::icon(Icon::Chevron, 10.)
-                        .with_transformation(Transformation::rotate(radians(FRAC_PI_2)))
-                        .text_color(t.text_tertiary),
-                )
+            .when(opens, |place| {
+                place.child(ui::icon(Icon::ChevronDown, 10.).text_color(t.text_tertiary))
             })
     };
-    let project = match strip.moves {
+    let opener = |id: &'static str, label: &'static str| {
+        BaseButton::new(id)
+            .accessibility_label(label)
+            .min_w_0()
+            .text_color(ink)
+            .hover(move |style| style.text_color(t.text_primary))
+    };
+    let host = strip.names_host.then(|| {
+        let mark = match strip.host {
+            Some(_) => t.host,
+            None => t.text_tertiary,
+        };
+        let name = strip.host.unwrap_or_else(|| t!("This host").into());
+        let icon = crate::hosts::host_icon(strip.host_kind);
+        match strip.hosts {
+            Some(menu) => {
+                menu(opener("composer-host", t!("Host")).child(place(icon, mark, name, true)))
+                    .into_any_element()
+            }
+            None => place(icon, mark, name, false)
+                .text_color(ink)
+                .into_any_element(),
+        }
+    });
+    let project = strip.project.map(|name| match strip.moves {
         Some(menu) => menu(
-            BaseButton::new("composer-project")
-                .accessibility_label(t!("Project"))
-                .min_w_0()
-                .rounded_full()
-                .hover(move |style| style.bg(t.surface_hover))
-                .tooltip(ui::tooltip(strip.path.clone()))
-                .child(name(true)),
+            opener("composer-project", t!("Project"))
+                .tooltip(ui::tooltip(strip.path))
+                .child(place(Icon::Folder, t.live, name, true)),
         )
         .into_any_element(),
-        None => div()
+        None => place(Icon::Folder, t.live, name, false)
             .id("composer-project")
-            .min_w_0()
-            .tooltip(ui::tooltip(strip.path.clone()))
-            .child(name(false))
+            .text_color(ink)
+            .tooltip(ui::tooltip(strip.path))
             .into_any_element(),
-    };
-    let host_name = |chevron: bool| {
+    });
+    let branch = strip.branch.map(|(name, about)| {
         div()
+            .id("composer-branch")
             .h(px(24.))
             .min_w_0()
-            .max_w(px(180.))
-            .px(SPACE_1H)
+            .max_w(px(200.))
+            .flex_shrink(100.)
             .flex()
             .items_center()
-            .gap(SPACE_1H)
-            .rounded_full()
+            .gap(px(5.))
+            .text_color(t.text_tertiary)
+            .hover(move |style| style.text_color(t.text_primary))
+            .tooltip(ui::tooltip(about))
             .child(
-                ui::icon(crate::hosts::host_icon(strip.host_kind), 12.)
+                ui::icon(Icon::Git, 11.)
                     .flex_none()
-                    .text_color(match strip.host {
-                        Some(_) => t.host,
-                        None => t.text_tertiary,
-                    }),
+                    .text_color(t.text_tertiary),
             )
             .child(
-                ui::text(
-                    strip.host.clone().unwrap_or_else(|| t!("This host").into()),
-                    TEXT_XS,
-                    FontWeight::NORMAL,
-                )
-                .min_w_0()
-                .truncate()
-                .text_color(match chevron {
-                    true => t.text_secondary,
-                    false => t.text_tertiary,
-                }),
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(theme::mono_font())
+                    .text_size(theme::ui_text(TEXT_3XS_H))
+                    .line_height(gpui_kit::relative(1.5))
+                    .child(name),
             )
-            .when(chevron, |name| {
-                name.child(
-                    ui::icon(Icon::Chevron, 10.)
-                        .with_transformation(Transformation::rotate(radians(FRAC_PI_2)))
-                        .text_color(t.text_tertiary),
-                )
-            })
-    };
-    let host = match (sync, strip.hosts) {
-        (Some(sync), _) => sync,
-        (None, Some(menu)) => menu(
-            BaseButton::new("composer-host")
-                .accessibility_label(t!("Host"))
-                .min_w_0()
-                .rounded_full()
-                .hover(move |style| style.bg(t.surface_hover))
-                .child(host_name(true)),
-        )
-        .into_any_element(),
-        (None, None) => host_name(false).into_any_element(),
-    };
-    let has_asked_by = strip.asked_by.is_some();
-    let has_listening = strip.listening.is_some();
-    let has_account = strip.account.is_some();
-    let line = div()
+            .into_any_element()
+    });
+    let mut places = div()
+        .min_w_0()
+        .max_w_full()
+        .flex()
+        .items_center()
+        .gap(SPACE_1H);
+    let named = [sync.or(host), project, branch].into_iter().flatten();
+    for (at, part) in named.enumerate() {
+        places = places
+            .when(at > 0, |places| places.child(slash(&t)))
+            .child(part);
+    }
+    let picked = strip.account.is_some().then_some(strip.picked).flatten();
+    div()
         .w_full()
         .when(!full_width, |line| line.max_w(super::column::composer(cx)))
         .min_w_0()
         .pt(SPACE_1H)
-        .px(SPACE_2)
+        // Under the + and the send button, whose edges stand in from the box's.
+        .pl(px(19.))
+        .pr(SPACE_3)
         .flex()
+        .flex_wrap()
         .items_center()
-        .gap(SPACE_1)
-        .child(host)
-        .child(slash(&t))
-        .child(project)
-        .children(strip.branch.is_some().then(|| slash(&t)))
-        .children(strip.branch.map(|branch| {
-            div()
-                .min_w_0()
-                .max_w(px(200.))
-                .flex_shrink(100.)
-                .px(SPACE_1H)
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .child(ui::icon(Icon::Git, 11.).text_color(t.text_tertiary))
-                .child(
-                    ui::mono(branch, TEXT_3XS_H, cx)
-                        .min_w_0()
-                        .text_color(t.text_tertiary)
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap(),
-                )
-        }))
+        .gap_x(SPACE_4)
+        .child(places)
         .children(strip.worktree)
         .children(strip.pull)
         .child(
             div()
-                .flex_1()
-                .when(has_asked_by || has_listening || has_account, |spacer| {
-                    spacer.min_w(SPACE_1H)
-                }),
+                .ml_auto()
+                .min_w_0()
+                .max_w_full()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .items_center()
+                .gap_x(SPACE_4)
+                .children(strip.asked_by)
+                .children(strip.listening)
+                .children(picked.map(|why| {
+                    div()
+                        .id("composer-smart-pick")
+                        .flex_none()
+                        .child(ui::caps(t!("Smart pick"), cx))
+                        .tooltip(ui::tooltip(why))
+                }))
+                .children(strip.account),
         )
-        .children(strip.asked_by)
-        .when(has_asked_by && (has_listening || has_account), |line| {
-            line.child(
-                div()
-                    .flex_none()
-                    .w(px(1.))
-                    .h(px(11.))
-                    .mx(SPACE_0)
-                    .bg(t.border_strong.opacity(0.75)),
-            )
+        .on_children_prepainted(|bounds, _, cx| {
+            let strip = bounds.iter().map(|part| f32::from(part.size.width)).sum();
+            Drawn::keep(cx, |drawn| Drawn { strip, ..drawn });
         })
-        .children(strip.listening)
-        .when(has_listening && has_account, |line| {
-            line.child(
-                div()
-                    .flex_none()
-                    .w(px(1.))
-                    .h(px(11.))
-                    .mx(SPACE_0)
-                    .bg(t.border_strong.opacity(0.75)),
-            )
-        })
-        .children(has_account.then_some(strip.picked).flatten().map(|why| {
-            div()
-                .id("composer-smart-pick")
-                .flex_none()
-                .pr(SPACE_1H)
-                .child(ui::caps(t!("Smart pick"), cx))
-                .tooltip(ui::tooltip(why))
-        }))
-        .children(
-            strip
-                .account
-                .map(|account| div().min_w_0().flex().child(account)),
-        );
-    line.on_children_prepainted(|bounds, _, cx| {
-        let strip = bounds.iter().map(|part| f32::from(part.size.width)).sum();
-        Drawn::keep(cx, |drawn| Drawn { strip, ..drawn });
-    })
 }
 
 /// The host chip while the chat's project goes to another host: that host, a bar that slides
@@ -1047,7 +1018,6 @@ fn host_sync(sync: HostSync, t: &Tokens, cx: &App) -> AnyElement {
     let chip = div()
         .h(px(24.))
         .min_w_0()
-        .px(SPACE_1H)
         .flex()
         .items_center()
         .gap(SPACE_1H);
@@ -1112,57 +1082,118 @@ impl Drawn {
     }
 }
 
-/// The Stash's button beside +: its mark and name, and how many items are new in an accent pill.
-fn stash_button(fresh: usize, open: bool, toggle: Act, room: Room, cx: &App) -> impl IntoElement {
-    let t = Tokens::get(cx).clone();
-    BaseButton::new("composer-stash")
-        .accessibility_label(t!("Stash"))
-        .h(px(28.))
-        .px(SPACE_2)
+/// The + at the start of the bar: a menu of what can go with the message, or straight to the
+/// system's picker where there is no Stash. New Stash items show as a count on it.
+fn add_button(on_add: Act, folders: bool, stash: Option<(usize, bool, Act)>) -> AnyElement {
+    let Some((fresh, open, toggle)) = stash else {
+        return IconButton::new("composer-attach", Icon::Plus, t!("Add files"))
+            .glyph(17.)
+            .width(31.)
+            .on_click(move |_, window, cx| on_add(window, cx))
+            .into_any_element();
+    };
+    let button = AddButton {
+        button: IconButton::new("composer-attach", Icon::Plus, t!("Add"))
+            .glyph(17.)
+            .width(31.)
+            .pressed(open),
+        fresh: if open { 0 } else { fresh },
+    };
+    let menu = ui::menu_button(
+        "composer-add",
+        Anchor::BottomLeft,
+        button,
+        move |popup, _, cx| {
+            let (on_add, toggle) = (on_add.clone(), toggle.clone());
+            let (label, icon) = if folders {
+                (t!("Choose files or folder"), Icon::Folder)
+            } else {
+                (t!("Choose files"), Icon::File)
+            };
+            popup
+                .min_w(px(232.))
+                .item(
+                    ui::MenuRow::new(label)
+                        .icon(icon)
+                        .item(cx)
+                        .on_click(move |_, window, cx| on_add(window, cx)),
+                )
+                .item(
+                    ui::MenuRow::new(t!("Stash"))
+                        .icon(Icon::Stash)
+                        .hint("&")
+                        .when(fresh > 0, |row| {
+                            row.tail(move |cx| fresh_count(fresh, 16., cx))
+                        })
+                        .item(cx)
+                        .on_click(move |_, window, cx| toggle(window, cx)),
+                )
+        },
+    );
+    div().flex_none().child(menu).into_any_element()
+}
+
+/// The + with the count of new Stash items, which moves to the menu's Stash row while that is open.
+#[derive(IntoElement)]
+struct AddButton {
+    button: IconButton,
+    fresh: usize,
+}
+
+impl Selectable for AddButton {
+    fn selected(mut self, selected: bool) -> Self {
+        self.button = self.button.selected(selected);
+        if selected {
+            self.fresh = 0;
+        }
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.button.is_selected()
+    }
+}
+
+impl RenderOnce for AddButton {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        div()
+            .relative()
+            .child(self.button)
+            .when(self.fresh > 0, |add| {
+                add.child(
+                    div()
+                        .absolute()
+                        .top(px(-1.))
+                        .right(px(-2.))
+                        .child(fresh_count(self.fresh, 14., cx)),
+                )
+            })
+    }
+}
+
+/// How many Stash items are new, in an accent pill.
+fn fresh_count(fresh: usize, tall: f32, cx: &App) -> gpui_kit::Div {
+    let t = Tokens::get(cx);
+    div()
+        .h(px(tall))
+        .min_w(px(tall))
+        .px(px(4.))
         .flex()
         .items_center()
-        .gap(SPACE_1H)
-        .rounded(theme::radius_2())
-        .text_size(crate::theme::ui_text(TEXT_XS_H))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(if open {
-            t.text_primary
-        } else {
-            t.text_secondary
-        })
-        .when(open, |button| button.bg(t.surface_chosen))
-        .hover(move |button| button.bg(t.surface_hover).text_color(t.text_primary))
-        .tooltip(ui::tooltip(format!("{} · &", t!("Stash"))))
-        .on_click(move |_, window, cx| toggle(window, cx))
-        .child(ui::icon(Icon::Stash, 14.).text_color(if open {
-            t.text_primary
-        } else {
-            t.text_secondary
-        }))
-        .when(room == Room::Full, |button| button.child(t!("Stash")))
-        .when(fresh > 0, |button| {
-            button.child(
-                div()
-                    .h(px(16.))
-                    .min_w(px(16.))
-                    .px(px(5.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(t.accent)
-                    .text_size(crate::theme::ui_text(TEXT_3XS_H))
-                    .font_weight(FontWeight::BOLD)
-                    .font_features(theme::tabular())
-                    .text_color(t.on_accent)
-                    .child(fresh.to_string()),
-            )
-        })
+        .justify_center()
+        .rounded_full()
+        .bg(t.accent)
+        .text_size(theme::ui_text(tall * 0.66))
+        .line_height(gpui_kit::relative(1.))
+        .font_weight(FontWeight::BOLD)
+        .font_features(theme::tabular())
+        .text_color(t.on_accent)
+        .child(fresh.to_string())
 }
 
 /// How much of the bar fits at the composer's width. The model's name shortens first; past
-/// that the Stash and the effort lose their names, then YOLO, then the model's name goes.
-/// The widths are for a bar holding every control: Stash, the mode, the meter and the mic.
+/// that the effort loses its name, then YOLO, then the model's name goes.
+/// The widths are for a bar holding every control: the +, the mode, the meter and the mic.
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 enum Room {
     Bare,
@@ -1175,9 +1206,9 @@ impl Room {
     /// The room at a composer drawn `width` wide, or all of it before it is first drawn.
     fn of(width: f32) -> Self {
         match width {
-            w if w == 0. || w >= 550. => Room::Full,
-            w if w >= 465. => Room::Compact,
-            w if w >= 425. => Room::Tight,
+            w if w == 0. || w >= 475. => Room::Full,
+            w if w >= 430. => Room::Compact,
+            w if w >= 390. => Room::Tight,
             _ => Room::Bare,
         }
     }

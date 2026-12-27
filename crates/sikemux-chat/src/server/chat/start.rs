@@ -134,7 +134,7 @@ pub fn launch(
         ending.feed.close();
         ending.report_end(&owner, &result);
         let started = ending.is_ready();
-        let needs_sign_in = ending.needs_sign_in.load(Ordering::Acquire);
+        let needs_sign_in = ending.needs_sign_in.locked().clone();
         ending.emit(
             ChatEventKind::Status,
             ended_status(&result, started, needs_sign_in),

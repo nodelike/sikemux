@@ -142,10 +142,10 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
     let reads: Vec<_> = found
         .reads
         .iter()
-        .map(|name| (read_icon(name), name.clone()))
+        .map(|name| (read_icon(name), crate::mod_pane::permission_label(name)))
         .collect();
     let mut writes: Vec<_> = (found.writes.iter())
-        .map(|name| (Icon::Pencil, name.clone()))
+        .map(|name| (Icon::Pencil, crate::mod_pane::permission_label(name)))
         .collect();
     if !found.collections.is_empty() {
         writes.push((

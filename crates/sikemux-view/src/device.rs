@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::workspace::Workspace;
@@ -45,6 +46,9 @@ pub struct DeviceView {
     pub voice_call: Option<crate::voice::VoiceCallSnapshot>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub thoughts_need_you: u32,
+    /// Whether the person may add projects to each org this host has read the catalog of.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub org_creation: BTreeMap<String, bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +304,9 @@ pub struct RecentInfo {
     pub active_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// It holds the chief of a project or space, open or closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chief: bool,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -357,6 +364,27 @@ pub struct ShedMeta {
     pub drain_state: ShedDrainState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_version: Option<u64>,
+}
+
+impl ShedMeta {
+    /// Whether this is a host of `org`. Either id may come without the server it belongs to.
+    pub fn is_of(&self, org: &str) -> bool {
+        let (own, org) = (self.org_id.trim(), org.trim());
+        if own.is_empty() || org.is_empty() {
+            return false;
+        }
+        match (own.rsplit_once('/'), org.rsplit_once('/')) {
+            (Some(own), Some(org)) => own == org,
+            (Some((_, own)), None) => own == org,
+            (None, Some((_, org))) => own == org,
+            (None, None) => own == org,
+        }
+    }
+
+    /// Whether new work of `org` may start here now.
+    pub fn takes_work_of(&self, org: &str) -> bool {
+        self.drain_state == ShedDrainState::Active && self.is_of(org)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

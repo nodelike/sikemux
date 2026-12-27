@@ -72,6 +72,21 @@ pub(super) fn core_command(args: &str) -> String {
     )
 }
 
+const SMOKE_MARK: &str = "sikemux-smoke";
+const SMOKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Runs a non-fatal live post-install smoke check on `alias` over SSH and returns the parsed
+/// report when the remote core supports `host doctor --smoke --json`.
+pub(super) async fn smoke_check(alias: &str) -> Option<crate::server::host_doctor::DoctorReport> {
+    let script = core_command(&format!(
+        "printf '\\n{SMOKE_MARK}\\n'; $core host doctor --smoke --json </dev/null 2>/dev/null || true"
+    ));
+    let ran = run(alias, &script, SMOKE_TIMEOUT, |_| {}).await;
+    let (_, after) = ran.stdout.rsplit_once(SMOKE_MARK)?;
+    let json_body = after.find('{').and_then(|start| after.get(start..))?;
+    serde_json::from_str(json_body).ok()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Answer {
     Found(Found),

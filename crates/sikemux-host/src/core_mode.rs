@@ -54,7 +54,7 @@ fn rewrite_service() {
     }
     if let Some(launch) = login_item::headless_launch() {
         if let Err(error) = login_item::install(IDENTIFIER, &launch) {
-            eprintln!("sikemux core: could not rewrite its service: {error}");
+            sikemux_hostkit::errln!("sikemux core: could not rewrite its service: {error}");
         }
     }
 }

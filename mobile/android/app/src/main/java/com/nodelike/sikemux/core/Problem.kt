@@ -77,9 +77,10 @@ sealed class HostCallError(
 
 fun problemOf(error: Throwable): String =
     when (error) {
+        is HostCallError.Transport -> cleanTransportProblem(error.detail)
         is HostCallError -> error.message
         is MobileException.Refused -> error.detail
-        is MobileException.Connection -> error.detail
+        is MobileException.Connection -> cleanTransportProblem(error.detail)
         is MobileException.Invalid -> error.detail
         is MobileException.Unpaired -> "This host no longer knows this phone. Forget it, then connect again."
         is MobileException.Outdated ->
@@ -88,8 +89,30 @@ fun problemOf(error: Throwable): String =
             } else {
                 "Update this app to reach this host."
             }
-        else -> error.message?.takeIf { it.isNotBlank() } ?: error::class.simpleName ?: "Something went wrong."
+        else ->
+            error.message?.takeIf { it.isNotBlank() }?.let(::cleanTransportProblem)
+                ?: error::class.simpleName
+                ?: "Something went wrong."
     }
+
+private val RAW_TRANSPORT_MARKERS =
+    listOf(
+        "error sending request for url",
+        "dns error",
+        "failed to lookup address",
+        "connection refused",
+        "connection reset",
+        "broken pipe",
+        "tls error",
+        "unexpected eof",
+        "http2:",
+        "error trying to connect",
+    )
+
+private fun cleanTransportProblem(message: String): String {
+    val lower = message.lowercase()
+    return if (RAW_TRANSPORT_MARKERS.any { it in lower }) "Can't reach this host." else message
+}
 
 fun MobileException.refusalKind(): ErrorKind? =
     when (this) {

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sikemux_process::sync::Locked;
 
 use super::board;
@@ -20,9 +20,16 @@ const MAX_TITLE_CHARS: usize = 72;
 
 type Goal = (String, u64);
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedTitle {
+    title: String,
+    source_title: String,
+}
+
 pub(crate) struct Summaries {
     folder: Option<PathBuf>,
-    titles: Mutex<Vec<(Goal, String)>>,
+    titles: Mutex<Vec<(Goal, CachedTitle)>>,
 }
 
 impl Summaries {
@@ -38,20 +45,44 @@ impl Summaries {
         }
     }
 
-    pub(crate) fn title(&self, project: &str, card: u64) -> Option<String> {
+    pub(crate) fn title(&self, project: &str, card: u64, source_title: &str) -> Option<String> {
         (self.titles.locked().iter())
-            .find(|((known, id), _)| *id == card && known == project)
-            .map(|(_, title)| title.clone())
+            .find(|((known, id), entry)| {
+                *id == card && known == project && entry.source_title == source_title
+            })
+            .map(|(_, entry)| entry.title.clone())
     }
 
-    fn name(&self, goal: &Goal, title: String) -> bool {
+    pub(crate) fn forget(&self, project: &str, card: u64) {
         let mut titles = self.titles.locked();
-        if titles.iter().any(|(named, _)| named == goal) {
-            return false;
+        let before = titles.len();
+        titles.retain(|((known, id), _)| !(*id == card && known == project));
+        if titles.len() != before {
+            if let Some(folder) = &self.folder {
+                write_whole(&folder.join(TITLES), &*titles);
+            }
         }
-        titles.push((goal.clone(), title));
-        if titles.len() > MAX_FILES {
-            titles.remove(0);
+    }
+
+    fn name(&self, goal: &Goal, title: String, source_title: String, overwrite: bool) -> bool {
+        let mut titles = self.titles.locked();
+        if let Some((_, existing)) = titles.iter_mut().find(|(named, _)| named == goal) {
+            if existing.source_title == source_title && (!overwrite || existing.title == title) {
+                return false;
+            }
+            existing.title = title;
+            existing.source_title = source_title;
+        } else {
+            titles.push((
+                goal.clone(),
+                CachedTitle {
+                    title,
+                    source_title,
+                },
+            ));
+            if titles.len() > MAX_FILES {
+                titles.remove(0);
+            }
         }
         if let Some(folder) = &self.folder {
             write_whole(&folder.join(TITLES), &*titles);
@@ -76,22 +107,35 @@ fn write_whole(path: &Path, value: &impl Serialize) {
     }
 }
 
-fn keep(core: &Core, goal: &Goal, name: String) {
-    if core.goal_summaries().name(goal, name) {
+fn keep(core: &Core, goal: &Goal, name: String, source_title: String, overwrite: bool) {
+    if core
+        .goal_summaries()
+        .name(goal, name, source_title, overwrite)
+    {
         core.changed(What::ReadIn(Topic::Boards, Some(&goal.0), None));
     }
 }
 
-/// Deterministic short title from the agent's chat title or first clause of the prompt.
+/// Deterministic short title from the agent's chat title (for prompt-derived goals) or first clause.
 pub(crate) fn name_new(core: &Arc<Core>, project: &str, card: u64, agent: &str) {
     if let Some(title) = core.workspaces().own_title(agent) {
-        chat_titled(core, agent, &title);
-        return;
+        if chat_titled_goals(core, agent, &title)
+            .iter()
+            .any(|(known, id)| known == project && *id == card)
+        {
+            return;
+        }
     }
-    if let Some(asked) = board::asked_for_name(core, project, card) {
+    if let Some((source_title, asked)) = board::asked_for_name(core, project, card) {
         let clause = first_clause(&asked);
         if !clause.is_empty() {
-            keep(core, &(project.to_owned(), card), clause);
+            keep(
+                core,
+                &(project.to_owned(), card),
+                clause,
+                source_title,
+                false,
+            );
         }
     }
 }
@@ -103,10 +147,24 @@ pub(crate) fn name_unnamed(core: &Arc<Core>) {
 }
 
 pub(crate) fn chat_titled(core: &Core, agent: &str, title: &str) {
+    let _ = chat_titled_goals(core, agent, title);
+}
+
+fn chat_titled_goals(core: &Core, agent: &str, title: &str) -> Vec<Goal> {
     let title = one_line(title);
-    for goal in board::goals_to_name(core, agent, &title) {
-        keep(core, &goal, clipped(&title, MAX_TITLE_CHARS));
+    let mut named = Vec::new();
+    for (project, card, source_title) in board::goals_to_name(core, agent, &title) {
+        let goal = (project, card);
+        keep(
+            core,
+            &goal,
+            clipped(&title, MAX_TITLE_CHARS),
+            source_title,
+            true,
+        );
+        named.push(goal);
     }
+    named
 }
 
 fn first_clause(text: &str) -> String {

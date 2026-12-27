@@ -4,9 +4,8 @@ import { useState } from "react";
 
 import { Avatar } from "./Avatar.tsx";
 import { Gate, GateActions, GateFacts, GateWho, Loading } from "./Frame.tsx";
-import { brandMark } from "./marks.ts";
 import { maskEmail } from "./maskEmail.ts";
-import { Btn, btnClass, Problem, Txt } from "./ui.tsx";
+import { Btn, btnClass, Problem, Txt } from "./kit/index.ts";
 
 function scopeIcon(scope: string) {
   if (scope.includes("email")) return <IconMail size={16} />;
@@ -26,12 +25,9 @@ export function Consent() {
       <Gate
         title="Nothing to sign in"
         lede="This page opens when Sikemux on a computer asks to sign in. Start from Settings, Devices in the app."
-        mark={brandMark}
-        scene="sign"
-        tone="waiting"
       >
         <GateActions>
-          <a className={btnClass({ quiet: true })} href="/">
+          <a className={btnClass({})} href="/">
             Go to your account
           </a>
         </GateActions>
@@ -67,16 +63,13 @@ function ConsentAsk({
       <Gate
         title="This sign-in can't continue"
         lede="Start again from Sikemux on your computer."
-        mark={brandMark}
-        scene="sign"
-        tone="failed"
       >
         <Problem>
           {error?.errors[0]?.longMessage ??
             "The request from the app is no longer valid."}
         </Problem>
         <GateActions>
-          <a className={btnClass({ quiet: true })} href="/">
+          <a className={btnClass({})} href="/">
             Go to your account
           </a>
         </GateActions>
@@ -92,9 +85,6 @@ function ConsentAsk({
     <Gate
       title={`Sign in to ${data.oauthApplicationName}?`}
       lede={`${data.oauthApplicationName} will be signed in to your Sikemux account and can see:`}
-      mark={brandMark}
-      scene="sign"
-      tone="waiting"
       say={`You go back to ${destination} afterwards.`}
     >
       {scopes.length > 0 ? (
@@ -140,6 +130,7 @@ function ConsentAsk({
           ))}
         <GateActions>
           <Btn
+            primary
             type="submit"
             name="consented"
             value="true"
@@ -148,7 +139,6 @@ function ConsentAsk({
             Allow
           </Btn>
           <Btn
-            quiet
             type="submit"
             name="consented"
             value="false"

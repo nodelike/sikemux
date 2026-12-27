@@ -6,6 +6,7 @@ use crate::server::changed::{ChangedCore, What};
 use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
+use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::ServerCore;
 pub use sikemux_calls::params::{AgentParams, GoFirstParams, NoParams, StopBuildParams};
@@ -137,7 +138,7 @@ macro_rules! calls {
 
         pub(crate) async fn call(
             $core: Arc<Core>,
-            $client: &ClientConn,
+            $client: &Arc<ClientConn>,
             $method: &str,
             $params: Value,
         ) -> CoreResult<Value> {
@@ -207,6 +208,9 @@ calls! { core, client, method, params;
     "goFirst" = GoFirst: Owner => core.line().go_first(&core, params.id).map_err(CoreError::from)?,
     "askSaid" = AskSaid: Watch => super::now::asks::said(&core, &params.project, params.id),
     "stopChatIfIdle": NoDevice => answer(json!({ "stopped": super::lifecycle::sleep(&core, &parse::<AgentParams>(params)?.agent_id) })),
+    "registerHeadlessBrowser" = RegisterHeadlessBrowser: NoDevice => {
+        core.window().register_headless_browser(client.clone());
+    },
     "switchAgentView" = SwitchAgentView: Owner => super::agent_view::switch(&core, params).await?,
     "sleepAgent" = SleepAgent: Owner, counted => super::lifecycle::sleep_agent(&core, &params.agent_id)?,
     "sleepIdleChats" = SleepIdleChats: NoDevice => json!({ "slept": super::lifecycle::sleep_idle(&core) }),
@@ -274,6 +278,9 @@ calls! { core, client, method, params;
         answer(super::agent::explain_of(core, parse::<AgentParams>(params)?.agent_id).await?)
     },
     "trustReport": NoDevice, any_program => answer(super::trust::report()?),
+    "browserMeshStatus": NoDevice, any_program => answer(super::hosts::browser_mesh::status_json(&core)),
+    "headlessBrowserStatus": NoDevice, any_program => answer(core.headless_browser().status_json(&core)),
+    "headlessBrowserRestart": NoDevice, any_program => answer(core.headless_browser().restart(&core).await?),
     "updateStatus" = UpdateStatus: Watch, any_program => core.updates().status(),
     "updateCheck" = UpdateCheck: Owner => super::updates::check(&core).await?,
     "updateInstall" = UpdateInstall: Owner, counted => super::updates::install(&core, params)?,
@@ -281,20 +288,52 @@ calls! { core, client, method, params;
     "updateHost": NoDevice, any_program => answer(super::updates::update_host(&core).await?),
     "setHostUpdates" = SetHostUpdates: Owner => super::updates::set_automatic(&core, params).await?,
     "runCustomCommand" = RunCustomCommand: Owner, counted => super::custom_command::run_custom(&core, params).await?,
-    "addProject" = AddProject: Owner => workspace::add_project(&core, params).await?,
+    "addProject" = AddProject: Owner => {
+        let added = workspace::add_project(&core, params).await?;
+        super::org_catalog::sync::wake_local_reconcile(&core);
+        added
+    },
     "newProject" = NewProject: Owner, counted => super::new_project::create(&core, params).await?,
     "cloneProject" = CloneProject: Owner, counted => super::new_project::clone(&core, params).await?,
     "removeProject" = RemoveProject: Owner => workspace::remove_project(&core, params)?,
     "updateProject" = UpdateProject: Owner => {
         let space_changed = params.patch.contains_key("space");
+        let name_changed = params.patch.contains_key("name");
         let updated = workspace::update_project(&core, params)?;
         if space_changed {
             super::memory::rekey(&core, &[]);
+        }
+        if name_changed {
+            if let Some(link) = updated
+                .org_project
+                .as_ref()
+                .filter(|link| link.is_active() && link.can_manage)
+            {
+                super::org_catalog::sync_project_name(
+                    core.clone(),
+                    link.org_id.clone(),
+                    link.org_project_id.clone(),
+                    updated.name.clone(),
+                );
+            }
         }
         updated
     },
     "moveProject" = MoveProject: Owner => workspace::move_project(&core, params)?,
     "renameProject" = RenameProject: Owner, counted => super::rename_project::rename(&core, params).await?,
+    "previewMergeProjects" = PreviewMergeProjects: Owner => super::merge_projects::preview(&core, &params),
+    "mergeProjects" = MergeProjects: Owner, counted => super::merge_projects::merge(&core, params).await?,
+    "undoProjectMerge" = UndoProjectMerge: Owner, counted => super::merge_projects::undo(&core, params).await?,
+    "projectRepos" = ProjectRepos: Watch, any_program => workspace::project_repos(&core, params)?,
+    "attachProjectRepo" = AttachProjectRepo: Owner, counted => {
+        let attached = workspace::attach_project_repo(&core, params).await?;
+        super::org_catalog::sync::wake_local_reconcile(&core);
+        attached
+    },
+    "detachProjectRepo" = DetachProjectRepo: Owner, counted => workspace::detach_project_repo(&core, params)?,
+    "setPrimaryProjectRepo" = SetPrimaryProjectRepo: Owner, counted => workspace::set_primary_project_repo(&core, params)?,
+    "attachProjectFolder" = AttachProjectFolder: Owner, counted => workspace::attach_project_folder(&core, params).await?,
+    "detachProjectFolder" = DetachProjectFolder: Owner, counted => workspace::detach_project_folder(&core, params)?,
     "setSpaces" = SetSpaces: Owner, counted => {
         workspace::set_spaces(&core, params)?;
         super::org_spaces::link(&core);
@@ -391,8 +430,11 @@ calls! { core, client, method, params;
     "splitPane" = SplitPane: Full, counted_unless("keepFront") => super::layout::split_pane(&core, params)?,
     "closePane" = ClosePane: Full => super::layout::close_pane(&core, params)?,
     "separatePane" = SeparatePane: Full, counted => super::layout::separate_pane(&core, params)?,
+    "movePane" = MovePane: Full, counted => super::layout::move_pane(&core, params)?,
     "openDeskMod" = OpenDeskMod: Full, counted => super::layout::open_desk_mod(&core, params)?,
     "closeDeskMod" = CloseDeskMod: Full => super::layout::close_desk_mod(&core, params)?,
+    "openDeskTerminal" = OpenDeskTerminal: Full, counted => super::layout::open_desk_terminal(&core, params).await?,
+    "closeDeskTerminal" = CloseDeskTerminal: Full => super::layout::close_desk_terminal(&core, params)?,
     "resizeSplit" = ResizeSplit: Full => super::layout::resize_split(&core, params)?,
     "account": Watch => answer(core.account().shown()),
     "remoteImage" = RemoteImage: Watch => super::remote_image::fetch(core.remote_images(), params).await?,
@@ -400,13 +442,24 @@ calls! { core, client, method, params;
     "orgLogo" = OrgLogo: Watch => super::account::org_logo(&core, &params.logo).await,
     "accountSignInByCode" = AccountSignInByCode: NoDevice, until(signed), signs("Sign this computer in to your Sikemux account.") => super::account::sign_in_by_code(&core, client.peer.clone()).await?,
     "accountSignInFinish" = AccountSignInFinish: Owner, until(signed) => super::account::sign_in_finished(&core).await?,
-    "accountSignOut" = AccountSignOut: Owner => super::account::sign_out(&core, &client.peer).await?,
+    "accountSignOut" = AccountSignOut: Owner => {
+        super::account::sign_out(&core, &client.peer).await?;
+        let primary_id = core.servers().primary().server_id.clone();
+        super::memory::mirror::wipe_server(&core, primary_id.as_str());
+    },
     "accountBringSeat" = AccountBringSeat: Owner => super::account::start_seat_fold(&core).await?,
     "accountJoinOrg" = AccountJoinOrg: Owner => super::account::join_org(&core, params.token).await?,
     "sshHosts" = SshHosts: Watch, any_program => {
         let reading = core.clone();
         blocking(move || Ok(super::ssh::hosts(&reading))).await?
     },
+    "tailscale" = Tailscale: Watch, any_program => super::tailscale::view(&core),
+    "tailscaleShares" = TailscaleShares: Watch, any_program => super::tailscale::shares_view(&core, params.unwrap_or_default()),
+    "tailscaleShareStart" = TailscaleShareStart: Owner => super::tailscale::start_private(&core, params).await?,
+    "tailscaleShareStop" = TailscaleShareStop: Owner => super::tailscale::stop_share(&core, params).await?,
+    "tailscaleFunnelStart" = TailscaleFunnelStart: Owner, counted => super::tailscale::start_funnel(&core, params).await?,
+    "tailscaleFunnelStop" = TailscaleFunnelStop: Owner => super::tailscale::stop_funnel(&core, params).await?,
+    "tailscaleAcknowledgeCertLog" = TailscaleAcknowledgeCertLog: Owner => super::tailscale::acknowledge_cert_log(&core),
     "removeTrigger" = RemoveTrigger: Full => super::triggers::remove(&core, params.trigger),
     "holdTrigger" = HoldTrigger: Full => super::triggers::hold(&core, params),
     "addTrigger" = AddTrigger: Full, counted => super::triggers::add_own(&core, params).await?,
@@ -468,10 +521,27 @@ calls! { core, client, method, params;
         remote::change_device(&core, params)?
     },
     "projectFiles" = ProjectFiles: Full => {
-        blocking(move || super::project_files::read(params).map_err(CoreError::from)).await?
+        let project = core.workspaces().project_by_path_or_id(&params.project);
+        blocking(move || match project {
+            Some(project) => {
+                let roots = project_indexed_roots(&project);
+                super::project_files::read_roots(&roots, params.since).map_err(CoreError::from)
+            }
+            None => super::project_files::read(params).map_err(CoreError::from),
+        })
+        .await?
     },
     "projectEntries" = ProjectEntries: Full => {
-        blocking(move || super::project_files::entries(params).map_err(CoreError::from)).await?
+        let project = core.workspaces().project_by_path_or_id(&params.project);
+        blocking(move || match project {
+            Some(project) => {
+                let roots = project_indexed_roots(&project);
+                super::project_files::entries_roots(&roots, &params.query, params.limit)
+                    .map_err(CoreError::from)
+            }
+            None => super::project_files::entries(params).map_err(CoreError::from),
+        })
+        .await?
     },
     "streamCancel" = StreamCancel: Watch => core.streams().cancel(client.id, params.stream),
     "projectRoots" = ProjectRoots: Full => {
@@ -527,6 +597,22 @@ calls! { core, client, method, params;
     "org_catalog.break_glass" = OrgCatalogBreakGlass: Owner, any_program, counted => super::org_catalog::break_glass(&core, params).await?,
     "org_catalog.rbac_settings" = OrgCatalogRbacSettings: Owner, any_program => super::org_catalog::rbac_settings(&core, params).await?,
     "org_catalog.update_rbac_settings" = OrgCatalogUpdateRbacSettings: Owner, any_program, counted => super::org_catalog::update_rbac_settings(&core, params).await?,
+    "org_catalog.sync" = OrgCatalogSync: Owner, any_program => super::org_catalog::sync_catalog(&core, params).await?,
+    "org_catalog.link_repo" = OrgCatalogLinkRepo: Owner, any_program, counted => super::org_catalog::link_repo(&core, params).await?,
+    "org_catalog.connect_project" = OrgCatalogConnectProject: Owner, any_program, counted => super::org_catalog::connect_project(&core, params).await?,
+    "org_catalog.keep_local" = OrgCatalogKeepLocal: Owner, any_program, counted => super::org_catalog::keep_local_inner(&core, &params.project_id, params.disconnect).await?,
+    "org_catalog.publish" = OrgCatalogPublish: Owner, any_program, counted => super::project_mgmt::publish_for_person(&core, params).await?,
+    "org_catalog.archive" = OrgCatalogArchive: Owner, any_program, counted => super::org_catalog::archive(&core, params).await?,
+    "org_catalog.restore" = OrgCatalogRestore: Owner, any_program, counted => super::org_catalog::restore(&core, params).await?,
+    "org_catalog.keep_personal" = OrgCatalogKeepPersonal: Owner, any_program, counted => super::org_catalog::keep_personal(&core, params)?,
+    "org_catalog.directory" = OrgCatalogDirectory: Owner, any_program => super::org_catalog::directory(&core, params).await?,
+    "org_catalog.request" = OrgCatalogRequest: Owner, any_program, counted => super::org_catalog::request(&core, params).await?,
+    "org_catalog.requests" = OrgCatalogRequests: Owner, any_program => super::org_catalog::requests(&core, params).await?,
+    "org_catalog.cancel_request" = OrgCatalogCancelRequest: Owner, any_program, counted => super::org_catalog::cancel_request(&core, params).await?,
+    "org_catalog.scan_and_link" = OrgCatalogScanAndLink: Owner, any_program, counted => super::org_catalog::scan_and_link(&core, params).await?,
+    "org_catalog.list_org_requests" = OrgCatalogListOrgRequests: Owner, any_program => super::org_catalog::requests::list_org_requests(&core, params).await?,
+    "org_catalog.approve_request" = OrgCatalogApproveRequest: Owner, any_program, counted => super::org_catalog::requests::approve_request(&core, params).await?,
+    "org_catalog.reject_request" = OrgCatalogRejectRequest: Owner, any_program, counted => super::org_catalog::requests::reject_request(&core, params).await?,
     "vaultRecoverySaved" = VaultRecoverySaved: Owner => super::vault::shown::recovery_saved(&core).await?,
     "vaultShowRecovery" = VaultShowRecovery: Owner => super::vault::shown::show_recovery(&core).await?,
     "vaultRecover" = VaultRecover: Owner => super::vault::shown::recover(&core, params).await?,
@@ -574,6 +660,8 @@ calls! { core, client, method, params;
     "typeInTerminal" = TypeInTerminal: Full => super::requests::type_in_terminal(&core, client, params).await?,
     "newTerminal" = NewTerminal: Full => super::spare::new_terminal(&core, params).await?,
     "runCommand" = RunCommand: Full => super::spare::run_command(&core, params).await?,
+    "stopCommand" = StopCommand: Full => super::session::stop_command(&core, params).await?,
+    "terminalIdle" = TerminalIdle: Watch => super::session::terminal_idle(&core, params).await?,
     "showTerminals" = ShowTerminals: Full => super::spare::show_terminals(&core).await?,
     "stripShell" = StripShell: Full => super::spare::strip_shell(&core, params).await?,
     "openSshTerminal" = OpenSshTerminal: Full, counted => super::spare::open_ssh_terminal(&core, params).await?,
@@ -609,6 +697,14 @@ calls! { core, client, method, params;
     "setRequireApproval" = SetRequireApproval: Owner => {
         signs_if(&core, client, !params.require_approval, "Let devices pair with this computer without asking you.").await?;
         remote::set_require_approval(&core, params)?
+    },
+    "tailnetOnly": Owner => answer(remote::TailnetOnlySetting {
+        tailnet_only: core.remote().tailnet_only(),
+    }),
+    "setTailnetOnly": Owner => {
+        let params: remote::TailnetOnlySetting = parse(params)?;
+        signs_if(&core, client, !params.tailnet_only, "Let devices reach this host outside your tailnet.").await?;
+        answer(remote::set_tailnet_only(&core, params).await?)
     },
     "trustHeldRemote" = TrustHeldRemote: NoDevice, signs("Bring back the devices and computers this computer set aside.") => remote::trust_held(&core).await?,
     "forgetHeldRemote" = ForgetHeldRemote: NoDevice => remote::discard_held(&core)?,
@@ -671,6 +767,10 @@ calls! { core, client, method, params;
     "workSetLifecycle" = WorkSetLifecycle: Full, counted => super::work::set_lifecycle(&core, params).await?,
     "teammateAsking" = TeammateAsking: Full, counted => super::teammate_asks::set_asking(&core, params).await?,
     "setTeammateAskTrust" = SetTeammateAskTrust: Full, counted => super::teammate_asks::set_trust(&core, params).await?,
+    "a2aThreads" = A2AThreads: Watch, any_program => super::peer_a2a::list_threads(&core, params),
+    "a2aThreadControl" = A2AThreadControl: Full, counted => super::peer_a2a::control_thread(&core, params)?,
+    "a2aTrustList" = A2ATrustList: Watch, any_program => super::teammate_asks::list_a2a_trust(&core, params).await?,
+    "setTeammateA2ATrust" = SetTeammateA2ATrust: Full, counted => super::teammate_asks::set_a2a_trust_rpc(&core, params).await?,
     "boardUpdate" = BoardUpdate: Full, counted => board::person_update(&core, params).await?,
     "takeStep" = TakeStep: Full, counted_by("step") => super::turn_state::take_step(&core, params).await?,
     "turnPicture" = TurnPicture: Watch => super::pictures::picture(&core, params).await?,
@@ -1284,6 +1384,36 @@ fn answer(result: impl Serialize) -> CoreResult<Value> {
     Ok(serde_json::to_value(result)?)
 }
 
+fn project_indexed_roots(
+    project: &sikemux_view::workspace::ProjectInfo,
+) -> Vec<super::project_files::IndexedRoot> {
+    let local = project.local_roots();
+    if !local.is_empty() {
+        return local
+            .into_iter()
+            .filter(|root| root.path.is_dir())
+            .map(|root| super::project_files::IndexedRoot {
+                name: root.name,
+                path: root.path,
+                kind: match root.kind {
+                    sikemux_view::workspace::LocalRootKind::Repo => "repo",
+                    sikemux_view::workspace::LocalRootKind::Folder => "folder",
+                    sikemux_view::workspace::LocalRootKind::Project => "project",
+                },
+            })
+            .collect();
+    }
+    if project.path.is_dir() {
+        vec![super::project_files::IndexedRoot {
+            name: project.name.clone(),
+            path: project.path.clone(),
+            kind: "library",
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Where the person's own agent detection rules live.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1396,6 +1526,79 @@ mod tests {
             assert!(
                 rule.only_the_app(setup),
                 "{method} must remain app-only for Peer::Local"
+            );
+        }
+    }
+
+    #[test]
+    fn tailscale_share_and_funnel_mutations_are_human_only_owner_app_only() {
+        let setup = crate::server::access::Setup {
+            signed_in: true,
+            paired: true,
+            app_signed: true,
+        };
+        let peer = Peer::Device {
+            id: "device-a".into(),
+        };
+        let non_owner_full = Some(Standing {
+            access: DeviceAccess::Full,
+            owners: false,
+            signs: true,
+        });
+        let owner_watch = Some(Standing {
+            access: DeviceAccess::Watch,
+            owners: true,
+            signs: true,
+        });
+        let owner_full = Some(Standing {
+            access: DeviceAccess::Full,
+            owners: true,
+            signs: true,
+        });
+
+        // Read-only listing allows Watch + local TUI/CLI read.
+        let read_entry = row("tailscaleShares");
+        let read_rule = crate::server::access::Rule::new(
+            read_entry.needs,
+            read_entry.program,
+            read_entry.signs,
+        );
+        assert!(matches!(read_rule.needs, Needs::Watch));
+        assert!(!read_rule.only_the_app(setup));
+
+        // All share/Funnel mutations require Needs::Owner + App-only (never any_program / agents).
+        for method in [
+            "tailscaleShareStart",
+            "tailscaleShareStop",
+            "tailscaleFunnelStart",
+            "tailscaleFunnelStop",
+            "tailscaleAcknowledgeCertLog",
+        ] {
+            let entry = row(method);
+            let rule = crate::server::access::Rule::new(entry.needs, entry.program, entry.signs);
+            assert!(
+                matches!(rule.needs, Needs::Owner),
+                "{method} must require Needs::Owner"
+            );
+            assert!(
+                rule.only_the_app(setup),
+                "{method} must remain app-only for Peer::Local (human-only gate)"
+            );
+            assert!(
+                permit(&peer, None, rule.needs).is_err(),
+                "{method} must reject unpaired peers"
+            );
+            assert!(
+                permit(&peer, non_owner_full, rule.needs).is_err(),
+                "{method} must reject non-owner peers"
+            );
+            assert!(
+                permit(&peer, owner_watch, rule.needs).is_err(),
+                "{method} must reject watch-only devices"
+            );
+            assert!(
+                permit(&peer, owner_full, rule.needs).is_ok(),
+                "{method} must permit owner full devices"
             );
         }
     }

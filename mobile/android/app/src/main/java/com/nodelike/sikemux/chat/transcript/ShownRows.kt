@@ -52,6 +52,8 @@ data class RowLook(
     val stretchRows: List<ChatMessage> = emptyList(),
     val liveLine: LiveLine? = null,
     val underLine: Boolean = false,
+    val railFromAbove: Boolean = false,
+    val railBelow: Boolean = false,
     val verbChars: Int = VERB_CHARS_MIN,
     val team: TeamLine? = null,
     val teamId: String? = null,
@@ -159,12 +161,7 @@ object ShownRows {
         val work = row.fold ?: return RowFoldState(summary = null, hidden = false, kept = null)
         val summary = if (row.id == work.id) work else null
         if (isWorkOpen(work.id)) return RowFoldState(summary = summary, hidden = false, kept = null)
-        val failed =
-            row.parts.mapIndexedNotNull { idx, part ->
-                if (part is ChatPart.Tool && ChatDetailFolding.isToolFailure(part)) idx else null
-            }
-        val shown = work.shown.map { it.toInt() }
-        val kept = if (failed.isEmpty()) shown else (shown + failed).distinct().sorted()
+        val kept = work.shown.map { it.toInt() }
         return RowFoldState(summary = summary, hidden = kept.isEmpty(), kept = kept)
     }
 
@@ -236,6 +233,7 @@ object ShownRows {
                 out.add(ShownRowEntry(message = message, look = decorate(message, look)))
             }
         }
+        out.joinRails()
         return out
     }
 

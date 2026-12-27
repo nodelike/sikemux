@@ -68,6 +68,9 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.nodelike.sikemux.core
         GENERATE_INFOPLIST_FILE: true
         SKIP_INSTALL: true
+        # Sikemux.app strips the final binary after dsymutil; stripping this static archive early drops
+        # Rust line tables and hits an Xcode 27.3 ld-27200 strip -S bug on aws-lc-sys eh_frame FDEs.
+        STRIP_INSTALLED_PRODUCT: false
 
   Sikemux:
     type: application
@@ -280,8 +283,10 @@ targets:
     sources:
       - path: Widgets
         excludes: [Info.plist, SikemuxWidgets.entitlements]
+      - path: Shared/Dictate
       - path: Shared/Glance
       - path: Shared/Notify
+      - path: Shared/Stash/StashShared.swift
       - path: Shared/Keychain.swift
       - path: Shared/ExtensionFonts.swift
       - path: Sikemux/UI/Theme.swift

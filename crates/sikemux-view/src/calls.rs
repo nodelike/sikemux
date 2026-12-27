@@ -233,8 +233,7 @@ pub enum CallWhy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WorkStage {
-    AcceptedResearch,
-    AcceptedBuild,
+    Accepted,
     Declined,
     Done,
     #[serde(other)]
@@ -249,7 +248,7 @@ pub enum WorkStage {
     tag = "kind"
 )]
 pub enum CallWork {
-    /// A teammate asks for work: the person takes it on, investigates it, or discards it.
+    /// A teammate asks for work: the person hands it to @Chief or declines it.
     Request {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<String>,
@@ -350,6 +349,10 @@ pub struct PersonCall {
     /// Optional work identifier this ask is linked to (e.g. `"#7"` or external work ref).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<String>,
+    /// Structured org project-request metadata when this ask surfaces an incoming org
+    /// project request for authorized approvers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_project_request: Option<crate::org_catalog::OrgProjectRequestCall>,
 }
 
 impl PersonCall {
@@ -384,11 +387,22 @@ impl PersonCall {
         matches!(self.work, Some(CallWork::Request { .. }))
     }
 
+    /// Whether this ask surfaces an incoming org project request for approver triage.
+    pub fn is_org_project_request(&self) -> bool {
+        self.org_project_request.is_some()
+    }
+
+    /// Whether an option settles this at once, so words alone are never its answer.
+    pub fn settles_on_a_pick(&self) -> bool {
+        self.work.is_some() || self.org_project_request.is_some()
+    }
+
     pub fn can_forward(&self) -> bool {
         self.state == CallState::Open
             && self.tab.is_none()
             && self.from_person.is_none()
             && self.forwarded.is_none()
+            && self.org_project_request.is_none()
     }
 }
 
@@ -410,6 +424,9 @@ pub struct AnswerCallParams {
     pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_push: bool,
+    /// Whether the human expanded attached evidence/diff before answering (optional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_expanded: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

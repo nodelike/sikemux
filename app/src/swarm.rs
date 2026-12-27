@@ -1,10 +1,11 @@
-//! The Swarm page: every agent on every host on one wall, or as a map of who spawned whom,
+//! The Swarm page: every agent on every host as a living map of who spawned whom, or on one wall,
 //! under the brake, the spend and the spawn limits that hold them.
 
 mod bar;
 mod brake;
 mod canvas;
 mod model;
+mod physics;
 mod slot;
 mod wall;
 
@@ -17,7 +18,7 @@ use crate::stage_screen::Screen;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     actions, div, px, AnyElement, App, Context, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyBinding, ParentElement, Styled, Window,
+    IntoElement, KeyBinding, ParentElement, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
@@ -48,7 +49,7 @@ pub fn install(cx: &mut App) {
 /// shown, and what is on its way to the core.
 pub struct Page {
     pub view: Option<SwarmSafetyView>,
-    /// The map in place of the wall.
+    /// The map, which the page opens on, in place of the wall.
     pub canvas: bool,
     /// The wall's bands are projects, not hosts.
     pub by_project: bool,
@@ -73,7 +74,7 @@ impl Page {
     pub fn new(cx: &mut Context<Workbench>) -> Self {
         Self {
             view: None,
-            canvas: false,
+            canvas: true,
             by_project: false,
             focus: cx.focus_handle(),
             map: canvas::Map::default(),
@@ -92,14 +93,25 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let page = &bench.swarm;
     let body = match &page.view {
-        None => said(t!("Reading the swarm"), None, &t),
-        Some(view) if view.agents.is_empty() && view.governor.queued_spawns.is_empty() => said(
-            t!("No agents are open"),
-            Some(t!(
-                "Every agent you start, on this host and the ones linked to it, shows here."
-            )),
-            &t,
-        ),
+        None => quiet(t!("Reading the swarm"), &t),
+        Some(view) if view.agents.is_empty() && view.governor.queued_spawns.is_empty() => {
+            ui::EmptyState::new(Icon::Agent, t!("No agents are open"))
+                .why(t!(
+                    "Every agent you start, on this host and the ones linked to it, shows here."
+                ))
+                .action(
+                    ui::Button::new("swarm-new-chat", t!("New chat"), ui::Variant::Outline)
+                        .on_click(cx.listener(|bench, _, window, cx| bench.new_chat(window, cx))),
+                )
+                .filling()
+                .into_any_element()
+        }
+        Some(view) if page.canvas && view.agents.is_empty() => {
+            ui::EmptyState::new(Icon::Agent, t!("Nothing running"))
+                .why(t!("What waits in line starts when there is room."))
+                .filling()
+                .into_any_element()
+        }
         Some(view) if page.canvas => canvas::map(bench, view, cx),
         Some(view) => wall::wall(bench, view, cx),
     };
@@ -116,9 +128,42 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 .flex_col()
                 .child(header(bench, &t, cx))
                 .children((page.view.as_ref()).map(|view| slot::slot(bench, view, cx)))
+                .children((page.view.as_ref()).and_then(|view| notices(bench, view, &t, cx)))
                 .child(body),
         )
         .into_any_element()
+}
+
+/// What both views need said over them: clashes, how Sync all went and, over the map, what waits
+/// in line, which the wall keeps under each band.
+fn notices(
+    bench: &Workbench,
+    view: &SwarmSafetyView,
+    t: &Tokens,
+    cx: &mut Context<Workbench>,
+) -> Option<AnyElement> {
+    let mut lines = wall::callouts(bench, view, t, cx);
+    let queued: Vec<_> = view.governor.queued_spawns.iter().collect();
+    if bench.swarm.canvas && !queued.is_empty() {
+        lines.push(wall::queue(view, &queued, t, cx));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .id("swarm-notices")
+            .flex_none()
+            .max_h(px(168.))
+            .overflow_y_scroll()
+            .px(SPACE_3H)
+            .pb(SPACE_3)
+            .flex()
+            .flex_col()
+            .gap(SPACE_2)
+            .children(lines)
+            .into_any_element(),
+    )
 }
 
 /// An agent's mark as the rail draws it: the chief's, else its face, else the mark of its CLI.
@@ -132,19 +177,14 @@ fn mark(agent: &SwarmAgentView, row: Option<&AgentRow>, size: f32, cx: &App) -> 
 }
 
 /// A line in the middle of the page while it has nothing to draw.
-fn said(title: &'static str, detail: Option<&'static str>, t: &Tokens) -> AnyElement {
+fn quiet(words: &'static str, t: &Tokens) -> AnyElement {
     div()
         .flex_1()
         .min_h_0()
         .flex()
-        .flex_col()
         .items_center()
         .justify_center()
-        .gap(SPACE_1H)
-        .child(ui::text(title, TEXT_SM, FontWeight::MEDIUM).text_color(t.text_secondary))
-        .children(detail.map(|detail| {
-            ui::text(detail, TEXT_XS, FontWeight::NORMAL).text_color(t.text_tertiary)
-        }))
+        .child(ui::text(words, TEXT_SM, FontWeight::MEDIUM).text_color(t.text_secondary))
         .into_any_element()
 }
 
@@ -162,24 +202,32 @@ fn header(bench: &Workbench, t: &Tokens, cx: &mut Context<Workbench>) -> AnyElem
         bench.parts.redraw_stage(cx);
     }));
     let grouping = match page.canvas {
-        true => Segmented::words(
-            "swarm-map-grouping",
-            vec![(t!("By host").into(), None), (t!("By lead").into(), None)],
-            usize::from(page.map.by_lead),
-        )
-        .on_select(cx.listener(|bench, at: &usize, _, cx| {
-            bench.swarm.map.regroup(*at == 1);
-            bench.parts.redraw_stage(cx);
-        })),
-        false => Segmented::words(
-            "swarm-wall-grouping",
-            vec![(t!("Host").into(), None), (t!("Project").into(), None)],
-            usize::from(page.by_project),
-        )
-        .on_select(cx.listener(|bench, at: &usize, _, cx| {
-            bench.swarm.by_project = *at == 1;
-            bench.parts.redraw_stage(cx);
-        })),
+        true if !page.map.many_hosts() => None,
+        true => Some(
+            Segmented::words(
+                "swarm-map-grouping",
+                vec![(t!("By host").into(), None), (t!("By lead").into(), None)],
+                usize::from(page.map.by_lead),
+            )
+            .on_select(cx.listener(|bench, at: &usize, _, cx| {
+                let page = &mut bench.swarm;
+                if let Some(view) = &page.view {
+                    page.map.regroup(*at == 1, view);
+                }
+                bench.parts.redraw_stage(cx);
+            })),
+        ),
+        false => Some(
+            Segmented::words(
+                "swarm-wall-grouping",
+                vec![(t!("Host").into(), None), (t!("Project").into(), None)],
+                usize::from(page.by_project),
+            )
+            .on_select(cx.listener(|bench, at: &usize, _, cx| {
+                bench.swarm.by_project = *at == 1;
+                bench.parts.redraw_stage(cx);
+            })),
+        ),
     };
     div()
         .flex_none()
@@ -188,11 +236,11 @@ fn header(bench: &Workbench, t: &Tokens, cx: &mut Context<Workbench>) -> AnyElem
         .flex()
         .items_center()
         .gap(SPACE_3)
-        .child(ui::icon(Icon::Agents, 15.).text_color(t.accent))
+        .child(ui::icon(Icon::Agent, 15.).text_color(t.accent))
         .child(shows)
         .children((page.view.as_ref()).map(|view| counts(view, t)))
         .child(div().flex_1())
-        .child(grouping)
+        .children(grouping)
         .children((page.view.as_ref()).map(|view| sync_button(bench, view, t, cx)))
         .child(close_button(cx))
         .into_any_element()

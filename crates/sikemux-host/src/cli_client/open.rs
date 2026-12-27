@@ -33,7 +33,7 @@ pub(super) fn parse_open_args(args: Vec<String>) -> Result<Option<OpenArgs>, Str
                 project = Some(PathBuf::from(value));
             }
             "-h" | "--help" => {
-                print!("{}", command_help("open").unwrap_or_default());
+                sikemux_hostkit::out!("{}", command_help("open").unwrap_or_default());
                 return Ok(None);
             }
             value if value.starts_with('-') => return Err(format!("unknown option: {value}")),
@@ -106,7 +106,7 @@ pub(super) fn execute_open(args: OpenArgs) -> Result<i32, String> {
             failed: failures, ..
         } => {
             for failure in failures {
-                eprintln!("sikemux: {}", failure.message);
+                sikemux_hostkit::errln!("sikemux: {}", failure.message);
                 failed = true;
             }
         }

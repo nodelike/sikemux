@@ -18,6 +18,7 @@ import {
   purgeTakenSignatures,
   StandingCache,
 } from "./auth.ts";
+import { sweepCloudState } from "./cloud-state/objects.ts";
 import type { Config } from "./config.ts";
 import { openDatabase } from "./db.ts";
 import type { ServerExtension } from "./extension.ts";
@@ -38,12 +39,18 @@ import { RelayAccess } from "./relay/access.ts";
 import { attachShares } from "./share/server.ts";
 import { StashFiles } from "./stash/files.ts";
 import { R2Client } from "./storage/r2.ts";
+import {
+  purgeTriggerDeliveries,
+  reclaimExpiredTriggerLeases,
+  tickScopeTriggers,
+} from "./triggers/ticker.ts";
 
 /** How long a stop waits for requests in flight before closing them anyway. */
 const DRAIN_MS = 25_000;
 /** How long a stop waits for sockets to answer its goodbye before dropping the ones that haven't. */
 const GOODBYE_MS = 1_000;
 const SWEEP_MS = 60_000;
+const TRIGGER_TICK_MS = 5_000;
 
 export async function startServer(
   config: Config,
@@ -337,10 +344,33 @@ export async function startServer(
       purgeTakenSignatures(database.db, log).catch((error: unknown) =>
         log.error({ err: error }, "purging expired auth signatures failed"),
       ),
+      sweepCloudState(database.db, r2, log).catch((error: unknown) =>
+        log.error({ err: error }, "cloud state background sweep failed"),
+      ),
+      purgeTriggerDeliveries(database.db, log).catch((error: unknown) =>
+        log.error({ err: error }, "purging expired trigger deliveries failed"),
+      ),
     ]).finally(() => {
       sweeping = false;
     });
   }, SWEEP_MS);
+
+  let tickingTriggers = false;
+  const triggerTick = setInterval(() => {
+    if (tickingTriggers) return;
+    tickingTriggers = true;
+    Promise.all([
+      tickScopeTriggers(database.db, hookHosts, log).catch((error: unknown) =>
+        log.error({ err: error }, "scope trigger ticker failed"),
+      ),
+      reclaimExpiredTriggerLeases(database.db, hookHosts, log).catch(
+        (error: unknown) =>
+          log.error({ err: error }, "reclaiming expired trigger leases failed"),
+      ),
+    ]).finally(() => {
+      tickingTriggers = false;
+    });
+  }, TRIGGER_TICK_MS);
 
   const upgraded = new Set<Duplex>();
   server.on("upgrade", (_request: unknown, socket: Duplex) => {
@@ -354,6 +384,7 @@ export async function startServer(
     stopping = true;
     log.info({ signal }, "stopping");
     clearInterval(sweep);
+    clearInterval(triggerTick);
     const force = setTimeout(() => server.closeAllConnections(), DRAIN_MS);
     force.unref();
     const liveStopped = Promise.race([

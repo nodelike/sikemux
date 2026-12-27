@@ -12,8 +12,9 @@ use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::workspace::AddProjectParams;
 pub use sikemux_calls::workspace::{AgentPatch, UpdateAgentParams};
 pub use sikemux_calls::workspace::{
-    CloseAgentsParams, DefaultsParams, MoveProjectParams, RemoveProjectParams, SpacesParams,
-    UpdateProjectParams,
+    AttachProjectFolderParams, AttachProjectRepoParams, CloseAgentsParams, DefaultsParams,
+    DetachProjectFolderParams, DetachProjectRepoParams, MoveProjectParams, ProjectReposParams,
+    RemoveProjectParams, SetPrimaryProjectRepoParams, SpacesParams, UpdateProjectParams,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -37,8 +38,8 @@ use crate::sessions::recent::{self as saved_chats, RecentProvider, RecentRequest
 use sikemux_view::device::RecentInfo;
 use sikemux_view::prefs::{PreferenceChange, ProjectSort};
 use sikemux_view::workspace::{
-    Backdrop, LauncherInfo, PinnedChat, ProjectInfo, RecentModel, SpaceInfo, Workspace,
-    WorkspaceAgent,
+    AttachedFolder, AttachedRepo, Backdrop, LauncherInfo, PinnedChat, ProjectInfo, RecentModel,
+    SpaceInfo, Workspace, WorkspaceAgent,
 };
 use sikemux_wire::protocol::{ChatAccount, ChatInfo, ChatLaunch, ChatState, SessionInfo};
 
@@ -54,6 +55,7 @@ pub use place::{ListPlace, Settled, Snooze};
 
 mod agents;
 mod launchers;
+mod merging;
 mod migrate;
 mod place;
 mod policy;
@@ -67,10 +69,14 @@ pub use agents::{
     close, close_agent, close_agents, close_gone, create_agent, new_agent, restore, retitle,
     update_agent, AgentPatchExt, CreateAgentParams,
 };
+pub use merging::{MergedFolder, ProjectsAdded, ProjectsBefore};
+pub(crate) use projects::drop_project;
 use projects::*;
 pub use projects::{
-    add_project, is_managed_host_mirror, move_project, project_of, remove_project, set_defaults,
-    set_spaces, sort_projects, update_project, AddProjectParamsExt,
+    add_project, attach_project_folder, attach_project_repo, detach_project_folder,
+    detach_project_repo, is_managed_host_mirror, is_managed_project, is_managed_project_in,
+    move_project, project_of, project_repos, remove_project, set_defaults,
+    set_primary_project_repo, set_spaces, sort_projects, update_project, AddProjectParamsExt,
 };
 
 pub use launchers::*;
@@ -79,8 +85,10 @@ pub use recent::*;
 
 /// Bumped by a change to what [`Saved`] holds that an earlier file needs
 /// carried over to.
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 const MAX_PROJECTS: usize = 512;
+const MAX_PROJECT_REPOS: usize = 64;
+const MAX_PROJECT_FOLDERS: usize = 64;
 const MAX_SPACES: usize = 64;
 const MAX_PINNED: usize = 256;
 const MAX_LAUNCHERS: usize = 64;
@@ -187,6 +195,8 @@ pub struct Saved {
     /// puts back what its session does not keep: its lead, checkout branch, mode and labels.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     closed: Vec<WorkspaceAgent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    merged: Vec<MergedFolder>,
 }
 
 /// How the last ask of a launcher's agent for what it offers went.
@@ -331,6 +341,8 @@ pub struct Workspaces {
     pub local_models: super::local_models::LocalModelWatcher,
     /// How far the person's project folders carry a space.
     pub reaches: Reaches,
+    /// Written by what renames, merges or takes projects apart, for as long as that takes.
+    pub moves: tokio::sync::RwLock<()>,
     /// The data folder, which holds the skills library.
     data_dir: Option<PathBuf>,
     /// Counts the looks over the agents, so one that took longer never replaces a newer one.
@@ -346,6 +358,8 @@ pub struct Workspaces {
     /// The launchers whose agents are being asked what they offer.
     offers_asking: Mutex<HashSet<String>>,
     offers_read: Mutex<HashMap<String, OfferRead>>,
+    /// Cached canonicalized paths for projects and repos, cleared when workspace state changes.
+    canonical_paths: Mutex<HashMap<PathBuf, PathBuf>>,
 }
 
 fn prune_managed_host_mirrors(saved: &mut Saved) -> bool {
@@ -408,6 +422,13 @@ impl Workspaces {
         }
         let pruned = prune_managed_host_mirrors(&mut saved);
         let reconciled = projects::reconcile_worktree_projects(&mut saved);
+        let stripped = saved
+            .accounts
+            .as_mut()
+            .is_some_and(Book::strip_custom_names);
+        if saved.version < 8 {
+            migrate::populate_project_repos(&mut saved);
+        }
         saved.version = VERSION;
         let workspaces = Self {
             published: Mutex::new(Published {
@@ -418,7 +439,8 @@ impl Workspaces {
             providers: data_dir.map(Providers::new),
             model_checks: Checks::new(data_dir),
             local_models: super::local_models::LocalModelWatcher::new(),
-            reaches: Reaches::default(),
+            reaches: Reaches::with_data_dir(data_dir),
+            moves: tokio::sync::RwLock::default(),
             data_dir: data_dir.map(Path::to_path_buf),
             asked: AtomicU64::new(0),
             applied: AtomicU64::new(0),
@@ -427,11 +449,42 @@ impl Workspaces {
             recent_stale: Notify::new(),
             offers_asking: Mutex::default(),
             offers_read: Mutex::default(),
+            canonical_paths: Mutex::default(),
         };
-        if upgraded || pruned || reconciled {
+        if upgraded || pruned || reconciled || stripped {
             workspaces.file.save(&workspaces.published.locked().saved);
         }
         workspaces
+    }
+
+    /// Keeps projects from being renamed or merged while the guard lives. Refused at once when
+    /// one already is.
+    pub fn standing_still(&self) -> CoreResult<tokio::sync::RwLockReadGuard<'_, ()>> {
+        (self.moves.try_read())
+            .map_err(|_| "Projects are being merged or renamed. Try again in a moment.".into())
+    }
+
+    /// Whether a project with `id` exists on this host.
+    pub fn has_project(&self, id: &str) -> bool {
+        self.published.locked().saved.project(id).is_some()
+    }
+
+    /// Canonical path for `path`, cached across view builds until workspace state mutates.
+    pub fn canonical_path(&self, path: &Path) -> PathBuf {
+        if let Some(cached) = self.canonical_paths.locked().get(path).cloned() {
+            return cached;
+        }
+        match sikemux_process::files::real_path(path) {
+            Ok(real) => {
+                let mut cache = self.canonical_paths.locked();
+                if cache.len() >= 4096 {
+                    cache.clear();
+                }
+                cache.insert(path.to_path_buf(), real.clone());
+                real
+            }
+            Err(_) => path.to_path_buf(),
+        }
     }
 
     /// Changes what is saved, keeps it, and tells the core when anything
@@ -441,6 +494,7 @@ impl Workspaces {
         let changed = change(&mut published.saved)?;
         let saved = self.file.save_soon(&published.saved);
         drop(published);
+        self.canonical_paths.locked().clear();
         if saved {
             self.wake.now();
         }

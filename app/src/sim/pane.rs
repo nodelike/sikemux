@@ -17,7 +17,7 @@ use gpui_kit::{
     canvas, div, img, px, relative, AnyElement, Context, Entity, EventEmitter, FocusHandle,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    Window,
+    Window, WindowId,
 };
 use serde_json::{json, Map, Value};
 #[cfg(target_os = "macos")]
@@ -80,6 +80,8 @@ pub struct Simulators {
     /// A desk waiting to show a device by name once the device list next has it, as after setup or pairing.
     showing_next: Option<(String, String)>,
     screens: HashMap<String, Screen>,
+    /// The agents whose simulator desk each open window currently displays.
+    shown_by_window: HashMap<WindowId, HashSet<String>>,
     /// Where a decoded frame says the screen should draw again.
     heard: mpsc::UnboundedSender<Heard>,
     _hearing: gpui_kit::Task<()>,
@@ -109,11 +111,11 @@ struct Screen {
     corner: Option<f32>,
     /// The side button the person is holding down.
     held: Option<String>,
-    /// Where the screen was last drawn, to turn the pointer into device points.
-    drawn: Rc<Cell<Bounds<Pixels>>>,
+    /// Where the screen was last drawn in each window, to turn the pointer into device points.
+    drawn: HashMap<WindowId, Rc<Cell<Bounds<Pixels>>>>,
     input: mpsc::UnboundedSender<Input>,
     pressed: Option<(f32, f32)>,
-    focus: FocusHandle,
+    focus: HashMap<WindowId, FocusHandle>,
     /// A frame decoded since the window last drew, so one event covers a burst of them.
     fresh: Arc<AtomicBool>,
 }
@@ -218,6 +220,7 @@ impl Simulators {
             android_setup: None,
             showing_next: None,
             screens: HashMap::new(),
+            shown_by_window: HashMap::new(),
             heard,
             _hearing: task,
         }
@@ -624,18 +627,67 @@ impl Simulators {
         });
     }
 
-    /// Stops the screens of the desks the tab in front no longer shows, which would otherwise
-    /// stream and decode every frame out of sight.
-    pub(crate) fn stop_screens_hidden(&mut self, shown: &[String]) {
+    /// Stops screens no open window displays, tracking `shown` for `window_id`.
+    pub(crate) fn stop_screens_hidden_in(&mut self, window_id: WindowId, shown: &[String]) {
+        self.shown_by_window
+            .insert(window_id, shown.iter().cloned().collect());
         let hidden: Vec<String> = self
             .screens
             .keys()
-            .filter(|agent| !shown.contains(agent))
+            .filter(|agent| {
+                !self
+                    .shown_by_window
+                    .values()
+                    .any(|agents| agents.contains(*agent))
+            })
             .cloned()
             .collect();
         for agent in hidden {
             self.stop_screen(&agent);
         }
+    }
+
+    pub(crate) fn forget_window(&mut self, window_id: WindowId) {
+        self.shown_by_window.remove(&window_id);
+        for screen in self.screens.values_mut() {
+            screen.drawn.remove(&window_id);
+            screen.focus.remove(&window_id);
+        }
+        let hidden: Vec<String> = self
+            .screens
+            .keys()
+            .filter(|agent| {
+                !self
+                    .shown_by_window
+                    .values()
+                    .any(|agents| agents.contains(*agent))
+            })
+            .cloned()
+            .collect();
+        for agent in hidden {
+            self.stop_screen(&agent);
+        }
+    }
+
+    fn screen_handles(
+        &mut self,
+        agent: &str,
+        window_id: WindowId,
+        cx: &mut Context<Self>,
+    ) -> Option<(Rc<Cell<Bounds<Pixels>>>, FocusHandle)> {
+        let screen = self.screens.get_mut(agent)?;
+        let drawn = Rc::clone(
+            screen
+                .drawn
+                .entry(window_id)
+                .or_insert_with(|| Rc::new(Cell::new(Bounds::default()))),
+        );
+        let focus = screen
+            .focus
+            .entry(window_id)
+            .or_insert_with(|| cx.focus_handle())
+            .clone();
+        Some((drawn, focus))
     }
 
     /// Asks whether the agents' devices are still on after their screens stopped streaming, a
@@ -821,10 +873,10 @@ impl Simulators {
                 chrome: None,
                 corner: None,
                 held: None,
-                drawn: Rc::new(Cell::new(Bounds::default())),
+                drawn: HashMap::new(),
                 input,
                 pressed: None,
-                focus: cx.focus_handle(),
+                focus: HashMap::new(),
                 fresh,
             },
         );
@@ -937,16 +989,17 @@ impl Simulators {
         }
     }
 
-    /// The device point under `position`, when it is on the screen.
+    /// The device point under `position` in `window_id`, when it is on the screen.
     fn device_point(
         &self,
         agent: &str,
+        window_id: WindowId,
         position: Point<Pixels>,
         clamp: bool,
     ) -> Option<(f32, f32)> {
         let screen = self.screens.get(agent)?;
         let (width, height) = screen.size?;
-        let drawn = screen.drawn.get();
+        let drawn = screen.drawn.get(&window_id)?.get();
         if drawn.size.width <= px(0.) || drawn.size.height <= px(0.) {
             return None;
         }
@@ -961,6 +1014,7 @@ impl Simulators {
     fn press(
         &mut self,
         agent: &str,
+        window_id: WindowId,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -968,13 +1022,17 @@ impl Simulators {
         if self.acting(agent) {
             return;
         }
-        if let Some(screen) = self.screens.get(agent) {
-            screen.focus.focus(window, cx);
+        if let Some(focus) = self
+            .screens
+            .get(agent)
+            .and_then(|screen| screen.focus.get(&window_id))
+        {
+            focus.focus(window, cx);
         }
         let Some(udid) = self.attached.get(agent).map(|device| device.udid.clone()) else {
             return;
         };
-        let Some((x, y)) = self.device_point(agent, event.position, false) else {
+        let Some((x, y)) = self.device_point(agent, window_id, event.position, false) else {
             return;
         };
         if let Some(screen) = self.screens.get_mut(agent) {
@@ -983,7 +1041,7 @@ impl Simulators {
         self.send_input(agent, Input::Request(touch(&udid, "down", x, y)));
     }
 
-    fn drag(&mut self, agent: &str, event: &MouseMoveEvent) {
+    fn drag(&mut self, agent: &str, window_id: WindowId, event: &MouseMoveEvent) {
         if self
             .screens
             .get(agent)
@@ -992,7 +1050,7 @@ impl Simulators {
         {
             return;
         }
-        let Some((x, y)) = self.device_point(agent, event.position, true) else {
+        let Some((x, y)) = self.device_point(agent, window_id, event.position, true) else {
             return;
         };
         if let Some(screen) = self.screens.get_mut(agent) {
@@ -1001,7 +1059,7 @@ impl Simulators {
         self.send_input(agent, Input::Move(x, y));
     }
 
-    fn lift(&mut self, agent: &str, position: Option<Point<Pixels>>) {
+    fn lift(&mut self, agent: &str, window_id: WindowId, position: Option<Point<Pixels>>) {
         let Some((last_x, last_y)) = self
             .screens
             .get_mut(agent)
@@ -1013,13 +1071,13 @@ impl Simulators {
             return;
         };
         let (x, y) = position
-            .and_then(|position| self.device_point(agent, position, true))
+            .and_then(|position| self.device_point(agent, window_id, position, true))
             .unwrap_or((last_x, last_y));
         self.send_input(agent, Input::Request(touch(&udid, "up", x, y)));
     }
 
     /// A trackpad scroll over the screen is a finger dragging it, lifted when the scroll stops.
-    fn scroll(&mut self, agent: &str, event: &ScrollEvent) {
+    fn scroll(&mut self, agent: &str, window_id: WindowId, event: &ScrollEvent) {
         if self.acting(agent) {
             return;
         }
@@ -1034,7 +1092,7 @@ impl Simulators {
         let at = match pressed {
             Some(at) => at,
             None => {
-                let Some(start) = self.device_point(agent, event.position, false) else {
+                let Some(start) = self.device_point(agent, window_id, event.position, false) else {
                     return;
                 };
                 self.send_input(
@@ -1050,7 +1108,10 @@ impl Simulators {
         let Some((width, height)) = screen.size else {
             return;
         };
-        let drawn = screen.drawn.get();
+        let drawn = screen
+            .drawn
+            .get(&window_id)
+            .map_or_else(Bounds::default, |cell| cell.get());
         let scale = width / f32::from(drawn.size.width).max(1.);
         let next = (
             (at.0 + delta.0 * scale).clamp(0., width),
@@ -1567,6 +1628,14 @@ pub fn body(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> AnyE
             )
             .into_any_element();
     }
+    let window_id = bench.window_id;
+    let Some((drawn, focus)) = bench
+        .sims
+        .update(cx, |sims, cx| sims.screen_handles(agent, window_id, cx))
+    else {
+        return div().into_any_element();
+    };
+    let sims = bench.sims.read(cx);
     let Some(screen) = sims.screens.get(agent) else {
         return div().into_any_element();
     };
@@ -1590,8 +1659,6 @@ pub fn body(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> AnyE
     let ratio = screen
         .size
         .map_or(9. / 19.5, |(width, height)| width / height);
-    let drawn = Rc::clone(&screen.drawn);
-    let focus = screen.focus.clone();
     let (down, moved, up, out, wheel, keys) = (
         agent.to_owned(),
         agent.to_owned(),
@@ -1608,30 +1675,36 @@ pub fn body(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> AnyE
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |bench, event, window, cx| {
-                bench
-                    .sims
-                    .update(cx, |sims, cx| sims.press(&down, event, window, cx))
+                bench.sims.update(cx, |sims, cx| {
+                    sims.press(&down, window_id, event, window, cx)
+                })
             }),
         )
         .on_mouse_move(cx.listener(move |bench, event, _, cx| {
-            bench.sims.update(cx, |sims, _| sims.drag(&moved, event))
+            bench
+                .sims
+                .update(cx, |sims, _| sims.drag(&moved, window_id, event))
         }))
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(move |bench, event: &MouseUpEvent, _, cx| {
-                bench
-                    .sims
-                    .update(cx, |sims, _| sims.lift(&up, Some(event.position)))
+                bench.sims.update(cx, |sims, _| {
+                    sims.lift(&up, window_id, Some(event.position))
+                })
             }),
         )
         .on_mouse_up_out(
             MouseButton::Left,
             cx.listener(move |bench, _, _, cx| {
-                bench.sims.update(cx, |sims, _| sims.lift(&out, None))
+                bench
+                    .sims
+                    .update(cx, |sims, _| sims.lift(&out, window_id, None))
             }),
         )
         .on_scroll(cx.listener(move |bench, event, _, cx| {
-            bench.sims.update(cx, |sims, _| sims.scroll(&wheel, event))
+            bench
+                .sims
+                .update(cx, |sims, _| sims.scroll(&wheel, window_id, event))
         }))
         .on_key_down(cx.listener(move |bench, event, _, cx| {
             bench

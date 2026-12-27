@@ -6,11 +6,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::theme::Theme as KitTheme;
 use gpui_kit::component::{h_flex, WindowExt};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    canvas, div, px, relative, App, EntityId, FontWeight, Global, InteractiveElement, IntoElement,
-    ParentElement, Pixels, SharedString, StyleRefinement, Styled, WeakEntity, Window,
+    div, px, relative, App, EntityId, FontWeight, Global, InteractiveElement, IntoElement,
+    ParentElement, Pixels, SharedString, StyleRefinement, Styled, WeakEntity, Window, WindowId,
 };
 
 use crate::icons::Icon;
@@ -117,8 +117,6 @@ struct Said;
 fn toast(kind: Kind, text: SharedString, action: Option<Action>) -> Notification {
     let one_per_text = Notification::new().id1::<Said>(text.clone());
     one_per_text.content(move |note, window, cx| {
-        let t = Tokens::get(cx);
-        *note.style() = island(t);
         let rem = window.rem_size();
         let said = ui::text_width(&text, TEXT, FontWeight::NORMAL, window, cx);
         let button = action.as_ref().map_or(px(0.), |action| {
@@ -127,7 +125,11 @@ fn toast(kind: Kind, text: SharedString, action: Option<Action>) -> Notification
                 + px(BUTTON_PADDING * 2.)
                 + GAP
         });
-        let (id, laid) = (cx.entity_id(), KitTheme::global(cx).notification.width);
+        let chrome = LEFT + px(MARK) + GAP * 3. + BORDER + px(CLOSE) + RIGHT + BORDER * 2.;
+        let needs = chrome + said.ceil() + SLACK + button;
+        let width = fit(cx.entity_id(), needs, window, cx);
+        let t = Tokens::get(cx);
+        *note.style() = island(t, width);
         let close = cx.listener(|note, _, window, cx| note.dismiss(window, cx));
         h_flex()
             .id("toast")
@@ -146,10 +148,12 @@ fn toast(kind: Kind, text: SharedString, action: Option<Action>) -> Notification
                 div()
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .group_hover(ROW, |this| this.whitespace_normal())
+                    .when(!matches!(kind, Kind::Error), |said| {
+                        said.overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .group_hover(ROW, |this| this.whitespace_normal())
+                    })
                     .text_size(theme::ui_text(TEXT).to_pixels(rem))
                     .line_height(relative(1.4))
                     .child(text.clone()),
@@ -158,7 +162,6 @@ fn toast(kind: Kind, text: SharedString, action: Option<Action>) -> Notification
                 let act = action.act.clone();
                 Button::new("act", action.label, action.variant)
                     .sized(BUTTON_HEIGHT, BUTTON_PADDING, TEXT_XS)
-                    .mouse_only(true)
                     .on_click(cx.listener(move |note, _, window, cx| {
                         act(window, cx);
                         note.dismiss(window, cx);
@@ -172,31 +175,17 @@ fn toast(kind: Kind, text: SharedString, action: Option<Action>) -> Notification
                     .glyph(12.)
                     .on_click(close),
             )
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, cx| {
-                        let chrome = LEFT + px(MARK) + GAP * 3. + BORDER + px(CLOSE) + RIGHT;
-                        fit(
-                            id,
-                            laid - bounds.size.width,
-                            chrome + said.ceil() + SLACK + button,
-                            window,
-                            cx,
-                        )
-                    },
-                )
-                .absolute()
-                .size_full(),
-            )
             .into_any_element()
     })
 }
 
 /// The Mac's toast: a raised island with a hairline and a soft shadow. Its row draws all of
 /// what is inside, so GPUI Kit's own padding is taken away.
-fn island(t: &Tokens) -> StyleRefinement {
+fn island(t: &Tokens, width: Pixels) -> StyleRefinement {
     StyleRefinement::default()
+        .w(width)
+        .max_w_full()
+        .mx_auto()
         .p_0()
         .gap(px(0.))
         .rounded(px(12.))
@@ -204,34 +193,47 @@ fn island(t: &Tokens) -> StyleRefinement {
         .border_color(t.border)
 }
 
-/// For each toast on screen, the room around its line and what the line needs, so the stack is as
-/// wide as the widest.
 #[derive(Default)]
-struct Wanted(HashMap<EntityId, (Pixels, Pixels)>);
+struct WindowToasts {
+    items: HashMap<EntityId, Pixels>,
+    width: Pixels,
+}
+
+/// For each window, the width each visible toast wants and the resolved stack width for that
+/// window, so windows never fight over GPUI Kit's global notification width.
+#[derive(Default)]
+struct Wanted(HashMap<WindowId, WindowToasts>);
 
 impl Global for Wanted {}
 
-/// Records the room `around` toast `id`'s line, and the width its line `needs`, then makes every
-/// toast as wide as the widest still shown wants.
-fn fit(id: EntityId, around: Pixels, needs: Pixels, window: &mut Window, cx: &mut App) {
+/// Drops per-window toast width tracking when a window closes.
+pub(crate) fn forget_window(window_id: WindowId, cx: &mut App) {
+    if cx.has_global::<Wanted>() {
+        cx.global_mut::<Wanted>().0.remove(&window_id);
+    }
+}
+
+/// Records the width toast `id` needs in `window`, prunes dismissed toasts in that window, and
+/// returns the stack width that fits the widest toast currently shown in that window.
+fn fit(id: EntityId, needs: Pixels, window: &mut Window, cx: &mut App) -> Pixels {
+    let window_id = window.window_handle().window_id();
     let shown = window.notifications(cx);
-    let wanted = &mut cx.default_global::<Wanted>().0;
-    wanted.retain(|kept, _| shown.iter().any(|note| note.entity_id() == *kept));
-    // A toast behind the front one is drawn narrower, so its least room is the room it has.
-    let entry = wanted.entry(id).or_insert((around, needs));
-    *entry = (entry.0.min(around), needs);
     let room = window.viewport_size().width - MARGIN * 2.;
-    let widest = wanted
-        .values()
-        .map(|(around, needs)| *around + *needs)
-        .fold(px(0.), Pixels::max);
-    let width = widest
-        .min(WIDEST)
-        .min(room)
-        .max(LEFT + px(MARK) + RIGHT + BORDER * 2.);
-    let toasts = &mut KitTheme::global_mut(cx).notification;
-    if (toasts.width - width).abs() >= px(0.5) {
-        toasts.width = width;
+    let min_width = LEFT + px(MARK) + RIGHT + BORDER * 2.;
+    let state = cx
+        .default_global::<Wanted>()
+        .0
+        .entry(window_id)
+        .or_default();
+    state
+        .items
+        .retain(|kept, _| shown.iter().any(|note| note.entity_id() == *kept));
+    state.items.insert(id, needs);
+    let widest = state.items.values().copied().fold(px(0.), Pixels::max);
+    let width = widest.min(WIDEST).min(room).max(min_width);
+    if (state.width - width).abs() >= px(0.5) {
+        state.width = width;
         window.refresh();
     }
+    width
 }

@@ -17,6 +17,7 @@ use sikemux_view::chat::{ARTIFACT_URI, CALL_URI};
 use sikemux_view::task_list::TaskOf;
 use sikemux_wire::protocol::{ChatContext, FOR_AGENT_URI};
 
+use super::page::{turns_down, ACCEPT};
 use super::short_option_label;
 use crate::chat::composer::Act;
 use crate::chat::ComposerView;
@@ -37,7 +38,7 @@ pub(crate) enum About<'a> {
         id: &'a str,
         agent: &'a str,
     },
-    /// Task `task` on the Work page, held by `agent`.
+    /// Task `task` on the Work page, written to `agent`: its holder, else the chief.
     Work {
         task: &'a str,
         agent: &'a str,
@@ -74,7 +75,7 @@ pub(crate) fn page_owner(id: &str, agent: &str) -> String {
     format!("{PAGE}{id}:{agent}")
 }
 
-/// What names the composer that steers task `task` through `agent`, the agent holding it.
+/// What names the composer that writes to `agent` about task `task`.
 pub(crate) fn work_owner(task: u64, agent: &str) -> String {
     format!("{WORK}{task}:{agent}")
 }
@@ -89,13 +90,8 @@ pub(crate) fn composer(
     let on_send: Act = {
         let (this, owner) = (cx.weak_entity(), owner.to_owned());
         Rc::new(move |window: &mut Window, cx: &mut App| {
-            this.update(cx, |bench, cx| match About::of(&owner) {
-                Some(About::Call(id)) => bench.reply(id, window, cx),
-                Some(About::Work { .. }) => bench.write_about_work(&owner, false, window, cx),
-                Some(About::Thoughts) => bench.dump_thought(window, cx),
-                _ => bench.write_about_page(&owner, false, window, cx),
-            })
-            .ok();
+            this.update(cx, |bench, cx| bench.send(&owner, false, window, cx))
+                .ok();
         })
     };
     let on_stop: Act = Rc::new(|_: &mut Window, _: &mut App| {});
@@ -126,6 +122,10 @@ pub(crate) fn composer(
         composer = composer.leading(note);
     }
     Some(crate::chat::mounted(owner, composer, offering, cx).into_any_element())
+}
+
+fn on_work_chip(t: &Tokens) -> AnyElement {
+    chip_row(context_chip(Icon::ListTodo, t!("On this work"), t))
 }
 
 fn chip_row(chip: AnyElement) -> AnyElement {
@@ -266,9 +266,10 @@ fn composer_binding(
     };
     match about {
         About::Thoughts => (None, None, false),
-        About::Work { .. } => {
-            let chip = chip_row(context_chip(Icon::ListTodo, t!("On this work"), t));
-            (Some(chip), Some(t!("Steers this work").into()), false)
+        About::Work { agent, .. } => {
+            let name = (bench.agent_by_id(agent).and_then(|row| row.name)).unwrap_or_default();
+            let sum = t!("Note to @{name}", name = name);
+            (Some(on_work_chip(t)), Some(sum.into()), false)
         }
         About::Page { id, agent } => {
             let older = (bench.pages.standing(id)).filter(|standing| standing.older);
@@ -292,6 +293,7 @@ fn composer_binding(
             let Some((_, call)) = bench.call_at(id) else {
                 return (None, None, false);
             };
+            let on_work = (bench.composing(owner)).is_some_and(|composing| composing.on_work);
             let cards = bench.calls.clone();
             let explicit = cards
                 .read(cx)
@@ -299,7 +301,7 @@ fn composer_binding(
                 .into_iter()
                 .next()
                 .and_then(|opt_id| call.options.iter().find(|opt| opt.id == opt_id));
-            if call.is_work_request() {
+            if call.is_work_request() || call.is_org_project_request() {
                 let armed = cards.read(cx).effective_pick(call);
                 let sum = armed
                     .filter(|_| has_text || file_count > 0)
@@ -344,13 +346,14 @@ fn composer_binding(
                         cards,
                         t,
                     ))
-                });
+                })
+                .or_else(|| on_work.then(|| on_work_chip(t)));
             let sum = if has_text {
                 Some(t!("Your words only, no pick").into())
             } else if file_count > 0 {
                 Some(t!("Add a line or a pick").into())
             } else {
-                None
+                on_work.then(|| t!("Answer @{name}", name = call.asker.name).into())
             };
             (chip, sum, false)
         }
@@ -362,7 +365,7 @@ fn composer_binding(
 fn call_context(call: &PersonCall) -> ChatContext {
     let about = super::prose::plain_name(call).replace(['\r', '\n'], " ");
     let about = if about.trim().is_empty() {
-        "Call".to_owned()
+        "Ask".to_owned()
     } else {
         about
     };
@@ -392,7 +395,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Option<Entity<ComposerView>> {
         if !self.chats.replies.contains_key(owner) {
-            let mut made = self.new_composing(owner, 1, window, cx);
+            let mut made = self.new_composing(owner, window, cx);
             let page_key = match About::of(owner) {
                 Some(About::Page { id, .. }) => Some(sikemux_view::chat::page_draft_key(id)),
                 _ => None,
@@ -409,6 +412,7 @@ impl Workbench {
             }
         }
         let composing = self.chats.replies.get_mut(owner)?;
+        composing.on_work = false;
         if composing.hint != hint {
             composing.hint = hint.clone();
             composing
@@ -416,6 +420,19 @@ impl Workbench {
                 .update(cx, |draft, cx| draft.set_placeholder(hint, window, cx));
         }
         Some(composing.view.clone())
+    }
+
+    /// [`Self::reply_view`] as the Work page draws it.
+    pub(crate) fn work_view(
+        &mut self,
+        owner: &str,
+        hint: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ComposerView>> {
+        let view = self.reply_view(owner, hint, window, cx)?;
+        self.chats.replies.get_mut(owner)?.on_work = true;
+        Some(view)
     }
 
     /// The agent the composer named `owner` writes to: a chat's own, a call's asker, or the one
@@ -454,8 +471,8 @@ impl Workbench {
         let Some((_, call)) = self.call_at(id) else {
             return;
         };
-        if call.work.is_some() {
-            return self.take_work_call(id, None, window, cx);
+        if call.settles_on_a_pick() {
+            return self.take_request_call(id, None, window, cx);
         }
         let call = call.clone();
         let explicit = self.calls.read(cx).chosen(&call).into_iter().next();
@@ -541,9 +558,9 @@ impl Workbench {
         self.commit_call_undoable(params, toast, cx);
     }
 
-    /// Answers a call about a teammate's work request with `option`, or the one Return takes, and
+    /// Answers a call about a teammate's request with `option`, or the one Return takes, and
     /// the note in its composer. It always names an option: the core reads words alone as a yes.
-    pub(crate) fn take_work_call(
+    pub(crate) fn take_request_call(
         &mut self,
         id: &str,
         option: Option<&str>,
@@ -565,10 +582,12 @@ impl Workbench {
             .and_then(|person| person.name.split_whitespace().next())
             .unwrap_or_default();
         let toast = match (call.is_work_request(), picked.id.as_str()) {
+            (_, "approve") if call.is_org_project_request() => t!("Approved").to_owned(),
+            (_, "reject") if call.is_org_project_request() => t!("Rejected").to_owned(),
             (false, _) => t!("Marked as seen").to_owned(),
-            (true, "research") => t!("Taken as research · @Chief has the task").to_owned(),
-            (true, "build") => t!("Taken as a build · @Chief has the task").to_owned(),
-            (true, _) => t!("Discarded · {who} will hear", who = who),
+            (true, ACCEPT) => t!("Handed to @Chief").to_owned(),
+            (true, id) if turns_down(id) => t!("Declined · {who} will hear", who = who),
+            (true, _) => t!("Chose {label}", label = short_option_label(picked)),
         };
         let (note, paths) = match self.chats.replies.get(&owner(id)) {
             Some(composing) => {
@@ -664,8 +683,7 @@ impl Workbench {
         self.send_aside(owner, params, at, name, window, cx);
     }
 
-    /// Sends what the composer named `owner` holds to the agent holding its task, the task
-    /// named as context.
+    /// Sends what the composer named `owner` holds to the agent it names, its task as context.
     pub(crate) fn write_about_work(
         &mut self,
         owner: &str,
@@ -683,7 +701,8 @@ impl Workbench {
         if words.is_empty() && paths.is_empty() {
             return;
         }
-        let title = (crate::task_list::of_desk(self, agent))
+        let title = (self.feeds.at(&self.place()))
+            .and_then(|feed| feed.task_list.as_ref())
             .and_then(|list| {
                 (list.rows.iter())
                     .find(|row| matches!(row.of, TaskOf::Task { id } if id.to_string() == task))

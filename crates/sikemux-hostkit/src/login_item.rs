@@ -124,7 +124,7 @@ fn quiet(program: &str, args: &[&str]) {
 pub fn sync(identifier: &str, launch: Option<&CoreLaunch>, enabled: bool) {
     if !enabled {
         if let Err(error) = forget(identifier) {
-            eprintln!("Sikemux could not stop starting its core at login: {error}");
+            crate::errln!("Sikemux could not stop starting its core at login: {error}");
         }
         return;
     }
@@ -132,7 +132,7 @@ pub fn sync(identifier: &str, launch: Option<&CoreLaunch>, enabled: bool) {
         return;
     };
     match install(identifier, launch) {
-        Err(error) => eprintln!("Sikemux could not start its core at login: {error}"),
+        Err(error) => crate::errln!("Sikemux could not start its core at login: {error}"),
         #[cfg(windows)]
         Ok(_) => run_entry::keep_watching(&label(identifier)),
         #[cfg(not(windows))]
@@ -435,7 +435,7 @@ WantedBy=default.target
         let lingering = std::env::var("USER")
             .is_ok_and(|user| Path::new("/var/lib/systemd/linger").join(user).exists());
         if !lingering {
-            eprintln!(
+            crate::errln!(
                 "Sikemux's core now starts when you log in. To start it at boot, run: loginctl enable-linger"
             );
         }
@@ -575,7 +575,7 @@ mod run_entry {
             )
         };
         if set != 0 {
-            eprintln!(
+            crate::errln!(
                 "Sikemux could not start its core at sign-in: {}",
                 std::io::Error::from_raw_os_error(set as i32)
             );
@@ -644,7 +644,7 @@ mod run_entry {
             return;
         }
         if let Err(error) = start(label, &path) {
-            eprintln!("Sikemux could not keep its core up: {error}");
+            crate::errln!("Sikemux could not keep its core up: {error}");
         }
     }
 
@@ -653,7 +653,7 @@ mod run_entry {
         match start("", file) {
             Ok(()) => 0,
             Err(error) => {
-                eprintln!("Sikemux could not start its core at sign-in: {error}");
+                crate::errln!("Sikemux could not start its core at sign-in: {error}");
                 1
             }
         }
@@ -668,7 +668,7 @@ mod run_entry {
                 .map(|saved| ensure_running(&saved.socket, &saved.binary, &saved.log, &saved.args))
             {
                 Some(Err(error)) => {
-                    eprintln!("Sikemux could not start its core: {error}");
+                    crate::errln!("Sikemux could not start its core: {error}");
                     1
                 }
                 _ => 0,
@@ -693,10 +693,12 @@ mod run_entry {
                 Err(error) => error,
             };
             if short_runs >= SHORT_RUNS {
-                eprintln!("Sikemux's core {ended}, {short_runs} times in a row; it is left down");
+                crate::errln!(
+                    "Sikemux's core {ended}, {short_runs} times in a row; it is left down"
+                );
                 return 1;
             }
-            eprintln!("Sikemux's core {ended}; starting it again");
+            crate::errln!("Sikemux's core {ended}; starting it again");
             std::thread::sleep(RETRY_WAIT * short_runs);
         }
     }

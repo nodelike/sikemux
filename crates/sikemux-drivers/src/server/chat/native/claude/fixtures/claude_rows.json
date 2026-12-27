@@ -5037,10 +5037,29 @@
                   ],
                   "n": 17
                 }
-              },
+              }
+            ],
+            "sentAt": 1000,
+            "opensTurn": {},
+            "fold": {
+              "id": "m2",
+              "last": "m2",
+              "from": 1,
+              "shown": [
+                1
+              ],
+              "calls": 0,
+              "thought": true
+            },
+            "fromEvent": 2
+          },
+          {
+            "id": "m5",
+            "role": "assistant",
+            "parts": [
               {
                 "kind": "subagent",
-                "id": "m2.2",
+                "id": "m5.0",
                 "subagent": {
                   "sessionId": "11111111-2222-3333-4444-555555555555:replay-subagent:toolu_agent1",
                   "name": "Scout the repo",
@@ -5070,7 +5089,7 @@
               },
               {
                 "kind": "subagent",
-                "id": "m2.3",
+                "id": "m5.1",
                 "subagent": {
                   "sessionId": "11111111-2222-3333-4444-555555555555:replay-subagent:toolu_orphan",
                   "name": "Agent u_orphan",
@@ -5081,22 +5100,18 @@
                 }
               }
             ],
-            "sentAt": 1000,
-            "opensTurn": {},
             "meta": {
               "from": "m2"
             },
             "fold": {
-              "id": "m2",
-              "last": "m2",
-              "from": 1,
-              "shown": [
-                1
-              ],
+              "id": "m5",
+              "last": "m5",
+              "from": 2,
+              "shown": [],
               "calls": 0,
               "thought": false
             },
-            "fromEvent": 2
+            "fromEvent": 5
           },
           {
             "id": "m22",
@@ -5275,6 +5290,33 @@
                 "endedAt": 1000
               }
             ],
+            "sentAt": 1000,
+            "fold": {
+              "id": "m26",
+              "last": "m35",
+              "from": 4,
+              "shown": [],
+              "calls": 4,
+              "thought": false,
+              "did": [
+                {
+                  "kind": "edited",
+                  "count": 1
+                },
+                {
+                  "kind": "read",
+                  "count": 1
+                },
+                {
+                  "kind": "browsed",
+                  "count": 1
+                },
+                {
+                  "kind": "other",
+                  "count": 1
+                }
+              ]
+            },
             "fromEvent": 26
           },
           {
@@ -5299,6 +5341,34 @@
               }
             ],
             "sentAt": 1000,
+            "fold": {
+              "id": "m26",
+              "last": "m35",
+              "from": 0,
+              "shown": [
+                0
+              ],
+              "calls": 4,
+              "thought": false,
+              "did": [
+                {
+                  "kind": "edited",
+                  "count": 1
+                },
+                {
+                  "kind": "read",
+                  "count": 1
+                },
+                {
+                  "kind": "browsed",
+                  "count": 1
+                },
+                {
+                  "kind": "other",
+                  "count": 1
+                }
+              ]
+            },
             "fromEvent": 35
           }
         ],
@@ -5323,10 +5393,18 @@
                     ],
                     "n": 12
                   }
-                },
+                }
+              ],
+              "sentAt": 1000,
+              "fromEvent": 7
+            },
+            {
+              "id": "m8",
+              "role": "assistant",
+              "parts": [
                 {
                   "kind": "tool",
-                  "id": "m7.1",
+                  "id": "m8.0",
                   "tool": {
                     "toolCallId": "toolu_sbash",
                     "title": "ls",
@@ -5355,7 +5433,7 @@
                 },
                 {
                   "kind": "subagent",
-                  "id": "m7.2",
+                  "id": "m8.1",
                   "subagent": {
                     "sessionId": "11111111-2222-3333-4444-555555555555:replay-subagent:toolu_agent3",
                     "name": "Deep",
@@ -5367,7 +5445,7 @@
                 }
               ],
               "sentAt": 1000,
-              "fromEvent": 7
+              "fromEvent": 8
             }
           ],
           "11111111-2222-3333-4444-555555555555:replay-subagent:toolu_agent3": [

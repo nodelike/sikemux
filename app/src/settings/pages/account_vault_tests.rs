@@ -103,7 +103,7 @@ fn moving_a_kept_sign_in_redraws_its_one_line_row(cx: &mut TestAppContext) {
     let (asks, asked) = mpsc::unbounded_channel();
     let link = Link {
         updates: from_core,
-        asks,
+        asks: asks.into(),
     };
     let mut core = Vaulted {
         vault: ShownVault {

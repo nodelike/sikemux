@@ -1,0 +1,292 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "triggers.json",
+  "$defs": {
+    "TriggerId": {
+      "description": "A cloud-synced trigger's identifier.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+    },
+    "TriggerKind": {
+      "description": "Cleartext trigger schedule or source kind.",
+      "type": "string",
+      "enum": [
+        "once",
+        "daily",
+        "every",
+        "webhook",
+        "mod",
+        "mail",
+        "ci",
+        "rundeck"
+      ]
+    },
+    "TriggerMisfirePolicy": {
+      "description": "How missed schedule slots are handled when a host or ticker catches up.",
+      "type": "string",
+      "enum": ["fire_once", "skip", "catch_up_bounded"]
+    },
+    "TriggerTargetKind": {
+      "description": "Cleartext target routing kind for capability-aware failover.",
+      "type": "string",
+      "enum": ["chief", "role", "work", "board", "chat"]
+    },
+    "TriggerScheduleSpec": {
+      "description": "Cleartext schedule parameters used by the cloud schedule ticker.",
+      "type": "object",
+      "properties": {
+        "atMs": { "type": "integer", "minimum": 0 },
+        "seconds": { "type": "integer", "minimum": 60, "maximum": 31622400 },
+        "anchorMs": { "type": "integer", "minimum": 0 },
+        "minute": { "type": "integer", "minimum": 0, "maximum": 1439 },
+        "weekdays": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0, "maximum": 6 },
+          "maxItems": 7
+        },
+        "cron": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "additionalProperties": false
+    },
+    "ScopeTriggerPut": {
+      "description": "Create or replace a Class B cloud-synced trigger whose prompt and targets are E2EE in sealedSpec.",
+      "type": "object",
+      "properties": {
+        "scopeId": { "$ref": "hooks.json#/$defs/HookScopeId" },
+        "kind": { "$ref": "#/$defs/TriggerKind" },
+        "scheduleSpec": { "$ref": "#/$defs/TriggerScheduleSpec" },
+        "timezone": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "misfirePolicy": { "$ref": "#/$defs/TriggerMisfirePolicy" },
+        "requiredCapabilities": {
+          "type": "array",
+          "items": { "$ref": "hooks.json#/$defs/HookCapability" },
+          "maxItems": 32
+        },
+        "preferredHostKey": { "$ref": "devices.json#/$defs/DeviceKey" },
+        "targetKind": { "$ref": "#/$defs/TriggerTargetKind" },
+        "epoch": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "sealedSpec": {
+          "description": "AES-256-GCM E2EE trigger payload sealed under the Scope Epoch Key, in standard base64.",
+          "type": "string",
+          "minLength": 24,
+          "maxLength": 131072,
+          "pattern": "^[A-Za-z0-9+/]*={0,2}$"
+        },
+        "enabled": { "type": "boolean" },
+        "pausedReason": { "type": "string", "maxLength": 256 }
+      },
+      "required": [
+        "scopeId",
+        "kind",
+        "scheduleSpec",
+        "timezone",
+        "targetKind",
+        "epoch",
+        "sealedSpec"
+      ],
+      "additionalProperties": false
+    },
+    "ScopeTriggerPatch": {
+      "description": "Partial update for a Class B cloud-synced trigger.",
+      "type": "object",
+      "properties": {
+        "scheduleSpec": { "$ref": "#/$defs/TriggerScheduleSpec" },
+        "timezone": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "misfirePolicy": { "$ref": "#/$defs/TriggerMisfirePolicy" },
+        "requiredCapabilities": {
+          "type": "array",
+          "items": { "$ref": "hooks.json#/$defs/HookCapability" },
+          "maxItems": 32
+        },
+        "preferredHostKey": { "$ref": "devices.json#/$defs/DeviceKey" },
+        "clearPreferredHostKey": { "type": "boolean" },
+        "targetKind": { "$ref": "#/$defs/TriggerTargetKind" },
+        "epoch": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "sealedSpec": {
+          "type": "string",
+          "minLength": 24,
+          "maxLength": 131072,
+          "pattern": "^[A-Za-z0-9+/]*={0,2}$"
+        },
+        "enabled": { "type": "boolean" },
+        "pausedReason": { "type": "string", "maxLength": 256 },
+        "clearPausedReason": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "ScopeTrigger": {
+      "description": "A stored Class B cloud-synced trigger.",
+      "type": "object",
+      "properties": {
+        "triggerId": { "$ref": "#/$defs/TriggerId" },
+        "scopeId": { "$ref": "hooks.json#/$defs/HookScopeId" },
+        "kind": { "$ref": "#/$defs/TriggerKind" },
+        "scheduleSpec": { "$ref": "#/$defs/TriggerScheduleSpec" },
+        "timezone": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "nextFireAt": { "type": ["string", "null"], "format": "date-time" },
+        "misfirePolicy": { "$ref": "#/$defs/TriggerMisfirePolicy" },
+        "requiredCapabilities": {
+          "type": "array",
+          "items": { "$ref": "hooks.json#/$defs/HookCapability" },
+          "maxItems": 32
+        },
+        "preferredHostKey": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "targetKind": { "$ref": "#/$defs/TriggerTargetKind" },
+        "epoch": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "sealedSpec": {
+          "type": "string",
+          "minLength": 24,
+          "maxLength": 131072,
+          "pattern": "^[A-Za-z0-9+/]*={0,2}$"
+        },
+        "enabled": { "type": "boolean" },
+        "pausedReason": { "type": ["string", "null"], "maxLength": 256 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "deletedAt": { "type": ["string", "null"], "format": "date-time" }
+      },
+      "required": [
+        "triggerId",
+        "scopeId",
+        "kind",
+        "scheduleSpec",
+        "timezone",
+        "nextFireAt",
+        "misfirePolicy",
+        "requiredCapabilities",
+        "preferredHostKey",
+        "targetKind",
+        "epoch",
+        "sealedSpec",
+        "enabled",
+        "pausedReason",
+        "updatedAt",
+        "deletedAt"
+      ],
+      "additionalProperties": false
+    },
+    "ScopeTriggerList": {
+      "description": "Triggers in one scope.",
+      "type": "object",
+      "properties": {
+        "triggers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ScopeTrigger" }
+        }
+      },
+      "required": ["triggers"],
+      "additionalProperties": false
+    },
+    "PollerKey": {
+      "description": "Unique key identifying one poller (mail account, CI run/commit, or Rundeck execution) within a scope.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:/@-]{1,256}$"
+    },
+    "PollerLease": {
+      "description": "Cloud-backed single-poller lease with monotonic epoch fencing.",
+      "type": "object",
+      "properties": {
+        "scopeId": { "$ref": "hooks.json#/$defs/HookScopeId" },
+        "pollerKey": { "$ref": "#/$defs/PollerKey" },
+        "holderHostKey": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "leaseUntil": { "type": "string", "format": "date-time" },
+        "fencingEpoch": { "type": "integer", "minimum": 1 },
+        "requiredCapabilities": {
+          "type": "array",
+          "items": { "$ref": "hooks.json#/$defs/HookCapability" },
+          "maxItems": 32
+        },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "scopeId",
+        "pollerKey",
+        "holderHostKey",
+        "leaseUntil",
+        "fencingEpoch",
+        "requiredCapabilities",
+        "updatedAt"
+      ],
+      "additionalProperties": false
+    },
+    "PollerLeaseAcquire": {
+      "description": "Request by an authenticated host to acquire or take over a single-poller lease.",
+      "type": "object",
+      "properties": {
+        "scopeId": { "$ref": "hooks.json#/$defs/HookScopeId" },
+        "pollerKey": { "$ref": "#/$defs/PollerKey" },
+        "ttlMs": { "type": "integer", "minimum": 5000, "maximum": 300000 },
+        "requiredCapabilities": {
+          "type": "array",
+          "items": { "$ref": "hooks.json#/$defs/HookCapability" },
+          "maxItems": 32
+        },
+        "hostCapabilities": {
+          "type": "array",
+          "items": { "$ref": "hooks.json#/$defs/HookCapability" },
+          "maxItems": 32
+        }
+      },
+      "required": ["scopeId", "pollerKey"],
+      "additionalProperties": false
+    },
+    "PollerLeaseAcquireResult": {
+      "description": "Outcome of a poller lease acquire attempt, always returning the authoritative lease state.",
+      "type": "object",
+      "properties": {
+        "acquired": { "type": "boolean" },
+        "lease": { "$ref": "#/$defs/PollerLease" }
+      },
+      "required": ["acquired", "lease"],
+      "additionalProperties": false
+    },
+    "PollerLeaseRenew": {
+      "description": "Request to renew an active poller lease, fenced by expected fencingEpoch.",
+      "type": "object",
+      "properties": {
+        "scopeId": { "$ref": "hooks.json#/$defs/HookScopeId" },
+        "pollerKey": { "$ref": "#/$defs/PollerKey" },
+        "fencingEpoch": { "type": "integer", "minimum": 1 },
+        "ttlMs": { "type": "integer", "minimum": 5000, "maximum": 300000 }
+      },
+      "required": ["scopeId", "pollerKey", "fencingEpoch"],
+      "additionalProperties": false
+    },
+    "PollerLeaseRenewResult": {
+      "description": "Outcome of a poller lease renewal. When fenced out, lease carries the newer authoritative state if present.",
+      "type": "object",
+      "properties": {
+        "renewed": { "type": "boolean" },
+        "lease": { "$ref": "#/$defs/PollerLease" }
+      },
+      "required": ["renewed"],
+      "additionalProperties": false
+    },
+    "PollerLeaseRelease": {
+      "description": "Request to voluntarily release a held poller lease while preserving monotonic fencingEpoch.",
+      "type": "object",
+      "properties": {
+        "scopeId": { "$ref": "hooks.json#/$defs/HookScopeId" },
+        "pollerKey": { "$ref": "#/$defs/PollerKey" },
+        "fencingEpoch": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["scopeId", "pollerKey", "fencingEpoch"],
+      "additionalProperties": false
+    },
+    "PollerLeaseReleaseResult": {
+      "description": "Outcome of a poller lease release.",
+      "type": "object",
+      "properties": {
+        "released": { "type": "boolean" },
+        "fencingEpoch": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["released"],
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,8 +1,10 @@
 package com.nodelike.sikemux.core
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -24,7 +26,7 @@ val LocalOrgLogos = staticCompositionLocalOf<OrgLogos?> { null }
 
 /** An org's logo once a host has sent it. */
 @Composable
-fun orgLogo(logo: String?): ImageBitmap? {
+fun orgLogo(logo: String?): OrgLogo? {
     val logos = LocalOrgLogos.current ?: return null
     if (logo.isNullOrBlank()) return null
     LaunchedEffect(logo) { logos.want(logo) }
@@ -32,13 +34,18 @@ fun orgLogo(logo: String?): ImageBitmap? {
     return loaded[logo]
 }
 
+/** [pale] is mostly near-white over nothing, so a light theme's surface would swallow it. */
+@Immutable
+class OrgLogo(val image: ImageBitmap, val pale: Boolean)
+
 /** Org logos by the id the core names them with, fetched once from whichever host has them. */
 class OrgLogos(
     private val hub: Hub,
     private val scope: CoroutineScope,
+    private val isPale: (Bitmap) -> Boolean,
 ) {
-    private val loaded = MutableStateFlow<Map<String, ImageBitmap>>(emptyMap())
-    val logos: StateFlow<Map<String, ImageBitmap>> = loaded.asStateFlow()
+    private val loaded = MutableStateFlow<Map<String, OrgLogo>>(emptyMap())
+    val logos: StateFlow<Map<String, OrgLogo>> = loaded.asStateFlow()
     private val asked = HashSet<String>()
 
     fun want(logo: String) {
@@ -53,7 +60,7 @@ class OrgLogos(
         }
     }
 
-    private suspend fun fetch(logo: String): ImageBitmap? {
+    private suspend fun fetch(logo: String): OrgLogo? {
         for ((_, connection) in hub.openConnections()) {
             fetchFrom(connection, logo)?.let { return it }
         }
@@ -63,7 +70,7 @@ class OrgLogos(
     private suspend fun fetchFrom(
         connection: ConnectionInterface,
         logo: String,
-    ): ImageBitmap? {
+    ): OrgLogo? {
         val picture =
             try {
                 connection.call(PhoneCall.OrgLogo, OrgLogoParams(logo))
@@ -75,6 +82,7 @@ class OrgLogos(
                 null
             } ?: return null
         val bytes = runCatching { Base64.decode(picture.data, Base64.DEFAULT) }.getOrNull() ?: return null
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        return OrgLogo(bitmap.asImageBitmap(), isPale(bitmap))
     }
 }

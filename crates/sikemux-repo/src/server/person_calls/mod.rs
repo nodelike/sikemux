@@ -37,6 +37,7 @@ use self::log::{CallLog, Entry};
 use super::access::Peer;
 use super::activity_log::{ActivityLog, AskOutcome, AttentionMetric};
 use super::changed::What;
+use super::project_move::{Items, ProjectMove};
 use super::{Core, CoreError, CoreResult};
 
 /// How long an answered or closed call stays in the device view.
@@ -85,6 +86,16 @@ impl Kept {
     /// What raised it, first and since.
     fn sources(&self) -> impl Iterator<Item = &Source> {
         std::iter::once(&self.source).chain(self.also.iter().map(|also| &also.source))
+    }
+
+    fn whole(&self) -> Entry {
+        Entry::Raised {
+            call: Box::new(self.call.clone()),
+            source: self.source.clone(),
+            also: self.also.clone(),
+            key: self.key.clone(),
+            yes: self.yes.clone(),
+        }
     }
 }
 
@@ -206,6 +217,7 @@ impl Raise {
             work: None,
             task_id: None,
             work_id: None,
+            org_project_request: None,
         };
         Entry::Raised {
             call: Box::new(call),
@@ -270,6 +282,8 @@ pub const TEAMMATE_TRUST: &str = "teammate-trust:";
 pub const TEAMMATE_SHARE: &str = "teammate-share:";
 /// The start of the key of a call Sikemux raises for a work request from a teammate.
 pub const TEAMMATE_WORK_REQUEST: &str = "teammate-work-request:";
+/// The start of the key of a call Sikemux raises for an incoming org project request.
+pub const ORG_PROJECT_REQUEST: &str = "org-project-request:";
 
 /// The open calls of `project` raised with a key starting `prefix`, by id, with their keys.
 pub fn open_keyed(core: &Core, project: &str, prefix: &str) -> Vec<(String, String)> {
@@ -318,6 +332,10 @@ fn apply(book: &mut Book, entry: Entry) {
 /// does.
 fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
     let id = entry.id().to_owned();
+    if let Entry::Moved { .. } = entry {
+        book.entries.remove(&id);
+        return;
+    }
     if let Entry::Raised {
         call,
         source,
@@ -351,7 +369,7 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
     };
     let call = &mut kept.call;
     match entry {
-        Entry::Raised { .. } => {}
+        Entry::Raised { .. } | Entry::Moved { .. } => {}
         Entry::Joined { asker, source, .. } => {
             let agent = asker.agent_id.clone();
             if !waits_on(call, &agent) {
@@ -529,13 +547,7 @@ fn ask_outcome_of(book: &Book, entry: &Entry) -> Option<AskOutcome> {
 fn still_open(book: &Book, project: &str) -> Vec<Entry> {
     book.iter()
         .filter(|kept| kept.call.project == project && kept.call.state == CallState::Open)
-        .map(|kept| Entry::Raised {
-            call: Box::new(kept.call.clone()),
-            source: kept.source.clone(),
-            also: kept.also.clone(),
-            key: kept.key.clone(),
-            yes: kept.yes.clone(),
-        })
+        .map(Kept::whole)
         .collect()
 }
 
@@ -549,8 +561,24 @@ impl PersonCalls {
     ) -> Self {
         let log = CallLog::new(data_dir);
         let mut book = Book::new();
-        for entry in log.read_all() {
-            apply(&mut book, entry);
+        for entries in log.read_all() {
+            let mut own = Book::new();
+            for entry in entries {
+                apply(&mut own, entry);
+            }
+            for kept in own.into_values() {
+                let id = kept.call.id.clone();
+                // A core that stopped while a call moved left it in both projects' files.
+                if book.get(&id).is_some() {
+                    let moved = Entry::Moved { id, at: epoch_ms() };
+                    let project = &kept.call.project;
+                    if let Err(error) = log.append(project, &moved, false, Vec::new) {
+                        eprintln!("sikemux core: a call was not written down: {error}");
+                    }
+                    continue;
+                }
+                book.entries.insert(id, kept);
+            }
         }
         let now = epoch_ms();
         let mut after_start = AfterStart::default();
@@ -620,6 +648,50 @@ impl PersonCalls {
         }
     }
 
+    /// Moves the calls of a merged project, those open and those settled lately, into the other's
+    /// file. A call is written there before it leaves its own, so none is lost on the way.
+    pub fn move_project(&self, moving: &ProjectMove, items: &mut Items) {
+        let mut book = self.book.locked();
+        let ids: Vec<String> = (book.iter())
+            .filter(|kept| moving.takes(items, &kept.call.project, &kept.call.id))
+            .map(|kept| kept.call.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            let into_open = still_open(&book, &moving.into.folder);
+            let Some(kept) = book.get_mut(&id) else {
+                continue;
+            };
+            let call = &mut kept.call;
+            call.project.clone_from(&moving.into.folder);
+            call.task_id = call.task_id.map(|card| moving.card(card));
+            if let Some(card) =
+                (call.work_id.as_deref()).and_then(|work| work.strip_prefix('#')?.parse().ok())
+            {
+                call.work_id = Some(format!("#{}", moving.card(card)));
+            }
+            let (whole, started) = (kept.whole(), kept.started);
+            let into = &moving.into.folder;
+            self.writer.enqueue(into.clone(), whole, into_open);
+            if let Some(at) = started {
+                let started = Entry::Started { id: id.clone(), at };
+                let into_open = still_open(&book, into);
+                self.writer.enqueue(into.clone(), started, into_open);
+            }
+            let left = Entry::Moved { id, at: epoch_ms() };
+            let from_open = still_open(&book, &moving.from.folder);
+            (self.writer).enqueue(moving.from.folder.clone(), left, from_open);
+        }
+        let mut histories = self.history_cache.locked();
+        histories.remove(&moving.from.folder);
+        histories.remove(&moving.into.folder);
+        drop(histories);
+        drop(book);
+        self.writer.flush();
+    }
+
     fn entry_project(book: &Book, entry: &Entry) -> Option<String> {
         match entry {
             Entry::Raised { call, .. } => Some(call.project.clone()),
@@ -643,20 +715,31 @@ impl PersonCalls {
         }
     }
 
-    fn note_outcome(&self, outcome: Option<AskOutcome>, had_choices: bool) {
+    fn note_outcome(&self, harness: &str, outcome: Option<AskOutcome>, had_choices: bool) {
         if let Some(outcome) = outcome {
             self.activity.ask_outcome("ask", outcome);
             match outcome {
-                AskOutcome::Withdrawn => self.activity.record_ask_withdrawn("all"),
+                AskOutcome::Withdrawn => self.activity.record_ask_withdrawn(harness),
                 AskOutcome::PickedFirst if had_choices => {
-                    self.activity.record_ask_taste("all", true);
+                    self.activity.record_ask_taste(harness, true);
                 }
                 AskOutcome::PickedOther | AskOutcome::CustomReply if had_choices => {
-                    self.activity.record_ask_taste("all", false);
+                    self.activity.record_ask_taste(harness, false);
                 }
                 _ => {}
             }
         }
+    }
+
+    fn entry_harness(book: &Book, entry: &Entry) -> String {
+        let cli = match entry {
+            Entry::Raised { call, .. } => Some(call.asker.cli.as_str()),
+            _ => kept(book, entry.id()).map(|k| k.call.asker.cli.as_str()),
+        };
+        cli.map(str::trim)
+            .filter(|c| !c.is_empty())
+            .unwrap_or("unknown")
+            .to_owned()
     }
 
     pub(super) fn note_push_action_tapped(&self) {
@@ -673,16 +756,17 @@ impl PersonCalls {
         let open_entries = still_open(book, &project);
         let closes = closing(book, &entry);
         let ask_outcome = ask_outcome_of(book, &entry);
+        let harness = Self::entry_harness(book, &entry);
         let raised = matches!(entry, Entry::Raised { .. });
         let had_choices = kept(book, entry.id()).is_some_and(|k| !k.call.options.is_empty());
         self.history_cache.locked().remove(&project);
         self.writer.enqueue(project, entry.clone(), open_entries);
         apply(book, entry);
         if raised {
-            self.activity.record_ask_opened("all");
+            self.activity.record_ask_opened(&harness);
         }
         self.note_closed(closes);
-        self.note_outcome(ask_outcome, had_choices);
+        self.note_outcome(&harness, ask_outcome, had_choices);
     }
 
     /// Writes `entry` durably to disk via the serialized writer WITHOUT holding `self.book`.
@@ -701,18 +785,23 @@ impl PersonCalls {
     fn apply_recorded(&self, book: &mut Book, entry: Entry) {
         let closes = closing(book, &entry);
         let ask_outcome = ask_outcome_of(book, &entry);
+        let harness = Self::entry_harness(book, &entry);
         let raised = matches!(entry, Entry::Raised { .. });
         let had_choices = kept(book, entry.id()).is_some_and(|k| !k.call.options.is_empty());
         apply(book, entry);
         if raised {
-            self.activity.record_ask_opened("all");
+            self.activity.record_ask_opened(&harness);
         }
         self.note_closed(closes);
-        self.note_outcome(ask_outcome, had_choices);
+        self.note_outcome(&harness, ask_outcome, had_choices);
     }
 
     pub(super) fn changed(&self, core: &Core) {
         core.changed(What::View);
+    }
+
+    pub(super) fn changed_now(&self, core: &Core) {
+        core.changed(What::ViewNow);
     }
 
     /// Every call the device view shows: those still open, oldest first, then those answered or
@@ -859,18 +948,45 @@ impl PersonCalls {
         let moved = !entries.is_empty();
         let mut newly_raised = Vec::new();
         let mut cancelled_forwarded = Vec::new();
+        let mut withdrawn_calls = Vec::new();
         for entry in entries {
             if let Entry::Raised { call, .. } = &entry {
                 newly_raised.push((**call).clone());
             }
-            if let Entry::Came { id, .. } = &entry {
-                if let Some(fwd) = kept(&book, id).and_then(|k| k.call.forwarded.clone()) {
-                    cancelled_forwarded.push((fwd.org, fwd.to.member, id.clone()));
+            if let Entry::Came { id, outcome } = &entry {
+                if let Some(k) = kept(&book, id) {
+                    if let Some(fwd) = k.call.forwarded.clone() {
+                        cancelled_forwarded.push((fwd.org, fwd.to.member, id.clone()));
+                    }
+                    if outcome.result == CallResult::Withdrawn && k.call.state == CallState::Open {
+                        withdrawn_calls.push(k.call.clone());
+                    }
                 }
             }
             self.write(&mut book, entry);
         }
         drop(book);
+        let now_settled = epoch_ms();
+        for call in &withdrawn_calls {
+            let work_id = call
+                .work_id
+                .as_deref()
+                .and_then(|raw| raw.trim().trim_start_matches('#').parse::<u64>().ok());
+            let harness = (!call.asker.cli.trim().is_empty()).then_some(call.asker.cli.as_str());
+            let waited_ms = now_settled.saturating_sub(call.raised_at);
+            (core.repo_above().ask_settled)(
+                core,
+                &call.id,
+                work_id,
+                harness,
+                waited_ms,
+                true,
+                None,
+                !call.options.is_empty(),
+                None,
+                &call.asker.agent_id,
+            );
+        }
         if let Some(arc) = core.arc() {
             for (org, member, id) in cancelled_forwarded {
                 (core.repo_above().peer_cancel_forwarded_ask)(&arc, org, member, id);
@@ -906,6 +1022,29 @@ impl PersonCalls {
                 Source::Raised | Source::Forwarded { .. } => None,
             })
             .collect()
+    }
+
+    /// Whether `id` is backed by questions and every one of them has already closed.
+    pub(super) fn all_questions_closed(&self, core: &Core, id: &str) -> bool {
+        let ids: Vec<String> = {
+            let book = self.book.locked();
+            let Some(kept) = kept(&book, id) else {
+                return false;
+            };
+            if !matches!(kept.source, Source::Question(_)) {
+                return false;
+            }
+            kept.sources()
+                .filter_map(|source| match source {
+                    Source::Question(id) => Some(id.clone()),
+                    Source::Raised | Source::Forwarded { .. } => None,
+                })
+                .collect()
+        };
+        !ids.is_empty()
+            && ids
+                .iter()
+                .all(|id| !(core.repo_above().questions_is_open)(core, id))
     }
 
     /// Takes the person's answer to the open call `id`, which waits for what came of it.
@@ -1206,7 +1345,7 @@ pub fn snooze(core: &Core, peer: &Peer, params: SnoozeCallParams) -> CoreResult<
         calls.apply_recorded(&mut book, entry);
     }
     (core.repo_above().board_ask_snooze_changed)(core, &project, task_id, &call_id);
-    calls.changed(core);
+    calls.changed_now(core);
     Ok(())
 }
 
@@ -1606,6 +1745,7 @@ pub fn check_forwardable(core: &Core, peer: &Peer, id: &str) -> CoreResult<Perso
             || key.starts_with(ORG_WAITING)
             || key.starts_with(TEAMMATE_TRUST)
             || key.starts_with(TEAMMATE_SHARE)
+            || key.starts_with(ORG_PROJECT_REQUEST)
             || super::desktop_holds::DesktopHolds::is_key(key)
         {
             return Err("System asks stay local".into());
@@ -1786,6 +1926,7 @@ pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
             work: share.work,
             task_id: None,
             work_id: None,
+            org_project_request: None,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -1895,20 +2036,16 @@ pub fn raise_teammate_work_request(core: &Core, req: TeammateWorkRequest) -> Str
             assumption: None,
             options: vec![
                 CallOption {
-                    id: "research".to_owned(),
-                    label: "Research".to_owned(),
-                    detail: Some("Create a task and ask @Chief to research this".to_owned()),
+                    id: "accept".to_owned(),
+                    label: "Hand to @Chief".to_owned(),
+                    detail: Some(
+                        "Send this request to @Chief to inspect, route, or triage".to_owned(),
+                    ),
                     picture: None,
                 },
                 CallOption {
-                    id: "build".to_owned(),
-                    label: "Build".to_owned(),
-                    detail: Some("Create a task and ask @Chief to build this".to_owned()),
-                    picture: None,
-                },
-                CallOption {
-                    id: "discard".to_owned(),
-                    label: "Discard".to_owned(),
+                    id: "decline".to_owned(),
+                    label: "Decline".to_owned(),
                     detail: Some("Decline and notify the sender".to_owned()),
                     picture: None,
                 },
@@ -1936,6 +2073,7 @@ pub fn raise_teammate_work_request(core: &Core, req: TeammateWorkRequest) -> Str
             }),
             task_id: None,
             work_id: None,
+            org_project_request: None,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -1953,6 +2091,140 @@ pub fn raise_teammate_work_request(core: &Core, req: TeammateWorkRequest) -> Str
         .note_if_batched(&newly_raised, taste_today, now);
     calls.changed(core);
     id
+}
+
+/// An incoming org project request surfaced as an Ask for authorized approvers.
+pub struct OrgProjectRequestAsk {
+    pub project: String,
+    pub key: String,
+    pub title: String,
+    pub headline: String,
+    pub question: String,
+    pub context: Option<String>,
+    pub asker_name: String,
+    pub from_person: Option<Teammate>,
+    pub metadata: sikemux_view::org_catalog::OrgProjectRequestCall,
+}
+
+/// Raises an incoming org project request ask, deduplicated by `ask.key`.
+pub fn raise_org_project_request(core: &Core, ask: OrgProjectRequestAsk) -> String {
+    let calls = core.person_calls();
+    let (id, newly_raised) = {
+        let mut book = calls.book.locked();
+        if let Some(existing) = book.iter().find(|kept| {
+            kept.call.state == CallState::Open && kept.key.as_deref() == Some(ask.key.as_str())
+        }) {
+            return existing.call.id.clone();
+        }
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let call = PersonCall {
+            id: id.clone(),
+            project: ask.project,
+            can_hand_back: false,
+            title: Some(ask.title),
+            asker: CallAsker {
+                agent_id: String::new(),
+                name: ask.asker_name,
+                cli: String::new(),
+                chief: false,
+            },
+            joined: Vec::new(),
+            about: None,
+            from_person: ask.from_person,
+            from_note: ask.metadata.reason.clone(),
+            forwarded: None,
+            returned_by: None,
+            page: None,
+            more_pages: Vec::new(),
+            shown_in: Vec::new(),
+            link: None,
+            tab: None,
+            front: None,
+            question: ask.question,
+            headline: ask.headline,
+            context: ask.context,
+            assumption: None,
+            options: vec![
+                CallOption {
+                    id: "approve".to_owned(),
+                    label: "Approve".to_owned(),
+                    detail: None,
+                    picture: None,
+                },
+                CallOption {
+                    id: "reject".to_owned(),
+                    label: "Reject".to_owned(),
+                    detail: None,
+                    picture: None,
+                },
+            ],
+            pick: None,
+            against: None,
+            evidence: Vec::new(),
+            opened: Vec::new(),
+            action: None,
+            brief: None,
+            place: None,
+            multi: false,
+            raised_at: epoch_ms(),
+            state: CallState::Open,
+            snoozed_until: None,
+            answer: None,
+            outcome: None,
+            proof: None,
+            lane: AttentionLane::Immediate,
+            deck_release_at: None,
+            outbound_hold: false,
+            work: None,
+            task_id: None,
+            work_id: None,
+            org_project_request: Some(ask.metadata),
+        };
+        let raised = Entry::Raised {
+            call: Box::new(call.clone()),
+            source: Source::Raised,
+            also: Vec::new(),
+            key: Some(ask.key),
+            yes: None,
+        };
+        calls.write(&mut book, raised);
+        (id, call)
+    };
+    let now = epoch_ms();
+    let taste_today = taste_answered_today(core, now);
+    core.attention()
+        .note_if_batched(&newly_raised, taste_today, now);
+    calls.changed(core);
+    id
+}
+
+/// Settles any open org project request ask matching `key` with `result`.
+pub fn settle_org_project_request(core: &Core, key: &str, result: CallResult) -> bool {
+    let calls = core.person_calls();
+    let targets: Vec<String> = {
+        let book = calls.book.locked();
+        book.iter()
+            .filter(|kept| kept.call.state == CallState::Open && kept.key.as_deref() == Some(key))
+            .map(|kept| kept.call.id.clone())
+            .collect()
+    };
+    if targets.is_empty() {
+        return false;
+    }
+    {
+        let mut book = calls.book.locked();
+        for id in targets {
+            calls.write(
+                &mut book,
+                Entry::Came {
+                    id,
+                    outcome: outcome(result),
+                },
+            );
+        }
+    }
+    calls.changed(core);
+    true
 }
 
 /// Raises a call received from a teammate on the receiver's Story Deck.
@@ -2192,6 +2464,7 @@ mod tests {
             work: None,
             task_id: None,
             work_id: None,
+            org_project_request: None,
         }
     }
 

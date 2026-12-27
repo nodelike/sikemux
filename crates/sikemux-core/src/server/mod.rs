@@ -4,6 +4,7 @@ pub use sikemux_remote::server::account;
 pub use sikemux_remote::server::registry;
 pub(crate) use sikemux_serve::server::above;
 pub(crate) use sikemux_serve::server::access;
+pub use sikemux_serve::server::access::APP_ONLY;
 mod activity;
 pub mod advisor;
 pub(crate) use sikemux_serve::server::agent;
@@ -85,8 +86,10 @@ mod goals;
 #[cfg(unix)]
 mod handover;
 pub mod harness;
+pub mod headless_browser;
 mod hooks;
 mod org_spaces;
+pub(crate) mod peer_a2a;
 pub(crate) mod peer_send;
 pub(crate) mod peer_work;
 mod servers_calls;
@@ -94,6 +97,7 @@ mod team_presence;
 mod teammate_asks;
 pub(crate) mod yolo_policy;
 pub use sikemux_remote::server::host;
+pub mod host_doctor;
 pub mod host_mode;
 pub mod host_stats;
 pub mod hosts;
@@ -102,12 +106,15 @@ pub(crate) mod intake;
 pub(crate) use sikemux_remote::server::join;
 pub use sikemux_repo::server::landing;
 pub(crate) use sikemux_serve::server::kept;
+pub(crate) use sikemux_serve::server::project_move;
 pub mod launching;
 pub mod layout;
 mod left_behind;
 mod lifecycle;
 mod line;
 mod long_watch;
+pub(crate) mod org_ops;
+pub(crate) mod project_mgmt;
 pub use sikemux_chat::server::mcp_apps;
 pub(crate) use sikemux_repo::server::listed;
 pub use sikemux_repo::server::lsp;
@@ -119,6 +126,7 @@ pub mod memory;
 pub mod messages;
 pub(crate) use sikemux_chat::server::model_proxy;
 pub use sikemux_workspace::server::model_providers;
+pub(crate) mod merge_projects;
 pub mod mods;
 pub mod move_agent;
 pub mod rename_project;
@@ -189,6 +197,7 @@ mod stalls;
 pub mod stash;
 pub mod streams;
 pub mod swarm_safety;
+pub(crate) mod tailscale;
 mod task_list;
 pub mod tasks;
 mod team_told;
@@ -201,6 +210,7 @@ pub mod turn_state;
 mod update_reports;
 pub mod updates;
 pub(crate) mod work;
+pub mod work_graph;
 pub(crate) use sikemux_serve::server::updating;
 mod upgrade;
 pub mod usage;
@@ -611,6 +621,7 @@ impl ServerCore for Core {
                     streams: streams::Streams::default(),
                     look: themes::Look::default(),
                     harness,
+                    headless_browser: headless_browser::HeadlessBrowser::default(),
                     tools: Mutex::new(None),
                     outside: outside::Outside::new(data_dir),
                     hooks: hooks::Hooks::default(),
@@ -636,6 +647,7 @@ impl ServerCore for Core {
                     layouts: layout::Layouts::new(data_dir),
                     inbox: inbox::Turns::new(data_dir),
                     hosts,
+                    tailscale: tailscale::Tailscale::new(data_dir),
                     mods: mods::Mods::new(data_dir),
                     chiefs: chief::Chiefs::new(data_dir),
                     now: now::Now::new(data_dir),
@@ -657,10 +669,15 @@ impl ServerCore for Core {
                     intake: intake::Intake::new(data_dir),
                     exact_call_auth: sikemux_trust::ExactCallAuthGate::new(),
                     mcp_discovery: mcp_discovery::McpDiscoveryIndex::default(),
+                    org_catalog_sync: org_catalog::sync::CatalogSync::default(),
+                    org_ops: org_ops::OrgOps::default(),
+                    project_mgmt: project_mgmt::ProjectMgmt::default(),
+                    work_graph: work_graph::WorkGraph::new(data_dir),
                 }) as sikemux_kernel::Parts,
             ]
         });
         from_app::carry(&core, data_dir);
+        merge_projects::recover(&core);
         board::rekey(&core);
         board::reconcile_orphans(&core);
         let weak_core = Arc::downgrade(&core);
@@ -1090,8 +1107,10 @@ pub(crate) async fn run_core(
         background.extend([
             tokio::spawn(usage::serve(core.clone(), data_dir.clone())),
             tokio::spawn(harness::page_index::serve(core.clone(), data_dir.clone())),
+            tokio::spawn(crate::cloud_state::serve(core.clone(), data_dir.clone())),
             tokio::spawn(harness::pages::serve_uploads(core.clone(), data_dir)),
         ]);
+        merge_projects::watch_expiry(&core);
     }
     background.extend([
         tokio::spawn(poll_sessions(core.clone())),
@@ -1178,7 +1197,14 @@ pub(crate) async fn run_core(
     for task in background {
         task.abort();
     }
+    within_limit(
+        "tailscale shares",
+        Duration::from_secs(2),
+        core.tailscale().shutdown_cleanup(),
+    )
+    .await;
     flush_parts_within(&core, FLUSH_STOP_LIMIT).await;
+    core.headless_browser().shutdown();
     remote::stop_network(&core);
     within_limit("remote access", REMOTE_STOP_LIMIT, remote::stop(&core)).await;
     remote::stop_live(&core);
@@ -1355,6 +1381,18 @@ mod tests {
         )
         .await;
         assert_eq!(discovered.len(), 1, "duplicate port probed once");
+        assert_eq!(discovered[0].provider.id, "omlx");
+        assert!(discovered[0].provider.responses);
+        let anthropic = discovered[0]
+            .provider
+            .anthropic
+            .as_ref()
+            .expect("omlx anthropic api");
+        assert_eq!(anthropic.url, format!("http://127.0.0.1:{probe_port}"));
+        assert!(matches!(
+            anthropic.auth,
+            sikemux_view::model_providers::AnthropicAuth::Bearer
+        ));
         assert_eq!(discovered[0].models, vec!["qwen3-coder-30b".to_owned()]);
 
         let claimed = BTreeSet::from([

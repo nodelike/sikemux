@@ -38,6 +38,14 @@ pub struct PreparedQuery {
     mode: MatchMode,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Query>() <= 32);
+    assert!(std::mem::size_of::<MatchSpan>() <= 32);
+    assert!(std::mem::size_of::<Found>() <= 40);
+    assert!(std::mem::size_of::<PreparedQuery>() <= 72);
+};
+
 enum MatchMode {
     Empty,
     Exact {

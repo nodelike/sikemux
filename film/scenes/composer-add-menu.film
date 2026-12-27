@@ -1,0 +1,33 @@
+# The menu the + opens: files or a folder, and the Stash.
+stage 1440 900
+window 1440 900
+replies chat-headings.json
+prefer themeId aura-noir
+prefer paneBackdrop theme
+prefer starAsked true
+prefer keptRunningNoticeShown true
+project storefront shop
+chat Wren
+title "Plan the local model work"
+trigger "Check the nightly build" 3600
+core addTrigger "{\"prompt\":\"Read the failed checks\",\"when\":{\"kind\":\"every\",\"seconds\":7200},\"wakes\":{\"kind\":\"project\",\"project\":\"$project\"}}"
+say "Plan the local model work for the spare laptops."
+settle 6
+front Wren
+settle 3
+click "Add"
+settle 2
+snap composer-add-menu-dark
+key escape
+settle 1
+prefer themeId aura-day
+settle 3
+click "Add"
+settle 2
+snap composer-add-menu-light
+click "Stash"
+settle 3
+snap composer-add-stash-light
+prefer themeId aura-noir
+settle 3
+snap composer-add-stash-dark

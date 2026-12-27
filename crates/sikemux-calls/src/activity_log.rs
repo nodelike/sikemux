@@ -6,7 +6,7 @@ pub struct CommandUsed {
     pub id: String,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Default)]
+#[derive(Serialize, Deserialize, PartialEq, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityTotals {
     pub sessions: i64,
@@ -47,7 +47,7 @@ pub struct ActivityLevels {
     pub cost_usd: u8,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Default)]
+#[derive(Serialize, Deserialize, PartialEq, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityStreaks {
     pub active_days: usize,
@@ -103,7 +103,7 @@ impl TokenCosts {
     }
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Default)]
+#[derive(Serialize, Deserialize, PartialEq, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivitySummary {
     pub totals: ActivityTotals,

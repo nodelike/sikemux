@@ -2,9 +2,15 @@
 //! what it is called, what runs below it, and its environment.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 /// Past this many processes below one, the rest are left out.
 const MAX_DESCENDANTS: usize = 4_096;
+const MAX_COMMAND_CHARS: usize = 160;
+const INTERPRETERS: [&str; 9] = [
+    "node", "bun", "deno", "python", "ruby", "perl", "sh", "bash", "zsh",
+];
+const SCRIPT_ENDINGS: [&str; 3] = [".js", ".cjs", ".mjs"];
 
 #[cfg(target_os = "macos")]
 mod system {
@@ -872,6 +878,57 @@ pub fn footprint(pid: u32) -> Option<u64> {
 /// The arguments `pid` was started with, its program first.
 pub fn command_line(pid: u32) -> Option<Vec<String>> {
     system::command_line(pid)
+}
+
+/// The command `pid` runs as a person would write it, such as `pnpm dev`.
+pub fn command_text(pid: u32) -> Option<String> {
+    let arguments = command_line(pid)?;
+    let mut arguments = arguments.iter().filter(|argument| !argument.is_empty());
+    let program = arguments.next()?;
+    let mut rest = arguments.peekable();
+    // npm and others write a title such as `npm run dev` over their arguments.
+    let titled = rest.peek().is_none() && program.contains(' ') && !Path::new(program).exists();
+    let mut line = match titled {
+        true => program.trim().to_owned(),
+        // The python3 of a Mac turns into its framework's `Python` once it runs.
+        false if file_name(program) == "Python" => "python3".to_owned(),
+        false => file_name(program).trim_end_matches(".exe").to_owned(),
+    };
+    if runs_scripts(&line) {
+        if let Some(script) = rest.next_if(|script| Path::new(script).is_absolute()) {
+            line = SCRIPT_ENDINGS
+                .iter()
+                .find_map(|ending| file_name(script).strip_suffix(ending))
+                .unwrap_or(file_name(script))
+                .to_owned();
+        }
+    }
+    for argument in rest {
+        if line.chars().count() >= MAX_COMMAND_CHARS {
+            break;
+        }
+        line.push(' ');
+        line.push_str(argument);
+    }
+    if let Some((cut, _)) = line.char_indices().nth(MAX_COMMAND_CHARS) {
+        line.truncate(cut);
+        line.push('…');
+    }
+    Some(line)
+}
+
+fn file_name(path: &str) -> &str {
+    (Path::new(path).file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
+}
+
+/// Whether `program` is started with the script it runs, as `node` is for `/usr/bin/pnpm`.
+fn runs_scripts(program: &str) -> bool {
+    let program = program.trim_end_matches(|end: char| end.is_ascii_digit() || end == '.');
+    INTERPRETERS
+        .iter()
+        .any(|interpreter| program.eq_ignore_ascii_case(interpreter))
 }
 
 /// Every process below `root`, mapped to its parent.

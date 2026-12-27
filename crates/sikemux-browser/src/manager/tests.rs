@@ -851,3 +851,109 @@ async fn open_artifact_never_overwrites_different_or_preserved_tab_and_survives_
         Some(dmg_file.as_path())
     );
 }
+
+#[tokio::test]
+async fn document_ready_unmasks_tab_while_subresources_keep_loading_true() {
+    use crate::burst::Burst;
+    use crate::tab_events::TabListener;
+    use crate::{DocumentEvent, PageLoad, TabEvents, TabStall};
+
+    let manager = BrowserManager::new(Arc::new(StubHost));
+    let agent = "agent-artifact";
+    let tab_id = "tab-artifact";
+    let url = "http://127.0.0.1:4100/pages/14cc51e298c84e87b06f23baaac7f481";
+    {
+        let mut agents = manager.agents.locked();
+        let entry = agents.entry(agent.into()).or_default();
+        entry.strip.insert(
+            tab_id.into(),
+            TabPage {
+                url: url.into(),
+                loading: true,
+                document_ready: false,
+                ..TabPage::default()
+            },
+        );
+        entry.strip.revealing.insert(tab_id.into(), 1);
+    }
+
+    let listener = TabListener {
+        manager: Arc::downgrade(&manager),
+        agent_id: agent.into(),
+        tab_id: tab_id.into(),
+        opened_from: None,
+        popups: Mutex::new(Burst::new(POPUP_LIMIT, POPUP_WINDOW)),
+        downloads: Mutex::new(Burst::new(DOWNLOAD_LIMIT, DOWNLOAD_WINDOW)),
+    };
+
+    // Main navigation starts and commits: still loading, not yet parsed.
+    listener.document(DocumentEvent::Started {
+        navigation: 1,
+        url: url.into(),
+    });
+    listener.loaded(PageLoad {
+        started: true,
+        url: url.into(),
+        can_go_back: false,
+        can_go_forward: false,
+    });
+    let snap = manager.snapshot(agent).unwrap();
+    assert!(snap.tabs[0].loading);
+    assert!(!snap.tabs[0].document_ready);
+
+    // DOMContentLoaded fires while remote images are still fetching: document_ready flips true,
+    // revealing is released, and loading stays true for regular load/wait bookkeeping.
+    listener.document(DocumentEvent::Ready);
+    let snap = manager.snapshot(agent).unwrap();
+    assert!(snap.tabs[0].loading);
+    assert!(snap.tabs[0].document_ready);
+    assert!(manager
+        .agents
+        .locked()
+        .get(agent)
+        .unwrap()
+        .strip
+        .revealing
+        .is_empty());
+
+    // Once subresources finish, loading clears while document_ready stays true.
+    listener.document(DocumentEvent::Finished { navigation: 1 });
+    listener.loaded(PageLoad {
+        started: false,
+        url: url.into(),
+        can_go_back: false,
+        can_go_forward: false,
+    });
+    let snap = manager.snapshot(agent).unwrap();
+    assert!(!snap.tabs[0].loading);
+    assert!(snap.tabs[0].document_ready);
+
+    // A new navigation resets document_ready; a provisional failure settles both flags.
+    listener.document(DocumentEvent::Started {
+        navigation: 2,
+        url: "http://127.0.0.1:4100/pages/next".into(),
+    });
+    let snap = manager.snapshot(agent).unwrap();
+    assert!(snap.tabs[0].loading);
+    assert!(!snap.tabs[0].document_ready);
+
+    listener.document(DocumentEvent::Failed {
+        navigation: 2,
+        url: Some("http://127.0.0.1:4100/pages/next".into()),
+        error: "offline".into(),
+        provisional: true,
+    });
+    let snap = manager.snapshot(agent).unwrap();
+    assert!(!snap.tabs[0].loading);
+    assert!(snap.tabs[0].document_ready);
+
+    // A crash also clears loading and marks document_ready so nothing stays masked.
+    listener.document(DocumentEvent::Started {
+        navigation: 3,
+        url: url.into(),
+    });
+    listener.health(Some(TabStall::Crashed));
+    let snap = manager.snapshot(agent).unwrap();
+    assert!(!snap.tabs[0].loading);
+    assert!(snap.tabs[0].document_ready);
+}

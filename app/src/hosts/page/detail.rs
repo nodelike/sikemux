@@ -2131,9 +2131,9 @@ impl Workbench {
     pub fn close_agent_on(&mut self, place: &Place, id: &str, name: &str, cx: &mut Context<Self>) {
         let (place, id) = (place.clone(), id.to_owned());
         self.confirm(
-            t!("Close {name}?", name = name),
+            t!("End {name}?", name = name),
             t!("It stops what it is running now."),
-            t!("Close"),
+            t!("End it"),
             true,
             move |bench, yes, _, _| {
                 if yes {

@@ -14,9 +14,10 @@ use super::layout::{
 };
 use super::nav::{
     activate, anyway_offered, go, keep_press, keyed_tile, leave, listed_agents, pill_row, primary,
-    recheck_offered, share, usable_agents,
+    recheck_offered, share, team_recheck_offered, usable_agents,
 };
-use super::{Stop, Welcome};
+use super::team::{needs_agent, settled, team_projects};
+use super::{Stage, Stop, Welcome};
 use crate::agents::setup::Found;
 use crate::theme::{self, Tokens};
 use crate::ui::{self, Clicks};
@@ -24,6 +25,7 @@ use crate::workbench::Workbench;
 
 pub(super) fn privacy(
     shares: bool,
+    stage: Stage,
     lit: Option<Stop>,
     room: Room,
     this: &Entity<Workbench>,
@@ -51,7 +53,9 @@ pub(super) fn privacy(
                         .text_color(if on { t.text_primary } else { t.text_secondary })
                         .child(t!("Share usage and crash reports")),
                 )
-                .child(t!("Plan limits are read with each agent's own sign-in.")),
+                .when(stage == Stage::Agents, |words| {
+                    words.child(t!("Plan limits are read with each agent's own sign-in."))
+                }),
         )
         .child(
             div()
@@ -74,9 +78,9 @@ pub(super) struct Poster {
     lines: Vec<AnyElement>,
     extras: Vec<AnyElement>,
     extras_inline: bool,
-    primary: AnyElement,
-    step: usize,
-    dots: bool,
+    primary: Option<AnyElement>,
+    /// Which step this is, when there is more than one to count.
+    step: Option<usize>,
 }
 
 fn said(text: impl Into<SharedString>, ink: Hsla, room: Room) -> AnyElement {
@@ -158,9 +162,11 @@ pub(super) fn poster(
         extras_inline,
         primary,
         step,
-        dots,
     } = poster;
-    if welcome.git_missing {
+    let git_missing = welcome.git_missing
+        && !welcome.team
+        && !matches!(welcome.stage, Stage::Start | Stage::Team);
+    if git_missing {
         let warning = if cfg!(target_os = "macos") {
             t!("Git isn't set up. Run xcode-select --install.")
         } else if cfg!(windows) {
@@ -174,7 +180,7 @@ pub(super) fn poster(
         true => (Vec::new(), extras),
         false => (extras, Vec::new()),
     };
-    let dots = dots.then(|| progress_dots(step, room, &t));
+    let dots = step.map(|step| progress_dots(step, room, &t));
     let closes = (!welcome.required).then(|| {
         let this = this.clone();
         let ink = t.text_primary;
@@ -188,8 +194,8 @@ pub(super) fn poster(
             .clicks(move |_, _, cx| this.update(cx, leave))
             .child(t!("Esc closes"))
     });
-    let size = room.mark_size(welcome.git_missing);
-    let words = room.words_height(welcome.git_missing);
+    let size = room.mark_size(git_missing);
+    let words = room.words_height(git_missing);
     let mark = ui::grain::poster_mark(resolved, room.fit(3., 2.), cx).map(|mark| {
         mark.absolute()
             .left(px(((room.poster_width() - size) / 2.).floor()))
@@ -247,7 +253,7 @@ pub(super) fn poster(
                     div()
                         .flex_none()
                         .mt(px(room.copy_top()))
-                        .h(px(room.copy_height(welcome.git_missing)))
+                        .h(px(room.copy_height(git_missing)))
                         .flex()
                         .flex_col()
                         .gap(px(room.line_gap()))
@@ -281,19 +287,25 @@ pub(super) fn poster(
                                 .items_center()
                                 .gap(px(room.fit(14., 8.)))
                                 .children(inline)
-                                .child(primary),
+                                .children(primary),
                         ),
                 ),
         )
 }
 
-fn back_link(lit: Option<Stop>, room: Room, this: &Entity<Workbench>, t: &Tokens) -> AnyElement {
+fn back_link(
+    label: &'static str,
+    lit: Option<Stop>,
+    room: Room,
+    this: &Entity<Workbench>,
+    t: &Tokens,
+) -> AnyElement {
     let this = this.clone();
     let ink = t.text_primary;
     div()
         .id("welcome-back")
         .role(Role::Button)
-        .aria_label(SharedString::from(t!("Back to Agents")))
+        .aria_label(SharedString::from(t!("Back")))
         .flex()
         .items_center()
         .gap(px(room.fit(9., 6.)))
@@ -314,8 +326,94 @@ fn back_link(lit: Option<Stop>, room: Room, this: &Entity<Workbench>, t: &Tokens
             })
         })
         .child("‹")
-        .child(t!("Agents"))
+        .child(label)
         .into_any_element()
+}
+
+pub(super) fn start_poster(room: Room, t: &Tokens) -> Poster {
+    Poster {
+        back: None,
+        lines: vec![said(
+            t!("Your agents, your team and the work, in one place."),
+            t.text_secondary,
+            room,
+        )],
+        extras: Vec::new(),
+        extras_inline: true,
+        primary: None,
+        step: None,
+    }
+}
+
+pub(super) fn team_poster(
+    bench: &Workbench,
+    welcome: &Welcome,
+    lit: Option<Stop>,
+    room: Room,
+    this: &Entity<Workbench>,
+    t: &Tokens,
+) -> Poster {
+    let empty = team_projects(bench).is_empty();
+    let agent_first = needs_agent(bench, welcome);
+    let words = match (empty, welcome.joining) {
+        (true, true) => "",
+        (true, false) if welcome.join_failed => {
+            t!("Check your connection and try again, or start with your own folders.")
+        }
+        (true, false) if !welcome.refused.is_empty() => {
+            t!("Ask an admin of your team for access, or start with your own folders.")
+        }
+        (true, false) => t!("Ask your team to add you to one, or start with your own folders."),
+        (false, false) if welcome.join_failed => {
+            t!("Some of your team's projects couldn't be read. Choose one of these, or check again.")
+        }
+        (false, _) => t!("Choose where to begin. The others stay in your project list."),
+    };
+    let label = match (empty, agent_first) {
+        (true, _) => t!("Start locally"),
+        (false, true) => t!("Continue"),
+        (false, false) => t!("Open Sikemux"),
+    };
+    let mut extras = Vec::new();
+    if team_recheck_offered(bench, welcome) {
+        extras.push(quiet(
+            "welcome-team-check",
+            t!("Check again").to_owned(),
+            Stop::Recheck,
+            lit,
+            room,
+            this,
+            t,
+        ));
+    } else {
+        extras.push(quiet(
+            "welcome-local",
+            format!("{} ›", t!("Start locally instead")),
+            Stop::Local,
+            lit,
+            room,
+            this,
+            t,
+        ));
+    }
+    let counted = agent_first && !empty && settled(bench, welcome);
+    Poster {
+        back: Some(back_link(t!("Back"), lit, room, this, t)),
+        lines: (!words.is_empty())
+            .then(|| said(words, t.text_secondary, room))
+            .into_iter()
+            .collect(),
+        extras,
+        extras_inline: false,
+        primary: Some(primary_button(
+            label,
+            settled(bench, welcome),
+            room,
+            this,
+            t,
+        )),
+        step: (counted && dots_fit(label, !welcome.required, room)).then_some(0),
+    }
 }
 
 pub(super) fn projects_poster(
@@ -365,13 +463,12 @@ pub(super) fn projects_poster(
     };
     let enabled = can_continue_projects(welcome) && !welcome.opening;
     Poster {
-        back: Some(back_link(lit, room, this, t)),
+        back: Some(back_link(t!("Agents"), lit, room, this, t)),
         lines,
         extras: Vec::new(),
         extras_inline: true,
-        primary: primary_button(label, enabled, room, this, t),
-        step: 1,
-        dots: dots_fit(label, !welcome.required, room),
+        primary: Some(primary_button(label, enabled, room, this, t)),
+        step: dots_fit(label, !welcome.required, room).then_some(1),
     }
 }
 
@@ -502,7 +599,11 @@ pub(super) fn agents_poster(
     let t = Tokens::get(cx).clone();
     let progress = &bench.agent_setup;
     let (sentence, command) = agents_say(bench, welcome, keyboard, &t);
-    let action = t!("Continue").to_owned();
+    let action = match welcome.team {
+        true => t!("Open Sikemux"),
+        false => t!("Continue"),
+    }
+    .to_owned();
     let enabled = usable_agents(bench) > 0;
     let reason = pill_row(bench, welcome)
         .and_then(|row| listed_agents(bench).get(row).copied())
@@ -571,14 +672,20 @@ pub(super) fn agents_poster(
         + DOTS_WIDTH;
     let extras_inline =
         room.text_width() >= EXTRAS_INLINE_WIDTH && beside_button <= room.text_width();
+    let back = (welcome.first != Stage::Agents).then(|| {
+        let before = match welcome.team {
+            true => t!("Projects"),
+            false => t!("Back"),
+        };
+        back_link(before, lit, room, this, &t)
+    });
     Poster {
-        back: None,
+        back,
         lines,
-        dots: dots_fit(&action, !welcome.required, room),
+        step: dots_fit(&action, !welcome.required, room).then_some(usize::from(welcome.team)),
         extras,
         extras_inline,
-        primary: primary_button(action, enabled, room, this, &t),
-        step: 0,
+        primary: Some(primary_button(action, enabled, room, this, &t)),
     }
 }
 

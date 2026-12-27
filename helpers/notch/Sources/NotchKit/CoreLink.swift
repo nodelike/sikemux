@@ -28,12 +28,18 @@ final class CoreLink {
 
     private let socketPath: String
     private let queue = DispatchQueue(label: "com.nodelike.sikemux.notch.core")
+    private let decoder = JSONDecoder()
+    private let encoder = JSONEncoder()
     private var fd: Int32 = -1
     private var source: DispatchSourceRead?
+    private var readChunk = [UInt8](repeating: 0, count: 64 * 1024)
     private var buffer: [UInt8] = []
+    private var readOffset = 0
     private var nextRequest: UInt64 = 1
     private var replies: [UInt64: Reply] = [:]
     private var closed = false
+    private var lastViewPayload: Data?
+    private var lastDecodedView: DeviceView?
     private let pendingViewLock = NSLock()
     private var pendingView: DeviceView?
     private var viewFlushScheduled = false
@@ -80,9 +86,10 @@ final class CoreLink {
             let id = self.nextRequest
             self.nextRequest += 1
             if let reply {
+                let decoder = self.decoder
                 self.replies[id] = { heard in
                     let answer = heard.flatMap { payload in
-                        Result { try JSONDecoder().decode(Answered<A.Answer>.self, from: payload).response }
+                        Result { try decoder.decode(Answered<A.Answer>.self, from: payload).response }
                             .mapError { error in
                                 Self.log("failed to decode \(A.op) reply: \(error)")
                                 return CoreLinkError.refused("the core answered with something the notch cannot read")
@@ -103,7 +110,7 @@ final class CoreLink {
         guard !closed, fd >= 0 else { return }
         let json: Data
         do {
-            json = try JSONEncoder().encode(message)
+            json = try encoder.encode(message)
         } catch {
             Self.log("failed to encode core frame: \(error)")
             return
@@ -139,10 +146,9 @@ final class CoreLink {
 
     private func readAvailable() {
         guard !closed, fd >= 0 else { return }
-        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
         var count: Int
         repeat {
-            count = chunk.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            count = readChunk.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
         } while count < 0 && errno == EINTR
         if count < 0 {
             if errno == EAGAIN || errno == EWOULDBLOCK { return }
@@ -153,26 +159,35 @@ final class CoreLink {
             finish(nil)
             return
         }
-        buffer.append(contentsOf: chunk[0..<count])
-        var offset = 0
-        while !closed, buffer.count - offset >= 4 {
-            let length = buffer[offset..<(offset + 4)].reduce(0) { $0 << 8 | Int($1) }
+        buffer.append(contentsOf: readChunk[0..<count])
+        while !closed, buffer.count - readOffset >= 4 {
+            let length = (Int(buffer[readOffset]) << 24)
+                | (Int(buffer[readOffset + 1]) << 16)
+                | (Int(buffer[readOffset + 2]) << 8)
+                | Int(buffer[readOffset + 3])
             guard length > 0, length <= Self.maxFrameLength else {
                 finish("the core sent a frame of \(length) bytes, which is out of range")
                 return
             }
-            let end = offset + 4 + length
+            let end = readOffset + 4 + length
             guard buffer.count >= end else { break }
-            if buffer[offset + 4] == 0 { handle(Data(buffer[(offset + 5)..<end])) }
-            offset = end
+            if buffer[readOffset + 4] == 0 { handle(Data(buffer[(readOffset + 5)..<end])) }
+            readOffset = end
         }
-        buffer.removeFirst(offset)
+        if readOffset == buffer.count {
+            buffer.removeAll(keepingCapacity: buffer.capacity <= 512 * 1024)
+            readOffset = 0
+        } else if readOffset >= 64 * 1024, readOffset * 2 >= buffer.count {
+            buffer.removeFirst(readOffset)
+            readOffset = 0
+        }
     }
 
     private func handle(_ payload: Data) {
+        if payload == lastViewPayload { return }
         let message: Incoming
         do {
-            message = try JSONDecoder().decode(Incoming.self, from: payload)
+            message = try decoder.decode(Incoming.self, from: payload)
         } catch {
             Self.log("failed to decode core frame: \(error)")
             return
@@ -191,6 +206,9 @@ final class CoreLink {
         case "event":
             guard let event = message.event else { return }
             if case .deviceView(let view) = event {
+                lastViewPayload = payload
+                if let last = lastDecodedView, DeviceView.sameNotchContent(view, last) { return }
+                lastDecodedView = view
                 enqueueView(view)
             } else {
                 DispatchQueue.main.async { self.onEvent?(event) }
@@ -223,6 +241,10 @@ final class CoreLink {
     private func finish(_ reason: String?) {
         guard !closed else { return }
         closed = true
+        lastViewPayload = nil
+        lastDecodedView = nil
+        buffer.removeAll()
+        readOffset = 0
         pendingViewLock.lock()
         pendingView = nil
         pendingViewLock.unlock()

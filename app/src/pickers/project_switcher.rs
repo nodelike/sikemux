@@ -15,6 +15,7 @@ use gpui_kit::{
 use crate::core;
 use crate::hosts::Place;
 use crate::icons::Icon;
+use crate::rail::PlaceMark;
 use crate::theme::{Tokens, SPACE_0, SPACE_2, TEXT_XS};
 use crate::toast;
 use crate::ui;
@@ -37,10 +38,28 @@ pub fn install(cx: &mut App) {
 #[derive(Clone)]
 struct Choice {
     path: String,
+    name: String,
+    mark: PlaceMark,
+    /// A folder Sikemux made for a project; the person never chose where it is.
+    kept: bool,
     /// The project's id, when it is one already.
     project: Option<String>,
     /// The home folder of the host the folder is on.
     home: Option<String>,
+}
+
+impl Choice {
+    /// What the search reads: the folder, ending in the project's name when that is another.
+    fn searched(&self) -> String {
+        let path = tilde(&self.path, self.home.as_deref());
+        if self.kept {
+            self.name.clone()
+        } else if name(&self.path) == self.name {
+            path
+        } else {
+            format!("{path}/{}", self.name)
+        }
+    }
 }
 
 /// The open switcher: its search and the row the keys are on.
@@ -122,6 +141,9 @@ impl ProjectSwitcher {
             .iter()
             .map(|project| Choice {
                 path: project.path.to_string_lossy().into_owned(),
+                name: project.name.clone(),
+                mark: PlaceMark::of_project(bench, Some(project)),
+                kept: project.kept_by_sikemux(),
                 project: Some(project.id.clone()),
                 home: home.clone(),
             })
@@ -131,7 +153,10 @@ impl ProjectSwitcher {
             .map(|entry| entry.path.clone())
             .filter(|path| !open.iter().any(|choice| choice.path == *path))
             .map(|path| Choice {
+                name: name(&path).to_owned(),
                 path,
+                mark: PlaceMark::Folder,
+                kept: false,
                 project: None,
                 home: crate::ui::path::this_home(),
             })
@@ -141,10 +166,7 @@ impl ProjectSwitcher {
         if query.is_empty() {
             return all;
         }
-        let paths: Vec<String> = all
-            .iter()
-            .map(|choice| tilde(&choice.path, choice.home.as_deref()))
-            .collect();
+        let paths: Vec<String> = all.iter().map(Choice::searched).collect();
         crate::fuzzy::rank_paths(&query, &paths, all.len())
             .into_iter()
             .filter_map(|at| all.get(at).cloned())
@@ -223,14 +245,17 @@ impl Render for ProjectSwitcher {
                     let picked = picked.clone();
                     this.update(cx, |switcher, cx| switcher.pick(picked, window, cx))
                 })
-                .child(ui::icon(Icon::Folder, 12.).text_color(t.live))
+                .child(choice.mark.draw(12., cx))
                 .child(list_picker::label(
-                    ui::found(name(&choice.path), &typed, cx),
+                    ui::found(&choice.name, &typed, cx),
                     here,
                     cx,
                 ))
                 .child(list_picker::detail(
-                    tilde(parent(&choice.path), choice.home.as_deref()),
+                    match choice.kept {
+                        true => String::new(),
+                        false => tilde(parent(&choice.path), choice.home.as_deref()),
+                    },
                     cx,
                 ))
                 .when(here, |row| row.child(list_picker::check(cx))),

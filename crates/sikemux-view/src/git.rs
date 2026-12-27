@@ -135,7 +135,7 @@ impl GitFile {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct GitStatus {
     pub branch: String,
     pub upstream: Option<String>,
@@ -156,11 +156,13 @@ impl GitStatus {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveredRepo {
     pub path: String,
     pub name: String,
     pub branch: String,
+    #[serde(default)]
+    pub upstream: bool,
     pub ahead: i32,
     pub behind: i32,
     pub changes: usize,
@@ -168,7 +170,7 @@ pub struct DiscoveredRepo {
 
 /// The repository a project's Git views open on, and the repositories inside the project
 /// folder when it is not one itself.
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct ProjectRepo {
     /// None while the person has to pick among several.
     pub repo: Option<String>,

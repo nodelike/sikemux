@@ -57,7 +57,7 @@ try {
     if (attached.inner?.viewJson) chats[agentId] = JSON.parse(attached.inner.viewJson);
   }
   const calls = {};
-  for (const method of ['questions', 'agentCatalog', 'closedAgents', 'agentSessions', 'codeHostTracked', 'browserTabs']) {
+  for (const method of ['questions', 'agentCatalog', 'agentUsages', 'readAgentUsages', 'closedAgents', 'agentSessions', 'codeHostTracked', 'browserTabs']) {
     calls[method] = JSON.parse(await connection.call(method, '{}'));
   }
   const page = readFileSync(join(root, 'film/scenes/tasks/invoice.jpg')).toString('base64');

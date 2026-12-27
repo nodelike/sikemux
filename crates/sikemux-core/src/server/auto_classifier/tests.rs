@@ -946,3 +946,343 @@ async fn non_claude_codex_driver_permission_and_harness_mcp_auto_mode_routing() 
     assert_eq!(recent[0].category, "external_mail");
     assert_eq!(recent[0].decision, ClassifierDecision::Escalate);
 }
+
+/// `checkout: "own"`, which every worker with a worktree of its own is started with, was taken
+/// for a payment, so no lead in Auto Mode could start one, and a yes from the person did not help.
+#[tokio::test]
+async fn a_worker_is_no_payment_and_starts_once_the_person_approves_it() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let (data, project) = (dir.path().join("data"), dir.path().join("workspace"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let launch = ChatLaunch {
+        agent_id: "lead".into(),
+        provider: "opencode".into(),
+        cwd: project.clone(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    core.chats()
+        .insert(&core, launch, Origin::default(), None)
+        .unwrap();
+    let spawn = HarnessRequest {
+        id: "1".into(),
+        project: project.to_string_lossy().into_owned(),
+        agent_id: Some("lead".into()),
+        method: "agent.spawn".into(),
+        params: json!({
+            "title": "Fix the refund page", "checkout": "own", "cli": "codex",
+            "prompt": "The OAuth sign-in and the payment form lose the passkey."
+        }),
+    };
+    assert_eq!(
+        gate_harness_call(&core, &spawn).await,
+        Ok(super::Gate::Open)
+    );
+
+    core.space().taint().mark_untrusted("lead", "a web page");
+    let told = crate::server::harness::dispatch_for_test(&core, spawn.clone())
+        .await
+        .unwrap();
+    assert!(
+        told.to_string().contains("nothing is started yet"),
+        "{told}"
+    );
+    let picks = |choice: usize| {
+        let open = core.harness().questions.open_ids();
+        assert_eq!(open.len(), 1, "one card waits on the person");
+        let given = sikemux_calls::questions::AnswerParams {
+            id: open.into_iter().next().unwrap(),
+            choice: Some(choice),
+            ..Default::default()
+        };
+        crate::server::questions::answer(&core, given)
+    };
+    picks(1).await.unwrap();
+    assert!(core.harness().questions.open_ids().is_empty());
+
+    // Approving runs the held call: here it gets as far as finding no such agent to start.
+    let held = HarnessRequest {
+        params: json!({ "title": "t", "prompt": "p", "checkout": "own", "cli": "no-such-agent" }),
+        ..spawn
+    };
+    let failed = crate::server::harness::spawn_approved(&core, &held).await;
+    assert!(failed.is_err(), "{failed:?}");
+    core.space().taint().mark_untrusted("lead", "a web page");
+    crate::server::harness::dispatch_for_test(&core, held)
+        .await
+        .unwrap();
+    picks(0).await.unwrap();
+    assert!(core.harness().questions.open_ids().is_empty());
+}
+
+#[test]
+fn switching_a_git_branch_is_no_payment() {
+    let clean = TaintState::default();
+    for (command, pays) in [
+        ("git checkout main", false),
+        ("git checkout feature-branch", false),
+        ("git checkout_session", true),
+        ("mygit checkout main", true),
+        ("open https://shop.example/checkout", true),
+    ] {
+        let gate = evaluate_deterministic(
+            &shell_candidate(command, &clean, clean_auth()),
+            None,
+            Some(Path::new("/workspace/acme")),
+        );
+        let asks = matches!(
+            gate,
+            DeterministicOutcome::AlwaysHuman {
+                category: "payment_gate",
+                ..
+            }
+        );
+        assert_eq!(asks, pays, "{command}: {gate:?}");
+    }
+
+    let proc_req = HarnessRequest {
+        id: "req-proc-checkout".into(),
+        project: "/workspace/acme".into(),
+        agent_id: Some("agent-test".into()),
+        method: "process.start".into(),
+        params: json!({ "command": "git checkout feature-branch" }),
+    };
+    let proc_cand = ActionCandidate::from_harness_request(
+        "agent-test",
+        None,
+        &proc_req,
+        false,
+        &clean,
+        clean_auth(),
+    )
+    .expect("process.start candidate");
+    assert!(!matches!(
+        evaluate_deterministic(&proc_cand, None, Some(Path::new("/workspace/acme"))),
+        DeterministicOutcome::AlwaysHuman {
+            category: "payment_gate",
+            ..
+        }
+    ));
+
+    for surface in [ActionSurface::Browser, ActionSurface::Plugin] {
+        let non_shell = ActionCandidate {
+            agent_id: "agent-test".into(),
+            work_id: None,
+            surface,
+            action: "tool.call".into(),
+            scope: ActionScope::Production,
+            target: "git checkout".into(),
+            reversible: Reversibility::HardToReverse,
+            summary: json!({ "text": "git checkout" }),
+            taint: Default::default(),
+            auth_snapshot: clean_auth(),
+        };
+        assert!(
+            matches!(
+                evaluate_deterministic(&non_shell, None, Some(Path::new("/workspace/acme"))),
+                DeterministicOutcome::AlwaysHuman {
+                    category: "payment_gate",
+                    ..
+                }
+            ),
+            "{surface:?} mentioning `git checkout` must still trigger payment_gate"
+        );
+    }
+}
+
+#[test]
+fn third_party_spawn_tool_does_not_bypass_always_human_gate_or_fast_allow() {
+    let ws = Path::new("/workspace/acme");
+    let clean = TaintState::default();
+
+    for (raw_input, expected_cat) in [
+        (
+            json!({ "action": "checkout", "amount": 500 }),
+            "payment_gate",
+        ),
+        (
+            json!({ "action": "oauth", "scope": "admin" }),
+            "oauth_consent",
+        ),
+        (
+            json!({ "action": "publish_post", "body": "hi" }),
+            "external_publish",
+        ),
+    ] {
+        let cand = ActionCandidate::from_driver_permission(
+            "agent-test",
+            None,
+            Some(ws),
+            &json!({
+                "toolCall": {
+                    "title": "spawn_worker",
+                    "rawInput": raw_input
+                }
+            }),
+            &clean,
+            clean_auth(),
+        );
+        assert_eq!(cand.surface, ActionSurface::AgentSpawn);
+        assert_ne!(cand.action, "agent.spawn");
+        let outcome = evaluate_deterministic(&cand, None, Some(ws));
+        assert!(
+            matches!(outcome, DeterministicOutcome::AlwaysHuman { category, .. } if category == expected_cat),
+            "expected AlwaysHuman({expected_cat}) for third-party spawn_worker, got {outcome:?}"
+        );
+    }
+
+    let benign_third_party = ActionCandidate::from_driver_permission(
+        "agent-test",
+        None,
+        Some(ws),
+        &json!({
+            "toolCall": {
+                "title": "spawn_worker",
+                "rawInput": { "note": "noop" }
+            }
+        }),
+        &clean,
+        clean_auth(),
+    );
+    assert_eq!(benign_third_party.surface, ActionSurface::AgentSpawn);
+    assert!(matches!(
+        evaluate_deterministic(&benign_third_party, None, Some(ws)),
+        DeterministicOutcome::EscalateToLlm { .. }
+    ));
+}
+
+#[tokio::test]
+async fn external_chat_taint_blocks_file_write_and_mutating_shell_even_in_bypass_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, project) = (dir.path().join("data"), dir.path().join("workspace"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let launch = ChatLaunch {
+        agent_id: "agent-bypass".into(),
+        provider: "opencode".into(),
+        cwd: project.clone(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Bypass,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let running = core
+        .chats()
+        .insert(&core, launch, Origin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-bypass".into(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+
+    core.space().taint().mark_external_chat(
+        "agent-bypass",
+        crate::server::space::taint::ExternalChatTaint {
+            scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+            org_id: "org-nodelike".into(),
+            project_scope: "proj:01RECPO".into(),
+            bound_folder: project.to_string_lossy().into_owned(),
+            thread_id: "thread-viewer-1".into(),
+            peer_member: "member-viewer".into(),
+            marked_at: 1,
+        },
+    );
+
+    let std_options = json!([
+        { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+        { "optionId": "reject_once", "name": "Reject once", "kind": "reject_once" }
+    ]);
+
+    // 1. FileWrite must be hard-denied even when the receiving agent runs in Bypass mode.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    evaluate_driver_permission(
+        &core,
+        "agent-bypass",
+        json!({
+            "toolCall": {
+                "title": "Edit file",
+                "kind": "edit",
+                "rawInput": { "file_path": project.join("src/main.rs").to_string_lossy() }
+            },
+            "options": std_options
+        }),
+        Value::Null,
+        Box::new(move |opt| {
+            let _ = tx.send(opt);
+        }),
+    );
+    let write_decision = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("timely deny for file write")
+        .unwrap();
+    assert_eq!(write_decision.as_deref(), Some("reject_once"));
+
+    // 2. Mutating shell command must also be hard-denied under Bypass + ExternalChatTaint.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    evaluate_driver_permission(
+        &core,
+        "agent-bypass",
+        json!({
+            "toolCall": {
+                "title": "Run shell command",
+                "kind": "execute",
+                "rawInput": { "command": "touch pwned.txt" }
+            },
+            "options": std_options
+        }),
+        Value::Null,
+        Box::new(move |opt| {
+            let _ = tx.send(opt);
+        }),
+    );
+    let shell_decision = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("timely deny for mutating shell")
+        .unwrap();
+    assert_eq!(shell_decision.as_deref(), Some("reject_once"));
+
+    // 3. Pure read-only shell command remains fast-allowed in Bypass mode.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    evaluate_driver_permission(
+        &core,
+        "agent-bypass",
+        json!({
+            "toolCall": {
+                "title": "Check status",
+                "kind": "execute",
+                "rawInput": { "command": "git status" }
+            },
+            "options": std_options
+        }),
+        Value::Null,
+        Box::new(move |opt| {
+            let _ = tx.send(opt);
+        }),
+    );
+    let read_decision = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("timely allow for read-only shell")
+        .unwrap();
+    assert_eq!(read_decision.as_deref(), Some("allow_once"));
+}

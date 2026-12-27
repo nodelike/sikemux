@@ -122,7 +122,110 @@ export const schema = {
         "plan.changed",
         "orgs.changed",
         "shares.changed",
+        "catalog.changed",
+        "federation.changed",
+        "dead_drop.ready",
       ],
+    },
+    AccountKeybag: {
+      description:
+        "The account's E2EE keybag and active/revoked Account Root Key slots.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "userId",
+        "version",
+        "arkFingerprint",
+        "updatedBy",
+        "createdAt",
+        "updatedAt",
+        "slots",
+      ],
+      properties: {
+        userId: { type: "string", minLength: 1, maxLength: 128 },
+        version: { type: "integer", minimum: 1, maximum: 2147483647 },
+        arkFingerprint: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        updatedBy: { type: "string", minLength: 1, maxLength: 256 },
+        createdAt: { type: "string", format: "date-time" },
+        updatedAt: { type: "string", format: "date-time" },
+        slots: { type: "array", items: { $ref: "#/$defs/AccountKeySlot" } },
+      },
+    },
+    AccountKeybagPut: {
+      description:
+        "Initialize or replace an account keybag with its wrapped Account Root Key slots.",
+      type: "object",
+      additionalProperties: false,
+      required: ["arkFingerprint", "slots"],
+      properties: {
+        expectedVersion: { type: "integer", minimum: 0, maximum: 2147483647 },
+        arkFingerprint: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        slots: {
+          type: "array",
+          minItems: 1,
+          maxItems: 64,
+          items: { $ref: "#/$defs/AccountKeySlotInput" },
+        },
+      },
+    },
+    AccountKeySlot: {
+      description: "A stored wrapped Account Root Key slot.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "id",
+        "slotType",
+        "slotRef",
+        "wrappedArk",
+        "kdfParams",
+        "aadContext",
+        "createdBy",
+        "revokedAt",
+        "createdAt",
+        "updatedAt",
+      ],
+      properties: {
+        id: {
+          type: "string",
+          pattern:
+            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        },
+        slotType: { $ref: "#/$defs/CloudStateSlotType" },
+        slotRef: { type: ["string", "null"], minLength: 1, maxLength: 256 },
+        wrappedArk: { type: "string", minLength: 16, maxLength: 16384 },
+        kdfParams: { $ref: "#/$defs/CloudStateKdfParams" },
+        aadContext: { type: "string", minLength: 1, maxLength: 512 },
+        createdBy: { type: "string", minLength: 1, maxLength: 256 },
+        revokedAt: { type: ["string", "null"], format: "date-time" },
+        createdAt: { type: "string", format: "date-time" },
+        updatedAt: { type: "string", format: "date-time" },
+      },
+    },
+    AccountKeySlotInput: {
+      description:
+        "A single wrapped Account Root Key slot submitted by a client.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "id",
+        "slotType",
+        "slotRef",
+        "wrappedArk",
+        "kdfParams",
+        "aadContext",
+      ],
+      properties: {
+        id: {
+          type: "string",
+          pattern:
+            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        },
+        slotType: { $ref: "#/$defs/CloudStateSlotType" },
+        slotRef: { type: ["string", "null"], minLength: 1, maxLength: 256 },
+        wrappedArk: { type: "string", minLength: 16, maxLength: 16384 },
+        kdfParams: { $ref: "#/$defs/CloudStateKdfParams" },
+        aadContext: { type: "string", minLength: 1, maxLength: 512 },
+      },
     },
     AccountProfile: {
       description:
@@ -656,6 +759,315 @@ export const schema = {
       required: ["issuer", "macClientId", "authorizeUrl", "scopes"],
       additionalProperties: false,
     },
+    CloudStateCompactRequest: {
+      description:
+        "Atomically swap an object's R2 blob with a newly uploaded compacted AssetSeal snapshot and clear compacted PG deltas.",
+      type: "object",
+      additionalProperties: false,
+      required: ["uploadId", "epoch", "wrappedDek", "contentHmac", "upToSeq"],
+      properties: {
+        uploadId: {
+          type: "string",
+          pattern:
+            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        },
+        epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
+        wrappedDek: { type: "string", minLength: 16, maxLength: 8192 },
+        contentHmac: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        upToSeq: { type: "integer", minimum: 0, maximum: 2147483647 },
+      },
+    },
+    CloudStateCompactResult: {
+      description:
+        "Updated object metadata and count of PG deltas cleared by compaction.",
+      type: "object",
+      additionalProperties: false,
+      required: ["object", "compactedDeltas", "previousR2Deleted"],
+      properties: {
+        object: { $ref: "#/$defs/CloudStateObjectMeta" },
+        compactedDeltas: { type: "integer", minimum: 0, maximum: 2147483647 },
+        previousR2Deleted: { type: "boolean" },
+      },
+    },
+    CloudStateCursor: {
+      description:
+        "Non-negative decimal integer cursor for paging deltas or Key Transparency entries.",
+      type: "string",
+      pattern: "^[0-9]{1,18}$",
+    },
+    CloudStateDelta: {
+      description: "One sealed uncompacted hot-turn delta stored in Postgres.",
+      type: "object",
+      additionalProperties: false,
+      required: ["seq", "epoch", "sealedDelta", "sizeBytes", "createdAt"],
+      properties: {
+        seq: { type: "integer", minimum: 1, maximum: 2147483647 },
+        epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
+        sealedDelta: { type: "string", minLength: 16, maxLength: 262144 },
+        sizeBytes: { type: "integer", minimum: 1, maximum: 262144 },
+        createdAt: { type: "string", format: "date-time" },
+      },
+    },
+    CloudStateDeltaAppend: {
+      description:
+        "Append one sealed hot-turn delta to the Postgres delta buffer before idle R2 compaction.",
+      type: "object",
+      additionalProperties: false,
+      required: ["epoch", "sealedDelta"],
+      properties: {
+        seq: { type: "integer", minimum: 1, maximum: 2147483647 },
+        epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
+        sealedDelta: { type: "string", minLength: 16, maxLength: 262144 },
+      },
+    },
+    CloudStateDeltaList: {
+      description: "Ordered uncompacted hot-turn deltas for an object.",
+      type: "object",
+      additionalProperties: false,
+      required: ["objectId", "scopeId", "deltas"],
+      properties: {
+        objectId: {
+          type: "string",
+          pattern:
+            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        },
+        scopeId: {
+          type: "string",
+          pattern: "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$",
+        },
+        deltas: { type: "array", items: { $ref: "#/$defs/CloudStateDelta" } },
+      },
+    },
+    CloudStateKdfParams: {
+      description:
+        "Public KDF and wrapping parameters needed by a client to derive the slot Key Encryption Key.",
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        algorithm: { type: "string", minLength: 1, maxLength: 64 },
+        salt: { type: "string", minLength: 1, maxLength: 256 },
+        memoryKib: { type: "integer", minimum: 1, maximum: 4194304 },
+        iterations: { type: "integer", minimum: 1, maximum: 10000000 },
+        parallelism: { type: "integer", minimum: 1, maximum: 64 },
+        prfCredentialId: { type: "string", minLength: 1, maxLength: 512 },
+      },
+    },
+    CloudStateObjectDeleteResult: {
+      description:
+        "Confirmation that an object's wrapped DEK was immediately crypto-shredded and its R2 blob deleted or scheduled for sweep.",
+      type: "object",
+      additionalProperties: false,
+      required: ["objectId", "shreddedAt", "r2Deleted"],
+      properties: {
+        objectId: {
+          type: "string",
+          pattern:
+            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        },
+        shreddedAt: { type: "string", format: "date-time" },
+        r2Deleted: { type: "boolean" },
+      },
+    },
+    CloudStateObjectGet: {
+      description:
+        "PII-free object metadata paired with a short-lived presigned R2 GET URL.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "object",
+        "downloadUrl",
+        "downloadExpiresAt",
+        "uncompactedDeltaCount",
+      ],
+      properties: {
+        object: { $ref: "#/$defs/CloudStateObjectMeta" },
+        downloadUrl: { type: "string", format: "uri" },
+        downloadExpiresAt: { type: "string", format: "date-time" },
+        uncompactedDeltaCount: {
+          type: "integer",
+          minimum: 0,
+          maximum: 2147483647,
+        },
+      },
+    },
+    CloudStateObjectList: {
+      description: "PII-free list of active cloud state objects in a scope.",
+      type: "object",
+      additionalProperties: false,
+      required: ["scopeId", "objects"],
+      properties: {
+        scopeId: {
+          type: "string",
+          pattern: "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$",
+        },
+        objects: {
+          type: "array",
+          items: { $ref: "#/$defs/CloudStateObjectMeta" },
+        },
+      },
+    },
+    CloudStateObjectMeta: {
+      description:
+        "Strictly PII-free metadata for an encrypted cloud state object.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "objectId",
+        "scopeId",
+        "tier",
+        "epoch",
+        "wrappedDek",
+        "r2Key",
+        "sizeBytes",
+        "contentHmac",
+        "ttlExpiresAt",
+        "createdAt",
+        "updatedAt",
+      ],
+      properties: {
+        objectId: {
+          type: "string",
+          pattern:
+            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        },
+        scopeId: {
+          type: "string",
+          pattern: "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$",
+        },
+        tier: { $ref: "#/$defs/CloudStateTier" },
+        epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
+        wrappedDek: { type: "string", minLength: 16, maxLength: 8192 },
+        r2Key: { type: "string", minLength: 1, maxLength: 512 },
+        sizeBytes: { type: "integer", minimum: 0 },
+        contentHmac: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        ttlExpiresAt: { type: ["string", "null"], format: "date-time" },
+        createdAt: { type: "string", format: "date-time" },
+        updatedAt: { type: "string", format: "date-time" },
+      },
+    },
+    CloudStateObjectUploadCommit: {
+      description:
+        "Finalize an uploaded R2 object with its wrapped DEK and ciphertext HMAC.",
+      type: "object",
+      additionalProperties: false,
+      required: ["uploadId", "wrappedDek", "contentHmac"],
+      properties: {
+        uploadId: {
+          type: "string",
+          pattern:
+            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        },
+        wrappedDek: { type: "string", minLength: 16, maxLength: 8192 },
+        contentHmac: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        ttlSeconds: { type: "integer", minimum: 60, maximum: 315360000 },
+        noExpiry: {
+          description:
+            "Exempt promoted research source blobs from Tier 2 ephemeral TTL GC (persists ttl_expires_at = null).",
+          type: "boolean",
+        },
+      },
+    },
+    CloudStateObjectUploadStart: {
+      description:
+        "Request a short-lived presigned R2 PUT URL for a sealed AssetSeal object.",
+      type: "object",
+      additionalProperties: false,
+      required: ["scopeId", "tier", "epoch", "sizeBytes"],
+      properties: {
+        objectId: {
+          type: "string",
+          pattern:
+            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        },
+        scopeId: {
+          type: "string",
+          pattern: "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$",
+        },
+        tier: { $ref: "#/$defs/CloudStateTier" },
+        epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
+        sizeBytes: { type: "integer", minimum: 16 },
+        ttlSeconds: { type: "integer", minimum: 60, maximum: 315360000 },
+      },
+    },
+    CloudStateObjectUploadTicket: {
+      description:
+        "Presigned R2 PUT ticket for uploading a sealed object directly to object storage.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "uploadId",
+        "objectId",
+        "scopeId",
+        "tier",
+        "epoch",
+        "r2Key",
+        "uploadUrl",
+        "expiresAt",
+      ],
+      properties: {
+        uploadId: {
+          type: "string",
+          pattern:
+            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        },
+        objectId: {
+          type: "string",
+          pattern:
+            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        },
+        scopeId: {
+          type: "string",
+          pattern: "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$",
+        },
+        tier: { $ref: "#/$defs/CloudStateTier" },
+        epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
+        r2Key: { type: "string", minLength: 1, maxLength: 512 },
+        uploadUrl: { type: "string", format: "uri" },
+        expiresAt: { type: "string", format: "date-time" },
+      },
+    },
+    CloudStateQuota: {
+      description:
+        "Caller's Cloud State storage usage and Tier 2 plan quota. Tier 1 brain is always unlimited.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "plan",
+        "brainUnlimited",
+        "brainBytes",
+        "archiveBytes",
+        "mediaBytes",
+        "tier2UsedBytes",
+        "tier2LimitBytes",
+        "tier2DefaultTtlDays",
+      ],
+      properties: {
+        plan: { $ref: "#/$defs/PlanId" },
+        brainUnlimited: { type: "boolean" },
+        brainBytes: { type: "integer", minimum: 0 },
+        archiveBytes: { type: "integer", minimum: 0 },
+        mediaBytes: { type: "integer", minimum: 0 },
+        tier2UsedBytes: { type: "integer", minimum: 0 },
+        tier2LimitBytes: { type: "integer", minimum: 0 },
+        tier2DefaultTtlDays: {
+          type: ["integer", "null"],
+          minimum: 1,
+          maximum: 3650,
+        },
+      },
+    },
+    CloudStateSlotType: {
+      description:
+        "How an Account Root Key slot is unlocked: hardware device key, WebAuthn Passkey PRF, offline recovery phrase, passphrase, or ephemeral web session.",
+      type: "string",
+      enum: ["device", "prf", "recovery", "passphrase", "web_session"],
+    },
+    CloudStateTier: {
+      description:
+        "Storage tier for a cloud state object. Brain is unlimited on every plan; archive and media count toward Tier 2 quota.",
+      type: "string",
+      enum: ["brain", "archive", "media"],
+    },
     Currency: {
       description:
         "An ISO 4217 code, in lowercase. The catalog prices in usd; a provider may charge in the buyer's own.",
@@ -1030,6 +1442,9 @@ export const schema = {
           format: "uri",
         },
         createdAt: { type: "string", format: "date-time" },
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        triggerId: { type: "string", minLength: 1, maxLength: 128 },
+        sealPubkeyId: { type: "string", minLength: 1, maxLength: 128 },
       },
       required: ["id", "url", "createdAt"],
       additionalProperties: false,
@@ -1046,7 +1461,26 @@ export const schema = {
       description:
         "A host asks for a webhook address that reaches it wherever it is.",
       type: "object",
-      properties: { token: { $ref: "#/$defs/HookToken" } },
+      properties: {
+        token: { $ref: "#/$defs/HookToken" },
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        triggerId: { type: "string", minLength: 1, maxLength: 128 },
+        sealPubkeyId: { type: "string", minLength: 1, maxLength: 128 },
+        sealPubkey: {
+          description:
+            "Scope public seal key (`<x25519_b64url>` or `<x25519_b64url>.<mlkem768_b64url>`) for edge sealed-box encryption at ingress.",
+          type: "string",
+          minLength: 32,
+          maxLength: 4096,
+          pattern: "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)?$",
+        },
+        requiredCapabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 32,
+        },
+        ttlSeconds: { type: "integer", minimum: 60, maximum: 2592000 },
+      },
       required: ["token"],
       additionalProperties: false,
     },
@@ -1060,6 +1494,13 @@ export const schema = {
       },
       required: ["type", "reconnectAfterMs"],
       additionalProperties: false,
+    },
+    HookCapability: {
+      description:
+        "An opaque capability tag required by a webhook or advertised by a host.",
+      type: "string",
+      minLength: 1,
+      maxLength: 128,
     },
     HookChallenge: {
       description:
@@ -1079,6 +1520,7 @@ export const schema = {
       oneOf: [
         { $ref: "#/$defs/HookHello" },
         { $ref: "#/$defs/HookDone" },
+        { $ref: "#/$defs/TriggerDone" },
         { $ref: "#/$defs/HookPong" },
       ],
       discriminator: { propertyName: "type" },
@@ -1180,6 +1622,23 @@ export const schema = {
           maxLength: 1398104,
           pattern: "^[A-Za-z0-9+/]*={0,2}$",
         },
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        triggerId: { type: "string", minLength: 1, maxLength: 128 },
+        fencingEpoch: { type: "integer", minimum: 0 },
+        sealPubkeyId: { type: "string", minLength: 1, maxLength: 128 },
+        sealedPayload: {
+          description:
+            "Opaque edge-sealed webhook payload encrypted at cloud ingress under the scope's seal public key.",
+          type: "string",
+          minLength: 64,
+          maxLength: 2097152,
+          pattern: "^[A-Za-z0-9_-]+$",
+        },
+        requiredCapabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 32,
+        },
       },
       required: [
         "id",
@@ -1206,6 +1665,7 @@ export const schema = {
         type: { const: "done" },
         id: { $ref: "#/$defs/HookDeliveryId" },
         handled: { type: "boolean" },
+        fencingEpoch: { type: "integer", minimum: 0 },
       },
       required: ["type", "id", "handled"],
       additionalProperties: false,
@@ -1229,6 +1689,17 @@ export const schema = {
         role: { $ref: "#/$defs/HookRole" },
         key: { $ref: "#/$defs/DeviceKey" },
         signature: { type: "string", pattern: "^[0-9a-f]{128}$" },
+        scopeIds: {
+          type: "array",
+          items: { $ref: "#/$defs/HookScopeId" },
+          maxItems: 256,
+        },
+        capabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 128,
+        },
+        priority: { type: "integer", minimum: -1000, maximum: 1000 },
       },
       required: ["type", "role", "key", "signature"],
       additionalProperties: false,
@@ -1273,6 +1744,12 @@ export const schema = {
       type: "string",
       enum: ["host"],
     },
+    HookScopeId: {
+      description:
+        "Scope that owns a webhook (`personal:*`, `org:*`, `space:*`, `project:*`).",
+      type: "string",
+      pattern: "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$",
+    },
     HookServerMessage: {
       description: "What the server sends on a webhook connection.",
       type: "object",
@@ -1280,6 +1757,8 @@ export const schema = {
         { $ref: "#/$defs/HookChallenge" },
         { $ref: "#/$defs/HookReady" },
         { $ref: "#/$defs/HookDelivered" },
+        { $ref: "#/$defs/TriggerDelivered" },
+        { $ref: "#/$defs/TriggerWaitingCapability" },
         { $ref: "#/$defs/HookPing" },
         { $ref: "#/$defs/HookBye" },
       ],
@@ -1536,6 +2015,68 @@ export const schema = {
         "signature",
       ],
       additionalProperties: false,
+    },
+    KeyTransparencyEntry: {
+      description:
+        "One hash-chained entry in the append-only Key Transparency audit log.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "id",
+        "scopeId",
+        "userId",
+        "eventType",
+        "keyVersion",
+        "ed25519Pub",
+        "x25519Pub",
+        "pqPub",
+        "bindingSignature",
+        "prevHash",
+        "entryHash",
+        "actorUserId",
+        "createdAt",
+      ],
+      properties: {
+        id: { type: "string", pattern: "^[0-9]{1,20}$" },
+        scopeId: {
+          type: ["string", "null"],
+          pattern: "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$",
+        },
+        userId: { type: "string", minLength: 1, maxLength: 128 },
+        eventType: { $ref: "#/$defs/KeyTransparencyEventType" },
+        keyVersion: { type: "integer", minimum: 1, maximum: 2147483647 },
+        ed25519Pub: { type: "string", minLength: 16, maxLength: 512 },
+        x25519Pub: { type: "string", minLength: 16, maxLength: 512 },
+        pqPub: { type: ["string", "null"], minLength: 16, maxLength: 8192 },
+        bindingSignature: { type: "string", minLength: 16, maxLength: 1024 },
+        prevHash: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        entryHash: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        actorUserId: { type: "string", minLength: 1, maxLength: 128 },
+        createdAt: { type: "string", format: "date-time" },
+      },
+    },
+    KeyTransparencyEventType: {
+      description:
+        "Append-only Key Transparency log event for member identity key lifecycle.",
+      type: "string",
+      enum: ["bind", "rotate", "revoke"],
+    },
+    KeyTransparencyLog: {
+      description:
+        "Ordered append-only Key Transparency audit entries for a scope.",
+      type: "object",
+      additionalProperties: false,
+      required: ["scopeId", "entries"],
+      properties: {
+        scopeId: {
+          type: "string",
+          pattern: "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$",
+        },
+        entries: {
+          type: "array",
+          items: { $ref: "#/$defs/KeyTransparencyEntry" },
+        },
+      },
     },
     LiveAck: {
       description: "Every event up to and including id is handled.",
@@ -4021,6 +4562,119 @@ export const schema = {
       type: "string",
       pattern: "^sikemux\\.[a-z0-9-]{1,48}$",
     },
+    PollerKey: {
+      description:
+        "Unique key identifying one poller (mail account, CI run/commit, or Rundeck execution) within a scope.",
+      type: "string",
+      pattern: "^[A-Za-z0-9_.:/@-]{1,256}$",
+    },
+    PollerLease: {
+      description:
+        "Cloud-backed single-poller lease with monotonic epoch fencing.",
+      type: "object",
+      properties: {
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        pollerKey: { $ref: "#/$defs/PollerKey" },
+        holderHostKey: { type: ["string", "null"], pattern: "^[0-9a-f]{64}$" },
+        leaseUntil: { type: "string", format: "date-time" },
+        fencingEpoch: { type: "integer", minimum: 1 },
+        requiredCapabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 32,
+        },
+        updatedAt: { type: "string", format: "date-time" },
+      },
+      required: [
+        "scopeId",
+        "pollerKey",
+        "holderHostKey",
+        "leaseUntil",
+        "fencingEpoch",
+        "requiredCapabilities",
+        "updatedAt",
+      ],
+      additionalProperties: false,
+    },
+    PollerLeaseAcquire: {
+      description:
+        "Request by an authenticated host to acquire or take over a single-poller lease.",
+      type: "object",
+      properties: {
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        pollerKey: { $ref: "#/$defs/PollerKey" },
+        ttlMs: { type: "integer", minimum: 5000, maximum: 300000 },
+        requiredCapabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 32,
+        },
+        hostCapabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 32,
+        },
+      },
+      required: ["scopeId", "pollerKey"],
+      additionalProperties: false,
+    },
+    PollerLeaseAcquireResult: {
+      description:
+        "Outcome of a poller lease acquire attempt, always returning the authoritative lease state.",
+      type: "object",
+      properties: {
+        acquired: { type: "boolean" },
+        lease: { $ref: "#/$defs/PollerLease" },
+      },
+      required: ["acquired", "lease"],
+      additionalProperties: false,
+    },
+    PollerLeaseRelease: {
+      description:
+        "Request to voluntarily release a held poller lease while preserving monotonic fencingEpoch.",
+      type: "object",
+      properties: {
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        pollerKey: { $ref: "#/$defs/PollerKey" },
+        fencingEpoch: { type: "integer", minimum: 1 },
+      },
+      required: ["scopeId", "pollerKey", "fencingEpoch"],
+      additionalProperties: false,
+    },
+    PollerLeaseReleaseResult: {
+      description: "Outcome of a poller lease release.",
+      type: "object",
+      properties: {
+        released: { type: "boolean" },
+        fencingEpoch: { type: "integer", minimum: 1 },
+      },
+      required: ["released"],
+      additionalProperties: false,
+    },
+    PollerLeaseRenew: {
+      description:
+        "Request to renew an active poller lease, fenced by expected fencingEpoch.",
+      type: "object",
+      properties: {
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        pollerKey: { $ref: "#/$defs/PollerKey" },
+        fencingEpoch: { type: "integer", minimum: 1 },
+        ttlMs: { type: "integer", minimum: 5000, maximum: 300000 },
+      },
+      required: ["scopeId", "pollerKey", "fencingEpoch"],
+      additionalProperties: false,
+    },
+    PollerLeaseRenewResult: {
+      description:
+        "Outcome of a poller lease renewal. When fenced out, lease carries the newer authoritative state if present.",
+      type: "object",
+      properties: {
+        renewed: { type: "boolean" },
+        lease: { $ref: "#/$defs/PollerLease" },
+      },
+      required: ["renewed"],
+      additionalProperties: false,
+    },
     ProjectKey: {
       description:
         "A project as the server knows it: the SHA-256, in lowercase hex, of its repository's normalised address. The server never learns the address; a teammate's host matches the hash against its own projects.",
@@ -4196,6 +4850,358 @@ export const schema = {
         quantity: { type: "integer", minimum: 1 },
       },
       required: ["product", "interval", "quantity"],
+      additionalProperties: false,
+    },
+    ScopeEpoch: {
+      description:
+        "Metadata and caller's wrapped key for a generic scope epoch.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "scopeId",
+        "epoch",
+        "ownerUserId",
+        "shareHistory",
+        "rotateRequired",
+        "orgRecoverySlot",
+        "epochHistoryBlob",
+        "createdBy",
+        "createdAt",
+        "rotatedAt",
+        "myWrap",
+        "memberCount",
+      ],
+      properties: {
+        scopeId: {
+          type: "string",
+          pattern: "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$",
+        },
+        epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
+        ownerUserId: { type: "string", minLength: 1, maxLength: 128 },
+        shareHistory: { type: "boolean" },
+        rotateRequired: { type: "boolean" },
+        orgRecoverySlot: {
+          type: ["string", "null"],
+          minLength: 16,
+          maxLength: 32768,
+        },
+        epochHistoryBlob: {
+          type: ["string", "null"],
+          minLength: 16,
+          maxLength: 262144,
+        },
+        createdBy: { type: "string", minLength: 1, maxLength: 256 },
+        createdAt: { type: "string", format: "date-time" },
+        rotatedAt: { type: ["string", "null"], format: "date-time" },
+        myWrap: {
+          anyOf: [{ $ref: "#/$defs/ScopeEpochWrap" }, { type: "null" }],
+        },
+        memberCount: { type: "integer", minimum: 0, maximum: 2147483647 },
+      },
+    },
+    ScopeEpochCreate: {
+      description:
+        "Create the initial epoch or rotate to the next epoch for a generic scope.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "shareHistory",
+        "orgRecoverySlot",
+        "epochHistoryBlob",
+        "wraps",
+      ],
+      properties: {
+        epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
+        shareHistory: { type: "boolean" },
+        orgRecoverySlot: {
+          type: ["string", "null"],
+          minLength: 16,
+          maxLength: 32768,
+        },
+        epochHistoryBlob: {
+          type: ["string", "null"],
+          minLength: 16,
+          maxLength: 262144,
+        },
+        wraps: {
+          type: "array",
+          minItems: 1,
+          maxItems: 500,
+          items: { $ref: "#/$defs/ScopeEpochWrapInput" },
+        },
+      },
+    },
+    ScopeEpochWrap: {
+      description: "A stored scope epoch key wrap for a member.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "memberUserId",
+        "recipientKeyVersion",
+        "wrappedEpochKey",
+        "wrappedBy",
+        "createdAt",
+      ],
+      properties: {
+        memberUserId: { type: "string", minLength: 1, maxLength: 128 },
+        recipientKeyVersion: {
+          type: "integer",
+          minimum: 1,
+          maximum: 2147483647,
+        },
+        wrappedEpochKey: { type: "string", minLength: 16, maxLength: 16384 },
+        wrappedBy: { type: "string", minLength: 1, maxLength: 256 },
+        createdAt: { type: "string", format: "date-time" },
+      },
+    },
+    ScopeEpochWrapInput: {
+      description:
+        "A scope epoch key wrapped to one member's published UserIdentityKey.",
+      type: "object",
+      additionalProperties: false,
+      required: ["memberUserId", "recipientKeyVersion", "wrappedEpochKey"],
+      properties: {
+        memberUserId: { type: "string", minLength: 1, maxLength: 128 },
+        recipientKeyVersion: {
+          type: "integer",
+          minimum: 1,
+          maximum: 2147483647,
+        },
+        wrappedEpochKey: { type: "string", minLength: 16, maxLength: 16384 },
+      },
+    },
+    ScopeEpochWrapsPut: {
+      description:
+        "Upload or update wrapped epoch keys for members of an existing scope epoch.",
+      type: "object",
+      additionalProperties: false,
+      required: ["wraps"],
+      properties: {
+        wraps: {
+          type: "array",
+          minItems: 1,
+          maxItems: 500,
+          items: { $ref: "#/$defs/ScopeEpochWrapInput" },
+        },
+      },
+    },
+    ScopeMember: {
+      description:
+        "An active authorized member of a generic Cloud State scope, with their registered identity key and current epoch wrap presence.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "userId",
+        "role",
+        "keyVersion",
+        "ed25519Pub",
+        "x25519Pub",
+        "pqPub",
+        "bindingSignature",
+        "hasCurrentEpochWrap",
+      ],
+      properties: {
+        userId: { type: "string", minLength: 1, maxLength: 128 },
+        role: { $ref: "#/$defs/ScopeMemberRole" },
+        keyVersion: {
+          type: ["integer", "null"],
+          minimum: 1,
+          maximum: 2147483647,
+        },
+        ed25519Pub: { type: ["string", "null"], minLength: 32, maxLength: 256 },
+        x25519Pub: { type: ["string", "null"], minLength: 32, maxLength: 256 },
+        pqPub: { type: ["string", "null"], minLength: 32, maxLength: 8192 },
+        bindingSignature: {
+          type: ["string", "null"],
+          minLength: 64,
+          maxLength: 512,
+        },
+        hasCurrentEpochWrap: { type: "boolean" },
+      },
+    },
+    ScopeMemberList: {
+      description: "Active authorized members for a generic Cloud State scope.",
+      type: "object",
+      additionalProperties: false,
+      required: ["scopeId", "latestEpoch", "members"],
+      properties: {
+        scopeId: {
+          type: "string",
+          pattern: "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$",
+        },
+        latestEpoch: {
+          type: ["integer", "null"],
+          minimum: 1,
+          maximum: 2147483647,
+        },
+        members: { type: "array", items: { $ref: "#/$defs/ScopeMember" } },
+      },
+    },
+    ScopeMemberRevoke: {
+      description:
+        "Immediately revoke a member from a scope and mark the latest epoch as requiring rotation.",
+      type: "object",
+      additionalProperties: false,
+      required: ["memberUserId"],
+      properties: {
+        memberUserId: { type: "string", minLength: 1, maxLength: 128 },
+      },
+    },
+    ScopeMemberRevokeResult: {
+      description: "Result of revoking a member from a scope.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "scopeId",
+        "memberUserId",
+        "epoch",
+        "rotateRequired",
+        "revokedAt",
+      ],
+      properties: {
+        scopeId: {
+          type: "string",
+          pattern: "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$",
+        },
+        memberUserId: { type: "string", minLength: 1, maxLength: 128 },
+        epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
+        rotateRequired: { type: "boolean" },
+        revokedAt: { type: "string", format: "date-time" },
+      },
+    },
+    ScopeMemberRole: {
+      description: "Role held by an active member of a Cloud State scope.",
+      type: "string",
+      enum: ["owner", "member"],
+    },
+    ScopeTrigger: {
+      description: "A stored Class B cloud-synced trigger.",
+      type: "object",
+      properties: {
+        triggerId: { $ref: "#/$defs/TriggerId" },
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        kind: { $ref: "#/$defs/TriggerKind" },
+        scheduleSpec: { $ref: "#/$defs/TriggerScheduleSpec" },
+        timezone: { type: "string", minLength: 1, maxLength: 128 },
+        nextFireAt: { type: ["string", "null"], format: "date-time" },
+        misfirePolicy: { $ref: "#/$defs/TriggerMisfirePolicy" },
+        requiredCapabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 32,
+        },
+        preferredHostKey: {
+          type: ["string", "null"],
+          pattern: "^[0-9a-f]{64}$",
+        },
+        targetKind: { $ref: "#/$defs/TriggerTargetKind" },
+        epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
+        sealedSpec: {
+          type: "string",
+          minLength: 24,
+          maxLength: 131072,
+          pattern: "^[A-Za-z0-9+/]*={0,2}$",
+        },
+        enabled: { type: "boolean" },
+        pausedReason: { type: ["string", "null"], maxLength: 256 },
+        updatedAt: { type: "string", format: "date-time" },
+        deletedAt: { type: ["string", "null"], format: "date-time" },
+      },
+      required: [
+        "triggerId",
+        "scopeId",
+        "kind",
+        "scheduleSpec",
+        "timezone",
+        "nextFireAt",
+        "misfirePolicy",
+        "requiredCapabilities",
+        "preferredHostKey",
+        "targetKind",
+        "epoch",
+        "sealedSpec",
+        "enabled",
+        "pausedReason",
+        "updatedAt",
+        "deletedAt",
+      ],
+      additionalProperties: false,
+    },
+    ScopeTriggerList: {
+      description: "Triggers in one scope.",
+      type: "object",
+      properties: {
+        triggers: { type: "array", items: { $ref: "#/$defs/ScopeTrigger" } },
+      },
+      required: ["triggers"],
+      additionalProperties: false,
+    },
+    ScopeTriggerPatch: {
+      description: "Partial update for a Class B cloud-synced trigger.",
+      type: "object",
+      properties: {
+        scheduleSpec: { $ref: "#/$defs/TriggerScheduleSpec" },
+        timezone: { type: "string", minLength: 1, maxLength: 128 },
+        misfirePolicy: { $ref: "#/$defs/TriggerMisfirePolicy" },
+        requiredCapabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 32,
+        },
+        preferredHostKey: { $ref: "#/$defs/DeviceKey" },
+        clearPreferredHostKey: { type: "boolean" },
+        targetKind: { $ref: "#/$defs/TriggerTargetKind" },
+        epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
+        sealedSpec: {
+          type: "string",
+          minLength: 24,
+          maxLength: 131072,
+          pattern: "^[A-Za-z0-9+/]*={0,2}$",
+        },
+        enabled: { type: "boolean" },
+        pausedReason: { type: "string", maxLength: 256 },
+        clearPausedReason: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+    ScopeTriggerPut: {
+      description:
+        "Create or replace a Class B cloud-synced trigger whose prompt and targets are E2EE in sealedSpec.",
+      type: "object",
+      properties: {
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        kind: { $ref: "#/$defs/TriggerKind" },
+        scheduleSpec: { $ref: "#/$defs/TriggerScheduleSpec" },
+        timezone: { type: "string", minLength: 1, maxLength: 128 },
+        misfirePolicy: { $ref: "#/$defs/TriggerMisfirePolicy" },
+        requiredCapabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 32,
+        },
+        preferredHostKey: { $ref: "#/$defs/DeviceKey" },
+        targetKind: { $ref: "#/$defs/TriggerTargetKind" },
+        epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
+        sealedSpec: {
+          description:
+            "AES-256-GCM E2EE trigger payload sealed under the Scope Epoch Key, in standard base64.",
+          type: "string",
+          minLength: 24,
+          maxLength: 131072,
+          pattern: "^[A-Za-z0-9+/]*={0,2}$",
+        },
+        enabled: { type: "boolean" },
+        pausedReason: { type: "string", maxLength: 256 },
+      },
+      required: [
+        "scopeId",
+        "kind",
+        "scheduleSpec",
+        "timezone",
+        "targetKind",
+        "epoch",
+        "sealedSpec",
+      ],
       additionalProperties: false,
     },
     Sealed: {
@@ -4613,6 +5619,13 @@ export const schema = {
           type: "string",
           minLength: 1,
           maxLength: 512,
+        },
+        projectId: {
+          description:
+            "Optional org catalog project ID when sharing an org-linked project (including zero-repo projects).",
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
         },
       },
       required: ["org", "project", "host"],
@@ -5112,6 +6125,187 @@ export const schema = {
         "How far Team is open to the account. sold: to start by paying; preview: to start free; kept: not open, but the account is in an org it can read, hand over and leave; shut: not open, and nothing of it is shown.",
       type: "string",
       enum: ["sold", "preview", "kept", "shut"],
+    },
+    TriggerDelivered: {
+      description:
+        "A leased cloud trigger delivery for a capable host. Answer with trigger_done.",
+      type: "object",
+      properties: {
+        type: { const: "trigger_delivery" },
+        delivery: { $ref: "#/$defs/TriggerDelivery" },
+      },
+      required: ["type", "delivery"],
+      additionalProperties: false,
+    },
+    TriggerDelivery: {
+      description:
+        "A leased cloud trigger delivery dispatched to a capable host in the trigger's scope.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/HookDeliveryId" },
+        triggerId: { $ref: "#/$defs/TriggerId" },
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        idempotencyKey: { type: "string", minLength: 1, maxLength: 256 },
+        dueAt: { type: "string", format: "date-time" },
+        kind: { $ref: "#/$defs/TriggerKind" },
+        targetKind: { $ref: "#/$defs/TriggerTargetKind" },
+        epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
+        sealedSpec: {
+          type: "string",
+          minLength: 24,
+          maxLength: 131072,
+          pattern: "^[A-Za-z0-9+/]*={0,2}$",
+        },
+        fencingEpoch: { type: "integer", minimum: 0 },
+        requiredCapabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 32,
+        },
+        attempt: { type: "integer", minimum: 1 },
+      },
+      required: [
+        "id",
+        "triggerId",
+        "scopeId",
+        "idempotencyKey",
+        "dueAt",
+        "kind",
+        "targetKind",
+        "epoch",
+        "sealedSpec",
+        "fencingEpoch",
+        "requiredCapabilities",
+        "attempt",
+      ],
+      additionalProperties: false,
+    },
+    TriggerDone: {
+      description:
+        "The host finished handling (or NACKed) a leased cloud trigger delivery.",
+      type: "object",
+      properties: {
+        type: { const: "trigger_done" },
+        id: { $ref: "#/$defs/HookDeliveryId" },
+        handled: { type: "boolean" },
+        fencingEpoch: { type: "integer", minimum: 0 },
+      },
+      required: ["type", "id", "handled"],
+      additionalProperties: false,
+    },
+    TriggerId: {
+      description: "A cloud-synced trigger's identifier.",
+      type: "string",
+      pattern: "^[A-Za-z0-9_.:-]{1,128}$",
+    },
+    TriggerKind: {
+      description: "Cleartext trigger schedule or source kind.",
+      type: "string",
+      enum: [
+        "once",
+        "daily",
+        "every",
+        "webhook",
+        "mod",
+        "mail",
+        "ci",
+        "rundeck",
+      ],
+    },
+    TriggerMisfirePolicy: {
+      description:
+        "How missed schedule slots are handled when a host or ticker catches up.",
+      type: "string",
+      enum: ["fire_once", "skip", "catch_up_bounded"],
+    },
+    TriggerScheduleSpec: {
+      description:
+        "Cleartext schedule parameters used by the cloud schedule ticker.",
+      type: "object",
+      properties: {
+        atMs: { type: "integer", minimum: 0 },
+        seconds: { type: "integer", minimum: 60, maximum: 31622400 },
+        anchorMs: { type: "integer", minimum: 0 },
+        minute: { type: "integer", minimum: 0, maximum: 1439 },
+        weekdays: {
+          type: "array",
+          items: { type: "integer", minimum: 0, maximum: 6 },
+          maxItems: 7,
+        },
+        cron: { type: "string", minLength: 1, maxLength: 128 },
+      },
+      additionalProperties: false,
+    },
+    TriggerTargetKind: {
+      description:
+        "Cleartext target routing kind for capability-aware failover.",
+      type: "string",
+      enum: ["chief", "role", "work", "board", "chat"],
+    },
+    TriggerWaitingCapability: {
+      description:
+        "A due cloud trigger delivery has no online capable host in its scope.",
+      type: "object",
+      properties: {
+        type: { const: "trigger_waiting_capability" },
+        id: { $ref: "#/$defs/HookDeliveryId" },
+        triggerId: { $ref: "#/$defs/TriggerId" },
+        scopeId: { $ref: "#/$defs/HookScopeId" },
+        dueAt: { type: "string", format: "date-time" },
+        requiredCapabilities: {
+          type: "array",
+          items: { $ref: "#/$defs/HookCapability" },
+          maxItems: 32,
+        },
+      },
+      required: [
+        "type",
+        "id",
+        "triggerId",
+        "scopeId",
+        "dueAt",
+        "requiredCapabilities",
+      ],
+      additionalProperties: false,
+    },
+    UserIdentityKey: {
+      description: "Published public identity key bundle for a user.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "userId",
+        "keyVersion",
+        "ed25519Pub",
+        "x25519Pub",
+        "pqPub",
+        "bindingSignature",
+        "createdAt",
+        "rotatedAt",
+      ],
+      properties: {
+        userId: { type: "string", minLength: 1, maxLength: 128 },
+        keyVersion: { type: "integer", minimum: 1, maximum: 2147483647 },
+        ed25519Pub: { type: "string", minLength: 16, maxLength: 512 },
+        x25519Pub: { type: "string", minLength: 16, maxLength: 512 },
+        pqPub: { type: ["string", "null"], minLength: 16, maxLength: 8192 },
+        bindingSignature: { type: "string", minLength: 16, maxLength: 1024 },
+        createdAt: { type: "string", format: "date-time" },
+        rotatedAt: { type: ["string", "null"], format: "date-time" },
+      },
+    },
+    UserIdentityKeyPut: {
+      description:
+        "Publish or rotate the signed user identity key bundle used to wrap shared scope epoch keys.",
+      type: "object",
+      additionalProperties: false,
+      required: ["ed25519Pub", "x25519Pub", "pqPub", "bindingSignature"],
+      properties: {
+        expectedVersion: { type: "integer", minimum: 0, maximum: 2147483647 },
+        ed25519Pub: { type: "string", minLength: 16, maxLength: 512 },
+        x25519Pub: { type: "string", minLength: 16, maxLength: 512 },
+        pqPub: { type: ["string", "null"], minLength: 16, maxLength: 8192 },
+        bindingSignature: { type: "string", minLength: 16, maxLength: 1024 },
+      },
     },
     Vault: {
       description: "The account's vault, as the host that asked sees it.",

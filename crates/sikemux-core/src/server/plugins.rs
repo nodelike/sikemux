@@ -51,7 +51,7 @@ pub(crate) fn agent_environment(core: &Core, cwd: &Path) -> BTreeMap<String, Str
     let Some(Provided(plugins)) = core.config().plugins else {
         return BTreeMap::new();
     };
-    let project = super::workspace::project_of(cwd, &core.workspaces().project_paths());
+    let project = core.workspaces().project_of(cwd);
     plugins.agent_environment(Path::new(&project))
 }
 
@@ -950,6 +950,8 @@ fn reserved_remote_families(core: &Core) -> HashSet<String> {
         "app_console",
         "desktop_drive",
         "sikemux_drive",
+        "blob",
+        "blob_read",
         "workspace",
         "workspace_inspect",
         "setup",

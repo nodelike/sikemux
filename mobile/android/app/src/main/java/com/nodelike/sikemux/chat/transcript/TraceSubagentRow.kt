@@ -33,6 +33,7 @@ import com.nodelike.sikemux.haptics.Haptics
 internal fun TraceSubagentRow(
     card: SubagentCard,
     scope: TraceScope,
+    modifier: Modifier = Modifier,
 ) = TraceSubagentRow(
     sessionId = card.sessionId,
     name = card.name,
@@ -42,6 +43,7 @@ internal fun TraceSubagentRow(
         },
     state = card.state,
     scope = scope,
+    modifier = modifier,
 )
 
 // A subagent as one line: its mark, name and task, then how it stands. Pressing it opens its own chat.
@@ -52,6 +54,7 @@ internal fun TraceSubagentRow(
     task: String,
     state: SubagentState,
     scope: TraceScope,
+    modifier: Modifier = Modifier,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
@@ -72,7 +75,7 @@ internal fun TraceSubagentRow(
     Row(
         horizontalArrangement = Arrangement.spacedBy(TRACE_GAP),
         verticalAlignment = Alignment.CenterVertically,
-        modifier = tap.fillMaxWidth().heightIn(min = TRACE_ROW_HEIGHT),
+        modifier = modifier.then(tap).fillMaxWidth().heightIn(min = TRACE_ROW_HEIGHT),
     ) {
         Box(contentAlignment = Alignment.CenterStart, modifier = Modifier.width(TRACE_ICON_WIDTH)) {
             SubagentMark(provider = scope.ctx.provider)

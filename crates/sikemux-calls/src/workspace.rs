@@ -12,8 +12,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoveProjectParams {
+    #[serde(default)]
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -24,8 +28,21 @@ pub struct UpdateProjectParams {
 
 impl UpdateProjectParams {
     pub fn space(id: impl Into<String>, space: Option<String>) -> Self {
+        Self::one(id, "space", Value::from(space))
+    }
+
+    pub fn name(id: impl Into<String>, name: String) -> Self {
+        Self::one(id, "name", Value::from(name))
+    }
+
+    /// The projects this one's repositories are also, that the person wants kept apart.
+    pub fn kept_separate(id: impl Into<String>, projects: Vec<String>) -> Self {
+        Self::one(id, "keptSeparate", Value::from(projects))
+    }
+
+    fn one(id: impl Into<String>, key: &str, value: Value) -> Self {
         let mut patch = Map::new();
-        patch.insert("space".to_owned(), Value::from(space));
+        patch.insert(key.to_owned(), value);
         Self {
             id: id.into(),
             patch,
@@ -80,6 +97,53 @@ pub struct AddProjectParams {
     pub name: Option<String>,
     pub id: Option<String>,
     pub space: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectReposParams {
+    pub project_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachProjectRepoParams {
+    pub project_id: String,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetachProjectRepoParams {
+    pub project_id: String,
+    pub repo_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetPrimaryProjectRepoParams {
+    pub project_id: String,
+    pub repo_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachProjectFolderParams {
+    pub project_id: String,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetachProjectFolderParams {
+    pub project_id: String,
+    pub folder_id: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

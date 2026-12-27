@@ -7,6 +7,8 @@ use std::sync::Mutex;
 use sikemux_process::sync::Locked;
 use sikemux_view::workspace::ProjectInfo;
 
+use super::workspace::is_managed_project_in;
+
 #[derive(Clone)]
 struct Placed {
     project_id: String,
@@ -15,42 +17,52 @@ struct Placed {
 
 /// Caches canonicalized project paths so repeated view builds do not hit the disk.
 #[derive(Default)]
-pub struct Reaches(Mutex<HashMap<PathBuf, PathBuf>>);
+pub struct Reaches {
+    cache: Mutex<HashMap<PathBuf, PathBuf>>,
+    data_dir: Option<PathBuf>,
+}
 
 impl Reaches {
+    pub fn with_data_dir(data_dir: Option<&Path>) -> Self {
+        Self {
+            cache: Mutex::new(HashMap::new()),
+            data_dir: data_dir.map(Path::to_path_buf),
+        }
+    }
+
     /// Resolves `path` to its canonical (or lexically normalized) form using the shared cache.
     pub fn resolve_path(&self, path: &Path) -> PathBuf {
-        let mut cache = self.0.locked();
+        let mut cache = self.cache.locked();
         resolve_path(path, &mut cache)
     }
 
     /// Resolves a batch of paths under one lock acquisition so view builds stay fast.
     pub fn with_resolver<R>(&self, f: impl FnOnce(&mut dyn FnMut(&Path) -> PathBuf) -> R) -> R {
-        let mut cache = self.0.locked();
+        let mut cache = self.cache.locked();
         let mut resolve = |path: &Path| resolve_path(path, &mut cache);
         f(&mut resolve)
     }
 
     /// Resolves effective workspace membership on `projects` in place.
     pub fn follow(&self, projects: &mut [ProjectInfo]) {
-        let mut cache = self.0.locked();
+        let mut cache = self.cache.locked();
         prune_cache(&mut cache, projects);
-        follow_with(projects, &mut cache);
+        follow_with(projects, &mut cache, self.data_dir.as_deref());
     }
 
     /// The workspace `path` inherits from its nearest strict ancestor project in `projects`,
     /// or `None` when no ancestor has a workspace or the nearest explicit ancestor is unassigned.
     pub fn inherited_space(&self, path: &Path, projects: &[ProjectInfo]) -> Option<String> {
-        let mut cache = self.0.locked();
+        let mut cache = self.cache.locked();
         let target = resolve_path(path, &mut cache);
-        let placed = explicit_placements(projects, &mut cache);
+        let placed = explicit_placements(projects, &mut cache, self.data_dir.as_deref());
         nearest_placed(&target, &placed).and_then(|parent| parent.space.clone())
     }
 
     /// Clears `space_unassigned` on projects whose nearest explicit ancestor has no workspace,
     /// so stale unassigned overrides disappear once an ancestor leaves its workspace.
     pub fn prune_redundant_unassigned(&self, projects: &mut [ProjectInfo]) {
-        let mut cache = self.0.locked();
+        let mut cache = self.cache.locked();
         prune_cache(&mut cache, projects);
         let mut indexed: Vec<(usize, PathBuf)> = projects
             .iter()
@@ -64,7 +76,8 @@ impl Reaches {
             let Some(project) = projects.get_mut(idx) else {
                 continue;
             };
-            if project.space_home {
+            if project.space_home || is_managed_project_in(self.data_dir.as_deref(), &project.path)
+            {
                 continue;
             }
             if project.space.is_some() && !project.space_followed {
@@ -126,10 +139,11 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
 fn explicit_placements(
     projects: &[ProjectInfo],
     cache: &mut HashMap<PathBuf, PathBuf>,
+    data_dir: Option<&Path>,
 ) -> HashMap<PathBuf, Placed> {
     let mut placed = HashMap::new();
     for project in projects {
-        if project.space_home {
+        if project.space_home || is_managed_project_in(data_dir, &project.path) {
             continue;
         }
         if let Some(space) = project.space.as_ref().filter(|_| !project.space_followed) {
@@ -161,10 +175,14 @@ fn nearest_placed<'a>(path: &Path, placed: &'a HashMap<PathBuf, Placed>) -> Opti
         .find_map(|folder| placed.get(folder))
 }
 
-fn follow_with(projects: &mut [ProjectInfo], cache: &mut HashMap<PathBuf, PathBuf>) {
-    let placed = explicit_placements(projects, cache);
+fn follow_with(
+    projects: &mut [ProjectInfo],
+    cache: &mut HashMap<PathBuf, PathBuf>,
+    data_dir: Option<&Path>,
+) {
+    let placed = explicit_placements(projects, cache, data_dir);
     for project in projects.iter_mut() {
-        if project.space_home {
+        if project.space_home || is_managed_project_in(data_dir, &project.path) {
             project.space_followed = false;
             project.space_parent = None;
             continue;

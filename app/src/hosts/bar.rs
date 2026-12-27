@@ -135,7 +135,7 @@ fn listed(bench: &Workbench, t: &Tokens) -> Vec<Device> {
     let others = bench.linked_hosts().map(|(key, host)| {
         let reach = crate::hosts::reach(bench, host);
         let connected = reach == HostReach::Connected;
-        let there = bench.feeds.host(key).and_then(|feed| feed.view.as_ref());
+        let there = bench.feeds.host(key).and_then(|feed| feed.view.as_deref());
         let tone = match reach {
             _ if danger(bench.host_alert(Some(key), connected)) => Tone::Failed,
             HostReach::Connected => Tone::Ok,

@@ -567,12 +567,14 @@ fn home_of<'a>(homes: &'a HashMap<(Place, String), String>, agent: &'a AgentRow)
     (homes.get(&(agent.place.clone(), agent.project.clone()))).map_or(&agent.project, |home| home)
 }
 
+/// The id of `project`'s chief, on whichever host it lives.
+pub(crate) fn chief_id(project: &ProjectInfo) -> Option<&str> {
+    let home = (project.chief_home.as_ref()).map(|home| home.agent_id.as_str());
+    home.or(project.chief.as_deref())
+}
+
 fn chief_of<'a>(project: &ProjectInfo, agents: &'a [AgentRow]) -> Option<&'a AgentRow> {
-    let home = project
-        .chief_home
-        .as_ref()
-        .map(|home| home.agent_id.as_str());
-    (home.or(project.chief.as_deref())).and_then(|id| agents.iter().find(|agent| agent.id == id))
+    chief_id(project).and_then(|id| agents.iter().find(|agent| agent.id == id))
 }
 
 #[cfg(test)]

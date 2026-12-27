@@ -19,6 +19,9 @@ use sikemux_process::user_environment::shell_var;
 /// What a lookup answers when the account's sign-in has no plan limits to read.
 pub const NO_LIMITS: &str = "This sign-in has no plan limits to read";
 
+/// What a Grok lookup answers when the saved OIDC access token has expired.
+pub const GROK_EXPIRED: &str = "Grok sign-in expired — run grok to refresh";
+
 const SESSION: u64 = 300;
 const WEEK: u64 = 7 * 24 * 60;
 const MONTH: u64 = 30 * 24 * 60;
@@ -35,15 +38,23 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-async fn ask(url: &str, token: &str) -> Result<Option<Value>, String> {
+enum AskOutcome {
+    Body(Value),
+    Unauthorized,
+    NoLimits,
+}
+
+async fn ask(url: &str, token: &str) -> Result<AskOutcome, String> {
     let answer = client()?
         .get(url)
         .bearer_auth(token)
         .send()
         .await
         .map_err(|_| "Could not reach the usage service".to_owned())?;
-    if matches!(answer.status().as_u16(), 401 | 403 | 404) {
-        return Ok(None);
+    match answer.status().as_u16() {
+        401 => return Ok(AskOutcome::Unauthorized),
+        403 | 404 => return Ok(AskOutcome::NoLimits),
+        _ => {}
     }
     let answer = answer.error_for_status().map_err(|error| {
         format!(
@@ -54,7 +65,7 @@ async fn ask(url: &str, token: &str) -> Result<Option<Value>, String> {
     answer
         .json()
         .await
-        .map(Some)
+        .map(AskOutcome::Body)
         .map_err(|_| "The usage service's answer did not read".to_owned())
 }
 
@@ -99,7 +110,7 @@ const GROK_SIGN_INS: &[&str] = &[
     "https://accounts.x.ai/sign-in",
 ];
 
-fn grok_token(home: &Path) -> Option<String> {
+fn grok_points_elsewhere(home: &Path) -> bool {
     let points_elsewhere = |config: &str| {
         config.lines().any(|line| {
             let line = line.trim_start().trim_start_matches('[').trim_start();
@@ -112,9 +123,13 @@ fn grok_token(home: &Path) -> Option<String> {
         })
     };
     let configs = ["config.toml", "managed_config.toml", "requirements.toml"];
-    if configs.iter().any(|name| {
+    configs.iter().any(|name| {
         std::fs::read_to_string(home.join(name)).is_ok_and(|config| points_elsewhere(&config))
-    }) {
+    })
+}
+
+fn grok_sign_in(home: &Path) -> Option<Value> {
+    if grok_points_elsewhere(home) {
         return None;
     }
     let saved = read_json(&home.join("auth.json"))?;
@@ -122,8 +137,52 @@ fn grok_token(home: &Path) -> Option<String> {
     if sign_in.get("auth_mode").and_then(Value::as_str) == Some("api_key") {
         return None;
     }
+    Some(sign_in.clone())
+}
+
+fn grok_token(home: &Path) -> Option<String> {
+    let sign_in = grok_sign_in(home)?;
     let token = sign_in.get("key")?.as_str()?.trim();
     (!token.is_empty()).then(|| token.to_owned())
+}
+
+fn grok_email_in(home: &Path) -> Option<String> {
+    let sign_in = grok_sign_in(home)?;
+    let email = sign_in.get("email")?.as_str()?.trim();
+    if email.is_empty()
+        || email.len() > 254
+        || email
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    let (local, domain) = email.split_once('@')?;
+    (!local.is_empty() && !domain.is_empty() && !domain.contains('@') && domain.contains('.'))
+        .then(|| email.to_owned())
+}
+
+/// The account email Grok recorded alongside its grok.com sign-in, if any.
+pub fn grok_email(config_path: Option<&str>) -> Option<String> {
+    if GROK_ELSEWHERE.iter().any(|name| shell_var(name).is_some()) {
+        return None;
+    }
+    let home = match config_path {
+        Some(folder) => sikemux_process::paths::account_dir(folder),
+        None => AgentKind::Grok.home_root()?,
+    };
+    grok_email_in(&home)
+}
+
+const GROK_BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
+
+async fn grok_at(url: &str, home: &Path) -> Result<Usage, String> {
+    let token = grok_token(home).ok_or(NO_LIMITS)?;
+    match ask(url, &token).await? {
+        AskOutcome::Body(answer) => grok_usage(&answer).ok_or_else(|| NO_LIMITS.to_owned()),
+        AskOutcome::Unauthorized => Err(GROK_EXPIRED.to_owned()),
+        AskOutcome::NoLimits => Err(NO_LIMITS.to_owned()),
+    }
 }
 
 /// Grok's allowance for its billing period, with the sign-in `grok login` saved.
@@ -135,14 +194,7 @@ pub async fn grok(config_path: Option<&str>) -> Result<Usage, String> {
         Some(folder) => sikemux_process::paths::account_dir(folder),
         None => AgentKind::Grok.home_root().ok_or(NO_LIMITS)?,
     };
-    let token = grok_token(&home).ok_or(NO_LIMITS)?;
-    let answer = ask(
-        "https://cli-chat-proxy.grok.com/v1/billing?format=credits",
-        &token,
-    )
-    .await?
-    .ok_or(NO_LIMITS)?;
-    grok_usage(&answer).ok_or_else(|| NO_LIMITS.to_owned())
+    grok_at(GROK_BILLING_URL, &home).await
 }
 
 fn grok_usage(answer: &Value) -> Option<Usage> {
@@ -168,9 +220,9 @@ fn opencode_go_key() -> Option<String> {
 /// OpenCode Go's session, week and month, with the key OpenCode keeps for it.
 pub async fn opencode() -> Result<Usage, String> {
     let key = opencode_go_key().ok_or(NO_LIMITS)?;
-    let answer = ask("https://opencode.ai/zen/go/v1/usage", &key)
-        .await?
-        .ok_or(NO_LIMITS)?;
+    let AskOutcome::Body(answer) = ask("https://opencode.ai/zen/go/v1/usage", &key).await? else {
+        return Err(NO_LIMITS.to_owned());
+    };
     opencode_usage(&answer).ok_or_else(|| NO_LIMITS.to_owned())
 }
 
@@ -340,5 +392,121 @@ mod tests {
         assert!(third_party
             .iter()
             .all(|window| window.used_percent == 100.0));
+    }
+
+    #[test]
+    fn grok_email_reads_oidc_sign_in_and_ignores_api_key_or_custom_config() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join("auth.json"),
+            serde_json::json!({
+                "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
+                    "auth_mode": "oidc",
+                    "email": "builder@example.com",
+                    "key": "synthetic-token"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            grok_email_in(dir.path()).as_deref(),
+            Some("builder@example.com")
+        );
+
+        // API-key mode must not report subscription email.
+        std::fs::write(
+            dir.path().join("auth.json"),
+            serde_json::json!({
+                "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
+                    "auth_mode": "api_key",
+                    "email": "builder@example.com",
+                    "key": "synthetic-key"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(grok_email_in(dir.path()), None);
+
+        // Custom endpoints override points Grok elsewhere.
+        std::fs::write(
+            dir.path().join("auth.json"),
+            serde_json::json!({
+                "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
+                    "auth_mode": "oidc",
+                    "email": "builder@example.com",
+                    "key": "synthetic-token"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[endpoints]\nbase = \"x\"\n",
+        )
+        .unwrap();
+        assert_eq!(grok_email_in(dir.path()), None);
+    }
+
+    #[tokio::test]
+    async fn grok_http_401_reports_expired_session_not_no_limits() {
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn serve_once(status: &'static str, body: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}/v1/billing?format=credits")
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join("auth.json"),
+            serde_json::json!({
+                "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
+                    "auth_mode": "oidc",
+                    "email": "builder@example.com",
+                    "key": "expired-oidc-token"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let url_401 = serve_once(
+            "401 Unauthorized",
+            r#"{"error":"Invalid or expired credentials"}"#,
+        )
+        .await;
+        let err = grok_at(&url_401, dir.path()).await.unwrap_err();
+        assert_eq!(err, GROK_EXPIRED);
+        assert_ne!(err, NO_LIMITS);
+
+        let url_404 = serve_once("404 Not Found", r#"{"error":"not found"}"#).await;
+        assert_eq!(grok_at(&url_404, dir.path()).await.unwrap_err(), NO_LIMITS);
+
+        let url_200 = serve_once(
+            "200 OK",
+            r#"{"config":{"creditUsagePercent":25.0,"currentPeriod":{"type":"PERIOD_WEEKLY","end":"2026-12-30T00:00:00Z"}}}"#,
+        )
+        .await;
+        let ok = grok_at(&url_200, dir.path()).await.unwrap();
+        assert_eq!(ok.provider, "grok");
+        assert_eq!(ok.windows.len(), 1);
+        assert_eq!(ok.windows[0].used_percent, 25.0);
     }
 }

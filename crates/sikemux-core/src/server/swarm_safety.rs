@@ -57,6 +57,8 @@ const ROLLING_WINDOW_MS: u64 = 15 * 60 * 1000;
 const ROLLING_WINDOW_SECS: u64 = ROLLING_WINDOW_MS / 1000;
 /// Damping floor so a tiny burst over 1-2 seconds doesn't spike $/hr to absurd values.
 const MIN_BURN_ELAPSED_MS: u64 = 60 * 1000;
+/// Quantize summary burn-rate evaluation so DeviceView byte deduplication isn't busted every tick.
+const SUMMARY_BURN_BUCKET_MS: u64 = 15 * 1000;
 const MAX_SPEND_EVENTS: usize = 4096;
 const MAX_QUEUED_SPAWNS: usize = 64;
 const MAX_RECENT_MESSAGES: usize = 32;
@@ -81,6 +83,8 @@ impl Part for SwarmSafety {}
 struct State {
     admitted_opening: u32,
     queued: VecDeque<QueuedSpawnEntry>,
+    #[cfg(test)]
+    spawn_wait_override: Option<Duration>,
     frozen: bool,
     frozen_at: Option<u64>,
     freeze_reason: Option<FreezeReason>,
@@ -95,6 +99,10 @@ struct State {
     breaker_baseline_usd: f64,
     project_session_spend: HashMap<String, f64>,
     agent_session_spend: HashMap<String, f64>,
+    agent_work: HashMap<String, (String, u64)>,
+    work_spend_usd: HashMap<(String, u64), f64>,
+    work_budget_max_usd: HashMap<(String, u64), f64>,
+    work_budget_tripped: HashSet<(String, u64)>,
     soft_warn_tripped: bool,
     hard_limit_tripped: bool,
     last_summary_sig: Option<SummarySig>,
@@ -328,7 +336,7 @@ fn memory_snapshot(core: &Core) -> (u64, u64, u64) {
 /// Whether `chat` is actively executing a turn or starting up to run one, rather than sitting
 /// warm/idle, unstarted, waiting on sign-in, or parked waiting on a human permission or ask.
 pub(crate) fn is_chat_actively_working(core: &Core, chat: &chat::Chat) -> bool {
-    if chat.unstarted() || chat.needs_sign_in.load(Ordering::Acquire) {
+    if chat.unstarted() || chat.needs_sign_in.locked().is_some() {
         return false;
     }
     if core.needs_person(chat.agent_id()) {
@@ -486,10 +494,31 @@ impl SwarmSafety {
     pub(crate) fn is_frozen(&self) -> bool {
         self.state.locked().frozen
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_spawn_queue_wait_for_test(&self, wait: Duration) {
+        self.state.locked().spawn_wait_override = Some(wait);
+    }
+
+    pub(crate) fn is_a2a_blocked(&self) -> bool {
+        let state = self.state.locked();
+        state.frozen || state.hard_limit_tripped
+    }
 }
 
 pub(crate) fn is_frozen(core: &Core) -> bool {
     core.swarm_safety().is_frozen()
+}
+
+pub(crate) fn is_a2a_blocked(core: &Core) -> bool {
+    core.swarm_safety().is_a2a_blocked()
+}
+
+#[cfg(test)]
+pub(crate) fn set_a2a_block_for_test(core: &Core, frozen: bool, hard_limit_tripped: bool) {
+    let mut state = core.swarm_safety().state.locked();
+    state.frozen = frozen;
+    state.hard_limit_tripped = hard_limit_tripped;
 }
 
 pub(crate) fn check_not_frozen(core: &Core) -> Result<(), String> {
@@ -508,7 +537,16 @@ pub(crate) async fn admit_spawn(
     core: &Arc<Core>,
     request: SpawnTicketRequest,
 ) -> Result<SpawnPermitGuard, String> {
-    admit_spawn_within(core, request, SPAWN_QUEUE_WAIT).await
+    #[cfg(test)]
+    let wait = core
+        .swarm_safety()
+        .state
+        .locked()
+        .spawn_wait_override
+        .unwrap_or(SPAWN_QUEUE_WAIT);
+    #[cfg(not(test))]
+    let wait = SPAWN_QUEUE_WAIT;
+    admit_spawn_within(core, request, wait).await
 }
 
 async fn admit_spawn_within(
@@ -595,14 +633,15 @@ async fn admit_spawn_within(
 pub(crate) fn recheck(core: &Core) {
     let mut released = Vec::new();
     let mut dropped_closed = false;
-    {
+    let retry_throttled_wakes = core.harness().mailbox.has_throttled_wake_failed();
+    let has_capacity = {
         let mut state = core.swarm_safety().state.locked();
         if !state.queued.is_empty() {
             let before = state.queued.len();
             state.queued.retain(|entry| !entry.release.is_closed());
             dropped_closed = state.queued.len() != before;
         }
-        if !state.frozen && !state.queued.is_empty() {
+        if !state.frozen && (!state.queued.is_empty() || retry_throttled_wakes) {
             let eval = evaluate(core, &state);
             let mut active = eval.active_workers;
             while active < eval.effective_cap {
@@ -618,11 +657,17 @@ pub(crate) fn recheck(core: &Core) {
                 let permit = SpawnPermitGuard::new(&entry.core);
                 released.push((entry.release, permit));
             }
+            retry_throttled_wakes && eval.effective_cap > 0 && active < eval.effective_cap
+        } else {
+            false
         }
-    }
+    };
     let released_any = !released.is_empty();
     for (tx, permit) in released {
         let _ = tx.send(QueueOutcome::Admitted(permit));
+    }
+    if has_capacity {
+        super::messages::capacity_available(core);
     }
     publish(core, released_any || dropped_closed);
 }
@@ -1079,6 +1124,20 @@ fn record_spend_delta(core: &Arc<Core>, agent_id: &str, project: &str, delta_usd
             .agent_session_spend
             .entry(agent_id.to_owned())
             .or_default() += delta_usd;
+        if let Some(work_key) = state.agent_work.get(agent_id).cloned() {
+            let spent = {
+                let entry = state.work_spend_usd.entry(work_key.clone()).or_default();
+                *entry += delta_usd;
+                *entry
+            };
+            if state
+                .work_budget_max_usd
+                .get(&work_key)
+                .is_some_and(|cap| *cap > 0.0 && spent >= *cap)
+            {
+                state.work_budget_tripped.insert(work_key);
+            }
+        }
 
         let breaker_spend = (state.session_spend_usd - state.breaker_baseline_usd).max(0.0);
         if let Some(warn) = prefs.swarm_spend_warn_usd {
@@ -2100,7 +2159,8 @@ fn normalize_relative_path(raw: &str, checkout_root: Option<&str>, project: &str
 
 fn build_summary_locked(core: &Core, state: &mut State, now: u64) -> SwarmSafetySummary {
     let eval = evaluate(core, state);
-    let (_, _, burn_rate_usd_per_hour) = spend_window_rate_locked(state, now);
+    let bucket_now = (now / SUMMARY_BURN_BUCKET_MS) * SUMMARY_BURN_BUCKET_MS;
+    let (_, _, burn_rate_usd_per_hour) = spend_window_rate_locked(state, bucket_now);
     SwarmSafetySummary {
         frozen: state.frozen,
         freeze_reason: state.freeze_reason,
@@ -2124,11 +2184,115 @@ pub(crate) fn summary(core: &Core) -> SwarmSafetySummary {
     summary
 }
 
+pub(crate) fn bind_agent_work(
+    core: &Core,
+    agent_id: &str,
+    project: &str,
+    work_id: u64,
+    max_usd: Option<f64>,
+) {
+    if agent_id.is_empty() || project.is_empty() || work_id == 0 {
+        return;
+    }
+    let key = (project.to_owned(), work_id);
+    let mut state = core.swarm_safety().state.locked();
+    state.agent_work.insert(agent_id.to_owned(), key.clone());
+    if let Some(cap) = max_usd.filter(|cap| cap.is_finite() && *cap > 0.0) {
+        state.work_budget_max_usd.insert(key.clone(), cap);
+        let spent = state.work_spend_usd.get(&key).copied().unwrap_or(0.0);
+        if spent >= cap {
+            state.work_budget_tripped.insert(key);
+        } else {
+            state.work_budget_tripped.remove(&key);
+        }
+    }
+}
+
+pub(crate) fn set_work_budget_max_usd(
+    core: &Core,
+    project: &str,
+    work_id: u64,
+    max_usd: Option<f64>,
+) {
+    if project.is_empty() || work_id == 0 {
+        return;
+    }
+    let key = (project.to_owned(), work_id);
+    let mut state = core.swarm_safety().state.locked();
+    match max_usd.filter(|cap| cap.is_finite() && *cap > 0.0) {
+        Some(cap) => {
+            state.work_budget_max_usd.insert(key.clone(), cap);
+            let spent = state.work_spend_usd.get(&key).copied().unwrap_or(0.0);
+            if spent >= cap {
+                state.work_budget_tripped.insert(key);
+            } else {
+                state.work_budget_tripped.remove(&key);
+            }
+        }
+        None => {
+            state.work_budget_max_usd.remove(&key);
+            state.work_budget_tripped.remove(&key);
+        }
+    }
+}
+
+pub(crate) fn work_of_agent(core: &Core, agent_id: &str) -> Option<(String, u64)> {
+    core.swarm_safety()
+        .state
+        .locked()
+        .agent_work
+        .get(agent_id)
+        .cloned()
+}
+
+#[cfg(test)]
+pub(crate) fn work_spend_usd(core: &Core, project: &str, work_id: u64) -> f64 {
+    core.swarm_safety()
+        .state
+        .locked()
+        .work_spend_usd
+        .get(&(project.to_owned(), work_id))
+        .copied()
+        .unwrap_or(0.0)
+}
+
+fn check_work_budget_locked(state: &State, project: &str, work_id: u64) -> Result<(), String> {
+    let key = (project.to_owned(), work_id);
+    let Some(&max_usd) = state
+        .work_budget_max_usd
+        .get(&key)
+        .filter(|cap| cap.is_finite() && **cap > 0.0)
+    else {
+        return Ok(());
+    };
+    let spent = state.work_spend_usd.get(&key).copied().unwrap_or(0.0);
+    if spent >= max_usd {
+        return Err(format!(
+            "Work #{work_id} spend budget exhausted (${spent:.2} / ${max_usd:.2})"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_work_budget(core: &Core, project: &str, work_id: u64) -> Result<(), String> {
+    let state = core.swarm_safety().state.locked();
+    check_work_budget_locked(&state, project, work_id)
+}
+
+pub(crate) fn check_agent_work_budget(core: &Core, agent_id: &str) -> Result<(), String> {
+    let state = core.swarm_safety().state.locked();
+    let Some((project, work_id)) = state.agent_work.get(agent_id) else {
+        return Ok(());
+    };
+    check_work_budget_locked(&state, project, *work_id)
+}
+
 pub(crate) fn forget_agent(core: &Core, agent_id: &str) {
     {
         let mut state = core.swarm_safety().state.locked();
         state.last_reported_cost.remove(agent_id);
         state.uses_reported_cost.remove(agent_id);
+        state.agent_work.remove(agent_id);
     }
     recheck(core);
 }

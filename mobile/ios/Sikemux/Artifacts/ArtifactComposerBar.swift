@@ -78,6 +78,7 @@ struct ArtifactComposerBar: View {
                 DraftReplyComposer(
                     draft: draft,
                     focus: focus,
+                    target: .artifact(core: core, id: id, agentId: target.agentId),
                     hint: target.hint,
                     canSend: canSend,
                     onSend: { send(to: target) },
@@ -85,18 +86,17 @@ struct ArtifactComposerBar: View {
                     problem: activeProblem ?? (isOpen ? nil : CallWords.notConnected),
                     busy: sending,
                     enabled: isOpen,
-                    floating: false,
-                    core: core,
-                    topStrip: {
-                        artifactContextChip(hasLinkedCall: target.linkedCall != nil, olderVersion: olderVersion)
-                    }
+                    topStrip: AnyView(
+                        artifactContextChip(hasLinkedCall: target.linkedCall != nil, olderVersion: olderVersion))
                 )
             }
             .background(palette.ground)
             .animation(.easeOut(duration: 0.16), value: sentBanner)
             .onChange(of: id) { _, _ in
-                draft.clear()
+                // Words still being spoken or sent keep the draft they started in.
+                draft = .ephemeral()
                 focus.clear()
+                sending = false
                 problemText = nil
                 sentBanner = nil
             }
@@ -175,6 +175,9 @@ struct ArtifactComposerBar: View {
     }
 
     private func send(to target: ArtifactReplyTarget) {
+        let draft = draft
+        // Another artifact on show by the time this one's message is through has a draft of its own.
+        let shown = { draft === self.draft }
         let heldText = draft.text
         let trimmed = heldText.trimmingCharacters(in: .whitespacesAndNewlines)
         let heldTokens = draft.tokens
@@ -205,6 +208,7 @@ struct ArtifactComposerBar: View {
                 if draft.text.isEmpty && draft.attachments.isEmpty {
                     draft.restore(text: heldText, tokens: heldTokens, attachments: uploaded.updated)
                 }
+                guard shown() else { return }
                 if let failure = uploaded.problem { recordProblem(failure) }
                 sending = false
                 Haptics.failure()
@@ -221,6 +225,7 @@ struct ArtifactComposerBar: View {
                         context: contexts
                     )
                 )
+                guard shown() else { return }
                 sending = false
                 Haptics.success()
                 let label =
@@ -232,6 +237,7 @@ struct ArtifactComposerBar: View {
                 if draft.text.isEmpty && draft.attachments.isEmpty {
                     draft.restore(text: heldText, tokens: heldTokens, attachments: uploaded.updated)
                 }
+                guard shown() else { return }
                 recordProblem(problem(error))
                 sending = false
                 Haptics.failure()

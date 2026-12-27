@@ -328,19 +328,52 @@ mod reducer {
         watched
             .update(say("user_message_chunk", "Look"))
             .turn_started();
-        for (kind, piece) in [
-            ("agent_thought_chunk", "Hm"),
-            ("agent_thought_chunk", "m."),
-            ("agent_message_chunk", "Rea"),
-            ("agent_message_chunk", "ding."),
-        ] {
-            watched.update(say(kind, piece));
-        }
+        // `Replay::push` reuses the first chunk's event index when joining consecutive text/thought
+        // chunks, so watched and replayed streams pass the same event index for later splits.
+        let thought_idx = watched.index;
+        watched.fold.apply(
+            thought_idx,
+            ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": ROOT, "update": say("agent_thought_chunk", "Hm") }),
+            watched.at,
+        );
+        watched.fold.apply(
+            thought_idx,
+            ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": ROOT, "update": say("agent_thought_chunk", "m.") }),
+            watched.at,
+        );
+        watched.index += 1;
+        let text_idx = watched.index;
+        watched.fold.apply(
+            text_idx,
+            ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": ROOT, "update": say("agent_message_chunk", "Rea") }),
+            watched.at,
+        );
+        watched.fold.apply(
+            text_idx,
+            ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": ROOT, "update": say("agent_message_chunk", "ding.") }),
+            watched.at,
+        );
+        watched.index += 1;
         watched.update(tool.clone()).update(tool_done.clone());
-        watched
-            .update(say("agent_message_chunk", "Do"))
-            .update(say("agent_message_chunk", "ne."))
-            .turn_completed(Some("end_turn"));
+        let done_idx = watched.index;
+        watched.fold.apply(
+            done_idx,
+            ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": ROOT, "update": say("agent_message_chunk", "Do") }),
+            watched.at,
+        );
+        watched.fold.apply(
+            done_idx,
+            ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": ROOT, "update": say("agent_message_chunk", "ne.") }),
+            watched.at,
+        );
+        watched.index += 1;
+        watched.turn_completed(Some("end_turn"));
 
         let mut replayed = Chat::new();
         replayed
@@ -2280,10 +2313,11 @@ mod row_meta {
             .update(chunk("Wired.", "m2"))
             .turn_completed(None);
         let rows = chat.rows();
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert_eq!(rows[1].meta, None);
+        assert_eq!(rows[2].meta, None);
         assert_eq!(
-            rows[2].meta.as_ref().map(|meta| meta.from.as_str()),
+            rows[3].meta.as_ref().map(|meta| meta.from.as_str()),
             Some(rows[1].id.as_str())
         );
     }
@@ -3597,6 +3631,45 @@ fn a_turn_that_ends_on_a_message_to_another_agent_folds_around_it() {
 }
 
 #[test]
+fn a_failed_call_folds_with_the_rest_of_a_turns_work() {
+    for (closing, stop) in [
+        ("The state lives in stream.rs.", "end_turn"),
+        ("-", "cancelled"),
+    ] {
+        let mut chat = Chat::running();
+        chat.update(say(
+            "agent_thought_chunk",
+            "Reading where the state is kept.",
+        ));
+        for (id, status) in [("t1", "failed"), ("t2", "completed"), ("t3", "failed")] {
+            chat.update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": id,
+                "title": "Read working_state.rs",
+                "kind": "read",
+                "status": status,
+                "rawOutput": "File does not exist."
+            }));
+        }
+        chat.update(say("agent_message_chunk", closing))
+            .turn_completed(Some(stop));
+        let rows = chat.rows();
+        let failed = (rows.iter().flat_map(|row| &row.parts)).filter(|part| {
+            matches!(
+                part,
+                ChatPart::Tool {
+                    failure: Some(_),
+                    ..
+                }
+            )
+        });
+        assert_eq!(failed.count(), 2);
+        assert_eq!(bare_work(&rows), Vec::<&str>::new(), "after {stop}");
+        assert_eq!(rows[0].fold.as_ref().map(|fold| fold.calls), Some(3));
+    }
+}
+
+#[test]
 fn worker_page_notices_are_ignored_in_parent_transcript() {
     let legacy_worker_page = json!({
         "sessionUpdate": "agent_notice",
@@ -4015,6 +4088,308 @@ fn a_command_is_counted_by_what_it_does() {
     assert_eq!(intent("pnpm typecheck:android").0, ToolIntent::Build);
     assert_eq!(intent("git status --short").0, ToolIntent::Git);
     assert_eq!(intent("python page.py").0, ToolIntent::Run);
+}
+
+fn folded_shell_row(command: &str) -> sikemux_view::chat::ToolRow {
+    let mut chat = Chat::running();
+    chat.update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "shell-1",
+        "title": command,
+        "kind": "execute",
+        "status": "in_progress",
+        "rawInput": { "command": command },
+    }));
+    chat.rows()
+        .into_iter()
+        .flat_map(|row| row.parts)
+        .find_map(|part| match part {
+            ChatPart::Tool { tool, .. } => Some(*tool.row),
+            _ => None,
+        })
+        .expect("shell tool row")
+}
+
+#[test]
+fn compound_command_prefers_primary_action_over_setup_and_inspection() {
+    use sikemux_view::chat::ToolIntent;
+
+    // Exact dogfood repro: 7-minute cargo clippy after export + git rev-parse + git grep.
+    let repro = r#"export PATH="$PWD/scripts/bin:$PATH"; git rev-parse HEAD^{tree}; git grep "foo"; cargo clippy --workspace --all-targets"#;
+    let row = folded_shell_row(repro);
+    assert_eq!(row.verb.as_deref(), Some("build"));
+    assert_eq!(row.icon.as_deref(), Some("cube"));
+    assert_eq!(row.target, "cargo clippy");
+    assert_eq!(row.detail.as_deref(), Some("and 2 more"));
+    assert_eq!(row.intent, ToolIntent::Build);
+    assert_eq!(row.activity.as_deref(), Some("build cargo clippy"));
+    assert_eq!(row.within, None);
+
+    // Other primary build/test/deploy/git commands beating setup and inspection.
+    let cases = [
+        (
+            "cd server && git status && pnpm --filter web check",
+            Some("build"),
+            "web",
+            Some("and 1 more"),
+            ToolIntent::Build,
+        ),
+        (
+            "export CI=1; git branch --show-current; npm run test",
+            Some("test"),
+            "npm",
+            Some("and 1 more"),
+            ToolIntent::Test,
+        ),
+        (
+            "which python; ls tests; pytest -q",
+            Some("test"),
+            "pytest",
+            Some("and 1 more"),
+            ToolIntent::Test,
+        ),
+        (
+            "pwd; git log -1; go test ./...",
+            Some("test"),
+            "go",
+            Some("./... · and 1 more"),
+            ToolIntent::Test,
+        ),
+        (
+            "git rev-parse HEAD; xcodebuild -scheme App build",
+            Some("build"),
+            "xcodebuild",
+            Some("App build · and 1 more"),
+            ToolIntent::Build,
+        ),
+        (
+            "cd mobile && git status && ./gradlew testDebugUnitTest",
+            Some("test"),
+            "gradlew",
+            Some("testDebugUnitTest · and 1 more"),
+            ToolIntent::Test,
+        ),
+        (
+            "git rev-parse --short HEAD; docker build -t app:latest .",
+            None,
+            "docker build -t app:latest .",
+            Some("and 1 more"),
+            ToolIntent::Run,
+        ),
+        (
+            "ls; make release",
+            Some("build"),
+            "make release",
+            Some("and 1 more"),
+            ToolIntent::Build,
+        ),
+        (
+            "git status; gh pr checks 42; gh pr merge 42 --rebase --delete-branch",
+            None,
+            "gh pr merge 42 --rebase --delete-branch",
+            Some("and 2 more"),
+            ToolIntent::Run,
+        ),
+        (
+            "git status && git push origin main",
+            Some("push"),
+            "origin main",
+            Some("and 1 more"),
+            ToolIntent::Git,
+        ),
+        (
+            "git rev-parse HEAD && git rebase origin/main",
+            Some("git"),
+            "rebase origin/main",
+            Some("and 1 more"),
+            ToolIntent::Git,
+        ),
+        (
+            "which rustc; cat main.rs; rustc main.rs",
+            None,
+            "rustc main.rs",
+            Some("and 1 more"),
+            ToolIntent::Run,
+        ),
+        (
+            "cd ios && git status && swift build",
+            Some("build"),
+            "swift",
+            Some("and 1 more"),
+            ToolIntent::Build,
+        ),
+        (
+            "export RUST_LOG=info; git rev-parse HEAD; cargo run --bin app",
+            None,
+            "cargo run --bin app",
+            Some("and 1 more"),
+            ToolIntent::Run,
+        ),
+    ];
+
+    for (cmd, verb, target, detail, intent) in cases {
+        let row = folded_shell_row(cmd);
+        assert_eq!(row.verb.as_deref(), verb, "verb for: {cmd}");
+        assert_eq!(row.target, target, "target for: {cmd}");
+        assert_eq!(row.detail.as_deref(), detail, "detail for: {cmd}");
+        assert_eq!(row.intent, intent, "intent for: {cmd}");
+    }
+}
+
+#[test]
+fn single_command_labels_stay_unchanged() {
+    use sikemux_view::chat::ToolIntent;
+
+    let clippy = folded_shell_row("cargo clippy --workspace --all-targets");
+    assert_eq!(clippy.verb.as_deref(), Some("build"));
+    assert_eq!(clippy.icon.as_deref(), Some("cube"));
+    assert_eq!(clippy.target, "cargo clippy");
+    assert_eq!(clippy.detail, None);
+    assert_eq!(clippy.intent, ToolIntent::Build);
+
+    let rev_parse = folded_shell_row("git rev-parse HEAD^{tree}");
+    assert_eq!(rev_parse.verb.as_deref(), Some("git"));
+    assert_eq!(rev_parse.icon.as_deref(), Some("git"));
+    assert_eq!(rev_parse.target, "rev-parse HEAD^{tree}");
+    assert_eq!(rev_parse.detail, None);
+    assert_eq!(rev_parse.intent, ToolIntent::Git);
+
+    let docker = folded_shell_row("docker build -t app .");
+    assert_eq!(docker.verb, None);
+    assert_eq!(docker.icon, None);
+    assert_eq!(docker.target, "docker build -t app .");
+    assert_eq!(docker.detail, None);
+    assert_eq!(docker.intent, ToolIntent::Run);
+
+    let search = folded_shell_row("rg -n 'rows.len()' tests/");
+    assert_eq!(search.verb.as_deref(), Some("search"));
+    assert_eq!(search.target, "rows.len()");
+    assert_eq!(search.detail.as_deref(), Some("tests/"));
+    assert_eq!(search.intent, ToolIntent::Search);
+}
+
+#[test]
+fn compound_command_shell_syntax_edge_cases() {
+    use sikemux_view::chat::ToolIntent;
+
+    // Multiline chain with comment and line continuation.
+    let multiline = r#"# prepare rust toolchain
+export PATH="$PWD/scripts/bin:$PATH"
+git rev-parse HEAD^{tree}
+cargo clippy \
+  --workspace --all-targets"#;
+    let row = folded_shell_row(multiline);
+    assert_eq!(row.verb.as_deref(), Some("build"));
+    assert_eq!(row.target, "cargo clippy");
+    assert_eq!(row.detail.as_deref(), Some("and 1 more"));
+
+    // Heredoc body must not be parsed as shell commands.
+    let heredoc = "cat <<'EOF' > /tmp/note.txt\ncargo test\nEOF\necho done";
+    let row = folded_shell_row(heredoc);
+    assert_eq!(row.target, "cat");
+    assert_eq!(row.intent, ToolIntent::Read);
+    assert_eq!(row.detail, None);
+
+    let heredoc_then_build = "cat <<'EOF' > /tmp/note.txt\nhello; world\nEOF\ncargo clippy";
+    let row = folded_shell_row(heredoc_then_build);
+    assert_eq!(row.verb.as_deref(), Some("build"));
+    assert_eq!(row.target, "cargo clippy");
+    assert_eq!(row.detail.as_deref(), Some("and 1 more"));
+
+    // Pipes count as one step and strip redirections like `2>&1`.
+    let piped = folded_shell_row("cargo clippy --workspace 2>&1 | tail -n 50");
+    assert_eq!(piped.verb.as_deref(), Some("build"));
+    assert_eq!(piped.target, "cargo clippy");
+    assert_eq!(piped.detail, None);
+
+    // Trivial stdin feeder piped into a primary command.
+    let fed = folded_shell_row("yes | pnpm build");
+    assert_eq!(fed.verb.as_deref(), Some("build"));
+    assert_eq!(fed.target, "pnpm");
+    assert_eq!(fed.detail, None);
+
+    // Subshells and brace groups unwrap cleanly.
+    let subshell = folded_shell_row("(cd app && git status && cargo test -p sikemux-fold)");
+    assert_eq!(subshell.verb.as_deref(), Some("test"));
+    assert_eq!(subshell.target, "sikemux-fold");
+    assert_eq!(subshell.detail.as_deref(), Some("and 1 more"));
+
+    let piped_subshell = folded_shell_row("(cd app && cargo clippy --workspace) 2>&1 | tail -n 20");
+    assert_eq!(piped_subshell.verb.as_deref(), Some("build"));
+    assert_eq!(piped_subshell.target, "cargo clippy");
+    assert_eq!(piped_subshell.detail, None);
+
+    let braced = folded_shell_row("{ export FOO=1; cargo check; }");
+    assert_eq!(braced.verb.as_deref(), Some("build"));
+    assert_eq!(braced.target, "cargo check");
+    assert_eq!(braced.detail, None);
+
+    // Quoted strings containing `;`, `&&`, `||`, `|` must not split the command.
+    let quoted_rg = folded_shell_row(r#"rg -n "foo; cargo test && bar || baz | qux" src/"#);
+    assert_eq!(quoted_rg.verb.as_deref(), Some("search"));
+    assert_eq!(quoted_rg.target, "foo; cargo test && bar || baz | qux");
+    assert_eq!(quoted_rg.detail.as_deref(), Some("src/"));
+    assert_eq!(quoted_rg.intent, ToolIntent::Search);
+
+    let quoted_commit = folded_shell_row(r#"git commit -m "fix a && cargo test; c""#);
+    assert_eq!(quoted_commit.verb.as_deref(), Some("commit"));
+    assert_eq!(quoted_commit.target, "fix a && cargo test; c");
+    assert_eq!(quoted_commit.detail, None);
+
+    // Git global flags (`-C /repo`) still classify as inspection so cargo wins.
+    let git_c = folded_shell_row("git -C /repo rev-parse HEAD; cargo test");
+    assert_eq!(git_c.verb.as_deref(), Some("test"));
+    assert_eq!(git_c.target, "cargo");
+    assert_eq!(git_c.detail.as_deref(), Some("and 1 more"));
+
+    // Version checks and setup/echo boilerplate do not inflate `and N more`.
+    let version_setup = folded_shell_row(
+        "export PATH=\"$PWD/scripts/bin:$PATH\"; rustc --version; cargo test && echo done",
+    );
+    assert_eq!(version_setup.verb.as_deref(), Some("test"));
+    assert_eq!(version_setup.target, "cargo");
+    assert_eq!(version_setup.detail, None);
+
+    // Equal-priority inspection chain keeps the first step and counts the rest.
+    let inspect_only = folded_shell_row("git status && git diff --stat");
+    assert_eq!(inspect_only.verb.as_deref(), Some("git"));
+    assert_eq!(inspect_only.target, "status");
+    assert_eq!(inspect_only.detail.as_deref(), Some("and 1 more"));
+
+    // Commands longer than the 240-char wire truncation limit still pick the primary step.
+    let long_pattern = "a".repeat(220);
+    let long_cmd = format!(
+        "export PATH=\"$PWD/scripts/bin:$PATH\"; git rev-parse HEAD^{{tree}}; git grep \"{long_pattern}\" crates/; cargo clippy --workspace --all-targets"
+    );
+    assert!(long_cmd.len() > 240);
+    let long_row = folded_shell_row(&long_cmd);
+    assert_eq!(long_row.verb.as_deref(), Some("build"));
+    assert_eq!(long_row.target, "cargo clippy");
+    assert_eq!(long_row.detail.as_deref(), Some("and 2 more"));
+    assert_eq!(long_row.intent, ToolIntent::Build);
+
+    // Status-only tool_call_update preserves the full-command label derived on tool_call.
+    let mut chat = Chat::running();
+    chat.update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "shell-done",
+        "title": "Bash",
+        "kind": "execute",
+        "status": "in_progress",
+        "rawInput": { "command": multiline },
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "shell-done",
+        "status": "completed",
+    }));
+    let completed = folded_tools(&mut chat)
+        .into_iter()
+        .find(|tool| tool.tool_call_id == "shell-done")
+        .expect("completed shell tool");
+    assert_eq!(completed.row.verb.as_deref(), Some("build"));
+    assert_eq!(completed.row.target, "cargo clippy");
+    assert_eq!(completed.row.detail.as_deref(), Some("and 1 more"));
 }
 
 fn decided_line(decision: u64) -> DecidedLine {
@@ -5707,7 +6082,7 @@ fn quiet_stretch_single_trigger_wake_carries_cause_and_flat_entries() {
 }
 
 #[test]
-fn quiet_stretch_breaks_on_human_message_ask_answer_and_outliving_failure() {
+fn quiet_stretch_breaks_on_a_human_message_and_keeps_a_failed_call() {
     let mut chat = Chat::new();
     let t0 = 1_795_488_600_000u64;
     let trigger =
@@ -5739,7 +6114,7 @@ fn quiet_stretch_breaks_on_human_message_ask_answer_and_outliving_failure() {
         .turn_completed(Some("end_turn"));
     chat.flush();
 
-    // Wake 2: trigger + failed tool (outlives fold -> closes stretch 2 right after it).
+    // Wake 2: trigger + failed tool, which folds like any other call.
     chat.at(t0 + 20_000)
         .prompt(json!({ "text": trigger }))
         .turn_started()
@@ -5763,7 +6138,7 @@ fn quiet_stretch_breaks_on_human_message_ask_answer_and_outliving_failure() {
         .turn_completed(Some("end_turn"));
     chat.flush();
 
-    // Wake 3: trigger + tool after failure -> MUST start a fresh stretch 3, not merge into stretch 2!
+    // Wake 3: trigger + tool, joining the stretch of wake 2.
     chat.at(t0 + 30_000)
         .prompt(json!({ "text": trigger }))
         .turn_started()
@@ -5781,24 +6156,20 @@ fn quiet_stretch_breaks_on_human_message_ask_answer_and_outliving_failure() {
     chat.flush();
 
     let rows = chat.rows();
-    let stretches: Vec<(&str, usize)> = rows
+    let stretches: Vec<_> = rows
         .iter()
-        .filter_map(|row| {
-            let fold = row.fold.as_ref()?;
-            let stretch = fold.stretch.as_ref()?;
-            Some((fold.id.as_str(), stretch.wakes.len()))
-        })
+        .filter_map(|row| row.fold.as_ref()?.stretch.as_ref())
         .collect();
-    assert_eq!(
-        stretches.len(),
-        3,
-        "human message and failed tool must split into 3 separate stretches"
-    );
-    assert_eq!(stretches[0].1, 1);
-    assert_eq!(stretches[1].1, 1);
-    assert_eq!(stretches[2].1, 1);
-    assert_ne!(stretches[0].0, stretches[1].0);
-    assert_ne!(stretches[1].0, stretches[2].0);
+    let wakes: Vec<usize> = stretches.iter().map(|it| it.wakes.len()).collect();
+    assert_eq!(wakes, [1, 2], "only the human message splits the stretch");
+    assert_eq!(stretches[1].calls, 2);
+    assert!(matches!(
+        &stretches[1].wakes[0].entries[0],
+        WakeEntry::Tool {
+            status: Some(ToolStatus::Failed),
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -6111,4 +6482,754 @@ fn sikemux_non_file_tools_never_classify_as_files() {
             call.row.intent
         );
     }
+}
+
+#[test]
+fn live_mid_turn_text_folds_pre_text_work_above_and_keeps_post_text_live_work_below() {
+    // Subcase A: single-message stream (no messageId) like @Asta's turn:
+    // [Thought, Tool(done), Text, Tool(running), Thought]
+    let mut chat = Chat::new();
+    let mid_text = "It merges cleanly, but main changed some of the same files. I'll build the combination here before merging.";
+    chat.at(10_000)
+        .prompt(json!({ "text": "merge main", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(say("agent_thought_chunk", "Checking how main merges."))
+        .at(12_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "fetch",
+            "title": "git fetch -q origin main",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "git fetch -q origin main" }
+        }))
+        .at(15_000)
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "fetch",
+            "status": "completed"
+        }))
+        .at(16_000)
+        .update(say("agent_message_chunk", mid_text))
+        .at(18_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "rev-parse",
+            "title": "git rev-parse HEAD^{tree}",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "git rev-parse HEAD^{tree}" }
+        }));
+    chat.flush();
+
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 3, "post-text tool must split into its own row");
+    let pre = &rows[1];
+    let post = &rows[2];
+    let pre_fold = pre
+        .fold
+        .as_ref()
+        .expect("pre-text work must fold above emitted mid-turn text");
+    assert_eq!(pre_fold.id, pre.id);
+    assert_eq!(pre_fold.last, pre.id);
+    assert_eq!(pre_fold.calls, 1);
+    assert!(!pre_fold.thought);
+    assert_eq!(pre_fold.from, 2);
+    assert_eq!(pre_fold.shown, vec![2]);
+    assert_eq!(pre_fold.took, Some(8_000));
+    assert!(
+        post.fold.is_none(),
+        "post-text live tool row stays unfolded"
+    );
+    assert_eq!(post.sent_at, Some(18_000));
+
+    let live = chat
+        .head()
+        .live_work
+        .as_ref()
+        .expect("trailing post-text tool exposes live_work");
+    assert_eq!(live.from, post.id);
+    assert_eq!(live.last, post.id);
+    assert_eq!(live.began, Some(18_000));
+    assert_eq!(live.calls, 1);
+    assert_eq!(live.peek, None);
+
+    // A post-text thought stays in the post-text live row and updates live_work.peek.
+    chat.at(19_000).update(say(
+        "agent_thought_chunk",
+        "Waiting for the tree hash before building.",
+    ));
+    chat.flush();
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        chat.head()
+            .live_work
+            .as_ref()
+            .and_then(|live| live.peek.as_deref()),
+        Some("Waiting for the tree hash before building.")
+    );
+
+    // Subcase B: messageId-bearing stream where post-text thought reuses the same messageId.
+    let mut multi = Chat::new();
+    multi
+        .at(10_000)
+        .prompt(json!({ "text": "merge main", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "m1",
+            "content": { "type": "text", "text": "Inspecting main." }
+        }))
+        .at(12_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "fetch-b",
+            "title": "git fetch -q origin main",
+            "kind": "execute",
+            "status": "completed",
+            "rawInput": { "command": "git fetch -q origin main" }
+        }))
+        .at(15_000)
+        .update(chunk(mid_text, "m2"))
+        .at(17_000)
+        .update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "m2",
+            "content": { "type": "text", "text": "Checking tree hash next." }
+        }))
+        .at(18_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "rev-parse-b",
+            "title": "git rev-parse HEAD^{tree}",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "git rev-parse HEAD^{tree}" }
+        }));
+    multi.flush();
+
+    let rows = multi.rows();
+    assert_eq!(rows.len(), 4);
+    let fold_a = rows[1].fold.as_ref().expect("pre-text work row folded");
+    let fold_b = rows[2]
+        .fold
+        .as_ref()
+        .expect("mid-turn text row carries pre-text fold");
+    assert_eq!(fold_a.id, rows[1].id);
+    assert_eq!(fold_b.id, rows[1].id);
+    assert_eq!(fold_b.last, rows[2].id);
+    assert_eq!(fold_b.from, 0);
+    assert_eq!(fold_b.shown, vec![0]);
+    assert!(rows[3].fold.is_none());
+    let live = multi
+        .head()
+        .live_work
+        .as_ref()
+        .expect("post-text thought + tool expose live_work");
+    assert_eq!(live.from, rows[3].id);
+    assert_eq!(live.last, rows[3].id);
+    assert_eq!(live.calls, 1);
+    assert_eq!(live.peek.as_deref(), Some("Checking tree hash next."));
+}
+
+#[test]
+fn live_emitted_text_without_post_text_work_folds_pre_text_work_above_and_leaves_thinking_below() {
+    // Subcase A: wake-prompted running turn like anumana @Chief:
+    // [Wake prompt -> Thought + completed tools -> full response text] while running: true.
+    let mut chat = Chat::new();
+    let wake = "<agent-message from=\"@Chief\" agent-id=\"chief\">\nOn it — spawned a Neon worker.\n</agent-message>";
+    let alert = "Frontier Radar Alert: inclusionAI/Ling-3.3-flash (Ant Group / inclusionAI) just landed with major throughput gains.";
+    chat.at(10_000)
+        .prompt(json!({ "text": wake }))
+        .turn_started()
+        .at(11_000)
+        .update(say(
+            "agent_thought_chunk",
+            "Evaluating the Ling-3.3-flash release details.",
+        ))
+        .at(12_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "read-1",
+            "title": "Read",
+            "kind": "read",
+            "status": "in_progress",
+            "rawInput": { "file_path": "/repo/README.md" }
+        }))
+        .at(20_000)
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "read-1",
+            "status": "completed"
+        }))
+        .at(25_000)
+        .update(chunk(alert, "reply-1"));
+    chat.flush();
+
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].fold.is_none(), "live wake prompt stays unfolded");
+    let pre_fold = rows[1]
+        .fold
+        .as_ref()
+        .expect("pre-text work folds above alert");
+    let reply_fold = rows[2]
+        .fold
+        .as_ref()
+        .expect("alert row carries pre-text fold");
+    assert_eq!(pre_fold.id, rows[1].id);
+    assert_eq!(reply_fold.id, rows[1].id);
+    assert_eq!(reply_fold.last, rows[2].id);
+    assert_eq!(reply_fold.calls, 1);
+    assert_eq!(reply_fold.from, 0);
+    assert_eq!(reply_fold.shown, vec![0]);
+    assert!(chat.head().running);
+    assert_eq!(
+        chat.head().live_work,
+        None,
+        "no post-text live work yet so nothing renders above the alert"
+    );
+    assert_eq!(chat.head().activity, Some(ChatActivity::Thinking));
+
+    // Subcase B: turn with NO pre-text work ([Text] then [Tool(running)]):
+    // live_work still anchors at the post-text tool row, never above Text.
+    let mut bare = Chat::new();
+    bare.at(10_000)
+        .prompt(json!({ "text": "go", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(say("agent_message_chunk", "Starting now."))
+        .flush();
+    assert_eq!(bare.rows()[1].fold, None);
+    assert_eq!(bare.head().live_work, None);
+    assert_eq!(bare.head().activity, Some(ChatActivity::Thinking));
+
+    bare.at(12_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "run-1",
+            "title": "cargo check",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "cargo check" }
+        }))
+        .flush();
+    let rows = bare.rows();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[1].fold.is_none());
+    let live = bare
+        .head()
+        .live_work
+        .as_ref()
+        .expect("post-text tool is live");
+    assert_eq!(live.from, rows[2].id);
+    assert_eq!(live.last, rows[2].id);
+    assert_eq!(live.began, Some(12_000));
+    assert_eq!(live.calls, 1);
+}
+
+#[test]
+fn settled_multi_stretch_turn_keeps_post_text_work_folded_below_earlier_text() {
+    // Subcase A: [work1, big Text, work2, short Text] -> work2 folds below big Text.
+    let big = "Frontier Radar Alert: full multi-paragraph analysis of the release and benchmark deltas across every category in detail.";
+    let short = "Checks green.";
+    let mut chat = Chat::new();
+    chat.at(10_000)
+        .prompt(json!({ "text": "check release", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(say("agent_thought_chunk", "Reading release notes."))
+        .at(12_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t1",
+            "title": "Read",
+            "kind": "read",
+            "status": "in_progress",
+            "rawInput": { "file_path": "/repo/a.md" }
+        }))
+        .at(15_000)
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t1",
+            "status": "completed"
+        }))
+        .at(20_000)
+        .update(chunk(big, "m-big"))
+        .at(30_000)
+        .update(say("agent_thought_chunk", "Running follow-up check."))
+        .at(31_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t2",
+            "title": "cargo test",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "cargo test" }
+        }))
+        .at(38_000)
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t2",
+            "status": "completed"
+        }))
+        .at(40_000)
+        .update(chunk(short, "m-short"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    let rows = chat.rows();
+    // rows: [0: User, 1: work1, 2: big, 3: work2, 4: short]
+    assert_eq!(rows.len(), 5);
+    let f1_work = rows[1].fold.as_ref().expect("work1 folded");
+    let f1_text = rows[2].fold.as_ref().expect("big text carries work1 fold");
+    let f2_work = rows[3].fold.as_ref().expect("work2 folded");
+    let f2_text = rows[4]
+        .fold
+        .as_ref()
+        .expect("short text carries work2 fold");
+    assert_eq!(f1_work.id, rows[1].id);
+    assert_eq!(f1_text.id, rows[1].id);
+    assert_eq!(f1_text.last, rows[2].id);
+    assert_eq!(f1_text.calls, 1);
+    assert_eq!(f1_text.shown, vec![0]);
+
+    assert_ne!(
+        f2_work.id, f1_work.id,
+        "work2 must never be hoisted into work1's fold"
+    );
+    assert_eq!(f2_work.id, rows[3].id);
+    assert_eq!(f2_text.id, rows[3].id);
+    assert_eq!(f2_text.last, rows[4].id);
+    assert_eq!(f2_text.calls, 1);
+    assert_eq!(f2_text.shown, vec![0]);
+
+    assert!(rows[2].meta.is_none());
+    assert!(rows[4].meta.is_some());
+    assert_eq!(chat.head().live_work, None);
+
+    // Subcase B: [work1, short Text, work2, big Text] -> short narration still folds behind big Text.
+    let mut narration = Chat::new();
+    narration
+        .at(10_000)
+        .prompt(json!({ "text": "fix it", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "n1",
+            "title": "Read",
+            "kind": "read",
+            "status": "completed",
+            "rawInput": { "file_path": "/repo/a.rs" }
+        }))
+        .at(12_000)
+        .update(chunk("Checking next.", "n-short"))
+        .at(15_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "n2",
+            "title": "cargo test",
+            "kind": "execute",
+            "status": "completed",
+            "rawInput": { "command": "cargo test" }
+        }))
+        .at(20_000)
+        .update(chunk(big, "n-big"))
+        .turn_completed(Some("end_turn"));
+    narration.flush();
+
+    let rows = narration.rows();
+    let fold_id = rows[1]
+        .fold
+        .as_ref()
+        .expect("single settled fold")
+        .id
+        .clone();
+    for row in &rows[1..] {
+        let fold = row.fold.as_ref().expect("every row shares the fold");
+        assert_eq!(fold.id, fold_id);
+        assert_eq!(fold.calls, 2);
+    }
+    assert!(rows[2].fold.as_ref().unwrap().shown.is_empty());
+    assert_eq!(rows[4].fold.as_ref().unwrap().shown, vec![0]);
+
+    // Subcase C: [work1, big Text, work2(stopped)] -> work2 folds below big Text with stopped=true.
+    let mut stopped = Chat::new();
+    stopped
+        .at(10_000)
+        .prompt(json!({ "text": "run check", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "s1",
+            "title": "Read",
+            "kind": "read",
+            "status": "completed",
+            "rawInput": { "file_path": "/repo/a.rs" }
+        }))
+        .at(15_000)
+        .update(chunk(big, "s-big"))
+        .at(20_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "s2",
+            "title": "cargo test",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "cargo test" }
+        }))
+        .at(25_000)
+        .turn_completed(Some("cancelled"));
+    stopped.flush();
+
+    let rows = stopped.rows();
+    assert_eq!(rows.len(), 4);
+    let f1 = rows[2]
+        .fold
+        .as_ref()
+        .expect("pre-text work folded above big text");
+    let f2 = rows[3]
+        .fold
+        .as_ref()
+        .expect("stopped post-text work folded below big text");
+    assert_eq!(f1.id, rows[1].id);
+    assert!(!f1.stopped);
+    assert_eq!(f1.shown, vec![0]);
+    assert_eq!(f2.id, rows[3].id);
+    assert!(f2.stopped);
+    assert_eq!(f2.calls, 1);
+    assert!(f2.shown.is_empty());
+}
+
+fn inline_code_spans(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                inline_code_spans(item, out);
+            }
+        }
+        Value::Object(map) => {
+            if map.get("t").and_then(Value::as_str) == Some("code") {
+                if let Some(code) = map.get("v").and_then(Value::as_str) {
+                    out.push(code.to_owned());
+                }
+            }
+            for child in map.values() {
+                inline_code_spans(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Task #3992: a trigger firing mid-stream right after an opening backtick must not split
+/// the streaming assistant markdown row or invert inline code spans for the rest of the reply.
+#[test]
+fn mid_stream_trigger_keeps_streaming_assistant_markdown_intact() {
+    let chunk1 = "3. Once you tap `";
+    let chunk2 = "Research`/`Build`, **your `gotrade` `@Chief` (or Space `@Chief`) wakes up** and can immedi";
+    let chunk3 = "ately forward it straight to your **`sikemux` `@Chief`** via cross-project consult (`agent_send(to: \"chief:sikemux\", ...)`), which already works across all your own projects on your host.";
+    let full = format!("{chunk1}{chunk2}{chunk3}");
+    let trigger = "<agent-message from=\"Trigger\" agent-id=\"trigger\" cli=\"sikemux\" note=\"Sent by trigger 10312 (Watch nightly dispatch 52110097041 (06a7b425)).\">\nWatch nightly dispatch 52110097041 (06a7b425)\n</agent-message>";
+    let expected_codes = [
+        "Research",
+        "Build",
+        "gotrade",
+        "@Chief",
+        "@Chief",
+        "sikemux",
+        "@Chief",
+        "agent_send(to: \"chief:sikemux\", ...)",
+    ];
+
+    // Live incremental streaming path (with flushes between chunks and trigger).
+    let mut live = Chat::new();
+    live.at(10_000)
+        .prompt(json!({ "text": "How does cross-project consult work?", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(chunk(chunk1, "step-45017"));
+    live.flush();
+    assert!(
+        live.fold.main.rows[1].sides[0].doc.is_some(),
+        "streaming assistant row should open a warm markdown doc"
+    );
+
+    live.at(11_016)
+        .prompt(json!({ "text": trigger, "paths": [] }));
+    live.flush();
+    assert!(
+        live.fold.main.rows[1].sides[0].doc.is_some(),
+        "mid-stream trigger must not drop the warm markdown doc of the still-streaming row"
+    );
+
+    live.at(11_211).update(chunk(chunk2, "step-45017"));
+    let mid_changes = live.flush();
+    assert!(
+        live.fold.main.rows[1].sides[0].doc.is_some(),
+        "markdown doc stays warm while continuing past the mid-stream trigger"
+    );
+    let reply_id = live.fold.main.rows[1].msg.id.clone();
+    assert!(
+        mid_changes
+            .iter()
+            .any(|change| matches!(change, ChatChange::Text { row, .. } if row == &reply_id)),
+        "continuing chunk must patch the original assistant row incrementally: {mid_changes:?}"
+    );
+
+    live.at(12_331).update(chunk(chunk3, "step-45017"));
+    live.flush();
+
+    live.at(13_044)
+        .update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "step-45019",
+            "content": { "type": "text", "text": "Nightly dispatch 52110097041 fired; checking run status." }
+        }))
+        .at(13_200)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "gh-run",
+            "title": "gh run list",
+            "kind": "execute",
+            "status": "completed",
+            "rawInput": { "command": "gh run list --limit 1" }
+        }));
+    live.flush();
+    assert!(
+        live.fold.main.rows[1].sides[0].doc.is_none(),
+        "once the post-trigger assistant step opens, the earlier row's warm doc must finalize and drop"
+    );
+
+    live.at(14_000).turn_completed(Some("end_turn"));
+    live.flush();
+
+    let assert_transcript = |rows: &[ChatMessage], label: &str| {
+        assert_eq!(
+            rows.len(),
+            4,
+            "{label}: expected [user, unbroken reply, trigger, post-trigger work], got {rows:?}"
+        );
+        assert_eq!(rows[0].role, ChatRole::User);
+        assert_eq!(rows[1].role, ChatRole::Assistant);
+        assert_eq!(rows[2].role, ChatRole::User);
+        assert_eq!(
+            rows[2].letters.first().map(|letter| letter.kind),
+            Some(LetterKind::Trigger),
+            "{label}: trigger row must sit cleanly after the unbroken assistant reply"
+        );
+        assert_eq!(rows[3].role, ChatRole::Assistant);
+
+        let reply_texts: Vec<(&str, Option<&Value>)> = rows[1]
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                ChatPart::Text { text, md, .. } => {
+                    Some((text.as_str(), md.as_ref().map(|m| &m.blocks)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reply_texts.len(),
+            1,
+            "{label}: assistant reply must stay a single unbroken text part: {reply_texts:?}"
+        );
+        assert_eq!(
+            reply_texts[0].0, full,
+            "{label}: full markdown must remain intact"
+        );
+        let blocks = reply_texts[0]
+            .1
+            .expect("reply text must have parsed markdown AST");
+        let mut codes = Vec::new();
+        inline_code_spans(blocks, &mut codes);
+        assert_eq!(
+            codes, expected_codes,
+            "{label}: inline code spans must not be inverted across the mid-stream trigger"
+        );
+    };
+
+    assert_transcript(&live.rows(), "live");
+
+    // Reloaded/persisted history replay (single batch, no intermediate flushes).
+    let mut replayed = Chat::new();
+    replayed
+        .at(10_000)
+        .prompt(json!({ "text": "How does cross-project consult work?", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(chunk(chunk1, "step-45017"))
+        .at(11_016)
+        .prompt(json!({ "text": trigger, "paths": [] }))
+        .at(11_211)
+        .update(chunk(chunk2, "step-45017"))
+        .at(12_331)
+        .update(chunk(chunk3, "step-45017"))
+        .at(13_044)
+        .update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "step-45019",
+            "content": { "type": "text", "text": "Nightly dispatch 52110097041 fired; checking run status." }
+        }))
+        .at(13_200)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "gh-run",
+            "title": "gh run list",
+            "kind": "execute",
+            "status": "completed",
+            "rawInput": { "command": "gh run list --limit 1" }
+        }))
+        .at(14_000)
+        .turn_completed(Some("end_turn"));
+    replayed.flush();
+
+    assert_transcript(&replayed.rows(), "replayed");
+}
+
+/// Out-of-band triggers, calm agent letters, and notices arriving mid-stream must also keep
+/// messageId-less text streams and mid-stream bullets intact while still splitting real post-text tools.
+#[test]
+fn mid_stream_out_of_band_events_without_message_id_keep_markdown_and_bullets_intact() {
+    let trigger = "<agent-message from=\"Trigger\" agent-id=\"trigger\" cli=\"sikemux\" note=\"Sent by trigger 10312 (Watch nightly).\">\nWatch nightly\n</agent-message>";
+    let calm_letter = update::letter(&AgentLetter {
+        kind: LetterKind::Message,
+        name: "@Iguro".into(),
+        agent_id: "agent-iguro".into(),
+        cli: "claude".into(),
+        text: "PR #683 is green.".into(),
+        tree: None,
+        question: String::new(),
+        question_tree: None,
+        trigger: None,
+        attachments: Vec::new(),
+    });
+
+    // Subcase A: messageId-less streaming across a mid-stream trigger + calm letter, ending on turn_completed.
+    let mut no_id = Chat::new();
+    no_id
+        .at(10_000)
+        .prompt(json!({ "text": "Explain consult", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(say("agent_message_chunk", "3. Once you tap `"))
+        .at(11_050)
+        .prompt(json!({ "text": trigger, "paths": [] }))
+        .at(11_060)
+        .update(calm_letter.clone())
+        .at(11_100)
+        .update(say(
+            "agent_message_chunk",
+            "Research`/`Build`, **your `gotrade` `@Chief`** wakes up.",
+        ))
+        .at(12_000)
+        .turn_completed(Some("end_turn"));
+    no_id.flush();
+
+    let rows = no_id.rows();
+    assert_eq!(
+        rows.len(),
+        4,
+        "expected [user, unbroken reply, trigger, calm letter]: {rows:?}"
+    );
+    assert_eq!(rows[1].role, ChatRole::Assistant);
+    assert_eq!(rows[1].ended_at, Some(12_000));
+    assert!(
+        no_id.fold.main.rows[1].sides[0].doc.is_none(),
+        "turn_completed must drop warm doc on the open assistant row even behind trailing out-of-band rows"
+    );
+    let ChatPart::Text { text, md, .. } = &rows[1].parts[0] else {
+        panic!("expected text part on row 1");
+    };
+    assert_eq!(
+        text,
+        "3. Once you tap `Research`/`Build`, **your `gotrade` `@Chief`** wakes up."
+    );
+    let mut codes = Vec::new();
+    inline_code_spans(&md.as_ref().expect("md").blocks, &mut codes);
+    assert_eq!(codes, ["Research", "Build", "gotrade", "@Chief"]);
+
+    // Subcase B: mid-stream bullet '-' right before a trigger keeps the bullet when ' Item 1' follows.
+    let mut bullet = Chat::new();
+    bullet
+        .at(10_000)
+        .prompt(json!({ "text": "List items", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(say("agent_message_chunk", "-"))
+        .at(11_050)
+        .prompt(json!({ "text": trigger, "paths": [] }))
+        .at(11_100)
+        .update(say("agent_message_chunk", " First item"))
+        .at(12_000)
+        .turn_completed(Some("end_turn"));
+    bullet.flush();
+
+    let rows = bullet.rows();
+    assert_eq!(
+        rows.len(),
+        3,
+        "bullet must not be dropped or split by mid-stream trigger: {rows:?}"
+    );
+    let ChatPart::Text { text, .. } = &rows[1].parts[0] else {
+        panic!("expected text part on row 1");
+    };
+    assert_eq!(text, "- First item");
+
+    // Subcase C: mid-stream trigger + TaskNotice do not split text, while a real post-text tool still splits below (PR #666).
+    let mut with_tool = Chat::new();
+    with_tool
+        .at(10_000)
+        .prompt(json!({ "text": "Ship it", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(chunk("Checking `main` ", "m1"))
+        .at(11_050)
+        .prompt(json!({ "text": trigger, "paths": [] }))
+        .at(11_060)
+        .update(json!({
+            "sessionUpdate": "task_notice",
+            "taskId": "bg-1",
+            "name": "cargo check",
+            "state": "completed",
+            "summary": "ok"
+        }))
+        .at(11_100)
+        .update(chunk("now.", "m1"))
+        .at(12_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "run-1",
+            "title": "git status",
+            "kind": "execute",
+            "status": "completed",
+            "rawInput": { "command": "git status" }
+        }))
+        .at(13_000)
+        .update(chunk("All clean.", "m1"))
+        .at(14_000)
+        .turn_completed(Some("end_turn"));
+    with_tool.flush();
+
+    let rows = with_tool.rows();
+    let assistant_texts: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.role == ChatRole::Assistant)
+        .flat_map(|row| &row.parts)
+        .filter_map(|part| match part {
+            ChatPart::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        assistant_texts,
+        ["Checking `main` now.", "All clean."],
+        "mid-stream trigger/notice must keep 'Checking `main` now.' intact while post-tool 'All clean.' stays below the tool"
+    );
 }

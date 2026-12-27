@@ -101,12 +101,13 @@ enum Glances {
             }
         }
         return newest.values.sorted { ($0.provider, $0.label) < ($1.provider, $1.label) }.flatMap { account in
-            (account.usage?.windows ?? []).map { window in
-                let safeName = LimitsFormat.safeAccountName(
-                    account.label, provider: account.provider, index: 0, total: 1)
-                return LimitGlance(
+            let name = LimitsFormat.stripAgentName(account.label, provider: account.provider)
+            // A widget has no room for a masked email beside the limit's name.
+            let shown = name.isEmpty || name.contains("@") ? LimitsFormat.agentName(account.provider) : name
+            return (account.usage?.windows ?? []).map { window in
+                LimitGlance(
                     provider: account.provider,
-                    account: safeName,
+                    account: shown,
                     plan: account.usage?.tier ?? account.usage?.plan,
                     window: window.scope.map { "\(window.label) · \($0)" } ?? window.label,
                     used: window.usedPercent, resetsAt: window.resetsAt?.date,

@@ -1,6 +1,6 @@
-//! Closing agents stops them, so every way of closing one asks here first: when one is at
-//! work, and when the agents it started could stop with it or keep running on their own. Their
-//! triggers pause, and a toast says so with Undo, which takes their chats up again.
+//! Ending agents stops them, so every way of ending one asks here first: when one is at work,
+//! and when the agents it started could stop with it or keep running on their own. A toast says
+//! what ended, with Undo, which takes the chats up again.
 
 use std::rc::Rc;
 
@@ -11,12 +11,35 @@ use sikemux_view::workspace::WorkspaceAgent;
 use crate::agents::rows::AgentRow;
 use crate::asking::Choice;
 use crate::core::Target;
+use crate::recents::called;
 use crate::toast;
 use crate::workbench::{Strip, Workbench};
 use sikemux_calls::call;
 use sikemux_calls::workspace::CloseAgentsParams;
 
 impl Workbench {
+    /// Closes `agent` without asking when it is idle and not a chief, returning `false` when it
+    /// should be left open instead.
+    pub(crate) fn close_idle_agent(&mut self, agent: &str, cx: &mut Context<Self>) -> bool {
+        let Some(row) = self.agent_by_id(agent) else {
+            return false;
+        };
+        if row.chief
+            || row.busy
+            || row.background
+            || row.triggers > 0
+            || !self.workers_of(std::slice::from_ref(&row.id)).is_empty()
+        {
+            return false;
+        }
+        if row.place != self.place() {
+            self.close_elsewhere(&row, cx);
+        } else {
+            self.close_agents(vec![row.id], cx);
+        }
+        true
+    }
+
     /// Closes an agent that runs on another host, asking first while it is at work. The host
     /// it runs on closes it: asked straight when this window holds its feed, else through this
     /// host's core, which passes the call on for a worker of its own agents.
@@ -31,25 +54,14 @@ impl Workbench {
         if !agent.busy {
             return close();
         }
-        self.confirm(
-            t!("Close {name}?", name = agent.title),
-            t!("{names} stops with it.", names = agent.title.clone()),
-            t!("Close"),
-            true,
-            move |_, yes, _, _| {
-                if yes {
-                    close();
-                }
-            },
-            cx,
-        );
+        self.confirm_end(&called(agent), move |_, _| close(), cx);
     }
 
     /// Closes these agents, asking first.
     pub fn close_agents(&mut self, agents: Vec<String>, cx: &mut Context<Self>) {
         let title = match agents.as_slice() {
-            [one] => t!("Close {name}?", name = self.label_of(one, false)),
-            _ => t!("Close {count} agents?", count = agents.len()),
+            [one] => t!("End {name}?", name = self.label_of(one)),
+            _ => t!("End {count} agents?", count = agents.len()),
         };
         let target = self.target();
         self.ask_to_stop(agents.clone(), title, cx, move |bench, workers| {
@@ -91,7 +103,7 @@ impl Workbench {
             files.extend(crate::editor::files_of(&place, &tab.pane));
         }
         let title = match (tabs.len(), agents.as_slice()) {
-            (1, [one]) => t!("Close {name}?", name = self.label_of(one, false)),
+            (1, [one]) => t!("End {name}?", name = self.label_of(one)),
             (1, _) => t!("Close this tab?").to_owned(),
             (count, _) => t!("Close {count} tabs?", count = count),
         };
@@ -109,8 +121,8 @@ impl Workbench {
     }
 
     /// Runs `close` with the workers to stop too. When these agents started others, one
-    /// question asks whether those stop or keep running; otherwise it asks only when one of
-    /// them is at work.
+    /// question asks whether those stop or keep running; otherwise it asks when one of them is
+    /// at work, or when several would end.
     pub fn ask_to_stop(
         &mut self,
         agents: Vec<String>,
@@ -120,9 +132,9 @@ impl Workbench {
     ) {
         let closing = agents.clone();
         let close = move |bench: &mut Workbench, workers: Vec<String>, cx: &mut Context<Self>| {
-            let paused = bench.pausing(closing.iter().chain(&workers));
+            let ended = bench.ending(closing.iter().chain(&workers));
             close(bench, workers);
-            bench.say_paused(paused, cx);
+            bench.say_ended(ended, cx);
         };
         let busy: Vec<&String> = agents
             .iter()
@@ -130,18 +142,27 @@ impl Workbench {
             .collect();
         let workers = self.workers_of(&agents);
         if workers.is_empty() {
-            if busy.is_empty() {
+            if busy.is_empty() && agents.len() < 2 {
                 return close(self, Vec::new(), cx);
             }
-            let shown: Vec<String> = busy.iter().map(|id| self.label_of(id, false)).collect();
+            if let [one] = agents.as_slice() {
+                let called = self.label_of(one);
+                return self.confirm_end(
+                    &called,
+                    move |bench, cx| close(bench, Vec::new(), cx),
+                    cx,
+                );
+            }
+            let shown: Vec<String> = busy.iter().map(|id| self.label_of(id)).collect();
             let body = match busy.len() {
+                0 => t!("Their chats stay in Recent, so you can pick them up later.").to_owned(),
                 1 => t!("{names} stops with it.", names = listed(&shown)),
                 _ => t!("{names} stop with it.", names = listed(&shown)),
             };
             return self.confirm(
                 title,
                 body,
-                t!("Close"),
+                t!("End them"),
                 true,
                 move |bench, yes, _, cx| {
                     if yes {
@@ -159,10 +180,10 @@ impl Workbench {
                     .flat_map(|view| &view.workspace.agents)
                     .any(|agent| workers.contains(&agent.id) && agent.lead.as_ref() == Some(id))
             })
-            .map(|id| self.label_of(id, true))
+            .map(|id| self.label_of(id))
             .collect();
-        let busy: Vec<String> = busy.iter().map(|id| self.label_of(id, true)).collect();
-        let named: Vec<String> = workers.iter().map(|id| self.label_of(id, true)).collect();
+        let busy: Vec<String> = busy.iter().map(|id| self.label_of(id)).collect();
+        let named: Vec<String> = workers.iter().map(|id| self.label_of(id)).collect();
         let one = workers.len() == 1;
         let working = match busy.as_slice() {
             [] => None,
@@ -207,8 +228,8 @@ impl Workbench {
         );
     }
 
-    /// The chats of these agents whose triggers pause as they close, each with how many.
-    fn pausing<'a>(&self, agents: impl Iterator<Item = &'a String>) -> Vec<(WorkspaceAgent, u32)> {
+    /// The chats of these agents that can be taken up again, each with how many triggers pause.
+    fn ending<'a>(&self, agents: impl Iterator<Item = &'a String>) -> Vec<(WorkspaceAgent, u32)> {
         let Some(view) = self.shown() else {
             return Vec::new();
         };
@@ -216,38 +237,34 @@ impl Workbench {
             .filter_map(|id| {
                 let triggers = self.agent_by_id(id)?.triggers;
                 let agent = view.workspace.agents.iter().find(|agent| &agent.id == id)?;
-                (triggers > 0 && agent.resume_id.is_some()).then(|| (agent.clone(), triggers))
+                (agent.resume_id.is_some()).then(|| (agent.clone(), triggers))
             })
             .collect()
     }
 
-    /// Says which triggers paused as their chats closed, with Undo taking those chats up again.
-    fn say_paused(&mut self, paused: Vec<(WorkspaceAgent, u32)>, cx: &mut Context<Self>) {
-        let triggers: u32 = paused.iter().map(|(_, triggers)| triggers).sum();
-        let closed = match paused.as_slice() {
+    /// Says which chats ended and what paused with them, with Undo taking them up again.
+    fn say_ended(&mut self, ended: Vec<(WorkspaceAgent, u32)>, cx: &mut Context<Self>) {
+        let triggers: u32 = ended.iter().map(|(_, triggers)| triggers).sum();
+        let closed = match ended.as_slice() {
             [] => return,
-            [(agent, _)] => self.agent_by_id(&agent.id).map_or_else(
-                || t!("the chat").to_owned(),
-                |row| {
-                    row.handle()
-                        .map_or(row.title.clone(), |name| format!("@{name}"))
-                },
-            ),
+            [(agent, _)] => self.label_of(&agent.id),
             more => t!("{count} chats", count = more.len()),
         };
-        let text = match triggers {
-            1 => t!("Closed {closed} · paused 1 trigger", closed = closed),
+        let text = match (triggers, ended.len()) {
+            (0, 1) => t!("Ended {closed}. The chat is in Recent.", closed = closed),
+            (0, _) => t!("Ended {closed}. They are in Recent.", closed = closed),
+            (1, _) => t!("Ended {closed} · paused 1 trigger", closed = closed),
             _ => t!(
-                "Closed {closed} · paused {count} triggers",
+                "Ended {closed} · paused {count} triggers",
                 closed = closed,
                 count = triggers
             ),
         };
-        let (bench, paused) = (cx.weak_entity(), Rc::new(paused));
+        let (bench, ended) = (cx.weak_entity(), Rc::new(ended));
         let note = toast::undoable(text, move |_, cx| {
-            let paused = paused.clone();
+            let ended = ended.clone();
             let _ = bench.update(cx, |bench, cx| {
-                for (agent, _) in paused.iter() {
+                for (agent, _) in ended.iter() {
                     let Some(session) = agent.resume_id.clone() else {
                         continue;
                     };
@@ -290,14 +307,10 @@ impl Workbench {
         workers
     }
 
-    /// What to call an agent in a question: its name when `named` and it has one, else its title.
-    fn label_of(&self, agent: &str, named: bool) -> String {
+    /// What to call an agent in a question: its name, or its title when it has none.
+    fn label_of(&self, agent: &str) -> String {
         self.agent_by_id(agent)
-            .map(|row| match row.handle() {
-                Some(name) if named => name.to_owned(),
-                _ => row.title,
-            })
-            .unwrap_or_else(|| t!("the agent").to_owned())
+            .map_or_else(|| t!("the agent").to_owned(), |row| called(&row))
     }
 }
 

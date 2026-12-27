@@ -11,7 +11,7 @@ use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
-use crate::server::{board, workspace, ServerCore};
+use crate::server::{workspace, ServerCore};
 
 fn org(id: &str, name: &str) -> AccountOrg {
     AccountOrg {
@@ -67,9 +67,37 @@ async fn project(core: &Arc<Core>, root: &Path, name: &str, org: Option<&str>) -
                 ))),
             )],
         );
-        let folder = added.path.to_string_lossy().into_owned();
-        board::person_share(core, folder, Some(org.to_owned()))
-            .await
+        let id = added.id.clone();
+        let org_id = org.to_owned();
+        let slug = name.to_owned();
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(project) = projects.iter_mut().find(|p| p.id == id) {
+                    project.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
+                        org_id: org_id.clone(),
+                        org_name: None,
+                        org_logo: None,
+                        org_project_id: format!("op-{slug}"),
+                        slug: slug.clone(),
+                        role: sikemux_view::org_catalog::ProjectRole::Contributor,
+                        can_write: true,
+                        can_manage: false,
+                        can_approve_production: false,
+                        git_permission: sikemux_calls::org_catalog::GitPermission::Write,
+                        org_sync_state: sikemux_view::org_catalog::OrgSyncState::Active,
+                        execution_policy: None,
+                        access_source: Some(
+                            sikemux_calls::org_catalog::ProjectAccessSource::Direct,
+                        ),
+                        via_break_glass: false,
+                        vault_epoch: Some(1),
+                        last_synced_at: Some(1),
+                        paused: false,
+                        discoverable: false,
+                    });
+                }
+                Ok(())
+            })
             .unwrap();
     }
     added.id
@@ -331,6 +359,46 @@ async fn unshared_polyrepo_with_teammate_child_share_connects_presence_and_org_s
     });
 
     let folder = added.path.to_string_lossy().into_owned();
+    // Unshared local polyrepo must NEVER shadow-connect via a teammate's child-repo share.
+    assert_eq!(peer::connected_org(&core, &folder), None);
+    assert!(team_presence(
+        &core,
+        TeamPresenceParams {
+            project: Some(added.id.clone()),
+            space: None,
+        },
+    )
+    .is_none());
+    assert_eq!(core.workspaces().spaces()[0].org_id, None);
+
+    // Once explicitly linked as an active org catalog project, presence and org space connect.
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            if let Some(project) = projects.iter_mut().find(|p| p.id == added.id) {
+                project.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
+                    org_id: "org-northstar".into(),
+                    org_name: None,
+                    org_logo: None,
+                    org_project_id: "op-northstar".into(),
+                    slug: "northstar".into(),
+                    role: sikemux_view::org_catalog::ProjectRole::Contributor,
+                    can_write: true,
+                    can_manage: false,
+                    can_approve_production: false,
+                    git_permission: sikemux_calls::org_catalog::GitPermission::Write,
+                    org_sync_state: sikemux_view::org_catalog::OrgSyncState::Active,
+                    execution_policy: None,
+                    access_source: Some(sikemux_calls::org_catalog::ProjectAccessSource::Direct),
+                    via_break_glass: false,
+                    vault_epoch: Some(1),
+                    last_synced_at: Some(1),
+                    paused: false,
+                    discoverable: false,
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(
         peer::connected_org(&core, &folder).as_deref(),
         Some("org-northstar")

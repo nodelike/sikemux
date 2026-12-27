@@ -205,7 +205,7 @@ pub fn provide_to_core(data_dir: &Path) -> Option<Provided> {
             Some(Provided(Box::leak(plugins)))
         }
         Err(error) => {
-            eprintln!("sikemux core: the built-in plugins did not load: {error}");
+            sikemux_hostkit::errln!("sikemux core: the built-in plugins did not load: {error}");
             None
         }
     };

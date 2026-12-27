@@ -10,7 +10,15 @@ mod report;
 mod terminal;
 
 pub(crate) use super::chat::Ending;
-pub(crate) use launch::{checkout_branch, start_for_host, ForHost};
+pub(crate) use context::{
+    attach_related_context, compute_spawn_context_sync, with_related_context,
+};
+pub(crate) use launch::{
+    check_spawn_depth, checkout_branch, is_read_only_worker, start_for_host, target_project_cwd,
+    ForHost,
+};
+#[cfg(test)]
+pub(crate) use launch::{DEFAULT_MAX_SPAWN_DEPTH, READ_ONLY_MAX_SPAWN_DEPTH};
 #[cfg(test)]
 pub(crate) use report::quiet;
 pub(super) use report::report_to_lead;
@@ -39,8 +47,8 @@ use super::saved::{self, Saved};
 use super::workspace::Lead;
 use super::Core;
 
-use context::{with_overlap, with_related_context, with_team};
-use launch::{hand_task, reports_back, start, target_project_cwd, task_title, Opened};
+use context::{with_overlap, with_team};
+use launch::{hand_task, own_checkout, reports_back, start, task_title, Opened};
 use terminal::spawn_terminal;
 
 #[cfg(test)]
@@ -166,16 +174,59 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         _ => return Err("prompt must be the new agent's task, as nonempty text".into()),
     };
     super::swarm_safety::check_not_frozen(core)?;
+    let _parsed_group = messages::group::parse_group_spec(&request.params)?;
+    let resume_early = text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?;
+    if resume_early.is_none() {
+        if let Some(lead_id) = request.agent_id.as_deref() {
+            let own = own_checkout(&request.params)?;
+            check_spawn_depth(core, lead_id, is_read_only_worker(&request.params, own))?;
+        }
+    }
+    let explicit_task = request.params.get("task").and_then(|value| {
+        value.as_u64().or_else(|| {
+            value
+                .as_str()
+                .map(|text| text.trim().trim_start_matches('#'))
+                .and_then(|text| text.parse::<u64>().ok())
+        })
+    });
+    if let Some(task_id) = explicit_task {
+        let project = super::caller::project_of(core, request);
+        if let Some((root_work_id, max_usd)) =
+            super::board::verifier::work_budget_target(core, &project, task_id)
+        {
+            if let Some(max_usd) = max_usd {
+                super::swarm_safety::set_work_budget_max_usd(
+                    core,
+                    &project,
+                    root_work_id,
+                    Some(max_usd),
+                );
+            }
+            super::swarm_safety::check_work_budget(core, &project, root_work_id)?;
+        }
+    } else if let Some(lead_id) = request.agent_id.as_deref() {
+        super::swarm_safety::check_agent_work_budget(core, lead_id)?;
+    }
     let mut placed_local: Option<(Option<String>, super::hosts::place::PendingGuard)> = None;
     let explicit_host = text_param(&request.params, "host", 200)?;
-    let auto_omitted = explicit_host.is_none()
+    let requested_repo = text_param(&request.params, "repo", MAX_REPO_BYTES)?.map(str::to_owned);
+    let has_connected_peer = super::hosts::place::has_connected_peer(core);
+    let has_shed_only_project = core.workspaces().projects().iter().any(|project| {
+        project
+            .org_project
+            .as_ref()
+            .and_then(|link| link.execution_policy)
+            == Some(sikemux_view::org_catalog::ProjectExecutionPolicy::ShedOnly)
+    });
+    let auto_eligible = explicit_host.is_none()
         && text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?.is_none()
         && text_param(&request.params, "mode", 32)? != Some("terminal")
         && text_param(&request.params, "provider", 64)?.is_none()
-        && text_param(&request.params, "repo", MAX_REPO_BYTES)?.is_none()
         && text_param(&request.params, "project", MAX_REPO_BYTES)?.is_none()
-        && super::hosts::place::has_connected_peer(core);
-    if let Some(host) = explicit_host.or(auto_omitted.then_some("auto")) {
+        && (has_connected_peer || has_shed_only_project);
+    let auto_omitted = auto_eligible && requested_repo.is_none();
+    if let Some(host) = explicit_host.or(auto_eligible.then_some("auto")) {
         if explicit_host.is_some()
             && text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?.is_some()
         {
@@ -185,12 +236,26 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
             .agent_id
             .clone()
             .ok_or("agent_spawn needs the calling agent's id")?;
-        let (plan, cwd, has_git_head) = {
+        struct PlacementLookup {
+            plan: super::role_routing::PlacementPlan,
+            cwd: PathBuf,
+            should_place: bool,
+            project_identity: Option<String>,
+            repo_identity: Option<String>,
+            repo_alias: Option<String>,
+            target_repo_uncloned: bool,
+            target_repo_has_remote_url: bool,
+            execution_policy: Option<sikemux_view::org_catalog::ProjectExecutionPolicy>,
+            org_id: Option<String>,
+        }
+        let lookup = {
             let (core, request, lead_id) = (core.clone(), request.clone(), lead_id.clone());
             let cli_param = text_param(&request.params, "cli", 64)?.map(|cli| cli.to_lowercase());
             let model_param = text_param(&request.params, "model", 128)?.map(str::to_owned);
             let effort_param = text_param(&request.params, "effort", 64)?.map(str::to_owned);
             let role_param = text_param(&request.params, "role", 64)?.map(str::to_owned);
+            let requested_repo_clone = requested_repo.clone();
+            let explicit_host_set = explicit_host.is_some();
             blocking(move || {
                 let (lead, cwd) = lead_of(&core, &lead_id, &request.project)?;
                 let project = super::caller::project_of(&core, &request);
@@ -217,17 +282,82 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                         effort_param.as_deref(),
                     )?,
                 };
-                let has_git_head = !auto_omitted
-                    || (crate::git::is_git_repo(&cwd)
-                        && crate::git::Git::quick(&cwd)
-                            .trimmed(&["rev-parse", "--verify", "HEAD"])
-                            .is_ok());
-                Ok((plan, cwd, has_git_head))
+                let owning_project = super::hosts::code::project_for_cwd(&core, &cwd);
+                let execution_policy = owning_project
+                    .as_ref()
+                    .and_then(|proj| proj.org_project.as_ref())
+                    .and_then(|link| link.execution_policy);
+                let org_id = owning_project
+                    .as_ref()
+                    .and_then(|proj| proj.org_project.as_ref())
+                    .map(|link| link.org_id.clone());
+                let project_identity = owning_project
+                    .as_ref()
+                    .and_then(|proj| proj.identity.clone());
+                // Check target AttachedRepo checkout presence directly (not `!is_git_repo(&cwd)`),
+                // so mixed multi-repo projects (some cloned locally, some uncloned) still route
+                // uncloned targets to warm peers or Org Sheds while leaving 0-repo projects intact.
+                let uncloned_repo = owning_project.as_ref().and_then(|proj| {
+                    super::hosts::code::resolve_uncloned_target_repo(
+                        proj,
+                        &cwd,
+                        requested_repo_clone.as_deref(),
+                    )
+                });
+                let target_repo_uncloned = uncloned_repo.is_some();
+                let target_repo_has_remote_url = uncloned_repo.is_some_and(|repo| {
+                    repo.remote_url
+                        .as_deref()
+                        .is_some_and(|url| !url.trim().is_empty())
+                });
+                let (repo_identity, repo_alias) = if let Some(attached) = uncloned_repo {
+                    (
+                        super::hosts::code::attached_repo_identity(attached),
+                        Some(attached.name.clone()),
+                    )
+                } else if let (Some(proj), Some(req)) =
+                    (owning_project.as_ref(), requested_repo_clone.as_deref())
+                {
+                    proj.resolve_repo(req)
+                        .ok()
+                        .map_or((None, None), |attached| {
+                            (
+                                super::hosts::code::attached_repo_identity(attached),
+                                Some(attached.name.clone()),
+                            )
+                        })
+                } else {
+                    (None, None)
+                };
+                let should_place = should_auto_place(
+                    explicit_host_set,
+                    execution_policy,
+                    has_connected_peer,
+                    target_repo_uncloned,
+                    requested_repo_clone.is_some(),
+                    &cwd,
+                );
+                Ok(PlacementLookup {
+                    plan,
+                    cwd,
+                    should_place,
+                    project_identity,
+                    repo_identity,
+                    repo_alias,
+                    target_repo_uncloned,
+                    target_repo_has_remote_url,
+                    execution_policy,
+                    org_id,
+                })
             })
             .await
             .map_err(|error| error.to_string())?
         };
-        if has_git_head {
+        if lookup.should_place {
+            let strict_placement = explicit_host.is_some()
+                || lookup.execution_policy
+                    == Some(sikemux_view::org_catalog::ProjectExecutionPolicy::ShedOnly)
+                || lookup.target_repo_uncloned;
             let title = text_param(&request.params, "title", MAX_TITLE_CHARS * 4)?;
             let resolved = {
                 let (core, host, prompt, lead_id) = (
@@ -237,7 +367,7 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                     lead_id.clone(),
                 );
                 let title = title.map(str::to_owned);
-                let mode = if auto_omitted {
+                let mode = if explicit_host.is_none() {
                     super::hosts::place::AutoMode::Omitted
                 } else {
                     super::hosts::place::AutoMode::Explicit
@@ -248,11 +378,18 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                         super::hosts::place::PlaceRequest {
                             host: &host,
                             mode,
-                            plan: &plan,
+                            plan: &lookup.plan,
                             caller_id: Some(&lead_id),
-                            cwd: &cwd,
+                            cwd: &lookup.cwd,
                             prompt: &prompt,
                             title: title.as_deref(),
+                            project_identity: lookup.project_identity.as_deref(),
+                            repo_identity: lookup.repo_identity.as_deref(),
+                            repo_alias: lookup.repo_alias.as_deref(),
+                            target_repo_uncloned: lookup.target_repo_uncloned,
+                            target_repo_has_remote_url: lookup.target_repo_has_remote_url,
+                            execution_policy: lookup.execution_policy,
+                            org_id: lookup.org_id.as_deref(),
                         },
                     ))
                 })
@@ -286,7 +423,7 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                     placed_local = Some(((!auto_omitted).then_some(placed_because), _guard));
                 }
                 Err(super::hosts::place::PlaceError::NeedsSignIn(needed)) => {
-                    if !auto_omitted {
+                    if strict_placement {
                         if super::sign_in_asks::resolve_harness(&needed.cli).is_some() {
                             let why = if needed.auth_expired {
                                 format!(
@@ -315,7 +452,7 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                     }
                 }
                 Err(super::hosts::place::PlaceError::Other(error)) => {
-                    if !auto_omitted {
+                    if strict_placement {
                         return Err(error);
                     }
                 }
@@ -572,25 +709,24 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         .params
         .get("title")
         .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| saved.as_ref().map(|s| s.title.as_str()))
         .unwrap_or("");
-    let (mut answer, dynamic_tail) = match (&saved, &request.agent_id) {
+    let (answer, dynamic_tail) = with_related_context(
+        core,
+        &request.project,
+        &started.agent_id,
+        spawn_title,
+        &prompt,
+        answer,
+    )
+    .await;
+    let mut answer = match (&saved, &request.agent_id) {
         (None, Some(lead)) => {
             let answer = with_overlap(core, lead, &started.agent_id, &prompt, answer).await;
-            let (answer, dynamic_tail) = with_related_context(
-                core,
-                &request.project,
-                &started.agent_id,
-                spawn_title,
-                &prompt,
-                answer,
-            )
-            .await;
-            (
-                with_team(core, lead, &started.agent_id, answer),
-                dynamic_tail,
-            )
+            with_team(core, lead, &started.agent_id, answer)
         }
-        _ => (answer, None),
+        _ => answer,
     };
     if let Some(fields) = answer.as_object_mut() {
         if let Some(role) = &started.role {
@@ -601,6 +737,11 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         }
         if let Some(from) = &started.failover_from {
             fields.insert("failoverFrom".into(), from.clone().into());
+        }
+        if let Some(spec) = &started.group {
+            fields.insert("group".into(), spec.id.clone().into());
+            fields.insert("groupPolicy".into(), spec.policy.as_str().into());
+            fields.insert("groupTimeoutMs".into(), spec.timeout_ms.into());
         }
         if let Some((Some(reason), _)) = &placed_local {
             fields.insert("host".into(), "this".into());
@@ -735,6 +876,31 @@ fn woken_by_answers(mut answer: Value, reports: bool) -> Value {
     answer
 }
 
+fn should_auto_place(
+    explicit_host_set: bool,
+    execution_policy: Option<sikemux_view::org_catalog::ProjectExecutionPolicy>,
+    has_connected_peer: bool,
+    target_repo_uncloned: bool,
+    requested_repo_set: bool,
+    cwd: &Path,
+) -> bool {
+    let is_shed_only =
+        execution_policy == Some(sikemux_view::org_catalog::ProjectExecutionPolicy::ShedOnly);
+    let is_shed_preferred =
+        execution_policy == Some(sikemux_view::org_catalog::ProjectExecutionPolicy::ShedPreferred);
+    if explicit_host_set || is_shed_only {
+        true
+    } else if target_repo_uncloned || is_shed_preferred {
+        has_connected_peer
+    } else if requested_repo_set {
+        false
+    } else {
+        // Allow both git and zero-repo Work OS workspaces to auto-place on connected peers
+        // instead of requiring a local git HEAD.
+        has_connected_peer && cwd.is_dir()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,5 +954,438 @@ mod tests {
             ),
             "fix/custom-name"
         );
+    }
+
+    fn init_git_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).expect("create repo dir");
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec![
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@localhost",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            crate::git::Git::at(dir).text(&args).expect("git init");
+        }
+    }
+
+    fn sample_project(
+        path: PathBuf,
+        repos: Vec<sikemux_view::workspace::AttachedRepo>,
+    ) -> sikemux_view::workspace::ProjectInfo {
+        let mut info: sikemux_view::workspace::ProjectInfo = serde_json::from_value(json!({
+            "id": "proj-test",
+            "name": "Test Project",
+            "path": path,
+            "identity": "ws:test",
+        }))
+        .expect("sample project");
+        info.repos = repos;
+        info
+    }
+
+    fn sample_repo(
+        id: &str,
+        name: &str,
+        path: PathBuf,
+        primary: bool,
+    ) -> sikemux_view::workspace::AttachedRepo {
+        sikemux_view::workspace::AttachedRepo {
+            id: id.into(),
+            name: name.into(),
+            path: Some(path),
+            primary,
+            identity: None,
+            git: None,
+            code_host: None,
+            org_repo_id: None,
+            remote_url: None,
+            repo_slug: None,
+            provider: None,
+            default_branch: None,
+            suggested_local_path: None,
+            existing_project: None,
+        }
+    }
+
+    #[test]
+    fn resolve_spawn_repo_handles_zero_one_and_multi_repo_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let legal = dir.path().join("legal-ops");
+        std::fs::create_dir_all(&legal).unwrap();
+        std::fs::write(legal.join("policy.md"), "# Policy\n").unwrap();
+
+        let api = dir.path().join("api-repo");
+        let web = dir.path().join("web-repo");
+        init_git_repo(&api);
+        init_git_repo(&web);
+
+        // 0-repo project: shared and own checkouts both work cleanly without git errors.
+        let zero = sample_project(legal.clone(), Vec::new());
+        assert_eq!(
+            launch::resolve_spawn_repo(Some(&zero), &legal, None, false).unwrap(),
+            legal
+        );
+        let target = launch::resolve_spawn_repo(Some(&zero), &legal, None, true).unwrap();
+        assert_eq!(target, legal);
+        let (snap_tree, snap_cwd) = crate::server::worktree::agent::cut_or_snapshot_with(
+            &target,
+            &legal,
+            "feat/policy-update",
+            false,
+        )
+        .expect("0-repo own checkout should create folder snapshot cleanly");
+        assert!(snap_tree.branch.starts_with("snapshot/"));
+        assert!(snap_cwd.join("policy.md").is_file());
+        crate::server::worktree::remove(&snap_tree.repo, &snap_tree.path, &snap_tree.branch);
+
+        let err = launch::resolve_spawn_repo(Some(&zero), &legal, Some("api"), false).unwrap_err();
+        assert!(
+            err.contains("has no attached repositories"),
+            "unexpected 0-repo error: {err}"
+        );
+
+        // 1-repo project (attached external repo): own checkout auto-defaults to sole repo.
+        let one = sample_project(
+            legal.clone(),
+            vec![sample_repo("r1", "api", api.clone(), true)],
+        );
+        assert_eq!(
+            launch::resolve_spawn_repo(Some(&one), &legal, None, true).unwrap(),
+            api
+        );
+        assert_eq!(
+            launch::resolve_spawn_repo(Some(&one), &legal, Some("api"), false).unwrap(),
+            api
+        );
+
+        // Multi-repo project (N = 2): explicit `repo` works for both shared & own checkouts;
+        // omitting `repo` for `own` from project root reports ambiguity listing both repos;
+        // omitting `repo` when caller cwd is already inside `web` inherits `web`.
+        let multi = sample_project(
+            legal.clone(),
+            vec![
+                sample_repo("r1", "api", api.clone(), true),
+                sample_repo("r2", "web", web.clone(), false),
+            ],
+        );
+        assert_eq!(
+            launch::resolve_spawn_repo(Some(&multi), &legal, Some("web"), false).unwrap(),
+            web
+        );
+        assert_eq!(
+            launch::resolve_spawn_repo(Some(&multi), &legal, Some("api"), true).unwrap(),
+            api
+        );
+        let ambiguous = launch::resolve_spawn_repo(Some(&multi), &legal, None, true).unwrap_err();
+        assert!(
+            ambiguous.contains("api") && ambiguous.contains("web"),
+            "ambiguity error should list attached repos: {ambiguous}"
+        );
+        let web_sub = web.join("src");
+        std::fs::create_dir_all(&web_sub).unwrap();
+        assert_eq!(
+            launch::resolve_spawn_repo(Some(&multi), &web_sub, None, true).unwrap(),
+            web_sub
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn zero_repo_project_lifecycle_and_multi_repo_commit_resolution() {
+        use crate::server::ServerCore;
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let legal_dir = dir.path().join("legal-ops");
+        let code_dir = dir.path().join("code-proj");
+        let api_dir = dir.path().join("ext-api");
+        let web_dir = dir.path().join("ext-web");
+        init_git_repo(&api_dir);
+        init_git_repo(&web_dir);
+        std::fs::write(web_dir.join("web-only.txt"), "hello\n").unwrap();
+
+        // Create a 0-repo project (default init_git: false).
+        let legal = crate::server::new_project::create(
+            &core,
+            sikemux_calls::new_project::NewProjectParams {
+                name: "Legal Ops".into(),
+                space: None,
+                folder: Some(legal_dir.clone()),
+                init_git: false,
+                repos: Vec::new(),
+            },
+        )
+        .await
+        .expect("0-repo project create");
+        assert!(legal.path.is_dir());
+        assert!(
+            !legal.path.join(".git").exists(),
+            "0-repo project must not force git init"
+        );
+        assert!(legal.repos.is_empty());
+        let initial_identity = legal
+            .identity
+            .clone()
+            .expect("0-repo project gets stable workspace identity");
+        assert!(initial_identity.starts_with("ws:"));
+        assert!(crate::server::workspace::project_repos(
+            &core,
+            sikemux_calls::workspace::ProjectReposParams {
+                project_id: legal.id.clone(),
+            },
+        )
+        .unwrap()
+        .is_empty());
+
+        // `git::project_repo` returns cleanly empty for a 0-repo project.
+        let repo_view =
+            crate::server::git::project_repo(&core, legal.path.to_string_lossy().into_owned())
+                .await
+                .expect("project_repo on 0-repo project");
+        assert!(repo_view.repos.unwrap_or_default().is_empty());
+        assert!(repo_view.repo.is_none());
+
+        // Create a 1-repo project with init_git: true.
+        let code = crate::server::new_project::create(
+            &core,
+            sikemux_calls::new_project::NewProjectParams {
+                name: "Code Proj".into(),
+                space: None,
+                folder: Some(code_dir.clone()),
+                init_git: true,
+                repos: Vec::new(),
+            },
+        )
+        .await
+        .expect("1-repo project create");
+        assert!(code.path.join(".git").exists());
+        assert_eq!(code.repos.len(), 1);
+        assert!(code.repos[0].primary);
+
+        // Attach 1st external repo to Legal Ops -> identity remains stable and
+        // `edits::commit::checkout_for` auto-defaults to the sole attached repo.
+        let attached_api = crate::server::workspace::attach_project_repo(
+            &core,
+            sikemux_calls::workspace::AttachProjectRepoParams {
+                project_id: legal.id.clone(),
+                path: api_dir.clone(),
+                name: Some("api".into()),
+                primary: true,
+            },
+        )
+        .await
+        .expect("attach api repo");
+        assert_eq!(attached_api.repos.len(), 1);
+        assert_eq!(
+            attached_api.identity.as_deref(),
+            Some(initial_identity.as_str())
+        );
+
+        let api_real = sikemux_process::files::real_path(&api_dir).unwrap_or(api_dir.clone());
+        let (resolved_dir, _) =
+            crate::server::edits::commit::checkout_for(&core, "agent-legal", &legal.path, &[])
+                .expect("1 attached repo auto-defaults for git_commit");
+        assert_eq!(
+            sikemux_process::files::real_path(&resolved_dir).unwrap_or(resolved_dir),
+            api_real
+        );
+
+        // Attach 2nd external repo (`web`) -> empty paths is ambiguous and lists both repos,
+        // while a path belonging to `web` resolves cleanly to `web`.
+        let attached_both = crate::server::workspace::attach_project_repo(
+            &core,
+            sikemux_calls::workspace::AttachProjectRepoParams {
+                project_id: legal.id.clone(),
+                path: web_dir.clone(),
+                name: Some("web".into()),
+                primary: false,
+            },
+        )
+        .await
+        .expect("attach web repo");
+        assert_eq!(attached_both.repos.len(), 2);
+        assert_eq!(
+            attached_both.identity.as_deref(),
+            Some(initial_identity.as_str())
+        );
+
+        let ambiguous =
+            crate::server::edits::commit::checkout_for(&core, "agent-legal", &legal.path, &[])
+                .unwrap_err();
+        assert!(
+            ambiguous.contains("api") && ambiguous.contains("web"),
+            "commit checkout_for ambiguity should list both repos: {ambiguous}"
+        );
+
+        let web_real = sikemux_process::files::real_path(&web_dir).unwrap_or(web_dir.clone());
+        let (resolved_web, resolved_paths) = crate::server::edits::commit::checkout_for(
+            &core,
+            "agent-legal",
+            &legal.path,
+            &["web-only.txt".into()],
+        )
+        .expect("unique path inside attached web repo resolves cleanly");
+        assert_eq!(
+            sikemux_process::files::real_path(&resolved_web).unwrap_or(resolved_web),
+            web_real
+        );
+        assert_eq!(
+            resolved_paths,
+            vec![web_real.join("web-only.txt").to_string_lossy().into_owned()]
+        );
+    }
+
+    #[test]
+    fn non_git_zero_repo_workspace_allows_auto_placement() {
+        use sikemux_view::org_catalog::ProjectExecutionPolicy;
+
+        let dir = tempfile::tempdir().unwrap();
+        let non_git = dir.path().join("legal-ops");
+        std::fs::create_dir_all(&non_git).unwrap();
+        assert!(!crate::git::is_git_repo(&non_git));
+        // Auto-omitted placement on a non-git directory must be allowed when a peer is connected.
+        assert!(should_auto_place(false, None, true, false, false, &non_git));
+        assert!(!should_auto_place(
+            false, None, false, false, false, &non_git
+        ));
+        // Explicit host or ShedOnly placement is always allowed even if cwd is missing.
+        assert!(should_auto_place(
+            true,
+            None,
+            false,
+            false,
+            false,
+            &dir.path().join("missing")
+        ));
+        assert!(should_auto_place(
+            false,
+            Some(ProjectExecutionPolicy::ShedOnly),
+            false,
+            false,
+            false,
+            &dir.path().join("missing")
+        ));
+        // When `repo:` was explicitly passed without `host:`, require an uncloned target repo.
+        assert!(!should_auto_place(false, None, true, false, true, &non_git));
+        assert!(should_auto_place(false, None, true, true, true, &non_git));
+    }
+
+    #[tokio::test]
+    async fn local_spawn_clamps_viewer_and_inactive_org_projects_by_path_or_id() {
+        use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+        use sikemux_wire::protocol::PermissionMode;
+
+        use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+        use crate::server::ServerCore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+
+        let mk_org_project =
+            |name: &str, role: ProjectRole, can_write: bool, org_sync_state: OrgSyncState| {
+                let folder = dir.path().join(name);
+                std::fs::create_dir_all(&folder).unwrap();
+                (
+                    folder,
+                    OrgProjectLink {
+                        org_id: "org_acme".into(),
+                        org_name: None,
+                        org_logo: None,
+                        org_project_id: format!("op_{name}"),
+                        slug: name.into(),
+                        role,
+                        can_write,
+                        can_manage: false,
+                        can_approve_production: false,
+                        git_permission: GitPermission::Read,
+                        org_sync_state,
+                        execution_policy: None,
+                        access_source: None,
+                        via_break_glass: false,
+                        vault_epoch: Some(1),
+                        last_synced_at: Some(1),
+                        paused: false,
+                        discoverable: false,
+                    },
+                )
+            };
+
+        let (viewer_dir, viewer_link) = mk_org_project(
+            "viewer-proj",
+            ProjectRole::Viewer,
+            false,
+            OrgSyncState::Active,
+        );
+        let viewer_proj = add_project(&core, AddProjectParams::at(viewer_dir))
+            .await
+            .unwrap();
+        let (revoked_dir, revoked_link) = mk_org_project(
+            "revoked-proj",
+            ProjectRole::Contributor,
+            true,
+            OrgSyncState::Revoked,
+        );
+        let revoked_proj = add_project(&core, AddProjectParams::at(revoked_dir))
+            .await
+            .unwrap();
+        let (contrib_dir, contrib_link) = mk_org_project(
+            "contrib-proj",
+            ProjectRole::Contributor,
+            true,
+            OrgSyncState::Active,
+        );
+        let contrib_proj = add_project(&core, AddProjectParams::at(contrib_dir))
+            .await
+            .unwrap();
+
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                for p in projects.iter_mut() {
+                    if p.id == viewer_proj.id {
+                        p.org_project = Some(viewer_link.clone());
+                    } else if p.id == revoked_proj.id {
+                        p.org_project = Some(revoked_link.clone());
+                    } else if p.id == contrib_proj.id {
+                        p.org_project = Some(contrib_link.clone());
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Lookup by path (the local spawn key format that previously missed clamping).
+        let viewer_path_key = viewer_proj.path.to_string_lossy().into_owned();
+        let mut mode = PermissionMode::Bypass;
+        launch::clamp_org_project_permission(&core, &viewer_path_key, &viewer_proj.path, &mut mode);
+        assert_eq!(mode, PermissionMode::WorkspaceWrite);
+
+        // Lookup by canonical project ID.
+        let mut mode = PermissionMode::Bypass;
+        launch::clamp_org_project_permission(&core, &viewer_proj.id, Path::new("/tmp"), &mut mode);
+        assert_eq!(mode, PermissionMode::WorkspaceWrite);
+
+        // Fallback lookup via cwd subdirectory when project key is unrecognized.
+        let nested = revoked_proj.path.join("subdir");
+        std::fs::create_dir_all(&nested).unwrap();
+        let mut mode = PermissionMode::Bypass;
+        launch::clamp_org_project_permission(&core, "unknown-key", &nested, &mut mode);
+        assert_eq!(mode, PermissionMode::WorkspaceWrite);
+
+        // Active contributor keeps Bypass untouched.
+        let contrib_path_key = contrib_proj.path.to_string_lossy().into_owned();
+        let mut mode = PermissionMode::Bypass;
+        launch::clamp_org_project_permission(
+            &core,
+            &contrib_path_key,
+            &contrib_proj.path,
+            &mut mode,
+        );
+        assert_eq!(mode, PermissionMode::Bypass);
     }
 }

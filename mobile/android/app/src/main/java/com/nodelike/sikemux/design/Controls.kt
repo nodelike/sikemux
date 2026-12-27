@@ -210,6 +210,7 @@ fun SikemuxChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     primary: Boolean = false,
+    quiet: Boolean = false,
     busy: Boolean = false,
     enabled: Boolean = true,
 ) {
@@ -254,6 +255,7 @@ fun SikemuxChip(
                 when {
                     !enabled -> palette.inkFaint
                     primary -> palette.ground
+                    quiet -> palette.secondary
                     else -> palette.ink
                 },
             maxLines = 1,

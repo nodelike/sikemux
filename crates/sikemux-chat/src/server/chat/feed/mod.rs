@@ -99,6 +99,8 @@ pub struct Inner {
     chief: bool,
     /// The chief that hears what the person types here.
     chief_hears: Option<String>,
+    /// What its turns showed, synced from `stand`.
+    shown: Vec<TurnShown>,
     /// The folder the chat's agent works in, and where its edits sit in their files,
     /// for each fold made for it.
     work: Option<(PathBuf, Place)>,
@@ -109,6 +111,9 @@ pub struct Inner {
     has_earlier: bool,
     /// `has_earlier` was set while the feed was held, so its clients are sent the view whole.
     earlier_unsent: bool,
+    /// The seq of the view that first told clients `has_earlier` is set; any client resuming
+    /// from an earlier seq needs the view whole to learn `older_before`.
+    earlier_seq: Option<u64>,
     gif_cut: gifs::Cut,
 }
 
@@ -162,6 +167,8 @@ pub struct Feed {
     /// What the core reads of the chat each time it works out how its turn stands, apart from
     /// the lock the chat streams under.
     stand: Mutex<Stand>,
+    /// A background sync from `stand` into `inner` is queued after a contended `try_lock`.
+    stand_sync_scheduled: AtomicBool,
 }
 
 #[derive(Default)]
@@ -172,6 +179,8 @@ struct Stand {
     plan_left: Option<String>,
     /// How the turn stands, as clients were last told.
     turn: Option<TurnState>,
+    /// The chief that hears what the person types here, read without `inner`.
+    chief_hears: Option<String>,
     /// What its turns showed, as clients were last told.
     shown: Vec<TurnShown>,
 }
@@ -254,13 +263,13 @@ impl Feed {
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub fn gif_event_count(&self) -> usize {
+    pub fn gif_ask_count(&self) -> usize {
         self.inner
             .locked()
             .replay
             .fold_events()
             .iter()
-            .filter(|(_, _, ev)| ev.kind == ChatEventKind::Gif)
+            .filter(|(_, _, ev)| ev.kind == ChatEventKind::Gif && ev.payload.get("ask").is_some())
             .count()
     }
 
@@ -324,6 +333,7 @@ impl Feed {
             pending_gif: AtomicBool::new(false),
             earlier: Mutex::new(None),
             stand: Mutex::default(),
+            stand_sync_scheduled: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 subscribers: HashMap::new(),
                 replay: Replay::new(MAX_REPLAY_BYTES, MAX_REPLAY_EVENTS, history),
@@ -352,11 +362,13 @@ impl Feed {
                 turn: None,
                 chief: false,
                 chief_hears: None,
+                shown: Vec::new(),
                 work: None,
                 agents: None,
                 reach: None,
                 has_earlier: false,
                 earlier_unsent: false,
+                earlier_seq: None,
                 gif_cut: gifs::Cut::default(),
             }),
         }))
@@ -444,6 +456,7 @@ impl Feed {
             pending_gif: AtomicBool::new(false),
             earlier: Mutex::new(None),
             stand: Mutex::default(),
+            stand_sync_scheduled: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 subscribers: HashMap::new(),
                 replay,
@@ -472,11 +485,13 @@ impl Feed {
                 turn: None,
                 chief: false,
                 chief_hears: None,
+                shown: Vec::new(),
                 work: None,
                 agents: None,
                 reach: state.reach,
                 has_earlier: false,
                 earlier_unsent: false,
+                earlier_seq: None,
                 gif_cut: gifs::Cut::default(),
             }),
         }));
@@ -580,10 +595,21 @@ impl Feed {
                 fold.set_goal(inner.goal.clone());
                 fold.set_handoff(inner.handoff.clone());
                 fold.set_expired_cache(inner.expired_cache.clone());
-                fold.set_turn(inner.turn.clone());
+                let (turn, chief_hears, shown) = {
+                    let stand = self.stand.locked();
+                    (
+                        stand.turn.clone(),
+                        stand.chief_hears.clone(),
+                        stand.shown.clone(),
+                    )
+                };
+                inner.turn.clone_from(&turn);
+                inner.chief_hears.clone_from(&chief_hears);
+                inner.shown.clone_from(&shown);
+                fold.set_turn(turn);
                 fold.set_chief(inner.chief);
-                fold.set_chief_hears(inner.chief_hears.clone());
-                fold.set_shown(self.stand.locked().shown.clone());
+                fold.set_chief_hears(chief_hears);
+                fold.set_shown(shown);
                 if inner.replay.is_trimmed() && !inner.replay.keeps_history() {
                     fold.set_earlier_lost();
                 }
@@ -961,17 +987,77 @@ impl Feed {
         }
     }
 
+    fn sync_stand_locked(&self, inner: &mut Inner) {
+        let (turn, chief_hears, shown) = {
+            let stand = self.stand.locked();
+            (
+                stand.turn.clone(),
+                stand.chief_hears.clone(),
+                stand.shown.clone(),
+            )
+        };
+        let mut changed = false;
+        if inner.turn != turn {
+            inner.turn.clone_from(&turn);
+            if let Some(fold) = inner.fold.as_mut() {
+                fold.set_turn(turn);
+                changed = true;
+            }
+        }
+        if inner.chief_hears != chief_hears {
+            inner.chief_hears.clone_from(&chief_hears);
+            if let Some(fold) = inner.fold.as_mut() {
+                fold.set_chief_hears(chief_hears);
+                changed = true;
+            }
+        }
+        if inner.shown != shown {
+            inner.shown.clone_from(&shown);
+            if let Some(fold) = inner.fold.as_mut() {
+                fold.set_shown(shown);
+                changed = true;
+            }
+        }
+        if changed {
+            self.flush_locked(inner);
+        }
+    }
+
+    fn sync_stand_nonblocking(&self) {
+        match self.inner.try_lock() {
+            Ok(mut inner) => {
+                self.sync_stand_locked(&mut inner);
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                let mut inner = poisoned.into_inner();
+                self.sync_stand_locked(&mut inner);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if !self.stand_sync_scheduled.swap(true, Ordering::AcqRel) {
+                    if let Some(feed) = self.me.upgrade() {
+                        self.runtime.spawn(async move {
+                            let mut inner = feed.inner.locked();
+                            feed.stand_sync_scheduled.store(false, Ordering::Release);
+                            feed.sync_stand_locked(&mut inner);
+                        });
+                    } else {
+                        self.stand_sync_scheduled.store(false, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+
     /// The chief that hears what the person types here changed.
     pub fn set_chief_hears(&self, chief: Option<String>) {
-        let mut inner = self.inner.locked();
-        if inner.chief_hears == chief {
-            return;
+        {
+            let mut stand = self.stand.locked();
+            if stand.chief_hears == chief {
+                return;
+            }
+            stand.chief_hears = chief;
         }
-        inner.chief_hears.clone_from(&chief);
-        if let Some(fold) = inner.fold.as_mut() {
-            fold.set_chief_hears(chief);
-            self.flush_locked(&mut inner);
-        }
+        self.sync_stand_nonblocking();
     }
 
     /// The chat is its project's chief.
@@ -1031,14 +1117,9 @@ impl Feed {
             if stand.turn == turn {
                 return;
             }
-            stand.turn.clone_from(&turn);
+            stand.turn = turn;
         }
-        let mut inner = self.inner.locked();
-        inner.turn.clone_from(&turn);
-        if let Some(fold) = inner.fold.as_mut() {
-            fold.set_turn(turn);
-            self.flush_locked(&mut inner);
-        }
+        self.sync_stand_nonblocking();
     }
 
     /// An agent one of its running calls reaches has just been named; clients already hearing
@@ -1123,7 +1204,9 @@ impl Feed {
         }
         if inner.subscribers.is_empty() {
             inner.holding = false;
-            inner.earlier_unsent = false;
+            if std::mem::take(&mut inner.earlier_unsent) {
+                inner.earlier_seq = Some(self.send_view(&mut inner));
+            }
             self.let_go(&mut inner);
             return;
         }
@@ -1138,6 +1221,9 @@ impl Feed {
         self.fold(&mut inner).number(seq + 1);
         let older = Self::holds_older(&inner);
         let anew = std::mem::take(&mut inner.earlier_unsent);
+        if anew {
+            inner.earlier_seq = Some(seq);
+        }
         let fold = self.fold(&mut inner);
         let changes = (!anew)
             .then(|| fold.catch_up(since).or_else(|| fold.added_since(since)))
@@ -1147,10 +1233,14 @@ impl Feed {
                     view: Box::new(fold.view(older)),
                 }]
             });
+        let is_view = matches!(changes.as_slice(), [ChatChange::View { .. }]);
         if let Some(frame) = self.frame(seq, &changes) {
-            inner
-                .subscribers
-                .retain(|_, subscriber| subscriber.client.send(frame.clone()));
+            inner.subscribers.retain(|_, subscriber| {
+                if is_view {
+                    subscriber.behind = None;
+                }
+                subscriber.client.send(frame.clone())
+            });
         }
     }
 
@@ -1274,14 +1364,15 @@ impl Feed {
     pub fn tell_earlier(&self, earlier: Earlier) {
         *self.earlier.locked() = Some(earlier);
         let mut inner = self.inner.locked();
-        if std::mem::replace(&mut inner.has_earlier, true) || inner.subscribers.is_empty() {
+        if std::mem::replace(&mut inner.has_earlier, true) {
             return;
         }
         if inner.holding {
             inner.earlier_unsent = true;
             return;
         }
-        self.send_view(&mut inner);
+        let seq = self.send_view(&mut inner);
+        inner.earlier_seq = Some(seq);
     }
 
     /// Reads further back into the session until the history holds `turns` turns before
@@ -1544,13 +1635,9 @@ impl Feed {
             if stand.shown == shown {
                 return;
             }
-            stand.shown.clone_from(&shown);
+            stand.shown = shown;
         }
-        let mut inner = self.inner.locked();
-        if let Some(fold) = inner.fold.as_mut() {
-            fold.set_shown(shown);
-            self.flush_locked(&mut inner);
-        }
+        self.sync_stand_nonblocking();
     }
 
     /// The step of its plan the agent is on, of a plan it said at `since` or later.

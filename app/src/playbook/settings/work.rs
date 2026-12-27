@@ -36,8 +36,10 @@ pub(super) fn work_landing_group(
 ) -> Option<Vec<AnyElement>> {
     let mut rows = Vec::new();
     let project = bench.project_at(folder);
+    let has_code = !super::without_code(bench, folder);
+    let has_repos = project.is_some_and(|project| project.has_local_repos());
 
-    if match_row(query, "new chats start in a worktree edits branch") {
+    if has_repos && match_row(query, "new chats start in a worktree edits branch") {
         let on = project.is_some_and(|p| p.worktree_default);
         let preferences = bench.preferences();
         let (this_wt, folder_wt, map_wt) = (
@@ -50,12 +52,20 @@ pub(super) fn work_landing_group(
             .on_change(move |checked, _, cx| {
                 let (folder, map) = (folder_wt.clone(), map_wt.clone());
                 let val = *checked;
-                this_wt.update(cx, |bench, _| {
+                this_wt.update(cx, |bench, cx| {
                     bench.set_project_map(
                         PreferenceChange::AgentWorktreeDefaults,
                         map,
                         &folder,
                         val.then_some(true),
+                    );
+                    bench.notify(
+                        toast::success(if val {
+                            t!("New chats will start in a worktree")
+                        } else {
+                            t!("New chats will start on the current branch")
+                        }),
+                        cx,
                     );
                 });
             })
@@ -75,7 +85,7 @@ pub(super) fn work_landing_group(
         let means = playbook.landing.means.as_ref();
         let history = means.and_then(|m| m.history.as_ref());
 
-        if match_row(query, "who lands agents you") {
+        if match_row(query, who_row(!has_code)) {
             let (this_l, folder_l) = (this.clone(), folder.to_owned());
             let seg = Segmented::words(
                 "home-set-who-lands",
@@ -96,11 +106,17 @@ pub(super) fn work_landing_group(
             })
             .into_any_element();
             let hint = match lands {
+                Lands::Agents if !has_code => t!("They mark their own work done"),
+                Lands::Person if !has_code => t!("Nothing counts as done until you say so"),
                 Lands::Agents => t!("They land their own work once its checks pass"),
                 Lands::Person => t!("Nothing counts as landed until you land it"),
             };
             rows.push(setting_row(
-                t!("Who lands"),
+                if has_code {
+                    t!("Who lands")
+                } else {
+                    t!("Who finishes")
+                },
                 Some(hint.into()),
                 false,
                 narrow,
@@ -110,7 +126,7 @@ pub(super) fn work_landing_group(
         }
 
         if let Some(means) =
-            means.filter(|_| match_row(query, "landed means committed pushed merged"))
+            means.filter(|_| has_repos && match_row(query, "landed means committed pushed merged"))
         {
             let chosen = MEANS
                 .iter()
@@ -158,6 +174,7 @@ pub(super) fn work_landing_group(
         }
 
         let branch = history
+            .filter(|_| has_code)
             .map(|h| h.branch.as_str())
             .or_else(|| {
                 project
@@ -175,7 +192,7 @@ pub(super) fn work_landing_group(
             ));
         }
 
-        if match_row(query, "when a turn ends done checks pass") {
+        if has_code && match_row(query, "when a turn ends done checks pass") {
             rows.push(value_row(
                 t!("When a turn ends"),
                 None,
@@ -187,7 +204,8 @@ pub(super) fn work_landing_group(
     }
 
     let check_val = settings.check.read(cx).value().to_string();
-    if match_row(query, &format!("check command {check_val}")) {
+    let checks = has_code || !check_val.is_empty();
+    if checks && match_row(query, &format!("check command {check_val}")) {
         let invalid = settings
             .config
             .as_ref()
@@ -317,12 +335,27 @@ fn done_chip(lands: Lands, means: Option<Landed>, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// What a search finds the row naming who finishes work by.
+pub(super) fn who_row(without_code: bool) -> &'static str {
+    match without_code {
+        true => "who finishes agents you",
+        false => "who lands agents you",
+    }
+}
+
 fn set_landing(
     bench: &mut Workbench,
     folder: String,
     landing: Landing,
     cx: &mut Context<Workbench>,
 ) {
+    let (refused, changed) = match super::without_code(bench, &folder) {
+        true => (
+            t!("Who finishes was not changed"),
+            t!("Who finishes changed"),
+        ),
+        false => (t!("Who lands was not changed"), t!("Landing changed")),
+    };
     let asked = bench
         .target()
         .request_typed::<call::BoardSettings>(BoardSettingsParams {
@@ -332,8 +365,8 @@ fn set_landing(
         });
     bench.report(
         asked,
-        t!("Who lands was not changed"),
-        |bench, _, cx| bench.notify(toast::success(t!("Landing changed")), cx),
+        refused,
+        move |bench, _, cx| bench.notify(toast::success(changed), cx),
         cx,
     );
 }

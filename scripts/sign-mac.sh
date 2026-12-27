@@ -105,6 +105,35 @@ notarize() {
   [[ "$status" == "Accepted" ]] || fail "Apple did not accept $1 for notarization: $status"
 }
 
+pack_dmg() {
+  local out="$1"
+  local layout="$WORK/dmg-layout"
+  rm -rf "$layout" "$WORK/layout.dmg" "$WORK/packed.dmg" "$WORK/volume"
+  mkdir -p "$layout/.background"
+  /usr/bin/ditto "$APP" "$layout/$APP_NAME.app"
+  ln -s /Applications "$layout/Applications"
+  /usr/bin/ditto "$ROOT/packaging/dmg/background.tiff" "$layout/.background/background.tiff"
+  /usr/bin/ditto "$ROOT/packaging/dmg/DS_Store" "$layout/.DS_Store"
+  /usr/bin/ditto "$APP/Contents/Resources/icon.icns" "$layout/.VolumeIcon.icns"
+  /usr/bin/hdiutil create -volname "$APP_NAME" -srcfolder "$layout" -fs HFS+ -format UDRW -ov -quiet "$WORK/layout.dmg" ||
+    fail "could not lay out $out"
+  MOUNT="$WORK/volume"
+  mkdir "$MOUNT"
+  /usr/bin/hdiutil attach "$WORK/layout.dmg" -readwrite -nobrowse -noautoopen -mountpoint "$MOUNT" -quiet ||
+    fail "could not mount $out"
+  /usr/bin/SetFile -a C "$MOUNT" || fail "could not give $out its icon"
+  if [[ ! -f "$MOUNT/.DS_Store" ]] ||
+    ! /usr/bin/cmp -s "$MOUNT/.DS_Store" "$ROOT/packaging/dmg/DS_Store"; then
+    fail "the DMG layout is not packaging/dmg/DS_Store"
+  fi
+  rm -rf "$MOUNT/.fseventsd" "$MOUNT/.Trashes"
+  /usr/bin/hdiutil detach "$MOUNT" -quiet || fail "could not unmount the DMG"
+  MOUNT=""
+  /usr/bin/hdiutil convert "$WORK/layout.dmg" -format ULMO -o "$WORK/packed.dmg" -ov -quiet || fail "could not pack $out"
+  mv -f "$WORK/packed.dmg" "$out"
+  rm -rf "$layout" "$WORK/layout.dmg" "$WORK/volume"
+}
+
 echo "→ Signing $APP_NAME.app as $IDENTITY"
 if [[ "$IDENTITY" == "-" ]]; then
   # macOS refuses to launch an ad hoc signature that claims a team's keychain group.
@@ -126,6 +155,13 @@ fi
   --entitlements "$WORK/app.entitlements" --sign "$IDENTITY" "$APP"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP" || fail "app signature is invalid"
 if [[ "$NOTARIZED" == "1" ]]; then
+  # Check the ULMO DMG budget before Apple notarization so oversized builds fail in seconds.
+  echo "→ Checking DMG size budget before notarization"
+  pack_dmg "$WORK/preflight.dmg"
+  PREFLIGHT_BYTES="$(stat -f%z "$WORK/preflight.dmg")"
+  rm -f "$WORK/preflight.dmg"
+  ((PREFLIGHT_BYTES <= DMG_BUDGET_BYTES)) ||
+    fail "$DMG preflight is $PREFLIGHT_BYTES bytes, over the $DMG_BUDGET_BYTES byte budget"
   /usr/bin/ditto -c -k --keepParent "$APP" "$WORK/app.zip"
   notarize "$WORK/app.zip"
   /usr/bin/xcrun stapler staple "$APP" || fail "could not staple the notarization ticket to the app"
@@ -145,29 +181,7 @@ TAURI_SIGNING_PRIVATE_KEY="$UPDATER_KEY" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$UP
 node "$ROOT/scripts/verify-updater-signature.mjs" "$TAR" "$SIG" "$VERSION"
 
 echo "→ Packing the signed app in $(basename "$DMG")"
-LAYOUT="$WORK/dmg-layout"
-mkdir -p "$LAYOUT/.background"
-/usr/bin/ditto "$APP" "$LAYOUT/$APP_NAME.app"
-ln -s /Applications "$LAYOUT/Applications"
-/usr/bin/ditto "$ROOT/packaging/dmg/background.tiff" "$LAYOUT/.background/background.tiff"
-/usr/bin/ditto "$ROOT/packaging/dmg/DS_Store" "$LAYOUT/.DS_Store"
-/usr/bin/ditto "$APP/Contents/Resources/icon.icns" "$LAYOUT/.VolumeIcon.icns"
-/usr/bin/hdiutil create -volname "$APP_NAME" -srcfolder "$LAYOUT" -fs HFS+ -format UDRW -ov -quiet "$WORK/layout.dmg" ||
-  fail "could not lay out $DMG"
-MOUNT="$WORK/volume"
-mkdir "$MOUNT"
-/usr/bin/hdiutil attach "$WORK/layout.dmg" -readwrite -nobrowse -noautoopen -mountpoint "$MOUNT" -quiet ||
-  fail "could not mount $DMG"
-/usr/bin/SetFile -a C "$MOUNT" || fail "could not give $DMG its icon"
-if [[ ! -f "$MOUNT/.DS_Store" ]] ||
-  ! /usr/bin/cmp -s "$MOUNT/.DS_Store" "$ROOT/packaging/dmg/DS_Store"; then
-  fail "the DMG layout is not packaging/dmg/DS_Store"
-fi
-rm -rf "$MOUNT/.fseventsd" "$MOUNT/.Trashes"
-/usr/bin/hdiutil detach "$MOUNT" -quiet || fail "could not unmount the DMG"
-MOUNT=""
-/usr/bin/hdiutil convert "$WORK/layout.dmg" -format ULMO -o "$WORK/packed.dmg" -ov -quiet || fail "could not pack $DMG"
-mv -f "$WORK/packed.dmg" "$DMG"
+pack_dmg "$DMG"
 DMG_BYTES="$(stat -f%z "$DMG")"
 ((DMG_BYTES <= DMG_BUDGET_BYTES)) || fail "$DMG is $DMG_BYTES bytes, over the $DMG_BUDGET_BYTES byte budget"
 if [[ "$NOTARIZED" == "1" ]]; then

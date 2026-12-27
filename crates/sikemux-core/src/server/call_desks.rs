@@ -41,7 +41,8 @@ pub(crate) fn place<'a>(core: &Core, calls: impl IntoIterator<Item = &'a mut Per
                 shown_in.push(desk);
             }
         }
-        if shown_in.is_empty() && call.from_person.is_some() {
+        if shown_in.is_empty() && (call.from_person.is_some() || call.org_project_request.is_some())
+        {
             if let Some(chief) = chief_at.values().next() {
                 shown_in.push((*chief).clone());
             } else if let Some(any_open) = above.open.iter().next() {

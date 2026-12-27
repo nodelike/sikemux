@@ -24,10 +24,13 @@ use self::log::{MessageEntry, MessageOutcome};
 use super::chat::{self, Delivery};
 use super::connection::blocking;
 use super::roster::{listed, resolve_for, AccessMode, Listed, Reach};
-use super::{launching, Core, CoreResult};
+use super::{Core, CoreResult};
 
 mod delivery;
 mod format;
+pub(crate) mod group;
+#[cfg(test)]
+mod group_tests;
 pub mod log;
 mod mailbox;
 mod reports;
@@ -42,13 +45,17 @@ pub(crate) use delivery::{
 };
 #[cfg(test)]
 pub(crate) use format::with_brief_and_tail;
-pub(crate) use format::{task, task_with_tail, Answered, Answering, Carried, Sender};
+pub(crate) use format::{
+    task, task_with_tail, wrap_external_agent_message, Answered, Answering, Carried,
+    ExternalMessageFrame, Sender,
+};
 pub(crate) use mailbox::Mailbox;
 pub(crate) use reports::{
     calm_reports, recheck_calm_for_child, report, report_as, report_calm, report_ci, report_land,
     report_left, reported_at, siblings_busy,
 };
 
+pub(crate) use delivery::capacity_available;
 use delivery::{deliver, deliver_as};
 use format::{letter_from, note_open_calls, wrapped, Letter};
 #[cfg(test)]
@@ -128,9 +135,13 @@ pub(crate) async fn hand_task(
             kind: MessageKind::Message,
             awaited: false,
             calm: None,
+            group: None,
         }),
         mark: None,
         paths: Vec::new(),
+        coalesce: None,
+        delayed_since: None,
+        coalesced: 0,
         after_turn: false,
     };
     if mailbox.has_waiting(agent_id) {
@@ -154,6 +165,23 @@ pub(crate) async fn hand_task(
         }
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// Delivers a pre-wrapped `<external-agent-message>` frame to a local agent without adding an
+/// inner `<agent-message>` wrapper. External messages can never satisfy permission prompts.
+pub(crate) async fn deliver_external_a2a(
+    core: &Arc<Core>,
+    target: &Listed,
+    wrapped_xml: String,
+) -> Result<Value, String> {
+    let mut letter = Letter::from_sender(
+        Sender::Hosts,
+        MessageKind::Message,
+        wrapped_xml.clone(),
+        None,
+    );
+    letter.waits = true;
+    deliver_as(core, target, letter, wrapped_xml).await
 }
 
 /// The latest messages between agents in `project`, newest first.
@@ -342,6 +370,19 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             .map(|name| (name.clone(), name))
             .collect();
         return Ok(send_each(core, request, named).await);
+    }
+    if let Some(result) = try_send_peer_a2a(
+        core,
+        request,
+        &from,
+        &to,
+        text.clone(),
+        answers.as_ref(),
+        switching,
+    )
+    .await
+    {
+        return result;
     }
     super::hosts::peers::find(core, &to).await;
     let found = {
@@ -539,6 +580,300 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         }
     }
     Ok(sent)
+}
+
+fn peer_first_word(name: &str) -> &str {
+    name.split_whitespace()
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(name)
+}
+
+pub(crate) struct ResolvedPeerA2A {
+    target: super::peer_send::A2ATarget,
+    scope_id: String,
+    bound_folder: String,
+    project_binding: sikemux_accounts::peer::ProjectBinding,
+    pub(crate) to_agent: String,
+    peer_handle: String,
+    peer_label: String,
+}
+
+/// Parses a same-org A2A handle of the form `<person>#@<agent>` or `<person>#<agent>`
+/// (e.g. `Vikas#Chief`, `Vikas#@Chief`, `Vikas#@Shizuru`). Rejects numeric task refs like `foo#123`.
+fn parse_peer_a2a_handle(trimmed: &str) -> Option<(&str, String)> {
+    let (person_raw, rest) = trimmed.split_once('#')?;
+    let person_part = person_raw.trim().trim_start_matches('@').trim();
+    if person_part.is_empty() || person_part.contains('/') {
+        return None;
+    }
+    let rest = rest.trim();
+    if let Some(after_at) = rest.strip_prefix('@') {
+        let agent = after_at.trim();
+        let to_agent = if agent.is_empty() {
+            "Chief".to_owned()
+        } else {
+            agent.to_owned()
+        };
+        return Some((person_part, to_agent));
+    }
+    if rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((person_part, rest.to_owned()))
+}
+
+pub(crate) fn resolve_peer_a2a_target(
+    core: &Core,
+    project: &str,
+    _from: &str,
+    to: &str,
+) -> Option<Result<ResolvedPeerA2A, String>> {
+    let trimmed = to.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Same-org A2A handle: `<person>#<agent>` or `<person>#@<agent>`.
+    let (person_part, to_agent) = parse_peer_a2a_handle(trimmed)?;
+    let teammates = super::peer::teammates_of(core, project);
+    let matched: Vec<_> = teammates
+        .iter()
+        .filter(|tm| {
+            tm.person.member.eq_ignore_ascii_case(person_part)
+                || tm.ask_target.eq_ignore_ascii_case(person_part)
+                || tm.person.name.eq_ignore_ascii_case(person_part)
+                || peer_first_word(&tm.person.name).eq_ignore_ascii_case(person_part)
+        })
+        .collect();
+    if matched.is_empty() {
+        return None;
+    }
+    if matched.len() > 1 {
+        let choices: Vec<String> = matched
+            .iter()
+            .map(|tm| format!("{} (\"{}#@Chief\")", tm.person.name, tm.ask_target))
+            .collect();
+        return Some(Err(format!(
+            "More than one teammate matches `{person_part}`: {}",
+            choices.join(", ")
+        )));
+    }
+    let &tm = matched.first()?;
+    if super::shares::paused(core, project) {
+        return Some(Err("sharing is paused for this project".into()));
+    }
+    if super::teammate_asks::is_project_paused(core, project) {
+        return Some(Err(
+            "teammate coordination is paused for this project".into()
+        ));
+    }
+
+    let local_project = core.workspaces().projects().into_iter().find(|known| {
+        known.path.to_string_lossy().trim_end_matches('/') == project.trim_end_matches('/')
+    });
+    let (project_binding, local_project_id) =
+        if let Some(link) = local_project.as_ref().and_then(|p| p.org_project.as_ref()) {
+            if !super::peer_a2a::orgs_match(core, &link.org_id, &tm.org_id) {
+                return Some(Err(
+                    "project belongs to a different organization than the selected teammate".into(),
+                ));
+            }
+            if !link.is_active() {
+                return Some(Err(
+                    "this org project is archived or your access was revoked".into(),
+                ));
+            }
+            (
+                sikemux_accounts::peer::ProjectBinding::ProjectUid(link.org_project_id.clone()),
+                Some(link.org_project_id.clone()),
+            )
+        } else {
+            let shared_matches = super::shares::shared_with(core, project)
+                .as_deref()
+                .is_some_and(|shared| super::peer_a2a::orgs_match(core, shared, &tm.org_id));
+            if !shared_matches {
+                return Some(Err(
+                    "project is not shared with the selected teammate's organization".into(),
+                ));
+            }
+            let binding = tm
+                .shared_keys
+                .first()
+                .cloned()
+                .or_else(|| {
+                    super::shares::share_keys(core, Path::new(project))
+                        .into_iter()
+                        .next()
+                })
+                .map(sikemux_accounts::peer::ProjectBinding::RepoHash)
+                .unwrap_or_else(|| {
+                    sikemux_accounts::peer::ProjectBinding::ProjectUid(project.to_owned())
+                });
+            (binding, None)
+        };
+
+    let hosts = super::peer::hosts_for_member(core, &tm.org_id, &tm.person.member);
+    let peer_handle = format!("{}#@{}", tm.ask_target, to_agent);
+    let peer_label = format!("@{} ({})", to_agent, tm.person.name);
+    Some(Ok(ResolvedPeerA2A {
+        target: super::peer_send::A2ATarget {
+            org: tm.org_id.clone(),
+            local_project_id,
+            member: tm.person.member.clone(),
+            hosts,
+            server_id: None,
+        },
+        scope_id: tm.org_id.clone(),
+        bound_folder: project.to_owned(),
+        project_binding,
+        to_agent,
+        peer_handle,
+        peer_label,
+    }))
+}
+
+pub(crate) async fn try_send_peer_a2a(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    from: &str,
+    to: &str,
+    text: String,
+    answers: Option<&Answering>,
+    switching: bool,
+) -> Option<Result<Value, String>> {
+    let project = super::caller::project_of(core, request);
+    let resolved = match resolve_peer_a2a_target(core, &project, from, to)? {
+        Ok(resolved) => resolved,
+        Err(err) => return Some(Err(err)),
+    };
+    if answers.is_some() {
+        return Some(Err(
+            "answers is only supported for local or linked-host agents, not peer A2A messages"
+                .into(),
+        ));
+    }
+    if switching {
+        return Some(Err("runOn cannot be used with peer A2A targets".into()));
+    }
+    let org_policy = super::yolo_policy::resolve_for_org(core, &resolved.scope_id);
+    if org_policy
+        .as_ref()
+        .is_some_and(|p| !p.effective_a2a_enabled())
+    {
+        return Some(Err(
+            "Organization policy disables agent-to-agent coordination for this org.".into(),
+        ));
+    }
+    if let Err(err) = core.peer().outbox.check_agent_rate_limit(from) {
+        return Some(Err(err));
+    }
+    let requested_thread_id = match super::caller::text_param(&request.params, "threadId", 128) {
+        Ok(id) => id.map(str::to_owned),
+        Err(err) => return Some(Err(err)),
+    };
+    let mut ctx = match super::peer_a2a::prepare_outbound_thread(
+        core,
+        from,
+        &resolved.scope_id,
+        &resolved.target.member,
+        requested_thread_id.as_deref(),
+    ) {
+        Ok(ctx) => ctx,
+        Err(err) => return Some(Err(err)),
+    };
+    if let Some(policy) = org_policy.as_ref() {
+        ctx.max_hops = policy.effective_a2a_max_hops(ctx.max_hops);
+        ctx.max_turns = policy.effective_a2a_max_turns(ctx.max_turns);
+        if ctx.hop > ctx.max_hops {
+            return Some(Err(format!(
+                "Organization policy caps A2A hops at {} (attempted hop {}).",
+                ctx.max_hops, ctx.hop
+            )));
+        }
+        if ctx.turn > ctx.max_turns {
+            return Some(Err(format!(
+                "Organization policy caps A2A turns at {} (attempted turn {}).",
+                ctx.max_turns, ctx.turn
+            )));
+        }
+    }
+    let from_agent_name = core.names().name(from);
+    let from_agent = from_agent_name
+        .as_deref()
+        .map(|name| name.trim_start_matches('@').to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Chief".to_owned());
+    let from_agent_cli = core.workspaces().agent(from).map(|agent| agent.provider);
+    let from_org_slug = super::shares::org_name(core, &resolved.target.org)
+        .map(|name| super::peer_a2a::org_slug(&name));
+    let project_name = Path::new(&resolved.bound_folder)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
+    let message = sikemux_accounts::peer::PeerAgentMessage {
+        message_id: format!("a2a-msg-{}", uuid::Uuid::now_v7()),
+        thread_id: ctx.thread_id.clone(),
+        from_org: resolved.target.org.clone(),
+        from_org_slug,
+        from_member: String::new(),
+        from_member_name: String::new(),
+        from_agent,
+        from_agent_cli,
+        to_agent: Some(resolved.to_agent.clone()),
+        project: resolved.project_binding.clone(),
+        project_name,
+        body: text,
+        reply_to: None,
+        hop: ctx.hop,
+        max_hops: Some(ctx.max_hops),
+        turn: ctx.turn,
+        max_turns: Some(ctx.max_turns),
+        created_at_ms: epoch_ms(),
+    };
+    let res = match super::peer_send::send_a2a_message(
+        core,
+        &resolved.target,
+        message.clone(),
+        Some(Path::new(&resolved.bound_folder)),
+        true,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => return Some(Err(err)),
+    };
+    let outcome = match res.delivery {
+        super::peer_send::A2ADeliveryMethod::Direct => MessageOutcome::Delivered,
+        super::peer_send::A2ADeliveryMethod::QueuedPullOnly
+        | super::peer_send::A2ADeliveryMethod::DeadDrop
+        | super::peer_send::A2ADeliveryMethod::PendingTrust
+        | super::peer_send::A2ADeliveryMethod::Outbox => MessageOutcome::Waiting,
+    };
+    super::peer_a2a::record_outbound_sent(
+        core,
+        &resolved.bound_folder,
+        &resolved.scope_id,
+        &resolved.target.org,
+        &resolved.target.member,
+        &resolved.peer_label,
+        &message,
+        from,
+        from_agent_name,
+        outcome,
+    );
+    let mut out = json!({
+        "to": resolved.peer_handle,
+        "delivery": res.delivery.as_str(),
+        "threadId": ctx.thread_id,
+        "messageId": message.message_id,
+        "hop": ctx.hop,
+        "turn": ctx.turn,
+    });
+    if let (Some(note), Some(fields)) = (res.note, out.as_object_mut()) {
+        fields.insert("note".into(), note.into());
+    }
+    Some(Ok(out))
 }
 
 /// What `author` decided in the last day by answering `target`'s questions that still stands, and how to
@@ -741,9 +1076,13 @@ async fn carry(
             kind: letter.kind,
             awaited: letter.awaited,
             calm: letter.calm,
+            group: letter.group.clone(),
         }),
         mark: None,
         paths: Vec::new(),
+        coalesce: None,
+        delayed_since: None,
+        coalesced: 0,
         after_turn: false,
     };
     let sent = super::hosts::route::deliver(
@@ -875,6 +1214,8 @@ pub(crate) async fn from_host(
         awaited: false,
         calm: None,
         consult_hop: None,
+        group: None,
+        coalesce: None,
     };
     if let Some((branch, count)) = landed {
         letter.text.push_str(&format!(
@@ -1022,6 +1363,8 @@ pub(crate) async fn answer(
             awaited: false,
             calm: None,
             consult_hop: None,
+            group: None,
+            coalesce: None,
         }
     });
     let mut letter = letters.next().ok_or("there is no answer to send")?;
@@ -1098,22 +1441,30 @@ pub(crate) async fn from_board(
 }
 
 /// Hands an agent the prompt of a trigger it set, waking it first when it sleeps, unless it
-/// sleeps since the person stopped everything. Fails when the agent has stopped or is gone.
+/// sleeps since the person stopped everything. If waking fails (for example under critical memory
+/// pressure), the trigger stays in the agent's mailbox and retries automatically.
 pub(crate) async fn from_trigger(
     core: &Arc<Core>,
     to: String,
     text: String,
     note: String,
 ) -> Result<Value, String> {
-    let mut target = running(core, to.clone()).await?;
-    if target.reach == Reach::Asleep && !core.workspaces().held(&to) {
-        launching::wake(core, to.clone())
-            .await
-            .map_err(|error| format!("it is asleep and did not wake: {error}"))?;
-        target = running(core, to).await?;
-    }
+    from_trigger_coalescing(core, to, text, note, None).await
+}
+
+/// Like [`from_trigger`], with an optional `coalesce` key so repeated firings of a recurring
+/// interval trigger replace an already-waiting copy instead of flooding the mailbox.
+pub(crate) async fn from_trigger_coalescing(
+    core: &Arc<Core>,
+    to: String,
+    text: String,
+    note: String,
+    coalesce: Option<String>,
+) -> Result<Value, String> {
+    let target = running(core, to).await?;
     super::mail::taint_for_untrusted_envelope(core, &target.agent_id, &text);
-    let letter = Letter::from_sender(Sender::Trigger, MessageKind::Message, text, Some(note));
+    let mut letter = Letter::from_sender(Sender::Trigger, MessageKind::Message, text, Some(note));
+    letter.coalesce = coalesce;
     deliver(core, &target, letter).await
 }
 

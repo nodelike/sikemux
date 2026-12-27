@@ -21,7 +21,7 @@ struct StoryDeckView: View {
     @State private var snoozeOpen = false
     @State private var takeoverOpen = false
     @State private var frontTab: CallFront.Tab?
-    @State private var composerExpanded = false
+    @State private var writing = false
     @State private var playbookCore: String?
     @State private var refused: String?
     @State private var failure: Failure?
@@ -51,6 +51,9 @@ struct StoryDeckView: View {
                 let canAnswer = !watchOnly && Hub.shared.live(core).isOpen
                 let primaryLabel = StoryDeckRules.primaryActionLabel(call, explicitChoice: draft.explicitChosen)
                 let hasPrimary = !call.options.isEmpty
+                let hasComposer = CallWords.hasAskerAgent(call)
+                let spoken = DictationTarget.ask(core: core, callId: call.id, agentId: call.asker.agentId)
+                let speaking = VoiceStore.shared.dictation(in: spoken) != nil
 
                 StoryDeckProgressBar(
                     total: items.count,
@@ -65,6 +68,7 @@ struct StoryDeckView: View {
                 .padding(.bottom, 4)
 
                 cardBody(core: core, call: call, draft: draft, canAnswer: canAnswer)
+                    .opensCallLinks(core: core) { failure = $0 }
                     .simultaneousGesture(edgeSwipeBack)
                     .task(id: "\(item.id)|\(Hub.shared.live(core).isOpen)") {
                         await calls.see(call)
@@ -77,20 +81,20 @@ struct StoryDeckView: View {
                             onCommitOption: { WorkCallRules.commit(core: core, call: call, draft: draft, option: $0) }
                         )
                     } else {
-                        VStack(spacing: 8) {
-                            if hasPrimary && !composerExpanded {
+                        VStack(spacing: 0) {
+                            if hasPrimary && !(writing && hasComposer) {
                                 StoryPrimaryActionButton(
                                     label: primaryLabel,
-                                    enabled: canAnswer && !draft.sending,
+                                    enabled: canAnswer && !draft.sending && !speaking,
                                     onCommit: { commitPrimary(core: core, call: call, draft: draft) }
                                 )
-                                .padding(.horizontal, 12)
+                                .padding(.horizontal, 10)
                             }
-                            if CallWords.hasAskerAgent(call) {
+                            if hasComposer {
                                 StoryDeckComposerBar(
                                     core: core, call: call, draft: draft, canAnswer: canAnswer,
                                     problem: draft.sending ? nil : refused, report: { refused = $0 },
-                                    onExpandedChange: { composerExpanded = $0 }
+                                    onEngagedChange: { writing = $0 }
                                 )
                             }
                         }
@@ -138,7 +142,6 @@ struct StoryDeckView: View {
             snoozeOpen = false
             takeoverOpen = false
             frontTab = nil
-            composerExpanded = false
         }
         .onDisappear {
             StoryDeckSession.shared.flushPending()
@@ -146,6 +149,7 @@ struct StoryDeckView: View {
         .sheet(shown: $whyOpen) {
             if let item = currentItem {
                 StoryWhySheet(core: item.core, call: item.call) { whyOpen = false }
+                    .opensCallLinks(core: item.core, leaving: { whyOpen = false }, failed: { failure = $0 })
             }
         }
         .sheet(shown: $snoozeOpen) {

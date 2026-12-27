@@ -223,12 +223,12 @@ private fun SearchProjectRow(
             Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp)
-                .height(44.dp)
+                .height(SIDEBAR_ROW_HEIGHT)
                 .clip(SEARCH_ROW_SHAPE)
                 .clickable(role = Role.Button, onClick = onClick)
                 .padding(horizontal = 10.dp),
     ) {
-        ProjectGlyph(shared = project.shared, size = 17.dp)
+        ProjectGlyph(org = project.org, size = 17.dp)
         Text(
             text = highlightedMatch(project.name, needle, palette.secondary, palette.ink),
             style = SikemuxTheme.typography.ui(14.5f, FontWeight.Medium).copy(letterSpacing = (-0.15).sp),
@@ -255,7 +255,7 @@ private fun SearchAgentRow(
             Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp)
-                .height(44.dp)
+                .height(SIDEBAR_ROW_HEIGHT)
                 .clip(SEARCH_ROW_SHAPE)
                 .clickable(role = Role.Button, onClick = onClick)
                 .padding(horizontal = 10.dp),
@@ -309,7 +309,7 @@ private fun SearchRecentRow(
             Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp)
-                .height(44.dp)
+                .height(SIDEBAR_ROW_HEIGHT)
                 .clip(SEARCH_ROW_SHAPE)
                 .clickable(role = Role.Button, onClick = onClick)
                 .padding(horizontal = 10.dp),

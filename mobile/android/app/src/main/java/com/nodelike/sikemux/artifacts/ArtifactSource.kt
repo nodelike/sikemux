@@ -29,6 +29,12 @@ interface ArtifactSource {
         timeoutMs: Long,
     ): PageHtml
 
+    /** The page's listing as the host has it now, without its content. */
+    suspend fun latest(
+        core: String,
+        id: String,
+    ): ListedPage?
+
     suspend fun readAsset(
         core: String,
         id: String,
@@ -87,6 +93,12 @@ class HubArtifactSource(
             timeoutMs,
         )
     }
+
+    override suspend fun latest(
+        core: String,
+        id: String,
+    ): ListedPage? =
+        connection(core).call(PhoneCall.Page, PageParams(id = id, skipHtml = true, skipPicture = true)).page
 
     override suspend fun readAsset(
         core: String,

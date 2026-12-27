@@ -24,6 +24,7 @@ pub enum Page {
     Agents,
     Skills,
     Models,
+    Notifications,
     Connectors,
     Developer,
     Usage,
@@ -39,7 +40,7 @@ pub const GROUPS: [(&str, &[Page]); 3] = [
         n!("App"),
         &[General, Voice, Workspaces, Appearance, Keyboard],
     ),
-    (n!("Agents"), &[Agents, Models, Skills]),
+    (n!("Agents"), &[Agents, Models, Skills, Notifications]),
     (n!("Access"), &[Connectors, Browser, Vault, Developer]),
 ];
 
@@ -59,7 +60,7 @@ impl Sub {
     /// The page it opens from, and what its header calls it.
     fn info(self) -> (Page, &'static str) {
         match self {
-            Sub::Notch => (General, n!("Notch island")),
+            Sub::Notch => (Notifications, n!("Notch island")),
             Sub::Picture => (Appearance, n!("Backdrop picture")),
             Sub::Archived => (Agents, n!("Archived chats")),
             Sub::AddModels => (Models, n!("Add models")),
@@ -93,8 +94,8 @@ const MAC_ONLY_ROWS: &[(Page, &str)] = &[
     (Appearance, "See-through window"),
     (Appearance, "Blur behind the window"),
     (Voice, "Offline Mac fallback (Parakeet)"),
-    (General, "Notch island"),
-    (General, "Play a sound"),
+    (Notifications, "Notch island"),
+    (Notifications, "Play a sound"),
 ];
 
 impl Page {
@@ -103,7 +104,7 @@ impl Page {
         match self {
             Account => (
                 n!("Account"),
-                n!("Who you are here, and the hosts you've linked."),
+                n!("Who you are here, and where you are signed in."),
                 Icon::User,
             ),
             Servers => (
@@ -113,7 +114,7 @@ impl Page {
             ),
             Team => (
                 n!("Team"),
-                n!("Projects this host connects to your orgs."),
+                n!("Your orgs' projects on this host, and who can ask your agents."),
                 Icon::Users,
             ),
             Vault => (
@@ -166,6 +167,11 @@ impl Page {
                 n!("Your own keys, plans and local models for any agent."),
                 Icon::Cube,
             ),
+            Notifications => (
+                n!("Notifications & limits"),
+                n!("When agents may reach you, and what they may send. The same for every project on this host."),
+                Icon::Bell,
+            ),
             Connectors => (
                 n!("Connectors"),
                 n!("Services your agents can work in, using your sign-in"),
@@ -213,17 +219,6 @@ impl Page {
     /// The page called `name`, as the list on the left shows it.
     pub fn named(name: &str) -> Option<Page> {
         Page::all().find(|page| page.name().eq_ignore_ascii_case(name))
-    }
-
-    /// The page after or before this one in the list, wrapping around.
-    pub fn step(self, forward: bool) -> Page {
-        let all: Vec<Page> = Page::all().collect();
-        let at = all.iter().position(|page| *page == self).unwrap_or(0);
-        let next = match forward {
-            true => (at + 1) % all.len(),
-            false => (at + all.len() - 1) % all.len(),
-        };
-        all.get(next).copied().unwrap_or(self)
     }
 }
 
@@ -288,7 +283,7 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
         pages::workspaces::ENTRIES,
         pages::browser_profiles::ENTRIES,
         pages::keybindings::ENTRIES,
-        pages::general::NOTIFICATIONS,
+        pages::limits::ENTRIES,
         pages::appearance::ENTRIES,
         pages::agents::setup::ENTRIES,
         pages::agents::sessions::ENTRIES,
@@ -323,7 +318,7 @@ fn here(entry: &Entry, signed_in: bool, bench: &Workbench, cx: &App) -> bool {
 fn drawn_now(entry: &Entry, bench: &Workbench, cx: &App) -> bool {
     match (entry.page, entry.section, entry.label) {
         (Appearance, _, "Follow Omarchy background") => pages::appearance::on_omarchy(bench),
-        (General, _, "Step aside for Sikemux Dev") => {
+        (Notifications, _, "Step aside for Sikemux Dev") => {
             pages::agents::device::dev_island_runs(bench, cx)
         }
         (Developer, "iPhone and iPad" | "Android", _)

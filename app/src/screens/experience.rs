@@ -23,6 +23,11 @@ impl Experience {
     fn has_sky(&self) -> bool {
         !matches!(self, Experience::Diagnostics(_))
     }
+
+    /// Whether it fills the window, rather than floating over it dimmed.
+    pub fn is_page(&self) -> bool {
+        !matches!(self, Experience::WhatsNew(_))
+    }
 }
 
 /// Which screens this run has already shown on its own, so neither comes back once closed.
@@ -71,10 +76,13 @@ fn test_unseen() -> bool {
 pub fn open_welcome(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     close_shown(bench, cx);
     let required = !bench.preferences().onboarding_complete;
+    let signed_in = !crate::servers::orgs(bench).is_empty();
     if required {
         Target::here(&bench.asks).call_quietly::<call::FirstRunStep>(Step::SetupStarted);
     }
-    bench.overlays.experience = Some(Experience::Welcome(welcome::Welcome::new(required, cx)));
+    bench.overlays.experience = Some(Experience::Welcome(welcome::Welcome::new(
+        required, signed_in, cx,
+    )));
     welcome::opened(bench, cx);
     crate::ui::grain::sky_shown(true, cx);
     redraw(bench, cx);

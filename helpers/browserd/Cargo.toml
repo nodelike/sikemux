@@ -1,0 +1,27 @@
+[package]
+name = "sikemux-browserd"
+version.workspace = true
+edition = "2021"
+publish = false
+description = "On-demand standalone headless Linux browser daemon for Sikemux (WebKitGTK over private Xvfb)"
+
+[[bin]]
+name = "sikemux-browserd"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sikemux-base = { path = "../../crates/sikemux-base" }
+sikemux-browser = { path = "../../crates/sikemux-browser" }
+sikemux-calls = { path = "../../crates/sikemux-calls" }
+sikemux-client = { path = "../../crates/sikemux-client" }
+sikemux-pages = { path = "../../crates/sikemux-pages" }
+sikemux-process = { path = "../../crates/sikemux-process" }
+sikemux-view = { path = "../../crates/sikemux-view" }
+sikemux-wire = { path = "../../crates/sikemux-wire" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+
+[lints]
+workspace = true

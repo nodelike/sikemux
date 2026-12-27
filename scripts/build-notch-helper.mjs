@@ -50,6 +50,12 @@ const swiftArgs = [
   name,
   "-Xswiftc",
   "-Osize",
+  "-Xlinker",
+  "-dead_strip",
+  "-Xlinker",
+  "-exported_symbol",
+  "-Xlinker",
+  "_main",
   "--arch",
   "arm64",
 ];

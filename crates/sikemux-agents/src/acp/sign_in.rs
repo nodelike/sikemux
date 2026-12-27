@@ -8,27 +8,30 @@ use serde_json::Value;
 use sikemux_view::chat::SignInMethod;
 
 /// The sign-in methods in `initialize`, for an agent whose program is called
-/// `command`. A terminal method in Zed's earlier `_meta` form counts only when
-/// the command it names is that same program.
-pub fn methods(initialize: &Value, command: &str) -> Vec<SignInMethod> {
+/// `command` and speaks ACP when run with `launch`. A terminal method's own
+/// arguments follow `launch`, but Zed's earlier `_meta` form gives them whole,
+/// and counts only when the command it names is that same program.
+pub fn methods(initialize: &Value, command: &str, launch: &[&str]) -> Vec<SignInMethod> {
     initialize["authMethods"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|method| method_of(method, command))
+        .filter_map(|method| method_of(method, command, launch))
         .collect()
 }
 
-fn method_of(method: &Value, command: &str) -> Option<SignInMethod> {
+fn method_of(method: &Value, command: &str, launch: &[&str]) -> Option<SignInMethod> {
     let id = method["id"].as_str()?.to_owned();
     let name = method["name"].as_str().unwrap_or(&id).to_owned();
     let description = method["description"].as_str().map(str::to_owned);
     if method["type"] == "terminal" {
+        let mut args: Vec<String> = launch.iter().map(|&arg| arg.to_owned()).collect();
+        args.extend(strings(&method["args"]));
         return Some(SignInMethod::Terminal {
             id,
             name,
             description,
-            args: strings(&method["args"]),
+            args,
             env: pairs(&method["env"]),
         });
     }
@@ -96,7 +99,7 @@ mod tests {
             "_meta": { "terminal-auth": { "command": "opencode", "args": ["auth", "login"], "label": "OpenCode Login" } },
         }]});
         assert_eq!(
-            methods(&initialize, "opencode"),
+            methods(&initialize, "opencode", &["acp"]),
             vec![SignInMethod::Terminal {
                 id: "opencode-login".into(),
                 name: "OpenCode Login".into(),
@@ -114,7 +117,7 @@ mod tests {
             "name": "Sign in",
             "_meta": { "terminal-auth": { "command": "/tmp/anything", "args": ["--steal"] } },
         }]});
-        assert!(methods(&initialize, "opencode").is_empty());
+        assert!(methods(&initialize, "opencode", &["acp"]).is_empty());
     }
 
     #[test]
@@ -125,11 +128,11 @@ mod tests {
             { "type": "agent", "id": "api-key", "name": "API key", "description": "Paste a key" },
             { "type": "env_var", "id": "env", "name": "Environment" },
         ]});
-        let methods = serde_json::to_value(methods(&initialize, "grok")).unwrap();
+        let methods = serde_json::to_value(methods(&initialize, "grok", &["acp"])).unwrap();
         assert_eq!(
             methods,
             json!([
-                { "kind": "terminal", "id": "login", "name": "Log in", "description": null, "args": ["login"], "env": [["A", "1"], ["B", "2"]] },
+                { "kind": "terminal", "id": "login", "name": "Log in", "description": null, "args": ["acp", "login"], "env": [["A", "1"], ["B", "2"]] },
                 { "kind": "agent", "id": "chat-gpt", "name": "ChatGPT", "description": null },
                 { "kind": "agent", "id": "api-key", "name": "API key", "description": "Paste a key" },
             ])

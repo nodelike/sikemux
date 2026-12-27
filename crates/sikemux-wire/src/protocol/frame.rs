@@ -157,6 +157,14 @@ pub struct Frame {
     pub payload: Vec<u8>,
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<FrameKind>() <= 1);
+    assert!(std::mem::size_of::<FrameCompression>() <= 1);
+};
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Frame>() <= 32);
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachHeader {

@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::switch::Switch;
@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::workspace::RemoveProjectParams;
-use sikemux_view::prefs::PreferenceChange;
+use sikemux_view::workspace::ProjectInfo;
 
 use super::layout::{match_row, setting_row, value_pill, value_row, GUTTER_GAP, GUTTER_WIDTH};
 use crate::core::Target;
@@ -17,7 +17,7 @@ use crate::icons::Icon;
 use crate::playbook::{inherited_profile, PlaybookTab};
 use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, TEXT_XS};
 use crate::toast;
-use crate::ui::{select, Button, IconButton, Pick, Variant};
+use crate::ui::{Button, Field, IconButton, Variant};
 use crate::workbench::Workbench;
 
 pub(super) fn general_group(
@@ -32,7 +32,20 @@ pub(super) fn general_group(
     let mut rows = Vec::new();
     let project = bench.project_at(folder);
 
-    if match_row(query, &format!("folder path {folder}")) {
+    if let Some(held) = project.filter(|_| match_row(query, "name rename project")) {
+        let name = if crate::rename_project::can_rename(held) {
+            div()
+                .w(px(220.))
+                .child(Field::new(&settings.name).small())
+                .into_any_element()
+        } else {
+            value_pill(held.name.clone(), false, cx).into_any_element()
+        };
+        rows.push(setting_row(t!("Name"), None, false, narrow, name, cx));
+    }
+
+    let kept_by_sikemux = project.is_some_and(ProjectInfo::kept_by_sikemux);
+    if !kept_by_sikemux && match_row(query, &format!("folder path {folder}")) {
         let copied = folder.to_owned();
         let copy_this = this.clone();
         let reveal_path = PathBuf::from(folder);
@@ -40,7 +53,7 @@ pub(super) fn general_group(
             .filter(|held| {
                 bench.place() == Place::This && !held.space_home && held.cloning.is_none()
             })
-            .map(|held| held.id.clone());
+            .map(|held| (held.id.clone(), held.path.is_dir()));
         let controls = div()
             .min_w_0()
             .max_w_full()
@@ -68,13 +81,21 @@ pub(super) fn general_group(
                         .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
                 ),
             )
-            .children(renamed.map(|id| {
+            .children(renamed.map(|(id, there)| {
                 let this = this.clone();
+                let (icon, tip) = if there {
+                    (Icon::Pencil, t!("Rename folder on disk…"))
+                } else {
+                    (Icon::Search, t!("Relocate folder…"))
+                };
                 div().flex_none().child(
-                    IconButton::new("home-set-rename-folder", Icon::Pencil, t!("Rename folder…"))
+                    IconButton::new("home-set-rename-folder", icon, tip)
                         .small()
                         .on_click(move |_, window, cx| {
-                            this.update(cx, |bench, cx| bench.rename_folder(&id, window, cx))
+                            this.update(cx, |bench, cx| match there {
+                                true => bench.rename_folder(&id, window, cx),
+                                false => bench.relocate_folder(&id, cx),
+                            })
                         }),
                 )
             }))
@@ -95,6 +116,15 @@ pub(super) fn general_group(
             settings.space.view().into_any_element(),
             cx,
         ));
+    }
+
+    let on_orgs = "organization shared publish link archive disconnect keep local";
+    let org_row = (project.filter(|_| match_row(query, on_orgs)))
+        .and_then(|project| crate::org_sharing::setting(bench, project, this));
+    if let Some((standing, control)) = org_row {
+        let label = t!("Organization");
+        let standing = Some(standing);
+        rows.push(setting_row(label, standing, true, narrow, control, cx));
     }
 
     if let Some(project) = project.filter(|_| match_row(query, "browser profile default")) {
@@ -159,7 +189,8 @@ pub(super) fn general_group(
         ));
     }
 
-    if match_row(query, "language servers lsp") {
+    let has_code = !kept_by_sikemux || project.is_some_and(|held| held.has_local_repos());
+    if has_code && match_row(query, "language servers lsp") {
         let on = crate::editor::language_servers_allowed(bench, folder);
         let (this_lsp, folder_lsp) = (this.clone(), folder.to_owned());
         let sw = Switch::new("home-set-lsp")
@@ -182,61 +213,6 @@ pub(super) fn general_group(
         ));
     }
 
-    let is_git_root = project.is_some_and(|p| p.git.is_some());
-    if !is_git_root {
-        if let Some(repos) = settings.repos.as_ref().filter(|r| r.len() > 1) {
-            if match_row(query, "default git repository") {
-                let preferences = bench.preferences();
-                let chosen = preferences.default_git_repos.get(folder).cloned();
-                let current_label = chosen
-                    .as_deref()
-                    .and_then(|p| {
-                        Path::new(p)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                    })
-                    .unwrap_or_else(|| t!("Ask each time").to_owned());
-                let mut picks = vec![Pick::new("", t!("Ask each time"))];
-                for repo in repos {
-                    picks.push(Pick::new(repo.path.clone(), repo.name.clone()));
-                }
-                let (this_git, folder_git, map_git) = (
-                    this.clone(),
-                    folder.to_owned(),
-                    preferences.default_git_repos.clone(),
-                );
-                let picker = select(
-                    "home-set-git-repo",
-                    current_label,
-                    picks,
-                    Some(chosen.unwrap_or_default().into()),
-                    false,
-                    move |key, _, cx| {
-                        let pick = (!key.is_empty()).then(|| key.to_string());
-                        let (folder, map) = (folder_git.clone(), map_git.clone());
-                        this_git.update(cx, |bench, _| {
-                            bench.set_project_map(
-                                PreferenceChange::DefaultGitRepos,
-                                map,
-                                &folder,
-                                pick,
-                            );
-                        });
-                    },
-                    cx,
-                );
-                rows.push(setting_row(
-                    t!("Default git repository"),
-                    None,
-                    false,
-                    narrow,
-                    picker,
-                    cx,
-                ));
-            }
-        }
-    }
-
     (!rows.is_empty()).then_some(rows)
 }
 
@@ -253,20 +229,18 @@ pub(super) fn remove_footer(
 ) -> Option<AnyElement> {
     let t = Tokens::get(cx).clone();
     let place = bench.place();
-    let can_remove = bench
-        .view_at(&place)
-        .is_some_and(|view| view.workspace.projects.len() >= 2);
-    if !can_remove || !match_row(query, "remove from sikemux forgets") {
+    if !bench.can_close_projects(&place) || !match_row(query, "remove from sikemux forgets") {
         return None;
     }
     let project = bench.project_at(folder)?;
     let name = project.name.clone();
     let path = project.path.clone();
-    let forgets = t!("Forgets its chats, memory and settings here. The folder stays.");
+    let forgets = crate::org_projects::forgets(project);
 
     let row = if settings.confirm_remove {
         let (this_no, folder_no) = (this.clone(), folder.to_owned());
         let (this_yes, place_yes, path_yes) = (this.clone(), place.clone(), path.clone());
+        let id_yes = project.id.clone();
         let controls = div()
             .flex()
             .items_center()
@@ -299,9 +273,14 @@ pub(super) fn remove_footer(
                     })
                     .on_click(move |_, _, cx| {
                         let (place, path) = (place_yes.clone(), path_yes.clone());
+                        let id = id_yes.clone();
                         this_yes.update(cx, |bench, _| {
-                            Target::new(&bench.asks, place)
-                                .call_typed::<call::RemoveProject>(RemoveProjectParams { path });
+                            Target::new(&bench.asks, place).call_typed::<call::RemoveProject>(
+                                RemoveProjectParams {
+                                    path,
+                                    project_id: Some(id),
+                                },
+                            );
                         });
                     })
                     .child(t!("Remove")),
@@ -376,7 +355,7 @@ pub(super) fn remove_footer(
     })
 }
 
-fn short_path(folder: &str) -> String {
+pub(super) fn short_path(folder: &str) -> String {
     if let Ok(home) = std::env::var("HOME") {
         if let Some(rest) = folder.strip_prefix(&home) {
             return format!("~{rest}");

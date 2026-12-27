@@ -7,10 +7,11 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, list, px, AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListState,
+    div, list, px, Anchor, AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight,
+    Hsla, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListState,
     MouseButton, ParentElement, SharedString, Styled, Subscription, Window,
 };
 
@@ -32,6 +33,8 @@ const SHOWN: usize = 200;
 const NUMBER_WIDTH: f32 = 8.;
 /// A row too narrow cuts its detail before its title.
 const META_GIVES_WAY: f32 = 1000.;
+/// Room for the word after a row's dot, so the dots line up down the list.
+const STATE_WIDTH: f32 = 42.;
 const PAGE: isize = 8;
 /// The strip some palettes keep under their list, for the row chosen.
 const FOOT_HEIGHT: f32 = 40.;
@@ -51,6 +54,8 @@ pub enum Mark {
     Icon(Icon),
     /// A project or folder, in the green the rail draws places in.
     Place(Icon),
+    /// A project, as its row in the rail is marked.
+    Project(crate::rail::PlaceMark),
     /// An agent's CLI, in its brand colour.
     Agent(String),
     /// An open agent: its face, or its CLI's mark when faces are off.
@@ -83,8 +88,23 @@ pub struct Row {
     /// Made from what is typed, it comes after the rows holding all of it, such as the folders a
     /// half-typed path is on the way to, but before those only holding its letters in order.
     pub after_whole: bool,
+    /// Whether what the row reaches answers now, as a dot before its meta.
+    pub tone: Option<ui::Tone>,
+    /// What the row can do besides being picked, in the menu of a right-click and of the ⋯ that
+    /// takes its meta's place while it is highlighted.
+    pub also_does: Option<AlsoDoes>,
+    /// What the chooser needs besides the key, such as the branch of a worktree's path.
+    pub about: Option<SharedString>,
     /// Everything typing matches against.
     pub search: String,
+}
+
+/// A second thing a row does, closing the palette first as picking it would.
+#[derive(Clone)]
+pub struct AlsoDoes {
+    label: SharedString,
+    icon: Icon,
+    work: Rc<dyn Fn(&mut Workbench)>,
 }
 
 impl Row {
@@ -105,7 +125,34 @@ impl Row {
             unarmed: false,
             trailing: false,
             after_whole: false,
+            tone: None,
+            also_does: None,
+            about: None,
         }
+    }
+
+    pub fn about(mut self, about: impl Into<SharedString>) -> Self {
+        self.about = Some(about.into());
+        self
+    }
+
+    pub fn tone(mut self, tone: ui::Tone) -> Self {
+        self.tone = Some(tone);
+        self
+    }
+
+    pub fn also_does(
+        mut self,
+        icon: Icon,
+        label: impl Into<SharedString>,
+        work: impl Fn(&mut Workbench) + 'static,
+    ) -> Self {
+        self.also_does = Some(AlsoDoes {
+            label: label.into(),
+            icon,
+            work: Rc::new(work),
+        });
+        self
     }
 
     pub fn trailing(mut self) -> Self {
@@ -522,6 +569,19 @@ impl Palette {
         }
     }
 
+    /// Re-runs the current query filter without replacing the base rows, keeping the
+    /// highlighted row when it still matches.
+    pub fn refilter(&mut self, cx: &App) {
+        let query = self.input.read(cx).value().to_string();
+        let reached = (self.selected != self.opening_line(&query))
+            .then(|| self.highlighted())
+            .flatten();
+        self.filter(&query);
+        if let Some(line) = reached.and_then(|key| self.line_of(&key)) {
+            self.select(Some(line));
+        }
+    }
+
     fn choosable(&self, line: usize) -> bool {
         matches!(self.lines.get(line), Some(Line::Row(place)) if self.spec.rows.get(*place).is_some_and(|row| !row.disabled))
     }
@@ -649,19 +709,6 @@ impl Workbench {
         self.overlays.palette = Some(palette);
         self.parts.redraw(&self.parts.finder, cx);
         cx.notify();
-    }
-
-    /// Puts `text` in the open palette's field for the person to finish typing.
-    pub fn type_in_palette(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(palette) = self.overlays.palette.as_mut() else {
-            return;
-        };
-        palette.input.update(cx, |input, cx| {
-            input.set_value(text.clone(), window, cx);
-            input.focus(window, cx);
-        });
-        palette.filter(&text);
-        self.parts.redraw(&self.parts.finder, cx);
     }
 
     /// Closes the open palette with nothing picked.
@@ -803,7 +850,7 @@ pub fn overlay(
             .justify_center()
             .items_start()
             .pt(viewport.height * list_picker::BACKDROP_TOP)
-            .bg(list_picker::backdrop_color(&t))
+            .bg(theme::scrim())
             .occlude()
             .on_mouse_down(MouseButton::Left, close)
             .child(
@@ -978,10 +1025,16 @@ fn line_of(bench: &Workbench, line: usize, cx: &mut Context<Workbench>) -> AnyEl
         None => return div().into_any_element(),
     };
     let armed = palette.spec.choice.as_ref().is_some_and(Choice::armed_now);
+    let headed = matches!(palette.lines.first(), Some(Line::Heading(_)));
     let meta: SharedString = match row.unarmed && armed {
         true => t!("opens safe").into(),
+        // Under a heading that already says it.
+        false if palette.spec.deck && headed && row.group.as_ref() == Some(&row.meta) => {
+            SharedString::default()
+        }
         false => row.meta.clone(),
     };
+
     let selected = palette.selected == Some(line);
     let ink = if row.disabled {
         t.text_tertiary
@@ -990,97 +1043,148 @@ fn line_of(bench: &Workbench, line: usize, cx: &mut Context<Workbench>) -> AnyEl
     } else {
         t.text_secondary
     };
-    div()
-        .id(("palette-line", line))
-        .w_full()
-        .flex()
-        .items_center()
-        .gap(SPACE_2H)
-        .h(px(crate::theme::dense(ROW_HEIGHT)))
-        .px(SPACE_2)
-        .rounded(theme::radius_2())
-        .text_size(crate::theme::ui_text(TEXT_SM))
-        .text_color(ink)
-        .when(selected, |element| element.bg(t.surface_chosen))
-        .when(!row.disabled, |element| {
-            element
-                .on_mouse_move(cx.listener(move |bench, _, window, cx| {
-                    let Some(palette) = bench
-                        .overlays
-                        .palette
-                        .as_mut()
-                        .filter(|palette| palette.selected != Some(line))
-                    else {
-                        return;
-                    };
-                    palette.selected = Some(line);
-                    bench.browse(window, cx);
-                    bench.parts.redraw(&bench.parts.finder, cx);
-                }))
-                .clicks(cx.listener(move |bench, _, window, cx| bench.pick(Some(line), window, cx)))
-        })
-        .when(palette.numbering(cx), |element| {
-            element.child(
-                div().w(px(NUMBER_WIDTH)).flex_none().children(
-                    palette
-                        .number_of(line, cx)
-                        .map(|number| ui::kbd(number.to_string(), cx)),
-                ),
-            )
-        })
-        .when_some(row.mark.clone(), |element, mark| {
-            element.child(
-                div()
-                    .w(px(16.))
-                    .flex_none()
-                    .flex()
-                    .justify_center()
-                    .child(match mark {
+    let drawn =
+        div()
+            .id(("palette-line", line))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(SPACE_2H)
+            .h(px(crate::theme::dense(ROW_HEIGHT)))
+            .px(SPACE_2)
+            .rounded(theme::radius_2())
+            .text_size(crate::theme::ui_text(TEXT_SM))
+            .text_color(ink)
+            .when(selected, |element| element.bg(t.surface_chosen))
+            .when(!row.disabled, |element| {
+                element
+                    .on_mouse_move(cx.listener(move |bench, _, window, cx| {
+                        let Some(palette) = bench
+                            .overlays
+                            .palette
+                            .as_mut()
+                            .filter(|palette| palette.selected != Some(line))
+                        else {
+                            return;
+                        };
+                        palette.selected = Some(line);
+                        bench.browse(window, cx);
+                        bench.parts.redraw(&bench.parts.finder, cx);
+                    }))
+                    .clicks(
+                        cx.listener(move |bench, _, window, cx| bench.pick(Some(line), window, cx)),
+                    )
+            })
+            .when(palette.numbering(cx), |element| {
+                element.child(
+                    div().w(px(NUMBER_WIDTH)).flex_none().children(
+                        palette
+                            .number_of(line, cx)
+                            .map(|number| ui::kbd(number.to_string(), cx)),
+                    ),
+                )
+            })
+            .when_some(row.mark.clone(), |element, mark| {
+                element.child(div().w(px(16.)).flex_none().flex().justify_center().child(
+                    match mark {
                         Mark::Icon(glyph) => ui::picture(glyph, 14., t.text_tertiary),
                         Mark::Place(glyph) => ui::picture(glyph, 14., t.live),
+                        Mark::Project(mark) => mark.draw(14., cx),
                         Mark::Agent(provider) => ui::mark(&provider, 14., cx),
                         Mark::Open(agent) => agent.mark(14., cx),
+                    },
+                ))
+            })
+            .child(div().flex_grow(1.).min_w_0().truncate().child(ui::found(
+                row.title.clone(),
+                &palette.input.read(cx).value(),
+                cx,
+            )))
+            .when_some(row.handle.clone(), |element, handle| {
+                element.child(ui::meta(handle, cx).flex_none())
+            })
+            .when_some(row.tone, |element, tone| element.child(ui::dot(tone, cx)))
+            .map(
+                |element| match ui::turn_mark(&row.key, row.state.as_ref()) {
+                    Some(state) => element.child(div().flex_none().child(state)),
+                    None if meta.is_empty() => element,
+                    None if palette.spec.deck => element.child(
+                        ui::text(meta.to_uppercase(), TEXT_3XS, FontWeight::SEMIBOLD)
+                            .letter_spacing(0.08)
+                            .text_color(t.text_tertiary)
+                            .flex_none(),
+                    ),
+                    None if row.meta_is_path => {
+                        element.child(ui::mono(meta, TEXT_3XS_H, cx).flex_none())
+                    }
+                    None => element.child(
+                        ui::meta(meta, cx)
+                            .min_w_0()
+                            .when(row.tone.is_some(), |state| state.min_w(px(STATE_WIDTH)))
+                            .when(selected && row.also_does.is_some(), |meta| meta.opacity(0.))
+                            .truncate()
+                            .flex_shrink(META_GIVES_WAY),
+                    ),
+                },
+            )
+            .when_some(row.keys.clone(), |element, keys| {
+                element.child(match palette.spec.deck {
+                    true => ui::keycap(keys, cx)
+                        .min_w(px(40.))
+                        .when(selected, |keycap| keycap.text_color(t.text_primary)),
+                    false => ui::kbd(keys, cx).flex_none().pl(SPACE_1H),
+                })
+            });
+    let Some(also) = row.also_does.clone() else {
+        return drawn.into_any_element();
+    };
+    let menu = also.menu(cx);
+    let more = ui::IconButton::new(("palette-more", line), Icon::More, t!("More"));
+    drawn
+        .relative()
+        .child(
+            div()
+                .id(("palette-more-room", line))
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right(SPACE_1)
+                .flex()
+                .items_center()
+                .when(!selected, |room| room.opacity(0.))
+                .clicks_keep_cursor(|_, _, cx| cx.stop_propagation())
+                .child(ui::menu_button(
+                    ("palette-more-menu", line),
+                    Anchor::TopRight,
+                    more,
+                    menu.clone(),
+                )),
+        )
+        .context_menu(ui::menu(menu))
+        .into_any_element()
+}
+
+impl AlsoDoes {
+    fn menu(
+        self,
+        cx: &mut Context<Workbench>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + Clone + 'static
+    {
+        let bench = cx.entity().downgrade();
+        move |popup, _, _| {
+            let (bench, work) = (bench.clone(), self.work.clone());
+            popup.item(
+                PopupMenuItem::new(self.label.clone())
+                    .icon(self.icon)
+                    .on_click(move |_, window, cx| {
+                        let _ = bench.update(cx, |bench, cx| {
+                            bench.close_palette(window, cx);
+                            work(bench);
+                        });
                     }),
             )
-        })
-        .child(div().flex_grow(1.).min_w_0().truncate().child(ui::found(
-            row.title.clone(),
-            &palette.input.read(cx).value(),
-            cx,
-        )))
-        .when_some(row.handle.clone(), |element, handle| {
-            element.child(ui::meta(handle, cx).flex_none())
-        })
-        .map(
-            |element| match ui::turn_mark(&row.key, row.state.as_ref()) {
-                Some(state) => element.child(div().flex_none().child(state)),
-                None if meta.is_empty() => element,
-                None if palette.spec.deck => element.child(
-                    ui::text(meta.to_uppercase(), TEXT_3XS, FontWeight::SEMIBOLD)
-                        .letter_spacing(0.08)
-                        .text_color(t.text_tertiary)
-                        .flex_none(),
-                ),
-                None if row.meta_is_path => {
-                    element.child(ui::mono(meta, TEXT_3XS_H, cx).flex_none())
-                }
-                None => element.child(
-                    ui::meta(meta, cx)
-                        .min_w_0()
-                        .truncate()
-                        .flex_shrink(META_GIVES_WAY),
-                ),
-            },
-        )
-        .when_some(row.keys.clone(), |element, keys| {
-            element.child(match palette.spec.deck {
-                true => ui::keycap(keys, cx)
-                    .min_w(px(40.))
-                    .when(selected, |keycap| keycap.text_color(t.text_primary)),
-                false => ui::kbd(keys, cx).flex_none().pl(SPACE_1H),
-            })
-        })
-        .into_any_element()
+        }
+    }
 }
 
 /// The choice beside the field as main's safety switch draws it: a sunken box of tracked mono

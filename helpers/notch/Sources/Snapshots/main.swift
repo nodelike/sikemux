@@ -325,7 +325,7 @@ let full = DeviceView(
     workspace: standing(decoded.workspace, agents: agents, calls: (decoded.calls ?? []) + demoCalls),
     attentions: decoded.attentions,
     inbox: Inbox(items: decoded.inbox.items, working: decoded.inbox.working, remoteAgents: decoded.inbox.remoteAgents, agents: agents, rollup: decoded.inbox.rollup, teamNeedsYou: decoded.inbox.teamNeedsYou),
-    calls: (decoded.calls ?? []) + demoCalls, now: decoded.now, faceStyle: decoded.faceStyle, load: nil, voiceCall: nil
+    calls: (decoded.calls ?? []) + demoCalls, faceStyle: decoded.faceStyle, load: nil, voiceCall: nil
 )
 
 let overloaded = HostLoad(overloaded: true, loadAverage: 180, cores: 10, builds: [
@@ -337,7 +337,7 @@ func view(keeping ids: Set<String>?, load: HostLoad? = nil, voiceCall: VoiceCall
     guard let ids else {
         return DeviceView(
             workspace: full.workspace, attentions: full.attentions, inbox: full.inbox,
-            calls: full.calls, now: full.now, faceStyle: full.faceStyle, load: load ?? full.load, voiceCall: voiceCall
+            calls: full.calls, faceStyle: full.faceStyle, load: load ?? full.load, voiceCall: voiceCall
         )
     }
     let items = decoded.inbox.items.filter { $0.agentId.map(ids.contains) ?? ids.contains($0.id) }
@@ -353,7 +353,7 @@ func view(keeping ids: Set<String>?, load: HostLoad? = nil, voiceCall: VoiceCall
             rollup: AgentRollup(subagents: agents.reduce(0) { $0 + $1.subagents }, tasks: agents.reduce(0) { $0 + $1.tasks }),
             teamNeedsYou: full.inbox.teamNeedsYou
         ),
-        calls: calls, now: full.now, faceStyle: full.faceStyle, load: load, voiceCall: voiceCall
+        calls: calls, faceStyle: full.faceStyle, load: load, voiceCall: voiceCall
     )
 }
 

@@ -1,12 +1,15 @@
-//! First-run setup overlay: agent readiness step followed by project selection.
+//! First-run setup: join a team or start on this host, then agents and projects.
 
 mod agents;
 mod layout;
 mod nav;
 mod poster;
 mod projects;
+mod start;
+mod team;
 
 pub use nav::{opened, take_keys};
+pub use team::signed_in;
 
 use std::cell::Cell;
 use std::path::Path;
@@ -24,20 +27,15 @@ use sikemux_view::sessions::FoundProject;
 use self::agents::agents_pane;
 use self::layout::{ease_out, progress, Room, APPEAR_MILLIS, RESOLVE_MILLIS, STEP_MILLIS};
 use self::nav::{key_down, step, step_row};
-use self::poster::{agents_poster, poster, privacy, projects_poster};
+use self::poster::{agents_poster, poster, privacy, projects_poster, start_poster, team_poster};
 use self::projects::projects_pane;
+use self::start::start_pane;
+use self::team::team_pane;
 use crate::screens::experience::Experience;
 use crate::theme::{self, Tokens};
 use crate::ui;
 use crate::ui::path::{this_home, tilde};
 use crate::workbench::Workbench;
-
-#[derive(Clone, Copy, PartialEq)]
-enum Shortcut {
-    Undecided,
-    Taken,
-    Declined,
-}
 
 #[derive(Clone, Copy)]
 enum Beat {
@@ -47,6 +45,8 @@ enum Beat {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
+    Start,
+    Team,
     Agents,
     Projects,
 }
@@ -57,6 +57,7 @@ enum Stop {
     Anyway,
     Field,
     Browse,
+    Local,
     Back,
     Recheck,
     Share,
@@ -100,7 +101,6 @@ impl Candidate {
 pub struct Welcome {
     root: FocusHandle,
     required: bool,
-    shortcut: Shortcut,
     stage: Stage,
     at: Option<Stop>,
     git_missing: bool,
@@ -122,20 +122,32 @@ pub struct Welcome {
     /// Step fade progress passed explicitly to the dither shader, which paints outside element opacity.
     fade: Cell<f32>,
     scroll: ScrollHandle,
+    /// Whether the person is joining a team rather than bringing folders.
+    team: bool,
+    /// A sign-in went through and its projects are not shown yet.
+    signed_in: bool,
+    joining: bool,
+    join_failed: bool,
+    /// Names of the organizations that would not show the person their projects.
+    refused: Vec<String>,
+    /// The team project to open.
+    joined: Option<String>,
+    /// The step this opened on, which has nothing before it.
+    first: Stage,
     _typing: Option<Subscription>,
     _activation: Option<Subscription>,
 }
 
 impl Welcome {
-    pub fn new(required: bool, cx: &mut Context<Workbench>) -> Self {
+    pub fn new(required: bool, signed_in: bool, cx: &mut Context<Workbench>) -> Self {
+        let first = match signed_in && !required {
+            true => Stage::Agents,
+            false => Stage::Start,
+        };
         Self {
             root: cx.focus_handle(),
             required,
-            shortcut: match required {
-                true => Shortcut::Undecided,
-                false => Shortcut::Declined,
-            },
-            stage: Stage::Agents,
+            stage: first,
             at: None,
             git_missing: false,
             wsl_agents: Vec::new(),
@@ -155,6 +167,13 @@ impl Welcome {
             stage_at: Instant::now(),
             fade: Cell::new(1.),
             scroll: ScrollHandle::new(),
+            team: false,
+            signed_in: false,
+            joining: false,
+            join_failed: false,
+            refused: Vec::new(),
+            joined: None,
+            first,
             _typing: None,
             _activation: None,
         }
@@ -265,6 +284,14 @@ pub fn render(
     welcome.fade.set(step_fade);
     let keyboard = welcome.root.is_focused(window) && window.last_input_was_keyboard();
     let (left, pane) = match welcome.stage {
+        Stage::Start => (
+            start_poster(room, &t),
+            start_pane(welcome, lit, keyboard, room, this, cx),
+        ),
+        Stage::Team => (
+            team_poster(bench, welcome, lit, room, this, &t),
+            team_pane(bench, welcome, room, this, cx),
+        ),
         Stage::Agents => (
             agents_poster(bench, welcome, lit, keyboard, room, this, cx),
             agents_pane(bench, welcome, keyboard, room, this, cx),
@@ -275,7 +302,7 @@ pub fn render(
         ),
     };
     let shares = bench.preferences().share_usage_data;
-    let sharing = privacy(shares, lit, room, this, &t);
+    let sharing = privacy(shares, welcome.stage, lit, room, this, &t);
     let keys = this.clone();
     let next = this.clone();
     let previous = this.clone();

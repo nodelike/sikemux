@@ -3242,7 +3242,7 @@ impl Render for WelcomeDots {
                     }
                 });
 
-                let active = window.is_window_active() && window.is_visible();
+                let active = crate::display_power::window_animating(window);
                 let (t, mood, keep_going) = strong.update(cx, |dots, _| {
                     let (t, mood) = dots.step_and_collect(bounds, active);
                     (t, mood, dots.awake)
@@ -3307,8 +3307,7 @@ impl Render for WelcomeDots {
                                 };
                                 window_handle
                                     .update(cx, |_, window, cx| {
-                                        let active =
-                                            window.is_window_active() && window.is_visible();
+                                        let active = crate::display_power::window_animating(window);
                                         let gpu_now = window.shader_time();
                                         let (present, still_awake) = view.update(cx, |dots, _| {
                                             dots.tick_gpu_ambient(gpu_now, active)

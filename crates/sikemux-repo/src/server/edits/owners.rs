@@ -405,7 +405,7 @@ fn record_over_traced(
     let mut owners = Owners::default();
     let mut uncertain = HashMap::new();
     if !paths.is_empty() {
-        let project = core.workspaces().project_of(dir);
+        let project = super::log_key_for_path(core, dir);
         let wanted = paths.keys().cloned().collect();
         let edits = core.edits().touching(&project, &wanted);
         let mut agents = Agents::default();
@@ -868,7 +868,7 @@ fn notes(changes: &[(u64, u64)], lines: &[Run]) -> Vec<Note> {
 
 /// `agent_id` as its latest edit in `dir`'s project names it.
 pub fn latest(core: &Core, dir: &Path, agent_id: &str) -> Option<Author> {
-    let project = core.workspaces().project_of(dir);
+    let project = super::log_key_for_path(core, dir);
     core.edits()
         .matching(&project, |edit| edit.agent_id == agent_id)
         .pop()

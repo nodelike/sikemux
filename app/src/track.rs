@@ -3,13 +3,14 @@
 //! onto one, and a switch made some other way travels one place over.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    canvas, div, px, relative, AnimationExt, AnyElement, App, Context, DispatchPhase, Div,
-    ElementId, Hsla, IntoElement, Modifiers, MouseDownEvent, ParentElement, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, Styled, Task, TouchPhase, Window,
+    canvas, div, px, relative, AnimationExt, AnyElement, App, Bounds, Context, DispatchPhase, Div,
+    ElementId, Hsla, IntoElement, Modifiers, MouseDownEvent, ParentElement, Pixels, Point,
+    ScrollDelta, ScrollEvent, ScrollSource, Styled, Task, TouchPhase, Window, WindowId,
 };
 
 use crate::panes::{self, DrawnTab};
@@ -22,6 +23,7 @@ type SwipedFn = Rc<dyn Fn(&ScrollEvent, &mut App) -> bool>;
 
 struct ActiveSwipe {
     owner: usize,
+    window_id: WindowId,
     #[cfg(target_os = "macos")]
     window_view: Option<usize>,
     swiped: SwipedFn,
@@ -31,8 +33,10 @@ thread_local! {
     /// The innermost row under the pointer as the gesture began, which alone follows it, so
     /// the Git pane's lists swipe without the stage's tabs swiping around them.
     static OWNER: Cell<usize> = const { Cell::new(0) };
-    /// Where things that scroll sideways were last drawn; a swipe starting over one is theirs.
-    static SCROLLERS: RefCell<Vec<gpui_kit::Bounds<gpui_kit::Pixels>>> = const { RefCell::new(Vec::new()) };
+    /// Where things that scroll sideways were last drawn per window; a swipe starting over one is
+    /// theirs.
+    static SCROLLERS: RefCell<HashMap<WindowId, Vec<Bounds<Pixels>>>> =
+        RefCell::new(HashMap::new());
     /// The row currently holding an in-flight horizontal swipe, so a missed end event
     /// settles it cleanly instead of leaving the lane stranded partway.
     static ACTIVE: RefCell<Option<ActiveSwipe>> = const { RefCell::new(None) };
@@ -309,10 +313,27 @@ impl Workbench {
         true
     }
 
+    /// Whether the project in front has files on its host, is getting them, or could get them.
+    pub(crate) fn shows_files(&self) -> bool {
+        self.project().is_none_or(crate::run_place::has_files)
+    }
+
+    /// The tab rail's pages for the project in front, and the one shown whatever it is.
+    pub(crate) fn rail_pages(&self) -> Vec<TabRailPage> {
+        let files = self.shows_files() || self.rails.page == TabRailPage::Files;
+        let terminals = (self.project()).is_none_or(crate::run_place::has_files)
+            || self.rails.page == TabRailPage::Terminals
+            || crate::agents::terminal_pages::any_listed(self);
+        (crate::pane_kind::PAGES.into_iter())
+            .filter(|page| files || *page != TabRailPage::Files)
+            .filter(|page| terminals || *page != TabRailPage::Terminals)
+            .collect()
+    }
+
     /// Follows a scroll over the tab rail; true when it took it as a swipe between pages.
     fn swipe_rail(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) -> bool {
         let front = self.rails.page;
-        let around = Around::in_order(&crate::pane_kind::PAGES, &front);
+        let around = Around::in_order(&self.rail_pages(), &front);
         match self.rails.slide.scroll(event, &front, &around) {
             Scrolled::Ignored => return false,
             Scrolled::Glided => return true,
@@ -342,6 +363,7 @@ impl Workbench {
     /// Shows another of the tab rail's pages, springing over to it.
     pub fn show_rail_page(&mut self, page: TabRailPage, cx: &mut Context<Self>) {
         let was = std::mem::replace(&mut self.rails.page, page);
+        let pages = self.rail_pages();
         if was != page {
             self.pages.leave();
             if page == TabRailPage::Pages {
@@ -352,7 +374,7 @@ impl Workbench {
             }
             self.keep_rails(cx);
         }
-        if let Some(moved) = self.rails.slide.turn(was, page, &crate::pane_kind::PAGES) {
+        if let Some(moved) = self.rails.slide.turn(was, page, &pages) {
             settle_part(
                 self,
                 moved,
@@ -375,7 +397,7 @@ impl Workbench {
             Scrolled::Moved => {}
             Scrolled::Landed((shown, from, speed, _, target)) => {
                 if let Some(target) = target {
-                    self.set_space(target);
+                    self.set_space(target, cx);
                 }
                 let moved = self.rails.spaces.travel(shown, from, Some(speed));
                 settle_part(
@@ -394,7 +416,7 @@ impl Workbench {
     /// Shows another workspace's projects, springing over to it.
     pub fn show_space(&mut self, space: Option<String>, cx: &mut Context<Self>) {
         let was = self.shown_space();
-        self.set_space(space);
+        self.set_space(space, cx);
         let order = self.workspace_order();
         if let Some(moved) = self.rails.spaces.turn(was, self.shown_space(), &order) {
             settle_part(
@@ -509,6 +531,12 @@ pub fn stage(
         .into_iter()
         .filter_map(|(visit, place)| {
             let tab = bench.tab_at(&visit)?;
+            if let Some(holder) = bench.held_elsewhere(&visit, cx) {
+                if place == 0 {
+                    bench.panes.hide_drawn();
+                }
+                return Some((crate::fronts::card(bench, holder, cx), place));
+            }
             let drawn = DrawnTab {
                 place: &visit.place,
                 strip: &visit.strip,
@@ -544,7 +572,7 @@ pub fn rail(
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let front = bench.rails.page;
-    let around = Around::in_order(&crate::pane_kind::PAGES, &front);
+    let around = Around::in_order(&bench.rail_pages(), &front);
     let (shown, start, motion) = bench.rails.slide.shown(front, || around);
     let cards = shown
         .into_iter()
@@ -698,12 +726,39 @@ fn lane(
     .into_any_element()
 }
 
-/// Settles any swipe still held when focus leaves the window.
-pub(crate) fn cancel_active(cx: &mut App) {
-    let Some(active) = ACTIVE.with(|slot| slot.borrow_mut().take()) else {
+/// Settles any swipe still held in `window` when focus leaves it.
+pub(crate) fn cancel_active(window: &Window, cx: &mut App) {
+    let window_id = window.window_handle().window_id();
+    let Some(active) = ACTIVE.with(|slot| {
+        let mut active = slot.borrow_mut();
+        if active
+            .as_ref()
+            .is_some_and(|held| held.window_id == window_id)
+        {
+            active.take()
+        } else {
+            None
+        }
+    }) else {
         return;
     };
     cx.defer(move |cx| finish(active, TouchPhase::Cancelled, cx));
+}
+
+/// Drops per-window scroller hit rects and any active swipe belonging to `window_id`.
+pub(crate) fn forget_window(window_id: WindowId) {
+    SCROLLERS.with(|scrollers| {
+        scrollers.borrow_mut().remove(&window_id);
+    });
+    ACTIVE.with(|slot| {
+        let mut active = slot.borrow_mut();
+        if active
+            .as_ref()
+            .is_some_and(|held| held.window_id == window_id)
+        {
+            *active = None;
+        }
+    });
 }
 
 fn active_owner() -> Option<usize> {
@@ -721,6 +776,7 @@ fn clear_active(owner: usize) {
 
 fn sync_active(
     owner: usize,
+    window_id: WindowId,
     held: bool,
     #[cfg(target_os = "macos")] window_view: Option<usize>,
     swiped: &SwipedFn,
@@ -729,6 +785,7 @@ fn sync_active(
         ACTIVE.with(|slot| {
             *slot.borrow_mut() = Some(ActiveSwipe {
                 owner,
+                window_id,
                 #[cfg(target_os = "macos")]
                 window_view,
                 swiped: swiped.clone(),
@@ -769,11 +826,12 @@ fn listener(
     canvas(
         |_, _, _| {},
         move |bounds, _, window, cx| {
+            let window_id = window.window_handle().window_id();
             handle.width.set(f32::from(bounds.size.width) + gap);
             SCROLLERS.with(|scrollers| {
-                scrollers
-                    .borrow_mut()
-                    .retain(|scroller| !bounds.contains(&scroller.center()))
+                if let Some(list) = scrollers.borrow_mut().get_mut(&window_id) {
+                    list.retain(|scroller| !bounds.contains(&scroller.center()));
+                }
             });
             #[cfg(target_os = "macos")]
             let window_view = macos::watch(window, cx);
@@ -795,10 +853,10 @@ fn listener(
                     }
                     gpui_transcript::scroll_latch::gesture_starts();
                     let over = SCROLLERS.with(|scrollers| {
-                        scrollers
-                            .borrow()
-                            .iter()
-                            .any(|scroller| scroller.contains(&event.position))
+                        scrollers.borrow().get(&window_id).is_some_and(|list| {
+                            list.iter()
+                                .any(|scroller| scroller.contains(&event.position))
+                        })
                     });
                     OWNER.set(if over { SIDEWAYS } else { me });
                     if over {
@@ -814,6 +872,7 @@ fn listener(
                     let taken = swiped(event, cx);
                     sync_active(
                         me,
+                        window_id,
                         held.get(),
                         #[cfg(target_os = "macos")]
                         window_view,
@@ -840,7 +899,16 @@ fn listener(
 pub(crate) fn sideways_scroller() -> impl IntoElement {
     canvas(
         |_, _, _| {},
-        move |bounds, _, _, _| SCROLLERS.with(|scrollers| scrollers.borrow_mut().push(bounds)),
+        move |bounds, _, window, _| {
+            let window_id = window.window_handle().window_id();
+            SCROLLERS.with(|scrollers| {
+                scrollers
+                    .borrow_mut()
+                    .entry(window_id)
+                    .or_default()
+                    .push(bounds);
+            });
+        },
     )
     .absolute()
     .inset_0()

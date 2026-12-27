@@ -306,6 +306,11 @@ private struct PageCardThumbnail: View {
     let pageId: String
     @State private var image: UIImage?
 
+    private var loadKey: String {
+        let shownAt = core.flatMap { HostArtifacts.of($0).item(pageId)?.shownAt }
+        return "\(core ?? "")|\(pageId)|\(shownAt ?? 0)"
+    }
+
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         ZStack {
@@ -323,7 +328,7 @@ private struct PageCardThumbnail: View {
         .frame(width: 96, height: 54)
         .clipShape(shape)
         .overlay(shape.strokeBorder(palette.border, lineWidth: 1))
-        .task(id: "\(core ?? "")|\(pageId)") {
+        .task(id: loadKey) {
             guard let core, !core.isEmpty else {
                 image = nil
                 return

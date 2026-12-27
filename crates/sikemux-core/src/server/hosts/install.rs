@@ -131,8 +131,15 @@ pub(crate) async fn install_host(core: &Arc<Core>, params: InstallParams) -> Cor
     );
     tokio::spawn(async move {
         let ended = set_up(&core, &alias, work, id).await;
+        let should_smoke = ended.is_ok() && matches!(work, SetUpWork::Install | SetUpWork::SignIn);
         settle(&core, &alias, run, ended);
         probe::ask(&core, &alias, Why::Asked);
+        if should_smoke {
+            let alias = alias.clone();
+            tokio::spawn(async move {
+                log_remote_smoke(&alias).await;
+            });
+        }
     });
     Ok(match terminal {
         Some((id, tab)) => json!({ "terminal": id, "tab": tab }),
@@ -376,6 +383,43 @@ async fn sign_in(core: &Arc<Core>, alias: &str) -> Done {
         Some(Err(failed)) => Err(failed),
         Some(Ok(())) => ended(&ran).map(|()| added),
         None => ended(&ran).and(Err("it ended without saying it signed in".into())),
+    }
+}
+
+/// Runs a non-fatal live smoke check on a newly installed or signed-in SSH host and logs any
+/// actionable warnings or failures without blocking setup completion.
+async fn log_remote_smoke(alias: &str) {
+    let Some(report) = probe::smoke_check(alias).await else {
+        return;
+    };
+    let issues: Vec<String> = report
+        .checks
+        .iter()
+        .filter(|check| {
+            matches!(
+                check.status,
+                crate::server::host_doctor::CheckStatus::Warn
+                    | crate::server::host_doctor::CheckStatus::Fail
+            )
+        })
+        .map(|check| match check.fix.as_deref() {
+            Some(fix) => format!("{}: {} ({fix})", check.label, check.summary),
+            None => format!("{}: {}", check.label, check.summary),
+        })
+        .collect();
+    if issues.is_empty() {
+        eprintln!(
+            "sikemux core: host {alias} smoke check passed ({} ok, {} skipped)",
+            report.summary.ok, report.summary.skip
+        );
+    } else {
+        eprintln!(
+            "sikemux core: host {alias} smoke check follow-ups ({} ok, {} warn, {} fail): {}",
+            report.summary.ok,
+            report.summary.warn,
+            report.summary.fail,
+            issues.join(" | ")
+        );
     }
 }
 

@@ -42,18 +42,22 @@ pub(crate) async fn report_calm(core: &Arc<Core>, worker: String, lead: String, 
 /// agent's alone.
 pub(crate) fn calm_reports(core: &Core, agent_id: &str) -> Option<ChatContext> {
     let calm = core.harness().mailbox.take_calm(agent_id);
-    if calm.is_empty() {
+    let group_headers = super::group::status_headers_for_lead(core, agent_id);
+    if calm.is_empty() && group_headers.is_empty() {
         return None;
     }
-    log(core, agent_id, &calm, MessageOutcome::Delivered);
-    let lines: Vec<&str> = calm.iter().map(|queued| queued.text.as_str()).collect();
-    if let Some(chat) = core.chats().get(agent_id) {
-        for queued in &calm {
-            if let Some(letter) = calm_letter(core, queued) {
-                crate::server::chat::tell_update(&chat, sikemux_fold::update::letter(&letter));
+    if !calm.is_empty() {
+        log(core, agent_id, &calm, MessageOutcome::Delivered);
+        if let Some(chat) = core.chats().get(agent_id) {
+            for queued in &calm {
+                if let Some(letter) = calm_letter(core, queued) {
+                    crate::server::chat::tell_update(&chat, sikemux_fold::update::letter(&letter));
+                }
             }
         }
     }
+    let mut lines: Vec<&str> = group_headers.iter().map(String::as_str).collect();
+    lines.extend(calm.iter().map(|queued| queued.text.as_str()));
     Some(crate::sessions::for_agent::sikemux_context(
         "reports",
         CALM_HEADING,
@@ -379,6 +383,13 @@ pub(super) fn child_reporting_until(core: &Core, lead_id: &str) -> Option<Option
 }
 
 pub(crate) fn recheck_calm_for_child(core: &Core, child_id: &str) {
+    use crate::server::serving::ServeCore as _;
+    let is_closed = core.workspaces().closed(child_id)
+        && core.chats().get(child_id).is_none()
+        && core.agent_session(child_id).is_none();
+    if is_closed && core.harness().mailbox.reporting_until(child_id).is_none() {
+        super::group::close_member_and_notify(core, child_id);
+    }
     let Some(lead_id) = core.names().reports_to(child_id) else {
         return;
     };

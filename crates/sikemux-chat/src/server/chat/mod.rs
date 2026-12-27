@@ -37,7 +37,7 @@ use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use sikemux_fold::update::{notice, turn_answer};
 use sikemux_fold::UpdateKind;
-use sikemux_view::chat::StopReason;
+use sikemux_view::chat::{SignInMethod, StopReason};
 use sikemux_view::questions::QuestionChoice;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -288,6 +288,17 @@ impl ChatCommand {
             _ => false,
         }
     }
+
+    /// Something that should immediately interrupt an in-flight handoff note: anything from
+    /// the person plus any incoming mailbox letter or prompt (such as an urgent worker crash
+    /// or ask report).
+    fn wakes_handoff(&self) -> bool {
+        self.is_persons()
+            || matches!(
+                self,
+                Self::Letter { .. } | Self::Prompt { .. } | Self::Steer { .. }
+            )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,8 +381,8 @@ pub struct Chat {
     /// The turn at work is being stopped only to go on under another account, so its lead
     /// is not told it stopped.
     pub moving_on: AtomicBool,
-    /// The agent last would not start until it is signed in.
-    pub needs_sign_in: AtomicBool,
+    /// The agent last would not start until it is signed in, in one of these ways.
+    pub needs_sign_in: Mutex<Option<Vec<SignInMethod>>>,
     pub edits: Box<dyn std::any::Any + Send + Sync>,
     /// The version of the agent's CLI, once the agent has said it.
     cli_version: Mutex<Option<String>>,
@@ -453,7 +464,7 @@ impl Chat {
             retry_waits: AtomicBool::new(false),
             reloadable: AtomicBool::new(true),
             moving_on: AtomicBool::new(false),
-            needs_sign_in: AtomicBool::new(false),
+            needs_sign_in: Mutex::new(None),
             edits: Box::new(()),
             cli_version: Mutex::new(None),
             keeper: Keeper::new(None, "test"),
@@ -1506,7 +1517,9 @@ impl Chat {
         if let Some(core) = self.core.upgrade() {
             (core.chat_above().note_activity)(&core, self.agent_id(), Activity::NeedsYou);
         }
-        self.announce(&Event::Attention { attention });
+        self.announce(&Event::Attention {
+            attention: Box::new(attention),
+        });
         self.publish_state();
         true
     }
@@ -1648,7 +1661,7 @@ impl Chat {
         if self.unstarted.load(Ordering::Acquire) {
             match command {
                 ChatCommand::Compact | ChatCommand::TakeHandoff => {
-                    self.meter.compaction_over();
+                    self.meter.compaction_failed();
                     return Ok(());
                 }
                 ChatCommand::Cancel
@@ -1662,9 +1675,9 @@ impl Chat {
                 _ => self.start_agent(),
             }
         }
-        let persons = command.is_persons();
+        let wakes_handoff = command.wakes_handoff();
         self.commands.send(command).map_err(|_| STOPPED)?;
-        if persons {
+        if wakes_handoff {
             self.person_came.notify_one();
         }
         Ok(())

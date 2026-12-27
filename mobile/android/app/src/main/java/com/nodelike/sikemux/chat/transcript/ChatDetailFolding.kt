@@ -4,8 +4,6 @@ import androidx.compose.runtime.Immutable
 import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.ChatRole
-import com.nodelike.sikemux.core.SubagentState
-import com.nodelike.sikemux.core.ToolStatus
 import com.nodelike.sikemux.core.normalized
 
 // The line over a turn's running work: what the agent does now and since when the turn runs. It stands on the row at
@@ -37,9 +35,6 @@ internal object ChatDetailFolding {
         when (part) {
             is ChatPart.Thought -> true
             is ChatPart.Tool -> isRoutineTool(part)
-            is ChatPart.Notice -> true
-            is ChatPart.Tasks -> true
-            is ChatPart.Subagent -> part.subagent.state != SubagentState.RUNNING
             else -> false
         }
 
@@ -48,13 +43,9 @@ internal object ChatDetailFolding {
             part.page != null ||
                 part.deliverables != null ||
                 part.app != null ||
-                part.gif != null ||
-                part.sent != null ||
-                isToolFailure(part)
+                part.gif != null
         return !kept
     }
-
-    fun isToolFailure(part: ChatPart.Tool): Boolean = part.failure != null || part.tool.status == ToolStatus.FAILED
 
     fun hasLiveWork(rows: ChatRows): Boolean {
         val start = liveTurnStart(rows) ?: return false
@@ -64,18 +55,23 @@ internal object ChatDetailFolding {
         return false
     }
 
-    // The latest thought of the running work, until the reply's own words start after it.
+    // The newest finished sentence of the running work, until the reply's own words start after it. Before any sentence
+    // is finished it is the one being written.
     private fun liveThoughtPeek(
         rows: ChatRows,
         start: Int,
     ): String? {
         val latestFirst =
             (rows.messages.lastIndex downTo start).asSequence().flatMap { rows.messages[it].parts.asReversed() }
-        for (part in latestFirst) {
-            if (part is ChatPart.Text && part.text.isNotBlank()) return null
-            if (part is ChatPart.Thought) thoughtPreview(part.text, maxChars = 88)?.let { return it }
+        var writing: String? = null
+        val work = latestFirst.takeWhile { it !is ChatPart.Text || it.text.isBlank() }
+        for ((index, part) in work.withIndex()) {
+            if (part !is ChatPart.Thought) continue
+            val latest = ThoughtSentences.latest(part.text, ended = index > 0)
+            if (latest.done != null) return ThoughtSentences.clipped(latest.done)
+            writing = writing ?: latest.writing
         }
-        return null
+        return writing?.let(ThoughtSentences::clipped)
     }
 
     // The line at the head of the running turn's work, where the work folds and there is some.
@@ -93,21 +89,4 @@ internal object ChatDetailFolding {
 
     // A thought's words without the marks markdown sets them in.
     fun plainThought(text: String): String = text.replace("**", "").replace("__", "").replace("`", "").trim()
-
-    private fun thoughtPreview(
-        text: String,
-        maxChars: Int = 96,
-    ): String? {
-        val first =
-            text.lineSequence()
-                .map { it.trim() }
-                .firstOrNull { it.isNotEmpty() }
-                ?: return null
-        val cleaned =
-            plainThought(first)
-                .trimStart('#', '-', '*', '>', ' ')
-                .trim()
-        if (cleaned.isEmpty()) return null
-        return if (cleaned.length <= maxChars) cleaned else cleaned.take(maxChars - 1).trimEnd() + "…"
-    }
 }

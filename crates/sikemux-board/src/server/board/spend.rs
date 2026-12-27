@@ -20,19 +20,24 @@ pub(super) const STEP_USD: u32 = 50;
 
 /// Tells of each chat that passed another step since it was last looked at.
 pub fn settle(core: &Core) {
+    // Snapshot chats and projects before locking `Boards::state` to keep lock acquisition flat.
+    let snapshot: Vec<(String, String, f64)> = core
+        .chats()
+        .all()
+        .into_iter()
+        .filter_map(|chat| {
+            let agent = chat.agent_id().to_owned();
+            let cost = chat.feed.cost_usd()?;
+            let project = core.names().get(&agent).map(|named| named.project)?;
+            Some((agent, project, cost))
+        })
+        .collect();
     let mut passed = Vec::new();
     {
         let state = core.boards().state.locked();
         let mut told = core.boards().spend_told.locked();
-        let mut seen = HashMap::new();
-        for chat in core.chats().all() {
-            let agent = chat.agent_id().to_owned();
-            let Some(cost) = chat.feed.cost_usd() else {
-                continue;
-            };
-            let Some(project) = core.names().get(&agent).map(|named| named.project) else {
-                continue;
-            };
+        let mut seen = HashMap::with_capacity(snapshot.len());
+        for (agent, project, cost) in snapshot {
             let step = (state.of(&project))
                 .and_then(|board| board.settings.spend_ceiling)
                 .unwrap_or(STEP_USD)

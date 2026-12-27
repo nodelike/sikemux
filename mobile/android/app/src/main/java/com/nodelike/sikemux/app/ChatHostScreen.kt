@@ -33,11 +33,12 @@ import com.nodelike.sikemux.chat.transcript.ChatSession
 import com.nodelike.sikemux.chat.transcript.DiskKeptChat
 import com.nodelike.sikemux.chat.transcript.NoOpKeptChat
 import com.nodelike.sikemux.chat.transcript.UnsentStatus
-import com.nodelike.sikemux.chat.transcript.recentPrompts
+import com.nodelike.sikemux.chat.transcript.hasRecentPrompts
 import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.HostLive
 import com.nodelike.sikemux.home.AwayToastController
+import com.nodelike.sikemux.voice.joinDictated
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 
@@ -56,8 +57,10 @@ internal fun ChatHostScreen(
     val showcase by container.showcaseMode.collectAsState()
     val live = remember(container.hub, core) { container.hub.live(core) }
     val hostSnap by live.state.collectAsState()
+    val phoneOffline by container.hub.phoneOffline.collectAsState()
     val stash by container.stashStore.stash.collectAsState()
     val chatDetail by container.chatDetailStore.detail.collectAsState()
+    val dictationDraftTick by container.router.dictationDraftTick.collectAsState()
     val focus = remember(core, agentId) { ComposerFocus() }
 
     val keptStore =
@@ -126,6 +129,18 @@ internal fun ChatHostScreen(
         outbox.dropTaken()
         draft.takeIn()
     }
+    val appLock by container.lockStore.state.collectAsState()
+    ConsumePendingDictationDraftEffect(
+        unlocked = appLock.isOpen,
+        core = core,
+        agentId = agentId,
+        attached = chatState.attached,
+        isOpen = hostSnap.isOpen,
+        tick = dictationDraftTick,
+        router = container.router,
+        draft = draft,
+        focus = focus,
+    )
     LaunchedEffect(stashedPromptId) {
         if (stashedPromptId != null) {
             delay(STASH_TOAST_MS)
@@ -136,6 +151,9 @@ internal fun ChatHostScreen(
     val view = hostSnap.view
     val info = remember(view, agentId) { view?.chats?.firstOrNull { it.agentId == agentId } }
     val shownAgent = remember(view, agentId) { view?.inbox?.agents?.firstOrNull { it.agentId == agentId } }
+    LaunchedEffect(core, shownAgent?.project) {
+        shownAgent?.project?.let { container.dictation.targetPrefs.noteOpenProject(core, it) }
+    }
     var snoozeTick by remember(core, agentId) { mutableIntStateOf(0) }
     val nextSnoozeExpiryMs =
         remember(view, agentId, snoozeTick) { nextChatSnoozeExpiryMs(view, agentId) }
@@ -157,12 +175,22 @@ internal fun ChatHostScreen(
     val device = container.hub.device(core)
     val provider = info?.provider ?: shownAgent?.cli ?: "agent"
     val composerChat =
-        remember(provider, hostSnap, device, chatState.rows.head.capabilities) {
+        remember(
+            provider,
+            view,
+            hostSnap.catalog,
+            hostSnap.isOpen,
+            phoneOffline,
+            device,
+            chatState.rows.head.capabilities,
+        ) {
             val launcher = view?.workspace?.launchers?.firstOrNull { it.provider == provider }
+            val placeholder = offlineComposerPlaceholder(hostSnap.isOpen, phoneOffline)
             ComposerChat(
                 provider = provider,
                 catalog = hostSnap.catalog,
                 hostName = device?.displayName ?: "the host",
+                placeholder = placeholder,
                 steers = chatState.rows.head.capabilities.steering == true,
                 watchOnly = device?.access == DeviceAccess.WATCH,
                 offline = !hostSnap.isOpen,
@@ -189,6 +217,7 @@ internal fun ChatHostScreen(
         remember(route.pendingFind) {
             route.pendingFind?.runs?.filter { it.found == true }?.joinToString("") { it.text }?.ifBlank { null }
         }
+    val hasRecent = remember(chatState.rows.messages) { chatSession.hasRecentPrompts() }
     ChatScreen(
         hub = container.hub,
         session = chatSession,
@@ -200,7 +229,6 @@ internal fun ChatHostScreen(
         openRecentTick = openRecentTick,
         detail = chatDetail,
         composerSlot = { _, _, liveStrip ->
-            val hasRecent = chatSession.recentPrompts().isNotEmpty()
             ChatComposerArea(
                 core = core,
                 container = container,
@@ -298,4 +326,38 @@ private fun rememberOutboxOverlay(outbox: Outbox): ChatOutboxOverlay =
             onRetryUnsent = outbox::retry,
             sending = outbox.sending,
         )
+    }
+
+@Composable
+private fun ConsumePendingDictationDraftEffect(
+    unlocked: Boolean,
+    core: String,
+    agentId: String,
+    attached: ChatAttached,
+    isOpen: Boolean,
+    tick: Long,
+    router: Router,
+    draft: ComposerDraft,
+    focus: ComposerFocus,
+) {
+    LaunchedEffect(core, agentId, attached, isOpen, tick, draft, unlocked) {
+        if (!unlocked) return@LaunchedEffect
+        if (attached != ChatAttached.Live && isOpen) return@LaunchedEffect
+        val pending = router.consumeDictationDraft(core, agentId) ?: return@LaunchedEffect
+        draft.takeIn()
+        val merged = joinDictated(draft.text, pending.text)
+        if (merged != draft.text) draft.write(merged)
+        draft.saveNow()
+        focus.request()
+    }
+}
+
+private fun offlineComposerPlaceholder(
+    isOpen: Boolean,
+    phoneOffline: Boolean,
+): String =
+    when {
+        isOpen -> "Message"
+        phoneOffline -> "Phone offline — message sends when back online"
+        else -> "Host offline — message sends when back online"
     }

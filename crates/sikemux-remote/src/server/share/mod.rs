@@ -540,7 +540,7 @@ fn published_on<'a>(
         } => {
             let mut inner = server.shares.inner.locked();
             let running = inner.running.get_mut(id)?;
-            running.feed = match &attachment {
+            running.feed = match attachment.as_ref() {
                 ChatAttachment::Live { mark, .. } | ChatAttachment::Resumed { mark, .. } => {
                     Some(mark.feed.clone())
                 }
@@ -549,7 +549,7 @@ fn published_on<'a>(
             let agent_id = running.stored.agent_id.clone();
             let title = running.stored.title.clone();
             drop(inner);
-            let frame = snapshot(core, &agent_id, title, attachment);
+            let frame = snapshot(core, &agent_id, title, *attachment);
             Some((Cow::Owned(serde_json::to_vec(&frame).ok()?), true))
         }
         ServerMessage::Event {

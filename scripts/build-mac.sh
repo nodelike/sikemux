@@ -35,12 +35,23 @@ if [[ "${FROM_RELEASE:-0}" != "1" && "$STEP" != "package" ]]; then
     node "$ROOT/scripts/build-${helper#sikemux-}-helper.mjs"
   done
 fi
+prune_local_target() {
+  if [[ "${FROM_RELEASE:-0}" == "1" || "${GITHUB_ACTIONS:-}" == "true" || "${RUNNER_ENVIRONMENT:-}" == "self-hosted" ]]; then
+    if [[ -x "$ROOT/scripts/prune-rust-caches.sh" ]]; then
+      "$ROOT/scripts/prune-rust-caches.sh" --local-only --local-target "$ROOT/target" --max-age-hours 24 --max-gb 18 || true
+    fi
+  fi
+}
+
 GPUI="$ROOT/app"
 if [[ "$STEP" != "package" ]]; then
   echo "→ cargo build --release --locked --bin sikemux"
   (cd "$GPUI" && cargo build --release --locked --bin sikemux)
 fi
-[[ "$STEP" == "compile" ]] && exit 0
+if [[ "$STEP" == "compile" ]]; then
+  prune_local_target
+  exit 0
+fi
 node "$ROOT/scripts/build-notch-helper.mjs"
 node "$ROOT/scripts/build-core.mjs"
 
@@ -212,3 +223,4 @@ echo "  core: $CLI_EXECUTABLE ($CLI_ARCHS)"
 if [[ "${FROM_RELEASE:-0}" != "1" ]]; then
   echo "  ! note: local ad-hoc build uses $APP_IDENTIFIER (cdhash-pinned); do not grant it macOS TCC permissions (Accessibility/Input Monitoring/Screen Recording) or it will poison /Applications/$APP_NAME.app until reset. Use \`pnpm dev\` (Sikemux Dev) for local runs." >&2
 fi
+prune_local_target

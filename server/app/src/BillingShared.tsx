@@ -1,7 +1,10 @@
-import { formatDay } from "./shared/lib/format";
 import {
   IconCheck,
   IconClock,
+  IconCreditCard,
+  IconDownload,
+  IconMinus,
+  IconPlus,
   IconRefresh,
   IconSearch,
   IconSwap,
@@ -23,39 +26,46 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 
 import { problemText } from "./api.ts";
 import { useClient } from "./client.ts";
-import { useCheer } from "./Field.tsx";
 import {
-  FEATURE_WORDS,
-  money,
-  PER,
-  priceOf,
-  productOf,
-  times,
-} from "./money.ts";
-import {
+  Badge,
   Btn,
-  Chip,
+  type useToast,
+  Card,
+  Choices,
   Confirm,
-  Empty,
-  Field,
-  Nothing,
+  DataTable,
+  EmptyState,
   Page,
   Problem,
   Row,
+  Rows,
   Section,
-  Seg,
-  Table,
+  Segmented,
+  Skeleton,
+  SkeletonRows,
+  SkeletonTable,
+  StatusPill,
   Td,
+  Tile,
   Tr,
-  Txt,
   useAction,
-  useToast,
   Who,
-} from "./ui.tsx";
-import "./billing.css";
+  type Column,
+} from "./kit/index.ts";
+import {
+  FEATURE_WORDS,
+  money,
+  priceOf,
+  priceText,
+  productOf,
+  SHED_WORDS,
+} from "./money.ts";
+import { formatDay } from "./shared/lib/format";
 
 export const FREE_DURING_PREVIEW = "Free during preview";
 export const NOT_OPEN = "Buying is not open yet";
+const CARD_NOTE =
+  "The payment provider holds the card. We never see its number.";
 
 export type LoadedBill = {
   catalog: BillingCatalog;
@@ -70,9 +80,7 @@ export type BillLoad =
   | { state: "failed"; problem: string }
   | ({ state: "loaded" } & LoadedBill);
 
-export type Show = (text: string, undo?: () => Promise<void>) => void;
-
-export type BillWear = Pick<Parameters<typeof Page>[0], "mark" | "scene">;
+export type Show = ReturnType<typeof useToast>;
 
 /** What one payer, the person or an org, is billed. Read again whenever `version` moves. */
 export function useBill(version: number, orgId?: string) {
@@ -110,18 +118,6 @@ export function useBill(version: number, orgId?: string) {
   return { load, reload };
 }
 
-export function useShow(): Show {
-  const say = useToast();
-  const cheer = useCheer();
-  return useCallback(
-    (text, undo) => {
-      say(text, undo);
-      cheer();
-    },
-    [say, cheer],
-  );
-}
-
 export function usePortal(query: { org?: string }) {
   const client = useClient();
   const action = useAction();
@@ -157,7 +153,7 @@ export function useCheckout() {
 }
 
 export function TestMode({ live }: { live: boolean }) {
-  return live ? null : <Chip tone="warn">TEST MODE</Chip>;
+  return live ? null : <Badge tone="warn">TEST MODE</Badge>;
 }
 
 /** What has not ended. The API ends a plan whose payer left, though the provider may not have said so yet. */
@@ -231,41 +227,58 @@ export function cardExpiry(card: NonNullable<BillingOverview["card"]>): string {
   return `${String(card.expMonth).padStart(2, "0")}/${String(card.expYear).slice(-2)}`;
 }
 
+/** Billing before it has loaded, in the shape it will take, or that it did not. */
 export function BillNotLoaded({
   load,
   reload,
-  wear,
-  lede,
-  failTitle,
+  sub,
+  planRows,
   failBody,
 }: {
   load: Exclude<BillLoad, { state: "loaded" }>;
   reload: () => void;
-  wear: BillWear;
-  lede: string;
-  failTitle: string;
+  sub: string;
+  /** How many rows the plan takes once loaded. */
+  planRows: number;
   failBody: string;
 }) {
   if (load.state === "loading")
     return (
-      <Page {...wear} title="Billing" lede={lede}>
-        <Section label="Plan" busy />
-        <Section label="Invoices" busy />
+      <Page narrow title="Billing" sub={sub}>
+        <Section label="Plan">
+          <SkeletonRows
+            rows={planRows}
+            end={<Skeleton shape="line" size={96} />}
+          />
+        </Section>
+        <Section label="Payment method" foot={CARD_NOTE}>
+          <SkeletonRows rows={1} lead="squircle" />
+        </Section>
+        <Section label="Invoices">
+          <SkeletonTable
+            label="Invoices"
+            cols={INVOICE_COLS}
+            rows={2}
+            cells={[{ size: 120 }, { size: 40 }, { size: 56 }, null]}
+          />
+        </Section>
       </Page>
     );
   return (
-    <Page {...wear} tone="failed" title="Billing" lede={lede}>
-      <Nothing
-        title={failTitle}
-        actions={
-          <Btn quiet onClick={reload}>
-            <IconRefresh size={14} />
-            Try again
-          </Btn>
-        }
-      >
-        {failBody}
-      </Nothing>
+    <Page narrow title="Billing" sub={sub}>
+      <Card>
+        <EmptyState
+          title="Billing didn't load"
+          actions={
+            <Btn small onClick={reload}>
+              <IconRefresh size={14} />
+              Try again
+            </Btn>
+          }
+        >
+          {failBody}
+        </EmptyState>
+      </Card>
       <Problem>{load.problem}</Problem>
     </Page>
   );
@@ -276,34 +289,47 @@ export function Stepper({
   min,
   max,
   onChange,
-  large,
   label = "How many",
 }: {
   value: number;
   min: number;
   max: number;
   onChange: (value: number) => void;
-  large?: boolean;
   label?: string;
 }) {
+  const [typed, setTyped] = useState<string>();
+  const settle = () => setTyped(undefined);
   return (
-    <span className={large ? "bill-step large" : "bill-step"}>
+    <span className="stepper">
       <button
         type="button"
         aria-label="Fewer"
         onClick={() => onChange(Math.max(min, value - 1))}
         disabled={value <= min}
       >
-        −
+        <IconMinus size={14} />
       </button>
       <input
         inputMode="numeric"
         aria-label={label}
-        value={value}
+        value={typed ?? value}
         onChange={(event) => {
+          setTyped(event.target.value);
           const next = Number.parseInt(event.target.value, 10);
           if (Number.isFinite(next))
             onChange(Math.min(max, Math.max(min, next)));
+        }}
+        onBlur={settle}
+        onKeyDown={(event) => {
+          // Enter first shows the number that would be bought, if it isn't the one typed.
+          if (
+            event.key !== "Enter" ||
+            typed === undefined ||
+            typed.trim() === String(value)
+          )
+            return;
+          event.preventDefault();
+          settle();
         }}
       />
       <button
@@ -312,112 +338,35 @@ export function Stepper({
         onClick={() => onChange(Math.min(max, value + 1))}
         disabled={value >= max}
       >
-        +
+        <IconPlus size={14} />
       </button>
     </span>
   );
 }
 
-function NameForm({
-  submit,
-  action,
-  lockedName,
-  onCancel,
-  onSubmit,
-  children,
+/** What something costs, line by line; the last can be its total. */
+export function Quote({
+  lines,
+  total,
 }: {
-  submit: string;
-  action: { busy: boolean; problem?: string };
-  lockedName?: boolean;
-  onCancel: () => void;
-  onSubmit: (name: string) => void;
-  children?: ReactNode;
+  lines: [name: string, value: ReactNode][];
+  total?: [name: string, value: ReactNode];
 }) {
-  const [name, setName] = useState("");
   return (
-    <form
-      className="box"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (name.trim()) onSubmit(name.trim());
-      }}
-    >
-      <Field
-        placeholder="Org name"
-        aria-label="Org name"
-        value={name}
-        onChange={(event) => setName(event.target.value)}
-        disabled={action.busy || lockedName}
-        autoFocus
-        maxLength={64}
-      />
-      {children}
-      <Problem>{action.problem}</Problem>
-      <div className="do">
-        <Btn type="submit" small busy={action.busy} disabled={!name.trim()}>
-          {submit}
-        </Btn>
-        <Btn small quiet onClick={onCancel} disabled={action.busy}>
-          Cancel
-        </Btn>
-      </div>
-    </form>
-  );
-}
-
-export function NewTeam({
-  catalog,
-  checkout,
-  submit = "Start Team",
-  onCancel,
-}: {
-  catalog: BillingCatalog;
-  checkout: ReturnType<typeof useCheckout>;
-  submit?: string;
-  onCancel: () => void;
-}) {
-  const [seats, setSeats] = useState(3);
-  const [createdOrgId, setCreatedOrgId] = useState<string | null>(null);
-  const team = productOf(catalog, "team");
-  const unit = priceOf(team, "month");
-  return (
-    <NameForm
-      submit={submit}
-      action={checkout}
-      lockedName={createdOrgId !== null}
-      onCancel={onCancel}
-      onSubmit={(name) =>
-        void checkout.go(async (routes) => {
-          let orgId = createdOrgId;
-          if (!orgId) {
-            const org = await routes.createOrg({ name });
-            orgId = org.id;
-            setCreatedOrgId(orgId);
-          }
-          return routes.startCheckout({
-            product: "team",
-            interval: "month",
-            quantity: seats,
-            orgId,
-          });
-        })
-      }
-    >
-      <span className="step-line">
-        <Stepper
-          value={seats}
-          min={1}
-          max={team?.maxQuantity ?? 1000}
-          onChange={setSeats}
-        />
-        <span className="soft">
-          seats
-          {unit
-            ? ` · ${money(times(unit, seats), { cents: false })} ${PER.month}`
-            : ""}
-        </span>
-      </span>
-    </NameForm>
+    <dl className="quote">
+      {lines.map(([name, value]) => (
+        <div key={name}>
+          <dt>{name}</dt>
+          <dd>{value}</dd>
+        </div>
+      ))}
+      {total ? (
+        <div className="total">
+          <dt>{total[0]}</dt>
+          <dd>{total[1]}</dd>
+        </div>
+      ) : null}
+    </dl>
   );
 }
 
@@ -472,47 +421,36 @@ export function chargedToday(preview?: ChangePreview) {
     : "";
 }
 
-export function PreviewWords({
+/** What a change costs, today and from the next bill. */
+export function PreviewQuote({
   seen,
   when,
   interval,
-  until,
+  at,
 }: {
   seen?: Preview;
   when: ChangeWhen;
   interval: BillingInterval;
-  until?: string;
+  /** The day the next bill is due, shown before the amounts arrive. */
+  at: string;
 }) {
   if (!seen || seen.state === "failed") return null;
-  if (seen.state === "loading")
-    return <span className="soft">Working out the amount…</span>;
-  const { now, renewal } = seen.preview;
-  if (when === "renewal")
-    return (
-      <span className="soft">
-        {renewal
-          ? `From ${formatDay(renewal.at, "long")}: ${money(renewal.amount, { cents: false })} a ${interval}.`
-          : "It ends at the end of this period, so nothing more is charged."}
-        {until ? ` ${until}` : ""}
-      </span>
-    );
-  const then = renewal
-    ? `${money(renewal.amount, { cents: false })} a ${interval} from ${formatDay(renewal.at, "long")}`
-    : undefined;
-  return now.amount > 0 ? (
-    <span>
-      {money(now)} today
-      <span className="soft">
-        {" "}
-        for what&apos;s left of this period{then ? `, then ${then}` : ""}.
-      </span>
-    </span>
-  ) : (
-    <span>
-      Nothing to pay today
-      <span className="soft">{then ? `, then ${then}` : ""}.</span>
-    </span>
-  );
+  const preview = previewReady(seen);
+  const bone = <Skeleton shape="line" size={96} />;
+  const renewal = preview?.renewal;
+  const next: [string, ReactNode] = [
+    `From ${formatDay(renewal?.at ?? at, "long")}`,
+    preview
+      ? renewal
+        ? `${money(renewal.amount)} a ${interval}`
+        : "No more bills"
+      : bone,
+  ];
+  const today: [string, ReactNode] = [
+    when === "now" ? "Today, for the rest of this period" : "Today",
+    preview ? (preview.now.amount > 0 ? money(preview.now) : "Nothing") : bone,
+  ];
+  return <Quote lines={[today]} total={next} />;
 }
 
 const FEATURE_ICONS: Partial<Record<PlanFeature, ReactNode>> = {
@@ -524,7 +462,7 @@ const FEATURE_ICONS: Partial<Record<PlanFeature, ReactNode>> = {
 
 export function FeatureList({ features }: { features: PlanFeature[] }) {
   return (
-    <ul className="bill-adds">
+    <ul className="card features">
       {features.map((feature) => {
         const [name, detail] = FEATURE_WORDS[feature].split(": ");
         return (
@@ -543,44 +481,40 @@ export function FeatureList({ features }: { features: PlanFeature[] }) {
   );
 }
 
-export function CardLine({
+/** The card a payer's plans are charged to, changed on the payment provider's own page. */
+export function PaymentMethod({
   card,
   declined,
   query,
 }: {
   card?: BillingOverview["card"];
-  declined: boolean;
+  declined?: boolean;
   query: { org?: string };
 }) {
   const portal = usePortal(query);
   return (
-    <>
-      <Row
-        name={card ? cardName(card) : "No card on file"}
-        detail={
-          card ? (
-            declined ? (
-              <span className="bill-bad">Declined</span>
-            ) : (
-              `Ends ${cardExpiry(card)}`
-            )
-          ) : (
-            "The payment provider holds the card; we never see it."
-          )
-        }
-        end={
-          <Btn
-            small
-            quiet
-            busy={portal.busy}
-            onClick={() => void portal.open()}
-          >
-            {card ? "Change" : "Add"}
-          </Btn>
-        }
-      />
+    <Section label="Payment method" foot={CARD_NOTE}>
+      <Rows>
+        <Row
+          lead={
+            <Tile>
+              <IconCreditCard size={15} />
+            </Tile>
+          }
+          name={card ? cardName(card) : "No card yet"}
+          detail={card ? `Expires ${cardExpiry(card)}` : undefined}
+          end={
+            <>
+              {declined ? <StatusPill tone="bad">Declined</StatusPill> : null}
+              <Btn small busy={portal.busy} onClick={() => void portal.open()}>
+                {card ? "Change" : "Add a card"}
+              </Btn>
+            </>
+          }
+        />
+      </Rows>
       <Problem>{portal.problem}</Problem>
-    </>
+    </Section>
   );
 }
 
@@ -604,91 +538,102 @@ function invoiceWhat(invoice: Invoice, catalog: BillingCatalog): string {
     .join(" · ");
 }
 
-export function InvoiceTable({
+const INVOICE_COLS: Column[] = [
+  { name: "Date", width: "minmax(108px, 0.8fr)" },
+  { name: "Description", width: "minmax(0, 1.8fr)", from: "mid" },
+  { name: "Status", width: "minmax(92px, 0.7fr)", from: "mid" },
+  { name: "Amount", width: "minmax(84px, 0.6fr)", end: true },
+  { width: "104px" },
+];
+
+const STATUS_TONE: Record<Invoice["status"], "ok" | "bad" | undefined> = {
+  paid: "ok",
+  failed: "bad",
+  refunded: undefined,
+  disputed: "bad",
+};
+
+export function Invoices({
   invoices,
   catalog,
-  compact,
-  empty = "No invoices yet. The first comes with the first charge.",
+  empty = "The first comes with the first charge.",
 }: {
   invoices: Invoice[];
   catalog: BillingCatalog;
-  compact?: boolean;
   empty?: string;
 }) {
   const client = useClient();
-  const [busyId, setBusyId] = useState<string>();
-  const [problem, setProblem] = useState<string>();
+  const receipt = useAction();
+  const [opening, setOpening] = useState<string>();
 
-  if (invoices.length === 0) return <Empty>{empty}</Empty>;
-
-  const openReceipt = async (id: string) => {
-    setBusyId(id);
-    setProblem(undefined);
-    try {
-      const { url } = await (
-        await client("get the receipt")
-      ).getInvoiceReceipt(id);
-      location.assign(url);
-    } catch (error) {
-      setProblem(`${problemText(error)} Try the receipt again.`);
-      setBusyId(undefined);
-    }
+  const openReceipt = (id: string) => {
+    setOpening(id);
+    void receipt.run(
+      async () => {
+        const { url } = await (
+          await client("get the receipt")
+        ).getInvoiceReceipt(id);
+        location.assign(url);
+      },
+      (error) => `${problemText(error)} Try the receipt again.`,
+    );
   };
 
   return (
-    <>
-      <Table
-        label="Invoices"
-        cols={
-          compact
-            ? "100px minmax(0, 1fr) 76px 76px 60px"
-            : "120px minmax(0, 1fr) 96px 96px 72px"
-        }
-        heads={["Date", "What", "Status", "Amount", ""]}
-      >
-        {invoices.map((invoice) => {
-          const what = invoiceWhat(invoice, catalog);
-          const status = STATUS_WORDS[invoice.status];
-          const bad =
-            invoice.status === "failed" || invoice.status === "disputed";
-          const amount = money(invoice.total);
-          return (
-            <Tr key={invoice.id}>
-              <Td>
-                <Who
-                  name={formatDay(invoice.at, "short")}
-                  phone={
-                    <>
-                      {what} ·{" "}
-                      <span className={bad ? "bill-bad" : undefined}>
-                        {status}
-                      </span>
-                    </>
-                  }
-                />
-              </Td>
-              <Td wide>{what}</Td>
-              <Td wide>
-                <span className={bad ? "bill-bad" : undefined}>{status}</span>
-              </Td>
-              <Td wide>
-                <span className="bill-amt">{amount}</span>
-              </Td>
-              <Td end>
-                <span className="bill-amt bill-ph-amt">{amount}</span>
-                <Txt
-                  disabled={busyId === invoice.id}
-                  onClick={() => void openReceipt(invoice.id)}
-                >
-                  Receipt
-                </Txt>
-              </Td>
-            </Tr>
-          );
-        })}
-      </Table>
-      <Problem>{problem}</Problem>
-    </>
+    <Section label="Invoices" count={invoices.length || undefined}>
+      {invoices.length === 0 ? (
+        <Card>
+          <EmptyState title="No invoices yet">{empty}</EmptyState>
+        </Card>
+      ) : (
+        <DataTable label="Invoices" cols={INVOICE_COLS}>
+          {invoices.map((invoice) => {
+            const what = invoiceWhat(invoice, catalog);
+            const status = (
+              <StatusPill tone={STATUS_TONE[invoice.status]}>
+                {STATUS_WORDS[invoice.status]}
+              </StatusPill>
+            );
+            const day = formatDay(invoice.at, "short");
+            return (
+              <Tr key={invoice.id}>
+                <Td>
+                  <Who
+                    name={day}
+                    phone={
+                      <>
+                        {what}
+                        {invoice.status === "paid" ? null : (
+                          <>, {STATUS_WORDS[invoice.status].toLowerCase()}</>
+                        )}
+                      </>
+                    }
+                  />
+                </Td>
+                <Td from="mid">
+                  <span className="cut">{what}</span>
+                </Td>
+                <Td from="mid">{status}</Td>
+                <Td end>{money(invoice.total)}</Td>
+                <Td end>
+                  <Btn
+                    quiet
+                    small
+                    aria-label={`Receipt from ${day}`}
+                    busy={receipt.busy && opening === invoice.id}
+                    onClick={() => openReceipt(invoice.id)}
+                  >
+                    <IconDownload size={14} />
+                    Receipt
+                  </Btn>
+                </Td>
+              </Tr>
+            );
+          })}
+        </DataTable>
+      )}
+      <Problem>{receipt.problem}</Problem>
+    </Section>
   );
 }
 
@@ -715,10 +660,11 @@ export function CancelPlanConfirm({
 
   return (
     <Confirm
-      title={`Cancel ${name}?`}
+      title="Cancel plan?"
       problem={action.problem}
       busy={action.busy}
-      label={`Cancel ${name}`}
+      label="Cancel plan"
+      keep="Keep plan"
       danger
       onCancel={onClose}
       onConfirm={() =>
@@ -878,35 +824,37 @@ export function ChangePlanDialog({
         )
       }
     >
-      <div className="step-line">
-        {"product" in asked ? (
-          <Seg
-            label="Box size"
-            value={asked.product}
-            onChange={(product) => onAsk({ product })}
-            options={sizes.map((size) => ({
-              value: size.id,
-              name: size.name,
-            }))}
-          />
-        ) : null}
-        {change ? (
-          <PreviewWords
+      {"product" in asked ? (
+        <Choices
+          label="Box size"
+          value={asked.product}
+          onChange={(product) => onAsk({ product })}
+          options={sizes.map((size) => ({
+            value: size.id,
+            name: size.name,
+            detail: [priceText(size, sub.interval), SHED_WORDS[size.id]?.line]
+              .filter(Boolean)
+              .join(" · "),
+          }))}
+        />
+      ) : null}
+      {change ? (
+        <>
+          <PreviewQuote
             seen={seen}
             when={change.when ?? "now"}
             interval={interval}
-            until={
-              change.when === "renewal" && "product" in asked
-                ? `It stays ${name} until then.`
-                : undefined
-            }
+            at={sub.currentPeriodEnd}
           />
-        ) : (
-          <span className="soft">
-            A larger box starts today; a smaller one at renewal.
-          </span>
-        )}
-      </div>
+          {change.when === "renewal" && "product" in asked ? (
+            <p className="hint">It stays {name} until then.</p>
+          ) : null}
+        </>
+      ) : (
+        <p className="hint">
+          A larger box starts today; a smaller one at renewal.
+        </p>
+      )}
     </Confirm>
   );
 }
@@ -952,6 +900,19 @@ export function ShedBox({
         .join(", ")
     : undefined;
 
+  const price = priceOf(product, sub.interval);
+  const cycles = (["month", "year"] as const).flatMap((interval) => {
+    const unit = priceOf(product, interval);
+    return unit
+      ? [
+          {
+            value: interval,
+            name: `${interval === "month" ? "Monthly" : "Yearly"} · ${money(unit, { cents: false })}`,
+          },
+        ]
+      : [];
+  });
+
   return (
     <>
       <Row
@@ -959,53 +920,44 @@ export function ShedBox({
         name={name}
         detail={
           [
+            sub.quantity > 1 ? countWord(sub.quantity, false) : undefined,
             refunding
               ? "Ends when its refund is paid"
               : held && becomes
                 ? `Becomes ${becomes} from ${ends}`
                 : open
-                  ? undefined
+                  ? cycles.length === 1 && price
+                    ? `${money(price, { cents: false })} a ${sub.interval}${sub.quantity > 1 ? " each" : ""}`
+                    : undefined
                   : intervalWord(sub.interval),
-            sub.quantity > 1 ? countWord(sub.quantity, false) : undefined,
           ]
             .filter(Boolean)
-            .join(" · ") || undefined
+            .join(", ") || undefined
         }
         end={
           open ? (
             <>
-              <Seg
-                label={`How ${name} is billed`}
-                value={
-                  asked && "interval" in asked ? asked.interval : sub.interval
-                }
-                onChange={(interval) =>
-                  setAsked(interval === sub.interval ? undefined : { interval })
-                }
-                options={(["month", "year"] as const).flatMap((interval) => {
-                  const unit = priceOf(product, interval);
-                  return unit
-                    ? [
-                        {
-                          value: interval,
-                          name: `${interval === "month" ? "Monthly" : "Yearly"} · ${money(unit, { cents: false })}`,
-                        },
-                      ]
-                    : [];
-                })}
-              />
-              <Btn
-                small
-                quiet
-                onClick={() => setAsked({ product: sub.product })}
-              >
+              {cycles.length > 1 ? (
+                <Segmented
+                  label={`How ${name} is billed`}
+                  value={
+                    asked && "interval" in asked ? asked.interval : sub.interval
+                  }
+                  onChange={(interval) =>
+                    setAsked(
+                      interval === sub.interval ? undefined : { interval },
+                    )
+                  }
+                  options={cycles}
+                />
+              ) : null}
+              <Btn small onClick={() => setAsked({ product: sub.product })}>
                 Change size
               </Btn>
             </>
           ) : held && pays ? (
             <Btn
               small
-              quiet
               busy={keepAction.busy}
               onClick={() =>
                 void keepAction.run(

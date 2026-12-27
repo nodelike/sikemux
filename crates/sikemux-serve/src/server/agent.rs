@@ -51,7 +51,7 @@ fn next_sequence() -> u64 {
 /// already notify, so its state stays out of the notices.
 pub fn publish_chat_state(core: &Core, agent_id: &str, state: AgentState) {
     core.changed(What::Agents);
-    let event = Event::AgentState(AgentStateEvent {
+    let event = Event::AgentState(Box::new(AgentStateEvent {
         agent_id: agent_id.to_owned(),
         state,
         sequence: next_sequence(),
@@ -59,7 +59,7 @@ pub fn publish_chat_state(core: &Core, agent_id: &str, state: AgentState) {
         confidence: "high".into(),
         reason: "the chat's turn as the core runs it".into(),
         matched_rule: None,
-    });
+    }));
     core.changed(What::ChatState(&event));
 }
 
@@ -233,7 +233,7 @@ impl AgentActivity {
                 return;
             }
             let previous = AgentState::from_u8(self.state.swap(next as u8, Ordering::AcqRel));
-            core.changed(What::Event(&Event::AgentState(AgentStateEvent {
+            core.changed(What::Event(&Event::AgentState(Box::new(AgentStateEvent {
                 agent_id: self.agent_id.clone(),
                 state: next,
                 sequence: next_sequence(),
@@ -241,7 +241,7 @@ impl AgentActivity {
                 confidence: confidence.into(),
                 reason,
                 matched_rule,
-            })));
+            }))));
             previous
         };
         let busy = previous.busy();

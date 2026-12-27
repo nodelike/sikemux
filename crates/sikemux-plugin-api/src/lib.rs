@@ -213,3 +213,10 @@ pub async fn answer<T: serde::Serialize, E: Into<PluginError>>(
 ) -> PluginResult<Value> {
     reply(work.await.map_err(Into::into)?)
 }
+
+/// Boxes `answer(work)` so a `match` over plugin methods stays a single `.await` point.
+pub fn boxed_answer<'a, T: serde::Serialize + 'a, E: Into<PluginError> + 'a>(
+    work: impl Future<Output = Result<T, E>> + Send + 'a,
+) -> PluginFuture<'a, Value> {
+    Box::pin(answer(work))
+}

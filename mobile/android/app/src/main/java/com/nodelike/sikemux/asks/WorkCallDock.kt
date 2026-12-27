@@ -4,7 +4,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -18,25 +17,33 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.chat.composer.ComposerBox
+import com.nodelike.sikemux.chat.composer.ComposerDraft
+import com.nodelike.sikemux.chat.composer.ComposerFocus
+import com.nodelike.sikemux.chat.composer.ephemeralComposerDraft
+import com.nodelike.sikemux.chat.composer.rememberDictated
 import com.nodelike.sikemux.core.AnswerCallParams
 import com.nodelike.sikemux.core.CallOption
 import com.nodelike.sikemux.core.PersonCall
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.voice.DictationTarget
+import com.nodelike.sikemux.voice.dictationIn
 
 @Composable
 internal fun WorkCallBottomDock(
@@ -47,20 +54,22 @@ internal fun WorkCallBottomDock(
     canAnswer: Boolean,
     bottomClearance: Dp,
 ) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
+    val scope = rememberCoroutineScope()
+    val note = remember(call.id) { ephemeralComposerDraft(scope).also { it.write(draft.typed) } }
+    val target = DictationTarget.ask(core, call.id, call.asker.agentId.ifBlank { null })
     val insets = WindowInsets.navigationBars.union(WindowInsets.ime).only(WindowInsetsSides.Bottom)
-    val enabled = canAnswer && !draft.sending
+    val enabled = canAnswer && !draft.sending && dictationIn(target) == null
 
     fun commit(option: CallOption?) {
         if (!enabled) return
-        val note = draft.typed.trim()
+        val said = note.text.trim()
         val params =
             if (option != null) {
-                AnswerCallParams(id = call.id, option = option.id, note = note.ifEmpty { null })
+                AnswerCallParams(id = call.id, option = option.id, note = said.ifEmpty { null })
             } else {
                 AnswerCallParams(id = call.id, words = "Got it")
             }
+        note.clear()
         store.edit(call.id) { it.copy(typed = "") }
         store.deck.commitWithUndo(core, call, params, WorkCallRules.actionToast(call, option?.id))
     }
@@ -81,9 +90,10 @@ internal fun WorkCallBottomDock(
         if (WorkCallRules.isWorkRequest(call)) {
             WorkRequestNoteField(
                 call = call,
-                typed = draft.typed,
-                enabled = enabled,
-                onChange = { next -> store.edit(call.id) { it.copy(typed = next) } },
+                note = note,
+                target = target,
+                enabled = canAnswer && !draft.sending,
+                onChange = { store.edit(call.id) { it.copy(typed = note.text) } },
             )
             WorkRequestButtons(
                 call = call,
@@ -104,37 +114,24 @@ internal fun WorkCallBottomDock(
 @Composable
 private fun WorkRequestNoteField(
     call: PersonCall,
-    typed: String,
+    note: ComposerDraft,
+    target: DictationTarget,
     enabled: Boolean,
-    onChange: (String) -> Unit,
+    onChange: () -> Unit,
 ) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
     val who = WorkCallRules.firstName(call)
-    val placeholder = if (who.isBlank()) "Add a note (optional)…" else "Add a note for $who (optional)…"
-    val shape = RoundedCornerShape(12.dp)
-    Box(
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .clip(shape)
-                .background(palette.composer)
-                .border(1.dp, palette.border, shape)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-    ) {
-        if (typed.isEmpty()) {
-            Text(text = placeholder, style = typography.ui(14.5f), color = palette.tertiary, maxLines = 1)
-        }
-        BasicTextField(
-            value = typed,
-            onValueChange = onChange,
-            enabled = enabled,
-            maxLines = 3,
-            textStyle = typography.ui(14.5f).copy(color = palette.ink),
-            cursorBrush = SolidColor(palette.accent),
-            modifier = Modifier.fillMaxWidth(),
-        )
-    }
+    val focus = remember(note) { ComposerFocus() }
+    LaunchedEffect(note.text) { onChange() }
+    ComposerBox(
+        draft = note,
+        focus = focus,
+        target = target,
+        placeholder = if (who.isBlank()) "Add a note (optional)…" else "Add a note for $who (optional)…",
+        onPaste = {},
+        onSend = null,
+        onDictated = rememberDictated(target, note, onSend = null, onKept = onChange),
+        editable = enabled,
+    )
 }
 
 @Composable

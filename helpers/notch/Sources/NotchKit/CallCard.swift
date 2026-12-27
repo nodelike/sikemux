@@ -473,7 +473,7 @@ struct CallCard: View {
     @ViewBuilder
     private var buttons: some View {
         if !call.asker.agentId.isEmpty {
-            TextButton(title: "Open chat", icon: Icons.message) { store.focus(call.desk) }
+            TextButton(title: "Open ask", icon: Icons.bell) { store.openAsk(call) }
         }
         GoButton(title: "Go with this", enabled: (!chosen.isEmpty || typed) && !draft.sending, action: goWithThis)
     }

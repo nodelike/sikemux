@@ -1,0 +1,15 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+  android:id="@+id/mic_root"
+  android:layout_width="match_parent"
+  android:layout_height="match_parent"
+  android:background="@drawable/sikemux_mic_ground"
+  android:contentDescription="@string/sikemux_mic_widget">
+
+  <ImageView
+    android:layout_width="26dp"
+    android:layout_height="26dp"
+    android:layout_gravity="center"
+    android:importantForAccessibility="no"
+    android:src="@drawable/ic_dictate_mic"
+    android:tint="@color/sikemux_mic_ink" />
+</FrameLayout>

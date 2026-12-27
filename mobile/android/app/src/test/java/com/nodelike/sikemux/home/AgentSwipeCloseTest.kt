@@ -15,6 +15,7 @@ import com.nodelike.sikemux.core.Inbox
 import com.nodelike.sikemux.core.Layout
 import com.nodelike.sikemux.core.PairedDevice
 import com.nodelike.sikemux.core.PermissionMode
+import com.nodelike.sikemux.core.ProjectPlace
 import com.nodelike.sikemux.core.RemoteAgent
 import com.nodelike.sikemux.core.Workspace
 import com.nodelike.sikemux.core.summarizeHostStatus
@@ -33,7 +34,7 @@ class AgentSwipeCloseTest {
                 host = host,
                 lead = null,
                 project = "p-1",
-                projectName = "sikemux",
+                place = ProjectPlace("sikemux"),
                 snoozed = false,
                 away = false,
                 chiefLed = false,
@@ -277,7 +278,7 @@ class AgentSwipeCloseTest {
             host = host,
             lead = null,
             project = "p-1",
-            projectName = "sikemux",
+            place = ProjectPlace("sikemux"),
             snoozed = false,
             away = false,
             chiefLed = false,
@@ -293,7 +294,7 @@ class AgentSwipeCloseTest {
             host = host,
             lead = null,
             project = "p-1",
-            projectName = "sikemux",
+            place = ProjectPlace("sikemux"),
             snoozed = false,
             away = false,
             chiefLed = false,

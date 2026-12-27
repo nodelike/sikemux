@@ -5,8 +5,8 @@ use gpui_kit::base::{Button as BaseButton, Selectable};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, ClickEvent, ElementId, Entity, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Radians, RenderOnce, SharedString,
+    div, px, relative, AnyElement, App, ClickEvent, ElementId, Entity, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Radians, RenderOnce, SharedString,
     StatefulInteractiveElement, Styled, Transformation, Window,
 };
 
@@ -23,6 +23,10 @@ type OnSelect = Rc<dyn Fn(&usize, &mut Window, &mut App)>;
 
 /// The height of a header's controls: buttons, a small field and a row of choices.
 pub const TOOLBAR_HEIGHT: f32 = 28.;
+
+/// The line of a control's words that are cut with an ellipsis, tall enough to keep the tails
+/// of letters such as g and y.
+pub const LABEL_LINE: f32 = 1.4;
 
 /// How much of its colour an icon button keeps while it can't be pressed, low enough to tell
 /// at a glyph's size from one that can.
@@ -47,6 +51,7 @@ pub struct IconButton {
     radius: Option<Pixels>,
     label: SharedString,
     tip_beside: bool,
+    tipped: bool,
     focusable: bool,
     on_click: Option<OnClick>,
 }
@@ -71,6 +76,7 @@ impl IconButton {
             radius: None,
             label: label.into(),
             tip_beside: false,
+            tipped: true,
             focusable: true,
             on_click: None,
         }
@@ -85,6 +91,12 @@ impl IconButton {
     /// buttons at a pane's right edge.
     pub fn tip_beside(mut self) -> Self {
         self.tip_beside = true;
+        self
+    }
+
+    /// Whether it shows its tooltip, which it needs none of while the card it opens is up.
+    pub fn tipped(mut self, tipped: bool) -> Self {
+        self.tipped = tipped;
         self
     }
 
@@ -224,7 +236,9 @@ impl RenderOnce for IconButton {
         BaseButton::new(self.id.clone())
             .focusable(self.focusable)
             .group(GROUP)
-            .tooltip(super::tooltip_placed(self.label.clone(), self.tip_beside))
+            .when(self.tipped, |button| {
+                button.tooltip(super::tooltip_placed(self.label.clone(), self.tip_beside))
+            })
             .accessibility_label(self.label)
             .size(px(self.size))
             .when_some(self.width, |button, width| button.w(px(width)))
@@ -256,6 +270,8 @@ impl RenderOnce for IconButton {
 impl Selectable for IconButton {
     fn selected(mut self, selected: bool) -> Self {
         self.pressed = selected;
+        // The menu it opens would sit under its tooltip.
+        self.tipped &= !selected;
         self
     }
 
@@ -604,6 +620,8 @@ pub struct Segmented {
     /// What each choice does, in a line, shown over it.
     tooltips: Vec<SharedString>,
     icons_only: bool,
+    /// Drawn in place of the icon of the choice at an index.
+    mark: Option<(usize, AnyElement)>,
 }
 
 impl Segmented {
@@ -628,6 +646,7 @@ impl Segmented {
             slot: 50.,
             tooltips: Vec::new(),
             icons_only: false,
+            mark: None,
         }
     }
 
@@ -653,6 +672,7 @@ impl Segmented {
             slot: 50.,
             tooltips: Vec::new(),
             icons_only: false,
+            mark: None,
         }
     }
 
@@ -671,6 +691,12 @@ impl Segmented {
     /// Marks the choice at `index` with a dot, saying `why` over it.
     pub fn marked(mut self, index: usize, why: Option<impl Into<SharedString>>) -> Self {
         self.marked = why.map(|why| (index, why.into()));
+        self
+    }
+
+    /// Draws `mark` in place of the icon of the choice at `index`.
+    pub fn mark(mut self, index: usize, mark: Option<AnyElement>) -> Self {
+        self.mark = mark.map(|mark| (index, mark));
         self
     }
 
@@ -811,6 +837,7 @@ impl RenderOnce for Segmented {
         let waiting = self.waiting;
         let (marked, tooltips) = (self.marked, self.tooltips);
         let icons_only = self.icons_only;
+        let mut mark = self.mark;
         div()
             .id(self.id)
             .flex()
@@ -829,6 +856,8 @@ impl RenderOnce for Segmented {
                     .enumerate()
                     .map(|(index, (glyph, label, count))| {
                         let chosen = index == self.selected;
+                        let mark = mark.take_if(|(at, _)| *at == index).map(|(_, mark)| mark);
+                        let glyph = glyph.filter(|_| mark.is_none());
                         let on_select = on_select.clone();
                         let why = (marked.as_ref())
                             .filter(|(at, _)| *at == index)
@@ -846,7 +875,9 @@ impl RenderOnce for Segmented {
                             .group(GROUP)
                             .selected(chosen)
                             .accessibility_label(label.clone())
-                            .when(glyph.is_some(), |segment| segment.flex_1())
+                            .when(glyph.is_some() || mark.is_some(), |segment| {
+                                segment.flex_1()
+                            })
                             .h_full()
                             .px(SPACE_2)
                             .flex()
@@ -865,6 +896,7 @@ impl RenderOnce for Segmented {
                             .when_some(tip, |segment, tip: SharedString| {
                                 segment.tooltip(super::tooltip(tip))
                             })
+                            .children(mark)
                             .children(glyph.map(|glyph| {
                                 if glyph.is_picture() {
                                     super::picture(glyph, 13., ink(chosen))
@@ -882,6 +914,7 @@ impl RenderOnce for Segmented {
                             .when(!icons_only, |segment| {
                                 segment.child(
                                     text(label, TEXT_2XS, FontWeight::NORMAL)
+                                        .line_height(relative(LABEL_LINE))
                                         .overflow_hidden()
                                         .text_ellipsis(),
                                 )

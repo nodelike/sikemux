@@ -1,28 +1,46 @@
 //! What a core sent: one path per update, whichever core it came from, and what follows it.
 
 use sikemux_calls::account::OrgLogoParams;
-use sikemux_calls::activity_log::ActivitySummaryParams;
 use sikemux_calls::call;
 use sikemux_calls::drafts::DraftsParams;
 use sikemux_calls::git::call as git_call;
 use sikemux_calls::ports::PortsParams;
 use sikemux_calls::tasks::ProjectParams;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
 use gpui_kit::Context;
 use sikemux_view::changed::Topic;
 use sikemux_view::device::DeviceView;
 use sikemux_view::inbox::Celebration;
 use sikemux_view::layout::PaneKind;
+use sikemux_view::org_catalog::OrgProjectLink;
 
 use crate::chat::Chat;
-use crate::core::{utc_offset_minutes, ChatAsk, ChatNews, Target, Update};
+use crate::core::{ChatAsk, ChatNews, Target, Update};
 use crate::hosts::Place;
+use crate::notifications::Opens;
 use crate::reads::Read;
 use crate::toast;
 use crate::workbench::PartSet;
 use crate::workbench::{Strip, Workbench};
 use sikemux_calls::layout::HostParams;
+
+fn layout_only_front_changed(
+    prev: &sikemux_view::layout::Layout,
+    next: &sikemux_view::layout::Layout,
+) -> bool {
+    prev.projects == next.projects
+        && prev.terminals == next.terminals
+        && prev.chosen_host == next.chosen_host
+        && prev.mods == next.mods
+        && prev.desk_terminals == next.desk_terminals
+}
+
+/// Which projects are in which organization's catalog, and how the person stands in each.
+fn org_links(view: &DeviceView) -> impl Iterator<Item = (&str, &Option<OrgProjectLink>)> {
+    (view.workspace.projects.iter()).map(|project| (project.id.as_str(), &project.org_project))
+}
 
 fn shown_agent<'a>(view: &'a DeviceView, id: &str) -> Option<&'a sikemux_view::inbox::AgentShown> {
     crate::agents::rows::rows_of(view)
@@ -48,6 +66,8 @@ pub(crate) struct Watched {
     /// The strip in front when a view last arrived, and where, so a newly shown empty project
     /// opens on a new chat once.
     pub strip: Option<(Place, Strip)>,
+    /// The hosts whose terminals' listening ports the window reads.
+    pub ports: Vec<Place>,
 }
 
 impl Workbench {
@@ -69,6 +89,38 @@ impl Workbench {
         front.or(agents.first().copied()).cloned()
     }
 
+    pub(crate) fn apply_connected(&mut self, version: String, first: bool, cx: &mut Context<Self>) {
+        self.connection.connected(version);
+        if first && self.scope == crate::store::WindowScope::All {
+            self.local_front.chosen_host = None;
+        }
+        if first || self.reads.usage.is_empty() {
+            self.store.update(cx, |store, _| store.mark_usage_wanted());
+        }
+        crate::updates::check_stale_window(self, cx);
+        self.desk_news.sent = None;
+        self.desks_moved(cx);
+        for (agent, chat) in self.chats.open.iter().filter(|(_, chat)| !chat.resting) {
+            self.ask_chat(ChatAsk::Attach {
+                agent: agent.clone(),
+                since: chat.resume_mark(),
+            });
+        }
+        self.terminals.reattach(&self.asks);
+        self.files.relist_shown(&self.target());
+        self.pages_moved(&Place::This, None, cx);
+        crate::editor::reconnected(self, cx);
+        crate::accounts::reconnected(self, cx);
+        self.read_usage_at_start(cx);
+        if self.agent_setup.found.is_none()
+            && (self.agent_setup.load_error.is_some() || self.agent_setup.checking)
+        {
+            crate::agents::setup::read(self, cx);
+        }
+        self.read_voice_config(cx);
+        self.redraw_all(cx);
+    }
+
     pub(crate) fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
         #[cfg(feature = "drive")]
         if let Update::Read(_, key, _) = &update {
@@ -76,41 +128,16 @@ impl Workbench {
         }
         match update {
             Update::Connected(version) => {
-                // The app opens on this host, as the Mac's does, whichever host was last in front.
-                let first = self.connection.connected(version);
+                // Direct path (tests/single-window callers that bypass AppStore dispatch).
+                let first = self.connection.connected(version.clone());
                 if first {
                     Target::here(&self.asks).call_quietly::<call::ChooseHost>(HostParams {
                         host: "this".to_owned(),
                     });
                 }
-                if first || self.reads.usage.is_empty() {
-                    self.usage_wanted = true;
-                }
-                crate::updates::check_stale_window(self, cx);
-                self.on_screen = None;
-                self.desk_news.sent = None;
-                self.desks_moved(cx);
-                for (agent, chat) in self.chats.open.iter().filter(|(_, chat)| !chat.resting) {
-                    self.ask_chat(ChatAsk::Attach {
-                        agent: agent.clone(),
-                        since: chat.resume_mark(),
-                    });
-                }
-                self.terminals.reattach(&self.asks);
-                self.files.relist_shown(&self.target());
-                self.pages_moved(&Place::This, None, cx);
-                crate::editor::reconnected(self, cx);
-                crate::accounts::reconnected(self, cx);
-                self.read_usage_at_start();
-                if self.agent_setup.found.is_none()
-                    && (self.agent_setup.load_error.is_some() || self.agent_setup.checking)
-                {
-                    crate::agents::setup::read(self, cx);
-                }
-                self.read_voice_config(cx);
-                self.redraw_all(cx);
+                self.apply_connected(version, first, cx);
             }
-            Update::View(place, view) => self.view_arrived(place, *view, cx),
+            Update::View(place, view) => self.view_arrived(place, Arc::new(*view), cx),
             Update::HostReach(host, reached) => {
                 if reached {
                     let feed = self.feeds.host_mut(&host);
@@ -180,6 +207,7 @@ impl Workbench {
                     self.find_once_attached(agent.clone(), None, cx);
                 }
                 self.sync_chat_view(&agent, cx);
+                self.sync_live_call_with_chat(&agent, cx);
                 let head_moved = self
                     .chats
                     .open
@@ -187,7 +215,9 @@ impl Workbench {
                     .is_some_and(Chat::take_head_moved);
                 if head_moved {
                     self.redraw_composer(&agent, cx);
-                    if self.agent().is_some_and(|front| front.id == agent) {
+                    if (self.tab())
+                        .is_some_and(|tab| crate::tabs::chats(tab).any(|shown| *shown == agent))
+                    {
                         self.parts.redraw_stage(cx);
                     }
                 }
@@ -231,8 +261,9 @@ impl Workbench {
                 body,
                 agent,
                 goal,
+                ask,
             } => {
-                crate::notifications::notice(self, title, body, agent, goal, cx);
+                crate::notifications::notice(self, title, body, Opens::of(agent, ask), goal, cx);
             }
             Update::FocusAgent(agent) => {
                 cx.activate(true);
@@ -254,12 +285,20 @@ impl Workbench {
                 let was_required = self.remote.as_ref().map(|remote| &remote.update_required);
                 if was_required != Some(&status.update_required) {
                     cx.notify();
+                    self.parts.redraw_set(PartSet::SIDE, cx);
                 }
                 self.remote = Some(*status);
                 crate::pairing::remote_moved(self, cx);
                 self.parts.redraw_stage(cx);
             }
+            Update::RemoteError(error) => {
+                self.notify(
+                    toast::error(t!("Could not update remote access: {error}", error = error)),
+                    cx,
+                );
+            }
             Update::WindowCall(call_id, call) => self.answer_window_call(call_id, call, cx),
+            Update::ForWindow(_, inner) => self.apply(*inner, cx),
             Update::Changed {
                 place,
                 topic,
@@ -319,18 +358,22 @@ impl Workbench {
             agents_dirty = true;
         }
         if prev.layout != next.layout {
+            let optimistic_confirmed = in_front
+                && self.optimistic_front.as_ref().is_some_and(|opt| {
+                    crate::fronts::front_of(place, next).as_ref() == Some(opt)
+                        && layout_only_front_changed(&prev.layout, &next.layout)
+                });
             if in_front {
-                dirty |= PartSet::BAR | PartSet::SIDE | PartSet::AGENTS | PartSet::STAGE;
+                if !optimistic_confirmed {
+                    dirty |= PartSet::BAR | PartSet::SIDE | PartSet::AGENTS | PartSet::STAGE;
+                }
                 if finder_open {
                     dirty |= PartSet::FINDER;
                 }
-                if !self.feeds.this.questions.is_empty()
-                    || !self.feeds.in_front().questions.is_empty()
-                {
-                    dirty |= PartSet::SHELL;
-                }
             }
-            agents_dirty = true;
+            if !optimistic_confirmed {
+                agents_dirty = true;
+            }
         }
         if prev.sessions != next.sessions && in_front {
             dirty |= PartSet::BAR | PartSet::AGENTS | PartSet::STAGE;
@@ -338,11 +381,22 @@ impl Workbench {
                 dirty |= PartSet::OVER;
             }
         }
+        // The rail lists the terminals on the desks of chats on other hosts too.
+        let desk_terminals = &next.layout.desk_terminals;
+        if !in_front
+            && (prev.layout.desk_terminals != *desk_terminals
+                || !desk_terminals.is_empty() && prev.sessions != next.sessions)
+        {
+            dirty |= PartSet::AGENTS;
+        }
         if prev.chats != next.chats && in_front {
             dirty |= PartSet::BAR | PartSet::AGENTS | PartSet::STAGE;
         }
         if prev.attentions != next.attentions {
             dirty |= PartSet::BAR | PartSet::SIDE | PartSet::AGENTS;
+        }
+        if prev.attention != next.attention && here {
+            dirty |= PartSet::STAGE;
         }
         if prev.recent != next.recent && in_front {
             dirty |= PartSet::AGENTS;
@@ -411,11 +465,17 @@ impl Workbench {
     }
 
     /// Takes in the view of the core at `place`.
-    pub(crate) fn view_arrived(&mut self, place: Place, view: DeviceView, cx: &mut Context<Self>) {
+    pub(crate) fn view_arrived(
+        &mut self,
+        place: Place,
+        view: Arc<DeviceView>,
+        cx: &mut Context<Self>,
+    ) {
         let here = place == Place::This;
-        if self.view_at(&place) == Some(&view) {
+        if self.view_at(&place) == Some(view.as_ref()) {
             return;
         }
+        let front_asks_before = self.front_asks();
         self.mods_follow(&place, crate::mod_pane::Moved::View, cx);
         let calls_moved = self
             .view_at(&place)
@@ -427,8 +487,12 @@ impl Workbench {
                     || shown.inbox.projects != view.inbox.projects
                     || shown.layout.active_project != view.layout.active_project
                     || shown.workspace.spaces != view.workspace.spaces
+                    || org_links(shown).ne(org_links(&view))
             });
-        let (dirty, agents_dirty) = self.diff_view(&place, &view, cx);
+        let orgs_moved = self
+            .view_at(&place)
+            .is_none_or(|shown| org_links(shown).ne(org_links(&view)));
+        let (mut dirty, agents_dirty) = self.diff_view(&place, &view, cx);
         if agents_dirty {
             self.view_rev = self.view_rev.wrapping_add(1);
         }
@@ -436,11 +500,17 @@ impl Workbench {
         let moved = self.view_at(&place).map_or_else(Vec::new, |shown| {
             crate::rename_folder::moved_folders(&shown.workspace, &view.workspace)
         });
+        let repos_moved = self.place() == place
+            && (self.view_at(&place).zip(self.watched.project.as_deref())).is_some_and(
+                |(shown, folder)| {
+                    crate::project_repos::attached_moved(&shown.workspace, &view.workspace, folder)
+                },
+            );
         match &place {
             Place::This => {
                 let voice_call = view.voice_call.clone();
                 crate::ui::moving_face::set_on(view.face_style.motion, cx);
-                self.feeds.this.view = Some(view);
+                self.feeds.this.view = Some(Arc::clone(&view));
                 self.sync_voice_call_from_view(voice_call.as_ref(), cx);
                 if team_moved {
                     crate::settings::team_changed(self, cx);
@@ -452,9 +522,21 @@ impl Workbench {
                 self.show_pins(cx);
             }
             Place::Account(host) => {
-                self.feeds.host_mut(host).view = Some(view);
+                self.feeds.host_mut(host).view = Some(Arc::clone(&view));
             }
         }
+        if self.place() == place
+            && self.optimistic_front.as_ref().is_some_and(|opt| {
+                crate::fronts::front_of(&place, &view).as_ref() == Some(opt)
+                    || !self.is_front_pinned()
+            })
+        {
+            self.optimistic_front = None;
+        }
+        if repos_moved {
+            self.follow_attached(cx);
+        }
+        self.follow_merge(cx);
         if !moved.is_empty() {
             self.follow_folders(&place, &moved, cx);
         }
@@ -473,7 +555,13 @@ impl Workbench {
             .and_then(|moment| self.celebrated_in(moment));
         crate::ui::grain::celebrate(moment.as_ref(), in_pane.as_deref(), cx);
         self.keep_desk_mods(&place, cx);
+        self.keep_desk_terminals(&place, cx);
         self.fulfill_new_page(cx);
+        self.fulfill_ask(cx);
+        if orgs_moved {
+            self.open_arrived_project(cx);
+        }
+        self.bring_out_wanted_desk(cx);
         self.keep_cards(cx);
         self.settle_closing();
         self.keep_terminals();
@@ -481,39 +569,20 @@ impl Workbench {
         self.close_chats(cx);
         crate::editor::keep(self, cx);
         if here {
-            self.read_usage_at_start();
+            self.read_usage_at_start(cx);
             crate::agents::setup::settle(self, cx);
-            self.settle_open_waits();
-            crate::notifications::badge(self);
-            crate::notifications::kept_running(self, cx);
             self.note_place();
             self.watch_picture(cx);
             self.settle_add_account(cx);
         }
         // This host's view says which host is in front, so it can move what the front shows.
         if here || self.place() == place {
-            self.watch_project();
-            self.chat_in_empty_project();
-            self.watch_worktree();
-            self.open_chat(cx);
-            self.rest_chats_later(cx);
-            self.look_for_older(false, crate::pickers::recent::PAGE, cx);
-            self.front_moved(cx);
-            self.keep_opened_task(cx);
-            self.keep_task_sheet(cx);
-            if calls_moved {
-                crate::task_list::reread(self);
-            }
-            self.files.reveal(self.front_file(), &self.target());
-            crate::settings::front_moved(self, cx);
-            self.screen_front_moved(cx);
+            self.front_shown(calls_moved, cx);
         }
-        self.sync_chat_views(cx);
-        self.note_visit();
-        self.note_front_copy();
-        self.watch_hosts_page();
-        self.watch_swarm();
-        self.publish_on_screen();
+        if self.front_asks() != front_asks_before {
+            dirty |= PartSet::SHELL;
+        }
+        self.settle_view(cx);
         if !dirty.is_empty() {
             self.redraw(dirty, cx);
         }
@@ -522,14 +591,15 @@ impl Workbench {
     /// Ends the terminals their core no longer lists.
     pub(crate) fn keep_terminals(&mut self) {
         let feeds = &self.feeds;
-        let sessions = (feeds.this.view.as_ref()).map_or(&[][..], |view| view.sessions.as_slice());
+        let sessions =
+            (feeds.this.view.as_deref()).map_or(&[][..], |view| view.sessions.as_slice());
         let setup = &self.agent_setup;
         self.terminals.keep(
             |place, id| match place {
                 Place::This => sessions.iter().any(|session| session.id == id) || setup.shows(id),
                 Place::Account(host) => feeds
                     .host(host)
-                    .and_then(|feed| feed.view.as_ref())
+                    .and_then(|feed| feed.view.as_deref())
                     .is_none_or(|view| view.sessions.iter().any(|session| session.id == id)),
             },
             &self.asks,
@@ -618,14 +688,18 @@ impl Workbench {
             return;
         }
         if topic == Topic::Git {
-            match (&self.git.pane, self.git_in_front()) {
-                (Some(pane), true) => {
-                    pane.update(cx, |pane, cx| pane.git_moved(project, paths, cx))
+            let in_front = self.git_in_front();
+            match (&self.git.stream, &self.git.pane) {
+                (None, None) => {}
+                _ if !in_front => self.git.behind = true,
+                (Some(stream), _) => {
+                    stream.update(cx, |stream, cx| stream.git_moved(project, paths, cx));
                 }
-                (Some(_), false) => self.git.behind = true,
-                (None, _) => {}
+                (None, Some(pane)) => {
+                    pane.update(cx, |pane, cx| pane.git_moved(project, paths, cx));
+                }
             }
-            if self.git_repo().is_none() && self.git_repos().is_some() {
+            if self.git_repos().is_some_and(Vec::is_empty) {
                 let affects = match (self.watched.project.as_deref(), project, paths) {
                     (Some(folder), Some(changed), Some(paths)) => {
                         crate::core::paths_affect_folder(folder, changed, paths, false)
@@ -636,23 +710,35 @@ impl Workbench {
                     }
                     _ => true,
                 };
-                if affects {
-                    if self.git_in_front() {
-                        self.refresh_git_repos(cx);
-                    } else {
-                        self.git.repos_behind = true;
-                    }
+                if affects && in_front {
+                    self.refresh_git_repos(cx);
+                } else if affects {
+                    self.git.repos_behind = true;
                 }
             }
         }
         if topic == Topic::Git {
-            let root = (self.files.root.as_ref()).map(|root| root.to_string_lossy().into_owned());
-            if project.is_none() || project == root.as_deref() {
-                if self.files.changed(paths) {
+            let matches_project_root = project.is_none()
+                || project.is_some_and(|changed| {
+                    let changed_path = Path::new(changed);
+                    self.project().is_some_and(|active| {
+                        active.path == changed_path
+                            || active
+                                .local_roots()
+                                .iter()
+                                .any(|local| local.path == changed_path)
+                    })
+                });
+            if matches_project_root {
+                if self.files.changed(project.map(Path::new), paths) {
                     self.parts.redraw(&self.parts.agents, cx);
                 }
                 if self.overlays.finder.is_some() {
-                    self.project_files.read(root.as_deref(), &self.target());
+                    let target_project = self
+                        .project()
+                        .map(|p| p.path.to_string_lossy().into_owned());
+                    self.project_files
+                        .read(target_project.as_deref(), &self.target());
                 }
             }
         }
@@ -661,7 +747,7 @@ impl Workbench {
     /// Points the watches that follow the project in front at it.
     /// Opens a new chat in a project that comes to the front with nothing open, so it never
     /// lands on an empty stage. The chat's agent starts only once the person writes in it.
-    fn chat_in_empty_project(&mut self) {
+    pub(crate) fn chat_in_empty_project(&mut self) {
         let front = self.strip().map(|strip| (self.place(), strip));
         if front == self.watched.strip {
             return;
@@ -675,10 +761,19 @@ impl Workbench {
             let has_elsewhere = self
                 .folded_of(&place, &project)
                 .is_some_and(|folded| !self.agents_of_folded(&folded).is_empty());
-            if !has_elsewhere && self.tabs(&Strip::Project(project.clone())).is_empty() {
+            if !has_elsewhere
+                && self.runs_there(&place, &project)
+                && self.tabs(&Strip::Project(project.clone())).is_empty()
+            {
                 self.target().start_chat(launcher, project, None, None);
             }
         }
+    }
+
+    /// Brings `project` to the front without the chat an empty project opens on.
+    pub(crate) fn activate_without_chat(&mut self, project: &str, cx: &mut Context<Self>) {
+        self.watched.strip = Some((self.place(), Strip::Project(project.to_owned())));
+        self.activate_project(project, cx);
     }
 
     /// Whether bringing `project` to the front opens a new chat in it by itself.
@@ -687,7 +782,7 @@ impl Workbench {
         self.strip().as_ref() != Some(&strip) && self.tabs(&strip).is_empty()
     }
 
-    pub(crate) fn watch_project(&mut self) {
+    pub(crate) fn watch_project(&mut self, cx: &mut Context<Self>) {
         let path = self
             .project()
             .map(|project| project.path.to_string_lossy().into_owned());
@@ -695,42 +790,36 @@ impl Workbench {
         if path == self.watched.project && place == self.watched.place {
             return;
         }
-        if place != self.watched.place {
+        if let Some(prev_project) = self.watched.project.as_deref() {
+            self.feeds.save_project(&self.watched.place, prev_project);
+        }
+        let place_changed = place != self.watched.place;
+        if place_changed {
             self.leave_place(&place);
         }
         let target = Target::new(&self.asks, place.clone());
-        target.watch::<call::ActivitySummary>(
-            Read::Activity,
-            ActivitySummaryParams {
-                utc_offset_minutes: i64::from(utc_offset_minutes()),
-                project: path.clone(),
-                since_ms: None,
-            },
-        );
-        target.watch_plain(Read::Mods);
+        if place_changed || self.feeds.at(&place).is_none_or(|feed| feed.mods.is_none()) {
+            target.watch_plain(Read::Mods);
+        }
         if self.rails.page == sikemux_view::prefs::TabRailPage::Terminals {
             self.read_ssh_hosts();
         }
-        let feed = self.feeds.at_mut(&place);
-        feed.git_project_repo = None;
-        self.git.listing = false;
         self.git.repos_behind = false;
         match &path {
             Some(path) => {
+                let restored = self.feeds.restore_project(&place, path);
+                if !restored {
+                    self.feeds.at_mut(&place).clear_project();
+                }
                 let of_project = || ProjectParams {
                     project: path.clone(),
                 };
                 target.watch::<call::Tasks>(Read::Tasks, of_project());
                 crate::task_list::watch(&target, path);
                 crate::batons::watch(&target, path);
+                self.read_org_asks(cx);
                 target.watch_plain(Read::Runs);
                 target.watch::<call::ProjectConfig>(Read::ProjectConfig, of_project());
-                target.watch::<call::Ports>(
-                    Read::Ports,
-                    PortsParams {
-                        project: Some(path.clone()),
-                    },
-                );
                 target.watch_folder::<git_call::ProjectRepo>(
                     Read::GitProjectRepo,
                     git_call::ProjectRepo {
@@ -738,33 +827,68 @@ impl Workbench {
                     },
                     path.clone(),
                 );
+                if restored {
+                    if let Some(repo) = self.git_repo() {
+                        target.watch_folder::<git_call::Status>(
+                            Read::GitStatus,
+                            git_call::Status { repo: repo.clone() },
+                            repo,
+                        );
+                    }
+                }
             }
             None => {
                 for read in [
                     Read::Tasks,
                     Read::TaskList,
-                    Read::Sharing,
                     Read::Batons,
                     Read::Runs,
                     Read::ProjectConfig,
-                    Read::Ports,
                     Read::GitProjectRepo,
+                    Read::GitStatus,
                 ] {
                     target.unwatch(read);
                 }
-                let feed = self.feeds.at_mut(&place);
-                feed.tasks = None;
-                feed.task_list = None;
-                feed.sharing = None;
-                feed.batons.clear();
-                feed.runs.clear();
-                feed.ports.clear();
+                self.feeds.at_mut(&place).clear_project();
             }
         }
-        self.files.show(path.clone().map(PathBuf::from), &target);
         self.watched.project = path;
         self.watched.place = place;
+        self.show_files();
         self.watch_drafts();
+    }
+
+    /// Reads the listening ports of the host in front, and of every host with a terminal on a
+    /// chat's Desk, which the Terminals page lists wherever the chat is.
+    pub(crate) fn watch_ports(&mut self) {
+        let front = (self.project().is_some()).then(|| self.place());
+        let with_desk_terminals = std::iter::once((Place::This, &self.feeds.this))
+            .chain((self.feeds.hosts()).map(|(key, feed)| (Place::Account(key.clone()), feed)))
+            .filter(|(place, feed)| {
+                self.feeds.reaches(place)
+                    && (feed.view.as_deref())
+                        .is_some_and(|view| !view.layout.desk_terminals.is_empty())
+            })
+            .map(|(place, _)| place);
+        let mut wanted: Vec<Place> = front.into_iter().collect();
+        for place in with_desk_terminals {
+            if !wanted.contains(&place) {
+                wanted.push(place);
+            }
+        }
+        for place in &wanted {
+            if !self.watched.ports.contains(place) {
+                Target::new(&self.asks, place.clone())
+                    .watch::<call::Ports>(Read::Ports, PortsParams { project: None });
+            }
+        }
+        for place in std::mem::take(&mut self.watched.ports) {
+            if !wanted.contains(&place) {
+                Target::new(&self.asks, place.clone()).unwatch(Read::Ports);
+                self.feeds.at_mut(&place).ports.clear();
+            }
+        }
+        self.watched.ports = wanted;
     }
 
     /// Stops the core the window watched for the project in front, as `place` takes over, and
@@ -847,12 +971,13 @@ impl Workbench {
                 .request_typed::<call::OrgLogo>(OrgLogoParams { logo: logo.clone() });
             cx.spawn(async move |this, cx| {
                 let fetched = asked.await.ok().flatten();
-                let image = match fetched {
+                let read = match fetched {
                     Some(picture) => {
                         cx.background_executor()
-                            .spawn(
-                                async move { crate::picture::decode(&picture.mime, &picture.data) },
-                            )
+                            .spawn(async move {
+                                crate::picture::decode(&picture.mime, &picture.data)
+                                    .map(crate::picture::OrgLogo::new)
+                            })
                             .await
                     }
                     None => None,
@@ -860,7 +985,7 @@ impl Workbench {
                 let _ = this.update(cx, |bench, cx| {
                     if cx
                         .default_global::<crate::picture::OrgLogos>()
-                        .finish(&logo, image)
+                        .finish(&logo, read)
                     {
                         bench
                             .parts

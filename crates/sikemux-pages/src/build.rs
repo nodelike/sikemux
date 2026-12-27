@@ -443,7 +443,7 @@ pub(crate) fn content_type(path: &Path) -> &'static str {
     }
 }
 
-fn is_markdown_source(path: &Path) -> bool {
+pub fn is_markdown_source(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))

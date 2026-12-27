@@ -775,10 +775,7 @@ impl RoutingDirectoryCache {
             let card = project_cards::card_for(core, project);
             let space = core.workspaces().space_of_path(Path::new(&path_str));
             let space_id = space.as_ref().map(|s| s.id.clone());
-            let org_id = space
-                .as_ref()
-                .and_then(|s| s.org_id.clone())
-                .or_else(|| shares::effective_shared_org(core, &path_str).map(|s| s.org));
+            let org_id = shares::boundary_org_id(core, &path_str);
             let org_label = org_id.as_deref().map(|oid| {
                 org_names
                     .get(oid)

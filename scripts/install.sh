@@ -4,7 +4,10 @@
 # the latest stable one; a nightly install hands over to that nightly's own.
 # On Linux it asks whether to install the desktop app or just the core, which
 # runs agents on a server; `| sh -s -- --host` or `--app` picks without asking,
-# and `--yes` takes every default. Set SIKEMUX_CHANNEL=nightly for the nightly build, and
+# `--browser` adds the optional standalone headless Linux browser (`sikemux-browserd`
+# plus Xvfb + WebKitGTK 4.1) for unattended hosts, `--tune` opts in to benign
+# always-on Linux tuning (sysctl + sleep targets) after `--host` installs, and
+# `--yes` takes every default. Set SIKEMUX_CHANNEL=nightly for the nightly build, and
 # SIKEMUX_SIGN_IN=later to leave signing in to whoever runs it, as Sikemux does over SSH.
 set -eu
 
@@ -16,10 +19,14 @@ CHANNEL="${SIKEMUX_CHANNEL:-stable}"
 SIGN_IN="${SIKEMUX_SIGN_IN:-now}"
 MODE=ask
 YES=false
+TUNE=false
+BROWSER=false
 for arg in "$@"; do
   case "$arg" in
     --host) MODE=host ;;
     --app) MODE=app ;;
+    --browser) BROWSER=true ;;
+    --tune) TUNE=true ;;
     -y | --yes) YES=true ;;
     *) printf 'sikemux install: unknown option %s\n' "$arg" >&2; exit 2 ;;
   esac
@@ -107,6 +114,11 @@ looks_like_server() {
 }
 
 choose_linux_mode() {
+  if $BROWSER; then
+    [ "$MODE" != app ] || fail "--browser installs the headless Linux host browser; the desktop app already includes a built-in browser"
+    MODE=host
+    return 0
+  fi
   [ "$MODE" != host ] || return 0
   unavailable=$(app_unavailable)
   if [ -n "$unavailable" ]; then
@@ -467,6 +479,107 @@ app_unavailable() {
   esac
 }
 
+# Verifies a downloaded file against its sibling `.sha256` manifest.
+verify_sha256() {
+  dir=$1
+  manifest=$2
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$dir" && sha256sum -c "$manifest" >/dev/null)
+  elif command -v shasum >/dev/null 2>&1; then
+    (cd "$dir" && shasum -a 256 -c "$manifest" >/dev/null)
+  else
+    fail "sha256sum or shasum is required to verify $manifest"
+  fi
+}
+
+# Installs distro runtime packages for standalone headless browsing (`sikemux-browserd`).
+install_browser_packages() {
+  have=$(glibc_short_of "$OLDEST_APP_GLIBC")
+  case "$have" in
+    "") ;;
+    musl) fail "sikemux-browserd needs glibc $OLDEST_APP_GLIBC or later, and this system uses musl" ;;
+    *) fail "sikemux-browserd needs glibc $OLDEST_APP_GLIBC or later (Ubuntu 22.04, Debian 12 or newer), and this system has $have" ;;
+  esac
+  if command -v apt-get >/dev/null 2>&1; then
+    step "Installing browser runtime (apt)" as_root sh -c \
+      'export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y --no-install-recommends xvfb libwebkit2gtk-4.1-0 fonts-dejavu-core ca-certificates'
+    done_step "Installed browser runtime" "xvfb + libwebkit2gtk-4.1-0"
+  elif command -v pacman >/dev/null 2>&1; then
+    step "Installing browser runtime (pacman)" as_root pacman -Sy --needed --noconfirm \
+      xorg-server-xvfb webkit2gtk-4.1 ttf-dejavu ca-certificates
+    done_step "Installed browser runtime" "xorg-server-xvfb + webkit2gtk-4.1"
+  else
+    note "Unsupported package manager for --browser; install xvfb, libwebkit2gtk-4.1, fonts-dejavu-core and ca-certificates manually."
+  fi
+}
+
+# Downloads, verifies and installs `sikemux-browserd` beside `sikemux-host` (unprivileged 0755,
+# never setgid `sikemux`, so WebKit child processes cannot read `/var/lib/sikemux`).
+install_browserd() {
+  case "$1" in
+    x86_64) barch=x86_64 ;;
+    aarch64) barch=arm64 ;;
+    *) fail "sikemux-browserd needs an x86_64 or arm64 machine" ;;
+  esac
+  asset="sikemux-browserd-linux-${barch}.tar.gz"
+  download "$asset" "the headless browser"
+  download "${asset}.sha256" "the headless browser checksum"
+  verify_sha256 "$TMP" "${asset}.sha256" || fail "$asset failed SHA256 verification"
+  mkdir -p "$TMP/browserd"
+  tar -xzf "$TMP/$asset" -C "$TMP/browserd"
+  # shellcheck disable=SC2016
+  step "Installing sikemux-browserd" as_root sh -c '
+    set -e
+    ver_dir="/usr/local/lib/sikemux/versions/$2"
+    install -d -o root -g root -m 755 "$ver_dir"
+    install -o root -g root -m 755 "$1" "$ver_dir/.sikemux-browserd.new"
+    mv -f "$ver_dir/.sikemux-browserd.new" "$ver_dir/sikemux-browserd"
+    ln -sfn current/sikemux-browserd /usr/local/lib/sikemux/.sikemux-browserd.link
+    mv -Tf /usr/local/lib/sikemux/.sikemux-browserd.link /usr/local/lib/sikemux/sikemux-browserd
+  ' sh "$TMP/browserd/sikemux-browserd" "$VERSION"
+  done_step "Installed sikemux-browserd" "/usr/local/lib/sikemux/sikemux-browserd"
+}
+
+# Runs the non-fatal live smoke verification table after host installation so any
+# missing CLI, sandbox, Tailscale, or Browser Mesh follow-up shows up right away
+# without breaking unattended installs.
+run_host_smoke() {
+  if $BROWSER; then
+    "$1" host doctor --smoke --self-test || true
+  else
+    "$1" host doctor --smoke || true
+  fi
+}
+
+maybe_sign_in_host() {
+  if "$1" status --json 2>/dev/null | grep -q '"account": "'; then
+    say ""
+    say "  This host is signed in: your Mac and phone reach it from Sikemux now."
+    return 0
+  fi
+  if [ "$SIGN_IN" = later ]; then
+    return 0
+  fi
+  say ""
+  say "  Next, sign this host in to your Sikemux account. Your Mac and phone"
+  say "  reach it from Sikemux as soon as it is."
+  if ! (: </dev/tty) 2>/dev/null; then
+    say ""
+    note "Sign in with: sikemux login"
+    return 0
+  fi
+  if ! $YES; then
+    case "$(ask "Sign in now? [Y/n]" y)" in
+      [Nn]*)
+        say ""
+        note "Sign in later with: sikemux login"
+        return 0
+        ;;
+    esac
+  fi
+  "$1" login </dev/tty >/dev/tty 2>&1 || true
+}
+
 install_host() {
   [ -n "$ARCH" ] || fail "a Sikemux host needs an x86_64 or arm64 machine"
   need_glibc
@@ -474,6 +587,10 @@ install_host() {
   previous=""
   [ -x "$bin/sikemux" ] && previous=$("$bin/sikemux" --version 2>/dev/null | sed 's/^sikemux //')
   install_guarded_core "$ARCH"
+  if $BROWSER; then
+    install_browser_packages
+    install_browserd "$ARCH"
+  fi
   link_cli
   user=$(id -un)
   if [ "$(id -u)" -eq 0 ]; then
@@ -509,36 +626,19 @@ install_host() {
     *) note "Add $(home_path "$bin") to your PATH to run sikemux from any shell." ;;
   esac
 
-  if "$bin/sikemux" status --json 2>/dev/null | grep -q '"account": "'; then
+  if $TUNE; then
     say ""
-    say "  This host is signed in: your Mac and phone reach it from Sikemux now."
-    say ""
-    return 0
+    if $YES; then
+      "$bin/sikemux" host doctor --tune --yes || true
+    elif (: </dev/tty) 2>/dev/null; then
+      "$bin/sikemux" host doctor --tune </dev/tty >/dev/tty 2>&1 || true
+    else
+      "$bin/sikemux" host doctor --tune --dry-run || true
+    fi
   fi
-  if [ "$SIGN_IN" = later ]; then
-    say ""
-    return 0
-  fi
-  say ""
-  say "  Next, sign this host in to your Sikemux account. Your Mac and phone"
-  say "  reach it from Sikemux as soon as it is."
-  if ! (: </dev/tty) 2>/dev/null; then
-    say ""
-    note "Sign in with: sikemux login"
-    say ""
-    return 0
-  fi
-  if ! $YES; then
-    case "$(ask "Sign in now? [Y/n]" y)" in
-      [Nn]*)
-        say ""
-        note "Sign in later with: sikemux login"
-        say ""
-        return 0
-        ;;
-    esac
-  fi
-  "$bin/sikemux" login </dev/tty >/dev/tty 2>&1 || true
+
+  maybe_sign_in_host "$bin/sikemux"
+  run_host_smoke "$bin/sikemux"
 }
 
 TMP=$(mktemp -d)
@@ -577,6 +677,7 @@ fi
 case "$(uname -s)" in
   Darwin)
     [ "$MODE" != host ] || fail "--host installs the core on a Linux server; on a Mac, the app runs it"
+    ! $BROWSER || fail "--browser installs the standalone headless browser on Linux hosts; on a Mac, the app runs it"
     install_mac
     ;;
   Linux)

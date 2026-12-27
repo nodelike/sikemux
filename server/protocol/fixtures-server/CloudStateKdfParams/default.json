@@ -1,0 +1,5 @@
+{
+  "algorithm": "hkdf-sha256",
+  "salt": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+  "prfCredentialId": "cred_abc123"
+}

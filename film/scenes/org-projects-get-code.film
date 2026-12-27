@@ -1,0 +1,25 @@
+# Getting an org project's code: its main repository ticked, the rest offered, and the two ways to
+# use what this host already holds.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+org-catalog org-projects.json
+settle 6
+click "Mobile app"
+settle 2
+key cmd-alt-6
+settle 3
+click 789,68
+settle 3
+snap org-projects-code-elsewhere
+click "Get the code…"
+settle 3
+snap org-projects-get-code-wide
+prefer themeId aura-day
+settle 1
+snap org-projects-get-code-wide-light
+prefer themeId aura-noir
+settle 1

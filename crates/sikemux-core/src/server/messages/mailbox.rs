@@ -25,6 +25,8 @@ use crate::server::Core;
 #[serde(rename_all = "camelCase")]
 pub(super) struct MailboxRecord {
     waiting: HashMap<String, Vec<Queued>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    group_barriers: HashMap<String, super::group::GroupBarrier>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +55,13 @@ pub(super) struct Origin {
     /// When a calm report may start the agent's turn; until then it rides on the next one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) calm: Option<CalmWait>,
+    /// Optional completion-barrier group id this message belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) group: Option<String>,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 /// A message waiting for its agent, as the agent reads it.
@@ -68,6 +77,15 @@ pub(super) struct Queued {
     pub(super) mark: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) paths: Vec<String>,
+    /// Optional key for coalescing repeated waiting deliveries (e.g. recurring `Every` triggers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) coalesce: Option<String>,
+    /// Earliest firing timestamp when delivery was held because an asleep chat could not wake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) delayed_since: Option<u64>,
+    /// Number of earlier waiting deliveries replaced into this entry.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) coalesced: u32,
     /// Marked when the person writes so already-waiting background items run after their turn.
     #[serde(skip)]
     pub(super) after_turn: bool,
@@ -195,6 +213,7 @@ pub(super) struct WakeFailure {
     pub(super) at: u64,
     pub(super) attempts: u32,
     pub(super) fatal: bool,
+    pub(super) throttled: bool,
     pub(super) lead_notified: bool,
 }
 
@@ -233,6 +252,8 @@ pub(super) struct State {
     pub(super) remote_unread: HashMap<String, RemoteReport>,
     /// Active inbound cross-project consult hop depth per agent, cleared on person intervention.
     pub(super) consult_hops: HashMap<String, ConsultHop>,
+    /// Active completion barriers keyed by `lead_id::group_id`, persisted in `agent-mailbox.json`.
+    pub(super) group_barriers: HashMap<String, super::group::GroupBarrier>,
 }
 
 impl State {
@@ -284,7 +305,16 @@ impl State {
             texts.append(queued);
             *queued = texts;
         }
-        MailboxRecord { waiting }
+        let group_barriers = self
+            .group_barriers
+            .iter()
+            .filter(|(_, barrier)| !barrier.disarmed)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        MailboxRecord {
+            waiting,
+            group_barriers,
+        }
     }
 }
 
@@ -313,9 +343,22 @@ impl Mailbox {
         let kept = Kept::new(data_dir, FILE);
         let mut record: MailboxRecord = kept.load();
         record.waiting.retain(|agent_id, _| known(agent_id));
+        record
+            .group_barriers
+            .retain(|_, barrier| !barrier.disarmed && known(&barrier.lead_id));
+        for barrier in record.group_barriers.values_mut() {
+            for member in &mut barrier.members {
+                if matches!(member.status, super::group::GroupMemberStatus::Active)
+                    && !known(&member.agent_id)
+                {
+                    member.status = super::group::GroupMemberStatus::Closed;
+                }
+            }
+        }
         Self {
             state: Mutex::new(State {
                 waiting: record.waiting,
+                group_barriers: record.group_barriers,
                 ..State::default()
             }),
             kept,
@@ -375,13 +418,21 @@ impl Mailbox {
             return Ok(Admitted::Held);
         }
         let report = letter.kind == MessageKind::Report;
-        if pair.len() >= PAIR_LIMIT && !report {
+        let coalesces_waiting = letter.coalesce.as_deref().is_some_and(|key| {
+            state.waiting.get(to).is_some_and(|waiting| {
+                waiting
+                    .iter()
+                    .any(|queued| queued.coalesce.as_deref() == Some(key))
+            })
+        });
+        if pair.len() >= PAIR_LIMIT && !report && !coalesces_waiting {
             return Err(format!(
                 "You have sent {to_name} {PAIR_LIMIT} messages in the last {} minutes, so Sikemux holds the rest; two agents must not keep each other busy without end. Wait, or ask the person.",
                 PAIR_WINDOW_MS / 60_000
             ));
         }
-        if !report && state.waiting.get(to).map_or(0, Vec::len) >= MAX_WAITING {
+        if !report && !coalesces_waiting && state.waiting.get(to).map_or(0, Vec::len) >= MAX_WAITING
+        {
             return Err(format!(
                 "{to_name} already has {MAX_WAITING} messages waiting for its turn to end; send more once it has read them"
             ));
@@ -646,9 +697,13 @@ impl Mailbox {
                     kind: MessageKind::Report,
                     awaited: false,
                     calm: None,
+                    group: None,
                 }),
                 mark: None,
                 paths: Vec::new(),
+                coalesce: None,
+                delayed_since: None,
+                coalesced: 0,
                 after_turn: false,
             },
         );
@@ -684,6 +739,30 @@ impl Mailbox {
                 })
             })
         })
+    }
+
+    /// Whether a trigger delivery waits for the agent, which may wake an asleep chat even when
+    /// no desktop window is open.
+    pub(super) fn has_trigger(&self, agent_id: &str) -> bool {
+        let trigger = Sender::Trigger.id();
+        let state = self.state.locked();
+        (state.waiting.get(agent_id)).is_some_and(|waiting| {
+            waiting.iter().any(|queued| {
+                queued
+                    .origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.from == trigger)
+            })
+        })
+    }
+
+    /// Whether any asleep agent is waiting to retry a wake that failed due to spawn throttling.
+    pub(crate) fn has_throttled_wake_failed(&self) -> bool {
+        self.state
+            .locked()
+            .wake_failed
+            .values()
+            .any(|failure| !failure.fatal && failure.throttled)
     }
 
     /// When the calm reports that are all that waits for the agent may start a turn: the soonest
@@ -809,10 +888,25 @@ impl Mailbox {
     /// worker this one replaces, so a lead holds only each worker's newest calm line.
     /// A report of how a turn ended is never replaced: each is that turn's only word
     /// to the lead.
-    pub(super) fn wait(&self, agent_id: &str, queued: Queued) -> (usize, Vec<Queued>) {
+    pub(super) fn wait(&self, agent_id: &str, mut queued: Queued) -> (usize, Vec<Queued>) {
         self.change(|state| {
             let waiting = state.waiting.entry(agent_id.to_owned()).or_default();
             let mut superseded = Vec::new();
+            if let Some(existing) = queued.coalesce.as_deref().and_then(|key| {
+                waiting
+                    .iter_mut()
+                    .find(|existing| existing.coalesce.as_deref() == Some(key))
+            }) {
+                queued.coalesced = existing
+                    .coalesced
+                    .saturating_add(1)
+                    .saturating_add(queued.coalesced);
+                queued.delayed_since = existing.delayed_since.or(queued.delayed_since);
+                queued.after_turn |= existing.after_turn;
+                let replaced = std::mem::replace(existing, queued);
+                superseded.push(replaced);
+                return (waiting.len(), superseded);
+            }
             if let Some(Origin {
                 from,
                 kind: MessageKind::Report,
@@ -857,6 +951,9 @@ impl Mailbox {
                     origin: None,
                     mark: None,
                     paths: Vec::new(),
+                    coalesce: None,
+                    delayed_since: None,
+                    coalesced: 0,
                     after_turn: false,
                 }]
             });
@@ -873,6 +970,9 @@ impl Mailbox {
                 origin: None,
                 mark: Some(TASK.to_owned()),
                 paths: Vec::new(),
+                coalesce: None,
+                delayed_since: None,
+                coalesced: 0,
                 after_turn: false,
             }],
         );

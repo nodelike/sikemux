@@ -1,0 +1,16 @@
+{
+  "id": "11111111-2222-4333-8444-555555555555",
+  "slotType": "prf",
+  "slotRef": "cred_abc123",
+  "wrappedArk": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+  "kdfParams": {
+    "algorithm": "hkdf-sha256",
+    "salt": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+    "prfCredentialId": "cred_abc123"
+  },
+  "aadContext": "sikemux-cloud-state|keybag-slot|v1|user_1|11111111-2222-4333-8444-555555555555|prf",
+  "createdBy": "user:user_1",
+  "revokedAt": null,
+  "createdAt": "2026-12-26T12:00:00.000Z",
+  "updatedAt": "2026-12-26T12:00:00.000Z"
+}

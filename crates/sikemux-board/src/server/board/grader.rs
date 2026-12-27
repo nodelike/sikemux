@@ -26,7 +26,7 @@ use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 use crate::text::{clipped, one_line};
 
-use super::verifier::VerifierReceipt;
+use super::verifier::{self, NewReceipt, VerifierReceipt};
 use super::{Board, Card};
 
 pub const MAX_GRADE_REVISIONS: u32 = 2;
@@ -200,12 +200,48 @@ pub struct DeterministicReport {
     pub criteria: Vec<CriterionResult>,
 }
 
+/// Computes a deterministic `sha256:<hex>` content digest across deliverable artifacts so non-code
+/// org work binds cryptographically to verification receipts without requiring Git.
+pub fn deliverables_content_hash(work_id: u64, deliverables: &[DeliverableArtifact]) -> String {
+    if deliverables.is_empty() {
+        let fallback = work_id.to_string();
+        return verifier::content_digest(&[("work", fallback.as_bytes())]);
+    }
+    let materialized: Vec<(String, Vec<u8>)> = deliverables
+        .iter()
+        .map(|artifact| {
+            let mut key = artifact.label.clone();
+            if let Some(media) = artifact.media_type.as_deref() {
+                key.push('|');
+                key.push_str(media);
+            }
+            let body = artifact_text(artifact)
+                .map(|text| text.into_owned().into_bytes())
+                .or_else(|| {
+                    artifact
+                        .path
+                        .as_deref()
+                        .map(|p| p.to_string_lossy().into_owned().into_bytes())
+                })
+                .unwrap_or_default();
+            (key, body)
+        })
+        .collect();
+    let refs: Vec<(&str, &[u8])> = materialized
+        .iter()
+        .map(|(k, b)| (k.as_str(), b.as_slice()))
+        .collect();
+    verifier::content_digest(&refs)
+}
+
 pub fn run_layer1_checks(
     ctx: &DeterministicContext,
     built_in: &[DeterministicCheckKind],
     custom: &[Box<dyn DeterministicChecker>],
 ) -> DeterministicReport {
     let now = epoch_ms();
+    let subject_hash = deliverables_content_hash(ctx.work_id, &ctx.deliverables);
+    let artifact_refs: Vec<String> = ctx.deliverables.iter().map(|d| d.label.clone()).collect();
     let mut receipts = Vec::new();
     let mut criteria = Vec::new();
     let mut passed = true;
@@ -215,22 +251,21 @@ pub fn run_layer1_checks(
         if !outcome.passed {
             passed = false;
         }
-        let exit_code = if outcome.passed { 0 } else { 1 };
-        let receipt = VerifierReceipt::signed_typed(
-            next_id,
+        let mut spec = NewReceipt::org(
             outcome.kind,
             ctx.risk_tier,
-            format!("layer1:{}", outcome.name),
-            exit_code,
-            format!("work:{}", ctx.work_id),
-            None,
-            None,
-            Some(ctx.work_id),
-            ctx.host_key.clone(),
-            now,
-            outcome.duration_ms,
-            Some(outcome.evidence.clone()),
+            outcome.name.clone(),
+            outcome.passed,
+            subject_hash.clone(),
         );
+        spec.artifact_refs = artifact_refs.clone();
+        spec.fresh_context = true;
+        spec.verifier_actor = Some("deterministic".to_owned());
+        spec.card_id = Some(ctx.work_id);
+        spec.host_key = ctx.host_key.clone();
+        spec.duration_ms = outcome.duration_ms;
+        spec.output_excerpt = Some(outcome.evidence.clone());
+        let receipt = VerifierReceipt::signed_from(next_id, &spec, None, Some(ctx.work_id), now);
         next_id = next_id.saturating_add(1);
         receipts.push(receipt);
         criteria.push(CriterionResult {
@@ -986,7 +1021,7 @@ impl RubricInput {
                     "- #{} [{}] {}: {}\n",
                     receipt.id,
                     status,
-                    receipt.command,
+                    receipt.display_subject(),
                     clipped(&one_line(excerpt), 240)
                 ));
             }
@@ -1704,6 +1739,133 @@ pub fn record_grade_receipt(
     Ok(stored)
 }
 
+/// Persists a complete [`GradeOutcome`] atomically: stores the signed [`GradeReceipt`] AND emits
+/// org-native fresh-context [`VerifierReceipt`]s for every Layer 1 check plus the Layer 2 cross-lab
+/// rubric judge (when run), so non-code org work produces first-class verification receipts and
+/// badges without requiring Git commits or shell commands.
+#[allow(clippy::too_many_arguments)]
+pub fn record_grade_outcome(
+    core: &Core,
+    project: &str,
+    card_id: u64,
+    outcome: GradeOutcome,
+    owner_agent_id: Option<&str>,
+    risk_tier: RiskTier,
+    deliverables: &[DeliverableArtifact],
+    host_key: Option<String>,
+    harness: &str,
+) -> Result<GradeReceipt, String> {
+    let now = epoch_ms();
+    let subject_hash = deliverables_content_hash(card_id, deliverables);
+    let artifact_refs: Vec<String> = deliverables.iter().map(|d| d.label.clone()).collect();
+    let agents: Vec<String> = owner_agent_id.map(str::to_owned).into_iter().collect();
+
+    let stored = {
+        let mut state = core.boards().state.locked();
+        let board = state
+            .of_mut(project)
+            .ok_or_else(|| format!("There is no board for project '{project}'"))?;
+        let root_id = {
+            let card = board.card(card_id)?;
+            board.goal_above(card).id
+        };
+        let stored = {
+            let root = board.card_mut(root_id)?;
+            let stored = root.goal.ledger_mut().push_grade_receipt(outcome.receipt);
+            root.updated_at = now;
+            stored
+        };
+
+        for l1 in outcome.layer1_receipts {
+            let mut spec = NewReceipt::org(
+                l1.kind,
+                l1.tier,
+                l1.display_subject().to_owned(),
+                l1.passed,
+                if l1.subject_hash.is_empty() {
+                    subject_hash.clone()
+                } else {
+                    l1.subject_hash
+                },
+            );
+            spec.artifact_refs = if l1.artifact_refs.is_empty() {
+                artifact_refs.clone()
+            } else {
+                l1.artifact_refs
+            };
+            spec.fresh_context = true;
+            spec.verifier_actor = l1
+                .verifier_actor
+                .or_else(|| Some("deterministic".to_owned()));
+            spec.grade_receipt_id = Some(stored.id);
+            spec.agents = agents.clone();
+            spec.card_id = Some(card_id);
+            spec.host_key = l1.host_key.or_else(|| host_key.clone());
+            spec.duration_ms = l1.duration_ms;
+            spec.output_excerpt = l1.output_excerpt;
+            verifier::push_to_board(board, spec, now);
+        }
+
+        if stored.grader_model != "deterministic" {
+            let summary = format_grade_receipt_excerpt(&stored);
+            let mut spec = NewReceipt::org(
+                ProofKind::RubricGrade,
+                risk_tier,
+                "rubric grade",
+                stored.verdict == GradeVerdict::Pass,
+                subject_hash,
+            );
+            spec.artifact_refs = artifact_refs;
+            spec.fresh_context = true;
+            spec.verifier_actor = Some(stored.grader_model.clone());
+            spec.grade_receipt_id = Some(stored.id);
+            spec.agents = agents;
+            spec.card_id = Some(card_id);
+            spec.host_key = host_key;
+            spec.output_excerpt = Some(summary);
+            verifier::push_to_board(board, spec, now);
+        }
+
+        if root_id != card_id {
+            if let Ok(card) = board.card_mut(card_id) {
+                card.updated_at = now;
+            }
+        }
+        core.boards().save(&mut state, project);
+        stored
+    };
+
+    if stored.verdict == GradeVerdict::Revise {
+        core.activity_log().record_grader_revision(harness);
+    }
+    core.changed(What::View);
+    Ok(stored)
+}
+
+fn format_grade_receipt_excerpt(receipt: &GradeReceipt) -> String {
+    let verdict = match receipt.verdict {
+        GradeVerdict::Pass => "pass",
+        GradeVerdict::Revise => "revise",
+        GradeVerdict::EscalateHuman => "escalate_human",
+        GradeVerdict::Unknown => "unknown",
+    };
+    let passed = receipt.criteria.iter().filter(|c| c.passed).count();
+    let total = receipt.criteria.len();
+    let first_issue = receipt
+        .criteria
+        .iter()
+        .find(|c| !c.passed)
+        .map(|c| format!(" — {}: {}", c.name, one_line(&c.evidence)))
+        .unwrap_or_default();
+    clipped(
+        &format!(
+            "{verdict} ({passed}/{total} criteria, {:.0}% confidence){first_issue}",
+            receipt.confidence.clamp(0.0, 1.0) * 100.0
+        ),
+        320,
+    )
+}
+
 /// Snapshot of the Work card an agent currently owns, used by the mid-turn frontier advisor.
 #[derive(Clone, Debug)]
 pub struct AgentWorkSnapshot {
@@ -2351,5 +2513,17 @@ mod tests {
         assert_eq!(clean_out.receipt.verdict, GradeVerdict::Pass);
         assert_eq!(clean_out.receipt.grader_model, "claude-opus-4-6");
         assert!(clean_out.escalation_ask.is_none());
+        assert_eq!(clean_out.layer1_receipts.len(), 1);
+        let l1 = &clean_out.layer1_receipts[0];
+        assert!(l1.verify_signature());
+        assert!(l1.fresh_context);
+        assert!(l1.command.is_empty());
+        assert!(l1.exit_code.is_none());
+        assert!(l1.commit.is_none());
+        assert!(l1.subject_hash.starts_with("sha256:"));
+        assert_eq!(l1.artifact_refs, vec!["q4-budget-fixed.csv".to_owned()]);
+        assert_eq!(l1.verifier_actor.as_deref(), Some("deterministic"));
+        assert_eq!(l1.display_subject(), "Tabular balance check");
+        assert_ne!(l1.subject_hash, finance_out.layer1_receipts[0].subject_hash);
     }
 }

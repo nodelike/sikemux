@@ -26,7 +26,6 @@ use sikemux_calls::send_teammate::{
     SendTargetsParams, SendTeammateTarget,
 };
 use sikemux_view::chat::TERMINAL_FENCE;
-use sikemux_view::layout::PaneKind;
 use sikemux_view::teammates::Teammate;
 use sikemux_view::workspace::LauncherInfo;
 use tokio::sync::oneshot;
@@ -35,9 +34,11 @@ use crate::chat::composer::{Act, Composer};
 use crate::core::Target;
 use crate::editor::deck::Deck;
 use crate::editor::FileKey;
+use crate::hosts::{HostChoice, Place};
 use crate::icons::Icon;
 use crate::picture::Picture;
-use crate::tabs::shows;
+use crate::run_place::RunsAt;
+use crate::tabs::chats;
 use crate::theme::{
     self, radius_2, radius_4, ui_text, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3,
     SPACE_4, TEXT_2XS, TEXT_SM, TEXT_XS,
@@ -58,7 +59,11 @@ pub struct Choice {
 #[derive(Clone)]
 pub enum Recipient {
     Agent(String),
-    NewChat { launcher: String, project: String },
+    NewChat {
+        place: Place,
+        launcher: String,
+        project: String,
+    },
 }
 
 /// The project's agents, the one in front first and the rest in tab order, then a new chat with
@@ -68,13 +73,11 @@ pub fn choices(bench: &Workbench) -> Vec<Choice> {
         return Vec::new();
     };
     let strip = Strip::Project(project.id.clone());
-    let front = bench
-        .front_tab(&strip)
-        .and_then(|tab| shows(tab, PaneKind::Agent));
+    let front = bench.front_tab(&strip).and_then(|tab| bench.chat_in(tab));
     let tabbed = bench
         .tabs(&strip)
         .iter()
-        .filter_map(|tab| shows(tab, PaneKind::Agent))
+        .flat_map(chats)
         .filter(|id| Some(*id) != front);
     let mut agents = bench.agents_of(&project.id);
     let open = front.into_iter().chain(tabbed).filter_map(|id| {
@@ -89,16 +92,23 @@ pub fn choices(bench: &Workbench) -> Vec<Choice> {
     let installed = |launcher: &&LauncherInfo| {
         !matches!(launcher.status.as_deref(), Some("missing" | "broken"))
     };
-    let fresh = bench
-        .launchers()
-        .iter()
-        .filter(installed)
-        .map(|launcher| Choice {
+    let runs = match bench.runs_at(&bench.place(), &project.id) {
+        RunsAt::There => Some((bench.place(), project.id.clone())),
+        RunsAt::OrgHost { host, project } => Some((Place::Account(host), project)),
+        RunsAt::Nowhere => None,
+    };
+    let fresh = (runs.iter())
+        .flat_map(|(place, project)| {
+            (bench.launchers_at(place).iter()).map(move |launcher| (place, project, launcher))
+        })
+        .filter(|(_, _, launcher)| installed(launcher))
+        .map(|(place, project, launcher)| Choice {
             label: t!("New {agent} chat", agent = launcher.label).into(),
             provider: launcher.provider.clone(),
             to: Recipient::NewChat {
+                place: place.clone(),
                 launcher: launcher.id.clone(),
-                project: project.id.clone(),
+                project: project.clone(),
             },
         });
     open.chain(fresh).collect()
@@ -111,7 +121,7 @@ pub fn nearest(bench: &Workbench) -> Option<Recipient> {
     let tabs = bench.tabs(&strip);
     let last = (bench.shown()?.layout.recent.iter())
         .filter_map(|recent| tabs.iter().find(|tab| tab.id == *recent))
-        .find_map(|tab| shows(tab, PaneKind::Agent));
+        .find_map(|tab| bench.chat_in(tab));
     match last {
         Some(agent) => Some(Recipient::Agent(agent.clone())),
         None => Some(choices(bench).into_iter().next()?.to),
@@ -129,11 +139,12 @@ pub fn send(
 ) {
     let agent = match to {
         Recipient::Agent(agent) => Task::ready(Some(agent)),
-        Recipient::NewChat { launcher, project } => {
-            let (started, agent) = oneshot::channel();
-            bench
-                .target()
-                .start_chat(launcher, project, None, Some(started));
+        Recipient::NewChat {
+            place,
+            launcher,
+            project,
+        } => {
+            let agent = bench.start_chat_for(place, launcher, project, cx);
             cx.background_spawn(async move { agent.await.ok() })
         }
     };
@@ -740,6 +751,25 @@ impl Workbench {
         .detach();
     }
 
+    /// Starts the chat a [`Recipient::NewChat`] names, bringing its host forward, and gives the
+    /// agent's id once it is there.
+    pub(crate) fn start_chat_for(
+        &mut self,
+        place: Place,
+        launcher: String,
+        project: String,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<String> {
+        let (started, agent) = oneshot::channel();
+        Target::new(&self.asks, place.clone()).start_chat(launcher, project, None, Some(started));
+        if let Place::Account(host) = place {
+            if self.place() != Place::Account(host.clone()) {
+                self.choose_host(HostChoice::Account(host), cx);
+            }
+        }
+        agent
+    }
+
     /// Attaches the file to the chat in front, or to the first one there is to send to,
     /// and says `said` once it is there.
     pub(crate) fn add_file_to_chat(
@@ -762,10 +792,12 @@ impl Workbench {
                     self.open_agent(&agent, cx);
                     self.notify(toast::success(said.clone()), cx);
                 }
-                Recipient::NewChat { launcher, project } => {
-                    let (started, agent_rx) = oneshot::channel();
-                    self.target()
-                        .start_chat(launcher, project, None, Some(started));
+                Recipient::NewChat {
+                    place,
+                    launcher,
+                    project,
+                } => {
+                    let agent_rx = self.start_chat_for(place, launcher, project, cx);
                     cx.spawn_in(window, async move |bench, cx| {
                         if let Ok(agent) = agent_rx.await {
                             let _ = bench.update_in(cx, |bench, window, cx| {
@@ -869,8 +901,12 @@ fn foot_action(id: &'static str, t: &Tokens) -> BaseButton {
         .hover(move |s| s.bg(hover).text_color(ink))
 }
 
-/// Public link controls on the modal's foot: one click makes the link if needed and copies it;
-/// while shared, offers a way to stop and shows on hover who can open it.
+/// What making a public link means, said before one is made. Such links do not expire.
+pub(crate) const PUBLIC_LINK_BODY: &str =
+    n!("Anyone with the link can open it, without signing in, until you stop sharing.");
+
+/// The public link's row on the modal's foot: one click makes the link and copies it; once there
+/// is one, it can be copied again or stopped.
 fn public_link_buttons(
     shared: bool,
     work: Option<LinkWork>,
@@ -880,29 +916,42 @@ fn public_link_buttons(
     cx: &mut Context<Workbench>,
 ) -> Vec<AnyElement> {
     let busy = matches!(work, Some(LinkWork::Making | LinkWork::Stopping));
-    let (mark, label) = match work {
-        Some(LinkWork::Making) => (ui::working(12., t.text_tertiary), t!("Making link…")),
-        Some(LinkWork::Copied) => (
-            ui::icon(Icon::Check, 13.)
-                .text_color(t.live)
-                .into_any_element(),
-            t!("Copied"),
-        ),
-        _ => (
-            ui::icon(Icon::Link, 13.)
-                .text_color(t.text_tertiary)
-                .into_any_element(),
-            t!("Copy public link"),
+    let (mark, ink, says) = match (shared, work) {
+        (true, Some(LinkWork::Copied)) => (Icon::Check, t.live, t!("Copied")),
+        (true, _) => (Icon::Globe, t.text_tertiary, t!("Public link")),
+        (false, _) => (
+            Icon::Globe,
+            t.text_tertiary,
+            t!("Public · anyone with link"),
         ),
     };
+    let state = div()
+        .flex_1()
+        .min_w_0()
+        .pl(SPACE_2)
+        .flex()
+        .items_center()
+        .gap(SPACE_1H)
+        .text_size(ui_text(TEXT_XS))
+        .text_color(t.text_tertiary)
+        .child(ui::icon(mark, 13.).text_color(ink))
+        .child(div().min_w_0().truncate().child(says))
+        .into_any_element();
+    let copy_label = match (shared, work) {
+        (_, Some(LinkWork::Making)) => t!("Making link…"),
+        (true, _) => t!("Copy"),
+        (false, _) => t!("Copy public link"),
+    };
     let copy = foot_action("send-tm-copy-art-link", t)
-        .accessibility_label(label)
+        .accessibility_label(copy_label)
         .disabled(busy)
         .on_click(cx.listener(move |bench, _, window, cx| on_copy(bench, window, cx)))
-        .child(mark)
-        .child(label);
+        .when(work == Some(LinkWork::Making), |copy| {
+            copy.child(ui::working(12., t.text_tertiary))
+        })
+        .child(copy_label);
     if !shared {
-        return vec![copy.into_any_element()];
+        return vec![state, copy.into_any_element()];
     }
     let stop_label = match work {
         Some(LinkWork::Stopping) => t!("Stopping…"),
@@ -910,6 +959,7 @@ fn public_link_buttons(
     };
     let open_to = t!("Anyone with the link · title and name visible");
     vec![
+        state,
         copy.tooltip(ui::tooltip(open_to)).into_any_element(),
         foot_action("send-tm-stop-art-link", t)
             .accessibility_label(stop_label)
@@ -961,7 +1011,7 @@ fn deck_link(
 }
 
 impl Workbench {
-    /// Copies page `id`'s public link, making it first when the page is not shared yet.
+    /// Copies page `id`'s public link, making it first when it has none.
     fn copy_public_link(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.public_link_busy() {
             return;
@@ -1030,9 +1080,15 @@ impl Workbench {
         .detach();
     }
 
+    fn link_work(&self) -> Option<LinkWork> {
+        self.overlays.sending_teammate.as_ref()?.link
+    }
+
     fn public_link_busy(&self) -> bool {
-        (self.overlays.sending_teammate.as_ref())
-            .is_some_and(|state| matches!(state.link, Some(LinkWork::Making | LinkWork::Stopping)))
+        matches!(
+            self.link_work(),
+            Some(LinkWork::Making | LinkWork::Stopping)
+        )
     }
 
     fn set_link_work(&mut self, work: Option<LinkWork>, cx: &mut Context<Self>) {
@@ -1049,7 +1105,8 @@ impl Workbench {
         self.set_link_work(Some(LinkWork::Copied), cx);
     }
 
-    /// Copies a deck's public deliverable link, creating it first if the deck is not shared yet.
+    /// Copies a deck's public deliverable link, making it first when it has none. Outside the Send
+    /// modal nothing on screen says the link is public, so it asks there.
     pub(crate) fn copy_deck_public_link(
         &mut self,
         key: &FileKey,
@@ -1069,6 +1126,31 @@ impl Workbench {
             self.public_link_copied(url, cx);
             return;
         }
+        if self.overlays.sending_teammate.is_none() {
+            let (key, title) = (key.clone(), title.to_owned());
+            return self.confirm(
+                t!("Create a public link to {title}?", title = title),
+                crate::i18n::tr(PUBLIC_LINK_BODY),
+                t!("Create public link"),
+                false,
+                move |bench, yes, window, cx| {
+                    if yes {
+                        bench.make_deck_public_link(&key, &title, window, cx);
+                    }
+                },
+                cx,
+            );
+        }
+        self.make_deck_public_link(key, title, window, cx);
+    }
+
+    fn make_deck_public_link(
+        &mut self,
+        key: &FileKey,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target = Target::new(&self.asks, key.place.clone());
         let path = key.path.to_string_lossy().into_owned();
         let asked = target.share_deliverable(ShareDeliverableParams {
@@ -1162,7 +1244,7 @@ fn avatar(person: &Teammate, size: f32, bench: &Workbench, cx: &App) -> AnyEleme
     if person.picture.is_some() {
         return crate::task_list::face(person, size, &bench.asks, cx);
     }
-    ui::quiet_initials(&person.name, &person.member, size).into_any_element()
+    ui::quiet_initials(&person.name, &person.member, size, cx).into_any_element()
 }
 
 fn status(target: &SendTeammateTarget, sending: bool, t: &Tokens) -> AnyElement {
@@ -1490,10 +1572,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
             .absolute()
             .inset_0()
             .p(SPACE_4)
-            .bg(gpui_kit::Hsla {
-                a: 0.55,
-                ..t.surface_sunken
-            })
+            .bg(theme::scrim())
             .flex()
             .flex_col()
             .items_center()
@@ -1520,10 +1599,12 @@ mod tests {
 
     impl Render for Shown {
         fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let dialogs = self
-                .0
-                .update(cx, |bench, cx| crate::overlays::dialogs(bench, cx));
-            div().relative().size_full().children(dialogs)
+            let front = self.0.update(cx, |bench, cx| bench.front(None, cx));
+            let dialog = front.and_then(|front| match front {
+                crate::overlays::Front::Dialog(dialog) => Some(dialog),
+                _ => None,
+            });
+            div().relative().size_full().children(dialog)
         }
     }
 
@@ -1577,7 +1658,7 @@ mod tests {
         let (asks, _asked) = mpsc::unbounded_channel();
         let link = Link {
             updates: from_core,
-            asks,
+            asks: asks.into(),
         };
 
         let mut bench_handle = None;

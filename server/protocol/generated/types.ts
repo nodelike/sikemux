@@ -65,7 +65,10 @@ export type AccountEventType =
   | "mods.changed"
   | "plan.changed"
   | "orgs.changed"
-  | "shares.changed";
+  | "shares.changed"
+  | "catalog.changed"
+  | "federation.changed"
+  | "dead_drop.ready";
 export const accountEventTypeValues: readonly AccountEventType[] = [
   "device.added",
   "device.changed",
@@ -80,7 +83,52 @@ export const accountEventTypeValues: readonly AccountEventType[] = [
   "plan.changed",
   "orgs.changed",
   "shares.changed",
+  "catalog.changed",
+  "federation.changed",
+  "dead_drop.ready",
 ];
+
+/** The account's E2EE keybag and active/revoked Account Root Key slots. */
+export interface AccountKeybag {
+  userId: string;
+  version: number;
+  arkFingerprint: string;
+  updatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+  slots: AccountKeySlot[];
+}
+
+/** Initialize or replace an account keybag with its wrapped Account Root Key slots. */
+export interface AccountKeybagPut {
+  expectedVersion?: number;
+  arkFingerprint: string;
+  slots: AccountKeySlotInput[];
+}
+
+/** A stored wrapped Account Root Key slot. */
+export interface AccountKeySlot {
+  id: string;
+  slotType: CloudStateSlotType;
+  slotRef: string | null;
+  wrappedArk: string;
+  kdfParams: CloudStateKdfParams;
+  aadContext: string;
+  createdBy: string;
+  revokedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** A single wrapped Account Root Key slot submitted by a client. */
+export interface AccountKeySlotInput {
+  id: string;
+  slotType: CloudStateSlotType;
+  slotRef: string | null;
+  wrappedArk: string;
+  kdfParams: CloudStateKdfParams;
+  aadContext: string;
+}
 
 /** The name, email and picture the account signed in with, for a host to show who it belongs to. */
 export interface AccountProfile {
@@ -381,6 +429,157 @@ export interface ClerkAuthConfig {
   scopes: string[];
 }
 
+/** Atomically swap an object's R2 blob with a newly uploaded compacted AssetSeal snapshot and clear compacted PG deltas. */
+export interface CloudStateCompactRequest {
+  uploadId: string;
+  epoch: number;
+  wrappedDek: string;
+  contentHmac: string;
+  upToSeq: number;
+}
+
+/** Updated object metadata and count of PG deltas cleared by compaction. */
+export interface CloudStateCompactResult {
+  object: CloudStateObjectMeta;
+  compactedDeltas: number;
+  previousR2Deleted: boolean;
+}
+
+/** Non-negative decimal integer cursor for paging deltas or Key Transparency entries. */
+export type CloudStateCursor = string;
+
+/** One sealed uncompacted hot-turn delta stored in Postgres. */
+export interface CloudStateDelta {
+  seq: number;
+  epoch: number;
+  sealedDelta: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+/** Append one sealed hot-turn delta to the Postgres delta buffer before idle R2 compaction. */
+export interface CloudStateDeltaAppend {
+  seq?: number;
+  epoch: number;
+  sealedDelta: string;
+}
+
+/** Ordered uncompacted hot-turn deltas for an object. */
+export interface CloudStateDeltaList {
+  objectId: string;
+  scopeId: string;
+  deltas: CloudStateDelta[];
+}
+
+/** Public KDF and wrapping parameters needed by a client to derive the slot Key Encryption Key. */
+export interface CloudStateKdfParams {
+  algorithm?: string;
+  salt?: string;
+  memoryKib?: number;
+  iterations?: number;
+  parallelism?: number;
+  prfCredentialId?: string;
+}
+
+/** Confirmation that an object's wrapped DEK was immediately crypto-shredded and its R2 blob deleted or scheduled for sweep. */
+export interface CloudStateObjectDeleteResult {
+  objectId: string;
+  shreddedAt: string;
+  r2Deleted: boolean;
+}
+
+/** PII-free object metadata paired with a short-lived presigned R2 GET URL. */
+export interface CloudStateObjectGet {
+  object: CloudStateObjectMeta;
+  downloadUrl: string;
+  downloadExpiresAt: string;
+  uncompactedDeltaCount: number;
+}
+
+/** PII-free list of active cloud state objects in a scope. */
+export interface CloudStateObjectList {
+  scopeId: string;
+  objects: CloudStateObjectMeta[];
+}
+
+/** Strictly PII-free metadata for an encrypted cloud state object. */
+export interface CloudStateObjectMeta {
+  objectId: string;
+  scopeId: string;
+  tier: CloudStateTier;
+  epoch: number;
+  wrappedDek: string;
+  r2Key: string;
+  sizeBytes: number;
+  contentHmac: string;
+  ttlExpiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Finalize an uploaded R2 object with its wrapped DEK and ciphertext HMAC. */
+export interface CloudStateObjectUploadCommit {
+  uploadId: string;
+  wrappedDek: string;
+  contentHmac: string;
+  ttlSeconds?: number;
+  /** Exempt promoted research source blobs from Tier 2 ephemeral TTL GC (persists ttl_expires_at = null). */
+  noExpiry?: boolean;
+}
+
+/** Request a short-lived presigned R2 PUT URL for a sealed AssetSeal object. */
+export interface CloudStateObjectUploadStart {
+  objectId?: string;
+  scopeId: string;
+  tier: CloudStateTier;
+  epoch: number;
+  sizeBytes: number;
+  ttlSeconds?: number;
+}
+
+/** Presigned R2 PUT ticket for uploading a sealed object directly to object storage. */
+export interface CloudStateObjectUploadTicket {
+  uploadId: string;
+  objectId: string;
+  scopeId: string;
+  tier: CloudStateTier;
+  epoch: number;
+  r2Key: string;
+  uploadUrl: string;
+  expiresAt: string;
+}
+
+/** Caller's Cloud State storage usage and Tier 2 plan quota. Tier 1 brain is always unlimited. */
+export interface CloudStateQuota {
+  plan: PlanId;
+  brainUnlimited: boolean;
+  brainBytes: number;
+  archiveBytes: number;
+  mediaBytes: number;
+  tier2UsedBytes: number;
+  tier2LimitBytes: number;
+  tier2DefaultTtlDays: number | null;
+}
+
+/** How an Account Root Key slot is unlocked: hardware device key, WebAuthn Passkey PRF, offline recovery phrase, passphrase, or ephemeral web session. */
+export type CloudStateSlotType =
+  "device" | "prf" | "recovery" | "passphrase" | "web_session";
+export const cloudStateSlotTypeValues: readonly CloudStateSlotType[] = [
+  "device",
+  "prf",
+  "recovery",
+  "passphrase",
+  "web_session",
+];
+
+/** Storage tier for a cloud state object. Brain is unlimited on every plan; archive and media count toward Tier 2 quota. */
+export type CloudStateTier = "brain" | "archive" | "media";
+export const cloudStateTierValues: readonly CloudStateTier[] = [
+  "brain",
+  "archive",
+  "media",
+];
+
 /** An ISO 4217 code, in lowercase. The catalog prices in usd; a provider may charge in the buyer's own. */
 export type Currency = string;
 
@@ -605,6 +804,9 @@ export interface Hook {
   /** The address senders post to, with the token at its end. */
   url: string;
   createdAt: string;
+  scopeId?: HookScopeId;
+  triggerId?: string;
+  sealPubkeyId?: string;
 }
 
 /** The request is held for the host, which hears of it now or when it next connects, until a day has passed. */
@@ -615,6 +817,13 @@ export interface HookAccepted {
 /** A host asks for a webhook address that reaches it wherever it is. */
 export interface HookAdd {
   token: HookToken;
+  scopeId?: HookScopeId;
+  triggerId?: string;
+  sealPubkeyId?: string;
+  /** Scope public seal key (`<x25519_b64url>` or `<x25519_b64url>.<mlkem768_b64url>`) for edge sealed-box encryption at ingress. */
+  sealPubkey?: string;
+  requiredCapabilities?: HookCapability[];
+  ttlSeconds?: number;
 }
 
 /** The server is restarting and closes with HookCloseCode restarting after it. Reconnect no sooner than reconnectAfterMs. */
@@ -622,6 +831,9 @@ export interface HookBye {
   type: "bye";
   reconnectAfterMs: number;
 }
+
+/** An opaque capability tag required by a webhook or advertised by a host. */
+export type HookCapability = string;
 
 /** The server's first message on a webhook connection: a one-time value the host's hello signs. */
 export interface HookChallenge {
@@ -631,7 +843,7 @@ export interface HookChallenge {
 }
 
 /** What a host sends on a webhook connection. */
-export type HookClientMessage = HookHello | HookDone | HookPong;
+export type HookClientMessage = HookHello | HookDone | TriggerDone | HookPong;
 
 /** Why the server closed a webhook connection, as the WebSocket close code. */
 export const HookCloseCode = {
@@ -673,6 +885,13 @@ export interface HookDelivery {
   query: string;
   /** The body's bytes in standard base64, at most 1 MiB of them. */
   body: string;
+  scopeId?: HookScopeId;
+  triggerId?: string;
+  fencingEpoch?: number;
+  sealPubkeyId?: string;
+  /** Opaque edge-sealed webhook payload encrypted at cloud ingress under the scope's seal public key. */
+  sealedPayload?: string;
+  requiredCapabilities?: HookCapability[];
 }
 
 /** One request a webhook received. Later requests to the same host have larger ids. */
@@ -683,6 +902,7 @@ export interface HookDone {
   type: "done";
   id: HookDeliveryId;
   handled: boolean;
+  fencingEpoch?: number;
 }
 
 /** A request header, its name in lowercase. */
@@ -697,6 +917,9 @@ export interface HookHello {
   role: HookRole;
   key: DeviceKey;
   signature: string;
+  scopeIds?: HookScopeId[];
+  capabilities?: HookCapability[];
+  priority?: number;
 }
 
 /** A webhook's id: 16 random bytes in lowercase hex. */
@@ -726,9 +949,18 @@ export interface HookReady {
 export type HookRole = "host";
 export const hookRoleValues: readonly HookRole[] = ["host"];
 
+/** Scope that owns a webhook (`personal:*`, `org:*`, `space:*`, `project:*`). */
+export type HookScopeId = string;
+
 /** What the server sends on a webhook connection. */
 export type HookServerMessage =
-  HookChallenge | HookReady | HookDelivered | HookPing | HookBye;
+  | HookChallenge
+  | HookReady
+  | HookDelivered
+  | TriggerDelivered
+  | TriggerWaitingCapability
+  | HookPing
+  | HookBye;
 
 /** The secret at the end of a webhook's address: 32 random bytes in lowercase hex. The host makes it and keeps it; the server keeps only its SHA-256. */
 export type HookToken = string;
@@ -857,6 +1089,34 @@ export interface JoinTicket {
   /** The joining device is a browser that may only read the host's look, over ALPN sikemux/look/1; the host never pairs it. A host too old to know it finds the signature wrong and turns the browser away. */
   lookOnly?: boolean;
   signature: string;
+}
+
+/** One hash-chained entry in the append-only Key Transparency audit log. */
+export interface KeyTransparencyEntry {
+  id: string;
+  scopeId: string | null;
+  userId: string;
+  eventType: KeyTransparencyEventType;
+  keyVersion: number;
+  ed25519Pub: string;
+  x25519Pub: string;
+  pqPub: string | null;
+  bindingSignature: string;
+  prevHash: string;
+  entryHash: string;
+  actorUserId: string;
+  createdAt: string;
+}
+
+/** Append-only Key Transparency log event for member identity key lifecycle. */
+export type KeyTransparencyEventType = "bind" | "rotate" | "revoke";
+export const keyTransparencyEventTypeValues: readonly KeyTransparencyEventType[] =
+  ["bind", "rotate", "revoke"];
+
+/** Ordered append-only Key Transparency audit entries for a scope. */
+export interface KeyTransparencyLog {
+  scopeId: string;
+  entries: KeyTransparencyEntry[];
 }
 
 /** Every event up to and including id is handled. */
@@ -2155,6 +2415,62 @@ export const platformValues: readonly Platform[] = [
 /** The connector a sign-in is for, such as sikemux.github. */
 export type PluginId = string;
 
+/** Unique key identifying one poller (mail account, CI run/commit, or Rundeck execution) within a scope. */
+export type PollerKey = string;
+
+/** Cloud-backed single-poller lease with monotonic epoch fencing. */
+export interface PollerLease {
+  scopeId: HookScopeId;
+  pollerKey: PollerKey;
+  holderHostKey: string | null;
+  leaseUntil: string;
+  fencingEpoch: number;
+  requiredCapabilities: HookCapability[];
+  updatedAt: string;
+}
+
+/** Request by an authenticated host to acquire or take over a single-poller lease. */
+export interface PollerLeaseAcquire {
+  scopeId: HookScopeId;
+  pollerKey: PollerKey;
+  ttlMs?: number;
+  requiredCapabilities?: HookCapability[];
+  hostCapabilities?: HookCapability[];
+}
+
+/** Outcome of a poller lease acquire attempt, always returning the authoritative lease state. */
+export interface PollerLeaseAcquireResult {
+  acquired: boolean;
+  lease: PollerLease;
+}
+
+/** Request to voluntarily release a held poller lease while preserving monotonic fencingEpoch. */
+export interface PollerLeaseRelease {
+  scopeId: HookScopeId;
+  pollerKey: PollerKey;
+  fencingEpoch: number;
+}
+
+/** Outcome of a poller lease release. */
+export interface PollerLeaseReleaseResult {
+  released: boolean;
+  fencingEpoch?: number;
+}
+
+/** Request to renew an active poller lease, fenced by expected fencingEpoch. */
+export interface PollerLeaseRenew {
+  scopeId: HookScopeId;
+  pollerKey: PollerKey;
+  fencingEpoch: number;
+  ttlMs?: number;
+}
+
+/** Outcome of a poller lease renewal. When fenced out, lease carries the newer authoritative state if present. */
+export interface PollerLeaseRenewResult {
+  renewed: boolean;
+  lease?: PollerLease;
+}
+
 /** A project as the server knows it: the SHA-256, in lowercase hex, of its repository's normalised address. The server never learns the address; a teammate's host matches the hash against its own projects. */
 export type ProjectKey = string;
 
@@ -2268,6 +2584,150 @@ export interface ScheduledChange {
   product: BillingProductId;
   interval: BillingInterval;
   quantity: number;
+}
+
+/** Metadata and caller's wrapped key for a generic scope epoch. */
+export interface ScopeEpoch {
+  scopeId: string;
+  epoch: number;
+  ownerUserId: string;
+  shareHistory: boolean;
+  rotateRequired: boolean;
+  orgRecoverySlot: string | null;
+  epochHistoryBlob: string | null;
+  createdBy: string;
+  createdAt: string;
+  rotatedAt: string | null;
+  myWrap: ScopeEpochWrap | null;
+  memberCount: number;
+}
+
+/** Create the initial epoch or rotate to the next epoch for a generic scope. */
+export interface ScopeEpochCreate {
+  epoch?: number;
+  shareHistory: boolean;
+  orgRecoverySlot: string | null;
+  epochHistoryBlob: string | null;
+  wraps: ScopeEpochWrapInput[];
+}
+
+/** A stored scope epoch key wrap for a member. */
+export interface ScopeEpochWrap {
+  memberUserId: string;
+  recipientKeyVersion: number;
+  wrappedEpochKey: string;
+  wrappedBy: string;
+  createdAt: string;
+}
+
+/** A scope epoch key wrapped to one member's published UserIdentityKey. */
+export interface ScopeEpochWrapInput {
+  memberUserId: string;
+  recipientKeyVersion: number;
+  wrappedEpochKey: string;
+}
+
+/** Upload or update wrapped epoch keys for members of an existing scope epoch. */
+export interface ScopeEpochWrapsPut {
+  wraps: ScopeEpochWrapInput[];
+}
+
+/** An active authorized member of a generic Cloud State scope, with their registered identity key and current epoch wrap presence. */
+export interface ScopeMember {
+  userId: string;
+  role: ScopeMemberRole;
+  keyVersion: number | null;
+  ed25519Pub: string | null;
+  x25519Pub: string | null;
+  pqPub: string | null;
+  bindingSignature: string | null;
+  hasCurrentEpochWrap: boolean;
+}
+
+/** Active authorized members for a generic Cloud State scope. */
+export interface ScopeMemberList {
+  scopeId: string;
+  latestEpoch: number | null;
+  members: ScopeMember[];
+}
+
+/** Immediately revoke a member from a scope and mark the latest epoch as requiring rotation. */
+export interface ScopeMemberRevoke {
+  memberUserId: string;
+}
+
+/** Result of revoking a member from a scope. */
+export interface ScopeMemberRevokeResult {
+  scopeId: string;
+  memberUserId: string;
+  epoch: number;
+  rotateRequired: boolean;
+  revokedAt: string;
+}
+
+/** Role held by an active member of a Cloud State scope. */
+export type ScopeMemberRole = "owner" | "member";
+export const scopeMemberRoleValues: readonly ScopeMemberRole[] = [
+  "owner",
+  "member",
+];
+
+/** A stored Class B cloud-synced trigger. */
+export interface ScopeTrigger {
+  triggerId: TriggerId;
+  scopeId: HookScopeId;
+  kind: TriggerKind;
+  scheduleSpec: TriggerScheduleSpec;
+  timezone: string;
+  nextFireAt: string | null;
+  misfirePolicy: TriggerMisfirePolicy;
+  requiredCapabilities: HookCapability[];
+  preferredHostKey: string | null;
+  targetKind: TriggerTargetKind;
+  epoch: number;
+  sealedSpec: string;
+  enabled: boolean;
+  pausedReason: string | null;
+  updatedAt: string;
+  deletedAt: string | null;
+}
+
+/** Triggers in one scope. */
+export interface ScopeTriggerList {
+  triggers: ScopeTrigger[];
+}
+
+/** Partial update for a Class B cloud-synced trigger. */
+export interface ScopeTriggerPatch {
+  scheduleSpec?: TriggerScheduleSpec;
+  timezone?: string;
+  misfirePolicy?: TriggerMisfirePolicy;
+  requiredCapabilities?: HookCapability[];
+  preferredHostKey?: DeviceKey;
+  clearPreferredHostKey?: boolean;
+  targetKind?: TriggerTargetKind;
+  epoch?: number;
+  sealedSpec?: string;
+  enabled?: boolean;
+  pausedReason?: string;
+  clearPausedReason?: boolean;
+}
+
+/** Create or replace a Class B cloud-synced trigger whose prompt and targets are E2EE in sealedSpec. */
+export interface ScopeTriggerPut {
+  scopeId: HookScopeId;
+  kind: TriggerKind;
+  scheduleSpec: TriggerScheduleSpec;
+  timezone: string;
+  misfirePolicy?: TriggerMisfirePolicy;
+  requiredCapabilities?: HookCapability[];
+  preferredHostKey?: DeviceKey;
+  targetKind: TriggerTargetKind;
+  epoch: number;
+  /** AES-256-GCM E2EE trigger payload sealed under the Scope Epoch Key, in standard base64. */
+  sealedSpec: string;
+  enabled?: boolean;
+  pausedReason?: string;
 }
 
 /** What the host sealed for the share's viewers: a 12-byte nonce, then AES-256-GCM ciphertext and tag, in unpadded base64url. The key lives only in the share's link, so the server cannot read it. */
@@ -2506,6 +2966,8 @@ export interface ShareRegistration {
   host: DeviceKey;
   /** The normalized repository address (for example github.com/acme/web). Required when the org has allowed repository rules configured. */
   repo?: string;
+  /** Optional org catalog project ID when sharing an org-linked project (including zero-repo projects). */
+  projectId?: string;
 }
 
 /** The share registry as one host sees it: each of its account's orgs whose Team plan is paid. shares.changed and orgs.changed say when to read it again. */
@@ -2777,6 +3239,112 @@ export const teamAccessValues: readonly TeamAccess[] = [
   "kept",
   "shut",
 ];
+
+/** A leased cloud trigger delivery for a capable host. Answer with trigger_done. */
+export interface TriggerDelivered {
+  type: "trigger_delivery";
+  delivery: TriggerDelivery;
+}
+
+/** A leased cloud trigger delivery dispatched to a capable host in the trigger's scope. */
+export interface TriggerDelivery {
+  id: HookDeliveryId;
+  triggerId: TriggerId;
+  scopeId: HookScopeId;
+  idempotencyKey: string;
+  dueAt: string;
+  kind: TriggerKind;
+  targetKind: TriggerTargetKind;
+  epoch: number;
+  sealedSpec: string;
+  fencingEpoch: number;
+  requiredCapabilities: HookCapability[];
+  attempt: number;
+}
+
+/** The host finished handling (or NACKed) a leased cloud trigger delivery. */
+export interface TriggerDone {
+  type: "trigger_done";
+  id: HookDeliveryId;
+  handled: boolean;
+  fencingEpoch?: number;
+}
+
+/** A cloud-synced trigger's identifier. */
+export type TriggerId = string;
+
+/** Cleartext trigger schedule or source kind. */
+export type TriggerKind =
+  "once" | "daily" | "every" | "webhook" | "mod" | "mail" | "ci" | "rundeck";
+export const triggerKindValues: readonly TriggerKind[] = [
+  "once",
+  "daily",
+  "every",
+  "webhook",
+  "mod",
+  "mail",
+  "ci",
+  "rundeck",
+];
+
+/** How missed schedule slots are handled when a host or ticker catches up. */
+export type TriggerMisfirePolicy = "fire_once" | "skip" | "catch_up_bounded";
+export const triggerMisfirePolicyValues: readonly TriggerMisfirePolicy[] = [
+  "fire_once",
+  "skip",
+  "catch_up_bounded",
+];
+
+/** Cleartext schedule parameters used by the cloud schedule ticker. */
+export interface TriggerScheduleSpec {
+  atMs?: number;
+  seconds?: number;
+  anchorMs?: number;
+  minute?: number;
+  weekdays?: number[];
+  cron?: string;
+}
+
+/** Cleartext target routing kind for capability-aware failover. */
+export type TriggerTargetKind = "chief" | "role" | "work" | "board" | "chat";
+export const triggerTargetKindValues: readonly TriggerTargetKind[] = [
+  "chief",
+  "role",
+  "work",
+  "board",
+  "chat",
+];
+
+/** A due cloud trigger delivery has no online capable host in its scope. */
+export interface TriggerWaitingCapability {
+  type: "trigger_waiting_capability";
+  id: HookDeliveryId;
+  triggerId: TriggerId;
+  scopeId: HookScopeId;
+  dueAt: string;
+  requiredCapabilities: HookCapability[];
+}
+
+/** Published public identity key bundle for a user. */
+export interface UserIdentityKey {
+  userId: string;
+  keyVersion: number;
+  ed25519Pub: string;
+  x25519Pub: string;
+  pqPub: string | null;
+  bindingSignature: string;
+  createdAt: string;
+  rotatedAt: string | null;
+}
+
+/** Publish or rotate the signed user identity key bundle used to wrap shared scope epoch keys. */
+export interface UserIdentityKeyPut {
+  expectedVersion?: number;
+  ed25519Pub: string;
+  x25519Pub: string;
+  pqPub: string | null;
+  bindingSignature: string;
+}
 
 /** The account's vault, as the host that asked sees it. */
 export interface Vault {
@@ -3099,6 +3667,10 @@ export interface Definitions {
   AccountDeletionStatus: AccountDeletionStatus;
   AccountEvent: AccountEvent;
   AccountEventType: AccountEventType;
+  AccountKeybag: AccountKeybag;
+  AccountKeybagPut: AccountKeybagPut;
+  AccountKeySlot: AccountKeySlot;
+  AccountKeySlotInput: AccountKeySlotInput;
   AccountProfile: AccountProfile;
   AccountStatus: AccountStatus;
   Allowance: Allowance;
@@ -3133,6 +3705,23 @@ export interface Definitions {
   Checkout: Checkout;
   CheckoutRequest: CheckoutRequest;
   ClerkAuthConfig: ClerkAuthConfig;
+  CloudStateCompactRequest: CloudStateCompactRequest;
+  CloudStateCompactResult: CloudStateCompactResult;
+  CloudStateCursor: CloudStateCursor;
+  CloudStateDelta: CloudStateDelta;
+  CloudStateDeltaAppend: CloudStateDeltaAppend;
+  CloudStateDeltaList: CloudStateDeltaList;
+  CloudStateKdfParams: CloudStateKdfParams;
+  CloudStateObjectDeleteResult: CloudStateObjectDeleteResult;
+  CloudStateObjectGet: CloudStateObjectGet;
+  CloudStateObjectList: CloudStateObjectList;
+  CloudStateObjectMeta: CloudStateObjectMeta;
+  CloudStateObjectUploadCommit: CloudStateObjectUploadCommit;
+  CloudStateObjectUploadStart: CloudStateObjectUploadStart;
+  CloudStateObjectUploadTicket: CloudStateObjectUploadTicket;
+  CloudStateQuota: CloudStateQuota;
+  CloudStateSlotType: CloudStateSlotType;
+  CloudStateTier: CloudStateTier;
   Currency: Currency;
   Device: Device;
   DeviceKey: DeviceKey;
@@ -3161,6 +3750,7 @@ export interface Definitions {
   HookAccepted: HookAccepted;
   HookAdd: HookAdd;
   HookBye: HookBye;
+  HookCapability: HookCapability;
   HookChallenge: HookChallenge;
   HookClientMessage: HookClientMessage;
   HookCloseCode: HookCloseCode;
@@ -3176,6 +3766,7 @@ export interface Definitions {
   HookPong: HookPong;
   HookReady: HookReady;
   HookRole: HookRole;
+  HookScopeId: HookScopeId;
   HookServerMessage: HookServerMessage;
   HookToken: HookToken;
   HostSignIn: HostSignIn;
@@ -3194,6 +3785,9 @@ export interface Definitions {
   InvoiceStatus: InvoiceStatus;
   JoinRequest: JoinRequest;
   JoinTicket: JoinTicket;
+  KeyTransparencyEntry: KeyTransparencyEntry;
+  KeyTransparencyEventType: KeyTransparencyEventType;
+  KeyTransparencyLog: KeyTransparencyLog;
   LiveAck: LiveAck;
   LiveApp: LiveApp;
   LiveAuth: LiveAuth;
@@ -3350,6 +3944,14 @@ export interface Definitions {
   PlanPayer: PlanPayer;
   Platform: Platform;
   PluginId: PluginId;
+  PollerKey: PollerKey;
+  PollerLease: PollerLease;
+  PollerLeaseAcquire: PollerLeaseAcquire;
+  PollerLeaseAcquireResult: PollerLeaseAcquireResult;
+  PollerLeaseRelease: PollerLeaseRelease;
+  PollerLeaseReleaseResult: PollerLeaseReleaseResult;
+  PollerLeaseRenew: PollerLeaseRenew;
+  PollerLeaseRenewResult: PollerLeaseRenewResult;
   ProjectKey: ProjectKey;
   PushApp: PushApp;
   PushConfig: PushConfig;
@@ -3368,6 +3970,20 @@ export interface Definitions {
   ReviewSignInRequest: ReviewSignInRequest;
   RevokeReason: RevokeReason;
   ScheduledChange: ScheduledChange;
+  ScopeEpoch: ScopeEpoch;
+  ScopeEpochCreate: ScopeEpochCreate;
+  ScopeEpochWrap: ScopeEpochWrap;
+  ScopeEpochWrapInput: ScopeEpochWrapInput;
+  ScopeEpochWrapsPut: ScopeEpochWrapsPut;
+  ScopeMember: ScopeMember;
+  ScopeMemberList: ScopeMemberList;
+  ScopeMemberRevoke: ScopeMemberRevoke;
+  ScopeMemberRevokeResult: ScopeMemberRevokeResult;
+  ScopeMemberRole: ScopeMemberRole;
+  ScopeTrigger: ScopeTrigger;
+  ScopeTriggerList: ScopeTriggerList;
+  ScopeTriggerPatch: ScopeTriggerPatch;
+  ScopeTriggerPut: ScopeTriggerPut;
   Sealed: Sealed;
   ShareAnswer: ShareAnswer;
   ShareAnswered: ShareAnswered;
@@ -3435,6 +4051,17 @@ export interface Definitions {
   SubscriptionId: SubscriptionId;
   SubscriptionStatus: SubscriptionStatus;
   TeamAccess: TeamAccess;
+  TriggerDelivered: TriggerDelivered;
+  TriggerDelivery: TriggerDelivery;
+  TriggerDone: TriggerDone;
+  TriggerId: TriggerId;
+  TriggerKind: TriggerKind;
+  TriggerMisfirePolicy: TriggerMisfirePolicy;
+  TriggerScheduleSpec: TriggerScheduleSpec;
+  TriggerTargetKind: TriggerTargetKind;
+  TriggerWaitingCapability: TriggerWaitingCapability;
+  UserIdentityKey: UserIdentityKey;
+  UserIdentityKeyPut: UserIdentityKeyPut;
   Vault: Vault;
   VaultCreate: VaultCreate;
   VaultEnded: VaultEnded;

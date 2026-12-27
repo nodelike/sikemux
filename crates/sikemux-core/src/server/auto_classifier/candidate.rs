@@ -61,6 +61,8 @@ pub(crate) struct TaintSnapshot {
     pub(crate) read_untrusted: bool,
     pub(crate) read_personal_vault: bool,
     pub(crate) lethal_trifecta: bool,
+    #[serde(default)]
+    pub(crate) external_chat: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) private_sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -78,6 +80,7 @@ impl TaintSnapshot {
             read_untrusted: state.read_untrusted,
             read_personal_vault: state.read_personal_vault,
             lethal_trifecta: state.is_lethal_trifecta(),
+            external_chat: state.external_chat.is_some(),
             private_sources: state
                 .private_sources
                 .iter()
@@ -577,6 +580,74 @@ impl ActionCandidate {
                     auth_snapshot,
                 })
             }
+            "project.apply" => Some(Self {
+                agent_id: agent_id.to_owned(),
+                work_id,
+                surface: ActionSurface::Cloud,
+                action: "project.apply".to_owned(),
+                scope: ActionScope::Production,
+                target: params
+                    .get("planId")
+                    .and_then(Value::as_str)
+                    .map(|s| clip_chars(&redact_text(s), MAX_TARGET_CHARS))
+                    .unwrap_or_else(|| "project.plan".to_owned()),
+                reversible: Reversibility::HardToReverse,
+                summary: redact_summary(params),
+                taint: TaintSnapshot::from_state(taint),
+                auth_snapshot,
+            }),
+            "org.apply" => Some(Self {
+                agent_id: agent_id.to_owned(),
+                work_id,
+                surface: ActionSurface::Cloud,
+                action: "org.apply".to_owned(),
+                scope: ActionScope::Production,
+                target: params
+                    .get("planId")
+                    .and_then(Value::as_str)
+                    .map(|s| clip_chars(&redact_text(s), MAX_TARGET_CHARS))
+                    .unwrap_or_else(|| "org.plan".to_owned()),
+                reversible: Reversibility::HardToReverse,
+                summary: redact_summary(params),
+                taint: TaintSnapshot::from_state(taint),
+                auth_snapshot,
+            }),
+            "org.project.access"
+                if matches!(params.get("op").and_then(Value::as_str), Some("apply")) =>
+            {
+                Some(Self {
+                    agent_id: agent_id.to_owned(),
+                    work_id,
+                    surface: ActionSurface::Cloud,
+                    action: "org.project.access".to_owned(),
+                    scope: ActionScope::Production,
+                    target: params
+                        .get("planId")
+                        .and_then(Value::as_str)
+                        .map(|s| clip_chars(&redact_text(s), MAX_TARGET_CHARS))
+                        .unwrap_or_else(|| "org.project.access".to_owned()),
+                    reversible: Reversibility::HardToReverse,
+                    summary: redact_summary(params),
+                    taint: TaintSnapshot::from_state(taint),
+                    auth_snapshot,
+                })
+            }
+            "project.undo" => Some(Self {
+                agent_id: agent_id.to_owned(),
+                work_id,
+                surface: ActionSurface::Cloud,
+                action: "project.undo".to_owned(),
+                scope: ActionScope::Internal,
+                target: params
+                    .get("batchUndoToken")
+                    .and_then(Value::as_str)
+                    .map(|s| clip_chars(&redact_text(s), MAX_TARGET_CHARS))
+                    .unwrap_or_else(|| "project.undo".to_owned()),
+                reversible: Reversibility::Reversible,
+                summary: redact_summary(params),
+                taint: TaintSnapshot::from_state(taint),
+                auth_snapshot,
+            }),
             "agent.spawn" => Some(Self {
                 agent_id: agent_id.to_owned(),
                 work_id,

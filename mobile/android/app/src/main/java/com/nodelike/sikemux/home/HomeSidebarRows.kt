@@ -19,6 +19,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -34,6 +36,9 @@ import com.nodelike.sikemux.design.StatusDot
 import com.nodelike.sikemux.design.WorkingSquares
 import java.util.Locale
 
+/** Rows touch, so each is as tall as its tap target. */
+internal val SIDEBAR_ROW_HEIGHT = 38.dp
+private val TREE_CHILD_ROW_HEIGHT = 34.dp
 private val NAV_ROW_SHAPE = RoundedCornerShape(10.dp)
 
 @Composable
@@ -74,7 +79,7 @@ internal fun SidebarAllProjectsRow(
             modifier =
                 Modifier
                     .fillMaxWidth()
-                    .height(44.dp)
+                    .height(SIDEBAR_ROW_HEIGHT)
                     .clip(NAV_ROW_SHAPE)
                     .background(if (selected) palette.active else Color.Transparent)
                     .clickable(role = Role.RadioButton, onClick = onClick)
@@ -104,7 +109,6 @@ internal fun SidebarAllProjectsRow(
 @Composable
 internal fun SidebarProjectRow(
     project: SidebarProject,
-    under: SidebarOrg?,
     selected: Boolean,
     onClick: () -> Unit,
 ) {
@@ -120,18 +124,18 @@ internal fun SidebarProjectRow(
             modifier =
                 Modifier
                     .fillMaxWidth()
-                    .height(44.dp)
+                    .height(SIDEBAR_ROW_HEIGHT)
                     .clip(NAV_ROW_SHAPE)
                     .background(if (selected) palette.active else Color.Transparent)
                     .clickable(role = Role.RadioButton, onClick = onClick)
                     .semantics { this.selected = selected }
                     .padding(horizontal = 10.dp),
         ) {
-            ProjectGlyph(shared = project.shared.takeIf { under == null }, size = 17.dp)
+            ProjectGlyph(org = project.org, size = 17.dp)
             Text(
                 text = project.name,
                 style = SikemuxTheme.typography.ui(14.5f, FontWeight.Medium).copy(letterSpacing = (-0.15).sp),
-                color = if (under?.offline == true) palette.secondary else palette.ink,
+                color = if (project.lastSynced) palette.secondary else palette.ink,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -148,6 +152,9 @@ internal fun SidebarProjectTrailing(project: SidebarProject) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        project.org?.access?.word?.let { word ->
+            Text(word, style = SikemuxTheme.typography.ui(12.5f), color = palette.tertiary, maxLines = 1)
+        }
         if (project.crew.isNotEmpty()) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -162,7 +169,10 @@ internal fun SidebarProjectTrailing(project: SidebarProject) {
                 }
             }
         }
-        if (project.standing != ProjectSidebarStanding.Quiet || project.crew.isNotEmpty()) {
+        if (project.lastSynced && project.standing != ProjectSidebarStanding.Quiet) {
+            LastSyncedRing(Modifier.size(16.dp))
+        }
+        if (project.standing != ProjectSidebarStanding.Quiet || project.crew.isNotEmpty() || project.lastSynced) {
             Box(
                 contentAlignment = Alignment.CenterEnd,
                 modifier = Modifier.defaultMinSize(minWidth = 22.dp),
@@ -191,10 +201,35 @@ internal fun SidebarProjectTrailing(project: SidebarProject) {
                             StatusDot(color = palette.accent, size = 7.dp)
                         }
                     }
-                    ProjectSidebarStanding.Quiet -> Unit
+                    ProjectSidebarStanding.Quiet -> if (project.lastSynced) LastSyncedRing(Modifier.size(16.dp))
                 }
             }
         }
+    }
+}
+
+/** What the ring on a project's row means, said once under the list. */
+@Composable
+internal fun SidebarLastSyncedNote() {
+    val palette = SikemuxTheme.palette
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp),
+    ) {
+        LastSyncedRing(Modifier.size(17.dp).clearAndSetSemantics {})
+        Text(
+            text = "Needs your VPN. Showing the last sync.",
+            style = SikemuxTheme.typography.ui(12.5f),
+            color = palette.inkFaint,
+        )
+    }
+}
+
+@Composable
+private fun LastSyncedRing(modifier: Modifier) {
+    Box(contentAlignment = Alignment.Center, modifier = modifier.semantics { contentDescription = "Offline" }) {
+        StatusDot(color = SikemuxTheme.palette.inkFaint, size = 8.dp, hollow = true)
     }
 }
 
@@ -258,7 +293,7 @@ private fun SidebarTreeChildRow(
             modifier =
                 Modifier
                     .fillMaxWidth()
-                    .height(44.dp)
+                    .height(TREE_CHILD_ROW_HEIGHT)
                     .clip(NAV_ROW_SHAPE)
                     .clickable(role = Role.Tab, onClick = onClick)
                     .semantics { this.selected = active }
@@ -315,7 +350,7 @@ internal fun SidebarHostRow(
             Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp)
-                .height(44.dp)
+                .height(SIDEBAR_ROW_HEIGHT)
                 .clip(NAV_ROW_SHAPE)
                 .background(if (highlighted) palette.active else Color.Transparent)
                 .clickable(role = Role.Button, onClick = onClick)

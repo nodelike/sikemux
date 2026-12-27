@@ -13,8 +13,8 @@ use sikemux_process::command::AsyncCommand;
 use sikemux_process::sync::Locked;
 use sikemux_pty::user_shell::login_shell_environment;
 pub use sikemux_view::agent_accounts::{
-    ResetKind, ResetOutcome, Resets, Usage, UsageResetAt, UsageWindow, SUBSCRIPTION_EXPIRED,
-    SUBSCRIPTION_PAST_DUE,
+    ResetKind, ResetOutcome, Resets, Usage, UsageResetAt, UsageWindow, ACCOUNT_NEEDS_VERIFICATION,
+    LICENSE_REQUIRED, SUBSCRIPTION_EXPIRED, SUBSCRIPTION_PAST_DUE,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 

@@ -10,6 +10,60 @@ use sikemux_process::user_environment::shell_var;
 use crate::agent_catalog::AgentKind;
 use crate::skills::{library, ready_library, LIBRARY_ENV};
 
+/// Environment variable pointing an agent at its primary read-only disposable research mirror.
+pub const RESEARCH_DIR_ENV: &str = "SIKEMUX_RESEARCH_DIR";
+
+/// CLI arguments that expose read-only research mirror directories to providers that support
+/// `--add-dir` (Claude Code and Antigravity).
+pub fn research_mirror_args(provider: &str, dirs: &[PathBuf]) -> Vec<String> {
+    if !matches!(
+        AgentKind::from_name(provider),
+        Some(AgentKind::Claude | AgentKind::Antigravity)
+    ) {
+        return Vec::new();
+    }
+    let mut args = Vec::with_capacity(dirs.len() * 2);
+    for dir in dirs {
+        args.push("--add-dir".into());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    args
+}
+
+/// Wires permitted read-only research mirror directories into an agent launch's environment
+/// (`SIKEMUX_RESEARCH_DIR`) and provider CLI flags (`--add-dir` for Claude and Antigravity).
+pub fn apply_research_mirrors(
+    provider: &str,
+    dirs: &[PathBuf],
+    args: &mut Vec<String>,
+    env: &mut BTreeMap<String, String>,
+) {
+    let Some(primary) = dirs.first() else {
+        return;
+    };
+    env.insert(
+        RESEARCH_DIR_ENV.into(),
+        primary.to_string_lossy().into_owned(),
+    );
+    if !matches!(
+        AgentKind::from_name(provider),
+        Some(AgentKind::Claude | AgentKind::Antigravity)
+    ) {
+        return;
+    }
+    for dir in dirs {
+        let dir_str = dir.to_string_lossy().into_owned();
+        let already_added = args.windows(2).any(|pair| {
+            pair.first().map(String::as_str) == Some("--add-dir")
+                && pair.get(1).map(String::as_str) == Some(dir_str.as_str())
+        });
+        if !already_added {
+            args.push("--add-dir".into());
+            args.push(dir_str);
+        }
+    }
+}
+
 /// `data_dir` with the skills library ready in it. Without one, agents launch
 /// without Sikemux skills rather than pointed at a missing folder.
 pub fn ready(data_dir: &Path) -> Option<&Path> {

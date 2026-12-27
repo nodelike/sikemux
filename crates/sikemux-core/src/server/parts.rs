@@ -19,10 +19,11 @@ use super::{streams, themes, ServerConfig};
 
 use super::{
     agent_vault, auto_classifier, batons, bug_reports, chief, device_view, egress_proxy,
-    evidence_gate, finished, git, goal_summary, goals, harness, hooks, host_mode, host_stats,
-    hosts, inbox, intake, layout, lifecycle, line, mail, mcp_discovery, memory, mods, now, outside,
-    pictures, pins, project_cards, remote_image, session_watch, settling, space, spare, stalls,
-    swarm_safety, tasks, tool_wal, tools, triggers, updates, voice, Core,
+    evidence_gate, finished, git, goal_summary, goals, harness, headless_browser, hooks, host_mode,
+    host_stats, hosts, inbox, intake, layout, lifecycle, line, mail, mcp_discovery, memory, mods,
+    now, org_catalog, org_ops, outside, pictures, pins, project_cards, project_mgmt, remote_image,
+    session_watch, settling, space, spare, stalls, swarm_safety, tailscale, tasks, tool_wal, tools,
+    triggers, updates, voice, work_graph, Core,
 };
 
 pub(crate) struct Fields {
@@ -36,6 +37,7 @@ pub(crate) struct Fields {
     pub(super) streams: streams::Streams,
     pub(super) look: themes::Look,
     pub(super) harness: harness::Harness,
+    pub(super) headless_browser: headless_browser::HeadlessBrowser,
     pub(super) tools: Mutex<Option<tools::ToolEndpoint>>,
     /// Programs Sikemux did not start that the person lets drive its chats.
     pub(super) outside: outside::Outside,
@@ -64,6 +66,7 @@ pub(crate) struct Fields {
     pub(super) inbox: inbox::Turns,
     /// Hosts linked with this one, and the agents of teams shared with them.
     pub(super) hosts: hosts::Hosts,
+    pub(super) tailscale: tailscale::Tailscale,
     pub(super) mods: mods::Mods,
     pub(super) chiefs: chief::Chiefs,
     pub(super) now: now::Now,
@@ -85,6 +88,10 @@ pub(crate) struct Fields {
     pub(super) intake: intake::Intake,
     pub(super) exact_call_auth: sikemux_trust::ExactCallAuthGate,
     pub(super) mcp_discovery: mcp_discovery::McpDiscoveryIndex,
+    pub(super) org_catalog_sync: org_catalog::sync::CatalogSync,
+    pub(super) org_ops: org_ops::OrgOps,
+    pub(super) project_mgmt: project_mgmt::ProjectMgmt,
+    pub(super) work_graph: work_graph::WorkGraph,
 }
 
 pub(crate) trait Parts {
@@ -95,6 +102,7 @@ pub(crate) trait Parts {
     fn streams(&self) -> &streams::Streams;
     fn look(&self) -> &themes::Look;
     fn harness(&self) -> &harness::Harness;
+    fn headless_browser(&self) -> &headless_browser::HeadlessBrowser;
     fn tools(&self) -> &Mutex<Option<tools::ToolEndpoint>>;
     fn outside(&self) -> &outside::Outside;
     fn hooks(&self) -> &hooks::Hooks;
@@ -120,6 +128,7 @@ pub(crate) trait Parts {
     fn layouts(&self) -> &layout::Layouts;
     fn inbox(&self) -> &inbox::Turns;
     fn hosts(&self) -> &hosts::Hosts;
+    fn tailscale(&self) -> &tailscale::Tailscale;
     fn mods(&self) -> &mods::Mods;
     fn chiefs(&self) -> &chief::Chiefs;
     fn now(&self) -> &now::Now;
@@ -141,6 +150,10 @@ pub(crate) trait Parts {
     fn intake(&self) -> &intake::Intake;
     fn exact_call_auth(&self) -> &sikemux_trust::ExactCallAuthGate;
     fn mcp_discovery(&self) -> &mcp_discovery::McpDiscoveryIndex;
+    fn org_catalog_sync(&self) -> &org_catalog::sync::CatalogSync;
+    fn org_ops(&self) -> &org_ops::OrgOps;
+    fn project_mgmt(&self) -> &project_mgmt::ProjectMgmt;
+    fn work_graph(&self) -> &work_graph::WorkGraph;
 }
 
 impl Parts for Core {
@@ -170,6 +183,10 @@ impl Parts for Core {
 
     fn harness(&self) -> &harness::Harness {
         &self.kept::<Fields>().harness
+    }
+
+    fn headless_browser(&self) -> &headless_browser::HeadlessBrowser {
+        &self.kept::<Fields>().headless_browser
     }
 
     fn tools(&self) -> &Mutex<Option<tools::ToolEndpoint>> {
@@ -272,6 +289,10 @@ impl Parts for Core {
         &self.kept::<Fields>().hosts
     }
 
+    fn tailscale(&self) -> &tailscale::Tailscale {
+        &self.kept::<Fields>().tailscale
+    }
+
     fn mods(&self) -> &mods::Mods {
         &self.kept::<Fields>().mods
     }
@@ -355,11 +376,27 @@ impl Parts for Core {
     fn mcp_discovery(&self) -> &mcp_discovery::McpDiscoveryIndex {
         &self.kept::<Fields>().mcp_discovery
     }
+
+    fn org_catalog_sync(&self) -> &org_catalog::sync::CatalogSync {
+        &self.kept::<Fields>().org_catalog_sync
+    }
+
+    fn org_ops(&self) -> &org_ops::OrgOps {
+        &self.kept::<Fields>().org_ops
+    }
+
+    fn project_mgmt(&self) -> &project_mgmt::ProjectMgmt {
+        &self.kept::<Fields>().project_mgmt
+    }
+
+    fn work_graph(&self) -> &work_graph::WorkGraph {
+        &self.kept::<Fields>().work_graph
+    }
 }
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 54];
+    fn parts(&self) -> [&dyn Part; 60];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -375,9 +412,10 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 54] {
+    fn parts(&self) -> [&dyn Part; 60] {
         [
             self.harness(),
+            self.headless_browser(),
             self.outside(),
             self.person_calls(),
             self.attention(),
@@ -404,6 +442,7 @@ impl PartCore for Core {
             self.checks(),
             self.workspaces(),
             self.hosts(),
+            self.tailscale(),
             self.ports(),
             self.spares(),
             self.device_view(),
@@ -429,6 +468,10 @@ impl PartCore for Core {
             self.chiefs(),
             self.now(),
             self.finishing(),
+            self.org_catalog_sync(),
+            self.org_ops(),
+            self.project_mgmt(),
+            self.work_graph(),
             &super::lsp::Lsp,
             &super::fast_forward::FastForward,
         ]

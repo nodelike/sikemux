@@ -8,19 +8,40 @@ use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::chat::ChatTrigger;
 use sikemux_view::task_list::{ProjectTasks, TaskOf, TaskSection};
 pub(crate) use sikemux_view::work::{ExternalBlocker, WorkState};
-use sikemux_view::work::{StandingSummary, WorkLifecycle, WorkRule, WorkStreamItem, WorkTrustTier};
+use sikemux_view::work::{
+    InternalWait, InternalWaitKind, StandingSummary, WorkLifecycle, WorkRule, WorkStreamItem,
+    WorkTrustTier,
+};
 
-/// Who held a Work, as the surface names them: never an agent's name or harness.
+/// Who held a Work, as the list names them: never an agent's name or harness.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Holder {
     You,
     Person(String),
+    /// A teammate, through agents of their own.
+    PersonsAgents(String),
     Agents,
+}
+
+impl Holder {
+    /// Who answers for it: a teammate and their own agents are one side.
+    fn side(&self) -> Option<&str> {
+        match self {
+            Self::Person(name) | Self::PersonsAgents(name) => Some(name),
+            Self::You | Self::Agents => None,
+        }
+    }
+
+    fn same_side(&self, other: &Self) -> bool {
+        self == other || self.side().is_some_and(|side| Some(side) == other.side())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BatonHop {
     pub who: Holder,
+    /// The agent that did it, by bare name: one of ours, or the teammate's own.
+    pub agent: Option<String>,
     pub at: u64,
     pub note: Option<String>,
     /// The org's own groups it passed from and to, when it has any.
@@ -41,21 +62,31 @@ impl BatonHop {
     }
 }
 
-/// Who has a Work right now, as its With column says: a holder, or a party outside the org.
+/// Who has a Work right now, or what it waits for, as its With column says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum With {
     Holder(Holder),
+    /// A party outside the org that has stopped it.
     Outside {
         label: String,
         /// The core's free-form brand hint, for the party's mark.
         hint: Option<String>,
     },
+    /// CI, a run or a check it waits to see pass.
+    Check {
+        label: String,
+        hint: Option<String>,
+    },
+    /// Other Work that comes first.
+    Work(String),
+    Nobody,
 }
 
 /// One line of a Work's Activity, newest first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Event {
     pub who: Holder,
+    pub agent: Option<String>,
     pub at: u64,
     pub note: Option<String>,
     pub handoff: Option<Handoff>,
@@ -65,6 +96,7 @@ pub(crate) struct Event {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Handoff {
     pub from: Holder,
+    pub from_agent: Option<String>,
     pub held: u64,
     pub from_group: Option<String>,
     pub to_group: Option<String>,
@@ -111,14 +143,17 @@ pub(crate) struct WorkItem {
     pub since: u64,
     /// The core's one line on where it stands.
     pub line: String,
+    /// What was asked for, as the stream carries it: cut short, on one line.
+    pub request: Option<String>,
     /// Why it is here, when the asker said more than the line.
     pub context: Option<String>,
-    /// The question put to the person, while one waits.
-    pub ask: Option<String>,
     pub requester: Holder,
+    /// The agent that filed it, by bare name.
+    pub requester_agent: Option<String>,
     /// Who answers for it, when the core names someone.
     pub owner: Option<Holder>,
-    /// The agent that has it, by name: never drawn, but a search finds the Work by it.
+    /// The agent that has it, by bare name: only the memo says it, but a search finds the Work
+    /// by it.
     pub owner_agent: Option<String>,
     pub group: Option<String>,
     pub stage: Option<String>,
@@ -130,6 +165,9 @@ pub(crate) struct WorkItem {
     pub outputs: Vec<Output>,
     pub trail: Vec<BatonHop>,
     pub blocker: Option<ExternalBlocker>,
+    /// Whether the core can look at that blocker again on demand.
+    pub can_check: bool,
+    pub internal_wait: Option<InternalWait>,
     /// The agent to steer it through, when one holds it.
     pub agent: Option<String>,
     pub snoozed_until: Option<u64>,
@@ -144,30 +182,84 @@ pub(crate) struct WorkItem {
 }
 
 impl WorkItem {
-    /// Who has it now, and since when they have.
-    pub(crate) fn with(&self) -> (With, u64) {
-        if self.state == WorkState::NeedsYou {
-            return (With::Holder(Holder::You), self.since);
+    /// Who has it now or what it waits for, and since when. Finished Work is with no one.
+    pub(crate) fn with(&self) -> Option<(With, u64)> {
+        match self.state {
+            WorkState::Done => return None,
+            WorkState::NeedsYou => return Some((With::Holder(Holder::You), self.since)),
+            _ => {}
         }
-        if let (WorkState::BlockedExternal, Some(blocker)) = (self.state, &self.blocker) {
-            let outside = With::Outside {
-                label: blocker.label.clone(),
-                hint: blocker.source_hint.clone(),
+        if let Some(wait) = &self.internal_wait {
+            let with = match wait.kind {
+                InternalWaitKind::Unassigned => With::Nobody,
+                InternalWaitKind::Dependency => With::Work(waited_for(&wait.label)),
             };
-            return (outside, blocker.since);
+            return Some((with, wait.since));
+        }
+        if let Some(blocker) = &self.blocker {
+            let hint = blocker.source_hint.clone();
+            let with = match self.state {
+                WorkState::BlockedExternal => With::Outside {
+                    label: blocker.label.clone(),
+                    hint,
+                },
+                _ => With::Check {
+                    label: waited_for(&blocker.label),
+                    hint,
+                },
+            };
+            return Some((with, blocker.since));
         }
         if let (WorkState::WithOthers, Some(owner)) = (self.state, &self.owner) {
-            return (With::Holder(owner.clone()), self.since);
+            return Some((With::Holder(owner.clone()), self.since));
+        }
+        if let (WorkState::Running, Some(owner)) = (self.state, &self.owner) {
+            let since = (self.trail.iter().rev())
+                .take_while(|hop| hop.who == *owner && hop.agent == self.owner_agent)
+                .last()
+                .map_or(self.since, |hop| hop.at);
+            return Some((With::Holder(owner.clone()), since));
         }
         if let Some(last) = self.trail.last() {
             let since = (self.trail.iter().rev())
                 .take_while(|hop| hop.who == last.who)
                 .last()
                 .map_or(last.at, |hop| hop.at);
-            return (With::Holder(last.who.clone()), since);
+            return Some((With::Holder(last.who.clone()), since));
         }
         let holder = (self.owner.clone()).unwrap_or_else(|| self.requester.clone());
-        (With::Holder(holder), self.since)
+        Some((With::Holder(holder), self.since))
+    }
+
+    /// The agent behind [`Self::with`]'s holder, by bare name.
+    pub(crate) fn with_agent(&self) -> Option<&str> {
+        let (With::Holder(holder), _) = self.with()? else {
+            return None;
+        };
+        if self.owner.as_ref() == Some(&holder) {
+            return self.owner_agent.as_deref();
+        }
+        (self.trail.last())
+            .filter(|hop| hop.who == holder)
+            .and_then(|hop| hop.agent.as_deref())
+    }
+
+    /// Nobody has it, so there is no one to watch, open or steer.
+    pub(crate) fn unowned(&self) -> bool {
+        (self.internal_wait.as_ref()).is_some_and(|wait| wait.kind == InternalWaitKind::Unassigned)
+    }
+
+    /// Whether a teammate, or an agent of theirs, has it now.
+    pub(crate) fn with_teammate(&self) -> bool {
+        let owner = self.owner.as_ref().and_then(Holder::side);
+        owner.is_some() && !matches!(self.state, WorkState::NeedsYou | WorkState::Done)
+    }
+
+    /// Who finished it, once it is done.
+    pub(crate) fn finisher(&self) -> Option<(&Holder, Option<&str>)> {
+        (self.trail.last())
+            .filter(|_| self.state == WorkState::Done)
+            .map(|hop| (&hop.who, hop.agent.as_deref()))
     }
 
     /// How many times it changed hands or moved between org groups.
@@ -184,7 +276,8 @@ impl WorkItem {
             .chain(self.trail.iter().map(|hop| &hop.who))
             .chain(self.owner.iter());
         for who in all {
-            if Some(who) != besides && !seen.contains(who) {
+            let known = besides.into_iter().chain(&seen);
+            if !known.into_iter().any(|held| held.same_side(who)) {
                 seen.push(who.clone());
             }
         }
@@ -204,6 +297,7 @@ impl WorkItem {
                     held_since = hop.at;
                     Handoff {
                         from: before.who.clone(),
+                        from_agent: before.agent.clone(),
                         held: hop.at.saturating_sub(start),
                         from_group: hop.from.clone(),
                         to_group: hop.to.clone(),
@@ -212,6 +306,7 @@ impl WorkItem {
                 });
             events.push(Event {
                 who: hop.who.clone(),
+                agent: hop.agent.clone(),
                 at: hop.at,
                 note: hop.note.clone(),
                 handoff,
@@ -224,7 +319,7 @@ impl WorkItem {
 }
 
 fn is_handoff(before: &BatonHop, hop: &BatonHop) -> bool {
-    before.who != hop.who
+    !before.who.same_side(&hop.who)
         || matches!(
             (hop.from.as_deref(), hop.to.as_deref()),
             (Some(from), Some(to)) if from != to
@@ -235,7 +330,7 @@ fn is_handoff(before: &BatonHop, hop: &BatonHop) -> bool {
 pub(crate) struct WorkBoard {
     pub needs_you: Vec<WorkItem>,
     pub snoozed: Vec<WorkItem>,
-    /// Everything moving, or done today, newest first.
+    /// Everything moving, then done today: by state, newest first within each.
     pub radar: Vec<WorkItem>,
     /// Tasks dropped today, kept so a drop can be undone.
     pub dropped: Vec<WorkItem>,
@@ -259,6 +354,7 @@ pub(crate) struct Sources<'a> {
     pub tasks: Option<&'a ProjectTasks>,
     /// The project's calls, those the person just answered left out.
     pub calls: Vec<&'a PersonCall>,
+    pub pages: &'a crate::pages::Pages,
     /// Where today starts on the person's clock, Unix ms.
     pub today: u64,
 }
@@ -275,7 +371,7 @@ pub(crate) fn project(from: Sources) -> WorkBoard {
         if item.state == WorkState::NeedsYou && item.ask_id.as_deref().is_some_and(answered) {
             continue;
         }
-        let shown = of_item(item, call.copied(), &holders);
+        let shown = of_item(item, call.copied(), &holders, from.pages);
         match shown.state {
             WorkState::NeedsYou => board.needs_you.push(shown),
             WorkState::Done if !item.is_done_today() => {}
@@ -288,8 +384,9 @@ pub(crate) fn project(from: Sources) -> WorkBoard {
             .then(one.since.cmp(&other.since))
     });
     board.radar.sort_by(|one, other| {
-        (other.since)
-            .cmp(&one.since)
+        (one.state.sort_rank())
+            .cmp(&other.state.sort_rank())
+            .then(other.since.cmp(&one.since))
             .then_with(|| one.key.cmp(&other.key))
     });
     board.snoozed = snoozed(&from);
@@ -313,12 +410,17 @@ fn of_item(
     item: &WorkStreamItem,
     call: Option<&PersonCall>,
     holders: &HashMap<u64, Option<&str>>,
+    listed_pages: &crate::pages::Pages,
 ) -> WorkItem {
     let trail = (item.baton_history.iter())
         .map(|hop| BatonHop {
             who: holder_of(&hop.actor, hop.agent),
+            agent: match hop.agent {
+                true => agent_name(&hop.actor),
+                false => hop.through.as_deref().and_then(agent_name),
+            },
             at: hop.at,
-            note: Some(hop.summary.clone()).filter(|words| !words.trim().is_empty()),
+            note: hop_note(&hop.summary, hop.through.as_deref()),
             from: hop.from_group.clone(),
             to: hop.to_group.clone(),
         })
@@ -343,14 +445,24 @@ fn of_item(
         production: item.trust_tier == WorkTrustTier::Production,
         since: item.updated_at,
         line: item.one_line_summary.clone(),
-        context: call.and_then(context_of).or_else(|| item.details.clone()),
-        ask: (call.filter(|_| item.state == WorkState::NeedsYou)).map(|call| call.question.clone()),
+        request: item.details.clone().filter(|_| item.task_id.is_some()),
+        context: (call.and_then(context_of))
+            .or_else(|| (item.details.as_deref().map(plain)).filter(|_| item.task_id.is_none())),
         requester: (item.requester.as_deref())
             .map_or(Holder::You, |name| holder_of(name, item.requester_agent)),
+        requester_agent: (item.requester.as_deref())
+            .filter(|_| item.requester_agent)
+            .and_then(agent_name),
         owner: (item.owner.as_deref())
             .filter(|name| !name.trim().is_empty())
-            .map(|name| holder_of(name, item.state != WorkState::WithOthers)),
-        owner_agent: (item.owner.clone()).filter(|_| item.state != WorkState::WithOthers),
+            .map(|name| match holder_of(name, item.owner_agent) {
+                Holder::Person(name) if item.owner_through.is_some() => Holder::PersonsAgents(name),
+                holder => holder,
+            }),
+        owner_agent: match item.owner_agent {
+            true => item.owner.as_deref().and_then(agent_name),
+            false => item.owner_through.as_deref().and_then(agent_name),
+        },
         group: item.group.clone(),
         stage: item.stage.clone(),
         choices: (item.quick_actions.iter())
@@ -368,11 +480,15 @@ fn of_item(
         outputs: (item.artifact_ids.iter())
             .map(|id| Output {
                 page: id.clone(),
-                title: (pages.iter().find(|page| &page.id == id)).map(|page| page.title.clone()),
+                title: (pages.iter().find(|page| &page.id == id))
+                    .map(|page| page.title.clone())
+                    .or_else(|| listed_pages.page(id).map(|page| page.title.clone())),
             })
             .collect(),
         trail,
         blocker: item.external_blocker.clone(),
+        can_check: item.can_check_external(),
+        internal_wait: item.internal_wait.clone(),
         agent: call.map(|call| call.asker.agent_id.clone()).or(row_agent),
         snoozed_until: None,
         dropped: None,
@@ -391,6 +507,41 @@ fn holder_of(name: &str, agent: bool) -> Holder {
     }
 }
 
+/// An agent's own name, or none when the core could only say it was one of them.
+fn agent_name(name: &str) -> Option<String> {
+    let bare = name.trim().trim_start_matches('@');
+    (!bare.is_empty() && bare != "Agents").then(|| bare.to_owned())
+}
+
+/// What a hop did. The core's words for a teammate's hop open with their agent, which the line
+/// already names.
+fn hop_note(summary: &str, through: Option<&str>) -> Option<String> {
+    let summary = summary.trim();
+    let named = through.map(|name| format!("@{}", name.trim_start_matches('@')));
+    let told = match summary.split_once(" · ") {
+        Some((who, rest)) if named.as_deref().is_some_and(|name| opens_with(who, name)) => rest,
+        None if named
+            .as_deref()
+            .is_some_and(|name| opens_with(summary, name)) =>
+        {
+            ""
+        }
+        _ => summary,
+    };
+    match (told.is_empty(), summary.is_empty()) {
+        (false, _) => Some(told.to_owned()),
+        (true, false) => Some(t!("Picked up work").to_owned()),
+        (true, true) => None,
+    }
+}
+
+/// Whether `label` is only the agent `name`, with or without its harness in brackets.
+fn opens_with(label: &str, name: &str) -> bool {
+    label
+        .strip_prefix(name)
+        .is_some_and(|rest| rest.is_empty() || (rest.starts_with(" (") && rest.ends_with(')')))
+}
+
 /// A name fit for a row: an address keeps only what comes before its `@`.
 fn shown_name(name: &str) -> String {
     match name.split_once('@') {
@@ -399,18 +550,39 @@ fn shown_name(name: &str) -> String {
     }
 }
 
+/// What a wait is for: its row already says Waiting, so the core's words start past that.
+fn waited_for(label: &str) -> String {
+    let what = label.strip_prefix("Waiting on ").unwrap_or(label);
+    let mut letters = what.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => String::new(),
+    }
+}
+
 fn context_of(call: &PersonCall) -> Option<String> {
-    (call.context.clone())
+    (call.context.as_deref().map(plain))
         .or_else(|| (call.headline != call.name()).then(|| call.headline.clone()))
         .filter(|words| !words.trim().is_empty())
 }
 
+/// `text` with its markdown taken off, for lines drawn as plain words.
+fn plain(text: &str) -> String {
+    let words = sikemux_markdown::words(text);
+    match words.trim() {
+        "" => text.to_owned(),
+        words => words.to_owned(),
+    }
+}
+
 fn proof_of(call: &PersonCall) -> Vec<String> {
     let mut proof: Vec<String> = (call.evidence.iter())
-        .map(|evidence| evidence.what.clone())
+        .map(|evidence| plain(&evidence.what))
         .collect();
-    proof.extend((call.assumption.iter()).map(|assumed| t!("Assumes {what}", what = assumed)));
-    proof.extend((call.against.iter()).map(|against| t!("Against: {what}", what = against)));
+    proof.extend(
+        (call.assumption.iter()).map(|assumed| t!("Assumes {what}", what = plain(assumed))),
+    );
+    proof.extend((call.against.iter()).map(|against| t!("Against: {what}", what = plain(against))));
     proof
 }
 
@@ -434,9 +606,10 @@ fn snoozed(from: &Sources) -> Vec<WorkItem> {
                 production: call.action.is_some(),
                 since: call.raised_at,
                 line: call.question.clone(),
+                request: None,
                 context: context_of(call),
-                ask: Some(call.question.clone()),
                 requester: requester.clone(),
+                requester_agent: None,
                 owner: None,
                 owner_agent: None,
                 group: None,
@@ -447,12 +620,15 @@ fn snoozed(from: &Sources) -> Vec<WorkItem> {
                 outputs: Vec::new(),
                 trail: vec![BatonHop {
                     who: requester,
+                    agent: None,
                     at: call.raised_at,
                     note: None,
                     from: None,
                     to: None,
                 }],
                 blocker: None,
+                can_check: false,
+                internal_wait: None,
                 agent: Some(call.asker.agent_id.clone()),
                 snoozed_until: call.snoozed_until,
                 dropped: None,
@@ -489,9 +665,10 @@ fn dropped(from: &Sources) -> Vec<WorkItem> {
                 production: false,
                 since: row.since,
                 line: why.clone().unwrap_or_else(|| t!("Dropped").to_owned()),
+                request: None,
                 context: None,
-                ask: None,
                 requester: Holder::You,
+                requester_agent: None,
                 owner: None,
                 owner_agent: None,
                 group: None,
@@ -502,6 +679,8 @@ fn dropped(from: &Sources) -> Vec<WorkItem> {
                 outputs: Vec::new(),
                 trail: Vec::new(),
                 blocker: None,
+                can_check: false,
+                internal_wait: None,
                 agent: row.holder.as_ref().map(|holder| holder.agent_id.clone()),
                 snoozed_until: None,
                 dropped: Some(why.unwrap_or_default()),

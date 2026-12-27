@@ -443,16 +443,7 @@ fn row(
         .items_baseline()
         .gap(SPACE_2)
         .child(agent.label.to_owned())
-        .children(custom.then(|| {
-            div()
-                .px(SPACE_1H)
-                .rounded(theme::radius_1())
-                .border_1()
-                .border_color(t.line_soft)
-                .text_size(theme::ui_text(TEXT_2XS_H))
-                .text_color(t.text_tertiary)
-                .child(t!("Custom"))
-        }))
+        .children(custom.then(|| ui::Tag::new(t!("Custom"))))
         .children(
             shown
                 .and_then(|found| found.version.clone())

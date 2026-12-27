@@ -6,13 +6,13 @@ use std::rc::Rc;
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    px, AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_view::workspace::AgentWorktree;
 
 use crate::icons::Icon;
-use crate::theme::{Tokens, SPACE_2, TEXT_2XS};
+use crate::theme::{Tokens, TEXT_XS};
 use crate::ui;
 
 /// Where the chat stands with a worktree.
@@ -51,14 +51,17 @@ pub fn state(
     (is_repo && !started).then_some(Switch::Choosing { on })
 }
 
-fn about(switch: &Switch) -> String {
-    match switch {
-        Switch::Choosing { on: true } => t!("The first message starts this chat in a new git worktree on its own branch. Click to stay in the project folder.").into(),
-        Switch::Choosing { on: false } => t!("Click to start this chat in a new git worktree on its own branch.").into(),
-        Switch::Always => t!("Hand off always works in a git worktree of its own.").into(),
-        Switch::Preparing { step } => format!("{step}…"),
-        Switch::In { branch, path } => {
-            t!("Working in worktree {branch} at {path}", branch = branch, path = path)
+impl Switch {
+    /// What its tooltip says of it.
+    pub fn about(&self) -> String {
+        match self {
+            Switch::Choosing { on: true } => t!("The first message starts this chat in a new git worktree on its own branch. Click to stay in the project folder.").into(),
+            Switch::Choosing { on: false } => t!("Click to start this chat in a new git worktree on its own branch.").into(),
+            Switch::Always => t!("Hand off always works in a git worktree of its own.").into(),
+            Switch::Preparing { step } => format!("{step}…"),
+            Switch::In { branch, path } => {
+                t!("Working in worktree {branch} at {path}", branch = branch, path = path)
+            }
         }
     }
 }
@@ -71,51 +74,27 @@ pub fn toggle(id: impl Into<SharedString>, switch: &Switch, flip: Flip, cx: &App
     let t = Tokens::get(cx).clone();
     let on = !matches!(switch, Switch::Choosing { on: false });
     let settable = matches!(switch, Switch::Choosing { .. });
-    let label = match switch {
-        Switch::In { branch, .. } => branch.clone(),
-        _ => t!("worktree").into(),
-    };
     BaseButton::new(id.into())
         .accessibility_label(t!("Worktree"))
         .selected(on)
         .disabled(!settable)
-        .h(px(26.))
-        .max_w(px(220.))
-        .px(SPACE_2)
+        .h(px(24.))
+        .flex_none()
         .flex()
         .items_center()
         .gap(px(5.))
-        .rounded_full()
-        .text_size(crate::theme::ui_text(TEXT_2XS))
+        .text_size(crate::theme::ui_text(TEXT_XS))
         .text_color(match switch {
             Switch::Always => t.accent,
             _ if on => t.text_primary,
             _ => t.text_tertiary,
         })
-        .when(matches!(switch, Switch::Always), |toggle| {
-            toggle.bg(Hsla {
-                a: 0.16,
-                ..t.accent
-            })
-        })
         .when(settable, |toggle| {
-            toggle.hover(move |style| {
-                style.bg(Hsla {
-                    a: 0.07,
-                    ..t.text_primary
-                })
-            })
+            toggle.hover(move |style| style.text_color(t.text_primary))
         })
-        .tooltip(ui::tooltip(about(switch)))
+        .tooltip(ui::tooltip(switch.about()))
         .on_click(move |_, window, cx| flip(window, cx))
-        .child(ui::icon(Icon::Git, 12.).text_color(if on { t.accent } else { t.text_tertiary }))
-        .child(
-            div()
-                .min_w_0()
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .child(label),
-        )
+        .child(ui::icon(Icon::Git, 11.).text_color(if on { t.accent } else { t.text_tertiary }))
+        .child(t!("worktree"))
         .into_any_element()
 }

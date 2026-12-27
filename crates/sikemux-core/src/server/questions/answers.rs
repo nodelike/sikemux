@@ -108,12 +108,30 @@ pub(crate) async fn answer_from_client(
         }
     }
     if !fallback.is_empty() {
-        answer_all(core, AnswersParams { answers: fallback })
-            .await
+        let taken = take_answers(core, AnswersParams { answers: fallback })
             .map_err(crate::server::CoreError::from)?;
+        let bg = core.clone();
+        let mut delivering = tokio::spawn(async move { deliver_taken(&bg, taken).await });
+        match tokio::time::timeout(ANSWER_WAITS_FOR_DELIVERY, &mut delivering).await {
+            Ok(reached) => reached
+                .unwrap_or(Ok(()))
+                .map_err(crate::server::CoreError::from)?,
+            Err(_) => {
+                tokio::spawn(async move {
+                    if let Ok(Err(error)) = delivering.await {
+                        eprintln!(
+                            "sikemux core: an answered question did not reach its asker, so it is open again: {error}"
+                        );
+                    }
+                });
+            }
+        }
     }
     Ok(())
 }
+
+/// How long answering a question waits for downstream delivery before returning promptly.
+const ANSWER_WAITS_FOR_DELIVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
 pub(crate) trait AnswerParamsExt: Sized {
     /// Writes the files and context into `answer`: what was typed, the files, then the context,
@@ -144,7 +162,16 @@ impl AnswerParamsExt for AnswerParams {
 /// The person's answers to questions asked together. Each asker gets all of
 /// its answers in one message, so the first does not start a turn before the
 /// rest arrive.
-pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> Result<(), String> {
+pub(crate) async fn answer_all(core: &Arc<Core>, params: AnswersParams) -> Result<(), String> {
+    let taken = take_answers(core, params)?;
+    deliver_taken(core, taken).await
+}
+
+type TakenAnswer = (Question, AnswerParams, String);
+
+/// Synchronously validates and marks the questions answered, emitting view/question updates
+/// immediately before any slow downstream delivery runs.
+fn take_answers(core: &Arc<Core>, mut params: AnswersParams) -> Result<Vec<TakenAnswer>, String> {
     attach_picked_pictures(core, &mut params.answers);
     params
         .answers
@@ -203,6 +230,11 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
             &question.id,
         );
     }
+    core.changed(What::ViewNow);
+    Ok(taken)
+}
+
+async fn deliver_taken(core: &Arc<Core>, taken: Vec<TakenAnswer>) -> Result<(), String> {
     let reopen = |questions: Vec<Question>| {
         let mut state = core.harness().questions.state.locked();
         state.answered.retain(|answered| {
@@ -226,6 +258,7 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
         for (project, task_id, ask_id) in relink {
             crate::server::board::link_ask(core, &project, task_id, &ask_id);
         }
+        core.changed(What::ViewNow);
     };
     // Each answer as the asker gets it, with what was done about it when that is not the answer itself.
     let mut letters: Vec<Letter> = Vec::new();
@@ -296,7 +329,8 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
             && done
                 .as_deref()
                 .is_some_and(|d| d.starts_with("The person turned it down"));
-        if !approval_declined {
+        let choice_declined = !settled_approval && is_decline_answer(&question, &given, &text);
+        if !approval_declined && !choice_declined {
             core.space()
                 .taint()
                 .clear_for_person_answer(&question.agent_id);
@@ -414,7 +448,14 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
             }
         }
         for letter in own {
-            copy_to_lead(core, &letter.question, &letter.text).await;
+            if matches!(letter.question.stage, Stage::Person { lead: Some(_), .. }) {
+                let core = core.clone();
+                let question = letter.question.clone();
+                let text = letter.text.clone();
+                tokio::spawn(async move {
+                    copy_to_lead(&core, &question, &text).await;
+                });
+            }
         }
     }
     crate::server::finished::moved(core);
@@ -466,6 +507,36 @@ pub(super) fn answered(question: &Question, question_text: &str) -> messages::An
         asker_id: question.agent_id.clone(),
         cli: question.cli.clone(),
     }
+}
+
+/// Returns true when the person's response to a contextual (non-approval) ask is a clear decline
+/// or dismissal, which must not clear `read_untrusted` taint on the asking agent.
+fn is_decline_answer(question: &Question, given: &AnswerParams, text: &str) -> bool {
+    let candidate = given
+        .choice
+        .and_then(|idx| question.choices.get(idx))
+        .map(|choice| choice.label.as_str())
+        .unwrap_or(text);
+    let normalized = candidate.trim().to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "decline"
+            | "declined"
+            | "cancel"
+            | "cancelled"
+            | "canceled"
+            | "reject"
+            | "rejected"
+            | "dismiss"
+            | "discard"
+            | "pass"
+            | "no"
+    ) || normalized.starts_with("decline ")
+        || normalized.starts_with("decline —")
+        || normalized.starts_with("decline:")
+        || normalized.starts_with("no,")
+        || normalized.starts_with("don't ")
+        || normalized.starts_with("do not ")
 }
 
 /// What the person's answer says: the choice they picked, with any words, or their words alone.
@@ -640,5 +711,104 @@ mod answer_integrity_tests {
         assert!(taint.read_private);
         assert!(taint.read_untrusted);
         assert_eq!(taint.allowed_origins, vec!["https://posthog.com"]);
+    }
+
+    #[tokio::test]
+    async fn contextual_ask_decline_preserves_untrusted_taint_while_affirmative_choice_clears_it() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let make_question = |id: &str, agent: &str| Question {
+            id: id.to_owned(),
+            agent_id: agent.to_owned(),
+            name: "Chief".to_owned(),
+            cli: "claude".to_owned(),
+            project: "/tmp/triage-test".to_owned(),
+            header: Some("Triage teammate request".to_owned()),
+            asked: "How should we handle Alice's request?".to_owned(),
+            text: "Choose how to proceed.".to_owned(),
+            choices: vec![
+                QuestionChoice {
+                    label: "Fix in sikemux".into(),
+                    detail: None,
+                    picture: None,
+                    recommended: true,
+                },
+                QuestionChoice {
+                    label: "Decline".into(),
+                    detail: None,
+                    picture: None,
+                    recommended: false,
+                },
+            ],
+            blocked: true,
+            page: None,
+            more_pages: Vec::new(),
+            link: None,
+            tab: None,
+            front: None,
+            opened: Vec::new(),
+            about: None,
+            holds: Vec::new(),
+            approval: None,
+            at: epoch_ms(),
+            stage: Stage::Person { lead: None },
+            from_host: None,
+            from_person: None,
+            relayed: None,
+            relay_taken: false,
+            undelivered: None,
+            dialog: None,
+            task_id: None,
+            work_id: None,
+        };
+
+        // 1. Declining a contextual (non-approval) ask MUST NOT clear `read_untrusted`.
+        let declined_agent = "chief-contextual-decline";
+        core.space()
+            .taint()
+            .mark_untrusted(declined_agent, "teammate_work_request:mem-1");
+        {
+            let mut state = core.harness().questions.state.locked();
+            state
+                .open
+                .push(make_question("q-ctx-decline", declined_agent));
+        }
+        let _ = answer(
+            &core,
+            AnswerParams {
+                id: "q-ctx-decline".into(),
+                choice: Some(1),
+                ..AnswerParams::default()
+            },
+        )
+        .await;
+        assert!(
+            core.space().taint().state(declined_agent).read_untrusted,
+            "Decline on a contextual ask must preserve read_untrusted taint"
+        );
+
+        // 2. Picking an affirmative option on a contextual ask clears `read_untrusted`.
+        let approved_agent = "chief-contextual-approve";
+        core.space()
+            .taint()
+            .mark_untrusted(approved_agent, "teammate_work_request:mem-1");
+        {
+            let mut state = core.harness().questions.state.locked();
+            state
+                .open
+                .push(make_question("q-ctx-approve", approved_agent));
+        }
+        let _ = answer(
+            &core,
+            AnswerParams {
+                id: "q-ctx-approve".into(),
+                choice: Some(0),
+                ..AnswerParams::default()
+            },
+        )
+        .await;
+        assert!(
+            !core.space().taint().state(approved_agent).read_untrusted,
+            "Affirmative choice on a contextual ask should clear read_untrusted taint"
+        );
     }
 }

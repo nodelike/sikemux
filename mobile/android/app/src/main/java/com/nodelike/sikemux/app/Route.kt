@@ -6,6 +6,7 @@ import com.nodelike.sikemux.core.FoundLine
 import com.nodelike.sikemux.core.ServerInvite
 import com.nodelike.sikemux.core.ServerInviteUri
 import com.nodelike.sikemux.home.HomeTab
+import com.nodelike.sikemux.voice.DictateRequest
 
 @Immutable
 sealed interface Route {
@@ -77,6 +78,10 @@ internal sealed interface DeepLinkTarget {
     data class OpenServerInvite(
         val invite: ServerInvite,
     ) : DeepLinkTarget
+
+    data class OpenDictate(
+        val request: DictateRequest,
+    ) : DeepLinkTarget
 }
 
 internal object DeepLinkParser {
@@ -104,6 +109,14 @@ internal object DeepLinkParser {
         val segments = uri.pathSegments.orEmpty()
         return when (host) {
             "stash" -> DeepLinkTarget.OpenStash
+            "dictate" ->
+                DeepLinkTarget.OpenDictate(
+                    DictateRequest(
+                        core = uri.getQueryParameter("core")?.takeIf(String::isNotBlank),
+                        project = uri.getQueryParameter("project")?.takeIf(String::isNotBlank),
+                        source = uri.getQueryParameter("source")?.takeIf(String::isNotBlank),
+                    ),
+                )
             "new-chat" ->
                 DeepLinkTarget.OpenRoute(
                     Route.NewChat(

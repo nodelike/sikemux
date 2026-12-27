@@ -1,0 +1,16 @@
+{
+  "scopeId": "project:org_1:proj_1",
+  "latestEpoch": 1,
+  "members": [
+    {
+      "userId": "user_1",
+      "role": "owner",
+      "keyVersion": 1,
+      "ed25519Pub": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU=",
+      "x25519Pub": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU=",
+      "pqPub": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5",
+      "bindingSignature": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+      "hasCurrentEpochWrap": true
+    }
+  ]
+}

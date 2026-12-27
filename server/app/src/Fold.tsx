@@ -14,9 +14,7 @@ import { useEffect, useState } from "react";
 import { api, problemText, signedInToken } from "./api.ts";
 import { Avatar, PersonAvatar } from "./Avatar.tsx";
 import { DeleteAccount } from "./DeleteAccount.tsx";
-import { useCheer } from "./Field.tsx";
 import { Gate, GateActions, Loading } from "./Frame.tsx";
-import { brandMark, iconMark } from "./marks.ts";
 import { maskEmail } from "./maskEmail.ts";
 import {
   foldRoute,
@@ -26,7 +24,7 @@ import {
 } from "./navigation.ts";
 import { RestoreAccount } from "./RestoreAccount.tsx";
 import { useReverified } from "./Reverify.tsx";
-import { Btn, btnClass, Problem, Txt, useToast } from "./ui.tsx";
+import { Btn, btnClass, Problem, Txt, useToast } from "./kit/index.ts";
 
 const WAITING_KEY = "sikemux.fold";
 const SIGNED_IN_HERE_KEY = "sikemux.signedInHere";
@@ -83,12 +81,11 @@ export function BrokenFoldLink({ onContinue }: { onContinue: () => void }) {
     <Gate
       title="Nothing was brought over"
       lede="This link is missing its security code. Start again from Sikemux Settings."
-      mark={iconMark("link")}
-      scene="sign"
-      tone="failed"
     >
       <GateActions>
-        <Btn onClick={onContinue}>Continue</Btn>
+        <Btn primary onClick={onContinue}>
+          Continue
+        </Btn>
       </GateActions>
     </Gate>
   );
@@ -274,9 +271,10 @@ function Catch({
   if (deleting)
     return (
       <DeleteAccount
-        email={caught.address}
         restorableDays={undefined}
         load={{ state: "loaded", devices: [] }}
+        orgs={[]}
+        follow={() => () => undefined}
         onBack={() => setDeleting(false)}
         onDeleted={onDeleted}
       />
@@ -300,9 +298,6 @@ function Catch({
     <Gate
       title={caught.title}
       lede={caught.words}
-      mark={iconMark("mail")}
-      scene="sign"
-      tone={problem || keepProblem ? "failed" : "waiting"}
       say={
         caught.mustFold ? (
           <Txt bad disabled={busy} onClick={() => setDeleting(true)}>
@@ -319,6 +314,7 @@ function Catch({
       <Problem>{problem ?? keepProblem}</Problem>
       <GateActions>
         <Btn
+          primary
           disabled={busy || keeping}
           busy={busy}
           onClick={() =>
@@ -329,7 +325,6 @@ function Catch({
         </Btn>
         {caught.mustFold ? (
           <Btn
-            quiet
             disabled={busy}
             onClick={() => void signOut({ redirectUrl: "/" })}
           >
@@ -337,7 +332,6 @@ function Catch({
           </Btn>
         ) : (
           <Btn
-            quiet
             disabled={busy || keeping}
             busy={keeping}
             onClick={() => void keepNew()}
@@ -387,7 +381,6 @@ function ConfirmFold({
 }) {
   const { getToken, signOut } = useAppAuth();
   const { user } = useAppUser();
-  const cheer = useCheer();
   const say = useToast();
   const [read, setRead] = useState<Read>({ state: "loading" });
   const [busy, setBusy] = useState(false);
@@ -456,9 +449,6 @@ function ConfirmFold({
             ? "You're signed into the destination account here. Switch to your work browser space or sign in with the account holding the seat."
             : read.problem
         }
-        mark={read.sameAccount ? iconMark("mail") : iconMark("link")}
-        scene="sign"
-        tone="failed"
         say={
           canSwitch
             ? undefined
@@ -471,22 +461,19 @@ function ConfirmFold({
           {canSwitch ? (
             <>
               {seatComing ? (
-                <Btn onClick={copyLink}>
+                <Btn primary onClick={copyLink}>
                   {copied ? "Link copied" : "Copy link"}
                 </Btn>
               ) : null}
-              <Btn
-                quiet={seatComing}
-                onClick={() => void signOut({ redirectUrl: "/" })}
-              >
+              <Btn onClick={() => void signOut({ redirectUrl: "/" })}>
                 Sign in with another account
               </Btn>
-              <Btn quiet onClick={onCancel}>
-                Cancel
-              </Btn>
+              <Btn onClick={onCancel}>Cancel</Btn>
             </>
           ) : (
-            <Btn onClick={onCancel}>Continue</Btn>
+            <Btn primary onClick={onCancel}>
+              Continue
+            </Btn>
           )}
         </GateActions>
       </Gate>
@@ -498,18 +485,16 @@ function ConfirmFold({
       <Gate
         title={read.title}
         lede={read.words}
-        mark={brandMark}
-        scene="sign"
-        tone="worked"
         say={read.fromApp ? "You can close this tab." : undefined}
       >
         <GateActions>
           {read.fromApp ? (
-            <a className={btnClass({})} href="sikemux://">
+            <a className={btnClass({ primary: true })} href="sikemux://">
               Back to Sikemux
             </a>
           ) : (
             <Btn
+              primary
               onClick={() =>
                 seatComing ? void signOut({ redirectUrl: "/team" }) : onDone()
               }
@@ -529,7 +514,6 @@ function ConfirmFold({
     try {
       await run();
       dropWaiting();
-      cheer();
       setRead({
         state: "done",
         title: preview.doneTitle,
@@ -553,13 +537,7 @@ function ConfirmFold({
     "Kept account";
 
   return (
-    <Gate
-      title={preview.title}
-      lede={preview.words}
-      mark={iconMark("users")}
-      scene="sign"
-      tone={problem ? "failed" : "waiting"}
-    >
+    <Gate title={preview.title} lede={preview.words}>
       {confirm}
       <div className="twos">
         <div className="twos-side">
@@ -596,10 +574,10 @@ function ConfirmFold({
       </div>
       <Problem>{problem}</Problem>
       <GateActions>
-        <Btn busy={busy} onClick={() => void bring()}>
+        <Btn primary busy={busy} onClick={() => void bring()}>
           {seatComing ? "Bring seat" : "Bring it here"}
         </Btn>
-        <Btn quiet disabled={busy} onClick={onCancel}>
+        <Btn disabled={busy} onClick={onCancel}>
           Cancel
         </Btn>
       </GateActions>
@@ -607,14 +585,14 @@ function ConfirmFold({
   );
 }
 
-/** "Bring it here" where an org is started: a seat another of the person's accounts holds. */
+/** "Move it here" where an org is started: a seat another of the person's accounts holds. */
 export function BringSeat() {
   const { start, busy, problem, confirm } = useStartFold();
   return (
     <>
       {confirm}
       <Txt disabled={busy} onClick={() => void start("seat")}>
-        Bring it here
+        Move it here.
       </Txt>
       <Problem>{problem}</Problem>
     </>

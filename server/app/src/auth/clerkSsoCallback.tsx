@@ -1,10 +1,9 @@
 import { HandleSSOCallback, useSignIn, useSignUp } from "@clerk/react";
 import { explain, ssoNext } from "../shared/account/account";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
-
-import { brandMark } from "../marks.ts";
 import { noteSignInProblem } from "../navigation.ts";
-import { Hero, Txt } from "../ui.tsx";
+import { Txt } from "../kit/index.ts";
+import { Gate, GateActions } from "../Frame.tsx";
 import ClerkSignIn, { UNSUPPORTED_SIGN_IN } from "./clerkSignIn.tsx";
 
 /** A new account may first ask the person to prove they're human, in the widget Clerk draws inside the callback. */
@@ -84,7 +83,7 @@ export default function ClerkSsoCallback({
   }
 
   return (
-    <Hero
+    <Gate
       title={
         handoff
           ? "Sending a code…"
@@ -92,20 +91,16 @@ export default function ClerkSsoCallback({
             ? "Creating your account…"
             : "Signing you in…"
       }
-      mark={brandMark}
-      scene="sign"
-      tone="waiting"
+      waiting
     >
-      <div className="do">
-        <HandleSSOCallback
-          navigateToApp={done}
-          navigateToSignIn={() => setHandoff("signIn")}
-          navigateToSignUp={() => setHandoff("signUp")}
-        />
-        <div>
-          <Txt onClick={back}>Back to sign in</Txt>
-        </div>
-      </div>
-    </Hero>
+      <HandleSSOCallback
+        navigateToApp={done}
+        navigateToSignIn={() => setHandoff("signIn")}
+        navigateToSignUp={() => setHandoff("signUp")}
+      />
+      <GateActions>
+        <Txt onClick={back}>Back to sign in</Txt>
+      </GateActions>
+    </Gate>
   );
 }

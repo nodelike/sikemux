@@ -8,8 +8,12 @@
 //! `?ask=<ask>` the one that ask links, as its card does.
 //! `sikemux://take-over/<ask>` takes over the live browser tab that ask hands over, as its
 //! card's Take over does, for the notch.
+//! `sikemux://open-ask/<ask>` opens that ask beside its chat, as its card's Open ask does, for the
+//! notch.
 //! `sikemux://ask/<number>` opens one of the person's asks, as its card on the board does.
 //! `sikemux://install-mod?repo=<owner>/<name>` asks the person to install a mod from GitHub.
+//! `sikemux://project/<id>` brings forward the project an organization shares under that id, as
+//! the web console's Open in Sikemux does.
 //! `sikemux://theme?data=<base64url>` asks the person to save and wear a theme from the web editor.
 //! `sikemux://server?url=<origin>` asks the person to add a company's own Sikemux server.
 //! `sikemux://join#<token>` accepts an org invite on the signed-in account.
@@ -20,9 +24,11 @@ use gpui_kit::{App, Context, Entity, Window};
 use url::Url;
 
 use crate::core;
+use crate::hosts::{HostChoice, Place};
 use crate::toast;
 use crate::workbench::Workbench;
 use sikemux_calls::call;
+use sikemux_calls::layout::ActivateProjectParams;
 use sikemux_calls::workspace::SessionChoice;
 
 /// An agent's chat a link asks to take up again.
@@ -92,15 +98,15 @@ pub(crate) fn artifact_link(link: &str) -> Option<(String, Option<String>)> {
     Some((page.to_owned(), ask.map(|(_, ask)| ask.into_owned())))
 }
 
-/// The ask a `sikemux://take-over/<ask>` link names.
-fn take_over_link(link: &str) -> Option<String> {
+/// The id a `sikemux://<kind>/<id>` link names.
+fn id_link(kind: &str, link: &str) -> Option<String> {
     let url = Url::parse(link).ok()?;
-    if url.scheme() != "sikemux" || url.host_str() != Some("take-over") {
+    if url.scheme() != "sikemux" || url.host_str() != Some(kind) {
         return None;
     }
-    let ask = url.path_segments()?.find(|part| !part.is_empty())?;
+    let id = url.path_segments()?.find(|part| !part.is_empty())?;
     Some(
-        percent_encoding::percent_decode_str(ask)
+        percent_encoding::percent_decode_str(id)
             .decode_utf8_lossy()
             .into_owned(),
     )
@@ -130,7 +136,7 @@ fn join_link(link: &str) -> Option<String> {
 /// Linux hands over, brings the window forward. What is handed over while the app is still
 /// opening waits for its window.
 pub fn follow_opened(
-    bench: Entity<Workbench>,
+    store: Entity<crate::store::AppStore>,
     mut opened: tokio::sync::mpsc::UnboundedReceiver<Vec<String>>,
     cx: &mut App,
 ) {
@@ -138,12 +144,16 @@ pub fn follow_opened(
         while let Some(urls) = opened.recv().await {
             let (files, links): (Vec<_>, Vec<_>) =
                 urls.into_iter().partition(|url| url.starts_with("file:"));
-            let paths = files
+            let paths: Vec<PathBuf> = files
                 .iter()
                 .filter_map(|file| Url::parse(file).ok()?.to_file_path().ok())
                 .collect();
-            bench.update(cx, |bench, cx| {
-                let forward = files.is_empty() || !links.is_empty();
+            let forward = files.is_empty() || !links.is_empty();
+            let target = cx.update(|cx| store.read(cx).route_target(None, None, None));
+            let Some((_, _, bench)) = target else {
+                continue;
+            };
+            let _ = bench.update(cx, |bench, cx| {
                 bench.open_handed_paths(paths, cx);
                 for link in links {
                     follow(bench, &link, cx);
@@ -176,8 +186,14 @@ pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
             None => bench.open_page(&page, None, bench.target(), cx),
         };
     }
-    if let Some(ask) = take_over_link(link) {
+    if let Some(ask) = id_link("open-ask", link) {
+        return bench.open_ask(&ask, cx);
+    }
+    if let Some(ask) = id_link("take-over", link) {
         return bench.take_over_call_tab(&ask, cx);
+    }
+    if let Some(id) = id_link("project", link) {
+        return open_org_project(bench, &id, cx);
     }
     if let Some(token) = join_link(link) {
         return bench.join_org_by_token(token, cx);
@@ -258,6 +274,29 @@ pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
         },
         cx,
     );
+}
+
+/// Brings an organization's project on this host forward, by the id the organization knows it by.
+fn open_org_project(bench: &mut Workbench, id: &str, cx: &mut Context<Workbench>) {
+    let project = bench
+        .projects_at(&Place::This)
+        .iter()
+        .find(|project| {
+            (project.org_project.as_ref()).is_some_and(|link| link.org_project_id == id)
+        })
+        .map(|project| project.id.clone());
+    let Some(project) = project else {
+        return bench.notify(
+            toast::error(t!(
+                "That project isn't in Sikemux on this computer. Sign in with the account that can open it."
+            )),
+            cx,
+        );
+    };
+    bench.choose_host(HostChoice::This, cx);
+    bench.follow_space_of(&project, cx);
+    core::Target::here(&bench.asks)
+        .call_typed::<call::ActivateProject>(ActivateProjectParams { project });
 }
 
 /// Takes the chat up again on this host's core, opening its folder as a project first when

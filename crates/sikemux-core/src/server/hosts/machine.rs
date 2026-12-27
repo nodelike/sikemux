@@ -13,7 +13,7 @@ use sikemux_process::machine;
 use sikemux_process::memory_pressure::Pressure;
 use sikemux_process::sync::Locked;
 use sikemux_view::changed::Topic;
-use sikemux_view::device::HostKind;
+use sikemux_view::device::{HostKind, ShedDrainState, ShedMeta};
 
 use crate::agent_accounts::status::AgentStatus as AccountStatus;
 use crate::agent_accounts::{unpaid, usage};
@@ -142,6 +142,14 @@ pub(crate) struct HostStatus {
     pub clis: Vec<CliRoom>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub browser_home: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser_headless: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shed: Option<ShedMeta>,
 }
 
 impl HostStatus {
@@ -178,6 +186,24 @@ impl HostStatus {
         self.capabilities
             .iter()
             .any(|entry| entry.eq_ignore_ascii_case(capability))
+    }
+
+    pub(crate) fn is_org_shed(&self) -> bool {
+        self.shed.is_some()
+    }
+
+    pub(crate) fn is_shed_draining(&self) -> bool {
+        self.shed
+            .as_ref()
+            .is_some_and(|shed| shed.drain_state != ShedDrainState::Active)
+    }
+
+    pub(crate) fn is_healthy_shed_for_org(&self, org_id: Option<&str>) -> bool {
+        self.shed.as_ref().is_some_and(|shed| {
+            shed.drain_state == ShedDrainState::Active
+                && (org_id.map(str::trim).filter(|id| !id.is_empty()))
+                    .is_none_or(|org| shed.is_of(org))
+        })
     }
 
     pub(crate) fn pressure_hint(&self) -> Option<String> {
@@ -531,12 +557,21 @@ fn cached_tools() -> Vec<String> {
 
 fn cached_capabilities(core: &Core) -> Vec<String> {
     let mut caps = BOOT_CAPS.get_or_init(probe_boot_capabilities).clone();
+    let mut changed = false;
     if core.window().is_open() {
         for cap in ["browser", "desk"] {
             if !caps.iter().any(|seen| seen == cap) {
                 caps.push(cap.to_owned());
+                changed = true;
             }
         }
+    } else if core.headless_browser().is_available_for(core)
+        && !caps.iter().any(|seen| seen == "browser-headless")
+    {
+        caps.push("browser-headless".to_owned());
+        changed = true;
+    }
+    if changed {
         caps.sort();
     }
     caps
@@ -917,7 +952,7 @@ pub(crate) fn status_here(core: &Core) -> HostStatus {
         protocol_gen: PROTOCOL_GEN,
         os: std::env::consts::OS.to_owned(),
         arch: machine::native_arch().to_owned(),
-        kind: Some(super::super::host::kind()),
+        kind: Some(core.host_mode().host_kind()),
         cores,
         memory_total,
         memory_used,
@@ -930,7 +965,66 @@ pub(crate) fn status_here(core: &Core) -> HostStatus {
         tools: cached_tools(),
         clis: signed_in_clis_here(core, epoch_ms()),
         browser_home: core.window().is_open(),
+        browser_headless: !core.window().is_open()
+            && core.headless_browser().is_available_for(core),
+        tailnet_id: core.tailscale().own_node_id(),
+        addresses: super::own_addresses(core),
+        shed: core.host_mode().shed_meta(),
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TailnetIdParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tailnet_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) addresses: Vec<String>,
+}
+
+/// Pushes this host's current Tailscale node ID and prioritized direct addresses to currently
+/// connected linked hosts so they recognize and direct-dial it over Tailscale without waiting.
+pub(crate) fn broadcast_tailnet_id(core: &Core, tailnet_id: Option<String>) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let params = params_of::<asks::TailnetId>(&TailnetIdParams {
+        tailnet_id,
+        addresses: super::own_addresses(core),
+    });
+    let connections: Vec<iroh::endpoint::Connection> = core
+        .hosts()
+        .state
+        .locked()
+        .connections
+        .values()
+        .cloned()
+        .collect();
+    for connection in connections {
+        let params = params.clone();
+        tokio::spawn(async move {
+            let _ = super::link::ask(
+                &connection,
+                asks::TailnetId::METHOD,
+                params,
+                None,
+                ASK_WAIT,
+                None,
+            )
+            .await;
+        });
+    }
+}
+
+pub(crate) fn tailnet_id_here(
+    core: &Core,
+    host: &str,
+    params: TailnetIdParams,
+) -> super::link::Answer {
+    core.tailscale()
+        .note_host_tailnet_id(core, host, params.tailnet_id, true);
+    super::remember_host_addresses(core, host, &params.addresses, None);
+    Ok(serde_json::Value::Null)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1038,6 +1132,9 @@ async fn fetch_status(core: &Arc<Core>, host: &str) {
                         core.changed(What::Read(Topic::Hosts));
                     }
                 }
+                core.tailscale()
+                    .note_host_tailnet_id(core, host, status.tailnet_id.clone(), true);
+                super::remember_host_addresses(core, host, &status.addresses, None);
                 core.hosts()
                     .machines
                     .record_status_at(host.to_owned(), status, requested_at);

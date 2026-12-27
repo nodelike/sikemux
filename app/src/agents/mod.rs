@@ -5,10 +5,10 @@ use gpui_kit::{
 };
 use sikemux_calls::agent_view::{AgentViewKind, AgentViewParams};
 use sikemux_calls::call;
+use sikemux_view::device::RecentInfo;
 use sikemux_view::prefs::TabRailPage;
 use sikemux_wire::protocol::SessionId;
 
-use crate::agents::limits::limits;
 use crate::agents::rows::AgentRow;
 use crate::agents::terminal_pages::terminals_page;
 use crate::hosts::Place;
@@ -34,6 +34,7 @@ mod derive;
 pub(crate) mod limits;
 pub(crate) mod marble;
 pub mod menu;
+pub(crate) mod numbers;
 pub mod palette;
 mod picker;
 mod recent_row;
@@ -47,10 +48,9 @@ pub(crate) mod tags;
 pub(crate) mod terminal_pages;
 pub(crate) mod tree;
 
-pub use agent_row::counts;
 pub(crate) use agent_row::project_agents_list;
 pub(crate) use chrome::{faded, page_header, page_header_with, rail_empty, EDGE_FADE};
-pub(crate) use derive::{project_agents, DerivedAgents, ProjectAgents};
+pub(crate) use derive::{chief_id, project_agents, DerivedAgents, ProjectAgents};
 
 use agent_row::{agent_row, team_rows, RowDraw, RowSurface};
 use chrome::{files_header, header, other_host, out_of_sight, pages, scope_switch};
@@ -114,9 +114,9 @@ fn page_panel(bench: &Workbench, page: TabRailPage, cx: &mut Context<Workbench>)
     }
 }
 
-fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
-    let project = bench.project();
-    let pins = project
+/// The pinned chats the rail lists, once its trees are worked out for what it shows now.
+fn derived_pins(bench: &Workbench) -> Vec<&RecentInfo> {
+    let pins = (bench.project())
         .filter(|_| !bench.rails.all_projects)
         .map(|project| bench.pinned_of(&project.id))
         .unwrap_or_default();
@@ -131,6 +131,13 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         let derived = derive_agents(bench, &pins, key);
         *bench.rails.derived.borrow_mut() = Some(derived);
     }
+    pins
+}
+
+fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
+    let project = bench.project();
+    let pins = derived_pins(bench);
+    numbers::count_rows(bench);
     let (unseen, snoozed, copy, rows, pinned) = {
         let derived_guard = bench.rails.derived.borrow();
         let Some(derived) = derived_guard.as_ref() else {
@@ -222,6 +229,8 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         recent.extend(other_hosts_line(bench, cx));
     }
     let quiet = rows.is_empty() && snoozed.is_empty();
+    let blocked = bench.no_chat_reason();
+    let press = (blocked.is_none()).then(|| (actions::NewChat::ID, t!("to start one")));
     let empty = (quiet && pinned.is_empty() && batons.is_empty() && recent.is_empty()).then(|| {
         let shown = (project.zip(other_host(bench)))
             .filter(|_| bench.filter_text().is_empty())
@@ -234,12 +243,7 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 ),
             });
         if let Some(title) = shown {
-            rail_empty(
-                Icon::Agent,
-                title,
-                Some((actions::NewChat::ID, t!("to start one"))),
-                cx,
-            )
+            rail_empty(Icon::Agent, title, press, cx)
         } else if project.is_none() {
             rail_empty(
                 Icon::Agent,
@@ -248,12 +252,8 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 cx,
             )
         } else if bench.launchers().is_empty() {
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .child(rail_empty(Icon::Agent, t!("No agents set up"), None, cx))
-                .child(
+            ui::EmptyState::new(Icon::Agent, t!("No agents set up"))
+                .action(
                     ui::Button::new("set-up-agent", t!("Set one up"), ui::Variant::Outline)
                         .on_click(cx.listener(|bench, _, window, cx| {
                             bench.open_settings(crate::settings::Page::Agents, window, cx)
@@ -263,12 +263,7 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         } else if !bench.filter_text().is_empty() || tagged {
             rail_empty(Icon::Search, t!("No chats match"), None, cx)
         } else {
-            rail_empty(
-                Icon::Agent,
-                t!("No agents yet"),
-                Some((actions::NewChat::ID, t!("to start one"))),
-                cx,
-            )
+            rail_empty(Icon::Agent, t!("No chats yet"), press, cx)
         }
     });
     page_body()
@@ -296,20 +291,13 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                         cx,
                     )
                     .children(elsewhere_chip("new-chat-copy", bench, cx))
-                    .on_click(cx.listener(|bench, _, window, cx| bench.new_chat(window, cx))),
-                )
-                .child(
-                    new_row(
-                        "new-browser",
-                        Icon::Globe,
-                        t!("New browser"),
-                        actions::NewPage::ID,
-                        cx,
-                    )
-                    .on_click(cx.listener(|bench, _, _, cx| {
-                        crate::keymap::count(actions::NewPage::ID.name(), cx);
-                        bench.new_front_page(cx);
-                    })),
+                    .tip(blocked.clone())
+                    .map(|row| match blocked {
+                        Some(_) => row.disabled(),
+                        None => row.on_click(
+                            cx.listener(|bench, _, window, cx| bench.new_chat(window, cx)),
+                        ),
+                    }),
                 )
                 .child(div().mt(SPACE_2).child(scope_switch(bench, cx))),
         )
@@ -325,6 +313,24 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                     .pb(px(EDGE_FADE))
                     .overflow_y_scroll()
                     .children(empty)
+                    .when(!pinned.is_empty(), |scroll| {
+                        scroll
+                            .child(
+                                folding(Group::new(t!("Pinned"), ""), PINNED, bench, cx)
+                                    .first()
+                                    .children(pinned),
+                            )
+                            .when(!quiet, |scroll| {
+                                scroll.child(
+                                    div()
+                                        .flex_none()
+                                        .h(px(1.))
+                                        .mx(SPACE_2)
+                                        .my(SPACE_2)
+                                        .bg(Tokens::get(cx).border),
+                                )
+                            })
+                    })
                     .child({
                         let glide = bench.rails.glide.borrow();
                         let skip = usize::from(copy.is_some());
@@ -345,12 +351,6 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                                 .children(snoozed),
                         )
                     })
-                    .when(!pinned.is_empty(), |scroll| {
-                        scroll.child(
-                            folding(Group::new(t!("Pinned"), ""), PINNED, bench, cx)
-                                .children(pinned),
-                        )
-                    })
                     .when(!batons.is_empty(), |scroll| {
                         scroll.child(
                             folding(Group::new(t!("Batons"), ""), BATONS, bench, cx)
@@ -369,7 +369,6 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
             .children(unseen.chip(true, cx))
             .children(unseen.chip(false, cx)),
         )
-        .children(limits(bench, cx))
         .into_any_element()
 }
 

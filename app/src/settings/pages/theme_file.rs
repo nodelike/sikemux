@@ -280,11 +280,18 @@ mod picture {
         if !shrunk.success() {
             return None;
         }
-        Some(image::open(out.path()).ok()?.to_rgba8())
+        let bytes = std::fs::read(out.path()).ok()?;
+        Some(image::load_from_memory(&bytes).ok()?.to_rgba8())
     }
 
     #[cfg(not(target_os = "macos"))]
     fn shrunk(path: &Path) -> Option<image::RgbaImage> {
-        Some(image::open(path).ok()?.thumbnail(SIZE, SIZE).to_rgba8())
+        let bytes = std::fs::read(path).ok()?;
+        Some(
+            image::load_from_memory(&bytes)
+                .ok()?
+                .thumbnail(SIZE, SIZE)
+                .to_rgba8(),
+        )
     }
 }

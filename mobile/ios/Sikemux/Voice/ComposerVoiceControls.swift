@@ -1,34 +1,47 @@
 import SwiftUI
 import UIKit
 
-/// Starts dictation into the composer.
+/// Starts dictation into the composer `target`, whose words land in `draft`.
 struct DictateButton: View {
     @Environment(\.palette) private var palette
-    let action: () -> Void
+    let target: DictationTarget
+    let draft: ComposerDraft
+    let enabled: Bool
+    var onDictated: () -> Void = {}
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            VoiceStore.shared.startDictation(target, into: draft, onDictated: onDictated)
+        } label: {
             IconView(icon: Icons.mic, size: 17)
                 .foregroundStyle(palette.inkDim)
                 .frame(width: 32, height: 34)
                 .contentShape(Circle())
         }
         .buttonStyle(ActiveFill(radius: 17))
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.4)
         .accessibilityLabel("Dictate")
+        .fixedSize()
     }
 }
 
-/// Compact inline notice shown above the composer when dictation hits an older core, offline host, or denied mic.
+/// Compact inline notice shown above the composer `target` when dictation into it hits an older core, offline host, or denied mic.
 struct ComposerVoiceBanner: View {
     @Environment(\.palette) private var palette
 
-    let message: String
-    let opensSettings: Bool
-    let onDismiss: () -> Void
+    let target: DictationTarget
 
     var body: some View {
+        let dictation = VoiceStore.shared.dictation
+        if case .error(let message, let opensSettings) = dictation.phase, target.sameComposer(as: dictation.target) {
+            notice(message, opensSettings: opensSettings)
+        }
+    }
+
+    private func notice(_ message: String, opensSettings: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        HStack(spacing: 8) {
+        return HStack(spacing: 8) {
             Image(systemName: "mic.slash")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(palette.warn)
@@ -46,7 +59,7 @@ struct ComposerVoiceBanner: View {
                 .foregroundStyle(palette.accent)
                 .buttonStyle(PressFade())
             }
-            Button(action: onDismiss) {
+            Button(action: VoiceStore.shared.dismissDictationError) {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(palette.tertiary)

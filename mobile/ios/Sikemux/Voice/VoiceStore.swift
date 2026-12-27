@@ -1,21 +1,39 @@
 import Foundation
 import SikemuxCore
+import UIKit
 
-/// Single source of truth for unified voice on iOS: inline dictation, Live Voice Call, and Voice settings.
-/// Runs zero timers or audio capture while idle.
+/// Single source of truth for unified voice on iOS: inline dictation, quick dictation,
+/// Live Voice Call, and Voice settings. Runs zero timers or audio capture while idle.
 @MainActor @Observable
 final class VoiceStore {
     static let shared = VoiceStore()
 
     private(set) var config: VoiceConfigState
-    var dictation = VoiceDictationState()
-    var call: VoiceCallSessionState?
+    var dictation = VoiceDictationState() {
+        didSet { syncScreenAwake() }
+    }
+    var call: VoiceCallSessionState? {
+        didSet { syncScreenAwake() }
+    }
     var settingsShown = false
 
     let capture = AVAudioCaptureEngine()
-    private var dictationFlushTask: Task<Void, Never>?
-    private var dictationUploadChain: Task<Void, Never>?
-    private var dictationUploadError: String?
+    @ObservationIgnored private var appActive = true
+    @ObservationIgnored private var screenAwake = false
+
+    // Dictation runtime state used by `VoiceStore+Dictation.swift`.
+    @ObservationIgnored var dictationAttempt: UInt64 = 0
+    @ObservationIgnored var dictationConnectTask: Task<Void, Never>?
+    @ObservationIgnored var dictationFlushTask: Task<Void, Never>?
+    @ObservationIgnored var dictationUploadChain: Task<Void, Never>?
+    @ObservationIgnored var dictationUploadError: String?
+    @ObservationIgnored var dictationBuffer: BufferedVoiceAudio?
+    @ObservationIgnored var dictationHostWatch: HostWatch?
+    @ObservationIgnored var retainedDictation: RetainedDictationPayload?
+    @ObservationIgnored var dictatedDraft: ComposerDraft?
+    @ObservationIgnored var onDictated: () -> Void = {}
+    @ObservationIgnored var onQuickTranscript: (@MainActor (String) -> Void)?
+    @ObservationIgnored var nextDictation: (() -> Void)?
 
     private init() {
         config = VoiceConfigState.loadLocal()
@@ -83,206 +101,21 @@ final class VoiceStore {
         }
     }
 
-    // MARK: - Inline Composer Dictation
-
-    func startDictation(core: String, agentId: String, project: String?) {
-        if call != nil { endCall() }
-        cancelDictation()
-
-        guard let connection = Hub.shared.live(core).connection, connection.isOpen() else {
-            dictation = VoiceDictationState(
-                phase: .error(String(localized: "Host is offline. Dictation needs a live host."), opensSettings: false),
-                core: core, agentId: agentId
-            )
-            return
-        }
-
-        dictation = VoiceDictationState(
-            phase: .recording, core: core, agentId: agentId, sessionId: nil, startedAt: Date(), partialText: "",
-            rmsLevel: 0.15
-        )
-        Haptics.tap()
-
-        Task {
-            let params = VoiceDictationStartWire(
-                project: project, agentId: agentId, sampleRateHz: capture.format.sampleRateHz,
-                channels: capture.format.channels, encoding: capture.format.encoding, polish: config.polishEnabled
-            )
-            let paramsJson = (try? String(data: JSONEncoder().encode(params), encoding: .utf8)) ?? "{}"
-            let sessionId: String
-            do {
-                let raw = try await connection.call(method: "voiceDictationStart", paramsJson: paramsJson)
-                let decoded = try JSONDecoder().decode(VoiceDictationSessionWire.self, from: Data(raw.utf8))
-                sessionId = decoded.sessionId
-            } catch {
-                let msg = VoiceWireError.format(
-                    error, fallback: String(localized: "Could not start voice dictation on this host."))
-                dictation = VoiceDictationState(
-                    phase: .error(msg, opensSettings: false),
-                    core: core, agentId: agentId
-                )
-                return
-            }
-
-            guard dictation.phase == .recording, dictation.core == core else {
-                _ = try? await connection.call(
-                    method: "voiceDictationStop",
-                    paramsJson: #"{"sessionId":"\#(sessionId)","cancel":true}"#
-                )
-                return
-            }
-            dictation.sessionId = sessionId
-            dictationUploadError = nil
-
-            do {
-                try await capture.start(mode: .spokenAudio) { event in
-                    self.handleDictationEvent(event, core: core, sessionId: sessionId)
-                }
-            } catch {
-                _ = try? await connection.call(
-                    method: "voiceDictationStop",
-                    paramsJson: #"{"sessionId":"\#(sessionId)","cancel":true}"#
-                )
-                let problem = error as? VoiceCaptureProblem
-                let msg = problem?.message ?? error.localizedDescription
-                dictation = VoiceDictationState(
-                    phase: .error(msg, opensSettings: problem?.opensSettings ?? false), core: core, agentId: agentId
-                )
-            }
-        }
-    }
-
-    private func handleDictationEvent(_ event: VoiceCaptureEvent, core: String, sessionId: String) {
-        guard dictation.phase == .recording || dictation.phase == .polishing, dictation.sessionId == sessionId else {
-            return
-        }
-        switch event {
-        case .chunk(let chunk):
-            dictation.rmsLevel = chunk.rmsLevel
-            guard let connection = Hub.shared.live(core).connection, connection.isOpen() else { return }
-            let params = VoiceDictationAudioWire(
-                sessionId: sessionId, audioBase64: chunk.data.base64EncodedString(), sequence: chunk.sequence,
-                isFinal: false
-            )
-            guard let data = try? JSONEncoder().encode(params),
-                let json = String(data: data, encoding: .utf8)
-            else { return }
-            let previous = dictationUploadChain
-            dictationUploadChain = Task {
-                await previous?.value
-                guard !Task.isCancelled else { return }
-                do {
-                    let resp = try await connection.call(method: "voiceDictationAudio", paramsJson: json)
-                    if let ack = try? JSONDecoder().decode(VoiceDictationChunkWire.self, from: Data(resp.utf8)),
-                        let partial = ack.partialText?.trimmingCharacters(in: .whitespacesAndNewlines),
-                        !partial.isEmpty,
-                        dictation.sessionId == sessionId
-                    {
-                        dictation.partialText = partial
-                    }
-                } catch {
-                    if dictation.sessionId == sessionId, dictationUploadError == nil {
-                        dictationUploadError = VoiceWireError.format(
-                            error, fallback: String(localized: "Could not stream audio to host."))
-                    }
-                }
-            }
-        case .level(let rms):
-            dictation.rmsLevel = rms
-        case .ended(let problem):
-            if let problem {
-                dictation = VoiceDictationState(
-                    phase: .error(problem.message, opensSettings: problem.opensSettings), core: core,
-                    agentId: dictation.agentId
-                )
-            }
-        }
-    }
-
-    func cancelDictation() {
-        capture.cancel()
-        dictationUploadChain?.cancel()
-        dictationUploadChain = nil
-        dictationUploadError = nil
-        dictationFlushTask?.cancel()
-        let oldCore = dictation.core
-        let oldSession = dictation.sessionId
-        dictation = VoiceDictationState()
-        if let oldCore, let oldSession, let connection = Hub.shared.live(oldCore).connection, connection.isOpen() {
-            Task {
-                _ = try? await connection.call(
-                    method: "voiceDictationStop", paramsJson: #"{"sessionId":"\#(oldSession)","cancel":true}"#)
-            }
-        }
-    }
-
-    func dismissDictationError() {
-        if case .error = dictation.phase { dictation = VoiceDictationState() }
-    }
-
-    func finishDictation(
-        draftContext: String,
-        onTranscript: @escaping @MainActor (String) -> Void
-    ) {
-        guard dictation.phase == .recording, let core = dictation.core else { return }
-        let agentId = dictation.agentId
-        let sessionId = dictation.sessionId
-        capture.stop()
-        dictation.phase = .polishing
-        Haptics.select()
-
-        dictationFlushTask = Task {
-            // Drain any trailing audio chunk already queued on the main queue before removeTap returned.
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                DispatchQueue.main.async { continuation.resume() }
-            }
-            let pendingUploads = dictationUploadChain
-            dictationUploadChain = nil
-            await pendingUploads?.value
-            let uploadError = dictationUploadError
-            dictationUploadError = nil
-            guard let sessionId, let connection = Hub.shared.live(core).connection, connection.isOpen() else {
-                dictation = VoiceDictationState(
-                    phase: .error(
-                        String(localized: "Host disconnected before dictation finished."), opensSettings: false
-                    ),
-                    core: core, agentId: agentId
-                )
-                return
-            }
-            let params = VoiceDictationStopWire(
-                sessionId: sessionId, cancel: false, polish: config.polishEnabled,
-                draftContext: draftContext.isEmpty ? nil : draftContext
-            )
-            let paramsJson = (try? String(data: JSONEncoder().encode(params), encoding: .utf8)) ?? "{}"
-            do {
-                let raw = try await connection.call(method: "voiceDictationStop", paramsJson: paramsJson)
-                let result = try JSONDecoder().decode(VoiceDictationResultWire.self, from: Data(raw.utf8))
-                let text = result.bestText
-                if !text.isEmpty {
-                    dictation = VoiceDictationState()
-                    onTranscript(text)
-                } else if let uploadError {
-                    dictation = VoiceDictationState(
-                        phase: .error(uploadError, opensSettings: false), core: core, agentId: agentId
-                    )
-                } else {
-                    dictation = VoiceDictationState(
-                        phase: .error(String(localized: "No speech detected."), opensSettings: false),
-                        core: core, agentId: agentId
-                    )
-                }
-            } catch {
-                let msg = VoiceWireError.format(
-                    error, fallback: String(localized: "Voice dictation failed on the host."))
-                dictation = VoiceDictationState(
-                    phase: .error(msg, opensSettings: false), core: core, agentId: agentId
-                )
-            }
-        }
+    func setAppActive(_ active: Bool) {
+        appActive = active
+        syncScreenAwake()
     }
 
     func handleBackground() {
+        appActive = false
         if dictation.isActive { cancelDictation() }
+        syncScreenAwake()
+    }
+
+    private func syncScreenAwake() {
+        let awake = appActive && (dictation.phase == .recording || call != nil)
+        guard awake != screenAwake else { return }
+        screenAwake = awake
+        UIApplication.shared.isIdleTimerDisabled = awake
     }
 }

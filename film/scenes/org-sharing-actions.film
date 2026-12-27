@@ -1,0 +1,102 @@
+# What a project outside its org's catalog offers: the line on its Home, the rail's menu, the
+# publish sheet, the org's directory, an org project's own menu, and both projects' settings.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+chat Senku
+title "Invoice pay button"
+project returns-portal line-shop https://github.com/acme/returns-portal.git
+settle 4
+org-catalog org-projects.json vendor-reviews=viewer
+settle 6
+click "returns-portal"
+settle 3
+click 92,305
+settle 4
+snap org-actions-strip
+prefer themeId aura-day
+settle 1
+snap org-actions-strip-light
+prefer themeId aura-noir
+settle 1
+rclick 90,176
+settle 1
+move "Acme"
+settle 2
+snap org-actions-menu
+prefer themeId aura-day
+settle 1
+snap org-actions-menu-light
+prefer themeId aura-noir
+settle 1
+click "Publish to Acme…"
+settle 2
+snap org-actions-publish
+prefer themeId aura-day
+settle 1
+snap org-actions-publish-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+rclick 90,176
+settle 1
+move "Acme"
+settle 2
+move 340,418
+click "Browse Acme projects"
+settle 4
+snap org-actions-directory
+prefer themeId aura-day
+settle 1
+snap org-actions-directory-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+rclick 90,176
+settle 1
+move "Acme"
+settle 2
+move 340,418
+click "Link to a project in Acme…"
+settle 4
+snap org-actions-link
+prefer themeId aura-day
+settle 1
+snap org-actions-link-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+rclick "Storefront"
+settle 1
+snap org-actions-org-menu
+prefer themeId aura-day
+settle 1
+snap org-actions-org-menu-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+click 773,68
+settle 3
+snap org-actions-settings
+prefer themeId aura-day
+settle 1
+snap org-actions-settings-light
+prefer themeId aura-noir
+settle 1
+click "Storefront"
+settle 3
+click 92,333
+settle 3
+click 773,68
+settle 3
+snap org-actions-org-settings
+prefer themeId aura-day
+settle 1
+snap org-actions-org-settings-light

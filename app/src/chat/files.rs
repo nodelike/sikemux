@@ -280,7 +280,7 @@ fn open_on_desk(agent: &str, found: &PathRef, bench: &WeakEntity<Workbench>, cx:
     let path = std::path::PathBuf::from(&found.path);
     bench
         .update(cx, |bench, cx| {
-            let in_tree = (bench.files.root.as_deref()).is_some_and(|root| path.starts_with(root));
+            let in_tree = bench.files.root_of(&path).is_some();
             if in_tree {
                 if let Some(folder) = path.parent() {
                     let core = bench.target();

@@ -9,10 +9,10 @@ use sikemux_view::workspace::ProjectInfo;
 
 use crate::core::Target;
 use crate::hosts::Place;
+use crate::org_projects::Access;
 use crate::tabs;
 use crate::workbench::{Strip, Workbench};
 use sikemux_calls::call;
-use sikemux_calls::workspace::CloseAgentsParams;
 use sikemux_calls::workspace::RemoveProjectParams;
 use sikemux_view::prefs::TabRailPage;
 
@@ -25,24 +25,29 @@ impl Workbench {
         }
     }
 
-    pub fn go_to_last_place(&self) {
+    pub fn go_to_last_place(&mut self, cx: &mut Context<Self>) {
         let open = self.strips_in_order();
-        if let Some(last) = self.last_place.as_ref().filter(|last| open.contains(last)) {
-            self.show_strip(last);
+        if let Some(last) = self
+            .last_place
+            .as_ref()
+            .filter(|last| open.contains(last))
+            .cloned()
+        {
+            self.show_strip(&last, cx);
         }
     }
 
     /// The first place of the other group: projects, or the terminals of no project.
-    pub fn next_group(&self) {
+    pub fn next_group(&mut self, cx: &mut Context<Self>) {
         let group = |strip: &Strip| match strip {
             Strip::Project(_) => 0,
             Strip::Terminals => 1,
         };
         let open = self.strips_in_order();
         let now = self.strip().as_ref().map_or(0, group);
-        let next = open.iter().find(|strip| group(strip) != now);
+        let next = open.iter().find(|strip| group(strip) != now).cloned();
         if let Some(next) = next {
-            self.show_strip(next);
+            self.show_strip(&next, cx);
         }
     }
 
@@ -67,12 +72,15 @@ impl Workbench {
         }
     }
 
-    /// Stops offering a project, asking first when agents are at work in it or files are unsaved.
+    /// Whether a project of `place` can go: a host always keeps one.
+    pub(crate) fn can_close_projects(&self, place: &Place) -> bool {
+        (self.view_at(place)).is_some_and(|view| view.workspace.projects.len() > 1)
+    }
+
+    /// Stops offering a project, asking first when agents are at work in it, files are unsaved or
+    /// its organization has put it away, since it can't be opened from there again.
     pub fn close_project(&mut self, place: Place, project: ProjectInfo, cx: &mut Context<Self>) {
-        if self
-            .view_at(&place)
-            .is_none_or(|view| view.workspace.projects.len() < 2)
-        {
+        if !self.can_close_projects(&place) {
             return;
         }
         let working = self
@@ -86,11 +94,17 @@ impl Workbench {
             .unsaved_under(&place, &project.path, cx)
             .count();
         let path = project.path.clone();
+        let project_id = project.id.clone();
         let close = move |bench: &mut Workbench| {
-            Target::new(&bench.asks, place.clone())
-                .call_typed::<call::RemoveProject>(RemoveProjectParams { path: path.clone() })
+            Target::new(&bench.asks, place.clone()).call_typed::<call::RemoveProject>(
+                RemoveProjectParams {
+                    path: path.clone(),
+                    project_id: Some(project_id.clone()),
+                },
+            )
         };
-        if working == 0 && unsaved == 0 {
+        let ended = Access::of(&project).ended();
+        if working == 0 && unsaved == 0 && !ended {
             return close(self);
         }
         let mut lost = Vec::new();
@@ -103,6 +117,9 @@ impl Workbench {
             0 => {}
             1 => lost.push(t!("1 unsaved file is lost.").to_owned()),
             count => lost.push(t!("{count} unsaved files are lost.", count = count)),
+        }
+        if ended {
+            lost.push(crate::org_projects::forgets(&project).to_owned());
         }
         self.confirm(
             t!("Close {name}?", name = project.name),
@@ -158,8 +175,9 @@ impl Workbench {
         }
     }
 
-    /// Closes the view in front: a desk's page, the focused view of a split tab, else the tab.
-    /// It asks first when that would stop an agent mid-turn or lose a file's unsaved changes.
+    /// Closes the view in front: a desk's page, the focused view of a split tab, else the tab,
+    /// asking first when a file would lose unsaved changes. An idle non-chief chat closes straight
+    /// away; a working, split, or `@Chief` chat is left so its agent keeps running.
     pub fn close_front(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.close_shown_page(window, cx) {
             return self.parts.redraw_stage(cx);
@@ -181,6 +199,9 @@ impl Workbench {
         else {
             return;
         };
+        if kind == PaneKind::Agent {
+            return self.close_or_leave_agent(&target, cx);
+        }
         let place = self.place();
         let closing = match split {
             true => crate::editor::files_of(
@@ -199,32 +220,7 @@ impl Workbench {
             true => bench.close_pane(&target_core, &strip, &tab_id, &pane),
             false => bench.close_tabs_on(&target_core, &strip, std::slice::from_ref(&tab_id)),
         };
-        if kind == PaneKind::Agent {
-            let title = t!(
-                "Close {name}?",
-                name = self
-                    .saved_title(&target)
-                    .unwrap_or_else(|| t!("the agent").to_owned())
-            );
-            let workers_target = self.target();
-            return self.ask_to_stop(vec![target], title, cx, move |bench, workers| {
-                close(bench);
-                if !workers.is_empty() {
-                    workers_target
-                        .call_typed::<call::CloseAgents>(CloseAgentsParams { agent_ids: workers });
-                }
-            });
-        }
         crate::editor::close_unsaved(self, closing, move |bench, _| close(bench), cx);
-    }
-
-    fn saved_title(&self, agent: &str) -> Option<String> {
-        self.shown()?
-            .workspace
-            .agents
-            .iter()
-            .find(|saved| saved.id == agent)
-            .map(|saved| saved.title.clone())
     }
 
     pub fn open_rail_on(&mut self, page: TabRailPage, cx: &mut Context<Self>) {

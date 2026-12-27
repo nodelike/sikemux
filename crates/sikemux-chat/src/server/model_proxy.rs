@@ -984,4 +984,90 @@ mod tests {
         assert_eq!(legacy.agent_id, None);
         assert_eq!(legacy.session_id, None);
     }
+
+    #[test]
+    fn omlx_anthropic_and_responses_proxy_routes_and_auth_headers_work_keyless_and_keyed() {
+        use crate::launch::providers::{AnthropicApi, KeySpec, CUSTOM_KEY_ENV};
+
+        let mut omlx = Custom {
+            id: "omlx".to_owned(),
+            label: "oMLX".to_owned(),
+            base_url: "http://127.0.0.1:8000/v1".to_owned(),
+            keyed: false,
+            responses: true,
+            anthropic: Some("http://127.0.0.1:8000".to_owned()),
+        }
+        .provider();
+        omlx.custom = false;
+        omlx.anthropic = Some(AnthropicApi {
+            url: "http://127.0.0.1:8000".to_owned(),
+            auth: AnthropicAuth::Bearer,
+        });
+
+        let messages_route = Route::of("/omlx/anthropic/v1/messages").expect("anthropic route");
+        assert_eq!(
+            messages_route
+                .target(&omlx, None)
+                .map(|url| url.to_string())
+                .as_deref(),
+            Some("http://127.0.0.1:8000/v1/messages")
+        );
+
+        let responses_route = Route::of("/omlx/openai/responses").expect("responses route");
+        assert_eq!(
+            responses_route
+                .target(&omlx, None)
+                .map(|url| url.to_string())
+                .as_deref(),
+            Some("http://127.0.0.1:8000/v1/responses")
+        );
+
+        let scope = Scope {
+            provider: Some("omlx".to_owned()),
+            cwd: PathBuf::from("/tmp/repo"),
+            agent_id: Some("agent-1".to_owned()),
+            session_id: Some("sess-1".to_owned()),
+        };
+
+        // Keyless auto-discovered oMLX: strip proxy auth headers completely.
+        let mut keyless_headers = HeaderMap::new();
+        keyless_headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer sikemux-minted-token"),
+        );
+        keyless_headers.insert(X_API_KEY, HeaderValue::from_static("stale-key"));
+        prepare_upstream_headers(&mut keyless_headers, Api::Anthropic, &omlx, None, &scope)
+            .expect("keyless anthropic headers");
+        assert!(!keyless_headers.contains_key(AUTHORIZATION));
+        assert!(!keyless_headers.contains_key(X_API_KEY));
+
+        // Keyed oMLX (e.g. drop-in manifest or Settings): forward real Bearer key for both APIs.
+        omlx.key = Some(KeySpec {
+            env: vec![CUSTOM_KEY_ENV.to_owned()],
+            check: "http://127.0.0.1:8000/v1/models".to_owned(),
+        });
+        for api in [Api::Anthropic, Api::OpenAi] {
+            let mut keyed_headers = HeaderMap::new();
+            keyed_headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_static("Bearer sikemux-minted-token"),
+            );
+            keyed_headers.insert(X_API_KEY, HeaderValue::from_static("stale-key"));
+            prepare_upstream_headers(
+                &mut keyed_headers,
+                api,
+                &omlx,
+                Some("omlx-api-secret"),
+                &scope,
+            )
+            .expect("keyed headers");
+            assert_eq!(
+                keyed_headers
+                    .get(AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok()),
+                Some("Bearer omlx-api-secret")
+            );
+            assert!(!keyed_headers.contains_key(X_API_KEY));
+        }
+    }
 }

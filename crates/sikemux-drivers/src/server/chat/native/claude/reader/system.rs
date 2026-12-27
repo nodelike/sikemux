@@ -7,7 +7,7 @@ use sikemux_fold::UpdateKind;
 use sikemux_process::sync::Locked;
 use sikemux_view::chat::StopReason;
 
-use crate::acp::failure::{Failure, FailureKind};
+use crate::acp::failure::{sounds_non_network, sounds_offline, Failure, FailureKind};
 use crate::launch::{claude_model, claude_windows};
 use crate::server::activity_log::{Compaction, ModelCall};
 
@@ -301,7 +301,8 @@ impl Reader {
             SystemEvent::ApiRetry {
                 attempt,
                 error_status,
-            } => self.retrying(attempt.unwrap_or(1), error_status),
+                error,
+            } => self.retrying(attempt.unwrap_or(1), error_status, error.as_deref()),
             SystemEvent::CompactBoundary { compact_metadata } => {
                 match compact_metadata {
                     Some(metadata) => self.boundary(metadata),
@@ -449,7 +450,10 @@ impl Reader {
     }
 
     fn offline(&self, failure: Failure) -> Failure {
-        if failure.kind == FailureKind::Other && self.data.offline_retries {
+        if failure.kind == FailureKind::Other
+            && !sounds_non_network(&failure.title)
+            && (self.data.offline_retries || sounds_offline(&failure.title))
+        {
             Failure::lost_connection(failure.title)
         } else {
             failure
@@ -519,17 +523,14 @@ impl Reader {
         }
     }
 
-    fn retrying(&mut self, attempt: u64, status: Option<u64>) {
-        let category = if status.is_none() {
-            "connection"
-        } else {
-            "service"
-        };
+    fn retrying(&mut self, attempt: u64, status: Option<u64>, error: Option<&str>) {
+        let connection = status.is_none() || error.is_some_and(sounds_offline);
+        let category = if connection { "connection" } else { "service" };
         let detail = match status {
-            Some(status) => format!("Anthropic answered {status}"),
-            None => "No answer from Anthropic".to_owned(),
+            Some(status) if !connection => format!("Anthropic answered {status}"),
+            _ => String::new(),
         };
-        self.data.offline_retries |= status.is_none();
+        self.data.offline_retries |= connection;
         let update = crate::acp::failure::retrying("api_retry", category, attempt, &detail);
         self.sink.update(&self.data.session_id, update);
     }

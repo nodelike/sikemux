@@ -14,8 +14,10 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::work::{RunOutcome, StandingSummary, WorkRun, WorkRunFilter};
 
-use super::{kept, waits_on_person, CardStatus, Core};
+use super::{kept, waits_on_person_with_sole_owner, Card, CardStatus, Core};
 use crate::server::board_state::BoardParts;
+use crate::server::project_move::ProjectMove;
+use crate::server::workspace_state::WorkspaceParts;
 
 const RUNS_FOLDER: &str = "runs";
 const THIRTY_DAYS_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -679,6 +681,17 @@ impl RunStore {
         rollup(runs, now, existing)
     }
 
+    /// Points the runs under way at the board their card moved to.
+    pub(super) fn follow(&self, moving: &ProjectMove) {
+        for run in self.active_agents.locked().values_mut() {
+            if run.key == moving.from.key && (!moving.back || moving.cards.took(run.work_id)) {
+                run.work_id = moving.card(run.work_id);
+                run.key.clone_from(&moving.into.key);
+                run.project.clone_from(&moving.into.folder);
+            }
+        }
+    }
+
     pub fn rekey(&self, old_key: &str, new_key: &str) {
         if old_key == new_key {
             return;
@@ -787,10 +800,18 @@ pub fn on_agent_turn_ended(core: &Core, agent_id: &str, failed: Option<&str>) {
     let Some(board) = state.of_mut(&active.project) else {
         return;
     };
+    let sole_progress_owner = board
+        .card(active.work_id)
+        .ok()
+        .and_then(Card::owner_id)
+        .is_some_and(|owner| {
+            !core.workspaces().is_chief(owner)
+                && !board.has_other_progress_card_owned_by(active.work_id, owner)
+        });
     let Ok(card) = board.card_mut(active.work_id) else {
         return;
     };
-    let waits = waits_on_person(core, card);
+    let waits = waits_on_person_with_sole_owner(core, card, sole_progress_owner);
     let is_quiet_noop = failed.is_none()
         && !waits
         && card

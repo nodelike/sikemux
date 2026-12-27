@@ -47,7 +47,7 @@ describe("GET /v1/auth/config", () => {
         macClientId: "mac_client",
         authorizeUrl: "https://clerk.sikemux.com/oauth/authorize",
         macAuthorizeUrl: "https://clerk.sikemux.com/oauth/authorize",
-        scopes: ["openid", "profile", "email"],
+        scopes: ["profile", "email"],
       },
       network,
       push: {

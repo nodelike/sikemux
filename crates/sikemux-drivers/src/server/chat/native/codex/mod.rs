@@ -14,7 +14,6 @@ mod subagents;
 
 use sikemux_fold::UpdateKind;
 use std::collections::HashMap;
-use std::convert::Infallible;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -60,8 +59,28 @@ impl RpcAgent for Session {
             .and_then(Value::as_str)
     }
 
-    fn carry_out(_: &Driver, own: Infallible) {
-        match own {}
+    fn carry_out(driver: &Driver, own: state::Own) {
+        match own {
+            state::Own::WatchReconnect {
+                turn_id,
+                generation,
+                after,
+            } => {
+                let watch_driver = driver.clone();
+                let handle = tokio::spawn(async move {
+                    tokio::time::sleep(after).await;
+                    let effects = watch_driver
+                        .session
+                        .locked()
+                        .reconnect_timed_out(&turn_id, generation);
+                    if !effects.is_empty() {
+                        watch_driver.apply(effects);
+                    }
+                })
+                .abort_handle();
+                driver.session.locked().set_watchdog(generation, handle);
+            }
+        }
     }
 
     fn notification(driver: &Driver, method: &str, params: Value) {
@@ -230,6 +249,44 @@ fn thread_gone(error: &str) -> bool {
         ]
         .iter()
         .any(|said| error.contains(said))
+}
+
+/// Whether Codex refused to resume a thread because another process still holds its writer lock.
+fn thread_active_writer(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.contains("already has an active writer") || error.contains("thread-store conflict")
+}
+
+/// Waits between `thread/resume` retries while a previous Codex process releases its writer lock.
+const RESUME_LOCK_DELAYS: &[std::time::Duration] = &[
+    std::time::Duration::from_millis(150),
+    std::time::Duration::from_millis(300),
+    std::time::Duration::from_millis(600),
+    std::time::Duration::from_millis(1000),
+    std::time::Duration::from_millis(1500),
+];
+
+async fn resume_thread(
+    rpc: &Rpc,
+    params: &Value,
+    delays: &[std::time::Duration],
+) -> Result<Value, String> {
+    let mut attempt = 0;
+    loop {
+        match rpc.request("thread/resume", params.clone()).await {
+            Ok(opened) => return Ok(opened),
+            Err(error) if thread_active_writer(&error) => {
+                let Some(&wait) = delays.get(attempt) else {
+                    return Err(error);
+                };
+                attempt += 1;
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 async fn turns_page(
@@ -625,6 +682,10 @@ impl Backend for Codex {
 
     const EFFORT_MID_TURN: bool = true;
 
+    async fn compact(&mut self) -> Result<(), String> {
+        Err("Codex cannot compact quietly".to_owned())
+    }
+
     async fn start(
         launch: &ChatLaunch,
         brief: Option<&str>,
@@ -724,7 +785,7 @@ impl Backend for Codex {
                         instructions.as_str().into(),
                     );
                 }
-                let resumed = rpc.request("thread/resume", params).await;
+                let resumed = resume_thread(&rpc, &params, RESUME_LOCK_DELAYS).await;
                 match resumed {
                     Err(error) if thread_gone(&error) => {
                         lost = true;
@@ -744,6 +805,7 @@ impl Backend for Codex {
         {
             let mut session = driver.session.locked();
             *session = Session::new(thread_id.clone());
+            session.base_url = config::base_url(read.as_ref(), &launch.env);
             session.turns.titled = thread["name"].as_str().and_then(history::title).is_some();
             session.starting_servers = servers.iter().cloned().collect();
         }
@@ -967,13 +1029,27 @@ impl Backend for Codex {
         self.process.pid()
     }
 
+    async fn stop(self) {
+        let Self {
+            process,
+            driver,
+            reading,
+            kept: _,
+        } = self;
+        driver.session.locked().clear_reconnect();
+        drop(reading);
+        drop(driver);
+        process.stop().await;
+    }
+
     async fn release(self) -> Result<(Value, Released), String> {
         let Self {
             process,
-            driver: _,
+            driver,
             reading,
             kept,
         } = self;
+        driver.session.locked().clear_reconnect();
         Driver::release(process, reading, kept).await
     }
 
@@ -1040,5 +1116,277 @@ mod tests {
             input(parts(), false)[3]["text"],
             format!("[@shot.PNG]({})", PICTURE.0)
         );
+    }
+
+    #[tokio::test]
+    async fn reconnect_watchdog_aborts_silent_stuck_turn_and_cancels_on_progress() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use sikemux_view::chat::{SignInMethod, StopReason};
+        use sikemux_view::questions::QuestionChoice;
+
+        use super::super::super::feed::{Earlier, Reach};
+        use super::super::session::{SinkPort, Telling, Told, TurnEnd};
+        use crate::acp::failure::FailureKind;
+        use crate::agent_accounts::usage::UsageWindow;
+        use crate::server::activity_log::{Compaction, ModelCall};
+
+        struct DummyTold;
+        impl Told for DummyTold {
+            fn update(&self, _: &str, _: Value) {}
+            fn keep_app(&self, _: &str, _: &crate::server::mcp_apps::Record) -> Result<(), String> {
+                Ok(())
+            }
+            fn reloading(&self) -> bool {
+                false
+            }
+            fn hush(&self) {}
+            fn loaded(&self) {}
+            fn reach(&self, _: &str) -> Option<Reach> {
+                None
+            }
+            fn leave_room(&self) {}
+            fn tell_earlier(&self, _: Earlier) {}
+            fn reached(&self, _: &str, _: Reach) {}
+            fn rotates(&self) -> bool {
+                false
+            }
+            fn spawned_worker(&self) -> bool {
+                false
+            }
+            fn compaction_over(&self) {}
+            fn keep_list(&self) -> String {
+                String::new()
+            }
+            fn after_compaction(&self) -> Option<String> {
+                None
+            }
+            fn called(&self, _: u64) {}
+            fn context_window(&self, _: u64) {}
+            fn compacted(&self, _: u64) {}
+            fn session_used(&self, _: Vec<ModelCall>, _: Vec<Compaction>) {}
+        }
+
+        struct RecordingPort {
+            telling: DummyTold,
+            ended: Mutex<Vec<(u64, TurnEnd)>>,
+        }
+
+        impl SinkPort for RecordingPort {
+            fn has_answered(&self) -> bool {
+                false
+            }
+            fn running(&self) -> bool {
+                true
+            }
+            fn account_moved(&self) -> bool {
+                false
+            }
+            fn cli_version(&self, _: &str) {}
+            fn plan_limits(&self, _: Vec<UsageWindow>) {}
+            fn work_started(&self) {}
+            fn work_ended(&self, _: StopReason) {}
+            fn end_turn(&self, turn: u64, end: TurnEnd) {
+                self.ended.lock().unwrap().push((turn, end));
+            }
+            fn letter_unread(&self, _: String) {}
+            fn question(&self, _: &Value) -> String {
+                String::new()
+            }
+            fn ask_dialog(
+                &self,
+                _: String,
+                _: &str,
+                _: &str,
+                _: Vec<QuestionChoice>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn withdraw_dialogs(&self, _: Option<&str>) {}
+            fn withdraw_permission(&self, _: &str) {}
+            fn prompted(&self, _: &str, _: &[String], _: bool) {}
+            fn error_text(&self, _: String) {}
+            fn needs_sign_in(&self, _: Vec<SignInMethod>) {}
+            fn broke(&self, _: String) {}
+            fn approves(&self) -> bool {
+                false
+            }
+            fn auto_mode(&self) -> bool {
+                false
+            }
+            fn evaluate_auto(&self, _: Value, _: Value, respond: Respond) {
+                respond(None);
+            }
+            fn hold(&self, _: Value, _: Value, respond: Respond) {
+                respond(None);
+            }
+            fn telling(&self) -> &Telling {
+                &self.telling
+            }
+        }
+
+        let (writer, mut sent) = Writer::test_pipe();
+        let port = Arc::new(RecordingPort {
+            telling: DummyTold,
+            ended: Mutex::new(Vec::new()),
+        });
+        let mut session = Session::new("thread".into());
+        session.base_url = Some("http://127.0.0.1:10100/v1".into());
+        session.reconnect_timeout = Duration::from_millis(40);
+        session.turns.begin(1, Some("turn-stuck"), None, None);
+        let driver = Driver::new(Rpc::new(writer, false), Sink::new(port.clone()), session);
+
+        // Silent stuck reconnect must fire the watchdog and interrupt + fail the turn.
+        Session::notification(
+            &driver,
+            "error",
+            json!({
+                "error": {
+                    "message": "Reconnecting... 1/5",
+                    "codexErrorInfo": { "responseStreamDisconnected": {} }
+                },
+                "willRetry": true,
+                "threadId": "thread",
+                "turnId": "turn-stuck",
+            }),
+        );
+
+        let interrupt = tokio::time::timeout(Duration::from_secs(1), sent.recv())
+            .await
+            .expect("watchdog should send turn/interrupt")
+            .expect("pipe should remain open");
+        assert_eq!(interrupt["method"], "turn/interrupt");
+        assert_eq!(interrupt["params"]["turnId"], "turn-stuck");
+
+        {
+            let ended = port.ended.lock().unwrap();
+            assert_eq!(ended.len(), 1);
+            match &ended[0] {
+                (1, TurnEnd::Failed { failure, .. }) => {
+                    assert_eq!(failure.kind, FailureKind::Other);
+                    assert!(failure.title.contains("http://127.0.0.1:10100/v1"));
+                    assert!(failure.title.contains("stuck reconnecting"));
+                }
+                _ => panic!("expected failed turn end"),
+            }
+        }
+
+        // Progress before the watchdog expires cancels it so the turn stays alive.
+        driver
+            .session
+            .locked()
+            .turns
+            .begin(2, Some("turn-ok"), None, None);
+        Session::notification(
+            &driver,
+            "error",
+            json!({
+                "error": {
+                    "message": "Reconnecting... 1/5",
+                    "codexErrorInfo": { "responseStreamDisconnected": {} }
+                },
+                "willRetry": true,
+                "threadId": "thread",
+                "turnId": "turn-ok",
+            }),
+        );
+        Session::notification(
+            &driver,
+            "item/agentMessage/delta",
+            json!({
+                "threadId": "thread",
+                "turnId": "turn-ok",
+                "itemId": "m1",
+                "delta": "recovered",
+            }),
+        );
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(tokio::time::timeout(Duration::from_millis(20), sent.recv())
+            .await
+            .is_err());
+        assert_eq!(port.ended.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resume_thread_retries_active_writer_conflict_until_lock_clears() {
+        let (writer, mut sent) = Writer::test_pipe();
+        let rpc = Rpc::new(writer, false);
+        let responder = rpc.clone();
+        let server = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let req = sent.recv().await.expect("thread/resume request");
+                assert_eq!(req["method"], "thread/resume");
+                let id = req["id"].clone();
+                if attempt < 2 {
+                    responder.read(json!({
+                        "id": id,
+                        "error": {
+                            "code": -32600,
+                            "message": "thread 01a2b48b-fb60-79f3-8aa0-98e5e04a29c5 already has an active writer"
+                        }
+                    }));
+                } else {
+                    responder.read(json!({
+                        "id": id,
+                        "result": { "thread": { "id": "01a2b48b-fb60-79f3-8aa0-98e5e04a29c5" } }
+                    }));
+                }
+            }
+        });
+
+        let delays = [
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(1),
+        ];
+        let opened = resume_thread(
+            &rpc,
+            &json!({ "threadId": "01a2b48b-fb60-79f3-8aa0-98e5e04a29c5" }),
+            &delays,
+        )
+        .await
+        .expect("should succeed once the previous writer exits");
+        assert_eq!(
+            opened["thread"]["id"],
+            "01a2b48b-fb60-79f3-8aa0-98e5e04a29c5"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_thread_does_not_retry_non_lock_errors_and_stops_after_budget() {
+        let (writer, mut sent) = Writer::test_pipe();
+        let rpc = Rpc::new(writer, false);
+        let responder = rpc.clone();
+        let server = tokio::spawn(async move {
+            let req = sent.recv().await.expect("first request");
+            responder.read(json!({
+                "id": req["id"],
+                "error": { "code": -32600, "message": "thread not found" }
+            }));
+            for _ in 0..2 {
+                let req = sent.recv().await.expect("conflict request");
+                responder.read(json!({
+                    "id": req["id"],
+                    "error": {
+                        "code": -32600,
+                        "message": "thread-store conflict: thread abc already has an active writer"
+                    }
+                }));
+            }
+        });
+
+        let delays = [std::time::Duration::from_millis(1)];
+        let err = resume_thread(&rpc, &json!({ "threadId": "missing" }), &delays)
+            .await
+            .expect_err("non-lock error should fail immediately");
+        assert!(err.contains("thread not found"));
+
+        let err = resume_thread(&rpc, &json!({ "threadId": "abc" }), &delays)
+            .await
+            .expect_err("persistent active writer should fail after budget");
+        assert!(err.contains("already has an active writer"));
+        server.await.unwrap();
     }
 }

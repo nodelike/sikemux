@@ -17,8 +17,11 @@ struct RowLook: Equatable {
     var headline: LiveLine?
     /// How wide the column of the calls' verbs is, the same down a whole turn.
     var verb: CGFloat = 0
-    /// The parts that stand beside the spine of opened work.
+    /// The parts that stand on the rail of opened work whatever they are.
     var beside = Set<String>()
+    /// Whether that rail runs on from the line or the row above, and into the row below.
+    var railFromAbove = false
+    var railBelow = false
     /// The run of messages between agents this row opens, and how far it is open.
     var team: TeamLine?
     var teamId: String?
@@ -153,6 +156,7 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
     /// The content's distance from its bottom to the top of the view, kept through a change above the rows in view.
     private var heldFromBottom: CGFloat?
     private var sizeWatch: NSKeyValueObservation?
+    private let fade = EdgeFade()
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -341,6 +345,7 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
 
     private func sizeChanged(from old: CGSize?, to new: CGSize?) {
         guard old != new else { return }
+        defer { fade.follow(collection, in: view) }
         if let held = heldFromBottom {
             heldFromBottom = nil
             collection.contentOffset.y = (new?.height ?? 0) - held
@@ -357,6 +362,7 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         if pinned { stickToEnd() }
+        fade.follow(collection, in: view)
     }
 
     // MARK: The reader scrolling
@@ -369,6 +375,7 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        fade.follow(scrollView, in: view)
         let fromEnd = bottomOffset - scrollView.contentOffset.y
         let userScrolling = scrollView.isDragging || scrollView.isDecelerating
         if userScrolling {

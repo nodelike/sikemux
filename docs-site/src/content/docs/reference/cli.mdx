@@ -22,12 +22,16 @@ This host
   enable       Start the core at boot
   disable      Stop starting the core at boot
   update       Update the core to the newest release       [--on|--off]
+  host         Audit this host, tune limits, and manage headless browser
+               [doctor|browser]
 
 Files and projects
   open         Open files, or folders as projects, in the app
                (the same as `sikemux <path>`)
   worktree     Sync parallel worker worktrees in a project
                [sync-all]
+  project      Manage attached git repositories and folders on a project
+               [repos|attach-repo|detach-repo|primary-repo|attach-folder|detach-folder]
   org-catalog  List org projects, clone catalog repos and inspect RBAC
                [list|clone|break-glass|rbac-settings]
   git-credential
@@ -41,10 +45,14 @@ Chats
                [status|freeze|unfreeze|config|force|cancel]
   work         Inspect and steer Standing and Finite Work
                [runs|pause|resume|run-now|promote|lifecycle]
+  a2a          Inspect and control same-org A2A threads and teammate trust
+               [threads|control|trust|set-trust]
 
 Troubleshooting
   doctor       Show the latest hang report
   bug          Collect scrubbed diagnostics or manage bug reports
+  friction     Summarize local zero-prompt workflow friction signals
+               [digest]
   triage       Hand Sikemux's logs to your own agent to find what is wrong
   tool         Call one of Sikemux's agent tools
   core         Run the core in the foreground, as the service does

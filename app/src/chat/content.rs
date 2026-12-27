@@ -13,10 +13,9 @@ use gpui_kit::{
 };
 use gpui_transcript::FilePress;
 use sikemux_view::chat::{media_reply_quote, ContentBlock, REPLY_URI};
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::{link, Drawn, Looks};
-use crate::core::Ask;
+use crate::core::Asks;
 use crate::icons::Icon;
 use crate::picture::{self, MediaReply, Picture, Remote};
 use crate::theme::{SPACE_2, TEXT_2XS, TEXT_XS_H};
@@ -28,11 +27,7 @@ const HEIGHT: f32 = 440.;
 
 /// A picture a reply's markdown shows: a file on this host, or a page's picture the core
 /// fetches.
-fn shown(
-    src: &str,
-    files: &Rc<RefCell<super::files::Files>>,
-    asks: &UnboundedSender<Ask>,
-) -> Picture {
+fn shown(src: &str, files: &Rc<RefCell<super::files::Files>>, asks: &Asks) -> Picture {
     let local = {
         let files = files.borrow();
         link::local_path_in(src, files.cwd(), files.home())
@@ -49,7 +44,7 @@ pub fn image(
     src: &str,
     files: &Rc<RefCell<super::files::Files>>,
     bench: &WeakEntity<Workbench>,
-    asks: &UnboundedSender<Ask>,
+    asks: &Asks,
     reply: Option<MediaReply>,
     cx: &mut App,
 ) -> AnyElement {
@@ -261,7 +256,7 @@ fn content_image_quote(content: &ContentBlock, part_id: &str, local: Option<&Pat
 pub fn natural(
     src: &str,
     files: &Rc<RefCell<super::files::Files>>,
-    asks: &UnboundedSender<Ask>,
+    asks: &Asks,
     cx: &mut App,
 ) -> Option<gpui_kit::Size<gpui_kit::Pixels>> {
     shown(src, files, asks).natural(cx)

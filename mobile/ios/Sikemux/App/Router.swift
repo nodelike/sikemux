@@ -73,6 +73,13 @@ final class Router {
     /// Links wait here while the app is locked, so one cannot open a chat or start anything behind the lock.
     var holding = false
     private var held: Route?
+    private var heldDictate: DictateRequest?
+
+    /// Active inbound quick-dictation request from `sikemux://dictate`, App Intents, or ControlWidget.
+    private(set) var pendingDictateRequest: DictateRequest?
+    /// Incremented whenever a `PendingDictationDraft` is queued so an open chat consumes it immediately.
+    private(set) var dictationDraftVersion: UInt64 = 0
+    private var pendingDictationDraft: PendingDictationDraft?
 
     func push(_ route: Route) {
         path.append(route)
@@ -98,8 +105,58 @@ final class Router {
             ServerRegistry.shared.onInvite(invite)
             return
         }
+        if let dictate = Self.parseDictateURL(url) {
+            openDictate(dictate)
+            return
+        }
         guard let route = Route(url: url) else { return }
         open(route)
+    }
+
+    /// Routes an inbound quick-dictation trigger through the biometric lock gate before surfacing it.
+    func openDictate(core: String? = nil, project: String? = nil, source: String? = nil) {
+        openDictate(DictateRequest(core: core, project: project, source: source))
+    }
+
+    func openDictate(_ request: DictateRequest) {
+        if holding {
+            heldDictate = request
+            return
+        }
+        pendingDictateRequest = request
+    }
+
+    func consumeDictateRequest() -> DictateRequest? {
+        let current = pendingDictateRequest
+        pendingDictateRequest = nil
+        return current
+    }
+
+    /// Hands off a dictated transcript to `@Chief`'s chat composer without ever auto-sending it.
+    func handoffDictationDraft(core: String, agentId: String, project: String? = nil, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingDictationDraft = PendingDictationDraft(core: core, agentId: agentId, project: project, text: trimmed)
+        dictationDraftVersion &+= 1
+        let destination = Route.chat(core: core, agent: agentId)
+        if path.last != destination {
+            open(destination)
+        }
+    }
+
+    func takeDictationDraft(core: String, agentId: String) -> PendingDictationDraft? {
+        guard let draft = pendingDictationDraft, draft.core == core, draft.agentId == agentId else { return nil }
+        pendingDictationDraft = nil
+        return draft
+    }
+
+    private static func parseDictateURL(_ url: URL) -> DictateRequest? {
+        let parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let words = ([url.host].compactMap { $0 } + url.pathComponents.filter { $0 != "/" })
+        guard words.first == "dictate" else { return nil }
+        var query: [String: String] = [:]
+        for item in parts?.queryItems ?? [] { query[item.name] = item.value }
+        return DictateRequest(core: query["core"], project: query["project"], source: query["source"])
     }
 
     func open(_ route: Route) {
@@ -120,6 +177,10 @@ final class Router {
         if let held {
             self.held = nil
             open(held)
+        }
+        if let heldDictate {
+            self.heldDictate = nil
+            openDictate(heldDictate)
         }
     }
 }

@@ -11,7 +11,7 @@ struct ChiefRow: View {
     let project: ProjectInfo
     /// The chief's own row in the host's list, while its chat is open.
     let shown: AgentShown?
-    /// Agents of several projects share the list, so the row names its project at its end.
+    /// Agents of several projects share the list, so the row names its project.
     let mixed: Bool
     let now: Date
     /// The fold key and team count, when agents hang under this chief.
@@ -38,8 +38,11 @@ struct ChiefRow: View {
 
     private func row<After: View>(@ViewBuilder after: () -> After) -> some View {
         let away = project.chiefHome?.awaySince
+        let place = Hub.shared.live(core).view?.place(of: project) ?? ProjectPlace(name: project.name, mark: .folder)
         return Row(
-            title: CallWords.chief, aside: mixed ? project.name : nil,
+            title: CallWords.chiefRole, handle: CallWords.chief,
+            aside: mixed
+                ? AnyView(PlaceLabel(place: place, font: Theme.ui(13), color: palette.secondary)) : nil,
             detail: refused ?? away.map { CallWords.outOfReach(ChatWords.clock($0, now: now)) },
             onPress: open,
             mark: { AskerMark(agentId: shown?.agentId ?? "", provider: shown?.cli ?? "", chief: true) },

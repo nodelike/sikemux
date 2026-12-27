@@ -1,6 +1,5 @@
-import type { TeamAccess } from "@sikemux/protocol";
-import { formatDay } from "./shared/lib/format";
 import { IconMail } from "@shared/ui/Icons";
+import type { TeamAccess } from "@sikemux/protocol";
 import {
   lazy,
   Suspense,
@@ -9,28 +8,29 @@ import {
   type ReactNode,
 } from "react";
 
-import "./account.css";
+import { useAppearance, type Appearance } from "./appearance.ts";
 import { useAppAuth, useAppUser, useAuthConfig } from "./auth/context.tsx";
 import { oidcProviderMark } from "./auth/oidc.tsx";
-import { usePersonMark } from "./Avatar.tsx";
 import { AppleMark, GitHubMark, GoogleMark, MicrosoftMark } from "./icons.tsx";
+import {
+  Btn,
+  btnClass,
+  moveRadio,
+  Page,
+  Row,
+  Rows,
+  Section,
+  SkeletonRows,
+  Switch,
+  Tile,
+} from "./kit/index.ts";
 import { DELETE_ACCOUNT } from "./navigation.ts";
 import {
   reporting,
   shareCrashReports,
   useCrashReportsShared,
 } from "./reporting.ts";
-import {
-  Btn,
-  btnClass,
-  Ending,
-  Page,
-  Row,
-  Rows,
-  Section,
-  Switch,
-  Tile,
-} from "./ui.tsx";
+import { formatDay } from "./shared/lib/format";
 import { WorkAddressesCard } from "./WorkAddresses.tsx";
 
 const SignInWaysCard = lazy(() =>
@@ -76,105 +76,143 @@ export function AccountPage({
 }) {
   const authConfig = useAuthConfig();
   const { user } = useAppUser();
-  const mark = usePersonMark();
   if (!user) return null;
-
-  const isOidc = authConfig.provider === "oidc";
-  const singleWay = !isOidc && user.externalProviders.length <= 1;
+  const oidc = authConfig.provider === "oidc" ? authConfig.oidc : undefined;
 
   return (
-    <Page
-      title="Account"
-      lede={
-        isOidc
-          ? `Managed through ${authConfig.oidc.label}.`
-          : singleWay
-            ? "One way to sign in. Add another so you never get locked out."
-            : "How you sign in."
-      }
-      mark={mark}
-      scene="you"
-    >
-      <div className="acc-stack">
-        {isOidc ? (
-          <Section label="You sign in with">
-            <Rows>
-              <Row
-                lead={
-                  <Tile>
-                    <span className="br">
-                      {oidcProviderMark(authConfig.oidc.providerKind)}
-                    </span>
-                  </Tile>
-                }
-                name={authConfig.oidc.label}
-                detail="Managed by your identity provider"
-              />
-            </Rows>
-          </Section>
-        ) : (
-          <Suspense fallback={null}>
-            <SignInWaysCard />
-          </Suspense>
-        )}
-        {!isOidc ? <WorkAddressesCard team={team} /> : null}
-        <ThisBrowser />
-        <div className="acc-end">
-          <Ending
-            title="Delete your account"
-            actions={
-              <a
-                className={btnClass({ bad: true })}
-                href={DELETE_ACCOUNT}
-                onClick={onDelete}
-              >
-                Delete account
-              </a>
+    <Page narrow title="Account" sub="How you sign in, and how Sikemux looks.">
+      {oidc ? (
+        <Section label="Sign-in">
+          <Rows>
+            <Row
+              lead={<Tile>{oidcProviderMark(oidc.providerKind)}</Tile>}
+              name={oidc.label}
+              detail="Managed by your organization’s sign-in."
+            />
+          </Rows>
+        </Section>
+      ) : (
+        <>
+          <Suspense
+            fallback={
+              <Section label="Sign-in">
+                <SkeletonRows rows={3} lead="squircle" />
+              </Section>
             }
           >
-            Every device is signed out. Your hosts keep their files.
-          </Ending>
-        </div>
-      </div>
+            <SignInWaysCard />
+          </Suspense>
+          <WorkAddressesCard team={team} />
+        </>
+      )}
+      <Looks />
+      {reporting ? <Privacy /> : null}
+      <SignOutAndAccount onDelete={onDelete} />
     </Page>
   );
 }
 
-function ThisBrowser() {
-  const { signOut, sessionCreatedAt } = useAppAuth();
+const LOOKS: { value: Appearance; name: string; halves: string[] }[] = [
+  { value: "dark", name: "Dark", halves: ["dark"] },
+  { value: "light", name: "Light", halves: ["light"] },
+  { value: "system", name: "System", halves: ["dark", "light"] },
+];
+
+function Looks() {
+  const [appearance, choose] = useAppearance();
+  return (
+    <Section label="Appearance" foot="Saved in this browser.">
+      <div
+        className="card looks"
+        role="radiogroup"
+        aria-label="Appearance"
+        onKeyDown={moveRadio}
+      >
+        {LOOKS.map(({ value, name, halves }) => (
+          <button
+            key={value}
+            type="button"
+            className="look"
+            role="radio"
+            aria-checked={appearance === value}
+            tabIndex={appearance === value ? 0 : -1}
+            onClick={() => choose(value)}
+          >
+            <span className="pic" aria-hidden="true">
+              {halves.map((half) => (
+                <span key={half} className={half}>
+                  <i />
+                  <em />
+                </span>
+              ))}
+            </span>
+            {name}
+          </button>
+        ))}
+      </div>
+    </Section>
+  );
+}
+
+function Privacy() {
   const sharing = useCrashReportsShared();
+  return (
+    <Section label="Privacy">
+      <Rows>
+        <Row
+          name="Send crash reports"
+          detail="Errors and page speed, without what you typed."
+          end={
+            <Switch
+              label="Send crash reports"
+              on={sharing}
+              onChange={shareCrashReports}
+            />
+          }
+        />
+      </Rows>
+    </Section>
+  );
+}
+
+function SignOutAndAccount({
+  onDelete,
+}: {
+  onDelete: (event: MouseEvent<HTMLAnchorElement>) => void;
+}) {
+  const { signOut, sessionCreatedAt } = useAppAuth();
   const [leaving, setLeaving] = useState(false);
   const leave = () => {
     setLeaving(true);
     signOut({ redirectUrl: "/" }).catch(() => setLeaving(false));
   };
   return (
-    <Section label="This browser">
+    <Section label="Account actions">
       <Rows>
-        {reporting ? (
-          <Row
-            name="Send crash reports"
-            detail="Errors and page speed, without what you typed."
-            end={
-              <Switch
-                label="Send crash reports"
-                on={sharing}
-                onChange={shareCrashReports}
-              />
-            }
-          />
-        ) : null}
         <Row
           name="Sign out"
           detail={
             sessionCreatedAt
-              ? `Signed in since ${formatDay(sessionCreatedAt.toISOString(), "short")}. Of this browser only.`
-              : "Of this browser only."
+              ? `In this browser only. Signed in since ${formatDay(sessionCreatedAt.toISOString(), "short")}.`
+              : "In this browser only."
           }
           end={
-            <Btn small quiet onClick={leave} disabled={leaving} busy={leaving}>
-              {leaving ? "Signing out" : "Sign out"}
+            <Btn onClick={leave} busy={leaving}>
+              Sign out
             </Btn>
+          }
+        />
+        <Row
+          name="Delete account"
+          detail="Every device is signed out. Your hosts keep their files."
+          end={
+            <a
+              className={btnClass({ bad: true })}
+              href={DELETE_ACCOUNT}
+              onClick={onDelete}
+            >
+              Delete account
+            </a>
           }
         />
       </Rows>

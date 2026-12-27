@@ -18,8 +18,9 @@ pub(crate) fn team_presence(core: &Core, params: TeamPresenceParams) -> Option<T
     let registry = peer::known_registry(core)?;
     let projects = core.workspaces().projects();
     let wanted = front_org(core, &params, &projects)?;
-    let list = (registry.orgs.iter())
-        .find(|list| list.org == wanted && !shares::hidden(core, &list.org))?;
+    let list = (registry.orgs.iter()).find(|list| {
+        shares::orgs_equal(core, &list.org, &wanted) && !shares::hidden(core, &list.org)
+    })?;
     let org = list.org.clone();
 
     let online = peer::online_members(core);

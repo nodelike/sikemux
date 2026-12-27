@@ -14,12 +14,20 @@ fn git(dir: &Path, args: &[&str]) {
     Git::at(dir).text(&all).expect("git");
 }
 
-async fn project(core: &Arc<Core>, dir: &Path) -> sikemux_view::workspace::ProjectInfo {
+fn init_repo(dir: &Path) {
     git(dir, &["init", "-q", "-b", "main"]);
     git(dir, &["commit", "-q", "--allow-empty", "-m", "start"]);
+}
+
+async fn add_project(core: &Arc<Core>, dir: &Path) -> sikemux_view::workspace::ProjectInfo {
     crate::server::workspace::add_project(core, AddProjectParams::at(dir.to_owned()))
         .await
         .expect("the project")
+}
+
+async fn project(core: &Arc<Core>, dir: &Path) -> sikemux_view::workspace::ProjectInfo {
+    init_repo(dir);
+    add_project(core, dir).await
 }
 
 fn open(core: &Core, id: &str, project: &str, cwd: &Path, lead: Option<&str>) {
@@ -108,7 +116,7 @@ async fn the_lead_hears_while_open_asleep_or_not_then_the_chief() {
 async fn closing_a_worker_with_commits_off_the_branch_says_so() {
     let core = Core::new(Default::default(), None).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let project = project(&core, dir.path()).await;
+    init_repo(dir.path());
     let tree = dir.path().join("worker-tree");
     git(
         dir.path(),
@@ -125,6 +133,7 @@ async fn closing_a_worker_with_commits_off_the_branch_says_so() {
         &tree,
         &["commit", "-q", "--allow-empty", "-m", "the worker's change"],
     );
+    let project = add_project(&core, dir.path()).await;
     let path = project.path.to_string_lossy().into_owned();
     name(&core, "lead", &path, None);
     name(&core, "worker", &path, Some("lead"));
@@ -132,6 +141,7 @@ async fn closing_a_worker_with_commits_off_the_branch_says_so() {
     assert_eq!(left_by_close(&core, "worker", "@Worker"), None);
 
     core.note_activity("worker", Activity::Started);
+    core.inbox().committed("worker");
     core.note_activity("worker", Activity::Finished { cancelled: false });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while (core.inbox().ending("worker")).is_none_or(|ended| ended.work.is_none()) {
@@ -141,17 +151,12 @@ async fn closing_a_worker_with_commits_off_the_branch_says_so() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    core.inbox().keep_work(
-        "worker",
-        Work {
-            changes: WorkAt::Committed,
-            head: None,
-            head_at: None,
-            project: path,
-            can_try: false,
-            own: Vec::new(),
-            shared: 0,
-        },
+    assert_eq!(
+        core.inbox()
+            .ending("worker")
+            .and_then(|ended| ended.work)
+            .map(|work| work.changes),
+        Some(WorkAt::Committed)
     );
 
     assert_eq!(
@@ -186,7 +191,7 @@ fn the_lead_is_told_once_per_idle_stretch_across_a_restart() {
 async fn a_worker_whose_wait_is_firing_or_just_ended_is_not_reported_left_behind() {
     let core = Core::new(Default::default(), None).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let project = project(&core, dir.path()).await;
+    init_repo(dir.path());
     let tree = dir.path().join("worker-tree");
     git(
         dir.path(),
@@ -203,6 +208,7 @@ async fn a_worker_whose_wait_is_firing_or_just_ended_is_not_reported_left_behind
         &tree,
         &["commit", "-q", "--allow-empty", "-m", "unlanded work"],
     );
+    let project = add_project(&core, dir.path()).await;
     let path = project.path.to_string_lossy().into_owned();
     name(&core, "lead", &path, None);
     open(&core, "lead", &project.id, dir.path(), None);
@@ -210,6 +216,7 @@ async fn a_worker_whose_wait_is_firing_or_just_ended_is_not_reported_left_behind
     open(&core, "worker", &project.id, &tree, Some("lead"));
 
     core.note_activity("worker", Activity::Started);
+    core.inbox().committed("worker");
     core.note_activity("worker", Activity::Finished { cancelled: false });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while (core.inbox().ending("worker")).is_none_or(|ended| ended.work.is_none()) {
@@ -219,17 +226,12 @@ async fn a_worker_whose_wait_is_firing_or_just_ended_is_not_reported_left_behind
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    core.inbox().keep_work(
-        "worker",
-        Work {
-            changes: WorkAt::Committed,
-            head: None,
-            head_at: None,
-            project: path.clone(),
-            can_try: false,
-            own: Vec::new(),
-            shared: 0,
-        },
+    assert_eq!(
+        core.inbox()
+            .ending("worker")
+            .and_then(|ended| ended.work)
+            .map(|work| work.changes),
+        Some(WorkAt::Committed)
     );
     let ended_at = core.inbox().ending("worker").and_then(|e| e.at).unwrap();
     let later = ended_at + GRACE_MS + 60_000;
@@ -438,17 +440,12 @@ async fn landed_onto_pr_base_or_pushed_to_origin_suppresses_false_nags() {
 
     let repo = root.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q", "-b", "main"]);
-    git(&repo, &["commit", "-q", "--allow-empty", "-m", "start"]);
+    init_repo(&repo);
     git(
         &repo,
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
     git(&repo, &["push", "-q", "-u", "origin", "main"]);
-    let project = crate::server::workspace::add_project(&core, AddProjectParams::at(repo.clone()))
-        .await
-        .expect("the project");
-    let path = project.path.to_string_lossy().into_owned();
 
     // Create lead's unmerged PR branch off main.
     let lead_tree = root.path().join("lead-pr");
@@ -491,6 +488,31 @@ async fn landed_onto_pr_base_or_pushed_to_origin_suppresses_false_nags() {
         &["commit", "-q", "--allow-empty", "-m", "worker 1 commit"],
     );
 
+    // Worker 2 pushes its own branch to origin/feat/worker-2 (still unmerged into origin/main).
+    let w2_tree = root.path().join("worker-2");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/worker-2",
+            w2_tree.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let w2_start = Git::quick(&w2_tree)
+        .trimmed(&["rev-parse", "HEAD"])
+        .unwrap();
+    git(
+        &w2_tree,
+        &["commit", "-q", "--allow-empty", "-m", "worker 2 pr commit"],
+    );
+
+    let project = add_project(&core, &repo).await;
+    let path = project.path.to_string_lossy().into_owned();
+
     name(&core, "lead", &path, None);
     open(&core, "lead", &project.id, &lead_tree, None);
     name(&core, "worker-1", &path, Some("lead"));
@@ -515,6 +537,7 @@ async fn landed_onto_pr_base_or_pushed_to_origin_suppresses_false_nags() {
     .unwrap();
     core.workspaces().put_agent_draft(w1_agent).unwrap();
     core.inbox().started("worker-1");
+    core.inbox().committed("worker-1");
     core.inbox().ended("worker-1", None, None);
     core.inbox().keep_work(
         "worker-1",
@@ -560,27 +583,6 @@ async fn landed_onto_pr_base_or_pushed_to_origin_suppresses_false_nags() {
         "landed-to-PR-branch worker must not emit idle nag"
     );
 
-    // Worker 2 pushes its own branch to origin/feat/worker-2 (still unmerged into origin/main).
-    let w2_tree = root.path().join("worker-2");
-    git(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feat/worker-2",
-            w2_tree.to_str().unwrap(),
-            "main",
-        ],
-    );
-    let w2_start = Git::quick(&w2_tree)
-        .trimmed(&["rev-parse", "HEAD"])
-        .unwrap();
-    git(
-        &w2_tree,
-        &["commit", "-q", "--allow-empty", "-m", "worker 2 pr commit"],
-    );
     name(&core, "worker-2", &path, Some("lead"));
     let w2_agent = json!({
         "id": "worker-2",
@@ -603,6 +605,7 @@ async fn landed_onto_pr_base_or_pushed_to_origin_suppresses_false_nags() {
     .unwrap();
     core.workspaces().put_agent_draft(w2_agent).unwrap();
     core.inbox().started("worker-2");
+    core.inbox().committed("worker-2");
     core.inbox().ended("worker-2", None, None);
     core.inbox().keep_work(
         "worker-2",

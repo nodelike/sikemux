@@ -1,348 +1,378 @@
-import type {
-  Org,
-  OrgRepoRequest,
-  OrgRepoRule,
-  TeamAccess,
-} from "@sikemux/protocol";
-import { formatDay } from "./shared/lib/format";
-import { IconHourglass, IconMore, IconPause } from "@shared/ui/Icons";
+import type { Org, OrgRepoRequest, OrgRepoRule } from "@sikemux/protocol";
+import { IconGit, IconPlus, IconTrash } from "@shared/ui/Icons";
 import { useState } from "react";
 
 import { problemText } from "./api.ts";
 import { useClient } from "./client.ts";
-import { iconMark } from "./marks.ts";
-import "./members.css";
-import { changeable, frozen, renewable, runs, useLoad } from "./orgs.ts";
-import { orgScene } from "./scenes.ts";
+import { PluginMark } from "./PluginMark.tsx";
+import { formatAgo, formatDay } from "./shared/lib/format";
 import {
   Btn,
+  Card,
   Confirm,
-  Nothing,
-  Notice,
-  Page,
-  Popover,
+  EmptyState,
+  Field,
+  Labelled,
+  Modal,
   Problem,
-  Seal,
+  Row,
+  Rows,
   Section,
+  SkeletonRows,
+  StatusPill,
+  Tile,
   useAction,
-  useToast,
-} from "./ui.tsx";
+} from "./kit/index.ts";
 
-function ruleSlug(rule: OrgRepoRule): string {
-  return rule.repo
-    ? `${rule.host}/${rule.owner}/${rule.repo}`
-    : `${rule.host}/${rule.owner}`;
-}
+const FORGES: Record<string, string> = {
+  "github.com": "github",
+  "bitbucket.org": "bitbucket",
+  "gitlab.com": "gitlab",
+};
 
-function relativeTime(iso: string): string {
-  const diffSeconds = Math.round((Date.parse(iso) - Date.now()) / 1000);
-  if (!Number.isFinite(diffSeconds)) return formatDay(iso, "short");
-  const abs = Math.abs(diffSeconds);
-  const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
-  if (abs < 60) return "just now";
-  const minutes = Math.round(diffSeconds / 60);
-  if (Math.abs(minutes) < 60) return rtf.format(minutes, "minute");
-  const hours = Math.round(diffSeconds / 3600);
-  if (Math.abs(hours) < 24) return rtf.format(hours, "hour");
-  const days = Math.round(diffSeconds / 86_400);
-  if (Math.abs(days) < 30) return rtf.format(days, "day");
-  return formatDay(iso, "short");
-}
-
-export function ReposPage({ org, team }: { org: Org; team: TeamAccess }) {
-  const client = useClient();
-  const say = useToast();
-  const loaded = useLoad(async () => {
-    const api = await client("see your allowed repositories");
-    const [ruleList, requestList] = await Promise.all([
-      api.listOrgRepoRules(org.id),
-      api.listOrgRepoRequests(org.id),
-    ]);
-    return { rules: ruleList.rules, requests: requestList.requests };
-  }, `${org.id}:${org.role}`);
-  const canManage = runs(org);
-  const open = canManage && changeable(org, team);
-  const ended = renewable(org, team);
-  const scene = orgScene(org.id);
-  const mark = iconMark("git");
-  const rules = loaded.data?.rules;
-  const requests = loaded.data?.requests ?? [];
-
-  const changed = (text: string) => {
-    say(text);
-    loaded.again();
-  };
-
-  if (loaded.problem)
-    return (
-      <Page
-        title="Repositories"
-        lede="Git orgs and repositories that automatically connect for members."
-        mark={mark}
-        scene={scene}
-        tone="failed"
-      >
-        <Nothing
-          title="Repositories didn't load"
-          actions={<Btn onClick={loaded.again}>Try again</Btn>}
-        >
-          {loaded.problem} Nothing in the org has changed.
-        </Nothing>
-      </Page>
-    );
-
-  const notice =
-    canManage && frozen(org) ? (
-      ended ? (
-        <Notice
-          icon={<IconHourglass size={17} />}
-          tone="cold"
-          title={`${org.name} is frozen`}
-        >
-          Its Team plan ended. You can still remove an allowed repository.
-        </Notice>
-      ) : (
-        <Notice icon={<IconPause size={17} />} title={`${org.name} is paused`}>
-          Team isn't open to your account now. You can still remove an allowed
-          repository.
-        </Notice>
-      )
-    ) : canManage && !open && rules ? (
-      <Notice
-        icon={<IconPause size={17} />}
-        title="Team isn't open to your account now"
-      >
-        You can still remove an allowed repository.
-      </Notice>
-    ) : null;
-
+function ForgeTile({ host }: { host: string }) {
   return (
-    <Page
-      title="Repositories"
-      lede="Git orgs and repositories that automatically connect for members."
-      notice={notice}
-      mark={mark}
-      scene={scene}
-      tone={frozen(org) ? "waiting" : undefined}
+    <Tile>
+      <PluginMark
+        plugin={FORGES[host] ?? ""}
+        size={16}
+        fallback={<IconGit size={16} />}
+      />
+    </Tile>
+  );
+}
+
+export const slugOf = (rule: OrgRepoRule) =>
+  [rule.host, rule.owner, rule.repo].filter(Boolean).join("/");
+
+/** What waits for an owner or admin, or what a member asked for. */
+export function RepoApprovals({
+  org,
+  requests,
+  manager,
+  open,
+  onChanged,
+}: {
+  org: Org;
+  /** Unset while loading. */
+  requests?: OrgRepoRequest[];
+  manager: boolean;
+  /** Whether they can be settled now. */
+  open: boolean;
+  onChanged: (text: string) => void;
+}) {
+  if (!manager && !requests?.length) return null;
+  return (
+    <Section
+      label={manager ? "Pending approvals" : "Your requests"}
+      count={requests?.length || undefined}
+    >
+      {!requests ? (
+        <SkeletonRows rows={1} lead="squircle" />
+      ) : requests.length === 0 ? (
+        <Card>
+          <EmptyState title="Nothing waiting">
+            Requests to connect other repositories show up here.
+          </EmptyState>
+        </Card>
+      ) : (
+        <Rows>
+          {requests.map((request) => (
+            <RequestRow
+              key={request.id}
+              org={org}
+              request={request}
+              manager={manager}
+              open={open}
+              onChanged={onChanged}
+            />
+          ))}
+        </Rows>
+      )}
+    </Section>
+  );
+}
+
+export function RequestRow({
+  org,
+  request,
+  manager,
+  open,
+  onChanged,
+}: {
+  org: Org;
+  request: OrgRepoRequest;
+  manager: boolean;
+  open: boolean;
+  onChanged: (text: string) => void;
+}) {
+  const client = useClient();
+  const action = useAction();
+  const [settling, setSettling] = useState<"approve" | "reject">();
+  const [host = "", ...path] = request.target.split("/");
+  const name = path.join("/") || host;
+  const settle = (how: "approve" | "reject") => {
+    setSettling(how);
+    void action.run(
+      async () => {
+        const api = await client(`${how} a repository request`);
+        if (how === "approve")
+          await api.approveOrgRepoRequest(org.id, request.id);
+        else await api.denyOrgRepoRequest(org.id, request.id);
+        onChanged(`${how === "approve" ? "Approved" : "Rejected"} ${name}`);
+      },
+      (error) => `${problemText(error)} Nothing changed.`,
+    );
+  };
+  const when = formatAgo(request.createdAt);
+  return (
+    <Row
+      wrap
+      lead={<ForgeTile host={host} />}
+      name={name}
+      detail={
+        manager
+          ? `${request.requestedBy ?? "A member"} asked to connect it from ${host}, ${when}.`
+          : `You asked to connect it from ${host}, ${when}.`
+      }
+      end={
+        manager && open ? (
+          <>
+            <Btn
+              small
+              quiet
+              busy={action.busy && settling === "reject"}
+              disabled={action.busy}
+              onClick={() => settle("reject")}
+            >
+              Reject
+            </Btn>
+            <Btn
+              small
+              busy={action.busy && settling === "approve"}
+              disabled={action.busy}
+              onClick={() => settle("approve")}
+            >
+              Approve
+            </Btn>
+          </>
+        ) : (
+          <StatusPill tone="wait">Pending</StatusPill>
+        )
+      }
+    >
+      {action.problem ? <Problem>{action.problem}</Problem> : null}
+    </Row>
+  );
+}
+
+export type FixedSource = { host: string; name: string; detail: string };
+
+const NO_SOURCES: FixedSource[] = [];
+
+/** Where repositories may come from without anyone approving them. */
+export function RepoSources({
+  org,
+  rules,
+  also = NO_SOURCES,
+  manager,
+  editable,
+  onChanged,
+}: {
+  org: Org;
+  /** Unset while loading. */
+  rules?: OrgRepoRule[];
+  /** Sources an edition's own settings add, which can't be removed here. */
+  also?: FixedSource[];
+  /** Whether they are an owner or admin, who can remove one even while the org is frozen. */
+  manager: boolean;
+  /** Whether one can be added now. */
+  editable: boolean;
+  onChanged: (text: string) => void;
+}) {
+  const [adding, setAdding] = useState(false);
+  const [removing, setRemoving] = useState<OrgRepoRule>();
+  const add = () => setAdding(true);
+  const total = rules ? rules.length + also.length : 0;
+  return (
+    <Section
+      label="Approved repository sources"
+      count={total || undefined}
+      aside={
+        editable && total ? (
+          <Btn small onClick={add}>
+            <IconPlus size={14} />
+            Add source
+          </Btn>
+        ) : undefined
+      }
+      foot={
+        total
+          ? "Repositories from these connect right away. Any others wait for an admin. Source code and local paths never leave anyone's hosts."
+          : undefined
+      }
     >
       {!rules ? (
-        <ReposSkeleton />
+        <SkeletonRows rows={2} lead="squircle" />
+      ) : total === 0 ? (
+        <Card>
+          <EmptyState
+            title="Any repository can be connected"
+            actions={
+              editable ? (
+                <Btn small onClick={add}>
+                  <IconPlus size={14} />
+                  Add source
+                </Btn>
+              ) : undefined
+            }
+          >
+            {editable
+              ? "Add a source, and repositories from anywhere else wait for an admin."
+              : "Owners and admins can limit where repositories come from."}
+          </EmptyState>
+        </Card>
       ) : (
-        <>
-          <p className="note">
-            {canManage
-              ? "Add a Git org prefix (like bitbucket.org/acme or github.com/acme) or a single repository. Matching local repos on members' hosts automatically connect to this org. Once at least one rule is added, members can only connect matching repositories and can request approval for others; source code, local paths, tasks, and encrypted org rules never leave their hosts."
-              : `Set by ${org.name}'s owners and admins. Matching local repos on your hosts automatically connect to ${org.name}, and you can request approval for unlisted repositories. Source code, local paths, tasks, and encrypted org rules never leave your host.`}
-          </p>
-          {requests.length > 0 ? (
-            <Section label="Pending approval requests" count={requests.length}>
-              <div className="m-repo-reqs">
-                {requests.map((request) => (
-                  <RepoRequestRow
-                    key={request.id}
-                    org={org}
-                    request={request}
-                    canDecide={open}
-                    canManage={canManage}
-                    onChanged={changed}
-                  />
-                ))}
-              </div>
-            </Section>
-          ) : null}
-          {rules.length === 0 ? (
-            <Nothing
-              title={
-                open ? "Allow your team's Git orgs" : "No allowed repositories"
-              }
-              actions={
-                open ? (
-                  <div className="m-empty-add">
-                    <AddRepoRule org={org} onAdded={changed} />
-                  </div>
+        <Rows>
+          {rules.map((rule) => (
+            <Row
+              key={rule.id}
+              lead={<ForgeTile host={rule.host} />}
+              name={slugOf(rule)}
+              detail={`${rule.kind === "git_org" ? "Every repository in this org" : "Only this repository"}. Added ${formatDay(rule.createdAt, "short")}.`}
+              end={
+                manager ? (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label={`Remove ${slugOf(rule)}`}
+                    onClick={() => setRemoving(rule)}
+                  >
+                    <IconTrash size={15} />
+                  </button>
                 ) : undefined
               }
-            >
-              {open
-                ? "Add a Git org prefix or repository slug so matching local repos automatically connect for members."
-                : !canManage
-                  ? "Ask an owner or admin to add your Git orgs or repositories here."
-                  : ended
-                    ? "The org is frozen. Allowed repositories can be added again when an owner renews Team."
-                    : frozen(org)
-                      ? `${org.name} is paused. Team isn't open to your account now. Nothing is deleted.`
-                      : "Team isn't open to your account now."}
-            </Nothing>
-          ) : (
-            <div className="m-doms">
-              {rules.map((rule) => (
-                <RepoRuleRow
-                  key={rule.id}
-                  org={org}
-                  rule={rule}
-                  canManage={canManage}
-                  onChanged={changed}
-                />
-              ))}
-              {open ? (
-                <Section
-                  label="Add Git org or repository"
-                  className="m-dom-another"
-                >
-                  <AddRepoRule org={org} onAdded={changed} />
-                </Section>
-              ) : null}
-            </div>
-          )}
-        </>
+            />
+          ))}
+          {also.map(({ host, name, detail }) => (
+            <Row
+              key={`${name} ${detail}`}
+              lead={<ForgeTile host={host} />}
+              name={name}
+              detail={detail}
+            />
+          ))}
+        </Rows>
       )}
-    </Page>
+      {adding ? (
+        <AddSource
+          org={org}
+          onAdded={(text) => {
+            setAdding(false);
+            onChanged(text);
+          }}
+          onClose={() => setAdding(false)}
+        />
+      ) : null}
+      {removing ? (
+        <RemoveSource
+          org={org}
+          rule={removing}
+          last={total === 1}
+          onRemoved={(text) => {
+            setRemoving(undefined);
+            onChanged(text);
+          }}
+          onCancel={() => setRemoving(undefined)}
+        />
+      ) : null}
+    </Section>
   );
 }
 
-function ReposSkeleton() {
-  return (
-    <div className="m-sklist m-dom-sk" aria-busy="true">
-      {Array.from({ length: 2 }, (_, at) => (
-        <div key={at}>
-          <span className="skel m-skel-av" />
-          <span>
-            <span
-              className="skel m-skel-bar"
-              style={{ width: 170 + at * 50 }}
-            />
-            <span
-              className="skel m-skel-bar"
-              style={{ width: 250 + at * 30 }}
-            />
-          </span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function AddRepoRule({
+export function AddSource({
   org,
   onAdded,
+  onClose,
 }: {
   org: Org;
   onAdded: (text: string) => void;
+  onClose: () => void;
 }) {
   const client = useClient();
   const action = useAction();
   const [target, setTarget] = useState("");
-
+  const wanted = target.trim();
   return (
-    <form
-      className="m-add-form"
-      onSubmit={(event) => {
-        event.preventDefault();
-        const wanted = target.trim();
+    <Modal
+      id="add-source"
+      title="Add an approved source"
+      busy={action.busy}
+      onClose={onClose}
+      onSubmit={() => {
         if (!wanted) return;
         void action.run(
           async () => {
             const added = await (
-              await client("add an allowed repository")
+              await client("add an approved source")
             ).addOrgRepoRule(org.id, { target: wanted });
-            setTarget("");
-            onAdded(`Added ${ruleSlug(added)}`);
+            onAdded(`Added ${slugOf(added)}`);
           },
           (error) => `${problemText(error)} Nothing was added.`,
         );
       }}
+      foot={
+        <>
+          <Btn quiet onClick={onClose} disabled={action.busy}>
+            Cancel
+          </Btn>
+          <Btn primary type="submit" busy={action.busy} disabled={!wanted}>
+            Add source
+          </Btn>
+        </>
+      }
     >
-      <Problem>{action.problem}</Problem>
-      <div className="m-add">
-        <input
-          className="field"
+      <Labelled name="Repository or Git org">
+        <Field
+          autoFocus
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
           placeholder="github.com/acme or bitbucket.org/acme/web"
-          aria-label="Git org prefix or repository URL"
-          value={target}
           maxLength={512}
+          value={target}
           disabled={action.busy}
           onChange={(event) => setTarget(event.target.value)}
         />
-        <Btn type="submit" busy={action.busy} disabled={!target.trim()}>
-          Add
-        </Btn>
-      </div>
-    </form>
-  );
-}
-
-function RepoRuleRow({
-  org,
-  rule,
-  canManage,
-  onChanged,
-}: {
-  org: Org;
-  rule: OrgRepoRule;
-  canManage: boolean;
-  onChanged: (text: string) => void;
-}) {
-  const [removing, setRemoving] = useState(false);
-  const slug = ruleSlug(rule);
-
-  return (
-    <section className="m-dom">
-      <div className="m-dh">
-        <div className="m-dh-main">
-          <h2>{slug}</h2>
-          <Seal tone="ok">
-            {rule.kind === "git_org" ? "Git org" : "Repository"}
-          </Seal>
-        </div>
-        {canManage ? (
-          <Popover
-            look="icon"
-            label={`More for ${slug}`}
-            trigger={<IconMore size={16} />}
-            options={[
-              {
-                key: "remove",
-                name: "Remove",
-                bad: true,
-                choose: () => setRemoving(true),
-              },
-            ]}
-          />
-        ) : null}
-      </div>
-      <p>
-        {rule.kind === "git_org"
-          ? `Any local repository under ${slug} is automatically connected for members. Added ${formatDay(rule.createdAt, "long")}.`
-          : `Local clones of ${slug} are automatically connected for members. Added ${formatDay(rule.createdAt, "long")}.`}
+      </Labelled>
+      <p className="hint">
+        A Git org approves every repository in it. Once there is a source,
+        repositories from anywhere else wait for an admin.
       </p>
-      {removing ? (
-        <RemoveRepoRuleConfirm
-          org={org}
-          rule={rule}
-          onChanged={onChanged}
-          onCancel={() => setRemoving(false)}
-        />
-      ) : null}
-    </section>
+      <Problem>{action.problem}</Problem>
+    </Modal>
   );
 }
 
-function RemoveRepoRuleConfirm({
+export function RemoveSource({
   org,
   rule,
-  onChanged,
+  last,
+  onRemoved,
   onCancel,
 }: {
   org: Org;
   rule: OrgRepoRule;
-  onChanged: (text: string) => void;
+  last: boolean;
+  onRemoved: (text: string) => void;
   onCancel: () => void;
 }) {
   const client = useClient();
   const action = useAction();
-  const slug = ruleSlug(rule);
+  const slug = slugOf(rule);
   return (
     <Confirm
+      id="remove-source"
       danger
       title={`Remove ${slug}?`}
       busy={action.busy}
@@ -353,103 +383,22 @@ function RemoveRepoRuleConfirm({
         void action.run(
           async () => {
             await (
-              await client("remove an allowed repository")
+              await client("remove an approved source")
             ).removeOrgRepoRule(org.id, rule.id);
-            onChanged(`Removed ${slug}`);
+            onRemoved(`Removed ${slug}`);
           },
           (error) => `${problemText(error)} It is still there.`,
         )
       }
     >
       <p>
-        New clones matching {slug} will no longer automatically connect for{" "}
-        {org.name}. Repositories already connected stay connected.
+        {last
+          ? "It is the last source, so any repository can be connected again."
+          : rule.kind === "git_org"
+            ? "New repositories from it wait for an admin."
+            : "Connecting it again waits for an admin."}{" "}
+        Repositories already connected stay connected.
       </p>
     </Confirm>
-  );
-}
-
-function RepoRequestRow({
-  org,
-  request,
-  canDecide,
-  canManage,
-  onChanged,
-}: {
-  org: Org;
-  request: OrgRepoRequest;
-  canDecide: boolean;
-  canManage: boolean;
-  onChanged: (text: string) => void;
-}) {
-  const client = useClient();
-  const action = useAction();
-  const [pendingAction, setPendingAction] = useState<"approve" | "deny">();
-  const requester = request.requestedBy ?? "A member";
-  const when = relativeTime(request.createdAt);
-
-  const decide = (kind: "approve" | "deny") => {
-    setPendingAction(kind);
-    void action.run(
-      async () => {
-        const api = await client(
-          kind === "approve"
-            ? "approve a repository request"
-            : "deny a repository request",
-        );
-        if (kind === "approve") {
-          await api.approveOrgRepoRequest(org.id, request.id);
-          onChanged(`Approved ${request.target}`);
-        } else {
-          await api.denyOrgRepoRequest(org.id, request.id);
-          onChanged(`Denied ${request.target}`);
-        }
-      },
-      (error) => {
-        setPendingAction(undefined);
-        return `${problemText(error)} Nothing changed.`;
-      },
-    );
-  };
-
-  return (
-    <div className="m-repo-req">
-      <div className="m-repo-req-row">
-        <div className="m-repo-req-main">
-          <b>{request.target}</b>
-          <small>
-            {canManage
-              ? `Requested by ${requester}, ${when}`
-              : `Requested ${when}`}
-          </small>
-        </div>
-        <div className="m-repo-req-actions">
-          {canDecide ? (
-            <>
-              <Btn
-                quiet
-                small
-                busy={action.busy && pendingAction === "deny"}
-                disabled={action.busy}
-                onClick={() => decide("deny")}
-              >
-                Deny
-              </Btn>
-              <Btn
-                small
-                busy={action.busy && pendingAction === "approve"}
-                disabled={action.busy}
-                onClick={() => decide("approve")}
-              >
-                Approve
-              </Btn>
-            </>
-          ) : (
-            <Seal tone="wait">Pending</Seal>
-          )}
-        </div>
-      </div>
-      <Problem>{action.problem}</Problem>
-    </div>
   );
 }

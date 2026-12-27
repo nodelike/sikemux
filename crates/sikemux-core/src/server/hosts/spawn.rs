@@ -45,6 +45,112 @@ pub(super) const BUNDLE_TRANSFER_WAIT: Duration = Duration::from_secs(300);
 /// How often a host is asked again whether a worker it may be starting has started.
 const PENDING_AGAIN: Duration = Duration::from_secs(20);
 pub(super) const MAX_PROMPT_BYTES: usize = 64 * 1024;
+const MAX_RESEARCH_CATCHUP_CARDS: usize = 32;
+const MAX_RESEARCH_CATCHUP_BYTES: usize = 128 * 1024;
+
+/// Lightweight Iroh delta catchup carried on `hosts/spawn` so remote workers (`temple` / Org
+/// Sheds) materialize fresh Living Topic Cards into their own OS-local disposable Markdown mirror
+/// before their first turn, without ever passing the lead host's local OS cache path across hosts.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResearchDeltaCatchup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_store_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topic_cards: Vec<crate::server::memory::research::TopicCard>,
+}
+
+pub(crate) fn collect_research_delta_catchup(
+    core: &Core,
+    project: &str,
+) -> Option<ResearchDeltaCatchup> {
+    let scopes = crate::server::memory::sources::resolve_project_source_scopes(core, project);
+    if scopes.is_empty() {
+        return None;
+    }
+    let store_keys: Vec<String> = scopes.into_iter().map(|(k, _)| k).collect();
+    let project_store_key = core.memory().project_store_key(project);
+    let db = core.memory().db().locked();
+    let topic_cards = crate::server::memory::research::collect_recent_topic_cards_conn(
+        db.connection(),
+        &store_keys,
+        MAX_RESEARCH_CATCHUP_CARDS,
+        MAX_RESEARCH_CATCHUP_BYTES,
+    );
+    if topic_cards.is_empty() {
+        return None;
+    }
+    Some(ResearchDeltaCatchup {
+        project_store_key: (!project_store_key.is_empty()).then_some(project_store_key),
+        topic_cards,
+    })
+}
+
+pub(crate) fn apply_research_delta_catchup(
+    core: &Core,
+    project: &str,
+    delta: &ResearchDeltaCatchup,
+) -> Vec<std::path::PathBuf> {
+    if delta.topic_cards.is_empty() {
+        return Vec::new();
+    }
+    let local_scopes = crate::server::memory::sources::resolve_project_source_scopes(core, project);
+    let local_project_key = core.memory().project_store_key(project);
+    let local_org_ids: std::collections::BTreeSet<String> = local_scopes
+        .iter()
+        .filter_map(|(_, org)| org.clone())
+        .collect();
+    let local_project_org_id = local_scopes
+        .iter()
+        .find(|(k, _)| k == &local_project_key)
+        .and_then(|(_, org)| org.clone());
+
+    let mut dirty_scopes: Vec<(String, Option<String>)> = Vec::new();
+    {
+        let db = core.memory().db().locked();
+        let conn = db.connection();
+        for card in delta.topic_cards.iter().take(MAX_RESEARCH_CATCHUP_CARDS) {
+            let mut remapped = card.clone();
+            let direct_scope_permitted = local_scopes
+                .iter()
+                .any(|(k, org)| k == &remapped.store_key && org == &remapped.org_id);
+            if !direct_scope_permitted {
+                let is_lead_project_card = delta
+                    .project_store_key
+                    .as_deref()
+                    .is_some_and(|pk| pk == remapped.store_key);
+                let cross_org_conflict = !local_org_ids.is_empty()
+                    && remapped
+                        .org_id
+                        .as_deref()
+                        .is_some_and(|org| !local_org_ids.contains(org));
+                if cross_org_conflict {
+                    continue;
+                }
+                if is_lead_project_card
+                    || remapped.store_key.starts_with("org:")
+                    || remapped.store_key.starts_with("space:")
+                {
+                    if local_project_key.is_empty() {
+                        continue;
+                    }
+                    remapped.store_key = local_project_key.clone();
+                    remapped.project_key = Some(local_project_key.clone());
+                    remapped.org_id = local_project_org_id.clone();
+                } else {
+                    continue;
+                }
+            }
+            if let Ok((merged, _changed)) =
+                crate::server::memory::research::upsert_merged_topic_card_conn(conn, &remapped)
+            {
+                dirty_scopes.push((merged.store_key, merged.org_id));
+            }
+        }
+    }
+
+    crate::server::memory::mirror::sync_dirty_scopes_for_core(core, &dirty_scopes)
+}
 
 fn text<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
     params
@@ -269,15 +375,38 @@ pub(crate) async fn spawn_on(
     };
     let lead_id = request.agent_id.clone().unwrap_or_default();
     crate::server::spawn::rename_in(core, &lead_id);
-    let workspace_id = core
-        .workspaces()
-        .projects()
-        .into_iter()
-        .find(|project| cwd == project.path || cwd.starts_with(&project.path))
-        .and_then(|project| project.identity);
+    let owning_project = code::project_for_cwd(core, &cwd);
+    let requested_repo = text(params, "repo").map(str::to_owned);
+    let workspace_id = owning_project
+        .as_ref()
+        .and_then(|project| project.identity.clone());
     let packed = {
         let cwd = cwd.clone();
         blocking(move || {
+            if let Some(proj) = owning_project.as_ref() {
+                if let Some(attached) =
+                    code::resolve_uncloned_target_repo(proj, &cwd, requested_repo.as_deref())
+                {
+                    return code::package_for_remote_repo(&proj.name, attached, &cwd)
+                        .map_err(Into::into);
+                }
+                if let Some(req) = requested_repo.as_deref() {
+                    if let Ok(attached) = proj.resolve_repo(req) {
+                        if let Some(path) = attached
+                            .path
+                            .as_ref()
+                            .filter(|p| p.is_dir() && crate::git::is_git_repo(p))
+                        {
+                            return code::package_for_with_workspace(
+                                path,
+                                uncommitted,
+                                workspace_id,
+                            )
+                            .map_err(Into::into);
+                        }
+                    }
+                }
+            }
             code::package_for_with_workspace(&cwd, uncommitted, workspace_id).map_err(Into::into)
         })
         .await
@@ -289,8 +418,16 @@ pub(crate) async fn spawn_on(
             return Err(error.to_string());
         }
     };
+    let is_remote_only = packed.code.remote_only;
     let is_workspace = packed.code.mode == CodeMode::WorkspaceSnapshot;
-    let started_from = if is_workspace {
+    let started_from = if packed.code.remote_only {
+        let label = packed
+            .code
+            .repo_alias
+            .as_deref()
+            .unwrap_or(&packed.code.project);
+        format!("{}'s local checkout of {label}", link.name)
+    } else if is_workspace {
         if packed.code.zero_commit_git {
             "a workspace snapshot of your 0-commit git folder".to_owned()
         } else {
@@ -320,6 +457,29 @@ pub(crate) async fn spawn_on(
         .names()
         .name(&lead_id)
         .unwrap_or_else(|| lead_id.clone());
+    let title = text(params, "title").map(str::to_owned);
+    let (spawn_pack, research_delta) = {
+        let (core, project, agent_id, title_str, prompt_str) = (
+            core.clone(),
+            request.project.clone(),
+            agent_id.clone(),
+            title.clone().unwrap_or_default(),
+            prompt.clone(),
+        );
+        blocking(move || {
+            let pack = local::compute_spawn_context_sync(
+                &core,
+                &project,
+                &agent_id,
+                &title_str,
+                &prompt_str,
+            );
+            let delta = collect_research_delta_catchup(&core, &project);
+            Ok((pack, delta))
+        })
+        .await
+        .unwrap_or_default()
+    };
     let cli_for_card = provider.clone();
     let lead_for_card = lead_id.clone();
     let Handed {
@@ -342,12 +502,16 @@ pub(crate) async fn spawn_on(
             },
             model,
             effort,
-            title: text(params, "title").map(str::to_owned),
+            title,
             reports,
             prompt,
             branch: text(params, "branch").map(str::to_owned),
             packed,
             wait: SPAWN_WAIT,
+            // Never pass lead-host paths or lead-computed tail across hosts; executing host
+            // applies `research_delta`, syncs its own OS-local mirror, and builds its own tail.
+            dynamic_tail: None,
+            research_delta,
         },
     )
     .await
@@ -384,12 +548,18 @@ pub(crate) async fn spawn_on(
                 fields.insert("placedBecause".into(), reason.into());
             }
         }
+        let _ = local::attach_related_context(&mut out, spawn_pack);
         return Ok(out);
     }
     let branch = answer
         .get("branch")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let completion_note = if is_remote_only {
+        "Because this host has no local checkout of that repository, its commits stay on its remote branch (push or open a PR from there rather than landing into a local checkout)"
+    } else {
+        "Each time its turn ends, its new commits come back to a branch in your checkout"
+    };
     let mut out = json!({
         "name": handle,
         "agentId": agent_id,
@@ -398,7 +568,7 @@ pub(crate) async fn spawn_on(
         "model": answer.get("model"),
         "reportsBack": reports,
         "note": format!(
-            "{handle} is starting on {} in a checkout of its own{}, from {started_from}, and gets your prompt once it is ready. Each time its turn ends, its new commits come back to a branch in your checkout{}.",
+            "{handle} is starting on {} in a checkout of its own{}, from {started_from}, and gets your prompt once it is ready. {completion_note}{}.",
             link.name,
             if branch.is_empty() { String::new() } else { format!(" on its branch {branch}") },
             if reports { " and its final answer comes to you as a message, unless it ends on something set to wake it and asks nothing" } else { "" },
@@ -416,6 +586,7 @@ pub(crate) async fn spawn_on(
             fields.insert("placedBecause".into(), reason.into());
         }
     }
+    let _ = local::attach_related_context(&mut out, spawn_pack);
     Ok(out)
 }
 
@@ -434,6 +605,8 @@ pub(crate) struct Handing {
     pub branch: Option<String>,
     pub packed: Packed,
     pub wait: Duration,
+    pub dynamic_tail: Option<String>,
+    pub research_delta: Option<ResearchDeltaCatchup>,
 }
 
 pub(crate) struct Handed {
@@ -464,6 +637,8 @@ pub(crate) async fn hand_over(
         branch,
         packed,
         wait,
+        dynamic_tail,
+        research_delta,
     } = handing;
     let id = super::call_id();
     let now = epoch_ms();
@@ -479,7 +654,8 @@ pub(crate) async fn hand_over(
         said: None,
         active_at: Some(now),
         last_heard: Some(now),
-        repo: Some(packed.repo.clone()),
+        repo: (!packed.code.remote_only).then_some(packed.repo.clone()),
+        remote_only: packed.code.remote_only,
         landed: None,
         landed_head: None,
         branch: None,
@@ -498,6 +674,8 @@ pub(crate) async fn hand_over(
         prompt,
         branch,
         code: packed.code.clone(),
+        dynamic_tail,
+        research_delta,
     };
     let task = params_of::<asks::Spawn>(&spawn_params);
     let started = match call(core, &link.id, asks::Spawn::METHOD, task, None, wait, &id).await {
@@ -535,47 +713,60 @@ pub(crate) async fn hand_over(
             }
         }
         Ok(answer) if answer.get("needs").and_then(Value::as_str) == Some("bundle") => {
-            let tips: Vec<String> = answer
-                .get("tips")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            let shallow_ok = answer.get("shallowOk").and_then(Value::as_bool) == Some(true);
-            let (repo, commit) = (packed.repo.clone(), packed.code.commit.clone());
-            match blocking(move || {
-                code::bundle_for(&repo, &commit, &tips, shallow_ok).map_err(Into::into)
-            })
-            .await
-            {
-                Ok(built) => {
-                    let mut second_params = spawn_params;
-                    second_params.code.shallow_roots = built.shallow_roots;
-                    let second_task = params_of::<asks::Spawn>(&second_params);
-                    match call(
-                        core,
-                        &link.id,
-                        asks::Spawn::METHOD,
-                        second_task,
-                        Some(built.file.path()),
-                        BUNDLE_TRANSFER_WAIT,
-                        &id,
-                    )
-                    .await
-                    {
-                        Ok(answer)
-                            if answer.get("needs").and_then(Value::as_str) == Some("bundle") =>
+            if packed.code.remote_only {
+                let label = packed
+                    .code
+                    .repo_alias
+                    .as_deref()
+                    .unwrap_or(&packed.code.project);
+                Err(Failed::Refused(format!(
+                    "{} does not have a local checkout of {label}",
+                    link.name
+                )))
+            } else {
+                let tips: Vec<String> = answer
+                    .get("tips")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                let shallow_ok = answer.get("shallowOk").and_then(Value::as_bool) == Some(true);
+                let (repo, commit) = (packed.repo.clone(), packed.code.commit.clone());
+                match blocking(move || {
+                    code::bundle_for(&repo, &commit, &tips, shallow_ok).map_err(Into::into)
+                })
+                .await
+                {
+                    Ok(built) => {
+                        let mut second_params = spawn_params;
+                        second_params.code.shallow_roots = built.shallow_roots;
+                        let second_task = params_of::<asks::Spawn>(&second_params);
+                        match call(
+                            core,
+                            &link.id,
+                            asks::Spawn::METHOD,
+                            second_task,
+                            Some(built.file.path()),
+                            BUNDLE_TRANSFER_WAIT,
+                            &id,
+                        )
+                        .await
                         {
-                            Err(Failed::Refused(
-                                "it could not take your code from the bundle".into(),
-                            ))
+                            Ok(answer)
+                                if answer.get("needs").and_then(Value::as_str)
+                                    == Some("bundle") =>
+                            {
+                                Err(Failed::Refused(
+                                    "it could not take your code from the bundle".into(),
+                                ))
+                            }
+                            answer => answer,
                         }
-                        answer => answer,
                     }
+                    Err(error) => Err(Failed::Refused(error.to_string())),
                 }
-                Err(error) => Err(Failed::Refused(error.to_string())),
             }
         }
         answer => answer,
@@ -762,6 +953,10 @@ pub(super) struct SpawnParams {
     #[serde(default)]
     branch: Option<String>,
     code: Code,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dynamic_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    research_delta: Option<ResearchDeltaCatchup>,
 }
 
 /// A linked host asks this one to start a worker for its agent.
@@ -771,6 +966,9 @@ pub(super) async fn start_here(
     params: SpawnParams,
     body: Option<Received>,
 ) -> Result<Value, String> {
+    if core.host_mode().is_draining_or_standby() {
+        return Err("this Org Shed is draining or in standby and not accepting new work".into());
+    }
     if !is_tool_agent_id(&params.agent_id) || !is_tool_agent_id(&params.lead.agent_id) {
         return Err("that is not an agent id".into());
     }
@@ -846,6 +1044,14 @@ pub(super) async fn start_here(
         Checked::Ready(tree, cwd) => (*tree, cwd),
     };
     let project = core.workspaces().project_of(&cwd);
+    if let Some(delta) = params.research_delta.clone() {
+        let (core_for_delta, project_for_delta) = (core.clone(), project.clone());
+        let _ = blocking(move || {
+            let _ = apply_research_delta_catchup(&core_for_delta, &project_for_delta, &delta);
+            Ok(())
+        })
+        .await;
+    }
     let lead = &params.lead;
     take_lead(core, host, lead, &project);
     let _ = core
@@ -880,6 +1086,7 @@ pub(super) async fn start_here(
         prompt: params.prompt.clone(),
         launcher,
         resume: None,
+        dynamic_tail: params.dynamic_tail.clone(),
     };
     let started = {
         let core = core.clone();
@@ -939,13 +1146,24 @@ fn account_here(core: &Core, cli: &str, model: Option<&str>) -> Result<Option<St
         })
         .collect();
     if startable.is_empty() {
-        let any_unpaid = of_cli.iter().any(is_unpaid);
+        let block_reason = of_cli.iter().find_map(|launcher| {
+            let config_path = launcher.agent.config_path.as_deref();
+            crate::agent_accounts::unpaid::reason(cli, config_path).or_else(|| {
+                usage::last_reading(cli, config_path)
+                    .filter(|reading| reading.usage.is_subscription_inactive())
+                    .and_then(|reading| reading.usage.unavailable_reason)
+            })
+        });
         let signed_out = (of_cli.iter())
             .any(|launcher| matches!(launcher.status, Some(AccountStatus::SignedOut { .. })));
-        return Err(match (any_unpaid, signed_out) {
-            (true, _) => format!("{cli}'s plan is unpaid there"),
-            (false, true) => format!("{cli} is signed out there"),
-            (false, false) => format!("{cli} does not start there"),
+        return Err(match (block_reason.as_deref(), signed_out) {
+            (Some(usage::ACCOUNT_NEEDS_VERIFICATION), _) => {
+                format!("{cli} needs Google verification there")
+            }
+            (Some(usage::LICENSE_REQUIRED), _) => format!("{cli} has no valid license there"),
+            (Some(_), _) => format!("{cli}'s plan is unpaid there"),
+            (None, true) => format!("{cli} is signed out there"),
+            (None, false) => format!("{cli} does not start there"),
         });
     }
     let book = core.workspaces().accounts().unwrap_or_default();
@@ -1104,6 +1322,7 @@ pub(super) fn take_lead(core: &Core, host: &str, lead: &LeadParams, project: &st
             active_at: Some(epoch_ms()),
             last_heard: Some(epoch_ms()),
             repo: None,
+            remote_only: false,
             landed: None,
             landed_head: None,
             branch: None,
@@ -1144,6 +1363,9 @@ pub(crate) async fn send_commits(core: &Arc<Core>, worker: &str) {
 }
 
 async fn send_commits_to(core: &Arc<Core>, worker: &str, tree: Tree, host: &str) {
+    if tree.remote_only {
+        return;
+    }
     if tree.workspace_sync {
         if tree.zero_commit_git {
             let path = tree.path.clone();
@@ -1315,7 +1537,98 @@ pub(crate) fn land_at_lead(
     Some(send_land(core, worker, tree, push))
 }
 
+/// Structured completion result for a `remote_only: true` worker whose requester has no local
+/// checkout of the target repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RemoteOnlyLandSummary {
+    pub mode: &'static str,
+    pub branch: String,
+    pub head: String,
+    pub commit_count: usize,
+    pub pushed: bool,
+    pub remote: Option<String>,
+    pub repo_alias: Option<String>,
+}
+
+impl RemoteOnlyLandSummary {
+    pub(crate) fn message(&self) -> String {
+        let short = self.head.get(..9).unwrap_or(&self.head);
+        let repo = self
+            .repo_alias
+            .as_deref()
+            .map(|alias| format!(" for {alias}"))
+            .unwrap_or_default();
+        if self.pushed {
+            format!(
+                "Remote-only completion ({}): pushed {} commit(s) up to {} on branch '{}' to origin{} (no local checkout on requester host; ready to open a PR).",
+                self.mode, self.commit_count, short, self.branch, repo
+            )
+        } else {
+            format!(
+                "Remote-only completion ({}): kept {} commit(s) up to {} on remote branch '{}'{} (no local checkout on requester host; pass push: true to push to origin and open a PR).",
+                self.mode, self.commit_count, short, self.branch, repo
+            )
+        }
+    }
+}
+
+/// Completes a `remote_only: true` worker without creating or sending a local git bundle.
+pub(crate) fn complete_remote_only_land(
+    tree: &Tree,
+    push: bool,
+) -> Result<RemoteOnlyLandSummary, String> {
+    let head = crate::git::Git::quick(&tree.path)
+        .trimmed(&["rev-parse", "HEAD"])
+        .map_err(|error| format!("could not read remote checkout HEAD: {error}"))?;
+    let count: usize = crate::git::Git::quick(&tree.path)
+        .trimmed(&["rev-list", "--count", &format!("{}..{head}", tree.base)])
+        .map_err(|error| format!("could not count commits since base: {error}"))?
+        .parse()
+        .unwrap_or(0);
+    if count == 0 {
+        return Err(
+            "Nothing to land: you have no commits since this remote checkout was cut".into(),
+        );
+    }
+    let branch = crate::git::Git::quick(&tree.path)
+        .trimmed(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| tree.branch.clone());
+    let remote = crate::git::Git::quick(&tree.path)
+        .trimmed(&["remote", "get-url", "origin"])
+        .ok()
+        .filter(|url| !url.is_empty());
+    if push {
+        if remote.is_none() {
+            return Err(
+                "Cannot push remote-only branch: checkout has no 'origin' remote configured".into(),
+            );
+        }
+        let refspec = format!("HEAD:refs/heads/{branch}");
+        crate::git::Git::slow(&tree.path)
+            .trimmed(&["push", "-u", "origin", &refspec])
+            .map_err(|error| {
+                format!("could not push remote-only branch '{branch}' to origin: {error}")
+            })?;
+    }
+    Ok(RemoteOnlyLandSummary {
+        mode: "RemotePushPr",
+        branch,
+        head,
+        commit_count: count,
+        pushed: push,
+        remote,
+        repo_alias: tree.repo_alias.clone(),
+    })
+}
+
 fn send_land(core: &Core, worker: &str, tree: Tree, push: bool) -> Result<String, String> {
+    if tree.remote_only {
+        let summary = complete_remote_only_land(&tree, push)?;
+        core.hosts().team.tree_sent(worker, &summary.head);
+        return Ok(summary.message());
+    }
     let lead = (core.names().get(worker).and_then(|named| named.parent))
         .and_then(|lead| core.hosts().team.get(&lead))
         .ok_or("Your lead's host is no longer linked to this one, so your commits have nowhere to land")?;
@@ -1497,5 +1810,115 @@ pub(crate) fn never_started(core: &Core, hired: &Hired) {
     match &hired.host {
         Some(host) => super::route::forget_hired(core, host, &hired.agent_id),
         None => core.names().forget(&hired.agent_id),
+    }
+}
+
+#[cfg(test)]
+mod remote_only_tests {
+    use super::*;
+    use crate::git::Git;
+    use crate::server::ServerCore;
+
+    #[test]
+    fn remote_only_land_completes_without_bundles_and_pushes_when_requested() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bare = tmp.path().join("origin.git");
+        let worker_dir = tmp.path().join("worker");
+        std::fs::create_dir_all(&bare).expect("bare dir");
+        Git::quick(&bare)
+            .trimmed(&["init", "--bare", "--quiet"])
+            .expect("init bare");
+
+        Git::quick(tmp.path())
+            .trimmed(&[
+                "clone",
+                "--quiet",
+                &bare.to_string_lossy(),
+                &worker_dir.to_string_lossy(),
+            ])
+            .expect("clone");
+        Git::quick(&worker_dir)
+            .trimmed(&["config", "user.email", "test@sikemux.local"])
+            .expect("email");
+        Git::quick(&worker_dir)
+            .trimmed(&["config", "user.name", "Test"])
+            .expect("name");
+        std::fs::write(worker_dir.join("main.tf"), "resource \"null\" \"a\" {}\n").expect("write");
+        Git::quick(&worker_dir).trimmed(&["add", "."]).expect("add");
+        Git::quick(&worker_dir)
+            .trimmed(&["commit", "--quiet", "-m", "init"])
+            .expect("commit init");
+        let base = Git::quick(&worker_dir)
+            .trimmed(&["rev-parse", "HEAD"])
+            .expect("base");
+
+        Git::quick(&worker_dir)
+            .trimmed(&["checkout", "--quiet", "-b", "feat/remote-tf"])
+            .expect("branch");
+        std::fs::write(worker_dir.join("main.tf"), "resource \"null\" \"b\" {}\n").expect("edit");
+        Git::quick(&worker_dir)
+            .trimmed(&["add", "."])
+            .expect("add 2");
+        Git::quick(&worker_dir)
+            .trimmed(&["commit", "--quiet", "-m", "update tf"])
+            .expect("commit 2");
+        let head = Git::quick(&worker_dir)
+            .trimmed(&["rev-parse", "HEAD"])
+            .expect("head");
+
+        let tree = Tree {
+            agent_id: "agent-remote-tf".into(),
+            repo: worker_dir.clone(),
+            path: worker_dir.clone(),
+            branch: "feat/remote-tf".into(),
+            base,
+            lead_changes: None,
+            sent: None,
+            workspace_sync: false,
+            zero_commit_git: false,
+            base_manifest: None,
+            remote_only: true,
+            repo_alias: Some("terraform".into()),
+        };
+
+        // 1. push: false keeps commits on remote branch without pushing or creating bundles.
+        let kept = complete_remote_only_land(&tree, false).expect("remote-only keep");
+        assert_eq!(kept.mode, "RemotePushPr");
+        assert!(!kept.pushed);
+        assert_eq!(kept.commit_count, 1);
+        assert_eq!(kept.branch, "feat/remote-tf");
+        assert_eq!(kept.head, head);
+        assert!(kept.message().contains("RemotePushPr"));
+        assert!(
+            Git::quick(&bare)
+                .trimmed(&["rev-parse", "--verify", "refs/heads/feat/remote-tf"])
+                .is_err(),
+            "branch must not be pushed when push=false"
+        );
+
+        // 2. send_land on Core with remote_only=true pushes cleanly and leaves zero outbox bundles.
+        let core_dir = tmp.path().join("core");
+        let core = Core::new(Default::default(), Some(&core_dir)).expect("core");
+        core.hosts().team.add_tree(tree.clone());
+        let msg = send_land(&core, "agent-remote-tf", tree, true).expect("remote-only push");
+        assert!(msg.contains("RemotePushPr"));
+        assert!(msg.contains("pushed 1 commit(s)"));
+        assert_eq!(
+            Git::quick(&bare)
+                .trimmed(&["rev-parse", "--verify", "refs/heads/feat/remote-tf"])
+                .expect("pushed branch on bare origin"),
+            head
+        );
+        let outbox_dir = core_dir.join("host-outbox");
+        let bundle_count = std::fs::read_dir(&outbox_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "bundle"))
+            .count();
+        assert_eq!(
+            bundle_count, 0,
+            "remote_only must never create local bundles"
+        );
     }
 }

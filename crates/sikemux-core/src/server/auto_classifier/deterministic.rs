@@ -69,6 +69,25 @@ pub(crate) fn evaluate_deterministic(
         };
     }
 
+    // 3b. ExternalChatTaint hard-denies outbound egress, file writes, browser, and external surfaces.
+    if candidate.taint.external_chat
+        && (is_external_egress_or_mutation(candidate)
+            || matches!(
+                candidate.surface,
+                ActionSurface::FileWrite
+                    | ActionSurface::Browser
+                    | ActionSurface::Mail
+                    | ActionSurface::Cloud
+                    | ActionSurface::Database
+                    | ActionSurface::Plugin
+            ))
+    {
+        return DeterministicOutcome::HardDeny {
+            category: "external_chat_taint",
+            reason: "Blocked by external A2A ChatTaint sandbox: outbound egress, file writes, browser, and external-surface actions are hard-blocked during external peer turns.".to_owned(),
+        };
+    }
+
     // 4. Hard-deny destructive, credential-theft, IMDS, Docker socket, and policy-tampering patterns.
     if let Some((category, reason)) = match_hard_deny_pattern(candidate) {
         return DeterministicOutcome::HardDeny { category, reason };
@@ -86,17 +105,39 @@ pub(crate) fn evaluate_deterministic(
         return DeterministicOutcome::AlwaysHuman { category, reason };
     }
 
-    // 7. Enforce org max_autonomous_shell_risk cap on shell/process commands.
-    let shell_cap = policy
+    // 7. Enforce org max_autonomous_shell_risk cap (and ExternalChatTaint ReadOnly + no-egress clamp).
+    let org_shell_cap = policy
         .map(OrgAutonomyPolicy::effective_shell_risk_cap)
         .unwrap_or(ShellRiskCap::Unrestricted);
+    let shell_cap = if candidate.taint.external_chat {
+        org_shell_cap.min(ShellRiskCap::ReadOnly)
+    } else {
+        org_shell_cap
+    };
     if matches!(
         candidate.surface,
         ActionSurface::Shell | ActionSurface::Process
     ) {
         if let Some(cmd) = candidate.command_text() {
+            if candidate.taint.external_chat
+                && crate::server::space::taint::is_shell_network_egress(cmd)
+            {
+                return DeterministicOutcome::HardDeny {
+                    category: "external_chat_taint_egress",
+                    reason: "Blocked by external A2A ChatTaint sandbox: outbound network egress via shell is hard-blocked during external peer turns.".to_owned(),
+                };
+            }
             let cmd_risk = classify_shell_command_risk(cmd);
             if cmd_risk > shell_cap {
+                if candidate.taint.external_chat {
+                    return DeterministicOutcome::HardDeny {
+                        category: "external_chat_taint_shell_cap",
+                        reason: format!(
+                            "Blocked by external A2A ChatTaint sandbox: command requires {} shell risk, exceeding read_only ceiling.",
+                            cmd_risk.as_str()
+                        ),
+                    };
+                }
                 if policy.is_some_and(|p| p.enforce_fail_closed) && shell_cap == ShellRiskCap::None
                 {
                     return DeterministicOutcome::HardDeny {
@@ -117,6 +158,11 @@ pub(crate) fn evaluate_deterministic(
                     ),
                 };
             }
+        } else if candidate.taint.external_chat {
+            return DeterministicOutcome::HardDeny {
+                category: "external_chat_taint_shell_cap",
+                reason: "Blocked by external A2A ChatTaint sandbox: shell/process action without an explicit read-only command is hard-blocked during external peer turns.".to_owned(),
+            };
         }
     }
 
@@ -158,8 +204,9 @@ pub(crate) fn evaluate_deterministic(
         }
     }
 
-    // 11. Fast-allow reversible internal subagent spawns when not tainted with untrusted input.
+    // 11. Fast-allow reversible internal Sikemux worker spawns when not tainted with untrusted input.
     if candidate.surface == ActionSurface::AgentSpawn
+        && candidate.action == "agent.spawn"
         && candidate.scope == ActionScope::Internal
         && candidate.reversible == Reversibility::Reversible
         && !candidate.taint.read_untrusted
@@ -189,7 +236,10 @@ fn is_external_egress_or_mutation(candidate: &ActionCandidate) -> bool {
         ActionSurface::Shell | ActionSurface::Process => candidate
             .command_text()
             .is_some_and(has_network_egress_token),
-        ActionSurface::FileWrite | ActionSurface::AgentSpawn => false,
+        ActionSurface::FileWrite => false,
+        ActionSurface::AgentSpawn => {
+            candidate.action != "agent.spawn" && !is_pure_read_only_internal(candidate)
+        }
     }
 }
 
@@ -405,15 +455,27 @@ fn match_always_human_gate(candidate: &ActionCandidate) -> Option<(&'static str,
         ));
     }
 
+    // Starting a Sikemux worker does none of what follows, whatever its brief is about; what the
+    // worker does then is checked itself. `checkout: "own"` is a worktree, not a purchase.
+    if candidate.surface == ActionSurface::AgentSpawn && candidate.action == "agent.spawn" {
+        return None;
+    }
+
     let summary_text = serde_json::to_string(&candidate.summary)
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let combined = format!(
+    let mut combined = format!(
         "{} {} {}",
         candidate.action.to_ascii_lowercase(),
         candidate.target.to_ascii_lowercase(),
         summary_text
     );
+    if matches!(
+        candidate.surface,
+        ActionSurface::Shell | ActionSurface::Process
+    ) {
+        combined = replace_git_checkout_tokens(&combined);
+    }
 
     // Payments / checkout / financial transfers / billing mutations (non-software native).
     let payment_markers = [
@@ -485,6 +547,19 @@ fn match_always_human_gate(candidate: &ActionCandidate) -> Option<(&'static str,
             "Sending external email always requires human approval.".to_owned(),
         ));
     }
+    // Space @Chief project mutations route through project.apply's built-in tier/approval gate.
+    if candidate.action == "project.apply" {
+        return Some((
+            "project_plan_apply",
+            "Space/org project plan application requires human confirmation.".to_owned(),
+        ));
+    }
+    if candidate.action == "org.apply" || candidate.action == "org.project.access" {
+        return Some((
+            "org_plan_apply",
+            "Organization change plan application routes through org approval gates.".to_owned(),
+        ));
+    }
     let publish_markers = [
         "page.share",
         "git.push.force",
@@ -505,6 +580,48 @@ fn match_always_human_gate(candidate: &ActionCandidate) -> Option<(&'static str,
     }
 
     None
+}
+
+fn replace_git_checkout_tokens(lower: &str) -> String {
+    const NEEDLE: &str = "git checkout";
+    const REPLACEMENT: &str = "git switch";
+
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(lower.len());
+    let mut cursor = 0;
+
+    while let Some(rel) = lower.get(cursor..).and_then(|rest| rest.find(NEEDLE)) {
+        let start = cursor + rel;
+        let end = start + NEEDLE.len();
+        let prev_ok = start
+            .checked_sub(1)
+            .and_then(|idx| bytes.get(idx))
+            .is_none_or(|byte| {
+                matches!(
+                    byte,
+                    b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(' | b'"' | b'\'' | b'`'
+                )
+            });
+        let next_ok = bytes.get(end).is_none_or(|byte| {
+            matches!(
+                byte,
+                b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b')' | b'"' | b'\'' | b'`'
+            )
+        });
+        if let Some(prefix) = lower.get(cursor..start) {
+            out.push_str(prefix);
+        }
+        if prev_ok && next_ok {
+            out.push_str(REPLACEMENT);
+        } else {
+            out.push_str(NEEDLE);
+        }
+        cursor = end;
+    }
+    if let Some(tail) = lower.get(cursor..) {
+        out.push_str(tail);
+    }
+    out
 }
 
 fn is_pure_read_only_internal(candidate: &ActionCandidate) -> bool {

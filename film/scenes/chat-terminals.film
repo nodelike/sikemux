@@ -1,0 +1,84 @@
+# Terminals beside chats: ⌘T from the chat in front, the rail's IN CHATS rows, Stop and close.
+stage 1440 900
+window 1440 900
+prefer starAsked true
+prefer keptRunningNoticeShown true
+prefer paneImage null
+prefer themeId aura-noir
+replies chat-terminals.json
+project storefront chat-terminals-shop
+chat Wren
+title "Cart drawer"
+say "Make the cart a drawer that slides in."
+settle 3
+chat Reiner
+title "Flaky checkout test"
+say "The checkout test is flaky. Find out why."
+settle 3
+host temple
+chat-on temple "Image resize on the GPU"
+core taskStart "{\"project\":\"$project\",\"taskId\":\"worker\"}"
+settle 4
+front Wren
+settle 2
+click "Terminals"
+settle 2
+move 700,860 0.2
+settle 1
+snap chat-terminals-none
+key cmd-alt-6
+settle 2
+click "Terminals"
+settle 2
+move 700,860 0.2
+settle 1
+snap chat-terminals-no-chat
+front Wren
+settle 2
+click "Terminals"
+settle 1
+move 700,860 0.2
+key cmd-t
+settle 4
+type "pnpm dev" 60
+key enter
+settle 5
+move 700,860 0.2
+settle 1
+snap chat-terminals-one
+move 1200,378 0.1
+move 1275,378 0.1
+settle 0.2
+snap chat-terminals-hover
+front Reiner
+settle 2
+key cmd-t
+settle 4
+type "git status -sb" 60
+key enter
+settle 3
+click "Agents"
+settle 2
+snap chat-terminals-agents
+click "Image resize on the GPU"
+settle 4
+key cmd-t
+settle 6
+type "python3 worker.py" 60
+key enter
+settle 5
+click "Terminals"
+settle 2
+move 700,860 0.2
+settle 1
+snap chat-terminals-many
+move 1275,266 0.1
+settle 0.2
+snap chat-terminals-idle
+move 1275,294 0.2
+settle 1
+click "Stop pnpm dev"
+settle 4
+move 700,860 0.2
+settle 1
+snap chat-terminals-stopped

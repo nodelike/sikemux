@@ -34,6 +34,8 @@ pub(crate) mod said;
 mod settings;
 mod shared;
 
+pub(crate) use settings::{clickable_pill, quiet_word_pill};
+
 pub(crate) use decisions::{overrule, reopen_card, undo_overrule};
 pub(crate) use memory::{
     flip_kept_scope as flip_rule_scope, restore as restore_rule, undo_kept as undo_rule,
@@ -98,6 +100,11 @@ pub struct PlaybookTab {
     space: rows::Choice,
     spaces: SpaceOffer,
     check: Entity<InputState>,
+    name: Entity<InputState>,
+    /// The project's name as the field was last filled in with.
+    name_was: String,
+    /// The repositories of a project with none here are listed one by one.
+    repos_shown: bool,
     new_trigger: Option<new_trigger::NewTrigger>,
     confirm_remove: bool,
     shared: shared::Shared,
@@ -119,12 +126,12 @@ impl PlaybookTab {
 }
 
 impl Workbench {
-    pub(crate) fn open_rules(&mut self) {
-        let folder = self
+    pub(crate) fn open_rules(&mut self, cx: &mut Context<Self>) {
+        if let Some(folder) = self
             .project()
-            .map(|project| project.path.to_string_lossy().into_owned());
-        if let Some(tab) = folder.and_then(|folder| self.project_settings.get_mut(&folder)) {
-            tab.tab = Tab::Memory;
+            .map(|project| project.path.to_string_lossy().into_owned())
+        {
+            self.land_on_memory(&folder, cx);
         }
         self.open_playbook();
     }
@@ -145,6 +152,19 @@ impl Workbench {
             }
             None => self.playbook_opens_on = Some((folder.to_owned(), Tab::Memory)),
         }
+    }
+
+    /// Opens the project on its Settings, where code that isn't on this host is fetched.
+    pub(crate) fn open_repositories(&mut self, id: &str) {
+        let Some(project) = self.projects().iter().find(|project| project.id == id) else {
+            return;
+        };
+        let folder = project.path.to_string_lossy().into_owned();
+        match self.project_settings.get_mut(&folder) {
+            Some(tab) => tab.tab = Tab::Settings,
+            None => self.playbook_opens_on = Some((folder, Tab::Settings)),
+        }
+        self.open_project_settings(id);
     }
 
     pub(crate) fn open_automation(
@@ -258,8 +278,20 @@ impl Workbench {
             });
         let folder = folder.to_owned();
         cx.spawn(async move |bench, cx| {
-            let Ok(playbook) = asked.await else {
-                return;
+            let playbook = match asked.await {
+                Ok(playbook) => playbook,
+                Err(error) => {
+                    let _ = bench.update(cx, |bench, cx| {
+                        bench.notify(
+                            toast::error(t!(
+                                "Could not load project settings: {error}",
+                                error = error
+                            )),
+                            cx,
+                        );
+                    });
+                    return;
+                }
             };
             let _ = bench.update(cx, |bench, cx| {
                 bench.playbooks.insert(folder.clone(), Some(playbook));
@@ -486,7 +518,10 @@ impl Workbench {
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("What should happen instead?")));
         let check = cx.new(|cx| InputState::new(window, cx).placeholder("pnpm check"));
 
-        let folder_check = folder.to_owned();
+        let name_was = (self.project_at(folder)).map_or_else(String::new, |held| held.name.clone());
+        let name = cx.new(|cx| InputState::new(window, cx).default_value(name_was.clone()));
+
+        let (folder_check, folder_name) = (folder.to_owned(), folder.to_owned());
         let subs = vec![
             cx.subscribe(&filter, |bench, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -501,6 +536,16 @@ impl Workbench {
             cx.subscribe(&check, move |bench, _, event, cx| {
                 if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                     bench.save_check_command(&folder_check, cx);
+                }
+            }),
+            cx.subscribe(&name, move |bench, input, event, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let typed = input.read(cx).value().to_string();
+                    let Some(id) = bench.project_at(&folder_name).map(|held| held.id.clone())
+                    else {
+                        return;
+                    };
+                    bench.save_project_name(bench.place(), &id, &typed, cx);
                 }
             }),
         ];
@@ -535,6 +580,9 @@ impl Workbench {
                 space,
                 spaces,
                 check,
+                name,
+                name_was,
+                repos_shown: false,
                 new_trigger: None,
                 confirm_remove: false,
                 shared: shared::Shared::default(),
@@ -737,11 +785,24 @@ pub fn pane(
         });
     }
 
+    if let Some(name) = (bench.project_at(folder))
+        .map(|project| &project.name)
+        .filter(|name| **name != settings.name_was)
+    {
+        let (folder, name) = (folder.to_owned(), name.clone());
+        cx.defer_in(window, move |bench, window, cx| {
+            if let Some(settings) = bench.settings_of(&folder) {
+                settings.name_was.clone_from(&name);
+                (settings.name).update(cx, |input, cx| input.set_value(name, window, cx));
+            }
+        });
+    }
+
     let t = Tokens::get(cx).clone();
     let playbook = bench.playbook_of(folder);
     let query_raw = settings.filter.read(cx).value().to_string();
     let query = query_raw.trim().to_lowercase();
-    let (active_asks, _) = overview::project_asks(bench, folder);
+    let (active_asks, _) = overview::project_asks(bench, folder, cx);
     let has_waiting_asks = !active_asks.is_empty();
 
     let header = top_strip(
@@ -762,7 +823,7 @@ pub fn pane(
                     continue;
                 }
                 let n = match tab {
-                    Tab::Overview => overview::filter_count(bench, folder, &query),
+                    Tab::Overview => overview::filter_count(bench, folder, &query, cx),
                     Tab::Memory => memory::filter_count(settings, playbook, &query),
                     Tab::Decisions => decisions::filter_count(playbook, &query),
                     Tab::Settings => {
@@ -912,43 +973,67 @@ fn top_strip(
     let t = Tokens::get(cx).clone();
     let project = bench.project_at(folder);
     let project_name = project
-        .map(|p| p.name.clone())
+        .map(|project| {
+            (bench.overlays.naming_project.as_ref())
+                .filter(|naming| naming.names(&bench.place(), &project.id))
+                .map_or_else(|| project.name.clone(), |naming| naming.typed(cx).into())
+        })
         .unwrap_or_else(|| crate::ui::path::file_name(Path::new(folder)));
-    let branch_pill = project
-        .and_then(|p| p.git.as_ref())
-        .filter(|g| !g.branch.is_empty())
-        .map(|git| {
-            let mut extra = String::new();
-            if git.ahead > 0 {
-                extra.push_str(&format!(" ↑{}", git.ahead));
-            }
-            if git.behind > 0 {
-                extra.push_str(&format!(" ↓{}", git.behind));
-            }
-            let branch = git.branch.clone();
-            BaseButton::new("home-strip-branch")
-                .h(px(24.))
-                .px(px(7.))
-                .rounded(theme::radius_2())
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(5.))
-                .font_family(theme::mono_font())
-                .text_size(theme::ui_text(TEXT_2XS))
-                .text_color(t.text_tertiary)
-                .hover({
-                    let hover = t.surface_hover;
-                    let ink = t.text_secondary;
-                    move |s| s.bg(hover).text_color(ink)
-                })
-                .on_click(|_, window, cx| {
-                    crate::keymap::dispatch(crate::workbench::actions::FocusGit::ID, window, cx);
-                })
-                .child(ui::icon(Icon::Git, 12.).text_color(t.text_tertiary))
-                .child(div().text_color(t.text_secondary).child(branch))
-                .when(!extra.is_empty(), |btn| btn.child(extra))
-        });
+    let access = project.and_then(crate::org_projects::access_tag);
+    let several = project.filter(|project| project.repo_count() > 1);
+    let git = match several {
+        Some(project) => {
+            let (here, all) = (project.local_repo_count(), project.repo_count());
+            let held = match here == all {
+                true => t!("{n} repos", n = all),
+                false => t!("{here}/{all} repos", here = here, all = all),
+            };
+            let changed = (bench.git_repos().into_iter().flatten())
+                .filter(|repo| repo.changes > 0)
+                .count();
+            let moved = (changed > 0).then(|| t!("· {n} changed", n = changed));
+            Some((held.to_owned(), moved.map(|moved| moved.to_owned())))
+        }
+        None => project
+            .filter(|project| project.has_local_repos())
+            .and_then(|project| project.git.as_ref())
+            .filter(|git| !git.branch.is_empty())
+            .map(|git| {
+                let mut moved = Vec::new();
+                if git.ahead > 0 {
+                    moved.push(format!("↑{}", git.ahead));
+                }
+                if git.behind > 0 {
+                    moved.push(format!("↓{}", git.behind));
+                }
+                let moved = (!moved.is_empty()).then(|| moved.join(" "));
+                (git.branch.clone(), moved)
+            }),
+    };
+    let git_pill = git.map(|(held, moved)| {
+        BaseButton::new("home-strip-branch")
+            .h(px(24.))
+            .px(px(7.))
+            .rounded(theme::radius_2())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(5.))
+            .font_family(theme::mono_font())
+            .text_size(theme::ui_text(TEXT_2XS))
+            .text_color(t.text_tertiary)
+            .hover({
+                let hover = t.surface_hover;
+                let ink = t.text_secondary;
+                move |s| s.bg(hover).text_color(ink)
+            })
+            .on_click(|_, window, cx| {
+                crate::keymap::dispatch(crate::workbench::actions::FocusGit::ID, window, cx);
+            })
+            .child(ui::icon(Icon::Git, 12.).text_color(t.text_tertiary))
+            .child(div().text_color(t.text_secondary).child(held))
+            .children(moved)
+    });
 
     let tabs = TABS.into_iter().map(|(tab, label)| {
         let active = settings.tab == tab;
@@ -1031,7 +1116,8 @@ fn top_strip(
                         .whitespace_nowrap()
                         .child(project_name),
                 )
-                .children(branch_pill)
+                .children(access)
+                .children(git_pill)
                 .child(
                     div()
                         .w(theme::border())

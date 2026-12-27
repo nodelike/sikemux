@@ -7,7 +7,9 @@ use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use iroh::Watcher;
 pub use sikemux_calls::diagnosis::DiagnosisParams;
-use sikemux_view::host_stats::{DiagnosisStep, HostDiagnosis, ReachStep, StepState, StepWhy};
+use sikemux_view::host_stats::{
+    ConnectionPath, DiagnosisStep, HostDiagnosis, ReachStep, StepState, StepWhy,
+};
 use sikemux_wire::protocol::AccountLinkState;
 
 use super::hosts::{DialFailure, DialState};
@@ -19,13 +21,26 @@ pub(crate) fn diagnose(core: &Core, params: DiagnosisParams) -> HostDiagnosis {
     let relay_up = endpoint.as_ref().is_some_and(|endpoint| {
         (endpoint.home_relay_status().get().iter()).any(|relay| relay.is_connected())
     });
+    let tailnet_up = core.tailscale().is_connected();
+    let known_tailnet_ips = core.tailscale().known_peer_ips();
     let account = status.account.as_ref().map(|link| link.state);
+    let dialed = params
+        .host
+        .as_deref()
+        .map(|host| core.hosts().dial_state(host, &known_tailnet_ips));
+    let direct_connected = matches!(
+        dialed,
+        Some(DialState::Connected {
+            path: ConnectionPath::Direct | ConnectionPath::Tailscale,
+        })
+    );
     let mut steps = vec![
         match status.enabled && endpoint.is_some() {
             true => passed(ReachStep::RemoteAccess),
             false => failed(ReachStep::RemoteAccess, StepWhy::Off),
         },
-        match relay_up || account == Some(AccountLinkState::Live) {
+        match relay_up || account == Some(AccountLinkState::Live) || tailnet_up || direct_connected
+        {
             true => passed(ReachStep::Online),
             false => failed(ReachStep::Online, StepWhy::NoRelay),
         },
@@ -42,18 +57,17 @@ pub(crate) fn diagnose(core: &Core, params: DiagnosisParams) -> HostDiagnosis {
         },
     ];
     let (mut since, mut tries) = (None, 0);
-    if let Some(host) = params.host.as_deref() {
-        let dialed = core.hosts().dial_state(host);
+    if let Some(dialed) = &dialed {
         if let DialState::Down {
             since: down_since,
             failures,
             ..
-        } = &dialed
+        } = dialed
         {
             since = Some(*down_since);
             tries = *failures;
         }
-        steps.extend(other_host(&dialed));
+        steps.extend(other_host(dialed));
     }
     chain(&mut steps);
     HostDiagnosis {
@@ -66,13 +80,14 @@ pub(crate) fn diagnose(core: &Core, params: DiagnosisParams) -> HostDiagnosis {
 
 /// The steps on the way to another host, from how this host last fared dialing it.
 fn other_host(dialed: &DialState) -> [DiagnosisStep; 3] {
-    let path = |relay: bool| DiagnosisStep {
-        relay: Some(relay),
+    let path_step = |path: ConnectionPath| DiagnosisStep {
+        relay: Some(matches!(path, ConnectionPath::Relayed)),
+        path: Some(path),
         ..passed(ReachStep::Path)
     };
     match dialed {
-        DialState::Connected { relay } => [
-            path(*relay),
+        DialState::Connected { path } => [
+            path_step(*path),
             passed(ReachStep::Core),
             passed(ReachStep::Accepted),
         ],
@@ -82,6 +97,7 @@ fn other_host(dialed: &DialState) -> [DiagnosisStep; 3] {
         } => [
             DiagnosisStep {
                 relay: None,
+                path: None,
                 ..passed(ReachStep::Path)
             },
             passed(ReachStep::Core),
@@ -133,6 +149,7 @@ fn passed(step: ReachStep) -> DiagnosisStep {
         step,
         state: StepState::Passed,
         relay: None,
+        path: None,
         why: None,
     }
 }
@@ -142,6 +159,7 @@ fn failed(step: ReachStep, why: StepWhy) -> DiagnosisStep {
         step,
         state: StepState::Failed,
         relay: None,
+        path: None,
         why: Some(why),
     }
 }
@@ -151,6 +169,75 @@ fn unchecked(step: ReachStep) -> DiagnosisStep {
         step,
         state: StepState::Unchecked,
         relay: None,
+        path: None,
         why: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::remote;
+    use crate::server::ServerCore;
+    use iroh::SecretKey;
+    use sikemux_wire::protocol::BuildIdentity;
+
+    #[test]
+    fn other_host_exposes_connection_path_and_relay_flag() {
+        for (path, expect_relay) in [
+            (ConnectionPath::Tailscale, false),
+            (ConnectionPath::Direct, false),
+            (ConnectionPath::Relayed, true),
+        ] {
+            let steps = other_host(&DialState::Connected { path });
+            assert_eq!(steps[0].step, ReachStep::Path);
+            assert_eq!(steps[0].state, StepState::Passed);
+            assert_eq!(steps[0].path, Some(path));
+            assert_eq!(steps[0].relay, Some(expect_relay));
+            assert_eq!(steps[1].state, StepState::Passed);
+            assert_eq!(steps[2].state, StepState::Passed);
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnose_passes_online_when_tailnet_is_connected_without_relay() {
+        let core = Core::new(BuildIdentity::default(), None).expect("core");
+        core.remote()
+            .stand_in(SecretKey::generate(), Some("user_diag"), Vec::new());
+        core.remote().listen_on_loopback();
+        remote::set_enabled(&core, true).await.expect("enable");
+
+        // Without Tailscale or a live relay, ReachStep::Online fails with NoRelay.
+        let before = diagnose(&core, DiagnosisParams { host: None });
+        let online_before = before
+            .steps
+            .iter()
+            .find(|s| s.step == ReachStep::Online)
+            .unwrap();
+        assert_eq!(online_before.state, StepState::Failed);
+        assert_eq!(online_before.why, Some(StepWhy::NoRelay));
+
+        // Once Tailscale is connected, ReachStep::Online passes even with zero relays.
+        let snapshot = crate::server::tailscale::status::parse_status(
+            serde_json::json!({
+                "BackendState": "Running",
+                "Self": { "ID": "nSelf", "UserID": 42, "TailscaleIPs": ["100.64.0.1"] }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .expect("parse");
+        core.tailscale().apply_snapshot(&core, snapshot);
+
+        let after = diagnose(&core, DiagnosisParams { host: None });
+        let online_after = after
+            .steps
+            .iter()
+            .find(|s| s.step == ReachStep::Online)
+            .unwrap();
+        assert_eq!(online_after.state, StepState::Passed);
+        assert_eq!(online_after.why, None);
+
+        remote::stop(&core).await;
     }
 }

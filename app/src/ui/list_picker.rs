@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui_kit::component::popover::PopoverState;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    actions, div, px, App, AppContext, Context, Div, ElementId, Entity, Hsla, InteractiveElement,
+    actions, div, px, App, AppContext, Context, Div, ElementId, Entity, InteractiveElement,
     IntoElement, KeyBinding, ParentElement, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 
@@ -97,18 +97,8 @@ pub fn view<V: 'static>(
     })
 }
 
-/// How dark the window goes under a picker over it.
-pub const BACKDROP: f32 = 0.68;
 /// How far down the window a picker over it opens, as a share of its height.
 pub const BACKDROP_TOP: f32 = 0.13;
-
-/// The ground under a picker over the window.
-pub fn backdrop_color(t: &Tokens) -> Hsla {
-    Hsla {
-        a: BACKDROP,
-        ..t.surface_sunken
-    }
-}
 
 /// Row height shared by [`row`] and virtualized pickers.
 pub const ROW_HEIGHT: f32 = 28.;

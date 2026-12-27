@@ -18,6 +18,15 @@ enum PartGroup: Identifiable {
         }
     }
 
+    /// Whether it is a line of the work's trace: a thought, a call, a subagent, or anything folded among them.
+    func traced(beside: Set<String>) -> Bool {
+        switch self {
+        case .call, .part(.thought), .part(.subagent): true
+        case .part(let part): beside.contains(part.id)
+        case .pages, .deliverables: false
+        }
+    }
+
     static func of(_ parts: [ChatPart], apart: Set<String>) -> [PartGroup] {
         var groups: [PartGroup] = []
         for part in parts {

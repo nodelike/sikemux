@@ -1,0 +1,38 @@
+{
+  "smart": false,
+  "accounts": [
+    {
+      "provider": "claude", "name": "Claude", "email": "edon.berisha@acme.dev", "picked": true, "tier": "Ultra",
+      "windows": [
+        { "lasts": "5h", "used": 18, "refillsInMinutes": 192 },
+        { "lasts": "7d", "used": 52, "refillsInMinutes": 7320 },
+        { "scope": "Fable", "lasts": "7d", "used": 62, "refillsInMinutes": 7320 }
+      ],
+      "resets": [
+        { "label": "Weekly reset", "window": "7d", "left": 1, "useByMinutes": 8640 },
+        { "label": "Fable reset", "window": "Fable · 7d", "left": 1, "useByMinutes": 115200 }
+      ]
+    },
+    { "provider": "claude", "name": "Claude Studio", "email": "studio@acme.dev", "reason": "Subscription payment is past due" },
+    { "provider": "claude", "name": "Claude Side" },
+    {
+      "provider": "antigravity", "name": "Antigravity", "email": "edon.berisha@gmail.com", "picked": true, "tier": "AI Ultra 20x",
+      "windows": [
+        { "lasts": "5h", "used": 0, "refillsInMinutes": 298 },
+        { "lasts": "7d", "used": 0, "refillsInMinutes": 7260 },
+        { "scope": "Claude and GPT", "lasts": "5h", "used": 0, "refillsInMinutes": 300 },
+        { "scope": "Claude and GPT", "lasts": "7d", "used": 15, "refillsInMinutes": 6600 }
+      ]
+    },
+    {
+      "provider": "antigravity", "name": "Antigravity Studio", "email": "studio.acme@gmail.com", "tier": "AI Ultra 20x",
+      "windows": [
+        { "lasts": "5h", "used": 2, "refillsInMinutes": 242 },
+        { "lasts": "7d", "used": 3, "refillsInMinutes": 2640 },
+        { "scope": "Claude and GPT", "lasts": "5h", "used": 0, "refillsInMinutes": 300 },
+        { "scope": "Claude and GPT", "lasts": "7d", "used": 100, "refillsInMinutes": 6060 }
+      ]
+    },
+    { "provider": "codex", "name": "Codex", "email": "edon.berisha@acme.dev", "picked": true, "reason": "This account did not report subscription limits." }
+  ]
+}

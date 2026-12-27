@@ -80,12 +80,16 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         "Start a live call",
         "alt space option space live call shortcut",
     ),
-    section(Voice, "Calls", "save calls chat history transcript sync"),
+    section(
+        Voice,
+        "Live calls",
+        "save live calls chat history transcript sync",
+    ),
     row(
         Voice,
-        "Calls",
+        "Live calls",
         "Save calls to chat",
-        "save calls to chat thread history mobile sync",
+        "save live calls to chat thread history mobile sync",
     ),
 ];
 
@@ -527,6 +531,13 @@ pub fn render(
             shortcuts_body,
             cx,
         ),
-        rows::section(n!("Calls"), None, None, lit("Calls"), calls_body, cx),
+        rows::section(
+            n!("Live calls"),
+            None,
+            None,
+            lit("Live calls"),
+            calls_body,
+            cx,
+        ),
     ]
 }

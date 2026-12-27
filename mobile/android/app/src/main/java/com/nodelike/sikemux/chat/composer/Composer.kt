@@ -24,14 +24,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.CatalogAgent
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.LIMITS
-import com.nodelike.sikemux.core.PermissionMode
 import com.nodelike.sikemux.core.RecentModel
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
@@ -39,9 +36,7 @@ import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
-import com.nodelike.sikemux.voice.ComposerDictation
-import com.nodelike.sikemux.voice.ComposerVoiceBanner
-import com.nodelike.sikemux.voice.DictationPromise
+import com.nodelike.sikemux.voice.DictationTarget
 import com.nodelike.sikemux.voice.dictationIn
 
 private val PULL_UP = 18.dp
@@ -162,64 +157,45 @@ private fun Writing(
     sender.onStashed = slots.onStashed
     var adding by remember { mutableStateOf(false) }
     var configuring by remember { mutableStateOf(false) }
-    var focused by remember { mutableStateOf(false) }
     val sendable by remember(sender) { derivedStateOf { sender.sendable } }
     val empty by remember(draft) { derivedStateOf { draft.text.isEmpty() } }
 
+    val target = remember(session) { DictationTarget.chat(session.core, session.agentId) }
     val hasPermissions = PermissionBanner(session, chat)
     if (!hasPermissions) slots.calls?.invoke()
     val menus = Menus(session, mentions)
-    ComposerVoiceBanner()
-    val dictation = dictationIn(session.core, session.agentId)
-    session.notice?.let { Notice(it) }
-    if (!hasPermissions && !menus) slots.strip?.invoke()
-    if (dictation != null) DictationPromise(dictation)
-
     val onRecent by rememberUpdatedState(slots.onRecent)
-    ComposerCard(
-        focused = focused,
-        borderColor = edge(session, dictating = dictation != null, focused = focused),
-        modifier =
-            Modifier
-                .pullUp(empty && dictation == null && slots.onRecent != null) {
-                    haptics.pullThreshold()
-                    onRecent?.invoke()
-                }.onFocusChanged { focused = it.hasFocus },
-    ) {
-        if (draft.attachments.isNotEmpty() || draft.chips.isNotEmpty()) {
-            ComposerAttachments(
-                attachments = draft.attachments,
-                onRemove = session::removeAttachment,
-                onRetry = sender::send,
-                chips = draft.chips,
-                onRemoveChip = draft::removeChip,
-                core = session.core,
-                hostFiles = hostFiles,
-            )
-        }
-        if (dictation != null) {
-            ComposerDictation(dictation, kept = draft.text)
-            return@ComposerCard
-        }
-        ComposerInput(
-            draft = draft,
-            focus = focus,
-            onPaste = { session.attach(it, focus.caret) },
-            placeholder = chat.placeholder,
-        )
-        ComposerBar(
-            session = session,
-            chat = chat,
-            sendable = sendable,
-            onAdd = { adding = true },
-            onConfigure = {
+    ComposerBox(
+        draft = draft,
+        focus = focus,
+        target = target,
+        placeholder = chat.placeholder,
+        onPaste = { session.attach(it, focus.caret) },
+        onSend = sender::send,
+        cardModifier =
+            Modifier.pullUp(empty && dictationIn(target) == null && slots.onRecent != null) {
+                haptics.pullThreshold()
+                onRecent?.invoke()
+            },
+        onAdd = { adding = true },
+        onRemoveAttachment = session::removeAttachment,
+        hostFiles = hostFiles,
+        canAdd = !draft.uploading,
+        canDictate = !draft.uploading && !chat.offline,
+        edge = yoloEdge(session.permissionMode),
+        promises = true,
+        above = {
+            session.notice?.let { Notice(it) }
+            if (!hasPermissions && !menus) slots.strip?.invoke()
+        },
+        middle = {
+            ChatPickers(session, chat) {
                 configuring = true
                 session.readModels()
-            },
-            onSend = sender::send,
-            onStashPrompt = sender::stashPrompt,
-        )
-    }
+            }
+        },
+        primary = { ChatPrimary(session, chat, sendable, sender::send, sender::stashPrompt) },
+    )
 
     AttachSheet(
         shown = adding,
@@ -231,21 +207,6 @@ private fun Writing(
         onStashPrompt = if (sendable && !draft.uploading) sender::stashPrompt else null,
     )
     if (configuring) Settings(session, chat) { configuring = false }
-}
-
-@Composable
-private fun edge(
-    session: ComposerSession,
-    dictating: Boolean,
-    focused: Boolean,
-): Color {
-    val palette = SikemuxTheme.palette
-    return when {
-        dictating -> palette.borderStrong
-        session.permissionMode == PermissionMode.BYPASS -> palette.accent.copy(alpha = YOLO_EDGE_ALPHA)
-        focused -> palette.borderSelected
-        else -> palette.border
-    }
 }
 
 // The slash commands or the things to name that match what is typed, answering whether any menu is up.

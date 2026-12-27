@@ -329,7 +329,7 @@ fn card(draft: &Draft, viewer: &str, handle: &WeakEntity<Workbench>, cx: &App) -
             ui::text(t!("Report to Sikemux"), TEXT_SM, FontWeight::SEMIBOLD)
                 .text_color(t.text_primary),
         )
-        .child(bug_ui::public_pill(cx))
+        .child(bug_ui::public_tag(cx))
         .children(drafter.map(|name| {
             div()
                 .text_size(theme::ui_text(TEXT_2XS_H))

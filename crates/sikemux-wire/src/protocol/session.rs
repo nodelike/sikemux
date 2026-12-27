@@ -57,6 +57,9 @@ pub struct SessionInfo {
     /// The program a plain terminal runs, such as `zsh`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
+    /// The command a plain terminal runs now, such as `pnpm dev`; none at its prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     /// The folder a plain terminal is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,

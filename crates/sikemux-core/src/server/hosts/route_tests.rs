@@ -71,8 +71,8 @@ fn local_row() -> AgentShown {
         proof: Some(sikemux_view::proof::ProofBadge {
             state: sikemux_view::proof::ProofState::Verified,
             tier: sikemux_view::proof::RiskTier::Standard,
-            kind: sikemux_view::proof::ProofKind::RustCheck,
-            label: "cargo check".into(),
+            kind: sikemux_view::proof::ProofKind::BuildCheck,
+            label: "build check".into(),
             passed: 1,
             failed: 0,
             ran_at: 18,
@@ -96,6 +96,7 @@ fn worker() -> Foreign {
         active_at: None,
         last_heard: None,
         repo: None,
+        remote_only: false,
         landed: None,
         landed_head: None,
         branch: None,
@@ -217,6 +218,7 @@ fn foreign_entry(
         active_at: None,
         last_heard: None,
         repo: None,
+        remote_only: false,
         landed: None,
         landed_head: None,
         branch: None,
@@ -513,6 +515,8 @@ async fn closing_remote_worker_deletes_its_worktree_including_target() {
             workspace_sync: false,
             zero_commit_git: false,
             base_manifest: None,
+            remote_only: false,
+            repo_alias: None,
         });
     remote.names().adopt(
         Adopted {

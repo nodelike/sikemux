@@ -41,18 +41,16 @@ enum WorkCallRules {
         case .request:
             return TagSpec(icon: Icons.briefcase, label: brief ? "Request" : "Work request", tone: .accent)
         case .status(let status):
-            return stageTag(status.stage, brief: brief)
+            return stageTag(status.stage)
         default:
             return nil
         }
     }
 
-    private static func stageTag(_ stage: WorkStage, brief: Bool) -> TagSpec {
+    private static func stageTag(_ stage: WorkStage) -> TagSpec {
         switch stage {
-        case .acceptedResearch:
-            TagSpec(icon: Icons.flask, label: brief ? "Research" : "Accepted · Research", tone: .live)
-        case .acceptedBuild:
-            TagSpec(icon: Icons.wrench, label: brief ? "Build" : "Accepted · Build", tone: .live)
+        case .accepted:
+            TagSpec(icon: Icons.circleCheck, label: "Accepted", tone: .live)
         case .declined:
             TagSpec(icon: Icons.close, label: "Declined", tone: .secondary)
         case .done:
@@ -66,8 +64,7 @@ enum WorkCallRules {
         let name = who.isEmpty ? "They" : who
         let took: String
         switch stage {
-        case .acceptedResearch: took = "\(name) took this on as research."
-        case .acceptedBuild: took = "\(name) took this on as a build."
+        case .accepted: took = "\(name) accepted this."
         case .declined: return "\(name) passed on this one."
         case .done: took = "\(name) finished this."
         case .unknown: return "\(name) updated this request."

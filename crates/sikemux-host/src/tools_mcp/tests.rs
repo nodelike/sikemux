@@ -2215,7 +2215,7 @@ fn gateway_declarations_mark_antigravity_always_load_and_parse_json_string_argum
 
 #[test]
 fn gateway_list_does_not_block_on_core_ipc_and_resolves_simulator_lazily() {
-    let offer = Offer::new(None, None, false, true, true, true);
+    let offer = Offer::new(None, None, None, None, false, true, true, true);
     let fail_on_ipc = |method: &str, _params: &Value| -> Result<Value, String> {
         panic!("gateway tools/list must not block on core IPC ({method})");
     };
@@ -3263,5 +3263,128 @@ fn the_advisor_tool_is_listed_only_when_offered_and_stays_compact() {
     assert!(
         schema_bytes <= 700,
         "consult schema should stay compact (<=700 bytes), got {schema_bytes}"
+    );
+}
+
+#[test]
+fn the_project_tool_is_listed_only_for_space_chief_and_stays_compact() {
+    let default_decl = Manifest::load()
+        .with_git(true)
+        .with_space_chief(false)
+        .offering(false)
+        .declarations(&[], false);
+    assert!(
+        !default_decl.iter().any(|t| field(t, "name") == "project"),
+        "project must be omitted by default for workers and Project @Chief"
+    );
+
+    let offered_decl = Manifest::load()
+        .with_git(true)
+        .with_space_chief(true)
+        .offering(false)
+        .declarations(&[], false);
+    let project = offered_decl
+        .iter()
+        .find(|t| field(t, "name") == "project")
+        .expect("project should be declared when space_chief is offered");
+    let actions = project["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .expect("project action enum");
+    let action_names: Vec<&str> = actions.iter().filter_map(Value::as_str).collect();
+    assert_eq!(action_names, vec!["list", "plan", "apply", "undo"]);
+    for line in field(project, "description").lines() {
+        let said = line.split_once(": ").map_or(line, |(_, said)| said);
+        assert!(
+            said.len() <= 160,
+            "project description line belongs in SIKEMUX_GUIDE.md: {said}"
+        );
+    }
+    let schema_bytes = serde_json::to_vec(project).unwrap_or_default().len();
+    assert!(
+        schema_bytes <= 2800,
+        "project schema should stay compact (<=2800 bytes), got {schema_bytes}"
+    );
+}
+
+#[test]
+fn the_org_tool_is_scoped_to_org_space_chief_and_stays_under_2600_bytes() {
+    // Personal Space @Chief and regular workers get 0 B for `org` and `org_project_access`.
+    let personal_decl = Manifest::load()
+        .with_git(true)
+        .with_space_chief(true)
+        .with_org_space_chief(false)
+        .with_org_project_chief(false)
+        .offering(false)
+        .declarations(&[], false);
+    assert!(
+        !personal_decl.iter().any(|t| field(t, "name") == "org"),
+        "org must not be offered to Personal Space @Chief or regular workers"
+    );
+    assert!(
+        !personal_decl
+            .iter()
+            .any(|t| field(t, "name") == "org_project_access"),
+        "org_project_access must not be offered to Personal Space @Chief"
+    );
+
+    // Org-linked Project @Chief gets 0 B upfront (gatewayOnly slice), no eager `org`.
+    let project_chief_manifest = Manifest::load()
+        .with_git(true)
+        .with_org_space_chief(false)
+        .with_org_project_chief(true)
+        .offering(false);
+    let project_chief_eager = project_chief_manifest.declarations(&[], false);
+    assert!(
+        !project_chief_eager
+            .iter()
+            .any(|t| matches!(field(t, "name"), "org" | "org_project_access")),
+        "org-linked Project @Chief must pay 0 B upfront for org tools"
+    );
+    let project_chief_all = project_chief_manifest.all_declarations(&[], false);
+    let project_chief_org = project_chief_all
+        .iter()
+        .find(|t| field(t, "name") == "org")
+        .expect("lazy org_project_access slice must be reachable via gateway for org-linked Project @Chief");
+    let project_chief_actions: Vec<&str> = project_chief_org
+        .pointer("/inputSchema/properties/action/enum")
+        .and_then(Value::as_array)
+        .expect("project chief org action enum")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        project_chief_actions,
+        vec!["project_access"],
+        "org-linked Project @Chief must only reach project_access, never Org Space @Chief actions"
+    );
+
+    // Org Space @Chief gets the folded `org` tool with all Phase 1 + Phase 2 actions <= 2,600 B.
+    let org_decl = Manifest::load()
+        .with_git(true)
+        .with_space_chief(true)
+        .with_org_space_chief(true)
+        .with_org_project_chief(false)
+        .offering(false)
+        .declarations(&[], false);
+    let org = org_decl
+        .iter()
+        .find(|t| field(t, "name") == "org")
+        .expect("org should be declared when org_space_chief is offered");
+    let actions = org
+        .pointer("/inputSchema/properties/action/enum")
+        .and_then(Value::as_array)
+        .expect("org action enum");
+    let action_names: Vec<&str> = actions.iter().filter_map(Value::as_str).collect();
+    assert_eq!(
+        action_names,
+        vec![
+            "roster", "groups", "members", "grants", "requests", "audit", "fleet", "policies",
+            "plan", "apply",
+        ]
+    );
+    let schema_bytes = serde_json::to_vec(org).unwrap_or_default().len();
+    assert!(
+        schema_bytes <= 2600,
+        "folded org schema exceeded 2,600 B budget: got {schema_bytes} B"
     );
 }

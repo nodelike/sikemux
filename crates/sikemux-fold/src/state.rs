@@ -39,6 +39,12 @@ pub(crate) struct Stream {
     pub(crate) active: Option<Burst>,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Burst>() <= 40);
+    assert!(std::mem::size_of::<Stream>() <= 56);
+};
+
 impl Stream {
     pub(crate) fn push(&mut self, kind: &'static str, at: u64, until: u64, chars: u64) {
         let until = until.max(at);
@@ -95,6 +101,8 @@ pub(crate) struct Row {
     pub(crate) bytes: usize,
     /// A message the agent's echo never adds to: one the person sent, or a letter shown apart.
     pub(crate) local: bool,
+    /// Landed while a turn was already running (e.g., mid-stream trigger, letter, or steer).
+    pub(crate) mid_turn: bool,
     /// What a message to the agent held as it came, before its context and
     /// letters were read out of it.
     pub(crate) raw: Vec<ChatPart>,
@@ -149,6 +157,7 @@ impl Row {
             v: 0,
             bytes: 0,
             local: false,
+            mid_turn: false,
             raw: Vec::new(),
             sent_context: Vec::new(),
             stream: None,
@@ -188,11 +197,15 @@ impl Row {
         self.fields.insert(field);
     }
 
+    pub(crate) fn next_part_id(&self) -> String {
+        format!("{}.{}", self.msg.id, self.msg.parts.len() + self.left)
+    }
+
     /// The id the next part takes. The text before it is finished then, so a
     /// lone dash or blank there goes rather than draw as an empty bullet.
     pub(crate) fn open_part(&mut self) -> String {
         self.drop_said_nothing();
-        format!("{}.{}", self.msg.id, self.msg.parts.len() + self.left)
+        self.next_part_id()
     }
 
     /// Takes the part at `at` out, so those after it move up one place.
@@ -240,6 +253,33 @@ pub(crate) struct GifWait {
     pub(crate) after: Vec<(u64, ChatEventKind, Value, u64)>,
 }
 
+/// Whether `part` is an out-of-band notice that must not cut an in-flight text stream.
+pub(crate) fn is_mid_stream_notice(part: &ChatPart) -> bool {
+    matches!(
+        part,
+        ChatPart::Notice { .. } | ChatPart::Tasks { .. } | ChatPart::AgentNotice { .. }
+    )
+}
+
+/// Whether `row` is an out-of-band local user row (trigger, agent letter, or steer).
+pub(crate) fn is_local_user(row: &Row) -> bool {
+    row.msg.role == ChatRole::User && row.local
+}
+
+/// Whether `row` is an out-of-band row (local user prompt/trigger/letter or a
+/// notice-only row) that must not split an in-flight assistant text message.
+pub(crate) fn is_out_of_band_row(row: &Row) -> bool {
+    is_local_user(row)
+        || (row.msg.role == ChatRole::Assistant
+            && !row.msg.parts.is_empty()
+            && row.msg.parts.iter().all(is_mid_stream_notice))
+}
+
+/// Same as [`is_out_of_band_row`], restricted to rows that landed mid-turn.
+pub(crate) fn is_mid_turn_out_of_band_row(row: &Row) -> bool {
+    row.mid_turn && is_out_of_band_row(row)
+}
+
 /// The rows of the chat itself or of one subagent.
 #[derive(Default)]
 pub(crate) struct Transcript {
@@ -282,6 +322,33 @@ impl Transcript {
         self.rows.iter().rposition(|row| row.msg.id == id)
     }
 
+    /// Last open assistant row when only out-of-band rows sit after it.
+    pub(crate) fn trailing_open_assistant(&self) -> Option<usize> {
+        let mut i = self.rows.len();
+        while i > 0 && self.rows.get(i - 1).is_some_and(is_out_of_band_row) {
+            i -= 1;
+        }
+        let pos = i.checked_sub(1)?;
+        let row = self.rows.get(pos)?;
+        (row.msg.role == ChatRole::Assistant && row.msg.ended_at.is_none()).then_some(pos)
+    }
+
+    /// Last open assistant row when only mid-turn out-of-band rows sit after it.
+    pub(crate) fn trailing_mid_turn_assistant(&self) -> Option<usize> {
+        let mut i = self.rows.len();
+        while i > 0
+            && self
+                .rows
+                .get(i - 1)
+                .is_some_and(is_mid_turn_out_of_band_row)
+        {
+            i -= 1;
+        }
+        let pos = i.checked_sub(1)?;
+        let row = self.rows.get(pos)?;
+        (row.msg.role == ChatRole::Assistant && row.msg.ended_at.is_none()).then_some(pos)
+    }
+
     pub(crate) fn touch(&mut self, at: usize) {
         if let Some(row) = self.rows.get_mut(at) {
             row.v = self.now;
@@ -321,6 +388,7 @@ impl Transcript {
         let row_index = row.index;
         let sent_at = row.msg.sent_at;
         let ask = row.msg.ask;
+        let mid_turn = row.mid_turn;
         let attachments = std::mem::take(&mut row.msg.attachments);
         row.local = true;
         row.raw.clear();
@@ -349,6 +417,7 @@ impl Transcript {
             };
             let mut next = Row::new(id, ChatRole::User, row_index);
             next.local = true;
+            next.mid_turn = mid_turn;
             next.msg.sent_at = sent_at;
             next.msg.ask = ask;
             if run

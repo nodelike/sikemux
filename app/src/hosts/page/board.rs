@@ -48,7 +48,7 @@ pub fn board(
         .filter(|host| query.is_empty() || matches(host, &query))
         .collect();
     let hosts = match (shown.is_empty(), page.table) {
-        (true, _) => empty(&t, listed.is_empty()).into_any_element(),
+        (true, _) => empty(listed.is_empty()).into_any_element(),
         (false, true) => table(&shown, chosen, &t, cx),
         (false, false) => cards(&shown, chosen, bench.remote.as_ref(), &t, cx),
     };
@@ -224,25 +224,11 @@ fn filters(
         )
 }
 
-fn empty(t: &Tokens, none_at_all: bool) -> Div {
-    div()
-        .h(px(120.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .border(crate::theme::border())
-        .border_dashed()
-        .border_color(t.border)
-        .rounded(radius_4())
-        .text_color(t.text_tertiary)
-        .child(ui::text(
-            match none_at_all {
-                true => t!("No hosts yet"),
-                false => t!("No host matches"),
-            },
-            TEXT_XS_H,
-            FontWeight::NORMAL,
-        ))
+fn empty(none_at_all: bool) -> ui::EmptyState {
+    match none_at_all {
+        true => ui::EmptyState::new(Icon::Server, t!("No hosts yet")),
+        false => ui::EmptyState::new(Icon::Search, t!("No host matches")),
+    }
 }
 
 fn cards(

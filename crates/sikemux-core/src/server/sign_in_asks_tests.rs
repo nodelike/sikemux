@@ -366,6 +366,7 @@ async fn emit_harness_card_and_harness_state_push_clear_expired_auth_and_wake_ag
             os: "macos".into(),
             arch: "arm64".into(),
             kind: None,
+            shed: None,
             cores: 8,
             memory_total: 8 << 30,
             memory_used: 4 << 30,
@@ -383,6 +384,9 @@ async fn emit_harness_card_and_harness_state_push_clear_expired_auth_and_wake_ag
             tools: Vec::new(),
             heaviest_agent: None,
             browser_home: false,
+            browser_headless: false,
+            tailnet_id: None,
+            addresses: Vec::new(),
         },
         500,
     );

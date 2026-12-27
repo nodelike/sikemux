@@ -22,10 +22,11 @@ use sikemux_view::now::{
     CiStand, ClosedWhy, FixAt, NowClosed, NowFact, NowGroup, NowRelease, NowRow, ProjectNow,
 };
 use sikemux_view::task_list::ProjectTasks;
-use sikemux_view::turn::{ChecksStand, TurnPhase, TurnState, TurnWaitKind, WorkAt};
+use sikemux_view::turn::{AccountHold, ChecksStand, TurnPhase, TurnState, TurnWaitKind, WorkAt};
 
 use super::changed::{ChangedCore, What};
 use super::kept::Kept;
+use super::project_move::{Items, ProjectMove};
 use super::Core;
 
 pub(super) const FILE: &str = "now.json";
@@ -111,6 +112,26 @@ impl super::part::Part for Now {
         }
         Vec::new()
     }
+}
+
+/// Moves what a merging project's strip says closed.
+pub(crate) fn move_project(core: &Core, moving: &ProjectMove, items: &mut Items) {
+    core.now().change(|saved| {
+        let Some(log) = saved.closed.get_mut(&moving.from.id) else {
+            return;
+        };
+        let took: Vec<NowClosed> = log
+            .extract_if(.., |entry| {
+                moving.takes(items, &moving.from.folder, &entry.agent)
+            })
+            .collect();
+        if took.is_empty() {
+            return;
+        }
+        let log = saved.closed.entry(moving.into.id.clone()).or_default();
+        log.extend(took);
+        log.sort_by_key(|entry| std::cmp::Reverse(entry.at));
+    });
 }
 
 /// An agent of `project` closed: its strip logs it, newest first, until it is reopened.
@@ -253,12 +274,14 @@ fn row_of(turn: &TurnState) -> Option<(NowGroup, NowFact, u64)> {
             (NowGroup::WaitingOnYou, NowFact::Asks { count }, since)
         }
         TurnPhase::Failed => {
-            let why = (turn.failed.as_ref()).map_or(FailureKind::Other, |failed| failed.why);
+            let failed = turn.failed.as_ref();
+            let why = failed.map_or(FailureKind::Other, |failed| failed.why);
+            let hold = failed.and_then(|failed| failed.hold);
             let group = match why {
                 FailureKind::SignIn | FailureKind::Payment => NowGroup::WaitingOnYou,
                 _ => NowGroup::NotSure,
             };
-            (group, NowFact::Failed { why }, since)
+            (group, NowFact::Failed { why, hold }, since)
         }
         TurnPhase::Stopped => (NowGroup::NotSure, NowFact::Stopped, since),
         TurnPhase::Working => (
@@ -396,10 +419,14 @@ fn fact_words(fact: &NowFact, named: &impl Fn(&str) -> String) -> String {
     match fact {
         NowFact::Asks { count: 1 } => "asks you 1 thing".to_owned(),
         NowFact::Asks { count } => format!("asks you {count} things"),
-        NowFact::Failed { why } => match why {
+        NowFact::Failed { why, hold } => match why {
             FailureKind::Limit => "failed on the usage limit",
             FailureKind::SignIn => "failed, signed out",
-            FailureKind::Payment => "failed, the account's plan is unpaid",
+            FailureKind::Payment => match hold {
+                Some(AccountHold::Verification) => "failed, the account needs verification",
+                Some(AccountHold::License) => "failed, the account has no valid license",
+                _ => "failed, the account's plan is unpaid",
+            },
             FailureKind::Network => "failed on the network",
             FailureKind::Other | FailureKind::Unknown => "failed",
         }
@@ -567,8 +594,13 @@ pub(crate) fn refs_moved(core: &Arc<Core>, path: &str) {
             .get(&path)
             .cloned()
             .unwrap_or_default();
-        let tip_moved = before.ci_asked.as_deref() != Some(tip.as_str());
-        let ask_ci = tip_moved
+        let first_read = before.ci_asked.is_none();
+        let tip_moved = before
+            .ci_asked
+            .as_deref()
+            .is_some_and(|prev| prev != tip.as_str());
+        let ask_ci = first_read
+            || tip_moved
             || before
                 .release
                 .as_ref()

@@ -1,637 +1,524 @@
-import type { Org, OrgMember, OrgTeam, TeamAccess } from "@sikemux/protocol";
+import type { Org, OrgMember, OrgTeam } from "@sikemux/protocol";
 import {
-  IconArrowLeft,
-  IconClose,
-  IconHourglass,
-  IconMore,
-  IconPause,
+  IconLock,
+  IconPencil,
   IconPlus,
+  IconTrash,
+  IconUsers,
 } from "@shared/ui/Icons";
-import { useEffect, useId, useState, type MouseEvent } from "react";
+import { useState, type ReactNode } from "react";
 
 import { problemText } from "./api.ts";
 import { useClient } from "./client.ts";
-import { iconMark } from "./marks.ts";
-import "./members.css";
+import { useGroupTabs, type GroupNotes, type SlotPart } from "./extensions.tsx";
+import { withTabs } from "./ExtraTabs.tsx";
 import { orgPath } from "./navigation.ts";
+import { ROLE_WORDS } from "./orgs.ts";
+import { Picker } from "./Picker.tsx";
+import { MemberAvatar, nameOf } from "./Seats.tsx";
+import { formatDay } from "./shared/lib/format";
 import {
-  changeable,
-  frozen,
-  renewable,
-  ROLE_WORDS,
-  runs,
-  useLoad,
-} from "./orgs.ts";
-import { orgScene } from "./scenes.ts";
-import { MemberAvatar, nameOf, people } from "./Seats.tsx";
-import {
+  ActionMenu,
+  Badge,
   Btn,
-  btnClass,
   Confirm,
-  Dialog,
-  Nothing,
-  Notice,
+  Crumbs,
+  DataTable,
+  EmptyState,
+  Field,
+  GoMark,
+  Labelled,
+  Modal,
   Page,
-  Popover,
   Problem,
-  Search,
-  Switch,
-  Txt,
+  SearchBar,
+  Skeleton,
+  SkeletonTable,
+  Td,
+  Tile,
+  Toolbar,
+  Tr,
   useAction,
-  useToast,
-} from "./ui.tsx";
+  Who,
+  type Column,
+  type Follow,
+} from "./kit/index.ts";
 
-function usePhone(): boolean {
-  const [phone, setPhone] = useState(
-    () =>
-      typeof matchMedia !== "undefined" &&
-      matchMedia("(max-width: 860px)").matches,
-  );
-  useEffect(() => {
-    const query = matchMedia("(max-width: 860px)");
-    const update = () => setPhone(query.matches);
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
-  }, []);
-  return phone;
-}
+const COLS: Column[] = [
+  { name: "Group", width: "minmax(0, 2fr)" },
+  { name: "Members", width: "minmax(120px, 1fr)" },
+  { name: "Created", width: "112px", from: "mid" },
+  { width: "16px", from: "mid" },
+];
 
-export function GroupsPage({
+export function GroupTable({
   org,
-  team,
+  groups,
+  members,
+  notes,
+  editable,
   follow,
+  onNew,
 }: {
   org: Org;
-  team: TeamAccess;
-  follow: (to: string) => (event: MouseEvent<HTMLAnchorElement>) => void;
+  /** Unset while loading. */
+  groups?: OrgTeam[];
+  members?: OrgMember[];
+  notes: GroupNotes;
+  editable: boolean;
+  follow: Follow;
+  onNew: () => void;
 }) {
-  const client = useClient();
-  const say = useToast();
-  const phone = usePhone();
   const [query, setQuery] = useState("");
-  const [selectedId, setSelectedId] = useState<string>();
-  const [phoneList, setPhoneList] = useState(true);
-  const [dialog, setDialog] = useState<
-    "new" | "people" | "rename" | "delete"
-  >();
-  const [removingId, setRemovingId] = useState<string>();
-  const [inlineProblem, setInlineProblem] = useState<string>();
+  const wanted = query.trim().toLowerCase();
+  const shown = groups?.filter(({ name }) =>
+    name.toLowerCase().includes(wanted),
+  );
+  return (
+    <>
+      <Toolbar>
+        <SearchBar label="Find a group" value={query} onChange={setQuery} />
+      </Toolbar>
+      {!shown ? (
+        <SkeletonTable
+          label="Groups"
+          cols={COLS}
+          rows={4}
+          lead="squircle"
+          cells={[{ size: 72 }, { size: 62 }, null]}
+        />
+      ) : (
+        <DataTable label="Groups" cols={COLS}>
+          {shown.map((group) => {
+            const to = orgPath(org.id, "people", "groups", group.id);
+            return (
+              <Tr key={group.id}>
+                <Td>
+                  <Who
+                    lead={
+                      <Tile>
+                        <IconUsers size={15} />
+                      </Tile>
+                    }
+                    name={
+                      <>
+                        <a className="go" href={to} onClick={follow(to)}>
+                          {group.name}
+                        </a>
+                        {notes.badge?.(group.id)}
+                      </>
+                    }
+                  />
+                </Td>
+                <Td>
+                  {group.members.length}
+                  <span className="avs" aria-hidden="true">
+                    {(members ?? [])
+                      .filter(({ id }) => group.members.includes(id))
+                      .slice(0, 4)
+                      .map((member) => (
+                        <MemberAvatar
+                          key={member.id}
+                          member={member}
+                          size={20}
+                        />
+                      ))}
+                  </span>
+                </Td>
+                <Td from="mid">{formatDay(group.createdAt, "short")}</Td>
+                <Td from="mid" end>
+                  <GoMark />
+                </Td>
+              </Tr>
+            );
+          })}
+          {shown.length ? null : wanted ? (
+            <EmptyState
+              title="No group matches"
+              actions={
+                <Btn small onClick={() => setQuery("")}>
+                  Clear search
+                </Btn>
+              }
+            />
+          ) : (
+            <EmptyState
+              title="No groups yet"
+              actions={
+                editable ? (
+                  <Btn small onClick={onNew}>
+                    <IconPlus size={14} />
+                    New group
+                  </Btn>
+                ) : undefined
+              }
+            >
+              A group is a named list of people, so agents can point at all of
+              them at once.
+            </EmptyState>
+          )}
+        </DataTable>
+      )}
+    </>
+  );
+}
 
-  const loaded = useLoad(async () => {
-    const routes = await client("see your groups");
-    const [{ teams }, { members }] = await Promise.all([
-      routes.listOrgTeams(org.id),
-      routes.listOrgMembers(org.id),
-    ]);
-    return { teams, members };
-  }, org.role);
+const people = (sourced: boolean): Column[] => [
+  { name: "Name", width: "minmax(0, 1.6fr)" },
+  { name: "Role", width: "minmax(130px, 0.7fr)", from: "mid" },
+  ...(sourced
+    ? [{ name: "Source", width: "minmax(0, 1fr)", from: "mid" as const }]
+    : []),
+  { name: "Joined", width: "112px", from: "wide" },
+  { width: "88px" },
+];
 
-  const changed = (text: string, undo?: () => Promise<void>) => {
-    setInlineProblem(undefined);
-    say(text, undo);
-    loaded.again();
+/** Stands where Remove would, saying why there is none. */
+export function Held({ why }: { why: string }) {
+  return (
+    <span className="dim" role="img" aria-label={why} title={why}>
+      <IconLock size={14} />
+    </span>
+  );
+}
+
+export function GroupPage({
+  part,
+  group,
+  members,
+  notes,
+  onChanged,
+}: {
+  part: SlotPart;
+  /** Unset while loading. */
+  group?: OrgTeam;
+  members?: OrgMember[];
+  notes: GroupNotes;
+  onChanged: (text: string, undo?: () => Promise<void>) => void;
+}) {
+  const { org, editable, follow, go } = part;
+  const client = useClient();
+  const [query, setQuery] = useState("");
+  const [dialog, setDialog] = useState<"add" | "rename" | "delete">();
+  const [removing, setRemoving] = useState<string>();
+  const [problem, setProblem] = useState<string>();
+  const list = orgPath(org.id, "people", "groups");
+  const inside = group
+    ? members?.filter(({ id }) => group.members.includes(id))
+    : undefined;
+  const wanted = query.trim().toLowerCase();
+  const shown = inside?.filter((member) =>
+    nameOf(member).toLowerCase().includes(wanted),
+  );
+  const close = () => setDialog(undefined);
+  const { source } = notes;
+  const locked = group && notes.locked?.(group.id);
+  const fills = editable && !locked;
+  const extra = useGroupTabs(part, group);
+  const [, id = ""] = part.under;
+  const { tabs, body } = withTabs({
+    label: "Group",
+    home: {
+      to: `${list}/${id}`,
+      name: "Members",
+      count: inside?.length ?? null,
+    },
+    extra,
+    at: part.under[2],
+    follow,
+  });
+
+  const put = async (id: string, member: OrgMember, on: boolean) => {
+    const routes = await client("change a group");
+    if (on) await routes.addOrgTeamMember(org.id, id, member.id);
+    else await routes.removeOrgTeamMember(org.id, id, member.id);
   };
 
-  const scene = orgScene(org.id);
-  const mark = iconMark("tag");
-  const open = changeable(org, team);
-  const ended = renewable(org, team);
-  const editable = runs(org) && open;
-  const billing = orgPath(org.id, "billing");
-
-  if (loaded.problem)
-    return (
-      <Page
-        title="Groups"
-        lede="Short lists of people you name."
-        mark={mark}
-        scene={scene}
-        tone="failed"
-      >
-        <Nothing
-          title="Groups didn't load"
-          actions={<Btn onClick={loaded.again}>Try again</Btn>}
-        >
-          {loaded.problem} Nothing in the org has changed.
-        </Nothing>
-      </Page>
-    );
-
-  const { teams, members } = loaded.data ?? {};
-  const boss = members?.find((each) => each.role === "owner");
-  const bossName = boss?.name ?? "An owner";
-
-  const notice = frozen(org) ? (
-    ended ? (
-      <Notice
-        icon={<IconHourglass size={17} />}
-        tone="cold"
-        title={`${org.name} is frozen`}
-        actions={
-          org.role === "owner" ? (
-            <a
-              className={btnClass({})}
-              href={billing}
-              onClick={follow(billing)}
-            >
-              Renew Team
-            </a>
-          ) : (
-            <span className="m-dim">{bossName} can renew it</span>
-          )
-        }
-      >
-        Its Team plan ended. Nothing is deleted.
-      </Notice>
-    ) : (
-      <Notice icon={<IconPause size={17} />} title={`${org.name} is paused`}>
-        Team isn't open to your account now. Nothing is deleted.
-      </Notice>
-    )
-  ) : !open && teams ? (
-    <Notice
-      icon={<IconPause size={17} />}
-      title="Team isn't open to your account now"
-    >
-      You can still read groups.
-    </Notice>
-  ) : null;
-
-  const trimmed = query.trim().toLowerCase();
-  const filteredTeams = (teams ?? []).filter((each) =>
-    !trimmed ? true : each.name.toLowerCase().includes(trimmed),
-  );
-  const selected =
-    filteredTeams.find((each) => each.id === selectedId) ?? filteredTeams[0];
-  const inside = selected
-    ? (members ?? []).filter((member) => selected.members.includes(member.id))
-    : [];
-
-  const showTools =
-    teams !== undefined && teams.length > 0 && !(phone && !phoneList);
-
-  const tools = showTools ? (
-    <>
-      <Search label="Find a group" value={query} onChange={setQuery} />
-      <span className="gap" />
-      {editable ? (
-        <Btn onClick={() => setDialog("new")}>
-          <IconPlus size={14} />
-          Make a group
-        </Btn>
-      ) : null}
-    </>
-  ) : undefined;
-
-  const lede =
-    teams && teams.length > 0
-      ? `${teams.length} ${teams.length === 1 ? "group" : "groups"}. Short lists of people you name.`
-      : "Short lists of people you name.";
-
-  const removeMember = async (group: OrgTeam, member: OrgMember) => {
-    const name = nameOf(member);
-    setRemovingId(member.id);
-    setInlineProblem(undefined);
+  const remove = async ({ id, name }: OrgTeam, member: OrgMember) => {
+    setRemoving(member.id);
+    setProblem(undefined);
     try {
-      const routes = await client("change a group");
-      await routes.removeOrgTeamMember(org.id, group.id, member.id);
-      changed(`${name} is out of ${group.name}`, async () => {
-        await (
-          await client("change a group")
-        ).addOrgTeamMember(org.id, group.id, member.id);
-        changed(`${name} is back in ${group.name}`);
+      await put(id, member, false);
+      onChanged(`Removed ${nameOf(member)} from ${name}`, async () => {
+        await put(id, member, true);
+        onChanged(`${nameOf(member)} is back in ${name}`);
       });
     } catch (error) {
-      setInlineProblem(`${problemText(error)} The group is unchanged.`);
+      setProblem(`${problemText(error)} The group is unchanged.`);
     } finally {
-      setRemovingId(undefined);
+      setRemoving(undefined);
     }
   };
 
+  const addPeople = (
+    <Btn onClick={() => setDialog("add")}>
+      <IconPlus size={14} />
+      Add members
+    </Btn>
+  );
+
   return (
     <Page
-      title="Groups"
-      lede={lede}
-      notice={notice}
-      tools={tools}
-      mark={mark}
-      scene={scene}
-      tone={frozen(org) ? "waiting" : undefined}
-    >
-      {!teams || !members ? (
-        <GroupsSkeleton />
-      ) : teams.length === 0 ? (
-        <Nothing
-          title="No groups yet"
-          actions={
-            editable ? (
-              <Btn onClick={() => setDialog("new")}>
-                <IconPlus size={14} />
-                Make a group
-              </Btn>
-            ) : undefined
-          }
-        >
-          A group is a short list of people you name, so agents can ask the
-          right ones.
-        </Nothing>
-      ) : filteredTeams.length === 0 ? (
-        <Nothing
-          title="No groups match"
-          actions={
-            <Btn quiet onClick={() => setQuery("")}>
-              Clear
+      crumbs={
+        <Crumbs
+          follow={follow}
+          above={[
+            { name: "People & groups", to: orgPath(org.id) },
+            { name: "Groups", to: list },
+          ]}
+          here={group?.name ?? <Skeleton size={90} />}
+        />
+      }
+      lead={
+        <Tile>
+          <IconUsers size={16} />
+        </Tile>
+      }
+      title={
+        group ? (
+          <>
+            {group.name}
+            {notes.badge?.(group.id)}
+          </>
+        ) : (
+          <Skeleton size={150} />
+        )
+      }
+      tabs={tabs}
+      notice={group && !body ? notes.notice?.(group.id) : undefined}
+      sub={
+        group ? (
+          `Created ${formatDay(group.createdAt, "long")}`
+        ) : (
+          <Skeleton size={130} />
+        )
+      }
+      actions={
+        group && editable ? (
+          <>
+            <Btn onClick={() => setDialog("rename")}>
+              <IconPencil size={14} />
+              Rename
             </Btn>
-          }
-        >
-          Try another group name.
-        </Nothing>
+            <ActionMenu
+              label={`More for ${group.name}`}
+              options={[
+                {
+                  key: "delete",
+                  name: "Delete group",
+                  detail: "The people in it stay in the org",
+                  icon: <IconTrash size={15} />,
+                  bad: true,
+                  choose: () => setDialog("delete"),
+                },
+              ]}
+            />
+          </>
+        ) : undefined
+      }
+    >
+      {body ? null : (
+        <Toolbar>
+          <SearchBar label="Find a member" value={query} onChange={setQuery} />
+          <span className="grow" />
+          {group && fills ? addPeople : null}
+        </Toolbar>
+      )}
+      <Problem>{problem}</Problem>
+      {body ? (
+        body
+      ) : !group || !shown ? (
+        <SkeletonTable
+          label="Members"
+          cols={people(Boolean(source))}
+          rows={5}
+          lead="circle"
+          cells={[
+            { shape: "pill", size: 62 },
+            ...(source ? [{ size: 90 }] : []),
+            { size: 62 },
+            null,
+          ]}
+        />
       ) : (
-        <div className={phoneList ? "m-gr list" : "m-gr"}>
-          <nav aria-label="Groups">
-            {filteredTeams.map((group) => {
-              const groupMembers = members.filter((member) =>
-                group.members.includes(member.id),
-              );
-              return (
-                <button
-                  type="button"
-                  key={group.id}
-                  aria-current={
-                    !phone && selected?.id === group.id ? "true" : undefined
-                  }
-                  onClick={() => {
-                    setSelectedId(group.id);
-                    setPhoneList(false);
-                    setInlineProblem(undefined);
-                  }}
-                >
-                  <b>{group.name}</b>
-                  <span className="stack" aria-hidden="true">
-                    {groupMembers.slice(0, 4).map((member) => (
-                      <MemberAvatar key={member.id} member={member} size={22} />
-                    ))}
-                  </span>
-                  <em>{groupMembers.length}</em>
-                </button>
-              );
-            })}
-          </nav>
-
-          {selected ? (
-            <div className="m-gb">
-              <div className="m-gh">
-                {phone ? (
-                  <Txt onClick={() => setPhoneList(true)}>
-                    <IconArrowLeft size={14} />
-                    Groups
-                  </Txt>
-                ) : null}
-                <h2>{selected.name}</h2>
-                <span>{people(inside.length)}</span>
-                <i className="gap" />
-                {editable ? (
-                  <>
-                    <Btn small quiet onClick={() => setDialog("people")}>
-                      <IconPlus size={14} />
-                      {phone ? "Add" : "Add people"}
+        <DataTable
+          label={`Members of ${group.name}`}
+          cols={people(Boolean(source))}
+        >
+          {shown.map((member) => {
+            const to = orgPath(org.id, "people", "m", member.id);
+            const came = source?.(group.id, member.id);
+            return (
+              <Tr key={member.id}>
+                <Td>
+                  <Who
+                    lead={<MemberAvatar member={member} size={28} />}
+                    name={
+                      <>
+                        <a className="go" href={to} onClick={follow(to)}>
+                          {nameOf(member)}
+                        </a>
+                        {member.you ? <Badge>You</Badge> : null}
+                      </>
+                    }
+                  />
+                </Td>
+                <Td from="mid">
+                  <Badge>{ROLE_WORDS[member.role]}</Badge>
+                </Td>
+                {came ? <Td from="mid">{came}</Td> : null}
+                <Td from="wide">{formatDay(member.joinedAt, "short")}</Td>
+                <Td end>
+                  {locked ? (
+                    <Held why={locked} />
+                  ) : editable ? (
+                    <Btn
+                      quiet
+                      small
+                      aria-label={`Remove ${nameOf(member)} from ${group.name}`}
+                      busy={removing === member.id}
+                      onClick={() => void remove(group, member)}
+                    >
+                      Remove
                     </Btn>
-                    <Popover
-                      look="icon"
-                      label={`More for ${selected.name}`}
-                      trigger={<IconMore size={16} />}
-                      options={[
-                        {
-                          key: "rename",
-                          name: "Rename",
-                          choose: () => setDialog("rename"),
-                        },
-                        {
-                          key: "delete",
-                          name: "Delete group",
-                          detail: "Its members stay in the org",
-                          bad: true,
-                          choose: () => setDialog("delete"),
-                        },
-                      ]}
-                    />
-                  </>
-                ) : null}
-              </div>
-
-              {inlineProblem ? <Problem>{inlineProblem}</Problem> : null}
-
-              {inside.length > 0 ? (
-                <div className="m-pp">
-                  {inside.map((member) => {
-                    const name = nameOf(member);
-                    return (
-                      <div key={member.id}>
-                        <MemberAvatar member={member} size={32} />
-                        <span>
-                          <b>{name}</b>
-                          <small>{ROLE_WORDS[member.role]}</small>
-                        </span>
-                        {editable ? (
-                          <button
-                            type="button"
-                            className="ico"
-                            aria-label={`Take ${name} out`}
-                            disabled={removingId === member.id}
-                            onClick={() => void removeMember(selected, member)}
-                          >
-                            <IconClose size={14} />
-                          </button>
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <p className="m-say">Nobody is in {selected.name} yet.</p>
-              )}
-            </div>
-          ) : null}
-        </div>
+                  ) : null}
+                </Td>
+              </Tr>
+            );
+          })}
+          {shown.length ? null : wanted ? (
+            <EmptyState title="Nobody matches" />
+          ) : (
+            <EmptyState
+              title="Nobody here yet"
+              actions={fills ? addPeople : undefined}
+            >
+              {locked ?? `Add people from ${org.name}.`}
+            </EmptyState>
+          )}
+        </DataTable>
       )}
 
-      {dialog === "new" && editable ? (
-        <NewGroupDialog
-          org={org}
-          onCreated={(created) => {
-            setSelectedId(created.id);
-            setPhoneList(false);
-            changed(`Made ${created.name}`);
-            setDialog("people");
+      {!group || !editable ? null : dialog === "add" && !locked ? (
+        <Picker
+          title={`Add members to ${group.name}`}
+          find="Find a person"
+          none="Everyone is already here."
+          picks={(members ?? [])
+            .filter(({ id }) => !group.members.includes(id))
+            .map((member) => ({
+              id: member.id,
+              lead: <MemberAvatar member={member} size={28} />,
+              name: nameOf(member),
+              detail: ROLE_WORDS[member.role],
+            }))}
+          add={async (id) => {
+            const member = members?.find((each) => each.id === id);
+            if (!member) return;
+            await put(group.id, member, true);
+            onChanged(`Added ${nameOf(member)} to ${group.name}`);
           }}
-          onClose={() => setDialog(undefined)}
+          onClose={close}
         />
-      ) : null}
-
-      {dialog === "people" && selected && members && editable ? (
-        <GroupPeopleDialog
+      ) : dialog === "rename" ? (
+        <GroupName
           org={org}
-          group={selected}
-          members={members}
-          onChanged={changed}
-          onClose={() => setDialog(undefined)}
-        />
-      ) : null}
-
-      {dialog === "rename" && selected && editable ? (
-        <RenameGroupDialog
-          org={org}
-          group={selected}
-          onRenamed={(text) => {
-            setDialog(undefined);
-            changed(text);
+          group={group}
+          onSaved={(saved) => {
+            close();
+            onChanged(`${group.name} is now ${saved.name}`);
           }}
-          onClose={() => setDialog(undefined)}
+          onClose={close}
         />
-      ) : null}
-
-      {dialog === "delete" && selected && editable ? (
-        <DeleteGroupDialog
+      ) : dialog === "delete" ? (
+        <DeleteGroup
           org={org}
-          group={selected}
-          onDeleted={(text) => {
-            setDialog(undefined);
-            setSelectedId(undefined);
-            setPhoneList(true);
-            changed(text);
+          group={group}
+          also={notes.deleting?.(group.id)}
+          onDeleted={() => {
+            go(list);
+            onChanged(`Deleted ${group.name}`);
           }}
-          onClose={() => setDialog(undefined)}
+          onClose={close}
         />
       ) : null}
     </Page>
   );
 }
 
-function GroupsSkeleton() {
-  return (
-    <div className="m-sklist" aria-busy="true">
-      {Array.from({ length: 5 }, (_, at) => (
-        <div key={at}>
-          <span className="skel m-skel-av" />
-          <span>
-            <span
-              className="skel m-skel-bar"
-              style={{ width: 140 + ((at * 47) % 90) }}
-            />
-            <span
-              className="skel m-skel-bar"
-              style={{ width: 200 + ((at * 31) % 80) }}
-            />
-          </span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function NewGroupDialog({
+/** Names a new group, or renames one. */
+export function GroupName({
   org,
-  onCreated,
+  group,
+  onSaved,
   onClose,
 }: {
   org: Org;
-  onCreated: (created: OrgTeam) => void;
+  group?: OrgTeam;
+  onSaved: (saved: OrgTeam) => void;
   onClose: () => void;
 }) {
   const client = useClient();
   const action = useAction();
-  const inputId = useId();
-  const [name, setName] = useState("");
-
-  const submit = () => {
-    const wanted = name.trim();
-    if (!wanted) return;
-    void action.run(
-      async () => {
-        const created = await (
-          await client("make a group")
-        ).createOrgTeam(org.id, { name: wanted });
-        onCreated(created);
-      },
-      (error) => `${problemText(error)} No group was made.`,
-    );
-  };
-
+  const [name, setName] = useState(group?.name ?? "");
+  const wanted = name.trim();
+  const ready = wanted !== "" && wanted !== group?.name;
   return (
-    <Dialog
-      title="Make a group"
+    <Modal
+      title={group ? `Rename ${group.name}` : "New group"}
       busy={action.busy}
       onClose={onClose}
-      onSubmit={submit}
+      onSubmit={() => {
+        if (!ready) return;
+        void action.run(
+          async () => {
+            const routes = await client("save a group");
+            onSaved(
+              group
+                ? await routes.renameOrgTeam(org.id, group.id, { name: wanted })
+                : await routes.createOrgTeam(org.id, { name: wanted }),
+            );
+          },
+          (error) =>
+            `${problemText(error)} ${group ? "Its name is unchanged." : "No group was made."}`,
+        );
+      }}
       foot={
         <>
           <Btn quiet disabled={action.busy} onClick={onClose}>
             Cancel
           </Btn>
-          <Btn type="submit" busy={action.busy} disabled={!name.trim()}>
-            Make group
+          <Btn primary type="submit" busy={action.busy} disabled={!ready}>
+            {group ? "Rename" : "Create group"}
           </Btn>
         </>
       }
     >
-      <div className="m-fl">
-        <label htmlFor={inputId}>Name</label>
-        <input
-          id={inputId}
-          className="field"
+      <Labelled name="Name">
+        <Field
           placeholder="Platform"
           value={name}
           maxLength={64}
-          autoFocus
           onChange={(event) => setName(event.target.value)}
         />
-      </div>
-      <p className="m-hint">You pick its people next.</p>
+      </Labelled>
+      {group ? null : <p className="hint">You add its people next.</p>}
       <Problem>{action.problem}</Problem>
-    </Dialog>
+    </Modal>
   );
 }
 
-function GroupPeopleDialog({
+function DeleteGroup({
   org,
   group,
-  members,
-  onChanged,
-  onClose,
-}: {
-  org: Org;
-  group: OrgTeam;
-  members: OrgMember[];
-  onChanged: (text: string) => void;
-  onClose: () => void;
-}) {
-  const client = useClient();
-  const [query, setQuery] = useState("");
-  const [busyId, setBusyId] = useState<string>();
-  const [problem, setProblem] = useState<string>();
-  const trimmed = query.trim().toLowerCase();
-  const shown = trimmed
-    ? members.filter((each) => nameOf(each).toLowerCase().includes(trimmed))
-    : members;
-
-  const toggle = async (member: OrgMember, on: boolean) => {
-    const name = nameOf(member);
-    setBusyId(member.id);
-    setProblem(undefined);
-    try {
-      const routes = await client("change a group");
-      if (on) await routes.addOrgTeamMember(org.id, group.id, member.id);
-      else await routes.removeOrgTeamMember(org.id, group.id, member.id);
-      onChanged(
-        on ? `${name} is in ${group.name}` : `${name} is out of ${group.name}`,
-      );
-    } catch (error) {
-      setProblem(`${problemText(error)} The group is unchanged.`);
-    } finally {
-      setBusyId(undefined);
-    }
-  };
-
-  return (
-    <Dialog
-      title={`Add to ${group.name}`}
-      busy={busyId !== undefined}
-      onClose={onClose}
-      foot={<Btn onClick={onClose}>Done</Btn>}
-    >
-      <div className="m-dlg-search">
-        <Search label="Find a person" value={query} onChange={setQuery} />
-      </div>
-      <Problem>{problem}</Problem>
-      {shown.length === 0 ? (
-        <p className="m-hint">Nobody matches "{query}".</p>
-      ) : (
-        <div className="m-picklist">
-          {shown.map((member) => {
-            const name = nameOf(member);
-            const inside = group.members.includes(member.id);
-            return (
-              <div key={member.id} className="m-pickrow">
-                <MemberAvatar member={member} size={26} />
-                <span className="m-pickrow-who">
-                  <b>{name}</b>
-                  <small>{ROLE_WORDS[member.role]}</small>
-                </span>
-                <Switch
-                  label={`${name} in ${group.name}`}
-                  on={inside}
-                  disabled={busyId === member.id}
-                  onChange={(on) => void toggle(member, on)}
-                />
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </Dialog>
-  );
-}
-
-function RenameGroupDialog({
-  org,
-  group,
-  onRenamed,
-  onClose,
-}: {
-  org: Org;
-  group: OrgTeam;
-  onRenamed: (text: string) => void;
-  onClose: () => void;
-}) {
-  const client = useClient();
-  const action = useAction();
-  const inputId = useId();
-  const [name, setName] = useState(group.name);
-
-  return (
-    <Confirm
-      title={`Rename ${group.name}`}
-      busy={action.busy}
-      problem={action.problem}
-      label="Rename"
-      unchanged={!name.trim() || name.trim() === group.name}
-      onCancel={onClose}
-      onConfirm={() =>
-        void action.run(
-          async () => {
-            const renamed = await (
-              await client("rename a group")
-            ).renameOrgTeam(org.id, group.id, { name: name.trim() });
-            onRenamed(`${group.name} is now ${renamed.name}`);
-          },
-          (error) => `${problemText(error)} Its name is unchanged.`,
-        )
-      }
-    >
-      <div className="m-fl">
-        <label htmlFor={inputId}>Name</label>
-        <input
-          id={inputId}
-          className="field"
-          value={name}
-          maxLength={64}
-          autoFocus
-          onChange={(event) => setName(event.target.value)}
-        />
-      </div>
-    </Confirm>
-  );
-}
-
-function DeleteGroupDialog({
-  org,
-  group,
+  also,
   onDeleted,
   onClose,
 }: {
   org: Org;
   group: OrgTeam;
-  onDeleted: (text: string) => void;
+  also: ReactNode;
+  onDeleted: () => void;
   onClose: () => void;
 }) {
   const client = useClient();
@@ -650,13 +537,14 @@ function DeleteGroupDialog({
             await (
               await client("delete a group")
             ).deleteOrgTeam(org.id, group.id);
-            onDeleted(`Deleted ${group.name}`);
+            onDeleted();
           },
           (error) => `${problemText(error)} The group is still there.`,
         )
       }
     >
-      <p>Its members stay in {org.name}; only the list goes.</p>
+      {also}
+      <p>The people in it stay in {org.name}.</p>
     </Confirm>
   );
 }

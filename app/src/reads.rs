@@ -22,9 +22,11 @@ use sikemux_calls::ssh::SshHost;
 use sikemux_calls::stash::{ShownStash, ShownStashItem};
 use sikemux_view::catalog::CatalogAgent;
 use sikemux_view::changed::Topic;
+use sikemux_view::git::GitStatus;
 use sikemux_view::plugins::{Listed, TokenForm};
 use sikemux_view::prefs::Preferences;
 use sikemux_view::questions::AgentQuestion;
+use sikemux_view::tailscale::TailscaleView;
 use sikemux_view::theme::ThemeSummary;
 use sikemux_view::updates::UpdateState;
 use sikemux_view::updates::UpdateStatus;
@@ -67,8 +69,6 @@ pub enum Read {
     Tasks,
     /// The project in front's one list of tasks.
     TaskList,
-    /// Who the project in front's board is shared with.
-    Sharing,
     /// Resumable baton handoff packets for the project in front.
     Batons,
     Runs,
@@ -86,6 +86,8 @@ pub enum Read {
     FilesList,
     PickerFolders,
     SshHosts,
+    /// Tailscale on this host, and the machines on its tailnet.
+    Tailscale,
     /// How busy a host is, for the Hosts page while it is in front.
     HostStats,
     /// The programs outside Sikemux this host lets in, and those waiting to be.
@@ -107,11 +109,12 @@ pub enum Read {
 
 impl Read {
     /// What the window watches from the moment it opens.
-    pub const FROM_THE_START: [Read; 20] = [
+    pub const FROM_THE_START: [Read; 21] = [
         Read::Theme,
         Read::Servers,
         Read::Plugins,
         Read::Hosts,
+        Read::Tailscale,
         Read::Update,
         Read::Trust,
         Read::Questions,
@@ -132,15 +135,13 @@ impl Read {
 
     /// What the core in front is watched for while its project is in front. A feed's `leave`
     /// lets go of what they answered.
-    pub const OF_THE_PROJECT_IN_FRONT: [Read; 12] = [
+    pub const OF_THE_PROJECT_IN_FRONT: [Read; 10] = [
         Read::Activity,
         Read::Mods,
         Read::Tasks,
         Read::TaskList,
-        Read::Sharing,
         Read::Batons,
         Read::Runs,
-        Read::Ports,
         Read::ProjectConfig,
         Read::GitProjectRepo,
         Read::GitStatus,
@@ -186,12 +187,8 @@ impl Read {
             Read::Mods => (call::Mods::METHOD, &[Topic::Mods]),
             Read::Tasks => (call::Tasks::METHOD, &[Topic::Tasks, Topic::Runs]),
             Read::TaskList => (call::ProjectTasks::METHOD, &[Topic::Boards, Topic::Account]),
-            Read::Sharing => (
-                call::ProjectSharing::METHOD,
-                &[Topic::Boards, Topic::Account],
-            ),
             Read::Batons => (call::ListBatons::METHOD, &[Topic::Batons, Topic::Boards]),
-            Read::Runs => (call::TaskRuns::METHOD, &[Topic::Runs]),
+            Read::Runs => (call::TaskRuns::METHOD, &[Topic::Runs, Topic::Tailscale]),
             Read::ProjectConfig => (call::ProjectConfig::METHOD, &[Topic::Tasks]),
             Read::Ports => (call::Ports::METHOD, &[Topic::Ports]),
             Read::GitProjectRepo => (
@@ -206,6 +203,7 @@ impl Read {
             Read::FilesList => (call::FilesList::METHOD, &[]),
             Read::PickerFolders => (call::ProjectRoots::METHOD, &[]),
             Read::SshHosts => (call::SshHosts::METHOD, &[]),
+            Read::Tailscale => (call::Tailscale::METHOD, &[Topic::Tailscale]),
             Read::HostStats => (call::HostStats::METHOD, &[Topic::HostStats]),
             Read::Outside => (call::OutsideAccess::METHOD, &[Topic::Outside]),
             Read::VaultRequests => (call::VaultRequests::METHOD, &[Topic::Vault]),
@@ -338,6 +336,7 @@ pub struct Reads {
     /// What the project and host pickers offer: folders under the project roots, and SSH hosts.
     pub picker_folders: Vec<RootEntry>,
     pub ssh_hosts: Vec<SshHost>,
+    pub tailscale: TailscaleView,
     /// The programs outside Sikemux this host lets in, and those waiting to be.
     pub outside: Option<OutsideView>,
     /// Everyone this host and its linked hosts let in, newest first.
@@ -670,30 +669,20 @@ impl Workbench {
             Read::FilesList => {
                 self.files_retry.answered();
                 let listed = decoded(value, "file list").unwrap_or_default();
-                self.files.listed(listed, &self.target());
-                self.parts.redraw(&self.parts.agents, cx);
+                if self.files.listed(listed, &self.target()) {
+                    self.parts.redraw(&self.parts.agents, cx);
+                }
             }
             Read::GitProjectRepo => {
                 let was = self.git_repo();
-                if let Some(found) = decoded(value, "project repository") {
-                    self.feeds.at_mut(&place).git_project_repo = Some(found);
-                }
-                self.follow_git_repo(was, cx);
+                let changed = decoded(value, "project repository").is_some_and(|found| {
+                    keep(&mut self.feeds.at_mut(&place).git_project_repo, Some(found))
+                });
+                self.follow_git_repo(was, changed, cx);
             }
             Read::GitStatus => {
-                let in_front = self.git_in_front();
-                let feed = self.feeds.at_mut(&place);
-                feed.git_status =
-                    Some(serde_json::from_value(value).map_err(|error| error.to_string()));
-                let status = feed.git_status.as_ref();
-                if let Some(Ok(status)) = status {
-                    self.files.mark(status);
-                }
-                if let Some(status) = status {
-                    self.git.status(status, in_front, cx);
-                }
-                self.parts
-                    .redraw_set(PartSet::SIDE | PartSet::BAR | PartSet::AGENTS, cx);
+                let status = serde_json::from_value(value).map_err(|error| error.to_string());
+                self.take_git_status(&place, status, cx);
             }
             Read::ProjectFiles => {
                 let answered = decoded(value, "project files")
@@ -736,13 +725,18 @@ impl Workbench {
                     crate::theme::set_scrollbars(preferences.scrollbars, cx);
                     crate::motion::set_motion(preferences.motion, cx);
                     if crate::i18n::speak(preferences.language.as_deref()) {
+                        crate::keymap::show_menus(cx);
                         cx.refresh_windows();
                     }
                     crate::see_through::set(&preferences, cx);
+                    self.preferences = Some(preferences.clone());
                     crate::screens::experience::preferences_read(self, &preferences, cx);
-                    self.preferences = Some(preferences);
+                    let store = self.store.clone();
+                    store.update(cx, |store, _| {
+                        store.preferences = Some(preferences);
+                    });
                     self.sync_chat_views(cx);
-                    self.read_usage_at_start();
+                    self.read_usage_at_start(cx);
                     self.redraw_composers(cx);
                 }
                 self.terminals.redraw_all(cx);
@@ -843,16 +837,6 @@ impl Workbench {
                     .update(cx, |desks, cx| desks.redraw_call_pages(cx));
                 self.parts.redraw_stage(cx);
             }
-            Read::Sharing => {
-                if !keep_decoded(
-                    &mut self.feeds.at_mut(&place).sharing,
-                    value,
-                    "board sharing",
-                ) {
-                    return;
-                }
-                self.parts.redraw_stage(cx);
-            }
             Read::Batons => {
                 if !keep_decoded(&mut self.feeds.at_mut(&place).batons, value, "batons") {
                     return;
@@ -861,7 +845,11 @@ impl Workbench {
             }
             Read::ProjectConfig => {
                 if let Some(config) = decoded(value, "project config") {
-                    crate::keymap::bind_project_actions(&crate::commands::action_keys(&config), cx);
+                    let actions = crate::commands::action_keys(&config);
+                    self.project_actions = actions;
+                    if self.store.read(cx).is_focused_or_primary(self.window_id) {
+                        crate::keymap::bind_project_actions(&self.project_actions, cx);
+                    }
                     let mut dirty = PartSet::STAGE;
                     if self.overlays.in_layer(crate::overlays::Layer::Finder) {
                         dirty |= PartSet::FINDER;
@@ -874,12 +862,13 @@ impl Workbench {
                     return;
                 };
                 let changed = keep(&mut self.feeds.at_mut(&place).runs, runs);
-                let first = place == self.place() && !self.desks.read(cx).runs_read;
+                let first = !self.desks.read(cx).runs_read_at.contains(&place);
                 if !changed && !first {
                     return;
                 }
-                self.place_agent_runs(cx);
+                self.place_agent_runs(&place, cx);
                 if changed {
+                    self.shares_follow_runs(&place);
                     self.show_started_runs();
                 }
                 self.parts
@@ -909,7 +898,7 @@ impl Workbench {
             }
             Read::Ports => {
                 if keep_decoded(&mut self.feeds.at_mut(&place).ports, value, "ports") {
-                    self.parts.redraw(&self.parts.agents, cx);
+                    self.parts.redraw_set(PartSet::AGENTS | PartSet::STAGE, cx);
                 }
             }
             Read::WhatsNew => {
@@ -933,17 +922,28 @@ impl Workbench {
                     self.parts.redraw(&self.parts.agents, cx);
                 }
             }
+            Read::Tailscale => {
+                let changed = keep_decoded(&mut self.reads.tailscale, value, "Tailscale");
+                self.tell_of_closed_links(cx);
+                if changed {
+                    self.picker_answered(cx);
+                    self.parts.redraw_set(PartSet::BAR | PartSet::AGENTS, cx);
+                    self.parts.redraw_stage(cx);
+                }
+            }
             Read::WorktreePulls => {
-                self.feeds.at_mut(&place).worktree_pulls =
-                    decoded::<PluginOutcome>(value, "worktree's pulls").and_then(|told| {
-                        told.read()
-                            .inspect_err(|error| {
-                                eprintln!("sikemux: the worktree's pulls: {error}")
-                            })
-                            .ok()
-                    });
-                self.redraw_composers(cx);
-                self.parts.redraw(&self.parts.stage, cx);
+                let pulls = decoded::<PluginOutcome>(value, "worktree's pulls").and_then(|told| {
+                    told.read()
+                        .inspect_err(|error| eprintln!("sikemux: the worktree's pulls: {error}"))
+                        .ok()
+                });
+                let slot = &mut self.feeds.at_mut(&place).worktree_pulls;
+                let changed = serde_json::to_vec(slot).ok() != serde_json::to_vec(&pulls).ok();
+                *slot = pulls;
+                if changed {
+                    self.redraw_composers(cx);
+                    self.parts.redraw(&self.parts.stage, cx);
+                }
             }
             Read::Outside => {
                 if !keep_decoded(&mut self.reads.outside, value, "outside access") {
@@ -1034,7 +1034,36 @@ impl Workbench {
                 self.parts.redraw_stage(cx);
             }
             Read::ActivityWeek => crate::settings::week_read(self, None, cx),
+            // A host out of reach keeps showing what it last said.
+            Read::GitStatus if self.feeds.reaches(&place) => {
+                self.take_git_status(&place, Err(error), cx);
+            }
             _ => {}
+        }
+    }
+
+    fn take_git_status(
+        &mut self,
+        place: &Place,
+        status: Result<GitStatus, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let marks_changed = match (&status, self.git_repo()) {
+            (Ok(status), Some(repo)) => self.files.mark(std::path::Path::new(&repo), status),
+            _ => false,
+        };
+        let status_changed = keep(&mut self.feeds.at_mut(place).git_status, Some(status));
+        if status_changed || marks_changed {
+            let in_front = self.git_in_front();
+            if let Some(status) = self
+                .feeds
+                .at(place)
+                .and_then(|feed| feed.git_status.as_ref())
+            {
+                self.git.status(status, in_front, cx);
+            }
+            self.parts
+                .redraw_set(PartSet::SIDE | PartSet::BAR | PartSet::AGENTS, cx);
         }
     }
 }

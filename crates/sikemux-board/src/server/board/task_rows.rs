@@ -12,6 +12,10 @@ pub fn task_rows(core: &Core, folder: &str) -> Vec<TaskRow> {
     let Some(board) = state.of(folder) else {
         return Vec::new();
     };
+    rows_of_board(core, board)
+}
+
+pub(super) fn rows_of_board(core: &Core, board: &Board) -> Vec<TaskRow> {
     (board.cards.iter())
         .filter(|card| card.listed() && !card.is_quiet_noop())
         .map(|card| row(core, board, card))
@@ -22,8 +26,8 @@ fn row(core: &Core, board: &Board, card: &Card) -> TaskRow {
     let proof = verifier::badge_for_card(board, card);
     let section = section(core, card, proof.as_ref());
     let asked = card.asked.as_ref();
-    let ask_ids = waiting_asks(core, card);
-    let needs_you = waits_on_person(core, card);
+    let ask_ids = waiting_asks(core, board, card);
+    let needs_you = waits_on_person(core, board, card);
     let (standing, trigger_count, rule_count, suggested_rule_count) =
         standing_view(core, board, card);
     let title = (asked.and_then(|asked| asked.name.clone()))

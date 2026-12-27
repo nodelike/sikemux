@@ -158,6 +158,11 @@ fn wear_fonts(ui: &str, mono: &str, cx: &App) {
     FONTS.with_borrow_mut(|fonts| *fonts = worn);
 }
 
+/// The ground a near-white logo stands on while the theme is light.
+pub fn pale_logo_tile() -> Hsla {
+    hex(PALE_LOGO_TILE).into()
+}
+
 /// The spacing scale, as DESIGN.md names it; an `H` step is the half-way size between two.
 pub const SPACE_0: Pixels = px(2.);
 pub const SPACE_1: Pixels = px(4.);
@@ -214,6 +219,11 @@ pub fn inset() -> f32 {
 /// A row `points` tall at the default density, as tall as the worn theme's density makes it.
 pub fn dense(points: f32) -> f32 {
     (points * DENSITY.with(Cell::get)).round()
+}
+
+/// What dims the window under a dialog, a picker or anything else that stands over it.
+pub fn scrim() -> Hsla {
+    gpui_kit::black().opacity(0.55)
 }
 
 /// How wide a border is in the worn theme.
@@ -303,6 +313,7 @@ pub(crate) fn wear_spacing(density: f32, gap: f32) {
 /// What a find in a terminal tints its matches with, the current one brighter, in every theme.
 const FIND_MATCH: u32 = 0x433866;
 const FIND_CURRENT: u32 = 0xa277ff;
+const PALE_LOGO_TILE: u32 = 0x17171c;
 
 #[derive(Clone)]
 pub struct Tokens {
@@ -499,7 +510,7 @@ pub fn install(cx: &mut App) {
     apply(&sikemux_corekit::themes::default_palette(), cx);
     let toasts = &mut KitTheme::global_mut(cx).notification;
     toasts.placement = Anchor::BottomCenter;
-    toasts.width = px(520.);
+    toasts.width = px(540.);
     toasts.margins.bottom = px(16.);
 }
 
@@ -551,7 +562,7 @@ fn install_tokens(palette: &Palette, cx: &mut App) {
     kit.foreground = tokens.text_primary;
     kit.muted_foreground = tokens.text_disabled;
     kit.popover = tokens.surface_overlay;
-    kit.overlay = gpui_kit::black().opacity(0.55);
+    kit.overlay = scrim();
     kit.popover_foreground = tokens.text_primary;
     kit.border = tokens.border;
     kit.input = tokens.border;

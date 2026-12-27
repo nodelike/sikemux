@@ -24,7 +24,6 @@ import {
   rootSvg,
   scaledPath,
   SERVICE_ICON_FILES,
-  solidElement,
   stripSvgDefsAndMasks,
 } from "./lib/icon-ir.mjs";
 import { maskedBlurLayers } from "./lib/svg-mask-blur.mjs";
@@ -64,12 +63,10 @@ const LINE_ICONS = {
   pencil: "IconPencil",
   clock: "IconClock",
   message: "IconMessage",
+  bell: "IconBell",
   window: "IconWindow",
   laptop: "IconLaptop",
 };
-
-// Line icons the app fills from its stylesheet rather than from the icon itself.
-const FILLED_ICONS = new Set(["agent"]);
 
 const MARK_FUNCTIONS = {
   claude: "IconClaude",
@@ -133,11 +130,9 @@ for (const [key, name] of Object.entries(LINE_ICONS)) {
   );
   if (!match) throw new Error(`shared/ui/Icons.tsx has no ${name}`);
   const options = match[2] ?? "";
-  const styles = FILLED_ICONS.has(key)
-    ? ["fill"]
-    : options.includes('fill: "currentColor"')
-      ? ["fill", "stroke"]
-      : ["stroke"];
+  const styles = options.includes('fill: "currentColor"')
+    ? ["fill", "stroke"]
+    : ["stroke"];
   const body = parseSvgShapes(match[1]).flatMap((shape) =>
     styles.map((style) => {
       const literal = shapeLiteral(shape, style, null, {});
@@ -239,6 +234,7 @@ const PHONE_ICONS = [
   "IconBoard",
   "IconBook",
   "IconBriefcase",
+  "IconBuilding",
   "IconBolt",
   "IconCamera",
   "IconCaptions",
@@ -269,6 +265,7 @@ const PHONE_ICONS = [
   "IconGit",
   "IconGlobe",
   "IconGrok",
+  "IconHeart",
   "IconHermes",
   "IconHighlighter",
   "IconHistory",
@@ -281,6 +278,7 @@ const PHONE_ICONS = [
   "IconKey",
   "IconIssue",
   "IconKeyboard",
+  "IconLeaf",
   "IconLink",
   "IconLock",
   "IconLogLines",
@@ -297,6 +295,7 @@ const PHONE_ICONS = [
   "IconMouse",
   "IconMove",
   "IconMuse",
+  "IconMusic",
   "IconNetwork",
   "IconOmp",
   "IconOpenCode",
@@ -333,6 +332,7 @@ const PHONE_ICONS = [
   "IconSparkle",
   "IconSquarePlus",
   "IconStack",
+  "IconStar",
   "IconStatus",
   "IconSteps",
   "IconStop",
@@ -356,8 +356,8 @@ const PHONE_ICONS = [
   "IconWrench",
 ];
 
-/** Line icons the phone also paints solid, as the `filled` of its RN `Icon` did. */
-const PHONE_FILLED = new Set(["IconAgent"]);
+/** Second names the phone's screens call an icon by. */
+const PHONE_ALIASES = { agentLine: "agent" };
 
 const MARK_NAMES = {
   ...Object.fromEntries(
@@ -441,7 +441,6 @@ const notchNames = Object.fromEntries(
 );
 const phoneLines = [];
 const named = [];
-const namedFilled = [];
 
 for (const name of PHONE_ICONS) {
   if (MARK_NAMES[name]) {
@@ -455,22 +454,12 @@ for (const name of PHONE_ICONS) {
     throw new Error(`shared/ui/Icons.tsx has no ${name}`);
   const element = { type: component, props: { size: 16 } };
   const notchKey = notchNames[name];
-  const filledByNotch = notchKey && FILLED_ICONS.has(notchKey);
-  let key = notchKey;
-  if (!notchKey || filledByNotch) {
-    key = filledByNotch ? `${notchKey}Line` : swiftName(name);
-    phoneLines.push(phoneDef(key, element, name));
-  }
+  const key = notchKey ?? swiftName(name);
+  if (!notchKey) phoneLines.push(phoneDef(key, element, name));
   named.push(`        case ${swiftString(name)}: return ${key}`);
-  if (PHONE_FILLED.has(name)) {
-    const filledKey = filledByNotch ? notchKey : `${key}Filled`;
-    if (!filledByNotch)
-      phoneLines.push(
-        phoneDef(filledKey, solidElement(element, { requireSvg: true }), name),
-      );
-    namedFilled.push(`        case ${swiftString(name)}: return ${filledKey}`);
-  }
 }
+for (const [alias, key] of Object.entries(PHONE_ALIASES))
+  phoneLines.push(`    static let ${alias} = ${key}`);
 
 for (const [name, markup] of Object.entries(DRAWN_ICONS)) {
   if (LINE_ICONS[name]) {
@@ -543,14 +532,8 @@ extension Icons {
 ${phoneLines.join("\n")}
 
     /// The icon shared/ui/Icons.tsx exports as \`name\`, or one of the phone's own
-    /// drawn icons by its key; \`filled\` asks for the solid version of a line icon.
-    static func named(_ name: String, filled: Bool = false) -> IconDef? {
-        if filled {
-            switch name {
-${namedFilled.map((line) => `    ${line}`).join("\n")}
-            default: return nil
-            }
-        }
+    /// drawn icons by its key.
+    static func named(_ name: String) -> IconDef? {
         switch name {
 ${named.join("\n")}
         default: return nil

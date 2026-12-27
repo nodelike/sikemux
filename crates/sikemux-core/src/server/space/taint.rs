@@ -12,11 +12,31 @@ use sikemux_process::sync::Locked;
 
 const MAX_SOURCES: usize = 16;
 
-fn canonical_org_key(raw: &str) -> String {
+pub(crate) fn canonical_org_key(raw: &str) -> String {
     let trimmed = raw.trim();
     sikemux_accounts::OrgRef::parse(trimmed)
         .map(|parsed| parsed.to_canonical())
         .unwrap_or_else(|| trimmed.to_owned())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ExternalTaintScope {
+    SameOrg,
+}
+
+/// Mechanical Internal-only sandbox state attached to any agent receiving an external same-org
+/// peer agent-to-agent message. Cleared only on explicit local human input or answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExternalChatTaint {
+    pub(crate) scope: ExternalTaintScope,
+    pub(crate) org_id: String,
+    pub(crate) project_scope: String,
+    pub(crate) bound_folder: String,
+    pub(crate) thread_id: String,
+    pub(crate) peer_member: String,
+    pub(crate) marked_at: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +56,8 @@ pub(crate) struct TaintState {
     pub(crate) read_orgs: Vec<String>,
     #[serde(default)]
     pub(crate) read_personal_vault: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) external_chat: Option<ExternalChatTaint>,
     #[serde(default)]
     pub(crate) updated_at: u64,
 }
@@ -292,9 +314,267 @@ impl TaintRegistry {
             entry.read_private = false;
             entry.private_sources.clear();
             entry.read_personal_vault = false;
+            entry.external_chat = None;
             entry.updated_at = epoch_ms();
             self.bump_epoch();
         }
+    }
+
+    pub(crate) fn mark_external_chat(&self, agent_id: &str, taint: ExternalChatTaint) {
+        if agent_id.is_empty() {
+            return;
+        }
+        let source = format!("external-agent-message:{}", taint.thread_id);
+        let mut sessions = self.sessions.locked();
+        let entry = sessions.entry(agent_id.to_owned()).or_default();
+        entry.read_untrusted = true;
+        push_unique(&mut entry.untrusted_sources, &source);
+        entry.external_chat = Some(taint);
+        entry.updated_at = epoch_ms();
+        self.bump_epoch();
+    }
+
+    pub(crate) fn inherit_untrusted(&self, from_agent: &str, to_agent: &str) {
+        if from_agent.is_empty() || to_agent.is_empty() || from_agent == to_agent {
+            return;
+        }
+        let sources = {
+            let sessions = self.sessions.locked();
+            match sessions.get(from_agent) {
+                Some(state) if state.read_untrusted => state.untrusted_sources.clone(),
+                _ => return,
+            }
+        };
+        let mut sessions = self.sessions.locked();
+        let entry = sessions.entry(to_agent.to_owned()).or_default();
+        entry.read_untrusted = true;
+        if sources.is_empty() {
+            push_unique(
+                &mut entry.untrusted_sources,
+                &format!("inherited:{from_agent}"),
+            );
+        } else {
+            for source in &sources {
+                push_unique(&mut entry.untrusted_sources, source);
+            }
+        }
+        entry.updated_at = epoch_ms();
+        self.bump_epoch();
+    }
+
+    pub(crate) fn inherit_external_chat(&self, from_agent: &str, to_agent: &str) {
+        if from_agent.is_empty() || to_agent.is_empty() || from_agent == to_agent {
+            return;
+        }
+        let taint = {
+            let sessions = self.sessions.locked();
+            sessions
+                .get(from_agent)
+                .and_then(|state| state.external_chat.clone())
+        };
+        if let Some(taint) = taint {
+            self.mark_external_chat(to_agent, taint);
+        }
+    }
+
+    pub(crate) fn clear_external_chat(&self, agent_id: &str) {
+        if agent_id.is_empty() {
+            return;
+        }
+        let mut sessions = self.sessions.locked();
+        if let Some(entry) = sessions.get_mut(agent_id) {
+            if entry.external_chat.take().is_some() {
+                entry.updated_at = epoch_ms();
+                self.bump_epoch();
+            }
+        }
+    }
+
+    pub(crate) fn external_chat(&self, agent_id: &str) -> Option<ExternalChatTaint> {
+        if agent_id.is_empty() {
+            return None;
+        }
+        self.sessions
+            .locked()
+            .get(agent_id)
+            .and_then(|state| state.external_chat.clone())
+    }
+
+    /// Mechanical Internal-only ceiling enforced on every MCP tool dispatch while `agent_id`
+    /// carries an active `ExternalChatTaint`.
+    pub(crate) fn check_external_chat_tool(
+        &self,
+        agent_id: &str,
+        request_project: &str,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<(), String> {
+        let Some(taint) = self.external_chat(agent_id) else {
+            return Ok(());
+        };
+        let bound = normalize_folder(&taint.bound_folder);
+        let req_folder = normalize_folder(request_project);
+        if !req_folder.is_empty() && !folder_within(req_folder, bound) {
+            return Err(format!(
+                "Blocked by external A2A ChatTaint sandbox: tool `{method}` targets project outside bound project."
+            ));
+        }
+
+        if method.starts_with("vault.") {
+            return Err(
+                "Blocked by external A2A ChatTaint sandbox: Vault access is hard-blocked during external peer turns."
+                    .into(),
+            );
+        }
+        if method.starts_with("mail.") {
+            return Err(
+                "Blocked by external A2A ChatTaint sandbox: Mail access is hard-blocked during external peer turns."
+                    .into(),
+            );
+        }
+        if matches!(
+            method,
+            "memory.list" | "memory.add" | "memory.update" | "decision.keep"
+        ) {
+            return Err(format!(
+                "Blocked by external A2A ChatTaint sandbox: `{method}` (personal memory / org rules) is hard-blocked during external peer turns."
+            ));
+        }
+        if method.starts_with("browser.")
+            || method.starts_with("outside.")
+            || method.starts_with("desktop.")
+            || method.starts_with("sim.")
+            || method.starts_with("space.")
+            || method.starts_with("mod.")
+            || method.starts_with("project.")
+            || method.starts_with("org.")
+            || method.starts_with("research.")
+            || matches!(
+                method,
+                "plugins.call"
+                    | "plugins.signin"
+                    | "skills.manage"
+                    | "page.share"
+                    | "bug.report"
+                    | "agent.account"
+                    | "agent.hire"
+                    | "agent.close"
+                    | "agent.stop"
+                    | "trigger.add"
+                    | "trigger.remove"
+                    | "process.stop"
+                    | "theme.set"
+                    | "line.hold"
+            )
+        {
+            return Err(format!(
+                "Blocked by external A2A ChatTaint sandbox: `{method}` is hard-blocked (Internal-only ceiling)."
+            ));
+        }
+
+        if matches!(method, "process.start" | "process.restart")
+            || method.starts_with("shell.")
+            || method.starts_with("terminal.")
+        {
+            let cmd = params
+                .get("command")
+                .or_else(|| params.get("cmd"))
+                .or_else(|| params.get("commandLine"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if cmd.is_empty() {
+                return Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: `{method}` requires an explicit read-only command."
+                ));
+            }
+            if is_shell_network_egress(cmd) {
+                return Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: `{method}` outbound network egress is hard-blocked during external peer turns."
+                ));
+            }
+            let risk = sikemux_drivers::policy::classify_shell_command_risk(cmd);
+            if risk > sikemux_drivers::policy::ShellRiskCap::ReadOnly {
+                return Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: `{method}` shell risk is clamped to read_only (command requires {}).",
+                    risk.as_str()
+                ));
+            }
+        }
+
+        if method == "git.commit" {
+            return Err(
+                "Blocked by external A2A ChatTaint sandbox: `git.commit` is hard-blocked during external peer turns."
+                    .into(),
+            );
+        }
+
+        if matches!(method, "task.add" | "task.claim" | "task.update") {
+            return Err(format!(
+                "Blocked by external A2A ChatTaint sandbox: `{method}` board writes are hard-blocked during external peer turns."
+            ));
+        }
+
+        if method == "agent.list"
+            && params
+                .get("allProjects")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        {
+            return Err(
+                "Blocked by external A2A ChatTaint sandbox: cross-project agent.list (`allProjects: true`) is hard-blocked."
+                    .into(),
+            );
+        }
+
+        if matches!(method, "agent.spawn" | "agent.read" | "agent.send") {
+            if let Some(target_project) = params
+                .get("project")
+                .and_then(serde_json::Value::as_str)
+                .map(normalize_folder)
+                .filter(|p| !p.is_empty())
+            {
+                if !folder_within(target_project, bound) {
+                    return Err(format!(
+                        "Blocked by external A2A ChatTaint sandbox: `{method}` cannot target another project outside the bound project."
+                    ));
+                }
+            }
+            if params
+                .get("host")
+                .or_else(|| params.get("runOn"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|h| !h.trim().is_empty())
+            {
+                return Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: `{method}` cannot target remote hosts."
+                ));
+            }
+            if method == "agent.spawn" {
+                if params
+                    .get("mode")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|m| m.eq_ignore_ascii_case("terminal"))
+                {
+                    return Err(
+                        "Blocked by external A2A ChatTaint sandbox: spawning unconstrained terminal agents is hard-blocked."
+                            .into(),
+                    );
+                }
+                if params
+                    .get("permissionMode")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|m| m.eq_ignore_ascii_case("bypass"))
+                {
+                    return Err(
+                        "Blocked by external A2A ChatTaint sandbox: bypass permission mode is hard-blocked."
+                            .into(),
+                    );
+                }
+            }
+        }
+
+        Ok(())
     }
 
     pub(crate) fn record_clean_origin(&self, agent_id: &str, url: &str) {
@@ -379,10 +659,15 @@ impl TaintRegistry {
     }
 
     pub(crate) fn check_navigate(&self, agent_id: &str, url: &str) -> Result<(), String> {
+        let state = self.state(agent_id);
+        if state.external_chat.is_some() {
+            return Err(format!(
+                "Blocked by external A2A ChatTaint sandbox: outbound navigation to `{url}` is hard-blocked during external peer turns."
+            ));
+        }
         let Some(origin) = external_origin(url) else {
             return Ok(());
         };
-        let state = self.state(agent_id);
         if !state.is_lethal_trifecta() {
             return Ok(());
         }
@@ -398,6 +683,11 @@ impl TaintRegistry {
 
     pub(crate) fn check_egress(&self, agent_id: &str, target: &str) -> Result<(), String> {
         let state = self.state(agent_id);
+        if state.external_chat.is_some() {
+            return Err(format!(
+                "Blocked by external A2A ChatTaint sandbox: outbound network egress to {target} is hard-blocked during external peer turns."
+            ));
+        }
         if state.is_lethal_trifecta() {
             return Err(format!(
                 "Blocked by Lethal-Trifecta egress taint: session read private data ({}) and untrusted input ({}). Unapproved egress to {target} requires explicit LocalPerson approval via ask.",
@@ -442,6 +732,120 @@ impl TaintRegistry {
 // Pure lowercase letters (no digits, uppercase, or `_`) so it never trips `may_hold_secret`
 // even when substituted next to a secret-named key.
 const SAFE_TOKEN_PLACEHOLDER: &str = "sikemuxpage";
+
+/// Detects shell commands that attempt outbound network egress (HTTP clients, sockets,
+/// remote git/SSH/cloud CLIs, or URL literals) so `ExternalChatTaint` can hard-block them
+/// before execution.
+pub(crate) fn is_shell_network_egress(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    for needle in [
+        "http://",
+        "https://",
+        "ws://",
+        "wss://",
+        "ftp://",
+        "ssh://",
+        "sftp://",
+        "urllib",
+        "requests.",
+        "fetch(",
+        "http.get",
+        "socket.",
+        "/dev/tcp/",
+        "/dev/udp/",
+    ] {
+        if lower.contains(needle) {
+            return true;
+        }
+    }
+
+    let segments = lower.split(['|', ';', '&', '\n', '(', ')', '`']);
+    for segment in segments {
+        let tokens: Vec<&str> = segment
+            .split_whitespace()
+            .filter(|tok| !tok.contains('=') || tok.starts_with('-'))
+            .collect();
+        let Some(&raw_bin) = tokens.first() else {
+            continue;
+        };
+        let bin = raw_bin.rsplit('/').next().unwrap_or(raw_bin);
+        if matches!(
+            bin,
+            "curl"
+                | "wget"
+                | "nc"
+                | "netcat"
+                | "ncat"
+                | "socat"
+                | "ssh"
+                | "scp"
+                | "sftp"
+                | "rsync"
+                | "ftp"
+                | "telnet"
+                | "dig"
+                | "nslookup"
+                | "host"
+                | "ping"
+                | "ping6"
+                | "traceroute"
+                | "whois"
+                | "gh"
+                | "aws"
+                | "gcloud"
+                | "az"
+                | "kubectl"
+                | "helm"
+                | "flyctl"
+                | "vercel"
+                | "wrangler"
+        ) {
+            return true;
+        }
+        if bin == "git" {
+            let sub = tokens.iter().skip(1).find(|tok| !tok.starts_with('-'));
+            if matches!(
+                sub.copied(),
+                Some("push" | "fetch" | "pull" | "clone" | "ls-remote" | "submodule")
+            ) {
+                return true;
+            }
+        }
+        if matches!(
+            bin,
+            "npm" | "pnpm" | "yarn" | "cargo" | "pip" | "pip3" | "brew"
+        ) {
+            let sub = tokens.iter().skip(1).find(|tok| !tok.starts_with('-'));
+            if matches!(
+                sub.copied(),
+                Some("publish" | "install" | "add" | "update" | "upgrade" | "login")
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn normalize_folder(path: &str) -> &str {
+    let trimmed = path.trim();
+    if trimmed == "/" {
+        return trimmed;
+    }
+    trimmed.trim_end_matches('/')
+}
+
+fn folder_within(candidate: &str, bound: &str) -> bool {
+    if bound.is_empty() {
+        return false;
+    }
+    if candidate == bound {
+        return true;
+    }
+    candidate
+        .strip_prefix(bound)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
 
 struct PreexistingTokens<'a> {
     full_tokens: HashSet<&'a str>,

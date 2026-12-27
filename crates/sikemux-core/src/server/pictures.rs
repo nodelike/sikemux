@@ -577,8 +577,8 @@ pub(crate) async fn picture(
     })
 }
 
-/// Lets go of pictures no chat will show again: those of removed projects, and with
-/// `closed_agents` all but the latest of each page of the agents not open now.
+/// Lets go of pictures no chat will show again: those of removed projects, though not of merged
+/// ones, and with `closed_agents` all but the latest of each page of the agents not open now.
 pub(crate) fn tidy(core: &Core, closed_agents: bool) {
     let mut open: HashSet<String> = core.open_agents().into_iter().collect();
     if !closed_agents {
@@ -591,7 +591,7 @@ pub(crate) fn tidy(core: &Core, closed_agents: bool) {
                 .map(|set| set.agent.clone()),
         );
     }
-    let projects: HashSet<String> = (core.workspaces().project_paths().into_iter())
+    let projects: HashSet<String> = (core.workspaces().chat_folders().into_iter())
         .map(|path| path.to_string_lossy().into_owned())
         .collect();
     core.pictures().tidy(&open, &projects);
@@ -683,6 +683,31 @@ mod tests {
         tidy(&core, true);
         assert_eq!(core.pictures().turns_of("agent-a").len(), 1);
         assert_eq!(core.pictures().turns_of("agent-b").len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pictures_of_a_merged_project_survive_a_tidy() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let core = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(&dir.path().join("data")),
+        )
+        .expect("core");
+        let mut ids = Vec::new();
+        for name in ["shop", "api"] {
+            let folder = dir.path().join(name);
+            std::fs::create_dir_all(&folder).expect("project folder");
+            let params = super::super::workspace::AddProjectParams::at(folder.clone());
+            let added = super::super::workspace::add_project(&core, params).await;
+            ids.push(added.expect("project").id);
+            core.pictures()
+                .keep(set(core.workspaces().project_of(&folder), name));
+        }
+        let params = serde_json::json!({ "targetProjectId": ids[0], "sourceProjectIds": [ids[1]] });
+        let params = serde_json::from_value(params).expect("params");
+        (super::super::merge_projects::merge(&core, params).await).expect("merged");
+        tidy(&core, true);
+        assert_eq!(core.pictures().turns_of("api").len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

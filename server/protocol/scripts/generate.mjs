@@ -156,13 +156,27 @@ const ANDROID_RENAMED = {
 const ANDROID_GEN =
   "mobile/android/app/src/generated/java/com/nodelike/sikemux";
 const FROM_THE_WIRE = "\nuse sikemux_wire::accounts::protocol::*;\n";
+const SERVER_ONLY = new Set(["cloud-state.json"]);
 const CORE_ONLY = new Map([
   ["share.json", { module: "share.rs", imports: FROM_THE_WIRE }],
   [
     "host.json",
     { module: "host.rs", imports: `\nuse super::protocol::*;${FROM_THE_WIRE}` },
   ],
-  ["hooks.json", { module: "hooks.rs", imports: FROM_THE_WIRE }],
+  [
+    "hooks.json",
+    {
+      module: "hooks.rs",
+      imports: `\nuse super::triggers::{TriggerId, TriggerKind, TriggerTargetKind};${FROM_THE_WIRE}`,
+    },
+  ],
+  [
+    "triggers.json",
+    {
+      module: "triggers.rs",
+      imports: `\nuse super::hooks::*;${FROM_THE_WIRE}`,
+    },
+  ],
   ["vault.json", { module: "vault.rs", imports: FROM_THE_WIRE }],
   [
     "orgvault.json",
@@ -259,7 +273,9 @@ try {
     ),
     [join(repo, "crates/sikemux-accounts/src/protocol.rs")]: rust(definitions, {
       include: (definition) =>
-        !PHONE_RUST.has(definition.name) && !CORE_ONLY.has(definition.file),
+        !PHONE_RUST.has(definition.name) &&
+        !CORE_ONLY.has(definition.file) &&
+        !SERVER_ONLY.has(definition.file),
       imports: FROM_THE_WIRE,
     }),
   };

@@ -826,7 +826,7 @@ mod tests {
         let (asks, mut asked) = mpsc::unbounded_channel();
         let link = Link {
             updates: from_core,
-            asks,
+            asks: asks.into(),
         };
         let mut made = None;
         let (_, window) = cx.add_window_view(|window, cx| {
@@ -924,6 +924,7 @@ mod tests {
             shed: None,
             voice_call: None,
             thoughts_need_you: 0,
+            org_creation: Default::default(),
         };
         updates
             .send(Update::View(Place::This, Box::new(view)))
@@ -964,13 +965,13 @@ mod tests {
         updates
             .send(Update::Chat(
                 "a1".into(),
-                ChatNews::Attached(ChatAttachment::Live {
+                ChatNews::Attached(crate::core::ChatAttached::from_wire(ChatAttachment::Live {
                     view: chat_view,
                     mark: ChatMark {
                         feed: "f1".into(),
                         seq: 1,
                     },
-                }),
+                })),
             ))
             .expect("send chat");
         settle(window);

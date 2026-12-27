@@ -604,6 +604,9 @@ pub(super) fn workers_here(
         let Some(tree) = core.hosts().team.tree(&held.agent_id) else {
             continue;
         };
+        if tree.remote_only {
+            continue;
+        }
         let waiting = (core.hosts().outbox)
             .pulled_body(host, |post| {
                 post.params.get("agentId").and_then(Value::as_str) == Some(held.agent_id.as_str())
@@ -1157,6 +1160,7 @@ pub(super) fn hire_here(core: &Core, host: &str, params: HireParams) -> CoreResu
         active_at: Some(epoch_ms()),
         last_heard: Some(epoch_ms()),
         repo: lead.repo,
+        remote_only: lead.remote_only,
         landed: None,
         landed_head: None,
         branch: None,

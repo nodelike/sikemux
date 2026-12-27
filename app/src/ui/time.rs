@@ -5,13 +5,6 @@ pub fn now_ms() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
-/// Whole seconds since `at` (Unix milliseconds); none counts as just started.
-pub fn seconds_since(at: Option<i64>) -> i64 {
-    at.map_or(0, |at| {
-        (chrono::Utc::now().timestamp_millis() - at).max(0) / 1000
-    })
-}
-
 /// A running length, clock style: `45s`, `3m 07s`, `2h 05m`.
 pub fn elapsed(seconds: u64) -> String {
     match seconds {
@@ -69,12 +62,15 @@ pub fn ago(at: u64) -> String {
 /// [`ago`] of a moment a service wrote in RFC 3339, or with an offset that has no colon as Jira
 /// writes it; nothing for one that does not read.
 pub fn ago_written(at: &str) -> String {
+    written_ms(at).map_or_else(String::new, ago)
+}
+
+/// A moment a service wrote, as [`ago_written`] reads it, in milliseconds.
+pub fn written_ms(at: &str) -> Option<u64> {
     chrono::DateTime::parse_from_rfc3339(at)
         .or_else(|_| chrono::DateTime::parse_from_str(at, "%Y-%m-%dT%H:%M:%S%.f%z"))
-        .map_or_else(
-            |_| String::new(),
-            |at| ago(at.timestamp_millis().max(0) as u64),
-        )
+        .ok()
+        .map(|at| at.timestamp_millis().max(0) as u64)
 }
 
 /// A moment as the person's clock reads it, in their 24 or 12-hour format: `16:40` or

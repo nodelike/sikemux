@@ -4,6 +4,7 @@ mod assets;
 mod build;
 mod deliverables;
 mod html;
+mod lint;
 mod markdown_page;
 mod ooxml;
 mod share;
@@ -33,8 +34,8 @@ pub struct PageRef {
 pub use assets::{read_lazy_html, read_page_asset, safe_relative, PageAssetChunk};
 pub use build::{
     allowed_local_roots, allowed_page_roots, allowed_page_roots_with, build, build_preview,
-    build_report, is_broad_folder, overwrite, overwrite_versioned, publish, read_prebuilt, refresh,
-    refresh_versioned, BuiltPage, InlinedAsset, OverwriteResult,
+    build_report, is_broad_folder, is_markdown_source, overwrite, overwrite_versioned, publish,
+    read_prebuilt, refresh, refresh_versioned, BuiltPage, InlinedAsset, OverwriteResult,
 };
 pub use deliverables::{
     classify, extension_of, format_bytes, inspect_file, is_artifact_source, DeliverableKind,
@@ -43,6 +44,10 @@ pub use deliverables::{
 pub use html::{
     insert_head, markdown_in_theme, markdown_theme_script, network_closed, network_closed_lazy,
     prepare, text_excerpt, theme_rule, themed_panel, title,
+};
+pub use lint::{
+    audit_markdown, audit_text, real_email_masked, PageLintWarning, WideTable,
+    CODE_PATH_JARGON_MIN_DISTINCT, WALL_OF_TEXT_MIN_WORDS, WIDE_TABLE_MIN_COLUMNS,
 };
 pub use ooxml::strip_pptx_speaker_notes;
 pub use share::{for_share, for_standalone, prepare_for_share, PreparedShare, ShareAsset};

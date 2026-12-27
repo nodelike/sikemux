@@ -17,7 +17,6 @@ import {
   FoldWaiting,
   useFoldGate,
 } from "./Fold.tsx";
-import { Field } from "./Field.tsx";
 import { Loading } from "./Frame.tsx";
 import { HostApproval } from "./HostApproval.tsx";
 import { Pay } from "./Pay.tsx";
@@ -35,7 +34,7 @@ import {
   usePath,
 } from "./navigation.ts";
 import { SignIn } from "./SignIn.tsx";
-import { Toasts } from "./ui.tsx";
+import { Toasts } from "./kit/index.ts";
 import "./app.css";
 
 const Consent = lazy(() =>
@@ -109,7 +108,7 @@ export function App() {
             : path === CONSENT || path === SIGNED_IN
               ? "Sign in on your computer · Sikemux"
               : path === HOST
-                ? "Add a host · Sikemux"
+                ? "Approve a host · Sikemux"
                 : "Sign in · Sikemux";
   }, [path, showDeleted, shellShown]);
 
@@ -139,60 +138,58 @@ export function App() {
   }, [appReturning, isLoaded]);
 
   return (
-    <Field>
-      <Toasts>
-        {appReturning ? (
-          <Loading />
-        ) : brokenFold ? (
-          <BrokenFoldLink onContinue={() => setBrokenFold(false)} />
-        ) : showDeleted ? (
-          <AccountDeleted
-            deletesAt={deleted?.deletesAt ?? deletesAtOf(location.search)}
-          />
-        ) : path === AUTH_CALLBACK ? (
-          <OidcCallback onBack={() => go("/", { replace: true })} />
-        ) : path === "/sso-callback" && authConfig.provider === "clerk" ? (
+    <Toasts>
+      {appReturning ? (
+        <Loading />
+      ) : brokenFold ? (
+        <BrokenFoldLink onContinue={() => setBrokenFold(false)} />
+      ) : showDeleted ? (
+        <AccountDeleted
+          deletesAt={deleted?.deletesAt ?? deletesAtOf(location.search)}
+        />
+      ) : path === AUTH_CALLBACK ? (
+        <OidcCallback onBack={() => go("/", { replace: true })} />
+      ) : path === "/sso-callback" && authConfig.provider === "clerk" ? (
+        <Suspense fallback={<Loading />}>
+          <ClerkSsoCallback done={afterSignIn} ready={isLoaded} />
+        </Suspense>
+      ) : signedIn && path !== SIGNED_IN && !fold.open ? (
+        fold.screen
+      ) : path === PAY ? (
+        <Pay />
+      ) : path === SIGNED_IN ? (
+        <SignedIn />
+      ) : path === CONSENT && authConfig.provider === "clerk" ? (
+        signedIn ? (
           <Suspense fallback={<Loading />}>
-            <ClerkSsoCallback done={afterSignIn} ready={isLoaded} />
+            <Consent />
           </Suspense>
-        ) : signedIn && path !== SIGNED_IN && !fold.open ? (
-          fold.screen
-        ) : path === PAY ? (
-          <Pay />
-        ) : path === SIGNED_IN ? (
-          <SignedIn />
-        ) : path === CONSENT && authConfig.provider === "clerk" ? (
-          signedIn ? (
-            <Suspense fallback={<Loading />}>
-              <Consent />
-            </Suspense>
-          ) : (
-            <SignIn ready={isLoaded} />
-          )
-        ) : path === HOST ? (
-          signedIn ? (
-            <HostApproval />
-          ) : (
-            <SignIn ready={isLoaded} />
-          )
-        ) : signedIn ? (
-          <Account
-            ready={isLoaded}
-            path={path}
-            follow={follow}
-            go={go}
-            onDeleted={onDeleted}
-          />
-        ) : !isLoaded && authConfig.provider === "oidc" ? (
-          <Loading />
         ) : (
-          <SignIn
-            ready={isLoaded}
-            intro={path === DELETE_ACCOUNT ? DELETE_INTRO : undefined}
-            notice={<FoldWaiting />}
-          />
-        )}
-      </Toasts>
-    </Field>
+          <SignIn ready={isLoaded} />
+        )
+      ) : path === HOST ? (
+        signedIn ? (
+          <HostApproval />
+        ) : (
+          <SignIn ready={isLoaded} />
+        )
+      ) : signedIn ? (
+        <Account
+          ready={isLoaded}
+          path={path}
+          follow={follow}
+          go={go}
+          onDeleted={onDeleted}
+        />
+      ) : !isLoaded && authConfig.provider === "oidc" ? (
+        <Loading />
+      ) : (
+        <SignIn
+          ready={isLoaded}
+          intro={path === DELETE_ACCOUNT ? DELETE_INTRO : undefined}
+          notice={<FoldWaiting />}
+        />
+      )}
+    </Toasts>
   );
 }

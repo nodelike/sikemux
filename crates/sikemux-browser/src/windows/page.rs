@@ -120,6 +120,7 @@ fn chord_of(key: u32) -> Option<BrowserShortcut> {
         code,
         shift: held(VK_SHIFT.0),
         alt: false,
+        window_ptr: None,
     })
 }
 

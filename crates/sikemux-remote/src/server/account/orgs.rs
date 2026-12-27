@@ -53,6 +53,8 @@ pub struct OrgAutonomyPolicyRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_egress_domains: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insight_sharing_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_version: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
@@ -68,6 +70,16 @@ pub struct OrgAutonomyPolicyRecord {
     pub policy_signature: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a_max_trust: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a_max_wakes_per_hour: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a_max_hops: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a_max_turns: Option<u8>,
 }
 
 /// Configured Ed25519 public keys used to verify signed org policy envelopes.
@@ -143,12 +155,24 @@ pub enum PolicyVerification {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CanonicalPolicyPayload<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    a2a_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    a2a_max_hops: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    a2a_max_trust: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    a2a_max_turns: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    a2a_max_wakes_per_hour: Option<u32>,
     allowed_cli_providers: Option<&'a [String]>,
     allowed_egress_domains: &'a [String],
     auto_mode_policy: Option<&'a str>,
     egress_mode: Option<&'a str>,
     enforce_fail_closed: bool,
     expires_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    insight_sharing_level: Option<&'a str>,
     issued_at: Option<i64>,
     key_id: Option<&'a str>,
     max_autonomous_shell_risk: Option<&'a str>,
@@ -162,17 +186,23 @@ struct CanonicalPolicyPayload<'a> {
 /// Builds the exact domain-separated canonical bytes signed with Ed25519 for an org policy.
 ///
 /// Format: `"sikemux-org-policy|v1|"` followed by compact UTF-8 JSON with keys strictly sorted
-/// alphabetically: `allowedCliProviders`, `allowedEgressDomains`, `autoModePolicy`, `egressMode`,
-/// `enforceFailClosed`, `expiresAt`, `issuedAt`, `keyId`, `maxAutonomousShellRisk`,
-/// `offlineGraceSecs`, `orgId`, `policyVersion`, `updatedAt`, `yoloMode`.
+/// alphabetically. Optional A2A ceiling fields (`a2aEnabled`, `a2aMaxHops`, `a2aMaxTrust`,
+/// `a2aMaxTurns`, `a2aMaxWakesPerHour`) are omitted when `None` to remain byte-identical with
+/// pre-A2A signed policy envelopes.
 pub fn canonical_policy_payload(record: &OrgAutonomyPolicyRecord) -> Vec<u8> {
     let payload = CanonicalPolicyPayload {
+        a2a_enabled: record.a2a_enabled,
+        a2a_max_hops: record.a2a_max_hops,
+        a2a_max_trust: record.a2a_max_trust.as_deref(),
+        a2a_max_turns: record.a2a_max_turns,
+        a2a_max_wakes_per_hour: record.a2a_max_wakes_per_hour,
         allowed_cli_providers: record.allowed_cli_providers.as_deref(),
         allowed_egress_domains: &record.allowed_egress_domains,
         auto_mode_policy: record.auto_mode_policy.as_deref(),
         egress_mode: record.egress_mode.as_deref(),
         enforce_fail_closed: record.enforce_fail_closed,
         expires_at: record.expires_at,
+        insight_sharing_level: record.insight_sharing_level.as_deref(),
         issued_at: record.issued_at,
         key_id: record.policy_key_id.as_deref(),
         max_autonomous_shell_risk: record.max_autonomous_shell_risk.as_deref(),
@@ -498,26 +528,70 @@ impl Default for OrgPolicy {
     }
 }
 
+fn org_policy_from(org: &OrgMembership) -> OrgPolicy {
+    OrgPolicy {
+        admins_approve_rules: org.policy.rule_adding != OrgRuleAdding::EveryMember,
+        asking: org.policy.asking,
+        daily_questions: u32::try_from(org.policy.daily_questions).unwrap_or(0),
+    }
+}
+
+fn org_policy_map(orgs: &[OrgMembership]) -> HashMap<String, OrgPolicy> {
+    orgs.iter()
+        .map(|org| (org.id.clone(), org_policy_from(org)))
+        .collect()
+}
+
+fn read_org_policies_sync(dir: &Path, user_id: &str) -> HashMap<String, OrgPolicy> {
+    let Ok(bytes) = std::fs::read(dir.join(FILE)) else {
+        return HashMap::new();
+    };
+    let Ok(kept) = serde_json::from_slice::<KeptOrgsFile>(&bytes) else {
+        return HashMap::new();
+    };
+    if kept.user_id != user_id {
+        return HashMap::new();
+    }
+    org_policy_map(&kept.answer.orgs)
+}
+
+/// Returns `org_id`'s cached policy synchronously (loading `orgs.json` once on cold cache).
+pub fn policy_cached(core: &Core, org_id: &str) -> OrgPolicy {
+    let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
+        return OrgPolicy::default();
+    };
+    if let Some(policy) = server.account.cached_org_policy(&raw_org_id) {
+        return policy;
+    }
+    let (Some(owner), Some(dir)) = (server.remote.owner(), folder_for(core, &server)) else {
+        return OrgPolicy::default();
+    };
+    let map = read_org_policies_sync(&dir, &owner);
+    let policy = map.get(&raw_org_id).copied().unwrap_or_default();
+    server.account.set_org_policies(map);
+    policy
+}
+
 /// `org_id`'s policy, or the default while this host has not heard it from the account.
 /// Routes strictly to the owning server via `ServerRegistry::for_org_str`.
 pub async fn policy(core: &Core, org_id: &str) -> OrgPolicy {
     let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
         return OrgPolicy::default();
     };
+    if let Some(policy) = server.account.cached_org_policy(&raw_org_id) {
+        return policy;
+    }
     let (Some(owner), Some(dir)) = (server.remote.owner(), folder_for(core, &server)) else {
         return OrgPolicy::default();
     };
     let Some(kept) = kept::read::<OrgMemberships>(&dir, FILE, &owner).await else {
+        server.account.set_org_policies(HashMap::new());
         return OrgPolicy::default();
     };
-    kept.orgs
-        .into_iter()
-        .find(|org| org.id == raw_org_id)
-        .map_or_else(OrgPolicy::default, |org| OrgPolicy {
-            admins_approve_rules: org.policy.rule_adding != OrgRuleAdding::EveryMember,
-            asking: org.policy.asking,
-            daily_questions: u32::try_from(org.policy.daily_questions).unwrap_or(0),
-        })
+    let map = org_policy_map(&kept.orgs);
+    let policy = map.get(&raw_org_id).copied().unwrap_or_default();
+    server.account.set_org_policies(map);
+    policy
 }
 
 async fn sync_logos_on(server: &ServerContext, dir: &Path, orgs: &[OrgMembership]) -> bool {
@@ -694,6 +768,8 @@ fn extract_autonomy_policies(
             true,
         )
         .unwrap_or_default();
+        let insight_sharing_level =
+            extract_str(policy, org, "insightSharingLevel", "insight_sharing_level");
         let policy_version = extract_u64(policy, org, "policyVersion", "policy_version");
         let updated_at = extract_str(policy, org, "updatedAt", "updated_at");
         let issued_at = extract_i64(policy, org, "issuedAt", "issued_at");
@@ -703,6 +779,16 @@ fn extract_autonomy_policies(
             .or_else(|| extract_str(policy, org, "keyId", "key_id"));
         let policy_signature = extract_str(policy, org, "policySignature", "policy_signature")
             .or_else(|| extract_str(policy, org, "signature", "signature"));
+        let a2a_enabled = policy_field(policy, org, "a2aEnabled", "a2a_enabled")
+            .and_then(serde_json::Value::as_bool);
+        let a2a_max_trust = extract_str(policy, org, "a2aMaxTrust", "a2a_max_trust");
+        let a2a_max_wakes_per_hour =
+            extract_u64(policy, org, "a2aMaxWakesPerHour", "a2a_max_wakes_per_hour")
+                .and_then(|v| u32::try_from(v).ok());
+        let a2a_max_hops = extract_u64(policy, org, "a2aMaxHops", "a2a_max_hops")
+            .and_then(|v| u8::try_from(v).ok());
+        let a2a_max_turns = extract_u64(policy, org, "a2aMaxTurns", "a2a_max_turns")
+            .and_then(|v| u8::try_from(v).ok());
 
         let has_policy_fields = yolo_mode.is_some()
             || enforce_fail_closed
@@ -711,8 +797,14 @@ fn extract_autonomy_policies(
             || auto_mode_policy.is_some()
             || egress_mode.is_some()
             || !allowed_egress_domains.is_empty()
+            || insight_sharing_level.is_some()
             || policy_version.is_some()
-            || policy_signature.is_some();
+            || policy_signature.is_some()
+            || a2a_enabled.is_some()
+            || a2a_max_trust.is_some()
+            || a2a_max_wakes_per_hour.is_some()
+            || a2a_max_hops.is_some()
+            || a2a_max_turns.is_some();
 
         if has_policy_fields {
             records.push(OrgAutonomyPolicyRecord {
@@ -725,6 +817,7 @@ fn extract_autonomy_policies(
                 auto_mode_policy,
                 egress_mode,
                 allowed_egress_domains,
+                insight_sharing_level,
                 policy_version,
                 updated_at,
                 issued_at,
@@ -733,6 +826,11 @@ fn extract_autonomy_policies(
                 policy_key_id,
                 policy_signature,
                 synced_at,
+                a2a_enabled,
+                a2a_max_trust,
+                a2a_max_wakes_per_hour,
+                a2a_max_hops,
+                a2a_max_turns,
             });
         }
     }
@@ -864,16 +962,36 @@ pub async fn refresh(core: &Core) {
     refresh_on(core, &core.servers().primary()).await;
 }
 
-/// Reads `server`'s orgs again, then wakes the org vaults sync.
+/// Reads `server`'s orgs again with their logos, then wakes the org vaults sync.
 pub async fn refresh_on(core: &Core, server: &ServerContext) {
+    if let Some(orgs) = read_on(core, server).await {
+        fetch_logos_on(core, server, orgs).await;
+    }
+}
+
+/// The orgs just read from a server, whose logos may still be missing here.
+pub struct FreshOrgs {
+    dir: PathBuf,
+    orgs: Vec<OrgMembership>,
+}
+
+/// Fetches the logos of `fresh` that this host lacks.
+pub async fn fetch_logos_on(core: &Core, server: &ServerContext, fresh: FreshOrgs) {
+    if sync_logos_on(server, &fresh.dir, &fresh.orgs).await {
+        super::show_on(core, server).await;
+    }
+}
+
+/// Reads `server`'s orgs again without waiting for their logos.
+pub async fn read_on(core: &Core, server: &ServerContext) -> Option<FreshOrgs> {
     let (Some(user_id), Some(dir)) = (server.remote.owner(), folder_for(core, server)) else {
         core.vault().orgs().wake();
-        return;
+        return None;
     };
     let Ok(answer) = host_send_any_on(server, Method::GET, PATH, None).await else {
         server.account.set_orgs_policy_reachable(false);
         core.vault().orgs().wake();
-        return;
+        return None;
     };
     let status = answer.status();
     let kept_at = dir.join(FILE);
@@ -882,6 +1000,7 @@ pub async fn refresh_on(core: &Core, server: &ServerContext) {
         StatusCode::NOT_FOUND => {
             let _ = tokio::fs::remove_file(&kept_at).await;
             let _ = tokio::fs::remove_file(&policy_at).await;
+            server.account.set_org_policies(HashMap::new());
             server.account.set_autonomy_policies(HashMap::new());
             server.account.set_orgs_policy_reachable(true);
             server.account.set_orgs_policy_corrupt(false);
@@ -891,23 +1010,26 @@ pub async fn refresh_on(core: &Core, server: &ServerContext) {
             let Ok(bytes) = answer.bytes().await else {
                 server.account.set_orgs_policy_reachable(false);
                 core.vault().orgs().wake();
-                return;
+                return None;
             };
             let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
                 server.account.set_orgs_policy_reachable(false);
                 core.vault().orgs().wake();
-                return;
+                return None;
             };
             let Ok(parsed) = serde_json::from_value::<OrgMemberships>(raw.clone()) else {
                 server.account.set_orgs_policy_reachable(false);
                 core.vault().orgs().wake();
-                return;
+                return None;
             };
             let policies = extract_autonomy_policies(&raw, Some(now_unix_secs()));
             let policy_map: HashMap<String, OrgAutonomyPolicyRecord> = policies
                 .iter()
                 .map(|record| (record.org_id.clone(), record.clone()))
                 .collect();
+            server
+                .account
+                .set_org_policies(org_policy_map(&parsed.orgs));
             server.account.set_autonomy_policies(policy_map);
             server.account.set_orgs_policy_reachable(true);
             server.account.set_orgs_policy_corrupt(false);
@@ -948,16 +1070,13 @@ pub async fn refresh_on(core: &Core, server: &ServerContext) {
             }
             server.account.set_orgs_policy_reachable(false);
             core.vault().orgs().wake();
-            return;
+            return None;
         }
     };
     super::show_on(core, server).await;
-    if let Some(fresh) = fresh {
-        if sync_logos_on(server, &dir, &fresh.orgs).await {
-            super::show_on(core, server).await;
-        }
-    }
     core.vault().orgs().wake();
+    let orgs = fresh?.orgs;
+    Some(FreshOrgs { dir, orgs })
 }
 
 #[cfg(test)]

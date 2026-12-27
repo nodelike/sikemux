@@ -228,3 +228,33 @@ fn an_app_that_fails_an_event_still_hears_the_rest() {
     );
     assert_eq!(delivered(&recorder), ["events 2", "closed"]);
 }
+
+#[test]
+fn multi_server_direct_cache_isolates_self_hosted_servers_and_rejects_invalid_ids() {
+    let cloud = parse_server_id(CLOUD_SERVER_ID).expect("cloud id valid");
+    let custom = parse_server_id("srv_0123456789abcdef").expect("custom server id valid");
+    assert_eq!(direct_cache_file_name(&cloud), "sikemux-direct-hosts.json");
+    assert_eq!(
+        direct_cache_file_name(&custom),
+        "sikemux-direct-hosts-srv_0123456789abcdef.json"
+    );
+    assert!(parse_server_id("").is_err());
+    assert!(parse_server_id("../escape").is_err());
+}
+
+#[test]
+fn self_hosted_server_device_refuses_empty_relays_for_zero_cloud_egress() {
+    let identity = DeviceIdentity::new(new_device_key()).expect("valid generated key");
+    let result = RUNTIME
+        .as_ref()
+        .expect("mobile runtime")
+        .block_on(Device::create_for_server(
+            "srv_0123456789abcdef".into(),
+            identity,
+            Vec::new(),
+        ));
+    assert!(
+        result.is_err(),
+        "self-hosted server without relays must fail instead of falling back to Cloud relays"
+    );
+}

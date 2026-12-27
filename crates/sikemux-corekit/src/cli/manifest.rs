@@ -6,7 +6,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use serde_json::{json, Value};
-use sikemux_base::cli::protocol::{ADVISOR_OFFER, GIT_OFFER, RESOURCES_OFFER, SETUP_OFFER};
+use sikemux_base::cli::protocol::{
+    ADVISOR_OFFER, GIT_OFFER, ORG_PROJECT_CHIEF_OFFER, ORG_SPACE_CHIEF_OFFER, RESOURCES_OFFER,
+    SETUP_OFFER, SPACE_CHIEF_OFFER,
+};
 
 pub static TOOLS: &str = include_str!("../../../../tools/tools.json");
 pub static GUIDE: &str = include_str!("../../../../tools/SIKEMUX_GUIDE.md");
@@ -205,9 +208,46 @@ pub fn is_tool_offered_with_advisor(
     offered: Option<&str>,
     simulator: bool,
     resources: bool,
+    setup: bool,
+    git: bool,
+    advisor: bool,
+) -> bool {
+    is_tool_offered_all(offered, simulator, resources, setup, git, advisor, false)
+}
+
+pub fn is_tool_offered_all(
+    offered: Option<&str>,
+    simulator: bool,
+    resources: bool,
+    setup: bool,
+    git: bool,
+    advisor: bool,
+    space_chief: bool,
+) -> bool {
+    is_tool_offered_with_org(
+        offered,
+        simulator,
+        resources,
+        setup,
+        git,
+        advisor,
+        space_chief,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn is_tool_offered_with_org(
+    offered: Option<&str>,
+    simulator: bool,
+    resources: bool,
     _setup: bool,
     git: bool,
     advisor: bool,
+    space_chief: bool,
+    org_space_chief: bool,
+    org_project_chief: bool,
 ) -> bool {
     match offered {
         None => true,
@@ -216,6 +256,9 @@ pub fn is_tool_offered_with_advisor(
         Some(flag) if flag == SETUP_OFFER => true,
         Some(flag) if flag == GIT_OFFER => git,
         Some(flag) if flag == ADVISOR_OFFER => advisor,
+        Some(flag) if flag == SPACE_CHIEF_OFFER => space_chief,
+        Some(flag) if flag == ORG_SPACE_CHIEF_OFFER => org_space_chief,
+        Some(flag) if flag == ORG_PROJECT_CHIEF_OFFER => org_project_chief,
         Some(_) => false,
     }
 }

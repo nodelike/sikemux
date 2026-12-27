@@ -46,6 +46,7 @@ data class MarkdownCallbacks(
     val onOpenUrl: (String) -> Unit = {},
     val onOpenAgent: (String) -> Unit = {},
     val onOpenHostImage: (String) -> Unit = {},
+    val onOpenArtifact: ((String, String) -> Unit)? = null,
     val onOpenImage: (ImageBitmap, String) -> Unit = { _, _ -> },
     val pictures: MarkdownPictures? = null,
 )

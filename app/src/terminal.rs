@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Copy, InputEvent, InputState, Paste, SelectAll};
@@ -35,9 +36,8 @@ use sikemux_wire::pty::shell_protocol::{ShellBoundary, ShellMetadataSnapshot};
 use sikemux_wire::terminal::{
     FindOptions, FindResult, GridPoint, Mods, MouseAction, MouseButton, TerminalInput,
 };
-use tokio::sync::mpsc;
 
-use crate::core::{Ask, Screenful, Target, TerminalAsk};
+use crate::core::{Ask, Asks, Screenful, Target, TerminalAsk};
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::keyboard::TakesKeys;
@@ -49,7 +49,7 @@ use crate::workbench::Workbench;
 
 mod agents;
 
-pub(crate) use agents::{name_of, process_failed, Suggested, Suggestion, Used};
+pub(crate) use agents::{desk_name_of, name_of, process_failed, Suggested, Suggestion, Used};
 
 const PAGE: u64 = 256;
 const LINES_RETRY_COOLDOWN: Duration = Duration::from_millis(500);
@@ -541,7 +541,7 @@ impl Terminal {
 
 impl Terminals {
     /// Where calls about the terminal `key` go: the core of the host it runs on.
-    fn target(&self, key: TermKey, asks: &mpsc::UnboundedSender<Ask>) -> Target {
+    fn target(&self, key: TermKey, asks: &Asks) -> Target {
         let place = self.places.borrow().get(usize::from(key.place)).cloned();
         Target::new(asks, place.unwrap_or_default())
     }
@@ -708,7 +708,7 @@ impl Terminals {
     }
 
     /// Attaches again after the connection came back, from a blank screen.
-    pub fn reattach(&mut self, asks: &mpsc::UnboundedSender<Ask>) {
+    pub fn reattach(&mut self, asks: &Asks) {
         self.missing.clear();
         for (session, terminal) in &mut self.open {
             terminal.reset();
@@ -726,11 +726,7 @@ impl Terminals {
     }
 
     /// Lets go of terminals whose sessions are gone from their host.
-    pub fn keep(
-        &mut self,
-        live: impl Fn(&Place, SessionId) -> bool,
-        asks: &mpsc::UnboundedSender<Ask>,
-    ) {
+    pub fn keep(&mut self, live: impl Fn(&Place, SessionId) -> bool, asks: &Asks) {
         let places = self.places.get_mut().clone();
         let place = |key: &TermKey| {
             places
@@ -748,6 +744,24 @@ impl Terminals {
                 let _ = asks.send(routed(&self.places, *session, TerminalAsk::Detach));
             }
             keep
+        });
+    }
+
+    pub(crate) fn has(&self, place: &Place, session: SessionId) -> bool {
+        self.open.contains_key(&self.key(place, session))
+    }
+
+    /// Lets go of the terminals `gone` picks, which another window shows now.
+    pub(crate) fn let_go(&mut self, gone: impl Fn(&TermKey) -> bool, asks: &Asks) {
+        self.views.get_mut().retain(|key, _| !gone(key));
+        self.held.retain(|key, _| !gone(key));
+        self.focused.take_if(|key| gone(key));
+        self.open.retain(|key, _| {
+            let leaves = gone(key);
+            if leaves {
+                let _ = asks.send(routed(&self.places, *key, TerminalAsk::Detach));
+            }
+            !leaves
         });
     }
 
@@ -1012,7 +1026,7 @@ fn draw(
 fn session_info(bench: &Workbench, id: TermKey) -> Option<&SessionInfo> {
     let view = match bench.terminals.place(id) {
         Place::This => bench.this_view()?,
-        Place::Account(host) => bench.feeds.host(&host)?.view.as_ref()?,
+        Place::Account(host) => bench.feeds.host(&host)?.view.as_deref()?,
     };
     view.sessions
         .iter()
@@ -1139,7 +1153,7 @@ fn layout(
         top,
         tokens,
         focused: terminal.focus.is_focused(window),
-        in_front: window.is_window_active() && window.is_visible(),
+        in_front: crate::display_power::window_animating(window),
     };
     (
         Layout::new(&view, bounds.origin, &metrics, window),
@@ -2214,7 +2228,7 @@ pub fn keep_blinking(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     bench.terminals.blinking = Some(cx.spawn(async move |this, cx| loop {
         let in_front = window
             .update(cx, |_, window, _| {
-                window.is_window_active() && window.is_visible()
+                crate::display_power::window_animating(window)
             })
             .unwrap_or(false);
         let Ok(wait) = this.update(cx, |bench, cx| {
@@ -2246,9 +2260,25 @@ pub fn keep_blinking(bench: &mut Workbench, cx: &mut Context<Workbench>) {
 }
 
 impl Workbench {
+    /// Opens a terminal on the desk of the chat in front, else as [`Self::new_terminal`].
+    pub(crate) fn new_terminal_here(&mut self, cx: &mut Context<Self>) {
+        match self.chat_for_new_terminal() {
+            Some(agent) => self.open_desk_shell(&agent, cx),
+            None => self.new_terminal(cx),
+        }
+    }
+
+    /// The chat in front, unless it is live in another window, where its desk is too.
+    pub(crate) fn chat_for_new_terminal(&self) -> Option<String> {
+        if self.stage_elsewhere.is_some() {
+            return None;
+        }
+        self.front_agent().map(|(.., agent)| agent)
+    }
+
     /// Opens a terminal in the project in front, or among the terminals of no project while
     /// those are in front.
-    pub fn new_terminal(&self, cx: &mut App) {
+    pub fn new_terminal(&self, cx: &mut Context<Self>) {
         match (self.strip(), self.project()) {
             (Some(Strip::Terminals), _) => self.new_loose_terminal(cx),
             (_, Some(project)) => self.new_terminal_in(self.place(), project.id.clone(), cx),
@@ -2257,11 +2287,33 @@ impl Workbench {
     }
 
     /// Opens a terminal in the project `project` of the host at `place`.
-    pub fn new_terminal_in(&self, place: Place, project: String, cx: &mut App) {
+    pub fn new_terminal_in(&self, place: Place, project: String, cx: &mut Context<Self>) {
+        self.terminal_in(place, project, None, cx);
+    }
+
+    /// Opens a terminal in `folder`, one of those of the project in front.
+    pub(crate) fn new_terminal_at(&self, folder: &Path, cx: &mut Context<Self>) {
+        if let Some(project) = self.project() {
+            let folder = Some(folder.to_owned());
+            self.terminal_in(self.place(), project.id.clone(), folder, cx);
+        }
+    }
+
+    fn terminal_in(
+        &self,
+        place: Place,
+        project: String,
+        folder: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.runs_there(&place, &project) {
+            return self.say_kept(&place, &project, cx);
+        }
         self.take_keys_when_shown(TakesKeys::Terminal, cx);
         Target::new(&self.asks, place).call_typed::<call::NewTerminal>(NewTerminal {
             project,
             terminals: false,
+            folder,
         })
     }
 
@@ -2313,6 +2365,13 @@ impl Workbench {
             .sessions
             .iter()
             .find(|session| session.id.to_string() == id)
+    }
+
+    pub fn session_at(&self, place: &Place, id: SessionId) -> Option<&SessionInfo> {
+        self.view_at(place)?
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
     }
 
     /// Terminals started outside every project, which the core numbers.

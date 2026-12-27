@@ -79,6 +79,8 @@ enum GlanceStore {
 
     static let agentsWidget = "sikemux.needs-you"
     static let limitsWidget = "sikemux.limits"
+    static let dictateWidget = "sikemux.dictate"
+    static let dictateControl = "sikemux.dictate-control"
 
     private static func file() -> URL? {
         guard let group = Bundle.main.object(forInfoDictionaryKey: "SikemuxAppGroup") as? String else { return nil }

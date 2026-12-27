@@ -183,6 +183,12 @@ pub fn set_drop_passthrough(webview: &WKWebView, rect: Option<(f64, f64, f64, f6
     }
 }
 
+pub(super) fn events_for_view(webview: &WKWebView) -> Option<Arc<dyn TabEvents>> {
+    webview
+        .downcast_ref::<TabWebView>()
+        .map(|tab| tab.ivars().events.clone())
+}
+
 fn sizes_match(a: NSSize, b: NSSize) -> bool {
     (a.width - b.width).abs() < 1e-6 && (a.height - b.height).abs() < 1e-6
 }
@@ -614,6 +620,30 @@ impl Parent<'_> {
             self.view.addSubview(child);
         }
     }
+}
+
+/// Moves a live tab view into `parent` without animating layer changes. Skips reparenting
+/// while the page is in HTML5 fullscreen, since WebKit crashes if a fullscreen view is detached.
+pub fn reparent(webview: &WKWebView, parent: Parent<'_>) -> bool {
+    let view: &NSView = webview;
+    // SAFETY: main thread, and `webview` is alive.
+    if let Some(current) = unsafe { view.superview() } {
+        if std::ptr::eq(Retained::as_ptr(&current), parent.view as *const NSView) {
+            return true;
+        }
+    }
+    // SAFETY: guarded by `respondsToSelector(sel!(fullscreenState))` on the main thread.
+    let in_fullscreen = webview.respondsToSelector(sel!(fullscreenState))
+        && unsafe { webview.fullscreenState() } != WKFullscreenState::NotInFullscreen;
+    if in_fullscreen {
+        return false;
+    }
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    view.removeFromSuperview();
+    parent.adopt(view);
+    CATransaction::commit();
+    true
 }
 
 pub enum Start<'a> {

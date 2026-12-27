@@ -665,6 +665,8 @@ pub(crate) fn checkout_workspace(
             workspace_sync: true,
             zero_commit_git: code.zero_commit_git,
             base_manifest: Some(worker_manifest),
+            remote_only: false,
+            repo_alias: None,
         }),
         cwd,
     ))
@@ -1362,6 +1364,8 @@ mod tests {
             workspace_sync: true,
             zero_commit_git: false,
             base_manifest: Some(base_manifest_path),
+            remote_only: false,
+            repo_alias: None,
         };
         let delta_archive = scratch.path().join("delta.wszst");
         let built = build_delta(&tree, &delta_archive)

@@ -35,6 +35,7 @@ use crate::icons::Icon;
 use crate::theme::Tokens;
 use crate::toast;
 use crate::ui::{self, IconButton};
+use crate::workbench::Workbench;
 
 const HEADER_HEIGHT: f32 = 30.;
 /// How far a deck's first slide stays from the edges of its tile's picture frame.
@@ -67,6 +68,7 @@ struct Held {
     set: DeliverableSet,
     target: Target,
     reader: WeakEntity<Reading>,
+    bench: WeakEntity<Workbench>,
     /// Whether the core is asked about the set again when it is next drawn.
     stale: bool,
     /// What of the set the core is sharing or unsharing now.
@@ -181,6 +183,7 @@ fn live(
             set: folded.clone(),
             target,
             reader: looks.reader.downgrade(),
+            bench: looks.bench.clone(),
             stale: true,
             busy: HashSet::new(),
         };
@@ -492,7 +495,7 @@ fn share_controls(key: &str, slot: Slot, shared: bool, busy: bool, cx: &App) -> 
         .into_any_element()
 }
 
-/// Copies the public link there is, or has the core make one first.
+/// Copies the public link there is, or asks before making the first one.
 fn share(key: &str, slot: Slot, window: &mut Window, cx: &mut App) {
     let Some(held) = cx.global_mut::<Deliverables>().sets.get_mut(key) else {
         return;
@@ -501,6 +504,31 @@ fn share(key: &str, slot: Slot, window: &mut Window, cx: &mut App) {
         let url = shared.url.clone();
         return copied(url, window, cx);
     }
+    if held.sources(slot).is_empty() || held.busy.contains(&slot) {
+        return;
+    }
+    let (bench, key) = (held.bench.clone(), key.to_owned());
+    let _ = bench.update(cx, |bench, cx| {
+        bench.confirm(
+            t!("Create a public link?"),
+            crate::i18n::tr(crate::send_to::PUBLIC_LINK_BODY),
+            t!("Create public link"),
+            false,
+            move |_, yes, window, cx| {
+                if yes {
+                    publish(&key, slot, window, cx);
+                }
+            },
+            cx,
+        );
+    });
+}
+
+/// Has the core make the public link, then copies it.
+fn publish(key: &str, slot: Slot, window: &mut Window, cx: &mut App) {
+    let Some(held) = cx.global_mut::<Deliverables>().sets.get_mut(key) else {
+        return;
+    };
     let items = held.sources(slot);
     if items.is_empty() || !held.busy.insert(slot) {
         return;

@@ -12,6 +12,8 @@ final class AVAudioCaptureEngine: VoiceAudioCaptureEngine {
     private var interruptionObserver: NSObjectProtocol?
     private var running = false
     private var captureGeneration: UInt64 = 0
+    private var startToken: UInt64 = 0
+    private var stoppingGeneration: UInt64?
     private let sequenceCounter = SequenceCounter()
 
     private final class SequenceCounter: @unchecked Sendable {
@@ -39,8 +41,11 @@ final class AVAudioCaptureEngine: VoiceAudioCaptureEngine {
         onEvent: @escaping @MainActor (VoiceCaptureEvent) -> Void
     ) async throws(VoiceCaptureProblem) {
         stop()
+        startToken &+= 1
+        let token = startToken
 
         let granted = await requestMicPermission()
+        guard startToken == token else { return }
         guard granted else { throw .microphoneDenied }
 
         #if targetEnvironment(simulator)
@@ -70,14 +75,22 @@ final class AVAudioCaptureEngine: VoiceAudioCaptureEngine {
             throw .noMicrophone
         }
 
+        let nextGeneration = captureGeneration &+ 1
+        let sequenceCounter = self.sequenceCounter
         guard
-            let targetFormat = AVAudioFormat(
-                commonFormat: .pcmFormatInt16,
-                sampleRate: Double(format.sampleRateHz),
-                channels: AVAudioChannelCount(format.channels),
-                interleaved: true
-            ),
-            let converter = AVAudioConverter(from: inputFormat, to: targetFormat)
+            let tapBlock = VoiceAudioTap.makeTapBlock(
+                inputFormat: inputFormat,
+                format: format,
+                nextSequence: { sequenceCounter.next() },
+                onChunk: { [weak self] chunk in
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self, self.running, self.captureGeneration == nextGeneration else { return }
+                            self.handler?(.chunk(chunk))
+                        }
+                    }
+                }
+            )
         else {
             throw .unavailable
         }
@@ -85,47 +98,38 @@ final class AVAudioCaptureEngine: VoiceAudioCaptureEngine {
         self.engine = engine
         self.handler = onEvent
         self.running = true
-        captureGeneration &+= 1
-        let gen = captureGeneration
+        self.stoppingGeneration = nil
+        captureGeneration = nextGeneration
         sequenceCounter.reset()
 
         observeInterruptions()
 
         let bufferFrames = AVAudioFrameCount(max(1024, Int(inputFormat.sampleRate * 0.10)))
-        input.installTap(onBus: 0, bufferSize: bufferFrames, format: inputFormat) { [weak self] buffer, _ in
-            guard let self else { return }
-            let rms = Self.computeRms(buffer)
-            guard let data = Self.convertToPcm16(buffer: buffer, converter: converter, target: targetFormat) else {
-                return
-            }
-            let seq = self.sequenceCounter.next()
-            let chunk = VoiceAudioChunk(data: data, rmsLevel: rms, sequence: seq)
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self, self.running, self.captureGeneration == gen else { return }
-                    self.handler?(.chunk(chunk))
-                }
-            }
-        }
+        input.installTap(onBus: 0, bufferSize: bufferFrames, format: inputFormat, block: tapBlock)
 
         do {
             engine.prepare()
             try engine.start()
         } catch {
             cleanupEngine()
+            handler = nil
             throw .failed(error.localizedDescription)
         }
     }
 
     func stop() {
+        startToken &+= 1
         let wasRunning = running
         let gen = captureGeneration
         teardownEngineHardware()
         guard wasRunning else {
             running = false
             handler = nil
+            stoppingGeneration = nil
             return
         }
+        guard stoppingGeneration != gen else { return }
+        stoppingGeneration = gen
         // Let any final tap chunk already queued on the main queue deliver in FIFO order before closing.
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
@@ -133,13 +137,16 @@ final class AVAudioCaptureEngine: VoiceAudioCaptureEngine {
                 let callback = self.handler
                 self.running = false
                 self.handler = nil
+                self.stoppingGeneration = nil
                 callback?(.ended(nil))
             }
         }
     }
 
     func cancel() {
+        startToken &+= 1
         captureGeneration &+= 1
+        stoppingGeneration = nil
         cleanupEngine()
         handler = nil
     }
@@ -187,51 +194,9 @@ final class AVAudioCaptureEngine: VoiceAudioCaptureEngine {
         case .denied:
             return false
         case .undetermined:
-            return await withCheckedContinuation { continuation in
-                AVAudioApplication.requestRecordPermission { allowed in
-                    continuation.resume(returning: allowed)
-                }
-            }
+            return await AVAudioApplication.requestRecordPermission()
         @unknown default:
             return false
         }
-    }
-
-    private nonisolated static func computeRms(_ buffer: AVAudioPCMBuffer) -> Float {
-        guard let samples = buffer.floatChannelData?[0] else { return 0 }
-        let count = Int(buffer.frameLength)
-        guard count > 0 else { return 0 }
-        var sum: Float = 0
-        for i in 0..<count {
-            let s = samples[i]
-            sum += s * s
-        }
-        return VoiceAudioLevel.fromRms(sqrt(sum / Float(count)))
-    }
-
-    private nonisolated static func convertToPcm16(
-        buffer: AVAudioPCMBuffer,
-        converter: AVAudioConverter,
-        target: AVAudioFormat
-    ) -> Data? {
-        let ratio = target.sampleRate / buffer.format.sampleRate
-        let capacity = AVAudioFrameCount(max(1, Int(ceil(Double(buffer.frameLength) * ratio)) + 32))
-        guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
-        final class FeedState: @unchecked Sendable {
-            var fed = false
-        }
-        let state = FeedState()
-        var err: NSError?
-        converter.convert(to: out, error: &err) { _, status in
-            if state.fed {
-                status.pointee = .noDataNow
-                return nil
-            }
-            state.fed = true
-            status.pointee = .haveData
-            return buffer
-        }
-        guard err == nil, out.frameLength > 0, let ptr = out.int16ChannelData?[0] else { return nil }
-        return Data(bytes: ptr, count: Int(out.frameLength) * MemoryLayout<Int16>.size)
     }
 }

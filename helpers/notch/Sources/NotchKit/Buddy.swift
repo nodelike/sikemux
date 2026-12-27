@@ -34,10 +34,17 @@ final class BuddyArt {
 
     static let shared = BuddyArt()
 
+    private struct PackArchive {
+        let data: Data
+        let segments: [Range<Int>]
+    }
+
     private static let packsById: [String: BuddyPackData] = Dictionary(
         uniqueKeysWithValues: buddyPacks.map { ($0.id, $0) }
     )
     private static let fullBox = "0 0 24 24"
+    private static let maxCache = 256
+    private static var packCache: [String: PackArchive] = [:]
 
     private var drawn: [String: Art] = [:]
     private var styled: [String: AgentFace] = [:]
@@ -48,6 +55,7 @@ final class BuddyArt {
         guard let markup = Self.svg(face, state: state),
               let art = Self.read(markup)
         else { return nil }
+        if drawn.count >= Self.maxCache { drawn.removeAll(keepingCapacity: true) }
         drawn[key] = art
         return art
     }
@@ -57,6 +65,7 @@ final class BuddyArt {
         let key = "\(agentId) \(pack) \(shape)"
         if let face = styled[key] { return face }
         guard let face = Self.resolveFace(agentId: agentId, pack: pack, shape: shape) else { return nil }
+        if styled.count >= Self.maxCache { styled.removeAll(keepingCapacity: true) }
         styled[key] = face
         return face
     }
@@ -68,10 +77,14 @@ final class BuddyArt {
         else { return nil }
         let colorIndex = ((face.color % pack.colors) + pack.colors) % pack.colors
         let entryIndex = (shapeIndex * pack.colors + colorIndex) * BuddyState.allCases.count + state.slotIndex
-        guard let encoded = Data(base64Encoded: pack.compressed),
-              let inflated = try? (encoded as NSData).decompressed(using: .zlib) as Data,
-              let inner = nthSegment(in: inflated, index: entryIndex)
+        guard let archive = packArchive(for: pack),
+              entryIndex >= 0, entryIndex < archive.segments.count
         else { return nil }
+        let range = archive.segments[entryIndex]
+        let inner = archive.data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            return String(decoding: bytes[range], as: UTF8.self)
+        }
         let sparkle: String
         if state == .done {
             let parts = face.box.split(separator: " ").compactMap { Double($0) }
@@ -118,26 +131,54 @@ final class BuddyArt {
         return h
     }
 
-    private static func nthSegment(in data: Data, index target: Int) -> String? {
-        data.withUnsafeBytes { raw in
+    private static func packArchive(for pack: BuddyPackData) -> PackArchive? {
+        if let cached = packCache[pack.id] { return cached }
+        guard let encoded = Data(base64Encoded: pack.compressed),
+              let inflated = try? (encoded as NSData).decompressed(using: .zlib) as Data
+        else { return nil }
+        var segments: [Range<Int>] = []
+        inflated.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
-            var current = 0
             var start = 0
             for i in 0..<bytes.count where bytes[i] == 0 {
-                if current == target {
-                    return String(decoding: bytes[start..<i], as: UTF8.self)
-                }
-                current += 1
+                segments.append(start..<i)
                 start = i + 1
             }
-            guard current == target else { return nil }
-            return String(decoding: bytes[start..<bytes.count], as: UTF8.self)
+            segments.append(start..<bytes.count)
         }
+        let archive = PackArchive(data: inflated, segments: segments)
+        packCache[pack.id] = archive
+        return archive
     }
 
     private static func read(_ svg: String) -> Art? {
         #if canImport(AppKit)
-        NSImage(data: Data(svg.utf8))
+        autoreleasepool {
+            guard let vector = NSImage(data: Data(svg.utf8)),
+                  vector.size.width > 0, vector.size.height > 0
+            else { return nil }
+            let scale = max(1, ceil(96 / max(vector.size.width, vector.size.height)))
+            let width = max(1, Int((vector.size.width * scale).rounded(.up)))
+            let height = max(1, Int((vector.size.height * scale).rounded(.up)))
+            guard let context = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            ) else { return vector }
+            context.scaleBy(x: scale, y: scale)
+            let graphics = NSGraphicsContext(cgContext: context, flipped: false)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = graphics
+            graphics.imageInterpolation = .high
+            vector.draw(in: NSRect(origin: .zero, size: vector.size), from: .zero, operation: .copy, fraction: 1)
+            NSGraphicsContext.restoreGraphicsState()
+            guard let cgImage = context.makeImage() else { return vector }
+            return NSImage(cgImage: cgImage, size: vector.size)
+        }
         #else
         SVGDrawing(svg)
         #endif
@@ -240,6 +281,7 @@ final class BuddyFigureView: NSView {
         let scale: CGFloat
     }
 
+    private static let maxImageCache = 256
     private static var imageCache: [RenderKey: CGImage] = [:]
 
     private let imageLayer = CALayer()
@@ -346,7 +388,10 @@ final class BuddyFigureView: NSView {
         renderedKey = key
         let image = Self.imageCache[key] ?? {
             let rendered = Self.rasterize(art, size: figureSize, scale: scale)
-            if let rendered { Self.imageCache[key] = rendered }
+            if let rendered {
+                if Self.imageCache.count >= Self.maxImageCache { Self.imageCache.removeAll(keepingCapacity: true) }
+                Self.imageCache[key] = rendered
+            }
             return rendered
         }()
         CATransaction.begin()

@@ -64,11 +64,6 @@ impl Asks {
             .map(|(_, asked)| asked.clone())
     }
 
-    /// The project's latest questions and answers, newest first.
-    pub(super) fn kept(&self, project: &str) -> Vec<AskEntry> {
-        self.log.read(project, super::messages::log::MAX_READ)
-    }
-
     pub(super) fn keep(&self, project: &str, about: &str, asked: AskEntry) {
         self.log.append(project, asked.at, &asked);
         self.recent.locked().push((about.to_owned(), asked));

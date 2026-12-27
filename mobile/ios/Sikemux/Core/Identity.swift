@@ -70,7 +70,11 @@ final class Identity {
             if self.network.updateRequired != nil {
                 throw MobileError.Outdated(macIsOlder: false)
             }
-            let made = try await Device.create(identity: me, relays: await self.network.relaySettings())
+            let made = try await Device.createForServer(
+                serverId: self.serverId.rawValue,
+                identity: me,
+                relays: await self.network.relaySettings()
+            )
             if self.generation != gen {
                 Task { await made.close() }
                 throw MobileError.Connection(message: String(localized: "The network changed."))
@@ -209,6 +213,7 @@ final class Identity {
         Keychain.app.delete(keyItem)
         Keychain.app.delete(replacedKeysItem)
         identity = nil
+        clearServerDirectCache(serverId: serverId.rawValue)
         await goOffline()?.value
     }
 

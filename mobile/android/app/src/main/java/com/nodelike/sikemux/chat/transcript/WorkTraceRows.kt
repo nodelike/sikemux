@@ -22,8 +22,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
@@ -57,8 +55,9 @@ internal val TRACE_WORDS_START = TRACE_ICON_WIDTH + TRACE_GAP
 // Room for `2m 12s`, so every time down the trace stands in one column.
 internal val TRACE_TOOK_WIDTH = 38.dp
 
-// The space between the line's mark, which the spine drops from, and what hangs off it.
+// The space between the line's mark, which the rail drops from, and what hangs off it.
 internal val TRACE_RAIL_GAP = 8.dp
+internal val TRACE_INSET = TRACE_NODE_WIDTH + TRACE_RAIL_GAP
 
 // Nothing in a trace or on its line says how long it took until that is a second.
 internal const val SHORTEST_TIME_MS = 1_000L
@@ -76,44 +75,53 @@ internal data class TraceScope(
     val verb: Dp,
 )
 
-// A run of a turn's work, one line to each thing. Under the turn's line it hangs off a spine; drawn in place it stands
-// on the column's own edge.
+// How far under a line's top its mark stands.
+private val CALL_MIDDLE = TRACE_ROW_HEIGHT / 2
+private val THOUGHT_MIDDLE = 14.dp
+private val PROSE_MIDDLE = 12.dp
+
+// Room over a thought that comes after something, so it reads with the calls it leads to.
+private val THOUGHT_ABOVE = 5.dp
+
+private fun Modifier.thoughtMark(
+    rail: TraceRail,
+    first: Boolean,
+    live: Boolean = false,
+): Modifier = padding(top = if (first) 0.dp else THOUGHT_ABOVE).traceMark(rail, TraceMark.DOT, THOUGHT_MIDDLE, live)
+
+// A run of a turn's work, one line to each thing, hung off the rail.
 @Composable
 internal fun TraceGroup(
     group: PartGroup.Trace,
     live: Boolean,
     scope: TraceScope,
+    fromAbove: Boolean,
+    below: Boolean,
     single: @Composable (ChatPart) -> Unit,
 ) {
-    val spine = SikemuxTheme.palette.borderStrong
-    val rail =
-        if (group.tucked) {
-            Modifier
-                .drawBehind {
-                    val x = (TRACE_NODE_WIDTH / 2).toPx()
-                    drawLine(spine, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1.dp.toPx())
-                }
-                .padding(start = TRACE_NODE_WIDTH + TRACE_RAIL_GAP)
-        } else {
-            Modifier
-        }
+    val rail = rememberTraceRail()
     val whole = scope.ctx.detail.normalized() == ChatDetail.FULL
-    Column(modifier = Modifier.fillMaxWidth().then(rail)) {
+    Column(modifier = Modifier.fillMaxWidth().traceRail(rail, fromAbove, below).padding(start = TRACE_INSET)) {
         group.parts.forEachIndexed { index, part ->
             key(part.partId) {
+                val last = live && index == group.parts.lastIndex
+                val tick = Modifier.traceMark(rail, TraceMark.TICK, CALL_MIDDLE, last)
                 when (part) {
-                    is ChatPart.Tool -> TraceCallRow(part = part, scope = scope)
+                    is ChatPart.Tool -> TraceCallRow(part = part, scope = scope, modifier = tick)
                     is ChatPart.Thought ->
                         TraceThoughtRow(
                             partId = part.id,
                             text = part.text,
                             tree = part.md,
-                            last = live && index == group.parts.lastIndex,
+                            last = last,
                             whole = whole,
                             scope = scope,
+                            modifier = Modifier.thoughtMark(rail, first = index == 0, live = last),
                         )
-                    is ChatPart.Subagent -> TraceSubagentRow(card = part.subagent, scope = scope)
-                    else -> single(part)
+                    is ChatPart.Subagent -> TraceSubagentRow(card = part.subagent, scope = scope, modifier = tick)
+                    is ChatPart.Text ->
+                        Box(modifier = Modifier.traceMark(rail, TraceMark.TICK, PROSE_MIDDLE, last)) { single(part) }
+                    else -> Box(modifier = tick) { single(part) }
                 }
             }
         }
@@ -126,11 +134,13 @@ internal fun WakeBody(
     rows: List<ChatMessage>,
     whole: Boolean,
     scope: TraceScope,
+    rail: TraceRail,
     modifier: Modifier = Modifier,
 ) {
     val parts = remember(rows) { rows.flatMap { it.parts }.associateBy { it.partId } }
+    val tick = Modifier.traceMark(rail, TraceMark.TICK, CALL_MIDDLE)
     Column(modifier = modifier.fillMaxWidth()) {
-        for (entry in entries) {
+        entries.forEachIndexed { index, entry ->
             when (entry) {
                 is WakeEntry.Thought ->
                     key(entry.partId) {
@@ -142,16 +152,17 @@ internal fun WakeBody(
                             last = false,
                             whole = whole,
                             scope = scope,
+                            modifier = Modifier.thoughtMark(rail, first = index == 0),
                         )
                     }
                 is WakeEntry.Tool ->
                     key(entry.partId) {
                         val part = parts[entry.partId] as? ChatPart.Tool
-                        if (part == null) WakeCallLine(entry, scope) else TraceCallRow(part, scope, entry)
+                        if (part == null) WakeCallLine(entry, scope, tick) else TraceCallRow(part, scope, tick, entry)
                     }
                 is WakeEntry.Subagent ->
                     key(entry.partId) {
-                        TraceSubagentRow(entry.sessionId, entry.name, entry.task, entry.state, scope)
+                        TraceSubagentRow(entry.sessionId, entry.name, entry.task, entry.state, scope, tick)
                     }
                 WakeEntry.Unknown, is WakeEntry.Unrecognised -> Unit
             }
@@ -165,6 +176,7 @@ internal fun WakeBody(
 private fun TraceCallRow(
     part: ChatPart.Tool,
     scope: TraceScope,
+    modifier: Modifier = Modifier,
     wake: WakeEntry.Tool? = null,
 ) {
     val palette = SikemuxTheme.palette
@@ -197,7 +209,7 @@ private fun TraceCallRow(
         } else {
             Modifier
         }
-    Column(modifier = Modifier.fillMaxWidth().alpha(if (stopped) 0.6f else 1f)) {
+    Column(modifier = modifier.fillMaxWidth().alpha(if (stopped) 0.6f else 1f)) {
         TraceCallLine(icon = icon, tint = tint, verb = verb, width = scope.verb, said = said, modifier = tap, end = {
             part.diff?.let { DiffCountsText(adds = it.adds, dels = it.dels) }
             TraceTimes(times = wake?.times ?: row.times)
@@ -232,6 +244,7 @@ private fun TraceCallRow(
 private fun WakeCallLine(
     entry: WakeEntry.Tool,
     scope: TraceScope,
+    modifier: Modifier = Modifier,
 ) {
     val palette = SikemuxTheme.palette
     val about = listOfNotNull(entry.target, entry.detail).joinToString(" ")
@@ -242,6 +255,7 @@ private fun WakeCallLine(
         verb = entry.verb,
         width = scope.verb,
         said = listOfNotNull(entry.category, "${entry.verb} $about", time).joinToString(", "),
+        modifier = modifier,
         end = {
             TraceTimes(times = entry.times)
             TraceTime(time = time, runningSince = null)

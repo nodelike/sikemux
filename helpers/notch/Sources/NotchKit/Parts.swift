@@ -1,5 +1,47 @@
 import AppKit
+import Observation
 import SwiftUI
+
+/// One shared timer for all relative timestamps and wait rings while the open island is on screen.
+@Observable
+final class LiveClock {
+    private(set) var fast = Date()
+    private(set) var slow = Date()
+    private(set) var halfMinute = Date()
+
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var ticks = 0
+
+    deinit { stop() }
+
+    func start() {
+        stop()
+        let now = Date()
+        fast = now
+        slow = now
+        halfMinute = now
+        ticks = 0
+        let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.ticks += 1
+            let now = Date()
+            self.fast = now
+            if self.ticks % 15 == 0 { self.slow = now }
+            if self.ticks % 30 == 0 { self.halfMinute = now }
+        }
+        timer.tolerance = 0.2
+        self.timer = timer
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var liveClock: LiveClock? = nil
+}
 
 /// The rail's state marks: a twinkling grid while working, an amber dot that
 /// rings twice when it starts needing you, a purple dot when done, a red one when it failed.
@@ -50,6 +92,7 @@ private struct WaitRing: View {
 struct TurnMark: View {
     let mark: Mark
     let turn: TurnState?
+    @Environment(\.liveClock) private var clock
 
     private var hasWaitRing: Bool {
         guard let turn, turn.state == .waiting, let wait = turn.wait else { return false }
@@ -68,12 +111,20 @@ struct TurnMark: View {
     var body: some View {
         Group {
             if hasWaitRing {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    content(at: context.date)
+                if let clock {
+                    content(at: clock.fast)
+                } else {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        content(at: context.date)
+                    }
                 }
             } else if hasMinuteLabel {
-                TimelineView(.periodic(from: .now, by: 15)) { context in
-                    content(at: context.date)
+                if let clock {
+                    content(at: clock.slow)
+                } else {
+                    TimelineView(.periodic(from: .now, by: 15)) { context in
+                        content(at: context.date)
+                    }
                 }
             } else {
                 StateMark(mark: mark)
@@ -435,17 +486,28 @@ struct HoverCapsule<Label: View>: View {
 /// How long until a trigger wakes the agent, in the rail's tight column, rounded up: `now`, `1m`, `3h`, `4d`.
 struct TriggerTime: View {
     let at: Date
+    @Environment(\.liveClock) private var clock
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { context in
-            HStack(spacing: 3) {
-                IconView(icon: Icons.timer, size: 11).foregroundStyle(Theme.command)
-                Text(Self.format(at, context.date)).font(Theme.ui(11, .medium)).monospacedDigit().foregroundStyle(Theme.ink)
+        Group {
+            if let clock {
+                row(at: clock.halfMinute)
+            } else {
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    row(at: context.date)
+                }
             }
         }
         .fixedSize()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("A trigger wakes it in \(Self.format(at, .now))")
+    }
+
+    private func row(at date: Date) -> some View {
+        HStack(spacing: 3) {
+            IconView(icon: Icons.timer, size: 11).foregroundStyle(Theme.command)
+            Text(Self.format(at, date)).font(Theme.ui(11, .medium)).monospacedDigit().foregroundStyle(Theme.ink)
+        }
     }
 
     static func format(_ at: Date, _ now: Date) -> String {
@@ -460,20 +522,29 @@ struct TriggerTime: View {
 struct SinceText: View {
     let mark: Mark
     let since: Date?
+    @Environment(\.liveClock) private var clock
 
-    private var interval: TimeInterval {
-        (mark == .done || mark == .failed) ? 15 : 1
-    }
+    private var isSlow: Bool { mark == .done || mark == .failed }
+
+    private var interval: TimeInterval { isSlow ? 15 : 1 }
 
     var body: some View {
         if since != nil {
-            TimelineView(.periodic(from: .now, by: interval)) { context in
-                Text(Self.format(mark, since, context.date))
-                    .font(Theme.ui(11.5))
-                    .monospacedDigit()
-                    .foregroundStyle(Theme.inkFaint)
+            if let clock {
+                label(at: isSlow ? clock.slow : clock.fast)
+            } else {
+                TimelineView(.periodic(from: .now, by: interval)) { context in
+                    label(at: context.date)
+                }
             }
         }
+    }
+
+    private func label(at date: Date) -> some View {
+        Text(Self.format(mark, since, date))
+            .font(Theme.ui(11.5))
+            .monospacedDigit()
+            .foregroundStyle(Theme.inkFaint)
     }
 
     static func format(_ mark: Mark, _ since: Date?, _ now: Date) -> String {

@@ -15,10 +15,12 @@ use gpui_kit::{
     SystemMenuType, Window,
 };
 use serde::Deserialize;
-use tokio::sync::mpsc;
 
-use crate::core::Ask;
-use crate::workbench::actions::{applies, Applies, CommandId, QuitAndStopEverything, ReportBug};
+use crate::core::Asks;
+use crate::workbench::actions::{
+    applies, Applies, CheckForUpdates, CloseWindow, CommandId, FocusMode, NewWindow, OpenCommands,
+    QuitAndStopEverything, ReportBug, ToggleAgentsRail, ToggleSettings, ToggleSideRail,
+};
 
 static TABLE: &str = include_str!("../../crates/sikemux-core/src/assets/keybindings.json");
 
@@ -153,7 +155,7 @@ pub struct Keymap {
     actions: BTreeMap<String, String>,
     overrides: Option<BTreeMap<String, Option<String>>>,
     /// Where each command the person runs is told, for the usage report.
-    used: mpsc::UnboundedSender<Ask>,
+    used: Asks,
 }
 
 /// One of the project in front's sikemux.json actions, run by the shortcut it gives itself.
@@ -224,7 +226,7 @@ impl Global for Keymap {}
 
 /// Tells the core through `asks` each command the person runs, by its keys, the deck or a
 /// click, for the usage report. The core keeps count of only some of them.
-pub fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
+pub fn install(asks: Asks, cx: &mut App) {
     cx.set_global(Keymap {
         bound: BTreeMap::new(),
         actions: BTreeMap::new(),
@@ -278,7 +280,6 @@ pub fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
         KeyBinding::new("escape", CancelRetitle, Some("Retitle > Input")),
     ]);
     bind(&BTreeMap::new(), cx);
-    cx.set_menus(menus());
 }
 
 /// Binds every command to the person's keys, else its default, again whenever they change.
@@ -329,6 +330,12 @@ pub fn bind(overrides: &BTreeMap<String, Option<String>>, cx: &mut App) {
     let keymap = cx.global_mut::<Keymap>();
     keymap.bound = bound;
     keymap.overrides = Some(overrides.clone());
+    show_menus(cx);
+}
+
+/// Puts up the menu bar in the language spoken now, beside the keys bound now.
+pub fn show_menus(cx: &mut App) {
+    cx.set_menus(menus());
 }
 
 /// Does what command `id` does, as its shortcut would; nothing while no part of the app has it.
@@ -612,48 +619,68 @@ fn menus() -> Vec<Menu> {
         Menu {
             name: "Sikemux".into(),
             items: vec![
-                MenuItem::action("About Sikemux", About),
+                MenuItem::action(t!("About Sikemux"), About),
+                MenuItem::action(t!("Check for Updates…"), CheckForUpdates),
                 MenuItem::separator(),
-                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::action(t!("Settings…"), ToggleSettings),
                 MenuItem::separator(),
-                MenuItem::action("Hide Sikemux", Hide),
-                MenuItem::action("Hide Others", HideOthers),
-                MenuItem::action("Show All", ShowAll),
+                MenuItem::os_submenu(t!("Services"), SystemMenuType::Services),
                 MenuItem::separator(),
-                MenuItem::action("Quit Sikemux", Quit),
-                MenuItem::action("Quit and Stop Everything", QuitAndStopEverything),
+                MenuItem::action(t!("Hide Sikemux"), Hide),
+                MenuItem::action(t!("Hide Others"), HideOthers),
+                MenuItem::action(t!("Show All"), ShowAll),
+                MenuItem::separator(),
+                MenuItem::action(t!("Quit Sikemux"), Quit),
+                MenuItem::action(t!("Quit and Stop Everything"), QuitAndStopEverything),
             ],
             disabled: false,
         },
         Menu {
-            name: "Edit".into(),
+            name: t!("File").into(),
             items: vec![
-                MenuItem::os_action("Undo", Undo, OsAction::Undo),
-                MenuItem::os_action("Redo", Redo, OsAction::Redo),
-                MenuItem::separator(),
-                MenuItem::os_action("Cut", Cut, OsAction::Cut),
-                MenuItem::os_action("Copy", Copy, OsAction::Copy),
-                MenuItem::os_action("Paste", Paste, OsAction::Paste),
-                MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+                MenuItem::action(t!("New Window"), NewWindow),
+                MenuItem::action(t!("Close Window"), CloseWindow),
             ],
             disabled: false,
         },
         Menu {
-            name: "View".into(),
-            items: vec![MenuItem::action("Enter Full Screen", ToggleFullScreen)],
+            name: t!("Edit").into(),
+            items: vec![
+                MenuItem::os_action(t!("Undo"), Undo, OsAction::Undo),
+                MenuItem::os_action(t!("Redo"), Redo, OsAction::Redo),
+                MenuItem::separator(),
+                MenuItem::os_action(t!("Cut"), Cut, OsAction::Cut),
+                MenuItem::os_action(t!("Copy"), Copy, OsAction::Copy),
+                MenuItem::os_action(t!("Paste"), Paste, OsAction::Paste),
+                MenuItem::os_action(t!("Select All"), SelectAll, OsAction::SelectAll),
+            ],
             disabled: false,
         },
         Menu {
+            name: t!("View").into(),
+            items: vec![
+                MenuItem::action(t!("Command Deck"), OpenCommands),
+                MenuItem::separator(),
+                MenuItem::action(t!("Show or Hide Side Rail"), ToggleSideRail),
+                MenuItem::action(t!("Show or Hide Agents Rail"), ToggleAgentsRail),
+                MenuItem::action(t!("Focus Mode"), FocusMode),
+                MenuItem::separator(),
+                MenuItem::action(t!("Enter Full Screen"), ToggleFullScreen),
+            ],
+            disabled: false,
+        },
+        Menu {
+            // Not said in other languages: the Mac lists open windows under the menu of this name.
             name: "Window".into(),
             items: vec![
-                MenuItem::action("Minimize", Minimize),
-                MenuItem::action("Zoom", Zoom),
+                MenuItem::action(t!("Minimize"), Minimize),
+                MenuItem::action(t!("Zoom"), Zoom),
             ],
             disabled: false,
         },
         Menu {
-            name: "Help".into(),
-            items: vec![MenuItem::action("Report a Bug…", ReportBug)],
+            name: t!("Help").into(),
+            items: vec![MenuItem::action(t!("Report a Bug…"), ReportBug)],
             disabled: false,
         },
     ]

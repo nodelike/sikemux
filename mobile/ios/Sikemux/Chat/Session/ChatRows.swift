@@ -1,7 +1,7 @@
 import Foundation
 
 /// A chat as the phone holds it: how it stands, its rows, and each subagent's own rows.
-struct ChatRows: Codable, Equatable {
+struct ChatRows: Codable, Equatable, Sendable {
     /// The head as the core last sent it, field by field, so a change of some fields keeps the rest.
     private(set) var headFields: [String: JSONValue]
     private(set) var head: ChatHead
@@ -88,7 +88,7 @@ struct ChatRows: Codable, Equatable {
 }
 
 /// What a batch of the core's changes touched, so the transcript redraws only those rows.
-struct Touched {
+struct Touched: Sendable {
     var rows = Set<String>()
     /// The rows were replaced or cut, so every one is drawn again.
     var all = false
@@ -104,48 +104,56 @@ struct Touched {
 extension ChatRows {
     /// The chat with the core's changes made.
     mutating func apply(_ changes: [ChatChange], touched: inout Touched) {
-        for change in changes { apply(change, touched: &touched) }
+        var index: [String: Int]? = changes.count > 1 ? Self.buildIndex(messages) : nil
+        for change in changes { apply(change, touched: &touched, index: &index) }
     }
 
-    private mutating func apply(_ change: ChatChange, touched: inout Touched) {
+    private static func buildIndex(_ rows: [ChatMessage]) -> [String: Int] {
+        var map = [String: Int](minimumCapacity: rows.count)
+        for (at, row) in rows.enumerated() { map[row.id] = at }
+        return map
+    }
+
+    private mutating func apply(_ change: ChatChange, touched: inout Touched, index: inout [String: Int]?) {
         switch change {
         case .head(let head):
             mergeHead(head.set)
             touched.head = true
         case .row(let change):
-            within(change.in, &touched, change.row.id) { rows in
-                if let at = rows.lastIndex(where: { $0.id == change.row.id }) {
-                    rows[at] = change.row
+            if change.in == nil, index != nil {
+                if let at = index?[change.row.id] {
+                    messages[at] = change.row
                 } else {
-                    rows.append(change.row)
+                    index?[change.row.id] = messages.count
+                    messages.append(change.row)
+                }
+                touched.rows.insert(change.row.id)
+            } else {
+                within(change.in, &touched, change.row.id) { rows in
+                    if let at = rows.lastIndex(where: { $0.id == change.row.id }) {
+                        rows[at] = change.row
+                    } else {
+                        rows.append(change.row)
+                    }
                 }
             }
         case .part(let change):
-            within(change.in, &touched, change.row) { rows in
-                guard let at = rows.lastIndex(where: { $0.id == change.row }) else { return }
-                if let index = rows[at].parts.firstIndex(where: { $0.id == change.part.id }) {
-                    rows[at].parts[index] = change.part
+            editRow(change.in, change.row, &touched, index) { row in
+                if let at = row.parts.firstIndex(where: { $0.id == change.part.id }) {
+                    row.parts[at] = change.part
                 } else {
-                    rows[at].parts.append(change.part)
+                    row.parts.append(change.part)
                 }
             }
         case .text(let change):
-            within(change.in, &touched, change.row) { rows in
-                guard let at = rows.lastIndex(where: { $0.id == change.row }),
-                    let index = rows[at].parts.firstIndex(where: { $0.id == change.part })
-                else { return }
-                rows[at].parts[index].append(change.text, change.md)
+            editRow(change.in, change.row, &touched, index) { row in
+                guard let at = row.parts.firstIndex(where: { $0.id == change.part }) else { return }
+                row.parts[at].append(change.text, change.md)
             }
         case .set(let change):
-            within(change.in, &touched, change.row) { rows in
-                guard let at = rows.lastIndex(where: { $0.id == change.row }),
-                    case .object(var fields) = encodeJSON(rows[at]),
-                    case .object(let set) = change.set
-                else { return }
-                for (key, value) in set {
-                    if value == .null { fields[key] = nil } else { fields[key] = value }
-                }
-                if let row: ChatMessage = decodeJSON(.object(fields)) { rows[at] = row }
+            guard case .object(let set) = change.set else { return }
+            editRow(change.in, change.row, &touched, index) { row in
+                Self.patchMessage(&row, patch: set)
             }
         case .keep(let keep):
             let kept = Set(keep.rows)
@@ -154,17 +162,91 @@ extension ChatRows {
             } else {
                 messages = []
             }
+            if index != nil { index = Self.buildIndex(messages) }
             touched.all = true
         case .drop(let drop):
-            if let at = messages.firstIndex(where: { $0.id == drop.from }) { messages.removeSubrange(at...) }
+            if let at = messages.firstIndex(where: { $0.id == drop.from }) {
+                messages.removeSubrange(at...)
+                if index != nil { index = Self.buildIndex(messages) }
+            }
             touched.all = true
         case .view(let view):
             self = ChatRows(view: view.view)
+            if index != nil { index = Self.buildIndex(messages) }
             touched.all = true
             touched.head = true
         case .unknown:
             break
         }
+    }
+
+    private mutating func editRow(
+        _ session: String?, _ rowId: String, _ touched: inout Touched, _ index: [String: Int]?,
+        _ edit: (inout ChatMessage) -> Void
+    ) {
+        if let session {
+            var rows = subagentRows[session] ?? []
+            if let at = rows.lastIndex(where: { $0.id == rowId }) {
+                edit(&rows[at])
+                subagentRows[session] = rows
+            }
+            touched.head = true
+            return
+        }
+        let at = index != nil ? index?[rowId] : messages.lastIndex(where: { $0.id == rowId })
+        if let at { edit(&messages[at]) }
+        touched.rows.insert(rowId)
+    }
+
+    /// Patches known ChatMessage fields directly instead of round-tripping large PartTree ASTs through JSON.
+    private static func patchMessage(_ row: inout ChatMessage, patch: [String: JSONValue]) {
+        guard !patch.isEmpty else { return }
+        var next = row
+        for (key, value) in patch {
+            switch key {
+            case "id": guard decodeField(value, into: &next.id) else { return }
+            case "role": guard decodeField(value, into: &next.role) else { return }
+            case "promptId": guard decodeOptional(value, into: &next.promptId) else { return }
+            case "parts": guard decodeField(value, into: &next.parts) else { return }
+            case "attachments": guard decodeOptional(value, into: &next.attachments) else { return }
+            case "context": guard decodeOptional(value, into: &next.context) else { return }
+            case "spans": guard decodeOptional(value, into: &next.spans) else { return }
+            case "letters": guard decodeOptional(value, into: &next.letters) else { return }
+            case "sentAt": guard decodeOptional(value, into: &next.sentAt) else { return }
+            case "endedAt": guard decodeOptional(value, into: &next.endedAt) else { return }
+            case "opensTurn": guard decodeOptional(value, into: &next.opensTurn) else { return }
+            case "meta": guard decodeOptional(value, into: &next.meta) else { return }
+            case "fold": guard decodeOptional(value, into: &next.fold) else { return }
+            case "team": guard decodeOptional(value, into: &next.team) else { return }
+            case "chips": guard decodeOptional(value, into: &next.chips) else { return }
+            case "named": guard decodeOptional(value, into: &next.named) else { return }
+            case "leftOut": guard decodeOptional(value, into: &next.leftOut) else { return }
+            case "fromEvent": guard decodeOptional(value, into: &next.fromEvent) else { return }
+            case "ask": guard decodeOptional(value, into: &next.ask) else { return }
+            default:
+                guard case .object(var fields) = encodeJSON(row) else { return }
+                for (k, v) in patch { fields[k] = v == .null ? nil : v }
+                if let merged: ChatMessage = decodeJSON(.object(fields)) { row = merged }
+                return
+            }
+        }
+        row = next
+    }
+
+    private static func decodeField<T: Decodable>(_ value: JSONValue, into target: inout T) -> Bool {
+        guard let decoded: T = decodeJSON(value) else { return false }
+        target = decoded
+        return true
+    }
+
+    private static func decodeOptional<T: Decodable>(_ value: JSONValue, into target: inout T?) -> Bool {
+        if value == .null {
+            target = nil
+            return true
+        }
+        guard let decoded: T = decodeJSON(value) else { return false }
+        target = decoded
+        return true
     }
 
     private mutating func within(

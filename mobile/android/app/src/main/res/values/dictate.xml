@@ -1,0 +1,11 @@
+<resources>
+  <string name="sikemux_dictate_tile">Dictate</string>
+  <string name="sikemux_mic_widget">Dictate</string>
+  <string name="sikemux_mic_widget_wide">Dictate to a project</string>
+  <string name="sikemux_mic_description">Tap and talk. Your words wait in the chat for you to send.</string>
+  <string name="sikemux_mic_chief">\@Chief</string>
+  <color name="sikemux_mic_ground">#F7FFFFFF</color>
+  <color name="sikemux_mic_edge">#14000000</color>
+  <color name="sikemux_mic_ink">#1B1A20</color>
+  <color name="sikemux_mic_secondary">#5C5966</color>
+</resources>

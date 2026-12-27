@@ -43,7 +43,7 @@ private val TREE_INDENT = 22.dp
 private val TREE_BRANCH_LENGTH = 8.dp
 private val TREE_CORNER_RADIUS = 4.dp
 private val TREE_DROP_CLEARANCE = 12.dp
-private val TREE_OVERLAP = 2.dp
+private val TREE_OVERLAP = 0.5.dp
 
 @Composable
 fun TreeLines(

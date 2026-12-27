@@ -19,7 +19,6 @@ use sikemux_wire::protocol::{AgentStatus, ChatInfo, ChatState, SessionInfo};
 use crate::cli::protocol::HarnessRequest;
 
 use super::connection::blocking;
-use super::workspace::project_of;
 use super::Core;
 
 /// The terminals of agents that have no chat here, the agent's id with each.
@@ -111,13 +110,12 @@ fn stands(status: AgentStatus, unstarted: bool, has_mail: bool) -> AgentStatus {
 /// puts them. Reads the disk to place agents in projects.
 pub(crate) fn listed(core: &Core) -> Vec<Listed> {
     let (chats, sessions) = core.ranked_infos();
-    let projects = core.workspaces().project_paths();
     let place = |agent_id: &str, cwd: Option<&std::path::Path>| {
         core.names()
             .get(agent_id)
             .map(|named| (named.project, named.parent))
             .unwrap_or_else(|| {
-                let project = cwd.map_or_else(String::new, |cwd| project_of(cwd, &projects));
+                let project = cwd.map_or_else(String::new, |cwd| core.workspaces().project_of(cwd));
                 (project, None)
             })
     };
@@ -413,7 +411,7 @@ fn line(row: &Value) -> String {
 }
 
 fn shared_org_summary(core: &Core, project: &str) -> Option<Value> {
-    let shared = super::shares::effective_shared_org(core, project)?;
+    let shared = super::shares::project_shared_org(core, project)?;
     let mut out = json!({ "id": shared.org, "name": shared.name });
     if super::shares::paused(core, project) {
         if let Some(fields) = out.as_object_mut() {
@@ -1082,14 +1080,8 @@ pub(crate) fn check_space_access(
     let target_space = core
         .workspaces()
         .space_of_path(std::path::Path::new(target_project));
-    let caller_org = caller_space
-        .as_ref()
-        .and_then(|space| space.org_id.clone())
-        .or_else(|| super::shares::effective_shared_org(core, caller_project).map(|org| org.org));
-    let target_org = target_space
-        .as_ref()
-        .and_then(|space| space.org_id.clone())
-        .or_else(|| super::shares::effective_shared_org(core, target_project).map(|org| org.org));
+    let caller_org = super::shares::boundary_org_id(core, caller_project);
+    let target_org = super::shares::boundary_org_id(core, target_project);
 
     if caller_org != target_org {
         return Err(
@@ -1400,10 +1392,14 @@ pub(crate) fn reaches(core: &Core, agent: &Listed, project: &str, caller: &str) 
         return false;
     }
     if let Some(space) = core.workspaces().space_of_chief(caller) {
+        let agent_path = std::path::Path::new(&agent.project);
         if core
             .workspaces()
-            .space_of_path(std::path::Path::new(&agent.project))
+            .space_of_path(agent_path)
             .is_some_and(|other| other.id == space.id)
+            || super::project_mgmt::scoped_projects_for_space(core, &space)
+                .iter()
+                .any(|p| p.path == agent_path || p.path.to_string_lossy() == agent.project)
         {
             return true;
         }
@@ -1420,22 +1416,37 @@ fn space_chief_summary(core: &Core, caller: &str) -> Option<Value> {
         return None;
     }
     let space = core.workspaces().space_of_chief(caller)?;
-    let projects: Vec<Value> = core
-        .workspaces()
-        .projects_in_space(&space.id)
+    let projects: Vec<Value> = super::project_mgmt::scoped_projects_for_space(core, &space)
         .into_iter()
         .map(|project| {
-            json!({
+            let org_affinity = super::org_catalog::sync::compute_org_affinity(core, &project);
+            let mut row = json!({
                 "id": project.id,
                 "name": project.name,
                 "path": project.path.to_string_lossy(),
                 "chief": project.chief,
-            })
+            });
+            if let Some(obj) = row.as_object_mut() {
+                if let Some(org_project) = project.org_project {
+                    obj.insert(
+                        "orgProject".to_owned(),
+                        serde_json::to_value(org_project).unwrap_or(Value::Null),
+                    );
+                }
+                if let Some(affinity) = org_affinity {
+                    obj.insert(
+                        "orgAffinity".to_owned(),
+                        serde_json::to_value(affinity).unwrap_or(Value::Null),
+                    );
+                }
+            }
+            row
         })
         .collect();
     Some(json!({
         "id": space.id,
         "name": space.name,
+        "orgId": space.org_id,
         "projects": projects,
     }))
 }

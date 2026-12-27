@@ -1,0 +1,52 @@
+[
+  {
+    "when": "login button is cut off",
+    "steps": [
+      { "think": "The form probably has a fixed width somewhere. I should find where it is set before changing anything.", "perSecond": 200 },
+      { "tool": "Read", "input": { "file_path": "src/auth/LoginForm.tsx" }, "result": "import './LoginForm.css';", "ms": 400 },
+      { "tool": "Grep", "input": { "pattern": "width: 480", "path": "src/auth" }, "result": "src/auth/LoginForm.css:12:  width: 480px;", "ms": 300 },
+      { "say": "The form has a fixed width of 480px, so it overflows on phones. I'll let it fill the screen up to that width, then run the auth tests.", "perSecond": 200 },
+      { "think": "The stylesheet is the only place that sets the width. The auth tests may still pin the old value.", "perSecond": 200 },
+      { "tool": "Edit", "input": { "file_path": "src/auth/LoginForm.css", "old_string": "  width: 480px;", "new_string": "  width: min(480px, 100% - 32px);" }, "result": "The file src/auth/LoginForm.css has been updated.", "ms": 500 },
+      { "tool": "Bash", "input": { "command": "pnpm test src/auth" }, "result": "PASS src/auth/login.test.ts\n\n 12 passed", "ms": 14000 },
+      { "say": "Fixed. The login form now fills the screen up to 480px with a 16px gutter, and the auth tests pass.", "perSecond": 200 }
+    ]
+  },
+  {
+    "when": "signup form",
+    "steps": [
+      { "think": "Same check for the signup form: look for a fixed width in its stylesheet.", "perSecond": 200 },
+      { "tool": "Read", "input": { "file_path": "src/auth/SignupForm.css" }, "result": ".signup { width: 480px; }", "ms": 400 },
+      { "say": "The signup form has the same fixed width, so it is cut off on phones too.", "perSecond": 200, "after": 14000 }
+    ]
+  },
+  {
+    "when": "run every test",
+    "steps": [
+      { "say": "Running the whole suite now.", "perSecond": 200 },
+      { "tool": "Bash", "input": { "command": "pnpm test" }, "result": " 214 passed", "ms": 14000 },
+      { "say": "Every test passes.", "perSecond": 200 }
+    ]
+  },
+  {
+    "when": "the build too",
+    "steps": [
+      { "think": "The build also checks types, so it would catch a bad import.", "perSecond": 200 },
+      { "tool": "Bash", "input": { "command": "pnpm build" }, "result": "Built in 13.2s", "ms": 14000 },
+      { "say": "The build passes too.", "perSecond": 200 }
+    ]
+  },
+  {
+    "when": "share one width",
+    "steps": [
+      { "think": "Both forms could read one width from the theme, but that changes the signup page too.", "perSecond": 200 },
+      { "tool": "Read", "input": { "file_path": "src/theme/spacing.ts" }, "result": "export const formWidth = 480;", "ms": 400 },
+      { "say": "The theme already has a form width both could read.", "perSecond": 200 },
+      { "tool": "Grep", "input": { "pattern": "formWidth", "path": "src" }, "result": "src/theme/spacing.ts:1", "ms": 400 },
+      { "ask": { "questions": [{ "question": "Should both forms read the width from the theme?", "header": "Form width", "options": [
+        { "label": "Share it", "description": "One width for both forms, set in the theme" },
+        { "label": "Keep them apart", "description": "Each form keeps its own width" }
+      ] }] } }
+    ]
+  }
+]

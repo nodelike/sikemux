@@ -40,6 +40,7 @@ internal fun TraceThoughtRow(
     last: Boolean,
     whole: Boolean,
     scope: TraceScope,
+    modifier: Modifier = Modifier,
 ) {
     val words = remember(text) { ChatDetailFolding.plainThought(text) }
     if (words.isEmpty()) return
@@ -69,7 +70,7 @@ internal fun TraceThoughtRow(
         }
     Row(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
-        modifier = tap.fillMaxWidth().padding(start = TRACE_WORDS_START, top = 5.dp, bottom = 5.dp),
+        modifier = modifier.then(tap).fillMaxWidth().padding(vertical = 5.dp),
     ) {
         if (found) {
             ThoughtBody(partId, text.trim(), tree, last, scope, Modifier.weight(1f))

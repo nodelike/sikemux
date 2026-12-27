@@ -4,14 +4,23 @@ use sikemux_view::calls::{CallLink, CallOption};
 
 use super::super::prose::{self, Prose};
 use super::super::*;
-use super::actions::{format_option_label, tiles};
+use super::actions::tiles;
 use super::opened::opened_by;
 use super::{kbd_chip, Page, HERO_PREVIEW_HEIGHT};
 use crate::ui::selectable;
 
+/// The chat whose desk holds the page, and whether it is drawn beside it.
+#[derive(Clone, Copy)]
+pub(super) struct Chat<'a> {
+    pub of: &'a str,
+    pub beside: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn story_card(
     call: &PersonCall,
     why_open: bool,
+    chat: Chat<'_>,
     page: &WeakEntity<Page>,
     through: Through,
     prose: &Prose<'_>,
@@ -27,8 +36,11 @@ pub(super) fn story_card(
             cards.effective_pick(call).cloned(),
         )
     };
-    let open_chat = (!call.asker.agent_id.is_empty()).then(|| {
-        let (bench, agent) = (through.bench.clone(), call.desk().to_owned());
+    let asker = &call.asker.agent_id;
+    let in_view = chat.beside && asker == chat.of;
+    let open_chat = (!asker.is_empty() && !in_view).then(|| {
+        let (bench, target) = (through.bench.clone(), through.target.clone());
+        let (id, asker) = (call.id.clone(), asker.clone());
         Button::new(
             SharedString::from(format!("call-page-chat-{}", call.id)),
             t!("Open chat"),
@@ -38,7 +50,14 @@ pub(super) fn story_card(
         .sized(24., 8., 12.)
         .on_click(move |_, _, cx| {
             bench
-                .update(cx, |bench, cx| bench.open_agent(&agent, cx))
+                .update(cx, |bench, cx| {
+                    // A child agent's desk never holds asks, so its chat opens alone.
+                    if bench.is_child_agent(&asker) {
+                        bench.open_agent_from(&asker, target.clone(), cx);
+                    } else {
+                        bench.open_ask(&id, cx);
+                    }
+                })
                 .ok();
         })
     });
@@ -51,7 +70,12 @@ pub(super) fn story_card(
             .child(div().ml_auto().child(btn))
             .into_any_element()
     });
-    let who = who(call, through, tail, cx);
+    // The banner over a teammate's ask already names its project.
+    let place = (call.from_person.is_none() && !asker.is_empty())
+        .then(|| through.bench.upgrade())
+        .flatten()
+        .map(|bench| bench.read(cx).call_place(through.target.place(), call));
+    let who = who(call, through, place.as_ref(), tail, cx);
     let has_tiles = !call.options.is_empty();
     let question = match has_tiles {
         true => prose.selectable(prose.headline_only("call-page", &call.id, window, cx)),
@@ -437,31 +461,15 @@ fn why_strip_and_drawer(
     t: &Tokens,
     cx: &mut App,
 ) -> Option<gpui_kit::Div> {
-    let pick_detail = call
-        .pick
-        .as_ref()
-        .and_then(|pick| call.options.iter().find(|option| &option.id == pick))
-        .and_then(|option| option.detail.as_deref());
-    let option_details =
-        body_in_drawer && call.options.iter().any(|option| option.detail.is_some());
     let body_moved = body_in_drawer && prose.rendered.body.is_some();
-    let summary_text = pick_detail
-        .or(call.context.as_deref())
+    let summary_text = (call.context.as_deref())
         .or(call.against.as_deref())
         .or_else(|| call.evidence.first().map(|e| e.what.as_str()));
-    let has_drawer = summary_text.is_some()
-        || body_moved
-        || option_details
-        || !call.opened.is_empty()
-        || call.action.is_some();
+    let has_drawer =
+        summary_text.is_some() || body_moved || !call.opened.is_empty() || call.action.is_some();
     if !has_drawer {
         return None;
     }
-    let tag = if call.pick.is_some() {
-        t!("PICK")
-    } else {
-        t!("WHY")
-    };
     let preview_line = summary_text
         .map(|s| s.lines().next().unwrap_or(s).trim().to_owned())
         .unwrap_or_else(|| t!("See context and details").to_owned());
@@ -485,7 +493,7 @@ fn why_strip_and_drawer(
                 .text_size(theme::ui_text(12.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.live)
-                .child(tag),
+                .child(t!("WHY")),
         )
         .child(
             div()
@@ -522,23 +530,6 @@ fn why_strip_and_drawer(
                     cx,
                 ))
         });
-        let options = option_details.then(|| {
-            div().flex().flex_col().gap(px(4.)).children(
-                call.options.iter().enumerate().filter_map(|(ix, option)| {
-                    let detail = option.detail.as_deref()?;
-                    Some(
-                        div()
-                            .text_size(theme::ui_text(12.5))
-                            .line_height(relative(1.45))
-                            .text_color(t.text_tertiary)
-                            .child(selectable::plain(
-                                SharedString::from(format!("call-option-detail-{}-{ix}", call.id)),
-                                format!("{}: {detail}", format_option_label(ix, &option.label)),
-                            )),
-                    )
-                }),
-            )
-        });
         let context = prose.rendered.context.as_ref().map(|context| {
             prose::block(prose.pen.markdown(
                 SharedString::from(format!("call-page-context-{}", call.id)),
@@ -565,7 +556,6 @@ fn why_strip_and_drawer(
             .into_iter()
             .chain(context)
             .chain(against)
-            .chain(options)
             .chain(evidence)
             .collect();
         let reading = (!blocks.is_empty())

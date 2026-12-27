@@ -23,15 +23,16 @@ struct Trouble: View {
         Group {
             if dropped && (!session.rows.messages.isEmpty || signedOut) {
                 VStack(alignment: .leading, spacing: 8) {
-                    said(
-                        Icons.plug,
-                        head.ended?.message.map { String(localized: "This session dropped: \($0)") }
-                            ?? String(localized: "This session dropped."))
                     if signedOut {
-                        Text(
-                            "\(label) isn't signed in on \(hostName). Sign in there, or pick another agent from the model menu."
-                        )
-                        .font(Theme.ui(13)).lineSpacing(3).foregroundStyle(palette.tertiary).padding(.leading, 22)
+                        signInNeeded(
+                            label, said: head.ended?.message,
+                            then: String(
+                                localized: "Then reconnect here, or pick another agent from the model menu."))
+                    } else {
+                        said(
+                            Icons.plug,
+                            head.ended?.message.map { String(localized: "This session dropped: \($0)") }
+                                ?? String(localized: "This session dropped."))
                     }
                     if canAct {
                         actions {
@@ -65,15 +66,14 @@ struct Trouble: View {
                 let hasTurnActions =
                     canAct && (network || resumes || !moves.isEmpty || carryOn != nil || signIn || verifyUrl != nil)
                 VStack(alignment: .leading, spacing: 8) {
-                    said(Icons.warning, shownError)
-                    if network, let details = failure?.details {
-                        Text(details).font(Theme.mono(11.5)).lineSpacing(3).foregroundStyle(palette.tertiary)
-                            .textSelection(.enabled).padding(.leading, 22)
+                    if signIn && verifyUrl == nil {
+                        signInNeeded(
+                            accountName, said: error,
+                            then: String(localized: "Then retry here, or pick another agent from the model menu."))
+                    } else {
+                        said(Icons.warning, shownError)
                     }
-                    if signIn {
-                        Text("Sign in to \(accounts?.account?.label ?? label) on \(hostName), then retry here.")
-                            .font(Theme.ui(13)).lineSpacing(3).foregroundStyle(palette.tertiary).padding(.leading, 22)
-                    }
+                    if network, let details = failure?.details { agentWords(details) }
                     if verifyUrl != nil || hasTurnActions {
                         actions {
                             if network && canAct {
@@ -124,6 +124,32 @@ struct Trouble: View {
         } catch {
             print("sikemux: could not read the chat's accounts: \(error)")
         }
+    }
+
+    /// The agent and the account to sign in to, named as New chat names them where it has several.
+    private var accountName: String {
+        guard let account = accounts?.account else { return label }
+        let named = "\(label) · \(account.label)"
+        let launchers = Hub.shared.live(session.core).view?.workspace.launchers ?? []
+        return launchers.contains { $0.label == named } ? named : label
+    }
+
+    @ViewBuilder
+    private func signInNeeded(_ agent: String, said words: String?, then: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            IconView(icon: AgentNeed.signIn.icon, size: 14).foregroundStyle(palette.tertiary).frame(height: 19)
+            Text(AgentNeed.signIn.title(agent, on: hostName)).font(Theme.ui(13.5, .medium))
+                .foregroundStyle(palette.ink).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        if canAct {
+            Text(then).font(Theme.ui(13)).lineSpacing(3).foregroundStyle(palette.tertiary).padding(.leading, 22)
+        }
+        if let words { agentWords(words) }
+    }
+
+    private func agentWords(_ words: String) -> some View {
+        Text(words).font(Theme.mono(11.5)).lineSpacing(3).foregroundStyle(palette.tertiary)
+            .textSelection(.enabled).padding(.leading, 22)
     }
 
     private func said(_ icon: IconDef, _ text: String) -> some View {

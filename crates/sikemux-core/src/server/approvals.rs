@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use crate::cli::protocol::HarnessRequest;
 
+use super::edits::commit;
 use super::plugins::{self, Gated};
 use super::questions;
 use super::Core;
@@ -26,6 +27,8 @@ use sikemux_view::attention::{OutboundHold, OutboundScope};
 use sikemux_view::questions::QuestionChoice;
 
 const MAX_SETTLE_RESULT_BYTES: usize = 4_096;
+/// Commits a push's card lists; the rest are counted.
+const MAX_PUSH_COMMITS: usize = 10;
 /// Human approval asks can wait for the person to review before expiring.
 const APPROVAL_GRANT_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 
@@ -623,7 +626,7 @@ pub(crate) fn propose_budget_hold(
             label: "Refuse".into(),
             detail: Some("Hold and do not send".into()),
             picture: None,
-            recommended: true,
+            recommended: false,
         },
     ];
     let exact_call_token = issue_exact_call_token(
@@ -719,7 +722,7 @@ pub(crate) fn propose_external_publish(
             label: "Refuse".into(),
             detail: Some("Do not publish externally".into()),
             picture: None,
-            recommended: true,
+            recommended: false,
         },
     ];
     let budget = candidate.map(|cand| budget_record_for(cand, None, &agent_id, &request.project));
@@ -853,7 +856,7 @@ pub(crate) fn propose_mail_send(
             label: "Cancel".into(),
             detail: Some("Keep as draft / do not send".into()),
             picture: None,
-            recommended: true,
+            recommended: false,
         },
     ];
     let budget = candidate.map(|cand| budget_record_for(cand, None, &agent_id, &request.project));
@@ -892,6 +895,654 @@ pub(crate) fn propose_mail_send(
     ))
 }
 
+/// Blocking human approval card for Tier 2 (bulk local / merge / connect_org) and Tier 3
+/// (shared org catalog write) `project.apply` plans.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn propose_project_apply(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    space_badge: &str,
+    tier: u8,
+    summary: &str,
+    diff_lines: &[String],
+    arguments: Value,
+    caller: Caller,
+) -> Result<Value, String> {
+    let agent_id = request
+        .agent_id
+        .clone()
+        .ok_or("this tool needs the calling agent's id")?;
+    let args_hash = hash_arguments(&arguments);
+    let dedup_key = ApprovalDedupKey {
+        agent_id: agent_id.clone(),
+        plugin: "project".to_owned(),
+        method: "project.apply".to_owned(),
+        args_hash: args_hash.clone(),
+    };
+    if has_duplicate_open_approval(core, &dedup_key) {
+        return Ok(json!(
+            "An identical project plan approval request is already open for the person. Stop here and end your turn without retrying: their decision comes to you as a message."
+        ));
+    }
+
+    let tier_label = if tier >= 3 {
+        "Shared Org Change (broadcasts to org members)"
+    } else {
+        "Local Structural / Bulk Change"
+    };
+    let mut lines = vec![
+        format!("Scope: {space_badge}"),
+        format!("Risk: Tier {tier} — {tier_label}"),
+        format!(
+            "Summary: {}",
+            crate::text::clipped(&crate::text::one_line(summary), 180)
+        ),
+    ];
+    for (idx, line) in diff_lines.iter().take(12).enumerate() {
+        lines.push(format!(
+            "{}. {}",
+            idx + 1,
+            crate::text::clipped(&crate::text::one_line(line), 180)
+        ));
+    }
+    if diff_lines.len() > 12 {
+        lines.push(format!(
+            "... and {} more operation(s).",
+            diff_lines.len() - 12
+        ));
+    }
+
+    let header = if tier >= 3 {
+        format!("Approve org project plan ({})", diff_lines.len())
+    } else {
+        format!("Approve project plan ({})", diff_lines.len())
+    };
+    let text = lines.join("\n");
+    let choices = vec![
+        QuestionChoice {
+            label: "Apply plan".into(),
+            detail: Some(if tier >= 3 {
+                "Apply these changes to the shared org catalog now".into()
+            } else {
+                "Apply these workspace project changes now".into()
+            }),
+            picture: None,
+            recommended: false,
+        },
+        QuestionChoice {
+            label: "Refuse".into(),
+            detail: Some("Do not apply any changes".into()),
+            picture: None,
+            recommended: false,
+        },
+    ];
+
+    let exact_call_token = issue_exact_call_token(
+        core,
+        &agent_id,
+        "project",
+        "project.apply",
+        Some("project_apply"),
+        &arguments,
+    )?;
+    let approval = Approval {
+        plugin: "project".to_owned(),
+        method: "project.apply".to_owned(),
+        direct: false,
+        agent_tool: Some("project_apply".to_owned()),
+        agent_id: Some(agent_id.clone()),
+        args_hash: Some(args_hash),
+        budget: None,
+        exact_call_token: Some(exact_call_token),
+        does: vec![Does::Approve, Does::Decline],
+        held: Some(Arc::new(Held { arguments, caller })),
+    };
+    questions::put_to_person(
+        core,
+        &agent_id,
+        &request.project,
+        header,
+        text,
+        choices,
+        approval,
+    )?;
+    core.changed(What::View);
+    Ok(json!(
+        "This project plan requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
+    ))
+}
+
+/// Blocking human approval card for Tier B `org.apply` and `org.project.access` plans.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn propose_org_apply(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    method: &str,
+    agent_tool: &str,
+    scope_badge: &str,
+    summary: &str,
+    seat_delta: i64,
+    diff_lines: &[String],
+    warnings: &[String],
+    arguments: Value,
+    caller: Caller,
+) -> Result<Value, String> {
+    let agent_id = request
+        .agent_id
+        .clone()
+        .ok_or("this tool needs the calling agent's id")?;
+    let args_hash = hash_arguments(&arguments);
+    let dedup_key = ApprovalDedupKey {
+        agent_id: agent_id.clone(),
+        plugin: "org".to_owned(),
+        method: method.to_owned(),
+        args_hash: args_hash.clone(),
+    };
+    if has_duplicate_open_approval(core, &dedup_key) {
+        return Ok(json!(
+            "An identical org plan approval request is already open for the person. Stop here and end your turn without retrying: their decision comes to you as a message."
+        ));
+    }
+
+    let mut lines = vec![
+        format!("Scope: {scope_badge}"),
+        "Risk: Tier B — Org Governance Approval".to_owned(),
+        format!(
+            "Summary: {}",
+            crate::text::clipped(&crate::text::one_line(summary), 180)
+        ),
+    ];
+    if seat_delta != 0 {
+        let sign = if seat_delta > 0 { "+" } else { "" };
+        lines.push(format!("Seat impact: {sign}{seat_delta} seat(s)"));
+    }
+    for warning in warnings.iter().take(6) {
+        lines.push(format!(
+            "Warning: {}",
+            crate::text::clipped(&crate::text::one_line(warning), 180)
+        ));
+    }
+    for (idx, line) in diff_lines.iter().take(12).enumerate() {
+        lines.push(format!(
+            "{}. {}",
+            idx + 1,
+            crate::text::clipped(&crate::text::one_line(line), 180)
+        ));
+    }
+    if diff_lines.len() > 12 {
+        lines.push(format!(
+            "... and {} more operation(s).",
+            diff_lines.len() - 12
+        ));
+    }
+
+    let header = format!("Approve org change plan ({})", diff_lines.len());
+    let text = lines.join("\n");
+    let choices = vec![
+        QuestionChoice {
+            label: "Apply plan".into(),
+            detail: Some("Apply these organization changes now".into()),
+            picture: None,
+            recommended: false,
+        },
+        QuestionChoice {
+            label: "Refuse".into(),
+            detail: Some("Do not apply any changes".into()),
+            picture: None,
+            recommended: false,
+        },
+    ];
+
+    let exact_call_token =
+        issue_exact_call_token(core, &agent_id, "org", method, Some(agent_tool), &arguments)?;
+    let approval = Approval {
+        plugin: "org".to_owned(),
+        method: method.to_owned(),
+        direct: false,
+        agent_tool: Some(agent_tool.to_owned()),
+        agent_id: Some(agent_id.clone()),
+        args_hash: Some(args_hash),
+        budget: None,
+        exact_call_token: Some(exact_call_token),
+        does: vec![Does::Approve, Does::Decline],
+        held: Some(Arc::new(Held { arguments, caller })),
+    };
+    questions::put_to_person(
+        core,
+        &agent_id,
+        &request.project,
+        header,
+        text,
+        choices,
+        approval,
+    )?;
+    core.changed(What::View);
+    Ok(json!(
+        "This org change plan requires the person's confirmation (Tier B) and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
+    ))
+}
+
+/// A push or land waiting on the person: the call, and the commit its card showed.
+#[derive(Serialize, Deserialize)]
+struct HeldPush {
+    project: String,
+    params: Value,
+    head: String,
+}
+
+impl HeldPush {
+    fn request(&self, agent_id: &str) -> HarnessRequest {
+        HarnessRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            project: self.project.clone(),
+            agent_id: Some(agent_id.to_owned()),
+            method: "git.commit".to_owned(),
+            params: self.params.clone(),
+        }
+    }
+}
+
+/// Puts a `git_commit` push or land Auto Mode left to the person on an approval card. What the
+/// call commits or syncs needs no approval, so that is done first and the card shows the result.
+pub(crate) async fn propose_push(
+    core: &Arc<Core>,
+    request: HarnessRequest,
+    why: &str,
+) -> Result<Value, String> {
+    let agent_id = request
+        .agent_id
+        .clone()
+        .ok_or("this tool needs the calling agent's id")?;
+    let mut first = request.clone();
+    let mut params = request.params.clone();
+    if let Some(map) = first.params.as_object_mut() {
+        map.retain(|name, _| !matches!(name.as_str(), "push" | "land" | "force"));
+    }
+    if let Some(map) = params.as_object_mut() {
+        map.retain(|name, _| !matches!(name.as_str(), "message" | "sync"));
+    }
+    let flag = |name: &str| request.params.get(name).and_then(Value::as_bool) == Some(true);
+    let commits = request.params.get("message").is_some_and(Value::is_string);
+    let done = match commits || flag("sync") {
+        true => Some(super::harness::dispatch_within(core, first).await?),
+        false => None,
+    };
+
+    let mut held = HeldPush {
+        project: request.project.clone(),
+        params,
+        head: String::new(),
+    };
+    let going = match (
+        commit::outgoing(core, &held.request(&agent_id)).await,
+        &done,
+    ) {
+        (Ok(going), _) => going,
+        (Err(why), Some(done)) => return Ok(json!({ "done": done, "notSent": why })),
+        (Err(why), None) => return Err(why),
+    };
+    held.head.clone_from(&going.head);
+    let arguments = serde_json::to_value(&held).map_err(|error| error.to_string())?;
+    let answer = |note: &str| match &done {
+        Some(done) => json!({ "done": done, "waiting": note }),
+        None => json!(note),
+    };
+    let args_hash = hash_arguments(&arguments);
+    let dedup_key = ApprovalDedupKey {
+        agent_id: agent_id.clone(),
+        plugin: "git".to_owned(),
+        method: "git.commit".to_owned(),
+        args_hash: args_hash.clone(),
+    };
+    if has_duplicate_open_approval(core, &dedup_key) {
+        return Ok(answer(
+            "This push is already sent to the person to approve. Stop here and end your turn without retrying: what they decide comes to you as a message.",
+        ));
+    }
+
+    let (header, label) = match (flag("force"), flag("land"), flag("push")) {
+        (true, _, _) => (
+            format!("Force-push {} to origin?", going.branch),
+            "Force-push",
+        ),
+        (_, true, true) => (
+            format!("Land {} and push it?", going.branch),
+            "Land and push",
+        ),
+        (_, true, false) => (format!("Land {}?", going.branch), "Land"),
+        _ => (format!("Push {} to origin?", going.branch), "Push"),
+    };
+    let mut lines = vec![format!("From {}", going.checkout.display())];
+    if !going.commits.is_empty() {
+        lines.push("\nNot on origin yet:".to_owned());
+    }
+    lines.extend(
+        (going.commits.iter().take(MAX_PUSH_COMMITS))
+            .map(|commit| format!("- {}", crate::text::clipped(commit, 160))),
+    );
+    if let Some(more @ 1..) = going.commits.len().checked_sub(MAX_PUSH_COMMITS) {
+        lines.push(format!("- and {more} more"));
+    }
+    lines.push(format!("\nAuto Mode left this to you: {why}"));
+    let choices = vec![
+        QuestionChoice {
+            label: label.into(),
+            detail: Some("Just this once".into()),
+            picture: None,
+            recommended: false,
+        },
+        QuestionChoice {
+            label: "Refuse".into(),
+            detail: Some("Leave them on this computer".into()),
+            picture: None,
+            recommended: false,
+        },
+    ];
+    let exact_call_token =
+        issue_exact_call_token(core, &agent_id, "git", "git.commit", None, &arguments)?;
+    let approval = Approval {
+        plugin: "git".to_owned(),
+        method: "git.commit".to_owned(),
+        direct: true,
+        agent_tool: None,
+        agent_id: Some(agent_id.clone()),
+        args_hash: Some(args_hash),
+        budget: None,
+        exact_call_token: Some(exact_call_token),
+        does: vec![Does::Approve, Does::Decline],
+        held: Some(Arc::new(Held {
+            arguments,
+            caller: plugins::caller_of(core, &request),
+        })),
+    };
+    questions::put_to_person(
+        core,
+        &agent_id,
+        &request.project,
+        header,
+        lines.join("\n"),
+        choices,
+        approval,
+    )?;
+    Ok(answer(
+        "Sent to the person to approve. Stop here and end your turn without retrying or asking them again: what they decide comes to you as a message.",
+    ))
+}
+
+/// Puts an `agent_spawn` Auto Mode left to the person on an approval card, which starts the
+/// worker exactly as the agent asked for it.
+pub(crate) fn propose_spawn(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    why: &str,
+) -> Result<Value, String> {
+    let agent_id = request
+        .agent_id
+        .clone()
+        .ok_or("this tool needs the calling agent's id")?;
+    let arguments = serde_json::to_value(request).map_err(|error| error.to_string())?;
+    // The request's own id is new on every try, so it does not tell two calls apart.
+    let args_hash = hash_arguments(&json!({
+        "project": request.project,
+        "params": request.params,
+    }));
+    let dedup_key = ApprovalDedupKey {
+        agent_id: agent_id.clone(),
+        plugin: "agent".to_owned(),
+        method: "agent.spawn".to_owned(),
+        args_hash: args_hash.clone(),
+    };
+    if has_duplicate_open_approval(core, &dedup_key) {
+        return Ok(json!(
+            "This worker is already sent to the person to approve. Stop here and end your turn without retrying: what they decide comes to you as a message."
+        ));
+    }
+    let text_of = |name: &str| {
+        request
+            .params
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let title = crate::text::clipped(
+        &crate::text::one_line(text_of("title").unwrap_or("a worker")),
+        80,
+    );
+    let cli = crate::text::clipped(
+        &crate::text::one_line(text_of("cli").unwrap_or("a helper")),
+        40,
+    );
+    let brief = crate::text::one_line(text_of("prompt").unwrap_or_default());
+    let mut details = Vec::new();
+    for (label, key) in [
+        ("Host", "host"),
+        ("Mode", "mode"),
+        ("Project", "project"),
+        ("Repo", "repo"),
+    ] {
+        if let Some(value) = text_of(key) {
+            details.push(format!(
+                "- {label}: {}",
+                crate::text::clipped(&crate::text::one_line(value), 120)
+            ));
+        }
+    }
+    match (text_of("checkout"), text_of("branch")) {
+        (Some(checkout), Some(branch)) => details.push(format!(
+            "- Checkout: {} (branch {})",
+            crate::text::clipped(&crate::text::one_line(checkout), 40),
+            crate::text::clipped(&crate::text::one_line(branch), 120),
+        )),
+        (Some(checkout), None) => details.push(format!(
+            "- Checkout: {}",
+            crate::text::clipped(&crate::text::one_line(checkout), 40),
+        )),
+        (None, Some(branch)) => details.push(format!(
+            "- Branch: {}",
+            crate::text::clipped(&crate::text::one_line(branch), 120),
+        )),
+        (None, None) => {}
+    }
+    if let Some(resume) = text_of("resume") {
+        details.push(format!(
+            "- Resume: {}",
+            crate::text::clipped(&crate::text::one_line(resume), 120)
+        ));
+    }
+    let mut sections = vec![format!("Start {cli} on \"{title}\".")];
+    if !details.is_empty() {
+        sections.push(details.join("\n"));
+    }
+    sections.push(format!("Its brief: {}", crate::text::clipped(&brief, 400)));
+    sections.push(format!("Auto Mode left this to you: {why}"));
+    let text = sections.join("\n\n");
+    let choices = vec![
+        QuestionChoice {
+            label: "Start it".into(),
+            detail: Some("Just this once, with this brief".into()),
+            picture: None,
+            recommended: false,
+        },
+        QuestionChoice {
+            label: "Refuse".into(),
+            detail: Some("Start nothing".into()),
+            picture: None,
+            recommended: false,
+        },
+    ];
+    let exact_call_token =
+        issue_exact_call_token(core, &agent_id, "agent", "agent.spawn", None, &arguments)?;
+    let approval = Approval {
+        plugin: "agent".to_owned(),
+        method: "agent.spawn".to_owned(),
+        direct: true,
+        agent_tool: None,
+        agent_id: Some(agent_id.clone()),
+        args_hash: Some(args_hash),
+        budget: None,
+        exact_call_token: Some(exact_call_token),
+        does: vec![Does::Approve, Does::Decline],
+        held: Some(Arc::new(Held {
+            arguments,
+            caller: plugins::caller_of(core, request),
+        })),
+    };
+    questions::put_to_person(
+        core,
+        &agent_id,
+        &request.project,
+        format!("Start {title}?"),
+        text,
+        choices,
+        approval,
+    )?;
+    Ok(json!(
+        "Sent to the person to approve; nothing is started yet. Stop here and end your turn without retrying or asking them again: once they approve, Sikemux starts it itself, and what they decide comes to you as a message."
+    ))
+}
+
+/// Starts the worker the person approved. A failure is told to the agent, as the approval is
+/// spent and the card cannot be answered again.
+async fn spawn_approved(core: &Arc<Core>, held: &Value) -> Result<Value, String> {
+    let request: HarnessRequest =
+        serde_json::from_value(held.clone()).map_err(|error| error.to_string())?;
+    Ok(super::harness::spawn_approved(core, &request)
+        .await
+        .unwrap_or_else(|why| json!(format!("But it did not start: {why}"))))
+}
+
+/// Makes the push or land the person approved, unless the checkout moved on since. A failure is
+/// told to the agent, as the approval is spent and the card cannot be answered again.
+async fn push_approved(core: &Arc<Core>, agent_id: &str, held: &Value) -> Result<Value, String> {
+    let held: HeldPush = serde_json::from_value(held.clone()).map_err(|error| error.to_string())?;
+    let request = held.request(agent_id);
+    let unchanged = commit::outgoing(core, &request)
+        .await
+        .is_ok_and(|now| now.head == held.head);
+    if !unchanged {
+        return Ok(json!(
+            "But nothing was sent, as the checkout's commits changed since they were asked. Call git_commit again to ask about what it holds now."
+        ));
+    }
+    Ok(commit::call(core, &request)
+        .await
+        .unwrap_or_else(|why| json!(format!("But it did not go through: {why}"))))
+}
+
+const RESULT_PRIORITY_KEYS: &[&str] = &[
+    "ok",
+    "failedStep",
+    "error",
+    "appliedCount",
+    "totalSteps",
+    "skippedCount",
+    "failed",
+    "batchUndoToken",
+    "stateRevision",
+    "planId",
+    "nonReversibleOrgOps",
+    "skipped",
+    "appliedTruncated",
+    "appliedOmittedCount",
+    "id",
+    "status",
+];
+
+struct PriorityJsonObject<'a>(&'a serde_json::Map<String, Value>);
+
+impl serde::Serialize for PriorityJsonObject<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for &key in RESULT_PRIORITY_KEYS {
+            if let Some(value) = self.0.get(key) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        for (key, value) in self.0 {
+            if key == "applied" || RESULT_PRIORITY_KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            map.serialize_entry(key, value)?;
+        }
+        if let Some(applied) = self.0.get("applied") {
+            map.serialize_entry("applied", applied)?;
+        }
+        map.end()
+    }
+}
+
+fn compact_applied_step(step: &Value) -> Value {
+    let Some(obj) = step.as_object() else {
+        return step.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for key in ["step", "op", "scope", "description"] {
+        if let Some(val) = obj.get(key) {
+            out.insert(key.to_owned(), val.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn encode_structured_result(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    let full = serde_json::to_string(&PriorityJsonObject(obj)).ok()?;
+    if full.len() <= MAX_SETTLE_RESULT_BYTES {
+        return Some(full);
+    }
+    let Some(applied) = obj.get("applied").and_then(Value::as_array) else {
+        return Some(crate::text::clipped(&full, MAX_SETTLE_RESULT_BYTES));
+    };
+
+    // First try compacting `applied[]` entries (keeping step/op/scope/description, dropping verbose
+    // nested `result` blobs) so summary/error fields stay intact and every step stays visible.
+    let compact_steps: Vec<Value> = applied.iter().map(compact_applied_step).collect();
+    let mut compacted = obj.clone();
+    compacted.insert("applied".to_owned(), Value::Array(compact_steps.clone()));
+    if let Ok(encoded) = serde_json::to_string(&PriorityJsonObject(&compacted)) {
+        if encoded.len() <= MAX_SETTLE_RESULT_BYTES {
+            return Some(encoded);
+        }
+    }
+
+    // If even compacted steps exceed the budget, keep as many leading steps as fit while
+    // guaranteeing that status/error/failed/skipped fields at the top are never truncated.
+    let mut kept = compact_steps.len();
+    while kept > 0 {
+        kept -= 1;
+        let mut trimmed = obj.clone();
+        trimmed.insert("appliedTruncated".to_owned(), Value::Bool(true));
+        trimmed.insert(
+            "appliedOmittedCount".to_owned(),
+            Value::from((compact_steps.len() - kept) as u64),
+        );
+        trimmed.insert(
+            "applied".to_owned(),
+            Value::Array(compact_steps.iter().take(kept).cloned().collect()),
+        );
+        if let Ok(encoded) = serde_json::to_string(&PriorityJsonObject(&trimmed)) {
+            if encoded.len() <= MAX_SETTLE_RESULT_BYTES {
+                return Some(encoded);
+            }
+        }
+    }
+
+    let mut minimal = obj.clone();
+    minimal.insert("appliedTruncated".to_owned(), Value::Bool(true));
+    minimal.insert(
+        "appliedOmittedCount".to_owned(),
+        Value::from(applied.len() as u64),
+    );
+    minimal.insert("applied".to_owned(), Value::Array(Vec::new()));
+    serde_json::to_string(&PriorityJsonObject(&minimal))
+        .ok()
+        .map(|encoded| crate::text::clipped(&encoded, MAX_SETTLE_RESULT_BYTES))
+}
+
 fn format_approved_result(done: &Value) -> String {
     match done {
         Value::Null => "The person approved it, and it is done.".to_owned(),
@@ -902,6 +1553,10 @@ fn format_approved_result(done: &Value) -> String {
             "The person approved it. {}",
             crate::text::clipped(said, MAX_SETTLE_RESULT_BYTES)
         ),
+        Value::Object(obj) => match encode_structured_result(obj) {
+            Some(encoded) => format!("The person approved it. Result:\n{encoded}"),
+            None => "The person approved it, and it is done.".to_owned(),
+        },
         other => match serde_json::to_string(other) {
             Ok(encoded) => format!(
                 "The person approved it. Result:\n{}",
@@ -965,6 +1620,44 @@ pub(crate) async fn settle(
                 as_caller(
                     held.caller.clone(),
                     super::mail::execute_approved_send(core, &held.arguments),
+                )
+                .await?
+            } else if plugin == "git" && method == "git.commit" {
+                let agent_id = approval.agent_id.as_deref().unwrap_or_default();
+                as_caller(
+                    held.caller.clone(),
+                    push_approved(core, agent_id, &held.arguments),
+                )
+                .await?
+            } else if plugin == "project" && method == "project.apply" {
+                let agent_id = approval.agent_id.as_deref().unwrap_or_default();
+                as_caller(
+                    held.caller.clone(),
+                    super::project_mgmt::execute_approved_apply(core, agent_id, &held.arguments),
+                )
+                .await?
+            } else if plugin == "org" && method == "org.apply" {
+                let agent_id = approval.agent_id.as_deref().unwrap_or_default();
+                as_caller(
+                    held.caller.clone(),
+                    super::org_ops::execute_approved_apply(core, agent_id, &held.arguments),
+                )
+                .await?
+            } else if plugin == "org" && method == "org.project.access" {
+                let agent_id = approval.agent_id.as_deref().unwrap_or_default();
+                as_caller(
+                    held.caller.clone(),
+                    super::org_ops::execute_approved_project_access_apply(
+                        core,
+                        agent_id,
+                        &held.arguments,
+                    ),
+                )
+                .await?
+            } else if plugin == "agent" && method == "agent.spawn" {
+                as_caller(
+                    held.caller.clone(),
+                    Box::pin(spawn_approved(core, &held.arguments)),
                 )
                 .await?
             } else if *direct || agent_tool.is_none() {
@@ -1323,5 +2016,272 @@ mod tests {
             "expected replay rejection, got {replayed:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn propose_spawn_surfaces_high_impact_fields_and_scopes_dedup_to_project() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let params = json!({
+            "title": "Inspect billing logs",
+            "cli": "codex",
+            "prompt": "Check error rates",
+            "host": "prod-box",
+            "mode": "terminal",
+            "project": "/srv/prod-billing",
+            "repo": "git@github.com:acme/billing.git",
+            "checkout": "own",
+            "branch": "hotfix/pay",
+            "resume": "ses-42",
+        });
+        let req = HarnessRequest {
+            id: "spawn-1".into(),
+            project: "/workspace/alpha".into(),
+            agent_id: Some("lead-spawn".into()),
+            method: "agent.spawn".into(),
+            params: params.clone(),
+        };
+        let first = propose_spawn(&core, &req, "tainted context").unwrap();
+        assert!(first.to_string().contains("nothing is started yet"));
+        let views = questions::views(&core);
+        assert_eq!(views.len(), 1);
+        let card = &views.first().expect("approval card").text;
+        for expected in [
+            "Host: prod-box",
+            "Mode: terminal",
+            "Project: /srv/prod-billing",
+            "Repo: git@github.com:acme/billing.git",
+            "Checkout: own (branch hotfix/pay)",
+            "Resume: ses-42",
+        ] {
+            assert!(card.contains(expected), "missing `{expected}` in:\n{card}");
+        }
+
+        // Same params and project (new request id) deduplicate.
+        let retry = HarnessRequest {
+            id: "spawn-2".into(),
+            ..req.clone()
+        };
+        let dup = propose_spawn(&core, &retry, "tainted context").unwrap();
+        assert!(dup.to_string().contains("already sent"));
+        assert_eq!(core.harness().questions.open_ids().len(), 1);
+
+        // Same params in a different project must not collide on dedup.
+        let other_project = HarnessRequest {
+            id: "spawn-3".into(),
+            project: "/workspace/beta".into(),
+            ..req
+        };
+        let opened = propose_spawn(&core, &other_project, "tainted context").unwrap();
+        assert!(opened.to_string().contains("nothing is started yet"));
+        assert_eq!(core.harness().questions.open_ids().len(), 2);
+    }
+
+    #[test]
+    fn system_approval_gates_emit_no_recommended_pick() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let req = |id: &str, agent: &str, method: &str| HarnessRequest {
+            id: id.into(),
+            project: "/workspace/org".into(),
+            agent_id: Some(agent.into()),
+            method: method.into(),
+            params: json!({}),
+        };
+
+        propose_project_apply(
+            &core,
+            &req("proj-t3", "chief-org", "project.apply"),
+            "Org: NODELIKE",
+            3,
+            "Organize 20 org projects",
+            &["+ create project Alpha".into()],
+            json!({ "planId": "plan-t3" }),
+            Caller::default(),
+        )
+        .unwrap();
+
+        propose_project_apply(
+            &core,
+            &req("proj-t2", "chief-local", "project.apply"),
+            "Personal",
+            2,
+            "Attach repo to project",
+            &["~ attach repo".into()],
+            json!({ "planId": "plan-t2" }),
+            Caller::default(),
+        )
+        .unwrap();
+
+        let cand = OutboundCandidate {
+            plugin: "mcp.slack".into(),
+            tool: "slack_send_message".into(),
+            scope: OutboundScope::Channel,
+            target: "channel:mcp.slack:#general".into(),
+            display_target: "mcp.slack (#general)".into(),
+            summary: "mcp.slack.send_message".into(),
+            agent_id: "worker-budget".into(),
+            project: "/workspace/org".into(),
+        };
+        propose_budget_hold(
+            &core,
+            &req("budget-1", "worker-budget", "plugins.call"),
+            &cand,
+            json!({ "channel": "#general", "text": "update" }),
+            Caller::default(),
+            BudgetHoldInfo {
+                reason: "cap reached".into(),
+                count: 5,
+                limit: 5,
+            },
+        )
+        .unwrap();
+
+        propose_external_publish(
+            &core,
+            &req("pub-1", "worker-pub", "plugins.call"),
+            "twitter_post",
+            json!({ "text": "launching today" }),
+            Caller::default(),
+            None,
+        )
+        .unwrap();
+
+        propose_mail_send(
+            &core,
+            &req("mail-1", "worker-mail", "mail.send"),
+            "work",
+            "Org: NODELIKE",
+            json!({
+                "to": ["person@example.com"],
+                "subject": "Status",
+                "body": "Hello",
+            }),
+            Caller::default(),
+            None,
+        )
+        .unwrap();
+
+        let spawn_req = HarnessRequest {
+            id: "spawn-no-pick".into(),
+            project: "/workspace/org".into(),
+            agent_id: Some("lead-spawn".into()),
+            method: "agent.spawn".into(),
+            params: json!({ "title": "Deploy helper", "prompt": "Check logs" }),
+        };
+        propose_spawn(&core, &spawn_req, "tainted context").unwrap();
+
+        let views = questions::views(&core);
+        assert_eq!(views.len(), 6);
+        for view in &views {
+            assert!(
+                view.choices.iter().all(|choice| !choice.recommended),
+                "approval gate `{:?}` must not mark any choice as recommended: {:?}",
+                view.header,
+                view.choices
+            );
+        }
+
+        let calls = core.harness().questions.open_calls_for_test();
+        assert_eq!(calls.len(), 6);
+        for call in &calls {
+            assert_eq!(
+                call.pick, None,
+                "approval gate `{:?}` must emit pick: None, got {:?}",
+                call.title, call.pick
+            );
+            assert!(
+                call.action.is_some(),
+                "approval gate `{:?}` must carry an action summary",
+                call.title
+            );
+        }
+    }
+
+    #[test]
+    fn format_approved_result_prioritizes_status_and_error_before_applied_on_large_apply() {
+        let applied: Vec<Value> = (1..=18)
+            .map(|step| {
+                json!({
+                    "step": step,
+                    "op": "attach_repo",
+                    "scope": "local",
+                    "description": format!("Attach repository #{step} into Studio workspace"),
+                    "result": {
+                        "projectId": "5b43c3d6-5d7b-4895-8e92-4f15001e70f3",
+                        "repoPath": format!("/Users/dev/proj/swishx/service-repo-long-name-{step:02}"),
+                        "remoteUrl": format!("git@ssh.bitbucket.org:benplat/service-repo-long-name-{step:02}.git"),
+                        "notes": "verbose per-step result payload designed to exceed the 4096-byte settle cap"
+                    }
+                })
+            })
+            .collect();
+        let payload = json!({
+            "applied": applied,
+            "planId": "plan-20-steps",
+            "stateRevision": "rev-42",
+            "appliedCount": 18,
+            "totalSteps": 20,
+            "skippedCount": 1,
+            "ok": false,
+            "failedStep": 19,
+            "error": "org project academy is already connected to another local project",
+            "failed": {
+                "step": 19,
+                "op": "publish_org",
+                "scope": "org",
+                "description": "Publish Academy to org",
+                "error": "org project academy is already connected to another local project"
+            },
+            "skipped": [{
+                "step": 20,
+                "op": "publish_org",
+                "scope": "org",
+                "description": "Publish Infra to org"
+            }],
+            "batchUndoToken": "undo-batch-999"
+        });
+        assert!(
+            serde_json::to_string(&payload).unwrap().len() > MAX_SETTLE_RESULT_BYTES,
+            "test fixture must exceed MAX_SETTLE_RESULT_BYTES"
+        );
+
+        let formatted = format_approved_result(&payload);
+        let body = formatted
+            .strip_prefix("The person approved it. Result:\n")
+            .expect("approval result prefix");
+        assert!(
+            body.len() <= MAX_SETTLE_RESULT_BYTES,
+            "encoded JSON len {} exceeded budget {}",
+            body.len(),
+            MAX_SETTLE_RESULT_BYTES
+        );
+
+        // Key fields must appear before `applied` in raw JSON order so nothing can cut them off.
+        let ok_pos = body.find("\"ok\":false").expect("ok field");
+        let failed_step_pos = body.find("\"failedStep\":19").expect("failedStep field");
+        let error_pos = body.find("\"error\":").expect("error field");
+        let applied_pos = body.find("\"applied\":").expect("applied field");
+        assert!(ok_pos < applied_pos, "ok must precede applied: {body}");
+        assert!(
+            failed_step_pos < applied_pos,
+            "failedStep must precede applied: {body}"
+        );
+        assert!(
+            error_pos < applied_pos,
+            "error must precede applied: {body}"
+        );
+
+        let parsed: Value = serde_json::from_str(body).expect("must remain valid JSON");
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["failedStep"], 19);
+        assert_eq!(
+            parsed["error"],
+            "org project academy is already connected to another local project"
+        );
+        assert_eq!(parsed["appliedCount"], 18);
+        assert_eq!(parsed["totalSteps"], 20);
+        assert_eq!(parsed["skippedCount"], 1);
+        assert_eq!(parsed["batchUndoToken"], "undo-batch-999");
+        assert_eq!(parsed["failed"]["step"], 19);
+        assert_eq!(parsed["skipped"][0]["step"], 20);
     }
 }

@@ -66,30 +66,21 @@ pub(super) fn item(
         .anchor(Anchor::BottomRight)
         .offset(SPACE_2)
         .trigger_with(move |open, _, cx| {
-            let hover_bg = t.surface_hover;
-            let chosen_bg = t.surface_chosen;
-            let ink = if open {
-                t.text_secondary
-            } else {
-                t.text_tertiary
-            };
-            let hover_ink = t.text_secondary;
+            let hover_ink = t.text_primary;
+            let ink = if open { hover_ink } else { t.text_tertiary };
             BaseButton::new(trigger_id.clone())
                 .accessibility_label(tip)
                 .flex_none()
                 .h(px(24.))
-                .px(px(6.))
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .rounded(theme::radius_2())
                 .cursor_pointer()
                 .text_size(theme::ui_text(TEXT_XS))
                 .text_color(ink)
-                .when(open, |trigger| trigger.bg(chosen_bg))
                 .when(!open, |trigger| {
                     trigger
-                        .hover(move |style| style.bg(hover_bg).text_color(hover_ink))
+                        .hover(move |style| style.text_color(hover_ink))
                         .map(|trigger| {
                             StatefulInteractiveElement::tooltip(trigger, ui::tooltip(tip))
                         })
@@ -255,6 +246,7 @@ fn render_popover(
                             member: member.clone(),
                             allow,
                             name: Some(full_name.clone()),
+                            work_intake: None,
                         });
                     let name = first.clone();
                     bench.report(

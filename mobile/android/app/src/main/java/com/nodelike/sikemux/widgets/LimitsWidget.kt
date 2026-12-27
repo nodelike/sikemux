@@ -10,6 +10,7 @@ import android.widget.RemoteViews
 import androidx.core.content.edit
 import com.nodelike.sikemux.R
 import com.nodelike.sikemux.core.WireJson
+import com.nodelike.sikemux.core.openAppIntent
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
 
@@ -71,10 +72,9 @@ class LimitsWidget : AppWidgetProvider() {
                 views.setViewVisibility(ROWS[index], if (limit == null) View.GONE else View.VISIBLE)
                 if (limit != null) drawRow(views, index, limit)
             }
-            context.packageManager.getLaunchIntentForPackage(context.packageName)?.let { launch ->
-                val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                views.setOnClickPendingIntent(R.id.limits_root, PendingIntent.getActivity(context, 0, launch, flags))
-            }
+            val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            val launch = PendingIntent.getActivity(context, 0, openAppIntent(context), flags)
+            views.setOnClickPendingIntent(R.id.limits_root, launch)
             return views
         }
 

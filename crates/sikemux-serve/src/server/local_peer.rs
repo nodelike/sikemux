@@ -29,6 +29,7 @@ use crate::host_update;
 /// The window's executable, beside the core's own in a build.
 const APP: &str = sikemux_process::names::APP_EXECUTABLE;
 const TUI: &str = sikemux_process::names::TUI_EXECUTABLE;
+const BROWSERD: &str = sikemux_process::names::BROWSERD_EXECUTABLE;
 const BUNDLED_APP: &str = "Contents/MacOS/sikemux";
 pub const BUNDLED_NOTCH: &str = "Contents/Helpers/Sikemux Notch.app";
 pub const NOTCH_EXECUTABLE: &str = "Contents/MacOS/sikemux-notch";
@@ -44,6 +45,8 @@ struct Trust {
     app_paths: Vec<PathBuf>,
     /// Terminal client paths trusted in unsigned/dev builds when not descended from an agent.
     tui_paths: Vec<PathBuf>,
+    /// Standalone headless browser daemon paths trusted outside agent trees.
+    browserd_paths: Vec<PathBuf>,
     /// Own executable path for unsigned/dev builds so `sikemux restart` authenticates.
     own_path: Option<PathBuf>,
     /// True when this core runs from an installed Linux system or overlay location.
@@ -81,6 +84,10 @@ fn trust() -> &'static Trust {
             Some(own) if !team_signed => tui_paths_beside(own),
             _ => Vec::new(),
         };
+        let browserd_paths = match &own {
+            Some(own) if !team_signed => browserd_paths_beside(own),
+            _ => Vec::new(),
+        };
         let own_path = (!team_signed).then_some(own).flatten();
         #[cfg(windows)]
         let starter = if cfg!(debug_assertions) && !team_signed {
@@ -92,6 +99,7 @@ fn trust() -> &'static Trust {
             team_signed,
             app_paths,
             tui_paths,
+            browserd_paths,
             own_path,
             installed_linux_core,
             #[cfg(windows)]
@@ -140,6 +148,22 @@ fn tui_paths_beside(own: &Path) -> Vec<PathBuf> {
     let mut paths = vec![directory.join(TUI)];
     if host_update::is_installed_core(own) {
         paths.push(PathBuf::from(host_update::SYSTEM_TUI));
+    }
+    paths
+}
+
+fn browserd_paths_beside(own: &Path) -> Vec<PathBuf> {
+    let Some(directory) = own.parent() else {
+        return Vec::new();
+    };
+    let mut paths = vec![directory.join(BROWSERD)];
+    if cfg!(debug_assertions) && directory.file_name().is_some_and(|name| name == "deps") {
+        if let Some(parent) = directory.parent() {
+            paths.push(parent.join(BROWSERD));
+        }
+    }
+    if host_update::is_installed_core(own) {
+        paths.push(PathBuf::from(host_update::SYSTEM_BROWSERD));
     }
     paths
 }
@@ -302,6 +326,13 @@ fn classify(credentials: &Credentials) -> LocalIdentity {
     if matches_tui {
         return tui_identity(pid);
     }
+    let matches_browserd = examined.program.as_ref().is_some_and(|program| {
+        trust.browserd_paths.contains(program)
+            || (trust.installed_linux_core && trusted_overlay_browserd(program))
+    });
+    if matches_browserd {
+        return tui_identity(pid);
+    }
     let matches_own_path = examined.program.as_ref().is_some_and(|program| {
         trust.own_path.as_ref() == Some(program)
             || (trust.installed_linux_core && trusted_overlay_core(program))
@@ -349,6 +380,32 @@ fn is_trusted_overlay_tui_under(
     expected_uid: u32,
 ) -> bool {
     host_update::is_overlay_tui_under(versions_dir, program)
+        && is_owned_and_protected(overlay_root, program, expected_uid)
+}
+
+#[cfg(unix)]
+fn trusted_overlay_browserd(program: &Path) -> bool {
+    is_trusted_overlay_browserd_under(
+        Path::new(host_update::OVERLAY_ROOT),
+        Path::new(host_update::VERSIONS_DIR),
+        program,
+        0,
+    )
+}
+
+#[cfg(not(unix))]
+fn trusted_overlay_browserd(_program: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn is_trusted_overlay_browserd_under(
+    overlay_root: &Path,
+    versions_dir: &Path,
+    program: &Path,
+    expected_uid: u32,
+) -> bool {
+    host_update::is_overlay_browserd_under(versions_dir, program)
         && is_owned_and_protected(overlay_root, program, expected_uid)
 }
 

@@ -29,11 +29,10 @@ use sikemux_calls::lsp::LspProject;
 use sikemux_calls::lsp::LspSave;
 use sikemux_calls::lsp::LspServer;
 use sikemux_calls::params::NoParams;
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::FileKey;
 use super::{Document, OpenAt};
-use crate::core::{typed_call, Ask, CallError, Target};
+use crate::core::{typed_call, Asks, CallError, Target};
 use crate::hosts::Place;
 use crate::toast;
 use crate::workbench::Workbench;
@@ -451,7 +450,7 @@ pub(super) fn claim(bench: &mut Workbench, cx: &mut Context<Workbench>) {
 }
 
 /// Sends the server the file's text once typing pauses.
-pub(super) fn changed(document: &mut Document, asks: &UnboundedSender<Ask>, cx: &mut App) {
+pub(super) fn changed(document: &mut Document, asks: &Asks, cx: &mut App) {
     let Some(served) = document.served.as_mut() else {
         return;
     };
@@ -470,7 +469,7 @@ pub(super) fn changed(document: &mut Document, asks: &UnboundedSender<Ask>, cx: 
     });
 }
 
-pub(super) fn saved(document: &Document, content: &str, asks: &UnboundedSender<Ask>) {
+pub(super) fn saved(document: &Document, content: &str, asks: &Asks) {
     if let Some(served) = &document.served {
         let _ = asks.send(typed_call::<call::LspSave>(LspSave {
             document: served.document(),
@@ -480,7 +479,7 @@ pub(super) fn saved(document: &Document, content: &str, asks: &UnboundedSender<A
 }
 
 /// Lets the server go of a file no editor holds any more.
-pub(super) fn closed(document: &Document, asks: &UnboundedSender<Ask>) {
+pub(super) fn closed(document: &Document, asks: &Asks) {
     if let Some(served) = &document.served {
         let _ = asks.send(typed_call::<call::LspClose>(served.document()));
     }
@@ -608,7 +607,7 @@ fn file_path(uri: &Uri) -> Option<PathBuf> {
 /// Where a symbol leads, as the core's language server says. The places
 /// last found are kept, since the editor jumps to the first of them alone.
 struct Definitions {
-    asks: UnboundedSender<Ask>,
+    asks: Asks,
     document: LspDocument,
     found: Rc<RefCell<Vec<LocationLink>>>,
     hovered: Rc<Cell<Option<Position>>>,

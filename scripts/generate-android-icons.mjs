@@ -24,7 +24,6 @@ import {
   rootSvg,
   scaledPath,
   SERVICE_ICON_FILES,
-  solidElement,
   stripSvgDefsAndMasks,
 } from "./lib/icon-ir.mjs";
 import { maskedBlurLayers } from "./lib/svg-mask-blur.mjs";
@@ -78,7 +77,8 @@ const AGENT_MARK_PROVIDERS = {
   hermes: "IconHermes",
 };
 
-const PHONE_FILLED = new Set(["IconAgent"]);
+/** Second names the phone's screens call an icon by. */
+const PHONE_ALIASES = { AgentFilled: "Agent" };
 const BRAND = await loadAgentBrandColors();
 
 const MARK_BRAND_BY_EXPORT = Object.fromEntries(
@@ -314,7 +314,6 @@ const exportNames = Object.entries(tsIcons)
   .map(([name]) => name);
 
 const specsByExport = new Map();
-const filledSpecsByExport = new Map();
 
 for (const name of exportNames) {
   if (LOGO_FILES[name]) {
@@ -333,13 +332,6 @@ for (const name of exportNames) {
     return shape;
   });
   specsByExport.set(name, { box, shapes });
-  if (PHONE_FILLED.has(name)) {
-    const solid = solidElement(el);
-    filledSpecsByExport.set(name, {
-      box: parseViewBox(solid.props.viewBox),
-      shapes: paintedShapes(solid),
-    });
-  }
 }
 
 for (const [name, file] of Object.entries(SERVICE_FILES)) {
@@ -373,7 +365,6 @@ for (const [key, markup] of Object.entries(DRAWN_ICONS)) {
 
 const propDecls = [];
 const namedCases = [];
-const namedFilledCases = [];
 const multicolorNames = new Set();
 const emittedProps = new Set();
 
@@ -395,15 +386,10 @@ for (const [exportName, spec] of specsByExport.entries()) {
     multicolorNames.add(exportName);
     multicolorNames.add(propName);
   }
-  const filledSpec = filledSpecsByExport.get(exportName);
-  if (filledSpec) {
-    const filledProp = `${propName}Filled`;
-    addProp(filledProp, filledSpec);
-    namedFilledCases.push(
-      `        ${JSON.stringify(exportName)} -> ${filledProp}`,
-    );
-  }
 }
+
+for (const [alias, propName] of Object.entries(PHONE_ALIASES))
+  propDecls.push(`    val ${alias}: ImageVector get() = ${propName}`);
 
 for (const [key, spec] of drawnSpecs.entries()) {
   const propName = `Drawn${key[0].toUpperCase()}${key.slice(1)}`;
@@ -470,17 +456,9 @@ object PhoneIcons {
 ${propDecls.join("\n\n")}
 
     /** Lookup by shared/ui/Icons.tsx export name or drawn icon key. */
-    fun named(name: String, filled: Boolean = false): ImageVector? {
-        if (filled) {
-            return when (name) {
-${namedFilledCases.map((line) => `        ${line}`).join("\n")}
-                else -> named(name, filled = false)
-            }
-        }
-        return when (name) {
+    fun named(name: String): ImageVector? = when (name) {
 ${namedCases.join("\n")}
-            else -> null
-        }
+        else -> null
     }
 
     /** Brand mark for an agent provider type, or null if none is defined. */

@@ -29,6 +29,8 @@ use tokio::sync::mpsc;
 use crate::desk::{DeskItem, DeskKind};
 use crate::workbench::Workbench;
 
+pub use crate::accounts::{stage as stage_accounts, Staged as StagedAccounts};
+pub use crate::picture::OrgLogos;
 pub use crate::servers::stage_card as stage_server_card;
 pub use crate::voice::orb::alone as voice_orb;
 pub use crate::voice::stage as stage_voice;
@@ -442,17 +444,17 @@ impl Workbench {
         let agents: std::collections::BTreeSet<&String> = (desks.strips.keys())
             .chain(desks.items.keys())
             .chain(desks.kinds.keys())
-            .chain(desks.pages.keys())
+            .chain(desks.pages.keys().map(|(_, agent)| agent))
             .collect();
         let item = |item: &DeskItem| match item {
             DeskItem::File(path) => json!({ "file": path }),
-            DeskItem::Terminal { session, title } => {
+            DeskItem::Terminal { session, title, .. } => {
                 json!({ "terminal": title, "session": session })
             }
             DeskItem::Mod(id) => json!({ "mod": id }),
         };
         let desk = |agent: &String| {
-            let page = desks.pages.get(agent);
+            let page = desks.page(self.window_id, agent);
             let address = page.map(|page| page.address.read(cx));
             let floating = desks
                 .floating
@@ -515,7 +517,10 @@ impl Workbench {
             },
             "railBounds": self.rails.frame.get(),
             "tree": self.files.drive_state(),
-            "git": self.git.pane.as_ref().map(|git| git.read(cx).drive_state()),
+            "git": match &self.git.stream {
+                Some(stream) => Some(stream.read(cx).drive_state(cx)),
+                None => self.git.pane.as_ref().map(|git| git.read(cx).drive_state()),
+            },
             "sky": crate::ui::grain::drive_state(window, cx),
             "voiceFrames": crate::voice::orb::frames_moved(),
         })

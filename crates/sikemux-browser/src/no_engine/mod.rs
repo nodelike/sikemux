@@ -71,6 +71,10 @@ impl Tab {
         match self.0 {}
     }
 
+    pub fn reparent(&self, _parent: crate::ParentView) -> bool {
+        match self.0 {}
+    }
+
     pub(crate) fn set_history_swipe(&self, _enabled: bool) {
         match self.0 {}
     }

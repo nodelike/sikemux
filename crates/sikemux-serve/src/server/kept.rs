@@ -259,7 +259,7 @@ impl Kept {
     /// Serializes `value` under the caller's lock and returns a write to run after dropping it.
     pub fn prepare<T: Serialize>(&self, value: &T) -> Option<PreparedSave> {
         self.path.as_ref()?;
-        self.prepare_encoded(serde_json::to_value(value).and_then(|v| serde_json::to_vec(&v)))
+        self.prepare_encoded(serde_json::to_vec(value))
     }
 
     fn prepare_encoded(&self, encoded: serde_json::Result<Vec<u8>>) -> Option<PreparedSave> {
@@ -295,7 +295,7 @@ impl Kept {
         if self.path.is_none() {
             return true;
         }
-        self.save_soon_encoded(serde_json::to_value(value).and_then(|v| serde_json::to_vec(&v)))
+        self.save_soon_encoded(serde_json::to_vec(value))
     }
 
     fn save_soon_encoded(&self, encoded: serde_json::Result<Vec<u8>>) -> bool {

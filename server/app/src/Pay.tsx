@@ -4,9 +4,8 @@ import { useEffect, useState } from "react";
 import { problemText } from "./api.ts";
 import { config } from "./config.ts";
 import { Gate, GateActions } from "./Frame.tsx";
-import { iconMark } from "./marks.ts";
 import { BILLING } from "./navigation.ts";
-import { Btn, btnClass, Problem } from "./ui.tsx";
+import { Btn, btnClass, Problem } from "./kit/index.ts";
 
 const PADDLE_JS = "https://cdn.paddle.com/paddle/v2/paddle.js";
 
@@ -83,16 +82,15 @@ export function Pay() {
           ? "Paddle's checkout didn't load, so nothing was charged."
           : "Opening Paddle's checkout…"
       }
-      mark={iconMark("card")}
-      scene={problem ? "plan" : "amber"}
-      tone={problem ? "failed" : undefined}
     >
       {problem ? (
         <>
           <Problem>{problem}</Problem>
           <GateActions>
-            <Btn onClick={() => location.reload()}>Try again</Btn>
-            <a className={btnClass({ quiet: true })} href={back}>
+            <Btn primary onClick={() => location.reload()}>
+              Try again
+            </Btn>
+            <a className={btnClass({})} href={back}>
               Back to billing
             </a>
           </GateActions>

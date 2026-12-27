@@ -606,7 +606,7 @@ pub(crate) async fn run_drive<'a>(
 
     let js_fut = async move {
         let tx = req_tx;
-        let result: Result<String, String> = context
+        let result: Result<String, String> = match context
             .async_with(async |ctx| {
                 let globals = ctx.globals();
 
@@ -762,7 +762,11 @@ pub(crate) async fn run_drive<'a>(
                     .catch(&ctx)
                     .map_err(format_caught_error)
             })
-            .await;
+            .await
+        {
+            Ok(res) => res,
+            Err(job_err) => Err(context.with(|ctx| format_job_error(&ctx, job_err)).await),
+        };
         drop(tx);
         result
     };
@@ -1000,5 +1004,19 @@ fn format_caught_error(err: CaughtError<'_>) -> String {
             }
         }
         CaughtError::Value(val) => format!("JS threw: {val:?}"),
+    }
+}
+
+fn format_job_error(ctx: &rquickjs::Ctx<'_>, error: rquickjs::JobError) -> String {
+    match error.into_value(ctx) {
+        Ok(value) => {
+            let caught = value
+                .as_object()
+                .and_then(|obj| rquickjs::Exception::from_object(obj.clone()))
+                .map(CaughtError::Exception)
+                .unwrap_or(CaughtError::Value(value));
+            format_caught_error(caught)
+        }
+        Err(_) => error.to_string(),
     }
 }

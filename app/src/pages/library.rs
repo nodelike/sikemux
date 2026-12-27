@@ -16,7 +16,6 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::harness::{ListedPage, PageParams};
-use sikemux_view::workspace::ProjectInfo;
 
 use super::folder_of;
 use crate::icons::Icon;
@@ -57,7 +56,7 @@ impl Scope {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Kind {
+pub(super) enum Kind {
     Docs,
     Visuals,
     Interactive,
@@ -67,7 +66,7 @@ enum Kind {
 impl Kind {
     const ALL: [Kind; 4] = [Kind::Docs, Kind::Visuals, Kind::Interactive, Kind::Slides];
 
-    fn of(page: &ListedPage) -> Self {
+    pub(super) fn of(page: &ListedPage) -> Self {
         match page.kind.as_str() {
             "markdown" | "document" | "pdf" => Kind::Docs,
             "image" | "screenshot" | "video" | "recording" => Kind::Visuals,
@@ -76,7 +75,7 @@ impl Kind {
         }
     }
 
-    fn icon(self) -> Icon {
+    pub(super) fn icon(self) -> Icon {
         match self {
             Kind::Docs => Icon::FileText,
             Kind::Visuals => Icon::Image,
@@ -163,12 +162,6 @@ impl Library {
     }
 }
 
-fn chief_of(project: &ProjectInfo) -> Option<String> {
-    (project.chief_home.as_ref())
-        .map(|home| home.agent_id.clone())
-        .or_else(|| project.chief.clone())
-}
-
 impl Workbench {
     /// Opens the project's Library in the stage's place.
     pub(crate) fn show_library(&mut self, cx: &mut Context<Self>) {
@@ -198,7 +191,12 @@ impl Workbench {
         Some(found.collect())
     }
 
-    fn read_in_library(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn read_in_library(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.library.reading = Some(id.to_owned());
         self.library.failed = None;
         if self.library.foot.is_none() {
@@ -546,7 +544,6 @@ fn type_menu(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
 }
 
 fn empty(bench: &Workbench, nothing_yet: bool, cx: &mut Context<Workbench>) -> AnyElement {
-    let t = Tokens::get(cx).clone();
     let lib = &bench.library;
     let query = lib.search.read(cx).value().to_string();
     let reason = match () {
@@ -569,21 +566,11 @@ fn empty(bench: &Workbench, nothing_yet: bool, cx: &mut Context<Workbench>) -> A
             }),
         )
     });
-    div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(theme::SPACE_2)
-        .child(ui::icon(Icon::Library, 22.).text_color(t.text_tertiary))
-        .child(
-            ui::text(t!("Nothing here yet"), TEXT_SM, FontWeight::MEDIUM)
-                .text_color(t.text_primary),
-        )
-        .child(ui::text(reason, TEXT_XS, FontWeight::NORMAL).text_color(t.text_tertiary))
-        .children(reset.map(|reset| div().mt(theme::SPACE_2).child(reset)))
-        .into_any_element()
+    let mut state = ui::EmptyState::new(Icon::Library, t!("Nothing here yet")).why(reason);
+    if let Some(reset) = reset {
+        state = state.action(reset);
+    }
+    state.filling().into_any_element()
 }
 
 fn grid(bench: &Workbench, found: usize, cx: &mut Context<Workbench>) -> AnyElement {
@@ -967,10 +954,10 @@ impl Render for ReaderFoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let made = self.bench.update(cx, |bench, cx| {
             let id = bench.library.reading.clone()?;
-            let chief = chief_of(bench.project()?)?;
-            let name = bench.agent_by_id(&chief)?.name.unwrap_or_default();
+            let chief = crate::agents::chief_id(bench.project()?)?;
+            let name = bench.agent_by_id(chief)?.name.unwrap_or_default();
             let hint = t!("Message @{name} about this artifact", name = name);
-            let owner = crate::calls::reply::page_owner(&id, &chief);
+            let owner = crate::calls::reply::page_owner(&id, chief);
             let view = bench.reply_view(&owner, hint.into(), window, cx)?;
             Some((owner, view))
         });

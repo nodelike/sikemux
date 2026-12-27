@@ -633,6 +633,8 @@ fn failed(core: &Core, agent_id: &str, ended: &Ended) -> Option<TurnFailed> {
     };
     Some(TurnFailed {
         why,
+        hold: (why == FailureKind::Payment)
+            .then(|| super::agent_accounts::hold_said(&problem.said)),
         said: Some(problem.said.clone()).filter(|said| !said.is_empty()),
         resets_at,
         can,
@@ -803,7 +805,8 @@ fn work_of(core: &Arc<Core>, agent_id: &str) -> Option<Work> {
 }
 
 /// Where the work stands for an agent whose folder is not a git checkout: in the checkouts
-/// under it that hold the files it changed. Nothing when no such checkout with a commit is left.
+/// under it that hold the files it changed. Unknown when no such checkout with a commit is left,
+/// since the agent still changed files outside git.
 fn work_in_checkouts(core: &Core, project: &str, agent_id: &str, cwd: &Path) -> WorkAt {
     let landed: Vec<bool> = (inbox::edited_checkouts(core, project, agent_id, cwd).iter())
         .filter_map(|checkout| {
@@ -812,7 +815,7 @@ fn work_in_checkouts(core: &Core, project: &str, agent_id: &str, cwd: &Path) -> 
         })
         .collect();
     match landed.as_slice() {
-        [] => WorkAt::None,
+        [] => WorkAt::Unknown,
         all if all.iter().all(|landed| *landed) => WorkAt::Landed,
         _ => WorkAt::Committed,
     }

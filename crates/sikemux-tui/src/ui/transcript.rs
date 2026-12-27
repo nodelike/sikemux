@@ -535,7 +535,7 @@ fn assistant_block(
         let past_fold = msg
             .fold
             .as_ref()
-            .is_none_or(|fold| !folded || idx >= fold.from || fold.shown.contains(&idx));
+            .is_none_or(|fold| !folded || fold.shown.contains(&idx));
         let past_team = msg
             .team
             .as_ref()

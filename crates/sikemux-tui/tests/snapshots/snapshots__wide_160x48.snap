@@ -18,7 +18,7 @@ expression: text
                             │                                included                                                  │
  ▾ PROJECTS ────────────────│   ────────────────────────────────────────────────────────────────────────────────────   │ PINNED ───────────────────────────────
                             │   Teardown       terminal.rs   A guard restores the screen on exit and on panic          │
- ● sikemux               !1 │                                                                                          │ ✦ Release notes and DMG size         ★
+ ● sikemux  N  2 repos   !1 │                                                                                          │ ✦ Release notes and DMG size         ★
  │                          │   ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄   │
  ├ ◎ Agents               3 │     rust                                                                                 │ ◆ Mobile Story Deck sync             ★
  │                          │     fn tui_identity(pid: u32) -> LocalIdentity {                                         │
@@ -28,7 +28,7 @@ expression: text
                             │     }                                                                                    │ ✦ Story Deck Round 2 polish        39m
  ● sikemux-front          1 │   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀   │
                             │                                                                                          │ ◈ Audit local_peer PID check        1h
- ◦ benchnode                │   │ Clippy next, then the snapshot pass at four terminal sizes.                          │
+ ◦ benchnode  N             │   │ Clippy next, then the snapshot pass at four terminal sizes.                          │
                             │                                                                                          │ ◆ Compare terminal composers        4h
                             │   ● 2 tool calls ›                                                                       │
                             │                                                                                          │

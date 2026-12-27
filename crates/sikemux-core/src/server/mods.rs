@@ -32,6 +32,7 @@ use sikemux_process::sync::Locked;
 use super::changed::Topic;
 use super::connection::blocking;
 use super::kept::Kept;
+use super::project_move::{Items, ProjectMove};
 use super::skill_library::{resolved, watch_target};
 use super::{Core, CoreError, CoreResult};
 
@@ -175,6 +176,20 @@ impl Mods {
 }
 
 impl Mods {
+    /// Shows what is pinned to a merging project in the other one.
+    pub(crate) fn move_project(&self, moving: &ProjectMove, items: &mut Items) {
+        let mut settled = self.settled.locked();
+        let mut changed = false;
+        for (id, project) in &mut settled.pinned {
+            if moving.takes(items, project, id) {
+                changed |= moving.repoint(project);
+            }
+        }
+        if changed {
+            self.kept.save_soon(&*settled);
+        }
+    }
+
     /// Something of the person's changed here, so their other hosts hear of it in a moment.
     pub(crate) fn personal_changed(&self) {
         self.sync.changed();

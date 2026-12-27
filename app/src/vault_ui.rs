@@ -9,10 +9,7 @@ use gpui_kit::{
 use sikemux_calls::vault::{VaultAuditStatus, VaultCategory, VaultSource};
 
 use crate::icons::Icon;
-use crate::theme::{
-    self, Tokens, SPACE_0, SPACE_1H, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS, TEXT_3XS, TEXT_SM,
-    TEXT_XS,
-};
+use crate::theme::{self, Tokens, SPACE_0, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS, TEXT_3XS, TEXT_XS};
 use crate::ui;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,15 +71,6 @@ pub fn category_icon(category: VaultCategory) -> Icon {
     }
 }
 
-pub fn category_color(category: VaultCategory, t: &Tokens) -> Hsla {
-    match category {
-        VaultCategory::Details => t.live,
-        VaultCategory::Secrets => t.warn,
-        VaultCategory::Payments => t.danger,
-        VaultCategory::Documents => t.warn,
-    }
-}
-
 pub fn category_label(category: VaultCategory) -> &'static str {
     match category {
         VaultCategory::Details => t!("Details"),
@@ -125,8 +113,7 @@ pub fn pill(label: impl Into<SharedString>, color: Hsla, glyph: Option<Icon>, cx
         .child(label.into())
 }
 
-fn card_brand_mark(brand: CardBrand, cx: &App) -> AnyElement {
-    let t = Tokens::get(cx);
+fn card_brand_mark(brand: CardBrand, ink: Hsla) -> AnyElement {
     match brand {
         CardBrand::Visa => div()
             .flex_none()
@@ -168,7 +155,7 @@ fn card_brand_mark(brand: CardBrand, cx: &App) -> AnyElement {
                 div()
                     .text_size(theme::ui_text(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_secondary)
+                    .text_color(ink)
                     .child("Mastercard"),
             )
             .into_any_element(),
@@ -196,7 +183,7 @@ fn card_brand_mark(brand: CardBrand, cx: &App) -> AnyElement {
             .child("RuPay")
             .into_any_element(),
         CardBrand::Generic => ui::icon(Icon::CreditCard, 15.)
-            .text_color(t.text_secondary)
+            .text_color(ink)
             .into_any_element(),
     }
 }
@@ -285,7 +272,7 @@ pub fn dark_glass_card(
                                 .child(l.to_owned())
                         })),
                 )
-                .child(card_brand_mark(brand, cx)),
+                .child(card_brand_mark(brand, ink)),
         )
         .child(
             div()
@@ -372,7 +359,7 @@ pub fn format_actor(actor: &str) -> String {
 
 pub fn icon_tile(category: VaultCategory, source: &VaultSource, size: f32, cx: &App) -> Div {
     let t = Tokens::get(cx);
-    let color = category_color(category, t);
+    let color = t.text_secondary;
     let inner: AnyElement = match source {
         VaultSource::OnePassword { .. } => ui::picture(Icon::OnePassword, size * 0.56, t.accent),
         VaultSource::Sikemux => ui::icon(category_icon(category), size * 0.52)
@@ -421,48 +408,4 @@ pub fn field_label_colored(
 pub fn field_label(label: impl Into<SharedString>, hint: Option<&'static str>, cx: &App) -> Div {
     let color = Tokens::get(cx).text_tertiary;
     field_label_colored(label, hint.map(|h| (h, color)), cx)
-}
-
-pub fn empty_state(
-    icon: Icon,
-    title: impl Into<SharedString>,
-    body: impl Into<SharedString>,
-    cx: &App,
-) -> Div {
-    let t = Tokens::get(cx);
-    div()
-        .w_full()
-        .px(SPACE_4)
-        .py(px(28.))
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(SPACE_1H)
-        .child(
-            div()
-                .size(px(34.))
-                .rounded(theme::radius_2())
-                .bg(t.surface_raised)
-                .border(theme::border())
-                .border_color(t.border)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(ui::icon(icon, 16.).text_color(t.text_tertiary)),
-        )
-        .child(
-            div()
-                .text_size(theme::ui_text(TEXT_SM))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_primary)
-                .child(title.into()),
-        )
-        .child(
-            div()
-                .max_w(px(420.))
-                .text_center()
-                .text_size(theme::ui_text(TEXT_XS))
-                .text_color(t.text_tertiary)
-                .child(body.into()),
-        )
 }

@@ -61,19 +61,14 @@ internal object WorkCallRules {
                     label = if (brief) "Request" else "Work request",
                     tone = WorkTagTone.Accent,
                 )
-            is CallWork.Status -> stageTag(work.stage, brief)
+            is CallWork.Status -> stageTag(work.stage)
             else -> null
         }
 
-    private fun stageTag(
-        stage: WorkStage,
-        brief: Boolean,
-    ): WorkTagSpec =
+    private fun stageTag(stage: WorkStage): WorkTagSpec =
         when (stage) {
-            WorkStage.ACCEPTED_RESEARCH ->
-                WorkTagSpec(PhoneIcons.Flask, if (brief) "Research" else "Accepted · Research", WorkTagTone.Live)
-            WorkStage.ACCEPTED_BUILD ->
-                WorkTagSpec(PhoneIcons.Wrench, if (brief) "Build" else "Accepted · Build", WorkTagTone.Live)
+            WorkStage.ACCEPTED ->
+                WorkTagSpec(PhoneIcons.CircleCheck, "Accepted", WorkTagTone.Live)
             WorkStage.DECLINED -> WorkTagSpec(PhoneIcons.Close, "Declined", WorkTagTone.Secondary)
             WorkStage.DONE -> WorkTagSpec(PhoneIcons.CircleCheck, "Done", WorkTagTone.Live)
             WorkStage.UNKNOWN -> WorkTagSpec(PhoneIcons.Briefcase, "Updated", WorkTagTone.Secondary)
@@ -87,8 +82,7 @@ internal object WorkCallRules {
         val name = who.ifBlank { "They" }
         val took =
             when (stage) {
-                WorkStage.ACCEPTED_RESEARCH -> "$name took this on as research."
-                WorkStage.ACCEPTED_BUILD -> "$name took this on as a build."
+                WorkStage.ACCEPTED -> "$name accepted this."
                 WorkStage.DECLINED -> return "$name passed on this one."
                 WorkStage.DONE -> "$name finished this."
                 WorkStage.UNKNOWN -> return "$name updated this request."

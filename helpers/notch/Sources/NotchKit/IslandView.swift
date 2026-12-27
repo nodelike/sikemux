@@ -14,19 +14,16 @@ struct IslandView: View {
     var body: some View {
         VStack(spacing: 0) {
             if shows {
-                shape.transition(.opacity)
+                shape
+                    .scaleEffect(island.pullScale, anchor: .top)
+                    .animation(.smooth, value: island.pull)
+                    .transition(.opacity)
             }
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .compositingGroup()
-        .scaleEffect(island.pullScale, anchor: .top)
-        .animation(.smooth, value: island.pull)
         .preferredColorScheme(.dark)
         .environment(\.faceMotion, store.faceMotion)
-        .onChange(of: store.entries) { _, entries in island.entriesChanged(entries) }
-        .onChange(of: store.devices) { _, devices in island.devicesChanged(devices) }
-        .onChange(of: store.calls.map(\.id), initial: true) { _, ids in island.callsChanged(ids) }
     }
 
     private var geometry: NotchGeometry { island.geometry }
@@ -189,7 +186,7 @@ struct ClosedWings: View {
     let geometry: NotchGeometry
     let marks: Namespace.ID
 
-    private var shown: [Entry] { store.entries }
+    private var shown: [NotchStore.ClosedFace] { store.closedFaces }
 
     static let groupGap: CGFloat = 12
     static let countGap: CGFloat = 3
@@ -202,7 +199,7 @@ struct ClosedWings: View {
         }
         let rollups = store.rollups
         guard !rollups.isEmpty else { return (0, 0) }
-        let count = store.entries.count
+        let count = store.entryCount
         var left: CGFloat = 0
         if count > 0 { left = 14 + 20 + CGFloat(min(count, 3) - 1) * 17 + 10 }
         if count > 3 { left += 9 + 6.5 * CGFloat(String(count - 3).count + 1) }
@@ -234,12 +231,12 @@ struct ClosedWings: View {
             HStack(spacing: 0) {
                 if wings.left > 0 {
                     HStack(spacing: -3) {
-                        ForEach(shown.prefix(3)) { entry in
-                            AgentLook(entry: entry, size: 20)
-                                .matchedGeometryEffect(id: entry.id, in: marks)
+                        ForEach(shown) { face in
+                            AgentLook(face: face.face, provider: face.provider, mark: face.mark, size: 20)
+                                .matchedGeometryEffect(id: face.id, in: marks)
                         }
-                        if shown.count > 3 {
-                            Text(verbatim: "+\(shown.count - 3)")
+                        if store.entryCount > 3 {
+                            Text(verbatim: "+\(store.entryCount - 3)")
                                 .font(Theme.ui(10.5, .semibold))
                                 .foregroundStyle(Theme.inkDim)
                                 .padding(.leading, 9)

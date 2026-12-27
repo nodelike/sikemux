@@ -1,0 +1,23 @@
+diff --git a/src/errors.js b/src/errors.js
+new file mode 100644
+index 0000000..fd67e8c
+--- /dev/null
++++ b/src/errors.js
+@@ -0,0 +1,6 @@
++export class OutOfStock extends Error {
++  constructor(sku) {
++    super(`${sku} is out of stock`);
++    this.sku = sku;
++  }
++}
+diff --git a/src/stock.js b/src/stock.js
+index da48528..a4fd250 100644
+--- a/src/stock.js
++++ b/src/stock.js
+@@ -1,5 +1,6 @@
+ export function reserve(stock, order) {
+   for (const line of order.lines) {
++    if (stock[line.sku] < line.quantity) throw new OutOfStock(line.sku);
+     stock[line.sku] -= line.quantity;
+   }
+   return stock;

@@ -4,6 +4,7 @@
 pub const APP_PROGRAM: &str = "sikemux";
 pub const CORE_PROGRAM: &str = "sikemux-host";
 pub const TUI_PROGRAM: &str = "sikemux-tui";
+pub const BROWSERD_PROGRAM: &str = "sikemux-browserd";
 pub const APP_EXECUTABLE: &str = if cfg!(windows) {
     "sikemux.exe"
 } else {
@@ -18,6 +19,11 @@ pub const TUI_EXECUTABLE: &str = if cfg!(windows) {
     "sikemux-tui.exe"
 } else {
     TUI_PROGRAM
+};
+pub const BROWSERD_EXECUTABLE: &str = if cfg!(windows) {
+    "sikemux-browserd.exe"
+} else {
+    BROWSERD_PROGRAM
 };
 /// The app's identifier, with `.dev` for dev builds.
 pub const APP_IDENTIFIER: &str = if cfg!(debug_assertions) {

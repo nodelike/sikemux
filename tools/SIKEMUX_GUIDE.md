@@ -41,7 +41,7 @@ Call `guide` with one of these as `topic`:
 - `skills`: workspace skills shared across agents
 - `agents`: naming, `@`, messaging, spawning, hosts, `ask`, `decide`, `git_commit`, `who_wrote`, `why`, standing hires
 - `tasks`: project tasks and `memory`
-- `space`: Shared Space KV, blobs, and fencing-token leases
+- `space`: Shared Space KV, blobs, fencing-token leases, and Space `@Chief` `project` management
 - `triggers`: delayed, recurring, CI, process, agent, and webhook triggers
 - `shell`: unified `sikemux_drive` Code Mode and `sikemux tool` CLI
 
@@ -126,17 +126,18 @@ Use **inline chat markdown** for short replies and lightweight visuals:
 
 ### Workflow
 1. Write the `.md` or `.html` file (local images/fonts in `src`, CSS `url()`, or Markdown are inlined; pass absolute paths; give relative-asset HTML pages their own folder, not `/tmp` root or `~`).
-2. For custom `.html` (mandatory), run `page_preview` off-screen: checks both desktop (`1120x800`) and mobile (`390px`) in one call (`desktopCheck`, `mobileCheck`, `console`, `warnings`). Pass `picture: false` while iterating CSS/layout, then omit `picture` on the final visual check. Only call `width: 390` if `mobileCheck.ok` is false or you need a phone shot. Plain `.md` write-ups can go straight to `page_show`.
+2. For custom `.html` (mandatory), run `page_preview` off-screen: checks both desktop (`1120x800`) and mobile (`390px`) in one call (`desktopCheck`, `mobileCheck`, `console`, `warnings`). Pass `picture: false` while iterating CSS/layout, then omit `picture` on the final visual check. Only call `width: 390` if `mobileCheck.ok` is false or you need a phone shot. Plain `.md` write-ups can go straight to `page_show`, which automatically runs fast readability/hygiene lints and returns non-blocking `warnings` if any fire (fix them before presenting to the person).
 3. Call `page_show`. If the person did not start the turn, keep the desk shut and link the artifact in `ask(page: "<id>")`.
 
 Say "artifact" to the person (never "page"). Link artifacts as `[Title](sikemux://artifact/<id>)`, never bare 32-char ids.
 
 ### Write-ups (`.md` preferred) & visual craft (`.html`)
-- `.md` supports YAML frontmatter (`title`, `subtitle`, `eyebrow`, `date`, `author`, `theme: light|dark`), GFM tables, GitHub callouts (`> [!NOTE]` etc.), code blocks, inline `<svg>`. Write reports to read straight through; never hide core sections in `<details>` accordions (reserve `<details>` for raw appendices).
+- **Write for the person, not as a code dump:** use short, plain-English sentences and describe screens, menus, and buttons by what the person sees rather than raw `.rs`/`.ts` file paths, line numbers, or internal task/shard IDs. Keep plans and audits scannable (~800-1,200 words) and tables to <= 4 columns so they stay readable on phones and narrow panes.
+- `.md` supports YAML frontmatter (`title`, `subtitle`, `eyebrow`, `date`, `author`, `theme: light|dark`), GFM tables, GitHub callouts (`> [!NOTE]` etc.), code blocks, inline `<svg>`. Write reports to read straight through; keep main sections, trade-offs, and architecture unfolded (never hide core sections in `<details>` accordions), and put raw file paths, logs, or wide reference tables in a `<details>` appendix only if genuinely needed.
 - `.html` must include `<meta name="viewport" content="width=device-width, initial-scale=1">`, stack multi-column grids below ~640px, keep media fluid (`max-width: 100%; height: auto`), wrap wide tables in `overflow-x: auto`, body >= 14px, restrained palette (2-3 neutrals + 1 accent), no AI dashboard slop (KPI stat-card grids for prose, 3px colored left borders, nested boxed cards, unstyled OS selects). Add `data-sikemux-raw` on `<html>` to opt out of Sikemux's `@layer sikemux` reset.
 
-### Lifecycle, sharing & GIFs
-Showing the same title creates a new immutable version. `page_list` searches by `words` or inspects `id`. `page_share` creates/updates a sealed `/p/<id>#<key>` link (key stays in fragment; `stop: true` revokes). Inline `[gif: reaction]` renders a GIF and strips the tag.
+### Lifecycle, provenance, sharing & GIFs
+Showing the same title creates a new immutable version. Pass `derivedFrom` on `page_show` (`[{cardId, version}]` / `[{sourceId, anchor}]` or `"card:<cardId>@v<N>"` / `"src:<sourceId>@<anchor>"`, never local paths or integer rowids) to bind an artifact to the Living Topic Cards and primary sources it projects from. `page_list` searches by `words` or inspects `id` and reports `derivedFrom`, `isStale`, and `staleCards` whenever a referenced Topic Card has advanced or retired. `page_share` creates/updates a sealed `/p/<id>#<key>` link (key stays in fragment; `stop: true` revokes). Inline `[gif: reaction]` renders a GIF and strips the tag.
 
 ## browser-reading: Reading a page
 
@@ -220,7 +221,7 @@ Read-only except approval-gated `aws route53_upsert`. Omit `profile` for the def
 ## connectors: Pull requests, CI logs and SigNoz logs
 
 - Missing/expired connector or harness auth (local or linked host): call `sign_in` (`connectors`, `harnesses`, optional `host`, `reauth: true`, `addAccount: true`, `why`) yourself and end your turn. Never send the person to Settings or another chat's card.
-- Images in GitHub PRs/issues must be pushed on a side branch (e.g., `pr-assets`) via temporary index and linked via raw/blob URL, never committed to the PR branch.
+- Images in GitHub PRs/issues must be pushed on a side branch (e.g., `pr-assets`) via temporary index and linked via raw/blob URL, never committed to the PR branch. Never run `git fetch --depth` in the repo or its worktrees (it writes `.git/shallow` into the shared git dir and breaks shared clones like `scripts/shots.mjs`); use `git fetch --no-tags origin pr-assets` or a throwaway temp clone.
 - Bitbucket defaults to the project remote (`repo: "owner/name"` overrides); `bitbucket pulls` omits descriptions (`bitbucket pull` reads full).
 - `bitbucket step_log`, `gitlab job_log`, `forgejo job_log` cap at 30,000 chars (default last 200 lines; use `grep`/`context` or `from`/`to`).
 - `signoz logs` caps at 30,000 chars (`offset: nextOffset`; bodies clip at 1,000 chars; `id` reads full).
@@ -235,8 +236,8 @@ Every agent has a lifetime `@Name` and `agentId`. Always prefix names with `@` s
 
 ### Messaging, reading, and teammates
 - Keep messages sparse: answers, decisions, blockers, or new work only (no thanks/acks; lead with outcome and paths/commits, not file dumps). If you report to a lead, write your final report as your turn answer instead of calling `agent_send`.
-- `agent_send` (`to`: name, `@Name on host`, `agentId`, `team`, or comma list; `text` <= 64 KB) reports `delivery` (`steered`, `newTurn`, `waiting`, `reopened`, `repeat`, `held`). `runOn` switches model/agent before sending (`gpt-5.5`, `codex`, `codex/gpt-5.5`; refused mid-turn for cross-CLI).
-- `agent_read` returns recent turns (page via `cursor`; pass `question` <= 1,000 chars for a quick read-only summary without waking the agent). For org teammates, `agent_read(agent: "Name" | "Name#42", question: "...")` queries read-only; `agent_teammate` sends E2EE `work_request`, `artifact`, or `status` updates.
+- `agent_send` (`to`: name, `@Name on host`, `agentId`, `team`, `<teammate>#@Chief` / `<teammate>#@<agent>` for same-org active A2A, or comma list; `text` <= 64 KB) reports `delivery` (`steered`, `newTurn`, `waiting`, `reopened`, `repeat`, `held`, or A2A `direct`/`queued_pull_only`/`dead_drop`/`pending_trust`/`outbox`). `runOn` switches model/agent before sending (`gpt-5.5`, `codex`, `codex/gpt-5.5`; refused mid-turn for cross-CLI).
+- `agent_read` returns recent turns (page via `cursor`; pass `question` <= 1,000 chars to ask a local agent aside without waking it). For org teammates, `agent_read(agent: "Name" | "Name#42" | "Name#@Chief", question: "...")` routes over active A2A (subject to the receiver's `TeammatePosture`); `agent_teammate` sends E2EE `work_request`, `artifact`, or `status` updates.
 - `agent_wait` blocks up to 30s on <= 100 agents (`idle`, `done`, `needs_you`, `any`); for longer waits use `trigger_add(agent, until)` and end your turn.
 - `consult` (offered only to fast-tier executors and standing work): single-turn, zero-tools frontier advisor for strategic guidance (`question` <= 800 chars, optional `evidencePaths` <= 4, `mode`: `unblock`|`plan_check`|`second_opinion`; max 3 uses/task).
 
@@ -277,14 +278,31 @@ Sikemux injects relevant rules, decisions, and knowledge into briefs (**What Sik
 - `memory_update`: correct (`text`), retire (`retire: true`), or flag stale knowledge (`wrong`).
 - `decide`: record decisions (`text`, `why`, optional `person: true`, or `decision` id to edit/retire).
 
+### Compounding research (`research`)
+
+Living Topic Cards and primary sources in `memory.sqlite3` are projected to a read-only local Markdown mirror at `$SIKEMUX_RESEARCH_DIR` (`INDEX.md`, `SOURCES.md`, `topics/<slug>.md`, `sources/trusted/`). Read cards and trusted sources directly with `ls`, `rg`, and `read_file`; cite frontmatter `card-<uuid>@v<N>` / `src-<uuid>@<anchor>` in `page(show, derivedFrom)`:
+
+- `research_save`: create, apply commutative additive deltas (`triggers`, `addClaims`, `addConstraints`, `addDeadEnds`, `sources`), rewrite from `markdown`/`fromFile` (with `baseVersion` CAS), or soft-retire (`retire: true`) a Living Topic Card and refresh `$SIKEMUX_RESEARCH_DIR`.
+- `research_ingest`: save a raw primary source (transcript, doc, audit, note), zstd-compressed and deduplicated by SHA-256 (`trustClass`: `internal_authored`, `human_curated`, or `external_untrusted`). Trusted bodies project to `sources/trusted/`; `external_untrusted` stays catalog-only in `SOURCES.md`.
+- `research_read_source`: pull an anchored or paginated excerpt window (`sourceRef: "src:<id>@<anchor>"` or `charOffset`/`windowChars`) with mandatory taint marking and nonce XML framing for `external_untrusted` sources.
+
 ## space: Shared Space KV, blobs, and leases
 
-Use `space` for structured cross-agent state, research maps, blobs, and leases without polluting repos or transcripts.
+Use `space` for structured cross-agent state, blobs, and leases without polluting repos or transcripts (store compounding research in Living Topic Cards via `research_*` rather than hand-maintained `research/active-map` docs).
 
 - **Scopes** (`scope`, default `"space"`): `personal`, `space` (optional `spaceId` for read-only overlapping Space), `project`, `org` (optional `orgId`, `projectScoped`).
 - **KV:** `list` (omit `collection` for counts/leases), `read`, `write` (optional `patch: true`, `leaseToken`), `delete`.
 - **Blobs:** `blob_put` (`path` or `content`), `blob_get` (`id`, optional `inline: true`).
 - **Leases:** `lease_acquire` (`resource`, optional `ttlMs`) -> monotonic `fencingToken`; `lease_renew`; `lease_release`. Pass `leaseToken` on `write` (`resource` = `collection/id`) to fence stale writers.
+
+### Projects (`project`, Space `@Chief` only)
+
+Offered only to Space `@Chief`. Always inspect before mutating:
+
+1. `project(action: "list")` — refreshes the org catalog (conditional ETag) and returns every Space/org project with exact per-org and per-project RBAC `capabilities`, activity counts, `groupingHints`, and `stateRevision`.
+2. `project(action: "plan", operations: [...])` — validates RBAC ceilings, Space/org boundaries, and untrusted taint; orders ops canonically (`create` -> `rename` -> `attach_repo`/`detach_repo`/`set_primary_repo` -> `merge` -> `connect_org`/`publish_org`/`org_*`); returns `planId`, `stateRevision`, `diff`, `refusals`, and `warnings`. Use `ref: "new_x"` on `create` and reference `"$new_x"` in later ops.
+3. `project(action: "apply", planId, stateRevision)` — applies the plan. Single local reversible ops run directly; bulk (>=2 ops), local merges, `connect_org`, and ANY shared org write open a blocking human approval card. Hard-blocked when tainted by untrusted web/mail content.
+4. `project(action: "undo", batchUndoToken)` — rolls back reversible local ops in strict reverse LIFO order within 15 minutes. Active org projects cannot be locally merged; use `org_attach_repo` + `org_archive` (requires `canManage`).
 
 ## triggers: Prompts your chat gets later
 
@@ -307,8 +325,8 @@ Sandboxed async JS SDK (32 MiB RAM, 45s default timeout, 200 steps):
 
 ## shell: The same operations from a shell
 
-### Unified Code Mode (`sikemux_drive`)
-Compose multi-step read/act flows in one turn via sandboxed async JS (32 MiB RAM, 45s timeout, 200 steps, `Promise.all`): `sikemux.call(tool, params)`, `sikemux.plugin(name, args)`, `sikemux.plugins()`, `sikemux.tools()`, and namespaces `browser`, `sim`, `desktop`, `process`, `task`, `memory`, `space`, `agent`, `page`, `vault`, `workspace`, `trigger`, `git`, `ui`, `ask`, `decide`. All calls enforce host security, taint, Vault blind-fill, and approval gates.
+### Unified Code Mode (`sikemux_drive`) & Spilled Blobs (`blob_read`)
+Compose multi-step read/act flows in one turn via sandboxed async JS (32 MiB RAM, 45s default / 60s max timeout, 200 steps, `Promise.all`): `sikemux.call(tool, params)`, `sikemux.plugin(name, args)`, `sikemux.plugins()`, `sikemux.tools()`, and namespaces `blob`, `browser`, `sim`, `desktop`, `process`, `task`, `memory`, `space`, `agent`, `page`, `vault`, `workspace`, `trigger`, `git`, `ui`, `ask`, `decide`. All calls enforce host security, taint, Vault blind-fill, and approval gates. Results >12 KB spill to session-scoped storage; inspect spilled files compactly via `blob_read` (`slice`/`grep`/`jq`/`info`) or inside JS via `blob.slice`, `blob.grep`, `blob.jq`, `blob.info`.
 
 ### CLI
 Every tool is also a CLI verb (`sikemux` is on `PATH`; run in project root or set `SIKEMUX_PROJECT`):

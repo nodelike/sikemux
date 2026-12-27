@@ -492,16 +492,6 @@ export function rootSvg(element, { requireSvg = false } = {}) {
   return element;
 }
 
-export function solidElement(element, { requireSvg = false } = {}) {
-  const svgElement = rootSvg(element, { requireSvg });
-  const props = { ...svgElement.props };
-  if (props.fill === "none" && props.stroke === "currentColor") {
-    props.fill = "currentColor";
-    props.stroke = "none";
-  }
-  return { ...svgElement, props };
-}
-
 /**
  * Walks an icon's React element tree and returns each leaf shape with its
  * inherited paint properties and cumulative translate.

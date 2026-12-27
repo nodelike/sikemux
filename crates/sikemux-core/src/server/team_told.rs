@@ -16,6 +16,8 @@ use super::{board, chief, display, hosts, inbox, person_calls, roster, Core};
 
 const MAX_OPEN_PERSON_REQUESTS: usize = 5;
 const MAX_RECENT_UNASKED_ARTIFACTS: usize = 5;
+const MAX_CARRYOVER_WORKING_STATES: usize = 4;
+const MAX_CARRYOVER_ASSETS: usize = 8;
 const RECENT_UNASKED_ARTIFACT_MS: u64 = 72 * 60 * 60 * 1000;
 const MAX_CONTINUITY_TITLE_CHARS: usize = 80;
 const MAX_OPEN_CALL_QUESTION_CHARS: usize = 140;
@@ -188,6 +190,73 @@ pub(crate) fn chief_compaction_continuity_for_project(
     }
 
     (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
+/// Structured `WorkingStateStore` snapshot for active work items in `project`.
+pub(super) fn carryover_working_state(
+    core: &Core,
+    agent_id: &str,
+    project: &str,
+) -> Option<String> {
+    board::working_state_snapshot(
+        core,
+        project,
+        agent_id,
+        chief::is_chief(core, agent_id),
+        MAX_CARRYOVER_WORKING_STATES,
+        epoch_ms(),
+    )
+}
+
+/// Compact `AssetRef` pointers for `project` (metadata/IDs only, never inlining artifact bodies).
+pub(super) fn carryover_assets(core: &Core, _agent_id: &str, project: &str) -> Vec<String> {
+    if project.is_empty() {
+        return Vec::new();
+    }
+    let now = epoch_ms();
+    let query = super::harness::page_index::AssetQuery {
+        project: Some(project.to_owned()),
+        limit: MAX_CARRYOVER_ASSETS as i64,
+        ..Default::default()
+    };
+    let Ok(assets) = core.harness().page_index.list_asset_refs(&query) else {
+        return Vec::new();
+    };
+    assets
+        .into_iter()
+        .map(|asset| {
+            let title = crate::text::clipped(
+                &crate::text::one_line(&asset.title),
+                MAX_CONTINUITY_TITLE_CHARS,
+            );
+            let agent = if !asset.agent.trim().is_empty() {
+                crate::server::names::at_name(asset.agent.trim())
+            } else {
+                called_now(core, &asset.agent_id)
+            };
+            let work_tag = asset
+                .work_id
+                .map_or_else(String::new, |work_id| format!(" work:#{work_id}"));
+            let ver_tag = if asset.versions > 1 {
+                format!(" v{}/{}", asset.version, asset.versions)
+            } else {
+                String::new()
+            };
+            let star_tag = if asset.starred || asset.pinned {
+                " [starred]"
+            } else {
+                ""
+            };
+            format!(
+                "- {} [{}] \"{}\"{work_tag}{ver_tag}{star_tag} ({}, {})",
+                asset.id,
+                asset.asset_kind.as_str(),
+                title,
+                agent,
+                ago(now, asset.shown_at)
+            )
+        })
+        .collect()
 }
 
 /// The note for an agent on a linked host, which messages and reads reach by its name and

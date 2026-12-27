@@ -1,0 +1,97 @@
+# An org's projects in the rail beside the person's own: one with some of its code here, one with
+# none, one still to clone and one only to read, then the same after the org puts one away and
+# stops sharing another.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+chat Senku
+title "Invoice pay button"
+org-catalog org-projects.json vendor-reviews=viewer
+project warehouse line-shop https://acme.invalid/warehouse.git
+project payments line-shop https://acme.invalid/payments.git
+settle 4
+org-catalog org-projects.json vendor-reviews=viewer
+settle 5
+click 92,305
+settle 12
+snap org-projects-overview
+prefer themeId aura-day
+settle 1
+snap org-projects-overview-light
+prefer themeId aura-noir
+settle 1
+click 753,69
+settle 3
+snap org-projects-settings
+prefer themeId aura-day
+settle 1
+snap org-projects-settings-light
+prefer themeId aura-noir
+settle 1
+rclick 90,176
+settle 1
+snap org-projects-menu
+prefer themeId aura-day
+settle 1
+snap org-projects-menu-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+click "Brand refresh"
+settle 2
+click 92,280
+settle 3
+snap org-projects-no-repos
+prefer themeId aura-day
+settle 1
+snap org-projects-no-repos-light
+prefer themeId aura-noir
+settle 1
+click "Vendor reviews"
+settle 2
+click 92,280
+settle 3
+snap org-projects-read-only
+prefer themeId aura-day
+settle 1
+snap org-projects-read-only-light
+prefer themeId aura-noir
+settle 1
+click "Mobile app"
+settle 2
+click 92,280
+settle 3
+click 692,69
+settle 3
+snap org-projects-not-cloned
+prefer themeId aura-day
+settle 1
+snap org-projects-not-cloned-light
+prefer themeId aura-noir
+settle 1
+click 92,280
+settle 1
+click 478,69
+settle 2
+org-catalog org-projects.json mobile-app=archived brand-refresh=gone vendor-reviews=viewer
+settle 3
+snap org-projects-archived
+prefer themeId aura-day
+settle 1
+snap org-projects-archived-light
+prefer themeId aura-noir
+settle 1
+click "Brand refresh"
+settle 2
+click 92,335
+settle 3
+snap org-projects-not-shared
+prefer themeId aura-day
+settle 1
+snap org-projects-not-shared-light
+prefer themeId aura-noir
+settle 1

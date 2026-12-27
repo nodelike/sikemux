@@ -6,8 +6,7 @@ use std::time::Duration;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, white, AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Styled,
+    div, px, AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement, Styled,
 };
 
 use crate::core::RestartPhase;
@@ -34,7 +33,7 @@ pub(crate) struct Stuck {
 const RESTART_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// How the window stands with its core: which version answered, and why it does not now.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Connection {
     pub(crate) version: String,
     pub(crate) lost: Option<String>,
@@ -126,7 +125,7 @@ impl Connection {
             return false;
         }
         stuck.status = StuckStatus::Failed(
-            t!("Restart timed out. Open core.log or try restarting again.").to_owned(),
+            t!("Restart timed out. Open the log or try restarting again.").to_owned(),
         );
         true
     }
@@ -210,7 +209,7 @@ pub fn opening(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElem
         .filter(|_| bench.connection.slow_start);
     let mark = div()
         .relative()
-        .child(ui::icon(Icon::Logo, 34.).text_color(white()).opacity(0.9))
+        .child(ui::icon(Icon::Logo, 34.).text_color(t.accent))
         .when_some(words, |mark, words| {
             mark.child(
                 div()
@@ -331,15 +330,15 @@ pub fn stuck(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElemen
     let restarting = matches!(stuck.status, StuckStatus::Restarting(_));
     let button_label = match &stuck.status {
         StuckStatus::Idle => t!("Restart Sikemux"),
-        StuckStatus::Restarting(RestartPhase::Stopping) => t!("Stopping core…"),
-        StuckStatus::Restarting(RestartPhase::ForceStopping) => t!("Force-stopping core…"),
+        StuckStatus::Restarting(RestartPhase::Stopping) => t!("Stopping Sikemux…"),
+        StuckStatus::Restarting(RestartPhase::ForceStopping) => t!("Force-stopping Sikemux…"),
         StuckStatus::Restarting(RestartPhase::Starting) => t!("Starting Sikemux…"),
         StuckStatus::Failed(_) => t!("Try restarting again"),
     };
     let detail = match &stuck.status {
         StuckStatus::Failed(reason) => reason.clone(),
         _ => t!(
-            "Its core (pid {pid}) is still running but stopped responding. Restarting it ends its terminals; chats pick up where they were.",
+            "Sikemux (pid {pid}) is still running but stopped responding. Restarting it ends its terminals; chats pick up where they were.",
             pid = pid
         ),
     };
@@ -396,12 +395,8 @@ pub fn stuck(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElemen
                     )
                     .when_some(log_path, |row, path| {
                         row.child(
-                            ui::Button::new(
-                                "open-core-log",
-                                t!("Open core.log"),
-                                ui::Variant::Outline,
-                            )
-                            .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                            ui::Button::new("open-core-log", t!("Open log"), ui::Variant::Outline)
+                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
                         )
                     }),
             )

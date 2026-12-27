@@ -197,3 +197,75 @@ fn composer_keeps_horizontal_bounds_while_typing_on_external_displays(cx: &mut T
         }
     }
 }
+
+struct Spoken {
+    draft: Entity<TextareaState>,
+    lines: usize,
+    slim: bool,
+    listening: bool,
+}
+
+impl Render for Spoken {
+    fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let noop: Act = Rc::new(|_, _| {});
+        let mut composer = Composer::new(
+            &self.draft,
+            "antigravity",
+            "Antigravity",
+            noop.clone(),
+            noop.clone(),
+        )
+        .lines(self.lines)
+        .inline_dictation(self.listening.then(|| {
+            crate::voice::dictation::InlineDictation {
+                heard: "Hold the hero".into(),
+                cleaning: false,
+                polish: true,
+                started_at: None,
+                speech: Default::default(),
+                acts: crate::voice::dictation::Acts {
+                    on_discard: noop.clone(),
+                    on_keep: noop.clone(),
+                    on_send: noop,
+                },
+            }
+        }));
+        if self.slim {
+            composer = composer.slim();
+        }
+        div().child(composer)
+    }
+}
+
+#[gpui::test]
+fn a_composer_keeps_its_height_as_it_starts_to_listen(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::install(cx);
+    });
+    for (lines, slim) in [(2, false), (1, false), (1, true)] {
+        let (host, wcx) = cx.add_window_view(|window, cx| {
+            window.set_scale_factor(2.);
+            window.resize(size(px(700.), px(600.)));
+            Spoken {
+                draft: cx.new(|cx| TextareaState::new(window, cx).auto_grow(lines, 12)),
+                lines,
+                slim,
+                listening: false,
+            }
+        });
+        wcx.run_until_parked();
+        let idle = wcx.debug_bounds("composer-card").map(|card| card.size);
+        assert!(idle.is_some());
+        host.update(wcx, |host, cx| {
+            host.listening = true;
+            cx.notify();
+        });
+        wcx.run_until_parked();
+        assert_eq!(
+            wcx.debug_bounds("composer-card").map(|card| card.size),
+            idle,
+            "{lines} line(s), slim {slim}"
+        );
+    }
+}

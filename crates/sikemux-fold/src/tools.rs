@@ -730,16 +730,23 @@ pub(super) fn call(raw: &Map<String, Value>) -> ToolCall {
         name: text(raw.get("name")).map(str::to_owned),
         row: Default::default(),
     }
-    .with_row()
+    .with_row_from(raw.get("rawInput"))
 }
 
 pub(super) trait WithRow {
+    #[cfg(test)]
     fn with_row(self) -> Self;
+    fn with_row_from(self, full_input: Option<&Value>) -> Self;
 }
 
 impl WithRow for ToolCall {
-    fn with_row(mut self) -> Self {
-        self.row = Box::new(super::row::row(&self));
+    #[cfg(test)]
+    fn with_row(self) -> Self {
+        self.with_row_from(None)
+    }
+
+    fn with_row_from(mut self, full_input: Option<&Value>) -> Self {
+        self.row = Box::new(super::row::row(&self, full_input));
         self
     }
 }

@@ -1,0 +1,80 @@
+# Someone whose org lets them only ask: the line asks to add, then waits with a way to cancel, and
+# what is left when the org puts a project away or stops sharing it.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+chat Senku
+title "Invoice pay button"
+project returns-portal line-shop https://github.com/acme/returns-portal.git
+settle 4
+org-catalog org-projects.json vendor-reviews=viewer org_acme=asks
+settle 6
+click "returns-portal"
+settle 3
+click 92,305
+settle 4
+snap org-ask-strip
+prefer themeId aura-day
+settle 1
+snap org-ask-strip-light
+prefer themeId aura-noir
+settle 1
+click "Ask to add to Acme"
+settle 4
+snap org-ask-waiting
+prefer themeId aura-day
+settle 1
+snap org-ask-waiting-light
+prefer themeId aura-noir
+settle 1
+rclick 90,176
+settle 1
+move "Acme"
+settle 2
+snap org-ask-waiting-menu
+prefer themeId aura-day
+settle 1
+snap org-ask-waiting-menu-light
+prefer themeId aura-noir
+settle 1
+key escape
+key escape
+settle 1
+org-catalog org-projects.json vendor-reviews=viewer org_acme=asks storefront=archived mobile-app=gone
+settle 6
+rclick "Storefront"
+settle 1
+snap org-ask-archived-menu
+prefer themeId aura-day
+settle 1
+snap org-ask-archived-menu-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+rclick "Mobile app"
+settle 1
+snap org-ask-gone-menu
+prefer themeId aura-day
+settle 1
+snap org-ask-gone-menu-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+# Closing one asks first.
+rclick "Mobile app"
+settle 1
+click "Close project"
+settle 2
+snap org-ask-gone-close
+prefer themeId aura-day
+settle 1
+snap org-ask-gone-close-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1

@@ -62,7 +62,11 @@ function tagged(version) {
   try {
     git("rev-parse", "-q", "--verify", `refs/tags/${tag}`);
   } catch {
-    git("fetch", "-q", "--depth=1", "origin", "tag", tag);
+    const depth =
+      git("rev-parse", "--is-shallow-repository") === "true"
+        ? ["--depth=1"]
+        : [];
+    git("fetch", "-q", ...depth, "origin", "tag", tag);
   }
   const dir = mkdtempSync(join(tmpdir(), "phone-compat-"));
   execFileSync(

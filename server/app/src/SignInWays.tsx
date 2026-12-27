@@ -1,28 +1,29 @@
 import { useAuth, useClerk, useUser } from "@clerk/react";
 import type { SignInRemoval } from "@sikemux/protocol";
-import { IconMail, IconPlus } from "@shared/ui/Icons";
+import { IconInfo, IconMail, IconPlus } from "@shared/ui/Icons";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
-import "./account.css";
 import { api, problemText, signedInToken } from "./api.ts";
-import { AppleMark, GitHubMark, GoogleMark, MicrosoftMark } from "./icons.tsx";
-import { useReverified } from "./Reverify.tsx";
 import { CodeEntry } from "./auth/authFields.tsx";
 import { socialStrategies } from "./auth/clerkSignIn.tsx";
+import { AppleMark, GitHubMark, GoogleMark, MicrosoftMark } from "./icons.tsx";
 import {
+  Badge,
   Btn,
   Confirm,
-  Dialog,
   Field,
+  Labelled,
+  Modal,
+  Notice,
   Problem,
   Row,
   Rows,
   Section,
   Tile,
-  Txt,
   useAction,
   useToast,
-} from "./ui.tsx";
+} from "./kit/index.ts";
+import { useReverified } from "./Reverify.tsx";
 
 type Account = NonNullable<ReturnType<typeof useUser>["user"]>;
 
@@ -32,6 +33,7 @@ type Way = {
   name: string;
   mark: ReactNode;
   detail: string;
+  main?: boolean;
   remove: (() => Promise<unknown>) | null;
 };
 
@@ -77,10 +79,8 @@ export function waysOf(user: Account): Way[] {
         kind: "email",
         name: "Code by email",
         mark: <IconMail size={16} />,
-        detail:
-          address.id === user.primaryEmailAddressId
-            ? `${masked(address.emailAddress)} · main address`
-            : masked(address.emailAddress),
+        detail: masked(address.emailAddress),
+        main: address.id === user.primaryEmailAddressId,
         remove:
           address.id === user.primaryEmailAddressId
             ? null
@@ -165,40 +165,41 @@ export function SignInWaysCard() {
   return (
     <>
       <Section
-        label="You sign in with"
+        label="Sign-in"
         aside={
-          <Btn
-            small
-            quiet
-            disabled={action.busy}
-            onClick={() => setAdding(true)}
-          >
+          <Btn small disabled={action.busy} onClick={() => setAdding(true)}>
             <IconPlus size={14} />
-            Add an address
+            Add an email address
           </Btn>
         }
       >
         {removals.map((removal) => (
-          <p key={removal.removedAt + removal.domain} className="note">
-            {removalWords(removal)}
-          </p>
+          <Notice
+            key={removal.removedAt + removal.domain}
+            icon={<IconInfo size={16} />}
+            title={removalWords(removal)}
+          />
         ))}
         <Rows>
           {ways.map((way) => (
             <Row
               key={way.id}
-              lead={
-                <Tile>
-                  <span className="br">{way.mark}</span>
-                </Tile>
+              lead={<Tile>{way.mark}</Tile>}
+              name={
+                <>
+                  {way.name}
+                  {way.main ? <Badge>Main</Badge> : null}
+                </>
               }
-              name={way.name}
               detail={way.detail}
               end={
                 onlyOne ? (
-                  <span className="acc-only">Your only way in</span>
+                  <span className="fine">Your only way in</span>
                 ) : way.remove ? (
-                  <Txt
+                  <Btn
+                    quiet
+                    small
+                    aria-label={`Remove ${way.name}`}
                     disabled={action.busy}
                     onClick={() => {
                       action.clear();
@@ -206,7 +207,7 @@ export function SignInWaysCard() {
                     }}
                   >
                     Remove
-                  </Txt>
+                  </Btn>
                 ) : null
               }
             />
@@ -216,23 +217,18 @@ export function SignInWaysCard() {
             .map((strategy) => (
               <Row
                 key={strategy}
-                lead={
-                  <Tile>
-                    <span className="br">{PROVIDERS[strategy].mark}</span>
-                  </Tile>
-                }
+                lead={<Tile>{PROVIDERS[strategy].mark}</Tile>}
                 name={PROVIDERS[strategy].name}
-                detail="Not added"
+                detail="Not connected"
                 end={
                   <Btn
                     small
-                    quiet
-                    aria-label={`Add ${PROVIDERS[strategy].name}`}
+                    aria-label={`Connect ${PROVIDERS[strategy].name}`}
                     disabled={action.busy}
                     busy={action.busy && working === strategy}
                     onClick={() => void connect(strategy)}
                   >
-                    Add
+                    Connect
                   </Btn>
                 }
               />
@@ -328,8 +324,8 @@ function AddAddressDialog({
   };
 
   return (
-    <Dialog
-      title={sent ? "Check your email" : "Add an address"}
+    <Modal
+      title={sent ? "Check your email" : "Add an email address"}
       busy={action.busy}
       onClose={() => onDone()}
       onSubmit={sent ? verify : send}
@@ -339,6 +335,7 @@ function AddAddressDialog({
             Cancel
           </Btn>
           <Btn
+            primary
             type="submit"
             busy={action.busy}
             disabled={sent ? code.length < 6 : !email.trim()}
@@ -351,7 +348,7 @@ function AddAddressDialog({
       {sent ? (
         <>
           <p>
-            Enter the code sent to <span className="lit">{email.trim()}</span>.
+            Enter the code sent to <b>{email.trim()}</b>.
           </p>
           <CodeEntry
             code={code}
@@ -362,8 +359,7 @@ function AddAddressDialog({
         </>
       ) : (
         <>
-          <label className="acc-field">
-            <span>Email address</span>
+          <Labelled name="Email address">
             <Field
               type="email"
               value={email}
@@ -372,12 +368,12 @@ function AddAddressDialog({
               autoFocus
               disabled={action.busy}
             />
-          </label>
-          <p className="note">We mail it a code. Then it signs you in too.</p>
+          </Labelled>
+          <p className="hint">We mail it a code. Then it signs you in too.</p>
         </>
       )}
       <Problem>{action.problem}</Problem>
-    </Dialog>
+    </Modal>
   );
 }
 

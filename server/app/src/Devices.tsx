@@ -1,50 +1,41 @@
-import { useAppAuth } from "./auth/context.tsx";
-import { formatDay } from "./shared/lib/format";
-import { platformName } from "./shared/remote/access";
 import {
   IconDownload,
-  IconKey,
   IconLaptop,
-  IconMore,
   IconPhone,
+  IconPlus,
   IconRefresh,
   IconServer,
 } from "@shared/ui/Icons";
 import type { AccountEvent, Device } from "@sikemux/protocol";
-import {
-  Suspense,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type MouseEvent,
-} from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 
 import { api, problemText, signedInToken } from "./api.ts";
-import { iconMark } from "./marks.ts";
-import { HOST } from "./navigation.ts";
-import { ShedNotHost } from "./pages.ts";
+import { useAppAuth } from "./auth/context.tsx";
 import {
   Btn,
   btnClass,
+  Card,
   Confirm,
-  Empty,
-  Nothing,
+  DataTable,
+  EmptyState,
   Page,
-  Popover,
-  Problem,
-  Row,
-  Rows,
-  Section,
-  Table,
+  SearchBar,
+  SkeletonTable,
+  Tabs,
   Td,
+  Tile,
+  Toolbar,
   Tr,
-  Txt,
   useAction,
   useToast,
   Who,
-} from "./ui.tsx";
-import "./hosts.css";
+  type Column,
+  type Follow,
+} from "./kit/index.ts";
+import { APPS, HOST, HOSTS } from "./navigation.ts";
+import { ShedNotHost } from "./pages.ts";
+import { formatAgo, formatDay } from "./shared/lib/format";
+import { platformName } from "./shared/remote/access";
 
 export type Load =
   | { state: "loading" }
@@ -117,9 +108,6 @@ export function useDevices(ready: boolean) {
 
 const DOWNLOAD = "https://sikemux.com";
 
-const counted = (count: number, one: string) =>
-  `${count} ${one}${count === 1 ? "" : "s"}`;
-
 const shortKey = (key: string) => {
   const head = key.slice(0, 8).toUpperCase();
   return head.length > 4 ? `${head.slice(0, 4)} ${head.slice(4)}` : head;
@@ -131,224 +119,273 @@ const CONSEQUENCE: Record<Device["role"], string> = {
     "It is signed out and removed from every host, so it can't connect to them until it signs in and is allowed again.",
 };
 
-export function HostsPage({
+type Tab = "hosts" | "apps";
+
+const HOST_COLS: Column[] = [
+  { name: "Name", width: "minmax(0, 2fr)" },
+  { name: "Platform", width: "minmax(0, 1fr)", from: "mid" },
+  { name: "Channel", width: "minmax(0, 1fr)", from: "wide" },
+  { name: "Key fingerprint", width: "minmax(118px, 1fr)", from: "mid" },
+  { name: "Last seen", width: "112px", from: "mid" },
+  { width: "88px" },
+];
+
+const APP_COLS: Column[] = [
+  { name: "Name", width: "minmax(0, 1.6fr)" },
+  { name: "Platform", width: "minmax(0, 1fr)", from: "mid" },
+  { name: "Last seen", width: "112px", from: "mid" },
+  { width: "88px" },
+];
+
+const seen = (device: Device) =>
+  device.lastSeenAt ? formatAgo(device.lastSeenAt) : "Never";
+
+function DeviceGlyph({ device }: { device: Device }) {
+  const Glyph =
+    device.role === "host"
+      ? device.platform === "linux"
+        ? IconServer
+        : IconLaptop
+      : device.platform === "ios" || device.platform === "android"
+        ? IconPhone
+        : IconLaptop;
+  return (
+    <Tile>
+      <Glyph size={15} />
+    </Tile>
+  );
+}
+
+export function DevicesPage({
+  tab,
   load,
   remove,
   staff,
   follow,
 }: {
+  tab: Tab;
   load: Load;
   remove: (key: string) => Promise<void>;
   staff: boolean;
-  follow: (to: string) => (event: MouseEvent<HTMLAnchorElement>) => void;
+  follow: Follow;
 }) {
   const say = useToast();
-  const removeAction = useAction();
-  const [removing, setRemoving] = useState<Device | null>(null);
+  const removing = useAction();
+  const [asked, setAsked] = useState<Device | null>(null);
+  const [query, setQuery] = useState("");
 
-  if (load.state === "failed")
-    return (
-      <Page
-        title="Hosts"
-        lede="Computers your agents run on."
-        mark={iconMark("laptop")}
-        scene="you"
-        tone="failed"
-      >
-        <Nothing
-          title="Hosts didn't load"
-          actions={
-            <Btn quiet onClick={() => location.reload()}>
-              <IconRefresh size={14} />
-              Try again
-            </Btn>
-          }
-        >
-          They still work with each other.
-        </Nothing>
-        <Problem>{load.message}</Problem>
-      </Page>
-    );
-
-  if (load.state === "loading")
-    return (
-      <Page
-        title="Hosts"
-        lede="Computers your agents run on."
-        mark={iconMark("laptop")}
-        scene="you"
-      >
-        <Section label="Hosts" busy />
-        <Section label="Phones" busy />
-      </Page>
-    );
-
-  const hosts = load.devices.filter((device) => device.role === "host");
-  const phones = load.devices.filter((device) => device.role === "client");
-  const shed = staff ? (
-    <Suspense fallback={null}>
-      <ShedNotHost follow={follow} />
-    </Suspense>
-  ) : null;
-
-  const askRemove = (device: Device) => {
-    removeAction.clear();
-    setRemoving(device);
-  };
-
-  const closeConfirm = () => {
-    removeAction.clear();
-    setRemoving(null);
-  };
-
-  const confirmDialog = removing ? (
-    <Confirm
-      title={`Remove ${removing.name}?`}
-      problem={removeAction.problem}
-      busy={removeAction.busy}
-      label={removing.role === "host" ? "Remove host" : "Remove phone"}
-      danger
-      onCancel={closeConfirm}
-      onConfirm={() =>
-        void removeAction.run(async () => {
-          const target = removing;
-          await remove(target.key);
-          setRemoving(null);
-          say(`Removed ${target.name}.`);
-        }, problemText)
-      }
-    >
-      <p>{CONSEQUENCE[removing.role]}</p>
-    </Confirm>
-  ) : null;
-
-  const phonesSection = (
-    <Section label="Phones" count={phones.length || undefined}>
-      {phones.length > 0 ? (
-        <div className="phones-rows">
-          <Rows>
-            {phones.map((device) => (
-              <Row
-                key={device.key}
-                lead={<IconPhone size={22} className="host-ic" />}
-                name={device.name}
-                detail={`${platformName(device.platform)} · added ${formatDay(device.createdAt, "short")}`}
-                end={
-                  <Txt
-                    aria-label={`Remove ${device.name}`}
-                    onClick={() => askRemove(device)}
-                  >
-                    Remove
-                  </Txt>
-                }
-              />
-            ))}
-          </Rows>
-        </div>
-      ) : (
-        <Empty>No phones yet. Sign in to Sikemux on yours.</Empty>
-      )}
-    </Section>
+  const onHosts = tab === "hosts";
+  const devices = load.state === "loaded" ? load.devices : undefined;
+  const hosts = devices?.filter((device) => device.role === "host");
+  const apps = devices?.filter((device) => device.role === "client");
+  const mine = onHosts ? hosts : apps;
+  const wanted = query.trim().toLowerCase();
+  const shown = mine?.filter((device) =>
+    `${device.name} ${platformName(device.platform)}`
+      .toLowerCase()
+      .includes(wanted),
   );
+  const cols = onHosts ? HOST_COLS : APP_COLS;
 
-  if (hosts.length === 0)
-    return (
-      <Page
-        title="Hosts"
-        lede="Computers your agents run on."
-        mark={iconMark("laptop")}
-        scene="you"
-      >
-        <Nothing
-          title="Add your first host"
-          actions={
-            <>
-              <a className={btnClass({})} href={DOWNLOAD}>
-                <IconDownload size={14} />
-                Get Sikemux for Mac
-              </a>
-              <a
-                className={btnClass({ quiet: true })}
-                href={HOST}
-                onClick={follow(HOST)}
-              >
-                Enter a code
-              </a>
-            </>
-          }
-        >
-          Open Sikemux on a computer and sign in, and it shows here. A Linux
-          server signs in with <code className="mono">sikemux login</code>.
-        </Nothing>
-        {phones.length > 0 ? phonesSection : null}
-        {shed}
-        {confirmDialog}
-      </Page>
-    );
+  const close = () => {
+    removing.clear();
+    setAsked(null);
+  };
 
   return (
     <Page
-      title="Hosts"
-      lede={
-        phones.length > 0
-          ? `${counted(hosts.length, "host")}, ${counted(phones.length, "phone")}.`
-          : `${counted(hosts.length, "host")}.`
+      title="Devices"
+      sub={
+        onHosts
+          ? "Computers your agents run on."
+          : "Phones, browsers and terminals signed in to your account."
       }
-      mark={iconMark("laptop")}
-      scene="you"
+      actions={
+        onHosts ? (
+          <a
+            className={btnClass({ primary: true })}
+            href={HOST}
+            onClick={follow(HOST)}
+          >
+            <IconPlus size={14} />
+            Approve a host
+          </a>
+        ) : undefined
+      }
+      tabs={
+        <Tabs
+          label="Devices"
+          current={onHosts ? HOSTS : APPS}
+          follow={follow}
+          tabs={[
+            { to: HOSTS, name: "Hosts", count: hosts?.length ?? null },
+            { to: APPS, name: "Phones & apps", count: apps?.length ?? null },
+          ]}
+        />
+      }
     >
-      <Table
-        label="Hosts"
-        cols="minmax(0, 1fr) auto 36px"
-        heads={["Host", "Key", ""]}
-      >
-        {hosts.map((device) => (
-          <Tr key={device.key}>
-            <Td>
-              <Who
-                lead={
-                  device.platform === "linux" ? (
-                    <IconServer size={22} className="host-ic" />
-                  ) : (
-                    <IconLaptop size={22} className="host-ic" />
-                  )
-                }
-                name={device.name}
-                detail={
-                  platformName(device.platform) +
-                  (device.channel ? ` · ${device.channel}` : "") +
-                  ` · added ${formatDay(device.createdAt, "short")}`
-                }
-              />
-            </Td>
-            <Td wide>
-              <span className="host-key" title={device.key}>
-                <IconKey size={13} />
-                {shortKey(device.key)}
-              </span>
-            </Td>
-            <Td end>
-              <Popover
-                look="icon"
-                label={`More for ${device.name}`}
-                trigger={<IconMore size={16} />}
-                options={[
-                  {
-                    key: "remove",
-                    name: "Remove host",
-                    detail: "It leaves your account",
-                    bad: true,
-                    choose: () => askRemove(device),
-                  },
-                ]}
-              />
-            </Td>
-          </Tr>
-        ))}
-      </Table>
-      {phonesSection}
-      {shed}
-      {confirmDialog}
+      {load.state === "failed" ? (
+        <Card>
+          <EmptyState
+            title="Your devices didn't load"
+            actions={
+              <Btn small onClick={() => location.reload()}>
+                <IconRefresh size={14} />
+                Try again
+              </Btn>
+            }
+          >
+            {load.message} They still work with each other.
+          </EmptyState>
+        </Card>
+      ) : (
+        <div className="listing">
+          <Toolbar>
+            <SearchBar
+              label={onHosts ? "Find a host" : "Find a device"}
+              value={query}
+              onChange={setQuery}
+            />
+          </Toolbar>
+          {!shown ? (
+            <SkeletonTable
+              label={onHosts ? "Hosts" : "Phones and apps"}
+              cols={cols}
+              rows={3}
+              lead="squircle"
+              cells={
+                onHosts
+                  ? [
+                      { size: 56 },
+                      { size: 50 },
+                      { size: 76 },
+                      { size: 60 },
+                      null,
+                    ]
+                  : [{ size: 56 }, { size: 60 }, null]
+              }
+            />
+          ) : (
+            <DataTable
+              label={onHosts ? "Hosts" : "Phones and apps"}
+              cols={cols}
+            >
+              {shown.map((device) => (
+                <Tr key={device.key}>
+                  <Td>
+                    <Who
+                      lead={<DeviceGlyph device={device} />}
+                      name={device.name}
+                      detail={`Added ${formatDay(device.createdAt, "short")}`}
+                      phone={
+                        onHosts ? (
+                          <>
+                            {seen(device)}, key{" "}
+                            <span className="mono">{shortKey(device.key)}</span>
+                          </>
+                        ) : (
+                          `${platformName(device.platform)}, ${seen(device)}`
+                        )
+                      }
+                    />
+                  </Td>
+                  <Td from="mid">{platformName(device.platform)}</Td>
+                  {onHosts ? (
+                    <>
+                      <Td from="wide">
+                        <span className="cap-first">
+                          {device.channel ?? "—"}
+                        </span>
+                      </Td>
+                      <Td from="mid">
+                        <span className="mono" title={device.key}>
+                          {shortKey(device.key)}
+                        </span>
+                      </Td>
+                    </>
+                  ) : null}
+                  <Td from="mid">{seen(device)}</Td>
+                  <Td end>
+                    <Btn
+                      quiet
+                      small
+                      aria-label={`Remove ${device.name}`}
+                      onClick={() => {
+                        removing.clear();
+                        setAsked(device);
+                      }}
+                    >
+                      Remove
+                    </Btn>
+                  </Td>
+                </Tr>
+              ))}
+              {shown.length ? null : wanted ? (
+                <EmptyState
+                  title={onHosts ? "No host matches" : "No device matches"}
+                  actions={
+                    <Btn small onClick={() => setQuery("")}>
+                      Clear search
+                    </Btn>
+                  }
+                />
+              ) : onHosts ? (
+                <EmptyState
+                  title="Add your first host"
+                  actions={
+                    <>
+                      <a className={btnClass({ small: true })} href={DOWNLOAD}>
+                        <IconDownload size={14} />
+                        Get Sikemux for Mac
+                      </a>
+                      <a
+                        className={btnClass({ small: true })}
+                        href={HOST}
+                        onClick={follow(HOST)}
+                      >
+                        Approve a host
+                      </a>
+                    </>
+                  }
+                >
+                  Open Sikemux on a computer and sign in, and it shows here. On
+                  a Linux server, run{" "}
+                  <code className="mono">sikemux login</code>, then enter its
+                  code here.
+                </EmptyState>
+              ) : (
+                <EmptyState title="No apps yet">
+                  Sign in to Sikemux on your phone, and it shows here.
+                </EmptyState>
+              )}
+            </DataTable>
+          )}
+        </div>
+      )}
+      {staff && onHosts && load.state === "loaded" ? (
+        <Suspense fallback={null}>
+          <ShedNotHost follow={follow} />
+        </Suspense>
+      ) : null}
+      {asked ? (
+        <Confirm
+          title={`Remove ${asked.name}?`}
+          problem={removing.problem}
+          busy={removing.busy}
+          label={asked.role === "host" ? "Remove host" : "Remove device"}
+          danger
+          onCancel={close}
+          onConfirm={() =>
+            void removing.run(async () => {
+              await remove(asked.key);
+              setAsked(null);
+              say(`Removed ${asked.name}.`);
+            }, problemText)
+          }
+        >
+          <p>{CONSEQUENCE[asked.role]}</p>
+        </Confirm>
+      ) : null}
     </Page>
   );
 }

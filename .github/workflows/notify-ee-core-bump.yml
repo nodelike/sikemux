@@ -1,0 +1,79 @@
+name: Notify EE core bump
+run-name: Notify EE core bump (${{ github.event.workflow_run.head_sha || inputs.sha || github.sha }})
+
+# When push CI succeeds on main and touches files consumed by nodelike/sikemux-ee, dispatch a
+# core-updated event so nodelike/sikemux-ee bumps server/sikemux-core.json immediately instead of
+# waiting for its 15-minute schedule. Gracefully no-ops when SIKEMUX_EE_DISPATCH_TOKEN is unset.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Optional commit SHA on main to dispatch (defaults to HEAD of main)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: notify-ee-core-bump
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    name: Dispatch core-updated to nodelike/sikemux-ee
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check whether core paths changed and notify sikemux-ee
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EE_DISPATCH_TOKEN: ${{ secrets.SIKEMUX_EE_DISPATCH_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SHA: ${{ inputs.sha }}
+          WORKFLOW_SHA: ${{ github.event.workflow_run.head_sha }}
+          SOURCE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            sha="${INPUT_SHA:-$(gh api "repos/$SOURCE_REPO/commits/main" --jq .sha)}"
+            force=1
+          else
+            sha="$WORKFLOW_SHA"
+            force=0
+          fi
+
+          if (( ! force )); then
+            # shellcheck disable=SC2016
+            prev_sha="$(gh api "repos/$SOURCE_REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=10" \
+              | jq -r --arg cur "$sha" '[.workflow_runs[] | select(.head_sha != $cur)][0].head_sha // empty')"
+            if [[ -n "$prev_sha" ]]; then
+              changed="$(gh api "repos/$SOURCE_REPO/compare/$prev_sha...$sha" \
+                --jq '[.files[].filename | select(test("^(server/|crates/sikemux-wire/|brand/mark/|helpers/notch/Fonts/)"))] | length')"
+            else
+              changed="$(gh api "repos/$SOURCE_REPO/commits/$sha" \
+                --jq '[.files[].filename | select(test("^(server/|crates/sikemux-wire/|brand/mark/|helpers/notch/Fonts/)"))] | length')"
+            fi
+            if [[ "$changed" == "0" ]]; then
+              echo "No changes in server/, crates/sikemux-wire/, brand/mark/, or helpers/notch/Fonts/ up to $sha; skipping EE dispatch." >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+
+          if [[ -z "$EE_DISPATCH_TOKEN" ]]; then
+            echo "SIKEMUX_EE_DISPATCH_TOKEN is not set; nodelike/sikemux-ee's 15-minute schedule will pick up $sha automatically." >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          GH_TOKEN="$EE_DISPATCH_TOKEN" gh api -X POST repos/nodelike/sikemux-ee/dispatches \
+            -f event_type=core-updated \
+            -f "client_payload[sha]=$sha"
+          echo "Dispatched core-updated for $sha to nodelike/sikemux-ee." >>"$GITHUB_STEP_SUMMARY"

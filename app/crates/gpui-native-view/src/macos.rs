@@ -157,9 +157,13 @@ fn reclaim_keyboard(event: &NSEvent) {
         }
         gpui_view_in(content)
     } else {
-        content
-            .hitTest(event.locationInWindow())
-            .and_then(drawn_by_gpui)
+        let hit = content.hitTest(event.locationInWindow());
+        let over_native = hit.is_some();
+        let drawn = hit.and_then(drawn_by_gpui);
+        if drawn.is_none() && over_native {
+            tell_gpui_of_press(content, event);
+        }
+        drawn
     };
     let Some(gpui_view) = gpui_view else {
         return;
@@ -169,6 +173,19 @@ fn reclaim_keyboard(event: &NSEvent) {
         .is_some_and(|responder| std::ptr::eq(&*responder, gpui_view.as_ref()));
     if !holds_keyboard {
         window.makeFirstResponder(Some(&gpui_view));
+    }
+}
+
+/// Lets GPUI hear a press a native view takes, so an open popover or menu closes on it.
+/// It runs before the native view gets the press, which then takes the keyboard as usual.
+fn tell_gpui_of_press(content: Retained<NSView>, event: &NSEvent) {
+    let Some(gpui_view) = gpui_view_in(content) else {
+        return;
+    };
+    if event.r#type() == NSEventType::RightMouseDown {
+        gpui_view.rightMouseDown(event);
+    } else {
+        gpui_view.mouseDown(event);
     }
 }
 

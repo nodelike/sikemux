@@ -133,8 +133,7 @@ const NEVER_STOOD_IN: &[&str] = &[
 
 /// Compiler caches a build hands rustc to, the first one installed.
 const CACHES: &[&str] = &["kache", "sccache"];
-const KACHE_INCREMENTAL: &str = "KACHE_ADAPTIVE_INCREMENTAL";
-const KACHE_EXECUTABLES: &str = "KACHE_CACHE_EXECUTABLES";
+const CARGO_INCREMENTAL: &str = "CARGO_INCREMENTAL";
 
 /// The programs of the built-in list, which the shim always stands in for.
 pub(crate) fn built_in_programs() -> impl Iterator<Item = &'static str> {
@@ -287,9 +286,7 @@ pub(super) fn path_with(cargo: &Path) -> OsString {
     std::env::join_paths(folders).unwrap_or_default()
 }
 
-/// The compiler cache to hand rustc to, unless the build names its own. Under
-/// kache, its adaptive incremental mode stays off: it keeps a copy of each
-/// crate's incremental state for 30 days, which filled the disk.
+/// The compiler cache to hand rustc to, unless the build names its own.
 pub(crate) fn rustc_cache() -> Vec<(String, String)> {
     let named = std::env::var("RUSTC_WRAPPER")
         .ok()
@@ -316,14 +313,13 @@ pub(crate) fn rustc_cache() -> Vec<(String, String)> {
         })
         .into_iter()
         .collect();
-    let kache = Path::new(&wrapper)
-        .file_name()
-        .is_some_and(|name| name == "kache");
-    if kache && std::env::var_os(KACHE_INCREMENTAL).is_none() {
-        env.push((KACHE_INCREMENTAL.to_owned(), "0".to_owned()));
-    }
-    if kache && std::env::var_os(KACHE_EXECUTABLES).is_none() {
-        env.push((KACHE_EXECUTABLES.to_owned(), "0".to_owned()));
+    let wrapper_name = Path::new(&wrapper).file_name();
+    let sccache = wrapper_name.is_some_and(|name| name == "sccache");
+    if sccache
+        && std::env::var_os(CARGO_INCREMENTAL).is_none()
+        && sikemux_process::user_environment::var(CARGO_INCREMENTAL).is_none()
+    {
+        env.push((CARGO_INCREMENTAL.to_owned(), "0".to_owned()));
     }
     env
 }

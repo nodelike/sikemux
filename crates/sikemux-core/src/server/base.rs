@@ -88,6 +88,7 @@ pub(super) fn above() -> Above {
 pub(super) fn workspace_above() -> WorkspaceAbove {
     WorkspaceAbove {
         projects_changed: git::follow_projects,
+        repo_paths_released: release_repo_paths,
         project_removed: |core, path| {
             pins::project_removed(core, path);
             shares::project_removed(core, path);
@@ -111,12 +112,15 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
             chat::rotation::forget(core, agent_id);
             memory::agent_closed(core, agent_id);
             finished::moved(core);
+            messages::group::close_member_and_notify(core, agent_id);
             messages::recheck_calm_for_child(core, agent_id);
             core.line().agent_closed(core, agent_id);
             swarm_safety::forget_agent(core, agent_id);
             auto_classifier::reset_turn_breaker(core, agent_id);
             core.egress_proxy().revoke_agent(agent_id);
+            core.hosts().browser_routes.forget_agent(agent_id);
             launching::clear_temp(core, agent_id);
+            crate::spill::close_session(agent_id);
         },
         worktrees_closed: worktree::build_output::closed,
         title_moved: hosts::route::rows_moved,
@@ -152,6 +156,35 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
         shown_preferences: |core| core.shown_preferences(),
         project_org: shares::project_org,
         org_keys_changed: org_routes::sweep,
+        draft_abandoned: |core, key, dwell_ms| {
+            core.work_graph()
+                .record_draft_abandoned(core, key, dwell_ms);
+        },
+    }
+}
+
+pub(crate) fn release_repo_paths(core: &Core, paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let kept = core.workspaces().tracked_canonical_set();
+    for path in paths {
+        let canonical = sikemux_process::files::real_path(&path).unwrap_or_else(|_| path.clone());
+        if kept.contains(&canonical) {
+            continue;
+        }
+        let worktrees = worktree::worktrees_folder(&path);
+        git::pause_project(core, &path, &worktrees);
+        super::project_files::forget_prefix(&path, &worktrees);
+        if let Some(core_arc) = core.arc() {
+            super::open_files::unwatch_prefix(&core_arc, &path, &worktrees);
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (root, wt) = (path.clone(), worktrees);
+            runtime.spawn(async move {
+                super::lsp::stop_prefix(&root, &wt).await;
+            });
+        }
     }
 }
 
@@ -258,6 +291,7 @@ pub(crate) fn agents_gone(core: &Core, gone: &[&String]) {
         session.mark_killed();
         core.remove_session(session);
     }
+    super::layout::agents_gone(core, gone);
     hosts::route::closed(core, gone);
     pins::agents_closed(core, gone);
     if !sessions.is_empty() {
@@ -290,7 +324,10 @@ pub(crate) fn agents_gone(core: &Core, gone: &[&String]) {
 pub(super) fn chat_above() -> ChatAbove {
     ChatAbove {
         note_activity: |core, agent_id, activity| core.note_activity(agent_id, activity),
-        note_ending: |core, agent_id, ending| core.note_ending(agent_id, ending),
+        note_ending: |core, agent_id, ending| {
+            super::peer_a2a::on_agent_turn_ended(core, agent_id, &ending);
+            core.note_ending(agent_id, ending);
+        },
         note_agent_gone: |core, agent_id| core.note_agent_gone(agent_id),
         spend_reported: swarm_safety::record_reported_cost,
         chat_infos: |core| core.chat_infos(),
@@ -307,6 +344,35 @@ pub(super) fn chat_above() -> ChatAbove {
         gifs_enabled: shares::gifs_enabled,
         evaluate_auto_permission: auto_classifier::evaluate_driver_permission,
         auto_classifier_human_turn: auto_classifier::reset_turn_breaker,
+        chat_opened_or_messaged: |core, agent_id, harness| {
+            core.work_graph()
+                .note_chat_opened_or_messaged(core, agent_id, harness);
+        },
+        executor_switched: |core,
+                            agent_id,
+                            kind,
+                            from_provider,
+                            to_provider,
+                            from_model,
+                            to_model| {
+            let Some(switch_kind) = (match kind {
+                "model" => Some(super::work_graph::ExecutorSwitchKind::Model),
+                "account" => Some(super::work_graph::ExecutorSwitchKind::Account),
+                "harness" => Some(super::work_graph::ExecutorSwitchKind::Harness),
+                _ => None,
+            }) else {
+                return;
+            };
+            core.work_graph().record_executor_switched(
+                core,
+                agent_id,
+                switch_kind,
+                from_provider,
+                to_provider,
+                from_model,
+                to_model,
+            );
+        },
         new_edits: || Box::<edits::Open>::default(),
         account_with_room,
         refill_at_limit: |core, provider, launch| {
@@ -331,6 +397,8 @@ pub(super) fn chat_above() -> ChatAbove {
         mention_elsewhere,
         find_elsewhere: |core, agent_id| Box::pin(super::hosts::peers::find(core, agent_id)),
         open_work: team_told::open_work,
+        carryover_working_state: team_told::carryover_working_state,
+        carryover_assets: team_told::carryover_assets,
         handoff_files: inbox::handoff_files,
         start_saved: |core, agent_id, waits| {
             Box::pin(launching::start_saved(core, agent_id, waits))
@@ -350,9 +418,9 @@ pub(super) fn chat_above() -> ChatAbove {
         tool_instructions: |core, provider, agent_id, cwd| {
             Box::pin(launching::tool_instructions(core, provider, agent_id, cwd))
         },
-        turn_digest: |core, agent| {
+        turn_digest: |core, agent, carries_carryover| {
             Box::pin(async move {
-                let mut context = chief::digest(core, agent).await;
+                let mut context = chief::digest(core, agent, carries_carryover).await;
                 context.extend(messages::calm_reports(core, agent));
                 context.extend(super::tool_wal::reconciliation_context(core, agent));
                 context
@@ -415,6 +483,10 @@ pub(super) fn remote_above() -> RemoteAbove {
         },
         hosts_device_connected: hosts::device_connected,
         page_shares_retry_now: harness::pages::network_back,
+        triggers_wake: |core| {
+            core.triggers().wake.now();
+            core.triggers().mail_wake.notify_waiters();
+        },
         page_shares_signed_in: harness::pages::signed_in,
         hosts_wake: |core| {
             core.hosts().wake.now();
@@ -429,7 +501,11 @@ pub(super) fn remote_above() -> RemoteAbove {
         forget_hosts_off_account: hosts::account::forget_hosts_off_account,
         host_rows: hosts::rows,
         linked_hosts: hosts::views,
-        account_changed: super::org_spaces::link,
+        account_changed: |core| {
+            super::org_spaces::link(core);
+            super::org_catalog::sync::wake(core);
+        },
+        catalog_changed: |core| super::org_catalog::sync::wake(core),
         check_updates_soon: |core| core.updates().check_soon(),
         vault_books: |core| {
             (core.config().plugins)
@@ -442,7 +518,14 @@ pub(super) fn remote_above() -> RemoteAbove {
             super::agent_vault::personal::heard(core, events);
         },
         vault_left: super::agent_vault::personal::left,
-        shares_heard: shares::heard,
+        shares_heard: |core, registry| {
+            if let Some(registry) = registry {
+                super::peer::note_registry(core, registry);
+            }
+            super::peer::heard(core);
+            super::memory::shares_changed(core);
+        },
+        dead_drop_ready: super::peer_a2a::dead_drop_ready,
         presence_heard: super::peer::note_member_online,
         account_catch_up: |core| {
             stash::catch_up(core);
@@ -488,6 +571,34 @@ pub(super) fn remote_above() -> RemoteAbove {
             core.attention().policy().mute_non_urgent_completion_pushes
         },
         attention_note_quiet_held: |core| core.attention().note_quiet_hours_held(None),
+        tailscale_bind_ips: |core| core.tailscale().bind_ips(),
+        tailscale_check_peer: |core, connection| {
+            Box::pin(async move {
+                let paths = connection.paths();
+                let selected = paths.iter().find(|path| path.is_selected());
+                let remote_addr = match selected {
+                    Some(path) if path.is_relay() => {
+                        return Err(
+                            "This host only accepts direct connections over Tailscale".to_owned()
+                        );
+                    }
+                    Some(path) => match path.remote_addr() {
+                        iroh::TransportAddr::Ip(addr) => Some(*addr),
+                        _ => None,
+                    },
+                    None => paths.iter().find_map(|path| match path.remote_addr() {
+                        iroh::TransportAddr::Ip(addr) => Some(*addr),
+                        _ => None,
+                    }),
+                };
+                let Some(remote_addr) = remote_addr else {
+                    return Err(
+                        "This host only accepts direct connections over Tailscale".to_owned()
+                    );
+                };
+                core.tailscale().verify_same_user(remote_addr).await
+            })
+        },
     }
 }
 
@@ -571,23 +682,19 @@ pub(super) fn repo_above() -> RepoAbove {
         board_check_passed: board::check_passed,
         board_record_receipt: |core, project, input| {
             let host_key = core.remote().host_key().map(|key| key.public().to_string());
-            board::verifier::record(
-                core,
-                project,
-                board::verifier::NewReceipt {
-                    kind: input.kind,
-                    tier: input.tier,
-                    command: input.command,
-                    exit_code: input.exit_code,
-                    tree_hash: input.tree_hash,
-                    commit: input.commit,
-                    agents: input.agents,
-                    card_id: None,
-                    host_key,
-                    duration_ms: input.duration_ms,
-                    output_excerpt: input.output_excerpt,
-                },
+            let mut new = board::verifier::NewReceipt::command(
+                input.kind,
+                input.tier,
+                input.command,
+                input.exit_code,
+                input.tree_hash,
             );
+            new.commit = input.commit;
+            new.agents = input.agents;
+            new.host_key = host_key;
+            new.duration_ms = input.duration_ms;
+            new.output_excerpt = input.output_excerpt;
+            board::verifier::record(core, project, new);
         },
         board_committed: board::committed,
         harness_note_repository: |core, project, kind| {
@@ -607,11 +714,47 @@ pub(super) fn repo_above() -> RepoAbove {
                 core, call, key, typed,
             ))
         },
+        org_project_request_call_answered: |core, call, key, typed| {
+            Box::pin(
+                super::org_catalog::requests::org_project_request_call_answered(
+                    core, call, key, typed,
+                ),
+            )
+        },
         memory_land_diff: memory::on_land_diff,
         peer_reply_forwarded_ask: super::peer_send::reply_forwarded_ask,
         peer_cancel_forwarded_ask: super::peer_send::cancel_forwarded_ask_async,
         board_ask_snooze_changed: |core, project, task_id, ask_id| {
             board::on_ask_snooze_changed(core, project, task_id, ask_id);
+        },
+        check_override: |core, work_id, harness, check_kind| {
+            core.work_graph()
+                .record_check_override(core, work_id, harness, check_kind);
+        },
+        ask_settled: |core,
+                      ask_id,
+                      work_id,
+                      harness,
+                      waited_ms,
+                      withdrawn,
+                      picked_first,
+                      had_choices,
+                      evidence_expanded,
+                      asker_id| {
+            if !withdrawn && !asker_id.is_empty() {
+                core.work_graph().clear_work_view_for_agent(asker_id);
+            }
+            core.work_graph().record_ask_settled(
+                core,
+                ask_id,
+                work_id,
+                harness,
+                waited_ms,
+                withdrawn,
+                picked_first,
+                had_choices,
+                evidence_expanded,
+            );
         },
     }
 }
@@ -673,7 +816,10 @@ pub(super) fn board_above() -> BoardAbove {
             }
         },
         questions_boards_changed: |core| core.harness().questions.boards_changed(),
-        goal_title: |core, project, card| core.goal_summaries().title(project, card),
+        goal_title: |core, project, card, source_title| {
+            core.goal_summaries().title(project, card, source_title)
+        },
+        goal_title_forget: |core, project, card| core.goal_summaries().forget(project, card),
         goal_name_new: goal_summary::name_new,
         triggers_next_after: triggers::next_after,
         triggers_on_board: |core, project| core.triggers().on_board(project),
@@ -719,7 +865,6 @@ pub(super) fn board_above() -> BoardAbove {
         hosts_started_by: |core, agent| core.hosts().team.get(agent)?.parent,
         hosts_rows_moved: hosts::route::rows_moved,
         records_changed: |core, keys| {
-            shares::records_changed(core, &keys);
             hosts::record::changed(core, keys);
         },
         records_elsewhere: hosts::record::elsewhere,
@@ -729,6 +874,35 @@ pub(super) fn board_above() -> BoardAbove {
             Box::pin(super::role_routing::resolve_board_worker(
                 core, project, cwd, role,
             ))
+        },
+        swarm_bind_agent_work: super::swarm_safety::bind_agent_work,
+        swarm_set_work_budget: super::swarm_safety::set_work_budget_max_usd,
+        work_reopened: |core, _project, card_id, prev_owner, group| {
+            let harness = prev_owner
+                .map(|agent_id| questions::cli_of(core, agent_id))
+                .unwrap_or_else(|| "unknown".to_owned());
+            core.activity_log().record_work_reopened(&harness);
+            core.work_graph()
+                .record_work_reopened(core, card_id, Some(&harness), group);
+        },
+        work_inline_action: |core, work_id| {
+            core.work_graph().clear_work_view(work_id);
+        },
+        baton_hop: |core, work_id, kind, is_agent, agent_id, to_group| {
+            let actor_kind = if is_agent {
+                super::work_graph::ActorKind::Agent
+            } else {
+                super::work_graph::ActorKind::Human
+            };
+            let harness = agent_id.map(|id| questions::cli_of(core, id));
+            core.work_graph().record_baton_hop(
+                core,
+                work_id,
+                kind,
+                actor_kind,
+                harness.as_deref(),
+                to_group,
+            );
         },
     }
 }
@@ -753,6 +927,16 @@ fn task_ended(core: &Core, id: SessionId, code: Option<u32>, signal: Option<Stri
     tasks::ended(core, id);
     if let Some(run) = run {
         core.line().run_ended(core, &run.execution_id);
+        if let Some(core_arc) = core.arc() {
+            let execution_id = run.execution_id.clone();
+            let label = run.label.clone().unwrap_or_else(|| run.task_id.clone());
+            tokio::spawn(async move {
+                core_arc
+                    .tailscale()
+                    .on_process_ended(&core_arc, &execution_id, Some(&label))
+                    .await;
+            });
+        }
         if was_active {
             record_process_verification_receipt(core, &run, code, signal.as_deref());
         }
@@ -769,6 +953,12 @@ fn is_verification_command(command: Option<&str>, label: Option<&str>) -> bool {
         "verify",
         "typecheck",
         "build",
+        "audit",
+        "validate",
+        "reconcile",
+        "review",
+        "grade",
+        "compliance",
     ]
     .iter()
     .any(|word| label_lc.contains(word))
@@ -826,10 +1016,11 @@ fn record_process_verification_receipt(
     let duration_ms = run.started_at.map_or(0, |started| {
         sikemux_process::clock::epoch_ms().saturating_sub(started)
     });
+    let label = run.label.clone();
     let command = run
         .command
         .clone()
-        .or_else(|| run.label.clone())
+        .or_else(|| label.clone())
         .unwrap_or_else(|| run.task_id.clone());
     let project = run.project.clone();
     let cwd = run
@@ -849,7 +1040,7 @@ fn record_process_verification_receipt(
             .filter(|out| out.status.success())
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
             .filter(|s| !s.is_empty());
-        let tree_hash = sha
+        let subject_hash = sha
             .as_deref()
             .and_then(|sha| {
                 crate::git::Git::quick(&cwd)
@@ -860,28 +1051,27 @@ fn record_process_verification_receipt(
                     .filter(|s| !s.is_empty())
             })
             .or_else(|| sha.clone())
-            .unwrap_or_else(|| "working-tree".to_owned());
+            .unwrap_or_else(|| "workspace".to_owned());
         let host_key = core_arc
             .remote()
             .host_key()
             .map(|key| key.public().to_string());
-        board::verifier::record(
-            &core_arc,
-            &project,
-            board::verifier::NewReceipt {
-                kind: sikemux_view::proof::ProofKind::ProcessCheck,
-                tier: sikemux_view::proof::RiskTier::Standard,
-                command,
-                exit_code,
-                tree_hash,
-                commit: sha,
-                agents: vec![agent_id],
-                card_id: None,
-                host_key,
-                duration_ms,
-                output_excerpt: excerpt,
-            },
+        let mut new = board::verifier::NewReceipt::command(
+            sikemux_view::proof::ProofKind::ProcessCheck,
+            sikemux_view::proof::RiskTier::Standard,
+            command,
+            exit_code,
+            subject_hash,
         );
+        new.label = label;
+        new.fresh_context = false;
+        new.verifier_actor = Some("agent-process".to_owned());
+        new.commit = sha;
+        new.agents = vec![agent_id];
+        new.host_key = host_key;
+        new.duration_ms = duration_ms;
+        new.output_excerpt = excerpt;
+        board::verifier::record(&core_arc, &project, new);
     });
 }
 
@@ -968,6 +1158,7 @@ fn agent_moved(
             true => Ending::Stopped { by_person: false },
             false => Ending::Finished,
         };
+        super::peer_a2a::on_agent_turn_ended(core, agent_id, &ending);
         spawn::terminal_turn_ended(core, agent_id, ending);
     }
 }
@@ -992,7 +1183,7 @@ fn view_moved(core: &Core) {
 
 fn signal_of(event: &Event) -> Option<Signal> {
     match event {
-        Event::Attention { attention } => Some(Signal::Attention(Box::new(attention.clone()))),
+        Event::Attention { attention } => Some(Signal::Attention(attention.clone())),
         Event::AttentionCleared { id, agent_id } => Some(Signal::Cleared {
             id: id.clone(),
             agent_id: agent_id.clone(),
@@ -1092,6 +1283,7 @@ mod tests {
             active_at: Some(10),
             last_heard: Some(10),
             repo: None,
+            remote_only: false,
             landed: None,
             landed_head: None,
             branch: None,

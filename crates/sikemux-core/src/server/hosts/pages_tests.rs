@@ -32,6 +32,7 @@ fn foreign(
         active_at: None,
         last_heard: None,
         repo: None,
+        remote_only: false,
         landed: None,
         landed_head: None,
         branch: None,
@@ -125,6 +126,15 @@ async fn link_cores(
     let conn_a = accept.await.expect("join accept");
     adopt(&a, &id_b, conn_a);
     adopt(&b, &id_a, conn_b);
+    // Drain the link-startup `Team { agents: [] }` resync before tests seed synthetic team rows.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while a.hosts().outbox.has(&id_b) || b.hosts().outbox.has(&id_a) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "initial host link resync never flushed"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     (a, b, ep_a, ep_b, id_a, id_b)
 }
 

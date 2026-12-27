@@ -1874,6 +1874,10 @@ impl Backend for CompactGuardedBackend {
         Ok(())
     }
 
+    fn supports_compact(&self) -> bool {
+        true
+    }
+
     async fn compact(&mut self) -> Result<(), String> {
         assert!(
             !self.turn_active.load(Ordering::Acquire),
@@ -2089,6 +2093,10 @@ impl Backend for AsyncCompactBackend {
             TurnEnd::Completed(json!({ "stopReason": "end_turn" })),
         );
         Ok(())
+    }
+
+    fn supports_compact(&self) -> bool {
+        true
     }
 
     async fn compact(&mut self) -> Result<(), String> {
@@ -2311,6 +2319,642 @@ async fn queued_compact_ahead_of_user_prompt_skips_compaction_and_delivers_promp
         "queued Compact ahead of a user Prompt must be skipped"
     );
     assert!(!chat.meter.compacting());
+    assert!(!chat.meter.is_compacted());
 
     handle.abort();
+}
+
+struct NoCompactNoHandoffBackend;
+
+impl Backend for NoCompactNoHandoffBackend {
+    type Reply = ();
+
+    async fn start(
+        launch: &ChatLaunch,
+        _brief: Option<&str>,
+        _sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        Ok((
+            Self,
+            Opened {
+                session_id: launch
+                    .resume_id
+                    .clone()
+                    .unwrap_or_else(|| "ses-codex".to_owned()),
+                capabilities: json!({}),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, _turn: u64, _prompt: Prompt) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn take_handoff_and_default_compact_on_non_compacting_backend_never_trap_compacted() {
+    let mut launch = antigravity_launch();
+    launch.provider = "codex".to_owned();
+    launch.agent_id = "agent-codex-trap".to_owned();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<NoCompactNoHandoffBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !chat.is_ready() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("session ready");
+
+    // TakeHandoff on a backend supporting neither handoff nor compact clears compacted=false.
+    cap::summarising(&chat);
+    assert!(chat.meter.is_compacted());
+    assert!(chat.meter.compacting());
+    let _ = chat.send(ChatCommand::TakeHandoff);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while chat.meter.compacting() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("TakeHandoff finished immediately");
+    assert!(
+        !chat.meter.is_compacted(),
+        "failed/unsupported TakeHandoff must never leave meter.compacted trapped true"
+    );
+
+    // Default Backend::compact() returns Err (not silent Ok(())) and clears compacted=false.
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while chat.meter.compacting() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("default Backend::compact() must not hang compacting");
+    assert!(!chat.meter.is_compacted());
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn take_handoff_on_compactable_non_handoff_backend_falls_back_to_compact() {
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<CompactGuardedBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !chat.is_ready() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("session ready");
+
+    chat.meter.called(130_000);
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::TakeHandoff);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !chat.meter.compacting() && chat.meter.context() == 25_000 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("TakeHandoff fell back cleanly to Compact on compactable backend");
+    assert!(chat.meter.is_compacted());
+
+    handle.abort();
+}
+
+struct SlowHandoffBackend {
+    sink: Sink,
+    events: Arc<std::sync::Mutex<Vec<String>>>,
+    handoff_started: Arc<tokio::sync::Notify>,
+}
+
+type SlowHandoffHarness = (Arc<std::sync::Mutex<Vec<String>>>, Arc<tokio::sync::Notify>);
+
+static SLOW_HANDOFF_HARNESS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, SlowHandoffHarness>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+impl Backend for SlowHandoffBackend {
+    type Reply = ();
+
+    fn supports_handoff(&self) -> bool {
+        true
+    }
+
+    async fn start(
+        launch: &ChatLaunch,
+        _brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let (events, handoff_started) = SLOW_HANDOFF_HARNESS
+            .lock()
+            .unwrap()
+            .get(&launch.agent_id)
+            .cloned()
+            .expect("slow handoff harness installed");
+        Ok((
+            Self {
+                sink,
+                events,
+                handoff_started,
+            },
+            Opened {
+                session_id: "ses-claude-handoff".to_owned(),
+                capabilities: json!({}),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, prompt: Prompt) -> Result<(), String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("prompt:{}", prompt.text));
+        self.sink.end_turn(
+            turn,
+            TurnEnd::Completed(json!({ "stopReason": "end_turn" })),
+        );
+        Ok(())
+    }
+
+    async fn handoff(&mut self) -> Result<String, String> {
+        self.events.lock().unwrap().push("handoff:start".to_owned());
+        self.handoff_started.notify_waiters();
+        std::future::pending::<Result<String, String>>().await
+    }
+
+    async fn end_handoff(&mut self) {
+        self.events
+            .lock()
+            .unwrap()
+            .push("handoff:aborted".to_owned());
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn urgent_non_person_letter_interrupts_handoff_and_clears_compacted() {
+    let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let handoff_started = Arc::new(tokio::sync::Notify::new());
+    let mut launch = antigravity_launch();
+    launch.provider = "claude".to_owned();
+    launch.agent_id = "agent-urgent-handoff-wake".to_owned();
+    SLOW_HANDOFF_HARNESS.lock().unwrap().insert(
+        launch.agent_id.clone(),
+        (events.clone(), handoff_started.clone()),
+    );
+
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<SlowHandoffBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !chat.is_ready() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("session ready");
+
+    let started = handoff_started.notified();
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::TakeHandoff);
+    tokio::time::timeout(std::time::Duration::from_secs(2), started)
+        .await
+        .expect("handoff started");
+
+    // Urgent worker crash / ask mailbox letter (!person) must wake TakeHandoff immediately.
+    let urgent_text = "Worker @Builder crashed on CI build";
+    let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Letter {
+        text: urgent_text.to_owned(),
+        paths: Vec::new(),
+        person: false,
+        reply: reply_tx,
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == &format!("prompt:{urgent_text}"))
+                && !chat.working()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("urgent non-person letter interrupted handoff without 120s stall");
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "handoff:start".to_owned(),
+            "handoff:aborted".to_owned(),
+            format!("prompt:{urgent_text}"),
+        ]
+    );
+    assert!(!chat.meter.compacting());
+    assert!(
+        !chat.meter.is_compacted(),
+        "interrupted handoff must not leave meter.compacted trapped true"
+    );
+
+    handle.abort();
+}
+
+#[test]
+fn pre_turn_radar_runs_only_on_raw_user_messages() {
+    let make = |person: bool, text: &str| Replay {
+        announce: true,
+        message_id: None,
+        text: text.to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        person,
+        brief_for: None,
+    };
+
+    assert!(is_raw_user_message(&make(
+        true,
+        "Why is prompt caching dropping on turn one?"
+    )));
+    assert!(is_raw_user_message(&make(
+        true,
+        "  Check crates/sikemux-core/src/server/spawn/context.rs"
+    )));
+
+    // Non-person letters (agent-to-agent, triggers, mailbox wakeups) must never fire radar.
+    assert!(!is_raw_user_message(&make(
+        false,
+        "Worker @Builder finished PR #570"
+    )));
+    // Wrapped envelopes, commands, system boilerplate, and empty text must be excluded.
+    assert!(!is_raw_user_message(&make(
+        true,
+        "<agent-message from=\"@Chief\">Do Wave 1</agent-message>"
+    )));
+    assert!(!is_raw_user_message(&make(
+        true,
+        "<question-answer id=\"q1\">Approved</question-answer>"
+    )));
+    assert!(!is_raw_user_message(&make(
+        true,
+        "<system-reminder>Internal context</system-reminder>"
+    )));
+    assert!(!is_raw_user_message(&make(
+        true,
+        "Content of sikemux://for-agent/memory-jit:\n..."
+    )));
+    assert!(!is_raw_user_message(&make(true, "/compact")));
+    assert!(!is_raw_user_message(&make(true, "   ")));
+}
+
+static ACTIVE_WRITER_HELD: AtomicBool = AtomicBool::new(false);
+static ACTIVE_WRITER_STOP_AWAITED: AtomicBool = AtomicBool::new(false);
+
+struct ActiveWriterRebindBackend {
+    sink: Sink,
+    owns_lock: bool,
+}
+
+impl Backend for ActiveWriterRebindBackend {
+    type Reply = Value;
+
+    async fn start(
+        launch: &ChatLaunch,
+        _brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let session_id = launch
+            .resume_id
+            .clone()
+            .unwrap_or_else(|| "01a2b48b-fb60-79f3-8aa0-98e5e04a29c5".to_owned());
+        if ACTIVE_WRITER_HELD
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(format!("thread {session_id} already has an active writer"));
+        }
+        Ok((
+            Self {
+                sink,
+                owns_lock: true,
+            },
+            Opened {
+                session_id,
+                capabilities: json!({}),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, _turn: u64, _prompt: Prompt) -> Result<(), String> {
+        self.sink.broke("transport closed".to_owned());
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn stop(mut self) {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        if self.owns_lock {
+            self.owns_lock = false;
+            ACTIVE_WRITER_HELD.store(false, Ordering::Release);
+            ACTIVE_WRITER_STOP_AWAITED.store(true, Ordering::Release);
+        }
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn rebind_awaits_backend_stop_before_resuming_same_thread() {
+    ACTIVE_WRITER_HELD.store(false, Ordering::Release);
+    ACTIVE_WRITER_STOP_AWAITED.store(false, Ordering::Release);
+
+    let thread_id = "01a2b48b-fb60-79f3-8aa0-98e5e04a29c5";
+    let launch = ChatLaunch {
+        agent_id: "agent-codex-rebind".to_owned(),
+        provider: "codex".to_owned(),
+        program: std::path::PathBuf::from("codex"),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        cwd: std::path::PathBuf::from("/tmp"),
+        permission_mode: PermissionMode::Bypass,
+        model: None,
+        model_provider: None,
+        effort: None,
+        resume_id: Some(thread_id.to_owned()),
+        mcp_servers: Vec::new(),
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+
+    let tx = chat.clone();
+    tokio::spawn(async move {
+        let _ = tx.send(ChatCommand::Prompt {
+            message_id: Some("m1".to_owned()),
+            text: "trigger broken transport".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::of(true),
+        });
+    });
+
+    let outcome = run::<ActiveWriterRebindBackend>(
+        chat.clone(),
+        launch,
+        &mut rx,
+        Begin::Start {
+            rebind: None,
+            notice: None,
+        },
+    )
+    .await
+    .expect("first run should finish with Outcome::Rebind");
+
+    let rebind = match outcome {
+        Outcome::Rebind(rebind) => rebind,
+        _ => panic!("expected Outcome::Rebind when transport breaks"),
+    };
+    assert_eq!(rebind.launch.resume_id.as_deref(), Some(thread_id));
+    assert!(
+        ACTIVE_WRITER_STOP_AWAITED.load(Ordering::Acquire),
+        "session::run must await Backend::stop before returning Outcome::Rebind"
+    );
+    assert!(
+        !ACTIVE_WRITER_HELD.load(Ordering::Acquire),
+        "writer lock must already be released before the replacement starts"
+    );
+
+    // Immediately starting the replacement on the same thread succeeds cleanly.
+    let next_launch = rebind.launch.clone();
+    drop(chat);
+    let (chat2, mut rx2) = Chat::for_test(next_launch.clone(), true);
+    let task = tokio::spawn(async move {
+        run::<ActiveWriterRebindBackend>(
+            chat2,
+            next_launch,
+            &mut rx2,
+            Begin::Start {
+                rebind: Some(rebind),
+                notice: None,
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !ACTIVE_WRITER_HELD.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("replacement backend should acquire the thread writer lock immediately");
+    task.abort();
+    let _ = task.await;
+    ACTIVE_WRITER_HELD.store(false, Ordering::Release);
 }

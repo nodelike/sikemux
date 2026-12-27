@@ -481,23 +481,52 @@ pub(super) struct Maker {
 
 /// The most words a goal's title has and still serves as its short name.
 const MAX_NAME_WORDS: usize = 7;
+/// The longest explicit task title kept as-is without summarizing.
+const MAX_EXPLICIT_TITLE_CHARS: usize = 72;
 /// The most of the first clause of what the person asked a goal shows while it waits for a name.
 const MAX_CLAUSE_CHARS: usize = 60;
+
+fn title_is_snippet_of_details(title: &str, details: &str) -> bool {
+    !details.is_empty()
+        && details.len() > title.len()
+        && details.starts_with(title.trim_end_matches('…'))
+}
+
+/// Only prompt-derived cards may inherit a chat's title; explicit task titles stay authoritative.
+fn can_inherit_chat_title(card: &Card) -> bool {
+    card.asked.is_some()
+        || card.title.trim().is_empty()
+        || title_is_snippet_of_details(&card.title, &card.details)
+}
 
 /// Whether a goal titled `title` wants a short name: its title is too long to read at a glance,
 /// or is only the start of what its details say, as one made from a long first message is.
 pub fn wants_name(title: &str, details: &str) -> bool {
-    title.split_whitespace().count() > MAX_NAME_WORDS
-        || (details.len() > title.len() && details.starts_with(title.trim_end_matches('…')))
+    title.split_whitespace().count() > MAX_NAME_WORDS || title_is_snippet_of_details(title, details)
 }
 
-/// What the person asked for goal `card` of `project`, when its title is too long to go by.
-pub fn asked_for_name(core: &Core, project: &str, card: u64) -> Option<String> {
+fn card_wants_name(card: &Card) -> bool {
+    if can_inherit_chat_title(card) {
+        wants_name(&card.title, &card.details)
+    } else {
+        card.title.chars().count() > MAX_EXPLICIT_TITLE_CHARS
+    }
+}
+
+/// The card's current `title` and the source text to derive a short name from, when its title is
+/// too long to go by. Only reads `details` when `title` is empty or a truncated snippet of it.
+pub fn asked_for_name(core: &Core, project: &str, card: u64) -> Option<(String, String)> {
     let state = core.boards().state.locked();
     let goal = state.of(project)?.card(card).ok()?;
-    wants_name(&goal.title, &goal.details).then(|| match goal.details.as_str() {
-        "" => goal.title.clone(),
-        details => details.to_owned(),
+    card_wants_name(goal).then(|| {
+        let source = if goal.title.trim().is_empty()
+            || title_is_snippet_of_details(&goal.title, &goal.details)
+        {
+            goal.details.clone()
+        } else {
+            goal.title.clone()
+        };
+        (goal.title.clone(), source)
     })
 }
 
@@ -508,9 +537,9 @@ pub fn unnamed_goals(core: &Core) -> Vec<(String, u64, String)> {
     let unnamed = (state.boards.values())
         .flat_map(|board| board.cards.iter().map(move |card| (board, card)))
         .filter(|(board, card)| card.status != CardStatus::Done && board.is_goal(card))
-        .filter(|(_, card)| wants_name(&card.title, &card.details))
+        .filter(|(_, card)| card_wants_name(card))
         .filter(|(board, card)| {
-            (core.board_above().goal_title)(core, &board.folder, card.id).is_none()
+            (core.board_above().goal_title)(core, &board.folder, card.id, &card.title).is_none()
         })
         .filter_map(|(board, card)| {
             Some((board.folder.clone(), card.id, card.owner_id()?.to_owned()))
@@ -520,25 +549,27 @@ pub fn unnamed_goals(core: &Core) -> Vec<(String, u64, String)> {
     unnamed
 }
 
-/// The goals `agent` holds, by project and card, whose titles are too long to go by and which
-/// `title` is short enough to name.
-pub fn goals_to_name(core: &Core, agent: &str, title: &str) -> Vec<(String, u64)> {
+/// The prompt-derived goals `agent` holds whose titles want a short name and which `title` is
+/// short enough to name. Explicit task titles never inherit chat titles.
+pub fn goals_to_name(core: &Core, agent: &str, title: &str) -> Vec<(String, u64, String)> {
     let state = core.boards().state.locked();
     (state.boards.values())
         .flat_map(|board| board.cards.iter().map(move |card| (board, card)))
         .filter(|(_, card)| card.parent.is_none() && card.owner_id() == Some(agent))
-        .filter(|(_, card)| wants_name(&card.title, &card.details))
+        .filter(|(_, card)| can_inherit_chat_title(card) && wants_name(&card.title, &card.details))
         .filter(|(_, card)| !wants_name(title, &card.details))
-        .map(|(board, card)| (board.folder.clone(), card.id))
+        .map(|(board, card)| (board.folder.clone(), card.id, card.title.clone()))
         .collect()
 }
 
 /// The first clause of what the person asked, shown until the goal has its short name.
 pub(super) fn first_clause(card: &Card) -> String {
-    let asked = if card.details.is_empty() {
-        &card.title
-    } else {
+    let asked = if card.title.trim().is_empty()
+        || title_is_snippet_of_details(&card.title, &card.details)
+    {
         &card.details
+    } else {
+        &card.title
     };
     let line = (asked.lines())
         .find(|line| !line.trim().is_empty())
@@ -673,9 +704,25 @@ pub(super) fn remember_team(core: &Core, board: &mut Board, id: u64) {
     }
 }
 
+fn can_inherit_unlinked_owner_ask<'a>(
+    core: &Core,
+    board: &Board,
+    card: &'a Card,
+) -> Option<&'a str> {
+    if card.status != CardStatus::Progress || card.dropped.is_some() {
+        return None;
+    }
+    let owner = card.owner_id()?;
+    if core.workspaces().is_chief(owner) || board.has_other_progress_card_owned_by(card.id, owner) {
+        return None;
+    }
+    Some(owner)
+}
+
 /// Open, non-snoozed asks currently waiting on the person for `card`: explicitly linked
-/// `active_asks` first, else any unlinked blocking ask on its owner when in progress.
-pub(super) fn waiting_asks(core: &Core, card: &Card) -> Vec<String> {
+/// `active_asks` first, else an unlinked blocking ask only when its non-chief owner has this sole
+/// in-progress card.
+pub(super) fn waiting_asks(core: &Core, board: &Board, card: &Card) -> Vec<String> {
     if card.status == CardStatus::Done || card.dropped.is_some() {
         return Vec::new();
     }
@@ -685,9 +732,8 @@ pub(super) fn waiting_asks(core: &Core, card: &Card) -> Vec<String> {
         .filter(|id| (core.board_above().ask_waits_on_person)(core, id))
         .cloned()
         .collect();
-    if active.is_empty() && card.status == CardStatus::Progress {
-        if let Some(id) = card
-            .owner_id()
+    if active.is_empty() {
+        if let Some(id) = can_inherit_unlinked_owner_ask(core, board, card)
             .and_then(|owner| (core.board_above().questions_blocking)(core, owner))
         {
             active.push(id);
@@ -696,9 +742,11 @@ pub(super) fn waiting_asks(core: &Core, card: &Card) -> Vec<String> {
     active
 }
 
-/// Whether `card` waits on the person: either an explicitly linked open non-snoozed ask waits on
-/// them, or (when in progress) its owner has an unlinked blocking ask/hold waiting on them.
-pub(super) fn waits_on_person(core: &Core, card: &Card) -> bool {
+pub(super) fn waits_on_person_with_sole_owner(
+    core: &Core,
+    card: &Card,
+    sole_progress_owner: bool,
+) -> bool {
     if card.status == CardStatus::Done || card.dropped.is_some() {
         return false;
     }
@@ -709,17 +757,25 @@ pub(super) fn waits_on_person(core: &Core, card: &Card) -> bool {
     {
         return true;
     }
-    card.status == CardStatus::Progress
+    sole_progress_owner
+        && card.status == CardStatus::Progress
         && card
             .owner_id()
             .is_some_and(|owner| (core.board_above().questions_blocks_on_person)(core, owner))
 }
 
+/// Whether `card` waits on the person: either an explicitly linked open non-snoozed ask waits on
+/// them, or its non-chief owner (with this sole in-progress card) has an unlinked blocking hold.
+pub(super) fn waits_on_person(core: &Core, board: &Board, card: &Card) -> bool {
+    let sole_progress_owner = can_inherit_unlinked_owner_ask(core, board, card).is_some();
+    waits_on_person_with_sole_owner(core, card, sole_progress_owner)
+}
+
 /// The column a card shows in: done once done, else waiting on the person
 /// while its owner does.
-pub(super) fn column_of(core: &Core, card: &Card) -> BoardColumn {
+pub(super) fn column_of(core: &Core, board: &Board, card: &Card) -> BoardColumn {
     match card.status {
-        _ if waits_on_person(core, card) => BoardColumn::Needs,
+        _ if waits_on_person(core, board, card) => BoardColumn::Needs,
         CardStatus::Done => BoardColumn::Done,
         CardStatus::Open | CardStatus::Watching | CardStatus::Paused => BoardColumn::Open,
         CardStatus::Progress => BoardColumn::Progress,
@@ -731,8 +787,8 @@ pub(super) fn ticket_above(board: &Board, card: &Card) -> Option<String> {
 }
 
 /// How a card stands, as its column does.
-pub(super) fn state_of(core: &Core, card: &Card) -> SliceState {
-    match column_of(core, card) {
+pub(super) fn state_of(core: &Core, board: &Board, card: &Card) -> SliceState {
+    match column_of(core, board, card) {
         BoardColumn::Done => SliceState::Done,
         BoardColumn::Needs => SliceState::NeedsYou,
         BoardColumn::Progress => SliceState::Moving,
@@ -772,8 +828,8 @@ pub(super) fn standing_view(
 }
 
 pub(super) fn card_view(core: &Core, board: &Board, card: &Card) -> BoardCard {
-    let column = column_of(core, card);
-    let waiting = waiting_asks(core, card);
+    let column = column_of(core, board, card);
+    let waiting = waiting_asks(core, board, card);
     let needs_you = column == BoardColumn::Needs;
     let team = team_of(core, board, card);
     let is_goal = board.is_goal(card);
@@ -806,13 +862,16 @@ pub(super) fn card_view(core: &Core, board: &Board, card: &Card) -> BoardCard {
         column,
         question: waiting.first().cloned().or_else(|| {
             needs_you
-                .then(|| (core.board_above().questions_blocking)(core, card.owner_id()?))
+                .then(|| {
+                    let owner = can_inherit_unlinked_owner_ask(core, board, card)?;
+                    (core.board_above().questions_blocking)(core, owner)
+                })
                 .flatten()
         }),
         recordings: card.recordings.clone(),
         is_goal,
         display_title: display_title(core, board, card),
-        goal_state: is_goal.then(|| state_of(core, card)),
+        goal_state: is_goal.then(|| state_of(core, board, card)),
         goal_stalled: chat_goal::plain_owner_closed(core, card),
         decisions: board.decided.on_goal(card.id),
         rules: card.goal.rules(),
@@ -835,8 +894,8 @@ pub(super) fn card_view(core: &Core, board: &Board, card: &Card) -> BoardCard {
 /// What a goal whose title is too long to go by is called: its short name, or the first clause
 /// of what the person asked until that arrives.
 pub(super) fn display_title(core: &Core, board: &Board, card: &Card) -> Option<String> {
-    (card.parent.is_none() && wants_name(&card.title, &card.details)).then(|| {
-        (core.board_above().goal_title)(core, &board.folder, card.id)
+    (card.parent.is_none() && card_wants_name(card)).then(|| {
+        (core.board_above().goal_title)(core, &board.folder, card.id, &card.title)
             .unwrap_or_else(|| first_clause(card))
     })
 }
@@ -919,7 +978,7 @@ pub(super) fn agent_view(core: &Core, board: &Board, card: &Card, full: bool) ->
     if let Some(result) = &card.result {
         fields.insert("result".into(), text(result).into());
     }
-    if waits_on_person(core, card) {
+    if waits_on_person(core, board, card) {
         fields.insert("waitingOnThePerson".into(), true.into());
         fields.insert("needsYou".into(), true.into());
     }
@@ -1220,7 +1279,7 @@ pub fn open_person_requests(core: &Core, project: &str, limit: usize) -> Vec<Ope
         .map(|card| OpenPersonRequest {
             id: card.id,
             title: card.display_title().to_owned(),
-            status: if waits_on_person(core, card) {
+            status: if waits_on_person(core, board, card) {
                 "needs review"
             } else {
                 card.status.words()
@@ -1228,4 +1287,67 @@ pub fn open_person_requests(core: &Core, project: &str, limit: usize) -> Vec<Ope
             at: card.updated_at().max(card.at()),
         })
         .collect()
+}
+
+/// Renders compact `WorkingStateStore` prompt snapshots for active work items in `project`.
+/// For `@Chief`, returns up to `max_works` newest active works with persisted working state;
+/// for other agents, restricts to active works owned or standing-seated by `agent_id`.
+pub fn working_state_snapshot(
+    core: &Core,
+    project: &str,
+    agent_id: &str,
+    is_chief: bool,
+    max_works: usize,
+    now: u64,
+) -> Option<String> {
+    if max_works == 0 || project.is_empty() {
+        return None;
+    }
+    let (key, closed_ids, agent_work_ids) = {
+        let state = core.boards().state.locked();
+        let key = state.key(project);
+        let mut closed_ids = std::collections::HashSet::new();
+        let mut agent_work_ids = std::collections::HashSet::new();
+        if let Some(board) = state.of(project) {
+            for card in &board.cards {
+                if card.is_closed() {
+                    closed_ids.insert(card.id);
+                } else {
+                    let owned = card
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.id == agent_id);
+                    let seated = card
+                        .standing
+                        .as_ref()
+                        .and_then(|standing| standing.standing_seat.as_deref())
+                        == Some(agent_id);
+                    if owned || seated {
+                        agent_work_ids.insert(card.id);
+                    }
+                }
+            }
+        }
+        (key, closed_ids, agent_work_ids)
+    };
+    let mut states = core.boards().working_state.export_project(&key);
+    states.retain(|state| {
+        !closed_ids.contains(&state.work_id)
+            && (is_chief || agent_work_ids.contains(&state.work_id))
+    });
+    states.sort_by_key(|state| std::cmp::Reverse((state.updated_at, state.work_id)));
+    let mut blocks = Vec::new();
+    for state in states {
+        if blocks.len() >= max_works {
+            break;
+        }
+        if let Some(rendered) =
+            core.boards()
+                .working_state
+                .render_prompt_context(&key, state.work_id, now)
+        {
+            blocks.push(rendered);
+        }
+    }
+    (!blocks.is_empty()).then(|| blocks.join("\n\n"))
 }

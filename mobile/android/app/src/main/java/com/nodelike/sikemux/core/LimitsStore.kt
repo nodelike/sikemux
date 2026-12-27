@@ -1,23 +1,67 @@
 package com.nodelike.sikemux.core
 
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.sikemux_mobile.ConnectionInterface
 import uniffi.sikemux_mobile.MobileException
 
+@Immutable
+data class LimitsState(
+    val byHost: Map<String, List<AccountUsage>> = emptyMap(),
+    val refreshing: Boolean = false,
+    val reset: LimitReset? = null,
+    val problem: String? = null,
+)
+
+/** A reset the person asked for, from the press to the row that says it is done. */
+@Immutable
+data class LimitReset(
+    val account: String,
+    val kind: String,
+    /** The limit it refills; none when it starts every used-up one over. */
+    val what: String?,
+    val stage: Stage,
+) {
+    @Immutable
+    sealed interface Stage {
+        /** Seconds left to take it back. */
+        @Immutable
+        data class Held(
+            val left: Int,
+        ) : Stage
+
+        data object Sending : Stage
+
+        data object Done : Stage
+
+        @Immutable
+        data class Failed(
+            val why: String,
+        ) : Stage
+    }
+
+    val busy: Boolean get() = stage is Stage.Held || stage == Stage.Sending
+}
+
 @Stable
 class LimitsStore(
     private val hub: Hub,
+    private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clockMs: () -> Long = System::currentTimeMillis,
 ) {
@@ -27,6 +71,7 @@ class LimitsStore(
     var onUsagesChanged: ((Map<String, List<AccountUsage>>, Long) -> Unit)? = null
 
     private val lastAttemptMs = HashMap<String, Long>()
+    private var resetJob: Job? = null
 
     suspend fun refreshIfDue(coreFilter: String? = null) {
         val now = clockMs()
@@ -55,65 +100,66 @@ class LimitsStore(
         fetchTargets(targets = targets, liveRefresh = true, nowMs = now, markRefreshing = true)
     }
 
-    suspend fun useReset(
-        core: String,
-        launcher: String,
-        kindId: String?,
+    /** Holds the reset for a few seconds in which it can be taken back, then sends it. It outlives the sheet. */
+    fun hold(
+        kind: ResetKind,
+        account: LimitAccount,
     ) {
-        val key = resetKey(core, launcher, kindId)
-        val connection =
-            hub.openConnections().firstOrNull { (hostCore, _) -> hostCore == core }?.second
-        if (connection == null) {
-            _state.update {
-                it.copy(
-                    resettingKey = null,
-                    feedback = ResetFeedback(key, "Host offline.", isError = true),
-                )
-            }
-            return
-        }
-
-        _state.update { it.copy(resettingKey = key, feedback = null) }
-        val result =
-            withContext(ioDispatcher) {
-                try {
-                    Result.success(
-                        connection.call(
-                            PhoneCall.UseAgentReset,
-                            UsingReset(launcher = launcher, kind = kindId),
-                        ),
-                    )
-                } catch (err: CancellationException) {
-                    throw err
-                } catch (err: HostCallError) {
-                    Result.failure(err)
-                } catch (err: MobileException) {
-                    Result.failure(err)
+        if (_state.value.reset?.busy == true) return
+        resetJob?.cancel()
+        val held = LimitReset(account.id, kind.label, account.refilledBy(kind), LimitReset.Stage.Held(HOLD_SECONDS))
+        _state.update { it.copy(reset = held) }
+        resetJob =
+            scope.launch {
+                for (left in HOLD_SECONDS - 1 downTo 0) {
+                    delay(SECOND_MS)
+                    setStage(if (left > 0) LimitReset.Stage.Held(left) else LimitReset.Stage.Sending)
                 }
+                send(kind, account)
             }
-
-        val feedback =
-            result.fold(
-                onSuccess = { used ->
-                    when (used.outcome) {
-                        ResetOutcome.RESET -> ResetFeedback(key, "Quota reset.")
-                        ResetOutcome.NOTHING_TO_RESET -> ResetFeedback(key, "Nothing to reset yet.")
-                        ResetOutcome.NO_RESET -> ResetFeedback(key, "No resets left.", isError = true)
-                        ResetOutcome.UNKNOWN -> ResetFeedback(key, "Updated.")
-                    }
-                },
-                onFailure = { err ->
-                    ResetFeedback(key, err.message?.takeIf(String::isNotBlank) ?: "Couldn't use reset.", isError = true)
-                },
-            )
-        _state.update { it.copy(resettingKey = null, feedback = feedback) }
-        if (result.getOrNull()?.outcome == ResetOutcome.RESET) {
-            refreshNow(coreFilter = core)
-        }
     }
 
-    fun clearFeedback() {
-        _state.update { it.copy(feedback = null) }
+    fun undoReset() {
+        if (_state.value.reset?.stage !is LimitReset.Stage.Held) return
+        resetJob?.cancel()
+        _state.update { it.copy(reset = null) }
+    }
+
+    private suspend fun send(
+        kind: ResetKind,
+        account: LimitAccount,
+    ) {
+        val connection = hub.openConnections().firstOrNull { (core, _) -> core == account.core }?.second
+        if (connection == null) {
+            setStage(LimitReset.Stage.Failed("The host is offline"))
+            return
+        }
+        val stage =
+            withContext(ioDispatcher) {
+                try {
+                    val asked = UsingReset(launcher = account.usage.launcher, kind = kind.id)
+                    when (connection.call(PhoneCall.UseAgentReset, asked).outcome) {
+                        ResetOutcome.RESET, ResetOutcome.UNKNOWN -> LimitReset.Stage.Done
+                        ResetOutcome.NOTHING_TO_RESET -> LimitReset.Stage.Failed("Nothing to reset yet")
+                        ResetOutcome.NO_RESET -> LimitReset.Stage.Failed("No resets left")
+                    }
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (_: HostCallError) {
+                    LimitReset.Stage.Failed("Could not use the reset")
+                } catch (_: MobileException) {
+                    LimitReset.Stage.Failed("Could not use the reset")
+                }
+            }
+        setStage(stage)
+        if (stage != LimitReset.Stage.Done) return
+        refreshNow(coreFilter = account.core)
+        delay(DONE_SHOWS_MS)
+        _state.update { it.copy(reset = null) }
+    }
+
+    private fun setStage(stage: LimitReset.Stage) {
+        _state.update { it.copy(reset = it.reset?.copy(stage = stage)) }
     }
 
     fun forgetHost(core: String) {
@@ -125,7 +171,6 @@ class LimitsStore(
             updatedMap = nextByHost
             current.copy(
                 byHost = nextByHost,
-                readAtByHost = current.readAtByHost - core,
             )
         }
         onUsagesChanged?.invoke(updatedMap, now)
@@ -133,6 +178,7 @@ class LimitsStore(
 
     fun forget() {
         lastAttemptMs.clear()
+        resetJob?.cancel()
         _state.value = LimitsState()
         onUsagesChanged?.invoke(emptyMap(), clockMs())
     }
@@ -160,15 +206,10 @@ class LimitsStore(
         var updatedMap: Map<String, List<AccountUsage>> = emptyMap()
         _state.update { current ->
             val nextByHost = current.byHost.toMutableMap()
-            val nextReadAt = current.readAtByHost.toMutableMap()
-            successes.forEach { (core, list) ->
-                nextByHost[core] = list
-                nextReadAt[core] = nowMs
-            }
+            successes.forEach { (core, list) -> nextByHost[core] = list }
             updatedMap = nextByHost
             current.copy(
                 byHost = nextByHost,
-                readAtByHost = nextReadAt,
                 refreshing = false,
                 problem = if (markRefreshing && successes.isEmpty()) firstFailure else null,
             )
@@ -213,11 +254,8 @@ class LimitsStore(
 
     companion object {
         const val EVERY_MS = 5 * 60_000L
-
-        fun resetKey(
-            core: String,
-            launcher: String,
-            kindId: String?,
-        ): String = "$core:$launcher:${kindId.orEmpty()}"
+        private const val HOLD_SECONDS = 5
+        private const val SECOND_MS = 1_000L
+        private const val DONE_SHOWS_MS = 2_800L
     }
 }

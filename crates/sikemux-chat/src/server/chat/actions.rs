@@ -78,6 +78,13 @@ pub async fn attach(
                 .is_err()
                 {
                     missing();
+                } else {
+                    let provider = core.workspaces().agent(agent_id).map(|a| a.provider);
+                    (core.chat_above().chat_opened_or_messaged)(
+                        core,
+                        agent_id,
+                        provider.as_deref(),
+                    );
                 }
                 return;
             }
@@ -126,6 +133,8 @@ pub async fn attach(
         missing();
         return;
     }
+    let provider = core.workspaces().agent(agent_id).map(|a| a.provider);
+    (core.chat_above().chat_opened_or_messaged)(core, agent_id, provider.as_deref());
     chat.suggest_if_watched();
 }
 
@@ -387,6 +396,10 @@ pub async fn letter(
         person,
         reply,
     })?;
+    if person {
+        let provider = core.workspaces().agent(agent_id).map(|a| a.provider);
+        (core.chat_above().chat_opened_or_messaged)(core, agent_id, provider.as_deref());
+    }
     answer.await.map_err(|_| CoreError::from(STOPPED))
 }
 
@@ -408,14 +421,24 @@ pub async fn move_chat(core: &Arc<Core>, agent_id: &str, account: ChatAccount) -
         false => account,
     };
     let before = agent.profile_id;
+    let changed_account = before.as_deref() != Some(account.id.as_str());
     let to = account.id.clone();
     core.workspaces()
         .edit_agent(agent_id, |agent| agent.profile_id = Some(to))?;
     if core.chats().get(agent_id).is_none() {
-        if before.as_deref() != Some(account.id.as_str()) {
+        if changed_account {
             core.workspaces().note_moved(agent_id, true);
             tell_sleeping(core, agent_id, before.as_deref(), &account).await;
             super::reset::resume_now(core, agent_id);
+            (core.chat_above().executor_switched)(
+                core,
+                agent_id,
+                "account",
+                Some(&agent.provider),
+                Some(&agent.provider),
+                agent.model.as_deref(),
+                agent.model.as_deref(),
+            );
         }
         return Ok(());
     }
@@ -424,6 +447,16 @@ pub async fn move_chat(core: &Arc<Core>, agent_id: &str, account: ChatAccount) -
         let _ = core
             .workspaces()
             .edit_agent(agent_id, |agent| agent.profile_id = before);
+    } else if changed_account {
+        (core.chat_above().executor_switched)(
+            core,
+            agent_id,
+            "account",
+            Some(&agent.provider),
+            Some(&agent.provider),
+            agent.model.as_deref(),
+            agent.model.as_deref(),
+        );
     }
     going
 }
@@ -667,27 +700,45 @@ pub async fn set_config(
 ) -> CoreResult<Value> {
     bounded_text("config id", &config_id, 256)?;
     bounded_text("config value", &value, 4096)?;
-    let Ok(chat) = core.chats().running(agent_id) else {
+    let prev_agent = core.workspaces().agent(agent_id);
+    let prev_provider = prev_agent.as_ref().map(|a| a.provider.clone());
+    let prev_model = prev_agent.as_ref().and_then(|a| a.model.clone());
+    let is_model = config_id == "model";
+    let result = if let Ok(chat) = core.chats().running(agent_id) {
+        if chat.unstarted() {
+            choose_before_start(core, &chat, &config_id, value.clone())
+        } else {
+            let (reply, answer) = oneshot::channel();
+            chat.send(ChatCommand::SetConfig {
+                config_id,
+                value: value.clone(),
+                reply,
+            })?;
+            let answer = answer
+                .await
+                .map_err(|_| CoreError::from(STOPPED))?
+                .map_err(CoreError::from)?;
+            keep_model_choice(
+                core,
+                agent_id,
+                answer.get("configOptions").unwrap_or(&Value::Null),
+            );
+            Ok(answer)
+        }
+    } else {
         unshelve(core, agent_id, None).await;
-        return choose_while_asleep(core, agent_id, &config_id, value);
+        choose_while_asleep(core, agent_id, &config_id, value.clone())
     };
-    if chat.unstarted() {
-        return choose_before_start(core, &chat, &config_id, value);
+    if result.is_ok() && is_model && prev_model.as_deref() != Some(value.as_str()) {
+        (core.chat_above().executor_switched)(
+            core,
+            agent_id,
+            "model",
+            prev_provider.as_deref(),
+            prev_provider.as_deref(),
+            prev_model.as_deref(),
+            Some(&value),
+        );
     }
-    let (reply, answer) = oneshot::channel();
-    chat.send(ChatCommand::SetConfig {
-        config_id,
-        value,
-        reply,
-    })?;
-    let answer = answer
-        .await
-        .map_err(|_| CoreError::from(STOPPED))?
-        .map_err(CoreError::from)?;
-    keep_model_choice(
-        core,
-        agent_id,
-        answer.get("configOptions").unwrap_or(&Value::Null),
-    );
-    Ok(answer)
+    result
 }

@@ -437,6 +437,7 @@ impl AgentOps for Opencode {
         models[route.model] = model_entry(route.model, route.input(), route.about, route.cost);
         if let Some(fields) = config.as_object_mut() {
             fields.insert("model".to_owned(), route.agent_model.clone().into());
+            pin_auxiliary_agents(fields, &route.agent_model);
         }
         env.insert(CONFIG_ENV.into(), config.to_string());
     }
@@ -476,6 +477,27 @@ impl AgentOps for Opencode {
 }
 
 const CONFIG_ENV: &str = "OPENCODE_CONFIG_CONTENT";
+
+const AUXILIARY_AGENTS: [&str; 3] = ["title", "compaction", "summary"];
+
+/// Pins OpenCode's auxiliary agents (`title`, `compaction`, `summary`) to the routed model so
+/// background calls never fall back to another provider or a legacy `small_model` in `opencode.json`.
+fn pin_auxiliary_agents(fields: &mut serde_json::Map<String, Value>, model: &str) {
+    if !fields.get("agents").is_some_and(Value::is_object) {
+        fields.insert("agents".to_owned(), serde_json::json!({}));
+    }
+    let Some(agents) = fields.get_mut("agents").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for name in AUXILIARY_AGENTS {
+        if !agents.get(name).is_some_and(Value::is_object) {
+            agents.insert(name.to_owned(), serde_json::json!({}));
+        }
+        if let Some(entry) = agents.get_mut(name).and_then(Value::as_object_mut) {
+            entry.insert("model".to_owned(), model.into());
+        }
+    }
+}
 
 /// The inline config this launch has so far, else the person's own.
 fn provider_config(env: &BTreeMap<String, String>) -> Value {

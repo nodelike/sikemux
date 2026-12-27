@@ -274,6 +274,26 @@ pub fn view(
             );
         }
     }
+    let running: Vec<String> = [
+        match agent.subagents {
+            0 => None,
+            1 => Some(t!("1 subagent running").to_owned()),
+            count => Some(t!("{count} subagents running", count = count)),
+        },
+        match agent.tasks {
+            0 => None,
+            1 => Some(t!("1 command running").to_owned()),
+            count => Some(t!("{count} commands running", count = count)),
+        },
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !running.is_empty() {
+        facts.push(
+            fact(Some(Icon::Command), running.join(" · ").into_any_element()).into_any_element(),
+        );
+    }
     if let Some(at) = agent.next_trigger {
         facts.push(
             fact(

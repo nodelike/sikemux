@@ -31,8 +31,19 @@ assert mod.compute_runs_allowed(0, int(7.34 * gib), 5 * gib, 8, False, None) == 
 assert mod.compute_runs_allowed(1, int(7.34 * gib), 5 * gib, 8, False, None) == 1
 assert mod.compute_runs_allowed(0, 8 * gib, 6 * gib, 8, False, None) == 1
 assert mod.compute_runs_allowed(0, 16 * gib, 9 * gib, 8, False, None) == 3
+assert mod.compute_runs_allowed(0, 32 * gib, 24 * gib, 10, False, None) == 5
 assert mod.compute_runs_allowed(1, 16 * gib, 9 * gib, 8, True, None) == 1
 assert mod.compute_runs_allowed(0, int(7.34 * gib), 5 * gib, 8, False, 3) == 3
+
+assert mod.admit_gap("check", True) == 5
+assert mod.admit_gap("clippy", True) == 5
+assert mod.admit_gap("test", True) == 10
+assert mod.admit_gap("check", False) == 20
+assert mod.admit_gap("test", False) == 20
+
+assert not mod.has_shared_jobserver({})
+assert not mod.has_shared_jobserver({"CARGO_MAKEFLAGS": "--jobserver-auth=fifo:/nonexistent-sikemux-fifo"})
+assert mod.has_shared_jobserver({"CARGO_MAKEFLAGS": "--jobserver-auth=3,4"})
 
 assert mod.default_build_jobs(8, 1, int(7.34 * gib)) == 1
 assert mod.default_build_jobs(8, 1, 8 * gib) == 1
@@ -53,6 +64,35 @@ assert mod.short_linux_tmpdir("linux", "/tmp", True) is None
 assert mod.short_linux_tmpdir("linux", "/var/tmp/smx-1000/agent-1aae33b717124d8983f5603c8ebda2b2", True) is None
 assert mod.short_linux_tmpdir("linux", long_tmpdir, True) == "/var/tmp"
 assert mod.short_linux_tmpdir("linux", long_tmpdir, False) == "/tmp"
+
+kache_env = {"RUSTC_WRAPPER": "/opt/homebrew/bin/kache"}
+assert mod.configure_cache_env(kache_env, "darwin", 501, None) == "kache"
+assert kache_env["KACHE_ADAPTIVE_INCREMENTAL"] == "1"
+assert kache_env["KACHE_CACHE_EXECUTABLES"] == "1"
+assert kache_env["CARGO_PROFILE_DEV_DEBUG"] == "0"
+
+kache_win_env = {"RUSTC_WRAPPER": "kache"}
+assert mod.configure_cache_env(kache_win_env, "win32", None, None) == "kache"
+assert kache_win_env["KACHE_ADAPTIVE_INCREMENTAL"] == "1"
+assert "KACHE_CACHE_EXECUTABLES" not in kache_win_env
+assert kache_win_env["CARGO_PROFILE_DEV_DEBUG"] == "0"
+
+override_env = {
+    "RUSTC_WRAPPER": "/usr/local/bin/kache",
+    "KACHE_ADAPTIVE_INCREMENTAL": "0",
+    "KACHE_CACHE_EXECUTABLES": "0",
+    "CARGO_PROFILE_DEV_DEBUG": "line-tables-only",
+}
+assert mod.configure_cache_env(override_env, "linux", 1000, "/run/user/1000") == "kache"
+assert override_env["KACHE_ADAPTIVE_INCREMENTAL"] == "0"
+assert override_env["KACHE_CACHE_EXECUTABLES"] == "0"
+assert override_env["CARGO_PROFILE_DEV_DEBUG"] == "line-tables-only"
+
+sccache_env = {"RUSTC_WRAPPER": "/usr/bin/sccache"}
+assert mod.configure_cache_env(sccache_env, "linux", 1000, "/run/user/1000") == "sccache"
+assert sccache_env["CARGO_INCREMENTAL"] == "0"
+assert sccache_env["SCCACHE_SERVER_UDS"] == "/run/user/1000/sccache-1000.sock"
+assert sccache_env["CARGO_PROFILE_DEV_DEBUG"] == "0"
 `;
     const result = spawnSync("python3", ["-c", script, CARGO_WRAPPER], {
       encoding: "utf8",

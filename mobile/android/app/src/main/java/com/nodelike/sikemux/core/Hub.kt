@@ -41,6 +41,9 @@ class Hub(
     private val _snapshots = MutableStateFlow<Map<String, HostSnapshot>>(emptyMap())
     val snapshots: StateFlow<Map<String, HostSnapshot>> = _snapshots.asStateFlow()
 
+    private val _phoneOffline = MutableStateFlow(false)
+    val phoneOffline: StateFlow<Boolean> = _phoneOffline.asStateFlow()
+
     private val hosts = LinkedHashMap<String, HostLive>()
     private val forgotten = HashSet<String>()
     private var nextOverlayId: Long = 0L
@@ -59,6 +62,9 @@ class Hub(
             clockMs = clockMs,
             hostsProvider = { hosts.values },
             canRefreshEndpoint = { canRefreshEndpoint(hosts.values) },
+            onPhoneOfflineChanged = { offline ->
+                _phoneOffline.value = if (showcaseWorld != null) false else offline
+            },
         )
 
     private val coordinator =
@@ -152,6 +158,7 @@ class Hub(
     suspend fun enterShowcase(world: ShowcaseWorld) {
         withContext(mainDispatcher) {
             showcaseWorld = world
+            _phoneOffline.value = false
             forgotten.clear()
             hosts.values.forEach { it.close() }
             hosts.clear()

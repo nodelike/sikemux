@@ -115,7 +115,7 @@ struct HomeSidebarSearchView: View {
             onSelectProject(project.key)
         } label: {
             HStack(spacing: 12) {
-                ProjectGlyph(shared: project.shared, size: 17)
+                ProjectGlyph(org: project.org, size: 17)
                 highlightedText(project.name, needle: needle, baseColor: palette.secondary, matchColor: palette.ink)
                     .font(Theme.ui(14.5, .medium))
                     .tracking(-0.15)
@@ -124,7 +124,7 @@ struct HomeSidebarSearchView: View {
                 SidebarProjectTrailing(project: project)
             }
             .padding(.horizontal, 10)
-            .frame(height: 44)
+            .frame(height: HomeSidebarMetrics.rowHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(RowPressStyle())
@@ -162,7 +162,7 @@ struct HomeSidebarSearchView: View {
                 TurnMark(turn: agent.turn, now: now)
             }
             .padding(.horizontal, 10)
-            .frame(height: 44)
+            .frame(height: HomeSidebarMetrics.rowHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(RowPressStyle())
@@ -196,7 +196,7 @@ struct HomeSidebarSearchView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 44)
+            .frame(height: HomeSidebarMetrics.rowHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(RowPressStyle())

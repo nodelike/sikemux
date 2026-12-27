@@ -1,0 +1,26 @@
+# An org's workspace in the rail: projects in its catalog wear its mark, while one only here
+# (design-system) and one whose board alone the org sees (infra) keep the folder. Each folder's
+# tooltip says which it is.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+project storefront shop
+servers rail-org-local-servers.json
+published storefront org_acme
+published payments-api org_acme
+published admin-dashboard org_acme
+shared infra org_acme
+settle 3
+core setSpaces rail-org-local-spaces.json
+settle 2
+key ctrl-2
+settle 3
+snap rail-org-local-dark
+move 90,430 0.3
+settle 2
+snap rail-org-local-tip-dark
+move 700,820 0.3
+prefer themeId aura-day
+settle 2
+snap rail-org-local-light

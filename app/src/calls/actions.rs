@@ -1,30 +1,46 @@
 //! Workbench call queries, answering, snoozing, and dismissal actions.
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{App, Context, Window};
 use sikemux_calls::call;
-use sikemux_view::calls::{AnswerCallParams, CallState, PersonCall, SnoozeCallParams};
+use sikemux_view::calls::{
+    AnswerCallParams, CallAnswer, CallClient, CallState, PersonCall, SnoozeCallParams,
+};
 use sikemux_view::device::DeviceView;
 
 use super::popover::{answered_in_chat, CallPlace};
 use super::{
     forwarded_in, listed_in, open_in, prose, reply, settled_at, snoozed_in, stands_after, waits,
-    CallsOf, DeckOutcome, PendingCommit,
+    CallsOf, DeckOutcome,
 };
 use crate::chat::Press;
 use crate::core::Target;
 use crate::hosts::Place;
+use crate::rail::PlaceMark;
+use crate::toast;
 use crate::ui;
-use crate::workbench::Workbench;
+use crate::workbench::{PartSet, Workbench};
+
+/// How long an ask waits for its host's view and its chat's tab before it is let go.
+const ASK_WANTED_FOR: Duration = Duration::from_secs(10);
+
+/// An ask being opened beside its chat.
+#[derive(Clone)]
+pub(crate) struct AskWanted {
+    id: String,
+    since: Instant,
+    /// Nothing until its chat is asked for, then the agent whose chat came forward once it has.
+    chat: Option<Option<String>>,
+}
 
 impl Workbench {
     /// Each core's view this window holds, with where it is.
     pub(crate) fn views(&self) -> impl Iterator<Item = (Place, &DeviceView)> {
-        let this = (self.feeds.this.view.as_ref()).map(|view| (Place::This, view));
+        let this = (self.feeds.this.view.as_deref()).map(|view| (Place::This, view));
         let hosts = (self.feeds.hosts())
-            .filter_map(|(key, feed)| Some((Place::Account(key.clone()), feed.view.as_ref()?)));
+            .filter_map(|(key, feed)| Some((Place::Account(key.clone()), feed.view.as_deref()?)));
         this.into_iter().chain(hosts)
     }
 
@@ -110,25 +126,106 @@ impl Workbench {
         self.open_page(page, Some(agent), at, cx);
     }
 
-    /// Opens what a notification about agent `agent` of this core told of: the artifact of the
-    /// latest ask its chat holds, else its chat.
-    pub(crate) fn open_notified(&mut self, agent: &str, cx: &mut Context<Self>) {
-        let asked = (self.open_calls(&Place::This, agent).into_iter().next())
-            .and_then(|call| Some((call.id.clone(), call.page.as_ref()?.id.clone())));
-        match asked {
-            Some((call, page)) => self.open_call_page_on_its_desk(&call, &page, cx),
-            None => self.open_agent(agent, cx),
+    /// Opens the chat that shows ask `id`, on whichever host it waits, with the ask on the desk
+    /// beside it.
+    pub(crate) fn open_ask(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.ask_wanted = Some(AskWanted {
+            id: id.to_owned(),
+            since: Instant::now(),
+            chat: None,
+        });
+        self.fulfill_ask(cx);
+    }
+
+    /// Takes the ask [`Self::open_ask`] wants as far as the views held allow: its chat first,
+    /// then its page once that chat's tab is in front.
+    pub(crate) fn fulfill_ask(&mut self, cx: &mut Context<Self>) {
+        let Some(wanted) = self.ask_wanted.clone() else {
+            return;
+        };
+        if wanted.since.elapsed() > ASK_WANTED_FOR {
+            self.ask_wanted = None;
+            return;
         }
+        let Some((place, call)) = self.call_at(&wanted.id) else {
+            if self.every_view_arrived() {
+                self.ask_wanted = None;
+                self.notify(toast::info(t!("This ask is no longer open.")), cx);
+            }
+            return;
+        };
+        let open = call.state == CallState::Open;
+        let Some(chat) = wanted.chat else {
+            let desk = call.desk().to_owned();
+            let desk = self.root_desk_of(&desk).unwrap_or(desk);
+            return self.bring_ask_chat(wanted.id, desk, place, open, cx);
+        };
+        let Some(chat) = chat else {
+            return;
+        };
+        if self.place() != place || !self.agent_in_front(&chat) {
+            return;
+        }
+        self.ask_wanted = None;
+        self.calls
+            .update(cx, |cards, cx| cards.open(&wanted.id, cx));
+        self.show_calls(&chat, cx);
+        self.put_chat_beside_desk(&chat, cx);
+        let page = crate::desk::call_page(self, &chat, cx);
+        page.update(cx, |page, cx| page.open_detail(&wanted.id, cx));
+    }
+
+    fn bring_ask_chat(
+        &mut self,
+        id: String,
+        desk: String,
+        place: Place,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // An answered ask is on no desk any more, only in its chat.
+        match &mut self.ask_wanted {
+            Some(wanted) if open => wanted.chat = Some(None),
+            wanted => *wanted = None,
+        }
+        let brought = self.bring_agent_from(&desk, Target::new(&self.asks, place), cx);
+        cx.spawn(async move |bench, cx| {
+            let chat = brought.await;
+            let _ = bench.update(cx, |bench, cx| {
+                let Some(wanted) = (bench.ask_wanted.as_mut()).filter(|wanted| wanted.id == id)
+                else {
+                    return;
+                };
+                match chat {
+                    Some(chat) => {
+                        wanted.chat = Some(Some(chat));
+                        bench.fulfill_ask(cx);
+                    }
+                    None => bench.ask_wanted = None,
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Whether this host and each host it links have sent their view, so an ask in none of them
+    /// is gone.
+    fn every_view_arrived(&self) -> bool {
+        self.feeds.this.view.is_some() && self.feeds.hosts().all(|(_, feed)| feed.view.is_some())
     }
 
     /// The calls actively waiting on the person on every core this window reaches, each with where
     /// it waits, newest first.
-    pub(crate) fn calls_everywhere(&self) -> Vec<(Place, &PersonCall)> {
+    pub(crate) fn calls_everywhere(&self, cx: &App) -> Vec<(Place, &PersonCall)> {
+        let cards = self.calls.read(cx);
         let mut open: Vec<(Place, &PersonCall)> = (self.reached_views())
             .flat_map(|(place, view)| {
                 (view.calls.iter())
                     .filter(|call| {
-                        call.state == CallState::Open && !call.snoozed() && !call.is_forwarded()
+                        call.state == CallState::Open
+                            && !call.snoozed()
+                            && !call.is_forwarded()
+                            && !cards.is_answered_optimistically(&call.id)
                     })
                     .map(move |call| (place.clone(), call))
             })
@@ -139,11 +236,12 @@ impl Workbench {
 
     /// The snoozed calls on every core this window reaches, soonest to resurface first (newest
     /// first on ties).
-    pub(crate) fn snoozed_everywhere(&self) -> Vec<(Place, &PersonCall)> {
+    pub(crate) fn snoozed_everywhere(&self, cx: &App) -> Vec<(Place, &PersonCall)> {
+        let cards = self.calls.read(cx);
         let mut snoozed: Vec<(Place, &PersonCall)> = (self.reached_views())
             .flat_map(|(place, view)| {
                 (view.calls.iter())
-                    .filter(|call| call.snoozed())
+                    .filter(|call| call.snoozed() && !cards.is_answered_optimistically(&call.id))
                     .map(move |call| (place.clone(), call))
             })
             .collect();
@@ -152,18 +250,25 @@ impl Workbench {
     }
 
     /// How many active calls wait on the person on every core this window reaches.
-    pub(super) fn count_everywhere(&self) -> usize {
+    pub(super) fn count_everywhere(&self, cx: &App) -> usize {
+        let cards = self.calls.read(cx);
         (self.reached_views())
             .flat_map(|(_, view)| &view.calls)
-            .filter(|call| call.state == CallState::Open && !call.snoozed() && !call.is_forwarded())
+            .filter(|call| {
+                call.state == CallState::Open
+                    && !call.snoozed()
+                    && !call.is_forwarded()
+                    && !cards.is_answered_optimistically(&call.id)
+            })
             .count()
     }
 
     /// How many calls are snoozed on every core this window reaches.
-    pub(super) fn snoozed_count_everywhere(&self) -> usize {
+    pub(super) fn snoozed_count_everywhere(&self, cx: &App) -> usize {
+        let cards = self.calls.read(cx);
         (self.reached_views())
             .flat_map(|(_, view)| &view.calls)
-            .filter(|call| call.snoozed())
+            .filter(|call| call.snoozed() && !cards.is_answered_optimistically(&call.id))
             .count()
     }
 
@@ -176,20 +281,22 @@ impl Workbench {
         let project = (self.view_at(place).into_iter())
             .flat_map(|view| &view.workspace.projects)
             .find(|project| project.path.to_string_lossy() == call.project)
-            .map(|project| project.name.clone())
-            .unwrap_or_else(|| {
-                let path = std::path::Path::new(&call.project);
-                (path.file_name()).map_or_else(
-                    || call.project.clone(),
-                    |name| name.to_string_lossy().into_owned(),
-                )
-            });
+            .map(|project| crate::rail::chief_of(self, place, project));
+        let (project, mark) = project.unwrap_or_else(|| {
+            let path = std::path::Path::new(&call.project);
+            let name = (path.file_name()).map_or_else(
+                || call.project.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            (name.into(), PlaceMark::Folder)
+        });
         let host = match place {
             Place::This => None,
             Place::Account(host) => Some(self.host_name(host).to_string()),
         };
         CallPlace {
             project,
+            mark,
             host,
             host_kind: self.host_kind_at(place),
         }
@@ -197,15 +304,25 @@ impl Workbench {
 
     /// The calls on the host at `place` that actively wait on the person and that agent `agent`'s
     /// chat lists, newest first.
-    pub(crate) fn open_calls(&self, place: &Place, agent: &str) -> Vec<&PersonCall> {
-        self.view_at(place)
-            .map_or_else(Vec::new, |view| open_in(&view.calls, agent))
+    pub(crate) fn open_calls(&self, place: &Place, agent: &str, cx: &App) -> Vec<&PersonCall> {
+        let cards = self.calls.read(cx);
+        self.view_at(place).map_or_else(Vec::new, |view| {
+            open_in(&view.calls, agent)
+                .into_iter()
+                .filter(|call| !cards.is_answered_optimistically(&call.id))
+                .collect()
+        })
     }
 
     /// The snoozed calls on the host at `place` that agent `agent`'s chat lists, soonest first.
-    pub(crate) fn snoozed_calls(&self, place: &Place, agent: &str) -> Vec<&PersonCall> {
-        self.view_at(place)
-            .map_or_else(Vec::new, |view| snoozed_in(&view.calls, agent))
+    pub(crate) fn snoozed_calls(&self, place: &Place, agent: &str, cx: &App) -> Vec<&PersonCall> {
+        let cards = self.calls.read(cx);
+        self.view_at(place).map_or_else(Vec::new, |view| {
+            snoozed_in(&view.calls, agent)
+                .into_iter()
+                .filter(|call| !cards.is_answered_optimistically(&call.id))
+                .collect()
+        })
     }
 
     /// The forwarded calls on the host at `place` waiting on teammates that agent `agent`'s chat lists.
@@ -216,17 +333,23 @@ impl Workbench {
 
     /// The calls agent `agent`'s chat lists, as the core places them, newest first, and those
     /// answered since its chat's last row.
-    pub(crate) fn calls_of(&self, place: &Place, agent: &str, last_row: u64) -> CallsOf {
+    pub(crate) fn calls_of(&self, place: &Place, agent: &str, last_row: u64, cx: &App) -> CallsOf {
         let Some(view) = self.view_at(place) else {
             return CallsOf::default();
         };
+        let cards = self.calls.read(cx);
         let mut of = CallsOf::default();
         for call in (view.calls.iter()).filter(|call| listed_in(call, agent)) {
             match call.state {
-                CallState::Open if !call.snoozed() && !call.is_forwarded() => {
-                    of.open.push(call.clone())
+                CallState::Open => {
+                    if let Some(answered) = cards.optimistic_answer(&call.id) {
+                        if stands_after(answered, last_row) {
+                            of.settled.push(answered.clone());
+                        }
+                    } else if !call.snoozed() && !call.is_forwarded() {
+                        of.open.push(call.clone());
+                    }
                 }
-                CallState::Open => {}
                 _ if stands_after(call, last_row) => of.settled.push(call.clone()),
                 _ => {}
             }
@@ -241,11 +364,13 @@ impl Workbench {
     /// host at `place`: the one chosen in the title bar's list while it waits on the agent, else the
     /// oldest, drawn nearest the composer.
     pub(crate) fn waiting_call(&self, place: &Place, agent: &str, cx: &App) -> Option<&PersonCall> {
-        let opened = self.calls.read(cx).opened.clone();
+        let cards = self.calls.read(cx);
+        let opened = cards.opened.clone();
         let open = (self.view_at(place)?.calls.iter()).filter(|call| {
             call.state == CallState::Open
                 && !call.snoozed()
                 && !call.is_forwarded()
+                && !cards.is_answered_optimistically(&call.id)
                 && waits(call, agent)
         });
         answered_in_chat(open, opened.as_deref())
@@ -256,13 +381,16 @@ impl Workbench {
         &'a self,
         place: &Place,
         agent: &'a str,
+        cx: &'a App,
     ) -> impl Iterator<Item = &'a PersonCall> {
+        let cards = self.calls.read(cx);
         (self.view_at(place).into_iter())
             .flat_map(|view| &view.calls)
             .filter(move |call| {
                 call.state == CallState::Open
                     && !call.snoozed()
                     && !call.is_forwarded()
+                    && !cards.is_answered_optimistically(&call.id)
                     && (waits(call, agent) || listed_in(call, agent))
             })
     }
@@ -336,7 +464,7 @@ impl Workbench {
         let Some(params) = self.calls.read(cx).answer(call, cx) else {
             return;
         };
-        self.send_answer(params, cx);
+        self.send_answer(params, None, cx);
     }
 
     /// Answers a takeover call `id` as done.
@@ -346,83 +474,32 @@ impl Workbench {
             words: Some("Done".to_owned()),
             ..AnswerCallParams::default()
         };
-        self.send_answer(params, cx);
+        self.send_answer(params, None, cx);
     }
 
-    /// Sends the answer `params` holds with a 3-second Undo window before dispatching to the core.
+    /// Sends the answer `params` holds immediately with optimistic UI and a confirmation toast.
     pub(crate) fn commit_call_undoable(
         &mut self,
         params: AnswerCallParams,
         toast_msg: String,
         cx: &mut Context<Self>,
     ) {
-        let id = params.id.clone();
-        let Some((place, call)) = self.call_at(&id) else {
-            return;
-        };
-        let title = prose::plain_name(call);
-        let cards = self.calls.clone();
-        if cards.read(cx).sending(&id) || cards.read(cx).is_pending(&id) {
-            return;
-        }
-        let dispatch_id = id.clone();
-        let dispatch_params = params.clone();
-        let timer = cx.spawn(async move |bench, cx| {
-            cx.background_executor().timer(Duration::from_secs(3)).await;
-            let _ = bench.update(cx, |bench, cx| {
-                let still_pending = bench.calls.update(cx, |cards, cx| {
-                    let removed = cards.pending.remove(&dispatch_id).is_some();
-                    if removed {
-                        cx.notify();
-                    }
-                    removed
-                });
-                if still_pending {
-                    bench.send_answer(dispatch_params, cx);
-                }
-            });
-        });
-        cards.update(cx, |cards, cx| {
-            cards
-                .pending
-                .insert(id.clone(), PendingCommit { _timer: timer });
-            cards.record_outcome(
-                DeckOutcome {
-                    id: id.clone(),
-                    title,
-                    later: false,
-                    place: place.clone(),
-                },
-                cx,
-            );
-        });
-        let (handle, undo_id) = (cx.entity().downgrade(), id);
-        self.notify(
-            crate::toast::undoable(toast_msg, move |_, cx| {
-                let _ = handle.update(cx, |bench, cx| bench.undo_call(&undo_id, cx));
-            }),
-            cx,
-        );
+        self.send_answer(params, Some(toast_msg), cx);
     }
 
     pub(crate) fn undo_call(&mut self, id: &str, cx: &mut Context<Self>) {
-        let (cancelled_pending, snoozed_outcome) = self.calls.update(cx, |cards, cx| {
-            let cancelled = cards.pending.remove(id).is_some();
+        let snoozed_outcome = self.calls.update(cx, |cards, cx| {
             let outcome = cards
                 .session_outcomes
                 .iter()
                 .position(|item| item.id == id)
                 .map(|ix| cards.session_outcomes.remove(ix));
-            if cancelled || outcome.is_some() {
+            if outcome.is_some() {
                 cards.opened = Some(id.to_owned());
                 cx.notify();
             }
-            (cancelled, outcome)
+            outcome
         });
-        if cancelled_pending {
-            self.notify(crate::toast::info(t!("Undone")), cx);
-            return;
-        }
         if let Some(outcome) = snoozed_outcome.filter(|item| item.later) {
             self.snooze_call_at(outcome.place, outcome.id, None, false, cx);
             self.notify(
@@ -468,31 +545,63 @@ impl Workbench {
         );
     }
 
-    /// Sends the answer `params` holds, once, its card sending until the core replies.
-    fn send_answer(&mut self, params: AnswerCallParams, cx: &mut Context<Self>) {
+    /// Sends the answer `params` holds immediately, updating open lists, badges, and chat
+    /// settled notices optimistically and rolling back if the core rejects it.
+    fn send_answer(
+        &mut self,
+        params: AnswerCallParams,
+        toast_msg: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let id = params.id.clone();
-        let Some((place, _)) = self.call_at(&id) else {
+        let Some((place, call)) = self.call_at(&id) else {
             return;
         };
-        let cards = self.calls.clone();
-        if cards.read(cx).sending(&id) {
+        if self.calls.read(cx).is_answered_optimistically(&id) {
             return;
         }
-        cards.update(cx, |cards, cx| {
-            cards.sending.insert(id.clone());
+        let call = call.clone();
+        let mut answer_at = now_ms().max(call.raised_at.saturating_add(1));
+        for (agent_id, chat) in &self.chats.open {
+            if listed_in(&call, agent_id) {
+                answer_at = answer_at.max(chat.last_said(cx).saturating_add(1));
+            }
+        }
+        let optimistic = optimistic_answered(&call, &params, answer_at);
+        self.calls.update(cx, |cards, cx| {
+            cards.optimistic_insert(id.clone(), optimistic);
+            if cards.opened.as_deref() == Some(id.as_str()) {
+                cards.opened = None;
+            }
             cx.notify();
         });
+        self.sync_chat_views(cx);
+        self.parts.redraw_set(PartSet::BAR | PartSet::STAGE, cx);
+        if let Some(msg) = toast_msg {
+            self.notify(toast::info(msg), cx);
+        }
         let asked = Target::new(&self.asks, place).request_typed::<call::AnswerCall>(params);
         cx.spawn(async move |bench, cx| {
             let failed = asked.await.err();
             bench
-                .update(cx, |bench, cx| {
-                    bench.calls.update(cx, |cards, cx| {
-                        cards.sending.remove(&id);
-                        cx.notify();
-                    });
-                    if let Some(error) = failed {
-                        bench.notify(crate::toast::error(error), cx);
+                .update(cx, |bench, cx| match failed {
+                    None => {
+                        bench.calls.update(cx, |cards, cx| {
+                            cards.optimistic_confirmed(&id);
+                            cx.notify();
+                        });
+                    }
+                    Some(error) => {
+                        let rolled_back = bench.calls.update(cx, |cards, cx| {
+                            let removed = cards.optimistic_rollback(&id);
+                            cx.notify();
+                            removed
+                        });
+                        if rolled_back {
+                            bench.sync_chat_views(cx);
+                            bench.parts.redraw_set(PartSet::BAR | PartSet::STAGE, cx);
+                        }
+                        bench.notify(toast::error(error), cx);
                     }
                 })
                 .ok();
@@ -565,4 +674,34 @@ impl Workbench {
         })
         .detach();
     }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64)
+}
+
+fn optimistic_answered(call: &PersonCall, params: &AnswerCallParams, at: u64) -> PersonCall {
+    let text = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let mut answered = call.clone();
+    answered.state = CallState::Answered;
+    answered.snoozed_until = None;
+    answered.outcome = None;
+    answered.answer = Some(CallAnswer {
+        option: params.option.clone(),
+        options: Vec::new(),
+        note: text(&params.note),
+        words: text(&params.words),
+        by: CallClient::App,
+        at,
+        waited_ms: at.saturating_sub(call.raised_at),
+    });
+    answered
 }

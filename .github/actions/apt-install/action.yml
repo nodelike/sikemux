@@ -19,7 +19,17 @@ runs:
         echo "week=$(date +%G-%V)" >>"$GITHUB_OUTPUT"
 
     # A new key each week picks up updated packages; last week's .debs still cover most of them.
+    # Only main saves new archives so PR branches do not duplicate ~3 GB of apt caches under the 10 GB cap.
     - name: Restore the downloaded packages
+      if: github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/apt-archives
+        key: ${{ steps.cache.outputs.prefix }}${{ steps.cache.outputs.week }}
+        restore-keys: ${{ steps.cache.outputs.prefix }}
+
+    - name: Restore and save the downloaded packages
+      if: github.ref == 'refs/heads/main'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/apt-archives

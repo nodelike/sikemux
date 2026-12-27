@@ -8,6 +8,8 @@ struct SheetModifier<SheetContent: View>: ViewModifier {
     @Binding var isPresented: Bool
     var tall = false
     var scrolls = true
+    /// What the sheet holds would be lost, so only its own buttons close it.
+    var held = false
     var onDismiss: (() -> Void)?
     @ViewBuilder var sheet: SheetContent
     @State private var drag: CGFloat = 0
@@ -22,9 +24,10 @@ struct SheetModifier<SheetContent: View>: ViewModifier {
                 if shown {
                     Color(hex: "rgba(9, 9, 11, 0.62)")
                         .ignoresSafeArea()
-                        .onTapGesture { close() }
+                        .onTapGesture { if !held { close() } }
                         .accessibilityLabel("Close")
                         .accessibilityAddTraits(.isButton)
+                        .accessibilityHidden(held)
                         .transition(.opacity)
                     panel
                         .geometryGroup()
@@ -96,10 +99,10 @@ struct SheetModifier<SheetContent: View>: ViewModifier {
                 .offset(y: max(0, drag))
                 .gesture(
                     DragGesture(minimumDistance: 6)
-                        .onChanged { drag = $0.translation.height }
+                        .onChanged { drag = $0.translation.height * (held ? 0.15 : 1) }
                         .onEnded { value in
                             let speed = value.predictedEndTranslation.height - value.translation.height
-                            if value.translation.height > Self.closeDrag || speed > 240 {
+                            if !held, value.translation.height > Self.closeDrag || speed > 240 {
                                 close()
                             } else {
                                 withAnimation(.spring(response: 0.3, dampingFraction: 1)) { drag = 0 }
@@ -122,12 +125,13 @@ struct SheetModifier<SheetContent: View>: ViewModifier {
 extension View {
     /// Shows `content` in the app's sheet while `isPresented` holds.
     func sheet<Content: View>(
-        shown isPresented: Binding<Bool>, tall: Bool = false, scrolls: Bool = true, onDismiss: (() -> Void)? = nil,
-        @ViewBuilder content: () -> Content
+        shown isPresented: Binding<Bool>, tall: Bool = false, scrolls: Bool = true, held: Bool = false,
+        onDismiss: (() -> Void)? = nil, @ViewBuilder content: () -> Content
     ) -> some View {
         modifier(
             SheetModifier(
-                isPresented: isPresented, tall: tall, scrolls: scrolls, onDismiss: onDismiss, sheet: content))
+                isPresented: isPresented, tall: tall, scrolls: scrolls, held: held, onDismiss: onDismiss, sheet: content
+            ))
     }
 }
 
@@ -193,6 +197,10 @@ private struct LiftedSheet<SheetContent: View>: ViewModifier {
             }
             .onChange(of: isPresented) { _, now in
                 if now { cover(true) } else { inner = false }
+            }
+            .onChange(of: covering) { _, now in
+                // Dismissed from outside, as `Covers` does.
+                if !now, inner { inner = false }
             }
             .onChange(of: inner) { _, now in
                 if !now && isPresented { isPresented = false }

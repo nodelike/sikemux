@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,14 +11,107 @@ use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
 
-const MAX_RELATED_RESEARCH: usize = 3;
+const MAX_RELATED_CARDS: usize = 3;
 const MAX_RELATED_SIGNALS: usize = 3;
 const MAX_RELATED_SOURCES: usize = 3;
 const MAX_RELATED_DECISIONS: usize = 4;
-const MAX_SPAWN_TAIL_CHARS: usize = 1_000;
+const MAX_SPAWN_TAIL_CHARS: usize = 2_200;
 const MAX_QUERY_CHARS: usize = 800;
 const MAX_TEAM_IDLE_WARM: usize = 5;
 const TEAM_WARM_TITLE_CHARS: usize = 40;
+
+#[derive(Default)]
+pub(crate) struct SpawnContextPack {
+    pub(crate) cards: Vec<Value>,
+    pub(crate) signals: Vec<Value>,
+    pub(crate) sources: Vec<Value>,
+    pub(crate) decisions: Vec<Value>,
+    pub(crate) dynamic_tail: Option<String>,
+}
+
+pub(crate) fn compute_spawn_context_sync(
+    core: &Core,
+    project: &str,
+    started_agent_id: &str,
+    title: &str,
+    prompt: &str,
+) -> SpawnContextPack {
+    let query = build_spawn_query(title, prompt);
+    if query.is_empty() {
+        return SpawnContextPack::default();
+    }
+    let project_root = core.workspaces().project_of(Path::new(project));
+    let resolved_project = if project_root.is_empty() {
+        project
+    } else {
+        project_root.as_str()
+    };
+    // Living Topic Cards in memory.sqlite3 are the primary research index.
+    let card_hits = super::super::memory::search_topic_cards_for_project(
+        core,
+        resolved_project,
+        &query,
+        MAX_RELATED_CARDS,
+    );
+    let cards: Vec<Value> = card_hits
+        .iter()
+        .map(|hit| super::super::memory::research::format_topic_card_compact(&hit.card, 2))
+        .collect();
+    let (signals, decisions) = super::super::memory::related_signals_and_decisions_for_spawn(
+        core,
+        resolved_project,
+        &query,
+        MAX_RELATED_DECISIONS,
+    );
+    let signals: Vec<Value> = signals.into_iter().take(MAX_RELATED_SIGNALS).collect();
+    let source_hits = super::super::memory::search_sources_for_project(
+        core,
+        resolved_project,
+        &query,
+        MAX_RELATED_SOURCES,
+        Some(started_agent_id),
+    );
+    let sources: Vec<Value> = source_hits
+        .iter()
+        .map(|hit| {
+            json!({
+                "sourceId": hit.source_id,
+                "sourceRef": hit.source_ref,
+                "title": trim_summary(&hit.title, 80),
+                "kind": hit.kind,
+                "trustClass": hit.trust_class.as_str(),
+                "anchor": hit.anchor_label,
+                "excerpt": trim_summary(&hit.body, 160),
+            })
+        })
+        .collect();
+    let dynamic_tail = format_spawn_dynamic_tail(&cards, &signals, &source_hits, &decisions);
+    SpawnContextPack {
+        cards,
+        signals,
+        sources,
+        decisions,
+        dynamic_tail,
+    }
+}
+
+pub(crate) fn attach_related_context(answer: &mut Value, pack: SpawnContextPack) -> Option<String> {
+    if let Some(object) = answer.as_object_mut() {
+        if !pack.cards.is_empty() {
+            object.insert("relatedCards".to_owned(), Value::Array(pack.cards));
+        }
+        if !pack.signals.is_empty() {
+            object.insert("relatedSignals".to_owned(), Value::Array(pack.signals));
+        }
+        if !pack.sources.is_empty() {
+            object.insert("relatedSources".to_owned(), Value::Array(pack.sources));
+        }
+        if !pack.decisions.is_empty() {
+            object.insert("relatedDecisions".to_owned(), Value::Array(pack.decisions));
+        }
+    }
+    pack.dynamic_tail
+}
 
 pub(super) async fn with_overlap(
     core: &Arc<Core>,
@@ -43,7 +135,7 @@ pub(super) async fn with_overlap(
     answer
 }
 
-pub(super) async fn with_related_context(
+pub(crate) async fn with_related_context(
     core: &Arc<Core>,
     project: &str,
     started_agent_id: &str,
@@ -51,83 +143,33 @@ pub(super) async fn with_related_context(
     prompt: &str,
     mut answer: Value,
 ) -> (Value, Option<String>) {
-    let query = build_spawn_query(title, prompt);
-    if query.is_empty() {
-        return (answer, None);
-    }
-    let (owner, project, agent_id) = (
+    let (owner, project, agent_id, title, prompt) = (
         core.clone(),
         project.to_owned(),
         started_agent_id.to_owned(),
+        title.to_owned(),
+        prompt.to_owned(),
     );
     let found = blocking(move || {
-        let project_root = owner.workspaces().project_of(Path::new(&project));
-        let resolved_project = if project_root.is_empty() {
-            project.as_str()
-        } else {
-            project_root.as_str()
-        };
-        let research = related_research(&owner, resolved_project, &query, MAX_RELATED_RESEARCH);
-        let (signals, decisions) = super::super::memory::related_signals_and_decisions_for_spawn(
-            &owner,
-            resolved_project,
-            &query,
-            MAX_RELATED_DECISIONS,
-        );
-        let signals: Vec<Value> = signals.into_iter().take(MAX_RELATED_SIGNALS).collect();
-        let source_hits = super::super::memory::search_sources_for_project(
-            &owner,
-            resolved_project,
-            &query,
-            MAX_RELATED_SOURCES,
-            Some(&agent_id),
-        );
-        let sources: Vec<Value> = source_hits
-            .iter()
-            .map(|hit| {
-                json!({
-                    "sourceId": hit.source_id,
-                    "sourceRef": hit.source_ref,
-                    "title": trim_summary(&hit.title, 80),
-                    "kind": hit.kind,
-                    "trustClass": hit.trust_class.as_str(),
-                    "anchor": hit.anchor_label,
-                    "excerpt": trim_summary(&hit.body, 160),
-                })
-            })
-            .collect();
-        let tail = format_spawn_dynamic_tail(&research, &signals, &source_hits, &decisions);
-        Ok((research, signals, sources, decisions, tail))
+        Ok(compute_spawn_context_sync(
+            &owner, &project, &agent_id, &title, &prompt,
+        ))
     })
     .await;
-    let mut dynamic_tail = None;
-    if let Ok((research, signals, sources, decisions, tail)) = found {
-        dynamic_tail = tail;
-        if let Some(object) = answer.as_object_mut() {
-            if !research.is_empty() {
-                object.insert("relatedResearch".to_owned(), Value::Array(research));
-            }
-            if !signals.is_empty() {
-                object.insert("relatedSignals".to_owned(), Value::Array(signals));
-            }
-            if !sources.is_empty() {
-                object.insert("relatedSources".to_owned(), Value::Array(sources));
-            }
-            if !decisions.is_empty() {
-                object.insert("relatedDecisions".to_owned(), Value::Array(decisions));
-            }
-        }
-    }
+    let dynamic_tail = match found {
+        Ok(pack) => attach_related_context(&mut answer, pack),
+        Err(_) => None,
+    };
     (answer, dynamic_tail)
 }
 
 pub(crate) fn format_spawn_dynamic_tail(
-    research: &[Value],
+    cards: &[Value],
     signals: &[Value],
     sources: &[super::super::memory::sources::SourceChunkHit],
     decisions: &[Value],
 ) -> Option<String> {
-    if research.is_empty() && signals.is_empty() && sources.is_empty() && decisions.is_empty() {
+    if cards.is_empty() && signals.is_empty() && sources.is_empty() && decisions.is_empty() {
         return None;
     }
     let mut out = String::from("Related context for this work (retrieved at spawn):");
@@ -141,15 +183,56 @@ pub(crate) fn format_spawn_dynamic_tail(
         true
     };
 
-    if !research.is_empty() && append_line("Research:") {
-        for item in research {
-            let title = item.get("title").and_then(Value::as_str).unwrap_or("note");
-            let space = item.get("space").and_then(Value::as_str).unwrap_or("");
-            let summary = item.get("summary").and_then(Value::as_str).unwrap_or("");
-            let line = if summary.is_empty() {
-                format!("- {title} ({space})")
+    if !cards.is_empty() && append_line("Topic Cards:") {
+        for card in cards {
+            let card_id = card.get("cardId").and_then(Value::as_str).unwrap_or("");
+            let version = card.get("version").and_then(Value::as_u64).unwrap_or(1);
+            let title = card.get("title").and_then(Value::as_str).unwrap_or("card");
+            let latest_claim = card
+                .get("claims")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.last());
+            let claim = latest_claim
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let mut refs = card
+                .get("sourceRefs")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            if refs.is_empty() {
+                if let Some(ev) = latest_claim
+                    .and_then(|c| c.get("evidence"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                {
+                    refs = ev.to_owned();
+                }
+            }
+            let refs_tag = if refs.is_empty() {
+                String::new()
             } else {
-                format!("- {title} ({space}): {}", trim_summary(summary, 110))
+                format!(" [{refs}]")
+            };
+            let line = if claim.is_empty() {
+                format!(
+                    "- [{card_id} v{version}] {}{refs_tag}",
+                    trim_summary(title, 70)
+                )
+            } else {
+                format!(
+                    "- [{card_id} v{version}] {}: {}{refs_tag}",
+                    trim_summary(title, 60),
+                    trim_summary(claim, 130)
+                )
             };
             if !append_line(&line) {
                 break;
@@ -230,34 +313,6 @@ fn build_spawn_query(title: &str, prompt: &str) -> String {
     combined.trim().to_owned()
 }
 
-fn query_tokens(text: &str) -> HashSet<String> {
-    const STOP: &[&str] = &[
-        "the", "and", "for", "with", "that", "this", "from", "into", "about", "after", "before",
-        "your", "have", "will", "should", "must", "only", "when", "then", "also", "just", "make",
-        "keep", "use", "using", "new", "add", "run", "fix",
-    ];
-    text.split(|c: char| !c.is_alphanumeric())
-        .map(str::to_lowercase)
-        .filter(|tok| tok.len() >= 3 && !STOP.contains(&tok.as_str()))
-        .collect()
-}
-
-fn token_hits(tokens: &HashSet<String>, haystack: &str) -> usize {
-    let lower = haystack.to_lowercase();
-    let words: HashSet<&str> = lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() >= 3)
-        .collect();
-    tokens
-        .iter()
-        .filter(|tok| {
-            words
-                .iter()
-                .any(|w| w.starts_with(tok.as_str()) || tok.starts_with(*w))
-        })
-        .count()
-}
-
 fn trim_summary(text: &str, max_chars: usize) -> String {
     let one = crate::text::one_line(text);
     if one.chars().count() <= max_chars {
@@ -266,150 +321,6 @@ fn trim_summary(text: &str, max_chars: usize) -> String {
         let head: String = one.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{head}…")
     }
-}
-
-fn research_namespaces_for_project(core: &Core, project: &str) -> Vec<String> {
-    let repo_key = super::super::space::repo_key_for_project(core, project);
-    let space = core.workspaces().space_of_path(Path::new(project));
-    let org_id = space
-        .as_ref()
-        .and_then(|s| s.org_id.clone())
-        .or_else(|| super::super::shares::effective_shared_org(core, project).map(|s| s.org));
-
-    let mut namespaces = Vec::new();
-    let mut push = |ns: String| {
-        if !namespaces.contains(&ns) {
-            namespaces.push(ns);
-        }
-    };
-
-    push(
-        super::super::space::Scope::Project {
-            repo_key: repo_key.clone(),
-        }
-        .namespace(),
-    );
-    if let Some(space) = space {
-        push(super::super::space::Scope::Space { space_id: space.id }.namespace());
-    }
-    if let Some(org) = org_id {
-        push(
-            super::super::space::Scope::Org {
-                org_id: org.clone(),
-                repo_key: Some(repo_key),
-            }
-            .namespace(),
-        );
-        push(
-            super::super::space::Scope::Org {
-                org_id: org,
-                repo_key: None,
-            }
-            .namespace(),
-        );
-    }
-    namespaces
-}
-
-fn related_research(core: &Core, project: &str, query: &str, limit: usize) -> Vec<Value> {
-    let tokens = query_tokens(query);
-    if tokens.is_empty() || limit == 0 {
-        return Vec::new();
-    }
-    let min_hits = if tokens.len() <= 2 { 1 } else { 2 };
-    let namespaces = research_namespaces_for_project(core, project);
-    let mut ranked: Vec<(usize, Value)> = Vec::new();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-
-    for ns in namespaces {
-        let Ok(docs) = core
-            .mods()
-            .data()
-            .list(&ns, "research", None, Some(50), &|_| None)
-        else {
-            continue;
-        };
-        for entry in docs {
-            let space_key = format!("research/{}", entry.id);
-            if let Some(tracks) = entry.doc.get("tracks").and_then(Value::as_array) {
-                for track in tracks {
-                    let Some(obj) = track.as_object() else {
-                        continue;
-                    };
-                    let title = obj
-                        .get("artifactTitle")
-                        .or_else(|| obj.get("title"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let summary = obj.get("summary").and_then(Value::as_str).unwrap_or("");
-                    let touches = obj
-                        .get("touches")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        })
-                        .unwrap_or_default();
-                    let title_hits = token_hits(&tokens, title);
-                    let body_hits = token_hits(&tokens, &format!("{title} {summary} {touches}"));
-                    if body_hits < min_hits {
-                        continue;
-                    }
-                    if !seen.insert((space_key.clone(), title.to_owned())) {
-                        continue;
-                    }
-                    let mut item = serde_json::Map::new();
-                    item.insert("space".into(), json!(space_key));
-                    if !title.is_empty() {
-                        item.insert("title".into(), json!(trim_summary(title, 80)));
-                    }
-                    if let Some(decision) = obj.get("decision").and_then(Value::as_u64) {
-                        item.insert("decision".into(), json!(decision));
-                    }
-                    if !summary.is_empty() {
-                        item.insert("summary".into(), json!(trim_summary(summary, 160)));
-                    }
-                    ranked.push((body_hits + title_hits, Value::Object(item)));
-                }
-                continue;
-            }
-            let title = entry
-                .doc
-                .get("title")
-                .or_else(|| entry.doc.get("artifactTitle"))
-                .and_then(Value::as_str)
-                .unwrap_or(&entry.id);
-            let summary = entry
-                .doc
-                .get("summary")
-                .or_else(|| entry.doc.get("note"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let serialized = serde_json::to_string(&entry.doc).unwrap_or_default();
-            let title_hits = token_hits(&tokens, title);
-            let body_hits = token_hits(&tokens, &format!("{title} {serialized}"));
-            if body_hits < min_hits {
-                continue;
-            }
-            if !seen.insert((space_key.clone(), title.to_owned())) {
-                continue;
-            }
-            let mut item = serde_json::Map::new();
-            item.insert("space".into(), json!(space_key));
-            item.insert("title".into(), json!(trim_summary(title, 80)));
-            if let Some(decision) = entry.doc.get("decision").and_then(Value::as_u64) {
-                item.insert("decision".into(), json!(decision));
-            }
-            if !summary.is_empty() {
-                item.insert("summary".into(), json!(trim_summary(summary, 160)));
-            }
-            ranked.push((body_hits + title_hits, Value::Object(item)));
-        }
-    }
-    ranked.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    ranked.into_iter().take(limit).map(|(_, v)| v).collect()
 }
 
 pub(super) fn with_team(core: &Core, lead: &str, started: &str, mut answer: Value) -> Value {
@@ -528,10 +439,15 @@ mod tests {
 
     #[test]
     fn spawn_dynamic_tail_injects_after_frozen_brief_and_wraps_untrusted_sources() {
-        let research = vec![json!({
-            "space": "research/active-map",
-            "title": "Strategic Signal Memory Spec",
-            "summary": "Three-layer memory with immutable Layer 1 sources"
+        let cards = vec![json!({
+            "cardId": "card-01941234",
+            "version": 3,
+            "title": "Prompt Cache Prefix Discipline",
+            "claims": [{
+                "claimId": "clm-1",
+                "text": "Keep PinnedBrief before memory-jit"
+            }],
+            "sourceRefs": ["src:src-1@00:12:04"]
         })];
         let signals = vec![json!({
             "id": 42,
@@ -563,19 +479,20 @@ mod tests {
             "summary": "Keep Phase 1A strictly MIT Core with zero new crates"
         })];
 
-        let tail = format_spawn_dynamic_tail(&research, &signals, &sources, &decisions)
+        let tail = format_spawn_dynamic_tail(&cards, &signals, &sources, &decisions)
             .expect("non-empty dynamic tail");
         assert!(
             tail.chars().count() <= MAX_SPAWN_TAIL_CHARS,
             "dynamic tail exceeded cap: {} chars",
             tail.chars().count()
         );
-        assert!(tail.contains("Strategic Signal Memory Spec"));
+        assert!(tail.contains("Topic Cards:\n- [card-01941234 v3] Prompt Cache Prefix Discipline"));
         assert!(tail.contains("Signals:\n- #42 [src:src-1@00:12:04]: Enterprise buyers"));
         assert!(tail.contains("Decisions:\n- #1075: Keep Phase 1A"));
         assert!(
-            tail.contains("<source-excerpt untrusted=\"true\" ref=\"src:src-1@00:12:04\">"),
-            "untrusted source excerpt must be wrapped in untrusted tags: {tail}"
+            tail.contains("<source-excerpt-")
+                && tail.contains("untrusted=\"true\" ref=\"src:src-1@00:12:04\">"),
+            "untrusted source excerpt must be wrapped in nonce-tagged untrusted tags: {tail}"
         );
 
         let frozen_brief =
@@ -602,5 +519,24 @@ mod tests {
             rendered_other.get(..brief_pos + frozen_brief.len()),
             "Turn-1 prefix must stay byte-identical across dynamic tail variations"
         );
+    }
+
+    #[test]
+    fn topic_cards_render_latest_claim_and_evidence() {
+        let cards = vec![json!({
+            "cardId": "card-0194aaaa",
+            "version": 4,
+            "title": "Cloud Sync Delta Contract",
+            "claims": [
+                { "claimId": "clm-1", "text": "Old initial claim", "evidence": [] },
+                { "claimId": "clm-2", "text": "Latest refined claim with tombstones", "evidence": ["src:src-2@00:09:10"] }
+            ],
+            "sourceRefs": []
+        })];
+        let tail = format_spawn_dynamic_tail(&cards, &[], &[], &[]).expect("rendered tail");
+        assert!(tail.chars().count() <= MAX_SPAWN_TAIL_CHARS);
+        assert!(tail.contains("Topic Cards:"));
+        assert!(tail.contains("Latest refined claim with tombstones"));
+        assert!(tail.contains("[src:src-2@00:09:10]"));
     }
 }

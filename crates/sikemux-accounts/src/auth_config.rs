@@ -520,7 +520,7 @@ mod tests {
                 "publishableKey": "pk_live_abc",
                 "macClientId": "mac_client_1",
                 "authorizeUrl": "https://clerk.sikemux.com/oauth/authorize",
-                "scopes": ["openid", "profile", "email"]
+                "scopes": ["profile", "email"]
             }
         }"#;
         let parsed: AuthConfig = serde_json::from_str(json).expect("clerk config");
@@ -545,7 +545,7 @@ mod tests {
         );
         assert_eq!(parsed_url.path(), "/oauth/authorize");
         assert_eq!(params["client_id"], "mac_client_1");
-        assert_eq!(params["scope"], "openid profile email");
+        assert_eq!(params["scope"], "profile email");
         assert_eq!(params["redirect_uri"], "http://127.0.0.1:41234/callback");
         assert_eq!(params["code_challenge"], "challenge-abc");
         assert_eq!(params["code_challenge_method"], "S256");

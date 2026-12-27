@@ -5,7 +5,7 @@ use sikemux_calls::workspace::SpacesParams;
 use sikemux_view::device::AccountOrg;
 use sikemux_view::workspace::SpaceInfo;
 
-use super::{peer, workspace, Core};
+use super::{peer, shares, workspace, Core};
 use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::WorkspaceParts;
 
@@ -19,14 +19,23 @@ pub(crate) fn link(core: &Core) {
     let org_of_space = |space: &SpaceInfo| -> Option<String> {
         let projects = core.workspaces().projects_in_space(&space.id);
         let first = projects.first()?;
-        let org_of = |path: &std::path::Path| peer::connected_org(core, &path.to_string_lossy());
-        let org = org_of(&first.path)?;
+        let org_of = |project: &sikemux_view::workspace::ProjectInfo| {
+            project
+                .org_project
+                .as_ref()
+                .filter(|link| link.is_active())
+                .map(|link| link.org_id.clone())
+                .or_else(|| peer::connected_org(core, &project.path.to_string_lossy()))
+        };
+        let org = org_of(first)?;
         (projects.iter())
-            .all(|project| org_of(&project.path).as_deref() == Some(&org))
+            .all(|project| {
+                org_of(project).is_some_and(|other| shares::orgs_equal(core, &other, &org))
+            })
             .then_some(org)
     };
     let mut spaces = core.workspaces().spaces();
-    if !bind(&mut spaces, &orgs, org_of_space) {
+    if !bind(core, &mut spaces, &orgs, org_of_space) {
         return;
     }
     if let Err(error) = workspace::set_spaces(core, SpacesParams { spaces }) {
@@ -38,22 +47,27 @@ pub(crate) fn link(core: &Core) {
 
 /// Binds each org without a workspace to one, returning whether any changed.
 fn bind(
+    core: &Core,
     spaces: &mut Vec<SpaceInfo>,
     orgs: &[AccountOrg],
     org_of_space: impl Fn(&SpaceInfo) -> Option<String>,
 ) -> bool {
     let mut changed = false;
     for org in orgs {
-        if spaces
-            .iter()
-            .any(|space| space.org_id.as_deref() == Some(&org.id))
-        {
+        if spaces.iter().any(|space| {
+            space
+                .org_id
+                .as_deref()
+                .is_some_and(|id| shares::orgs_equal(core, id, &org.id))
+        }) {
             continue;
         }
         let unbound = |space: &&mut SpaceInfo| space.org_id.is_none();
-        let held = (spaces.iter_mut())
-            .filter(unbound)
-            .find(|space| org_of_space(space).as_deref() == Some(&org.id));
+        let held = (spaces.iter_mut()).filter(unbound).find(|space| {
+            org_of_space(space)
+                .as_deref()
+                .is_some_and(|id| shares::orgs_equal(core, id, &org.id))
+        });
         let held = match held {
             Some(space) => Some(space),
             None if orgs.len() == 1 => (spaces.iter_mut())
@@ -83,7 +97,6 @@ mod tests {
     use std::path::PathBuf;
 
     use sikemux_calls::workspace::{AddProjectParams, SpacesParams, UpdateProjectParams};
-    use sikemux_git::remote::ProjectIdentities;
     use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
     use sikemux_view::workspace::SpaceInfo;
 
@@ -91,7 +104,7 @@ mod tests {
     use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry, SharedProject};
     use crate::server::parts::Parts;
     use crate::server::workspace::AddProjectParamsExt;
-    use crate::server::{board, shares, ServerCore};
+    use crate::server::{shares, ServerCore};
 
     #[tokio::test(flavor = "multi_thread")]
     async fn org_child_repo_inside_personal_parent_resolves_cleanly_without_oscillation() {
@@ -152,22 +165,39 @@ mod tests {
             .await
             .unwrap();
 
-        let identity = "github.com/acme/acme-web".to_owned();
-        let key = shares::key(&identity);
-        shares::set_identities(
-            &core,
-            &[(
-                child_proj.path.clone(),
-                Some(ProjectIdentities::Single(identity)),
-            )],
-        );
-        board::person_share(
-            &core,
-            child_proj.path.to_string_lossy().into_owned(),
-            Some("org-acme".into()),
-        )
-        .await
-        .unwrap();
+        let key = shares::org_project_key("org-acme", "op-web");
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == child_proj.id) {
+                    p.identity = Some(sikemux_view::workspace::org_project_identity(
+                        "org-acme", "op-web",
+                    ));
+                    p.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
+                        org_id: "org-acme".into(),
+                        org_name: None,
+                        org_logo: None,
+                        org_project_id: "op-web".into(),
+                        slug: "acme-web".into(),
+                        role: sikemux_calls::org_catalog::ProjectRole::Contributor,
+                        can_write: true,
+                        can_manage: false,
+                        can_approve_production: false,
+                        git_permission: sikemux_calls::org_catalog::GitPermission::Write,
+                        org_sync_state: sikemux_view::org_catalog::OrgSyncState::Active,
+                        execution_policy: None,
+                        access_source: Some(
+                            sikemux_calls::org_catalog::ProjectAccessSource::Direct,
+                        ),
+                        via_break_glass: false,
+                        vault_epoch: Some(1),
+                        last_synced_at: Some(1),
+                        paused: false,
+                        discoverable: false,
+                    });
+                }
+                Ok(())
+            })
+            .unwrap();
         core.peer().set_registry_for_test(ShareRegistry {
             orgs: vec![OrgShareList {
                 org: "org-acme".into(),

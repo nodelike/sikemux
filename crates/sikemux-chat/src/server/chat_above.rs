@@ -68,18 +68,18 @@ pub struct ChatAbove {
     pub own_home: for<'a> fn(&'a Core, &'a mut ChatLaunch) -> Doing<'a, bool>,
     /// The Sikemux tool instructions for `provider` in `cwd`.
     pub tool_instructions: for<'a> fn(&'a Core, &'a str, &'a str, &'a Path) -> Doing<'a, String>,
-    /// What an agent's turn starts with: a chief's digest of what happened since its last turn,
-    /// and any lead's calm reports from the agents it started.
-    pub turn_digest: for<'a> fn(&'a Arc<Core>, &'a str) -> Doing<'a, Vec<ChatContext>>,
+    /// What an agent's turn starts with: a chief's digest of what happened since its last turn
+    /// (suppressed on Turn 1 when `carries_carryover` is true), and any lead's calm reports.
+    pub turn_digest: for<'a> fn(&'a Arc<Core>, &'a str, bool) -> Doing<'a, Vec<ChatContext>>,
     /// Takes buffered calm reports waiting for `agent`, records their worker letters on its chat
     /// feed, and returns their hidden turn context so they appear before the incoming prompt.
     pub calm_reports: fn(&Core, &str) -> Option<ChatContext>,
     /// Reports whether the turn carrying `turn_digest` was delivered to the backend.
     pub turn_digest_result: fn(&Core, &str, bool),
     /// How a turn of a chat on `account` ended: answered, or refused for the account's sign-in
-    /// or unpaid plan, which keeps that account off new chats.
+    /// or plan/verification status, which keeps that account off new chats.
     pub agent_accounts_turn_ended:
-        fn(&Arc<Core>, &str, Option<&str>, Option<crate::acp::failure::FailureKind>),
+        fn(&Arc<Core>, &str, Option<&str>, Option<&crate::acp::failure::Failure>),
     /// Enriches a `sikemux://artifact/<id>` chat context item with version ordinal and status.
     pub artifact_context: fn(&Core, &str, &str, &str) -> Option<String>,
     /// Resolves a `TurnShown` picture id to its saved image file on disk, when still kept.
@@ -199,6 +199,10 @@ pub struct ChatAbove {
     /// The calls open to the person in the chat's project, what the chat waits on, and where
     /// each of its workers stands.
     pub open_work: fn(&Core, &str) -> Vec<String>,
+    /// Compact structured `WorkingStateStore` snapshot for active works in `project`.
+    pub carryover_working_state: fn(&Core, &str, &str) -> Option<String>,
+    /// Compact single-line `AssetRef` pointers for `project` (IDs/metadata only, never bodies).
+    pub carryover_assets: fn(&Core, &str, &str) -> Vec<String>,
     /// Files modified by this chat in `project`, relative to `cwd`, noting uncommitted ones.
     pub handoff_files: fn(&Core, &str, &str, &Path) -> Vec<String>,
     /// Everything that follows an agent hears what it just did.
@@ -236,4 +240,11 @@ pub struct ChatAbove {
     pub evaluate_auto_permission: fn(&Arc<Core>, &str, Value, Value, Respond),
     /// Resets per-turn Auto Mode circuit breaker state when a fresh human prompt arrives.
     pub auto_classifier_human_turn: fn(&Core, &str),
+    /// The person opened/attached to or sent a direct message in `agent_id`'s chat.
+    pub chat_opened_or_messaged: fn(&Core, &str, Option<&str>),
+    /// The person switched an agent's model, account, or harness (`kind`: "model" | "account" | "harness").
+    pub executor_switched: ExecutorSwitched,
 }
+
+pub type ExecutorSwitched =
+    fn(&Core, &str, &str, Option<&str>, Option<&str>, Option<&str>, Option<&str>);

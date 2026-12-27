@@ -15,8 +15,8 @@ use super::said::{self, Moment};
 use super::{section_head, PlaybookTab};
 use crate::core::Target;
 use crate::theme::{
-    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, TEXT_2XS, TEXT_2XS_H, TEXT_3XS_H, TEXT_SM,
-    TEXT_XS, TEXT_XS_H,
+    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, TEXT_2XS, TEXT_2XS_H, TEXT_SM, TEXT_XS,
+    TEXT_XS_H,
 };
 use crate::toast;
 use crate::ui::{self, Button, Clicks, Field, Variant};
@@ -234,33 +234,9 @@ fn decision_row(
     let picked = picked_by_you(decision);
 
     let status_el: AnyElement = if over {
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .h(px(18.))
-            .px(px(6.))
-            .rounded(theme::radius_1())
-            .bg(t.surface_hover)
-            .text_size(theme::ui_text(TEXT_3XS_H))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.text_secondary)
-            .child(t!("Overruled"))
-            .into_any_element()
+        ui::Tag::new(t!("Overruled")).into_any_element()
     } else if decision.stale.is_some() {
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .h(px(18.))
-            .px(px(6.))
-            .rounded(theme::radius_1())
-            .bg(t.warn.opacity(0.11))
-            .text_size(theme::ui_text(TEXT_3XS_H))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.warn)
-            .child(t!("Stale"))
-            .into_any_element()
+        ui::Tag::new(t!("Stale")).ink(t.warn).into_any_element()
     } else {
         div()
             .flex_none()

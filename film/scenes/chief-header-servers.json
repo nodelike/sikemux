@@ -1,0 +1,39 @@
+[
+  {
+    "serverId": "srv_nodelike",
+    "serverName": "NODELIKE",
+    "serverUrl": "https://sikemux.nodelike.com",
+    "appOrigin": "https://sikemux.nodelike.com",
+    "isCloud": false,
+    "primary": false,
+    "authMode": "oidc",
+    "providerKind": "microsoft",
+    "providerLabel": "Microsoft",
+    "status": "connected",
+    "signedIn": true,
+    "userName": "Edon Ramos",
+    "orgs": [
+      {
+        "id": "srv_nodelike/org_1",
+        "orgId": "org_1",
+        "name": "NODELIKE",
+        "role": "owner",
+        "active": true,
+        "logo": "org-logo-white.png",
+        "serverId": "srv_nodelike",
+        "serverName": "NODELIKE",
+        "serverReach": "connected"
+      },
+      {
+        "id": "srv_nodelike/org_2",
+        "orgId": "org_2",
+        "name": "Northwind",
+        "role": "user",
+        "active": true,
+        "serverId": "srv_nodelike",
+        "serverName": "NODELIKE",
+        "serverReach": "connected"
+      }
+    ]
+  }
+]

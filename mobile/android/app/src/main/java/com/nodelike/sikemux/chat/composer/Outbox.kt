@@ -306,7 +306,7 @@ class Outbox(
         sentOn: OutboxLink?,
         error: Exception,
     ) {
-        if (!entry.steers && sentOn?.isOpen != true) {
+        if (!entry.steers && (sentOn?.isOpen != true || isOfflineTransportError(error))) {
             entries =
                 entries.map {
                     val held = it.state == Going.Sending && !it.steers
@@ -321,6 +321,13 @@ class Outbox(
         }
         persist()
     }
+
+    private fun isOfflineTransportError(error: Exception): Boolean =
+        error is HostCallError.NotConnected ||
+            error is HostCallError.Transport ||
+            error is HostCallError.TimedOut ||
+            error is uniffi.sikemux_mobile.MobileException.Connection ||
+            error is java.io.IOException
 
     private fun reconnected(before: OutboxLink?): Boolean {
         val current = link() ?: return false

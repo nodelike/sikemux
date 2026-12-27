@@ -64,19 +64,15 @@ extension ServerRegistry {
     func summary(_ id: ServerId) -> ServerSummary? { listed.first { $0.id == id } }
 }
 
-/// An org whose projects are on one of a server's hosts.
-struct ServerOrg: Identifiable, Hashable {
-    let id: String
-    let name: String
-    let logo: String?
-
+extension ServerOrg {
+    /// The orgs on one of a server's hosts.
     @MainActor
     static func of(_ server: ServerId) -> [ServerOrg] {
         var found: [String: ServerOrg] = [:]
         for device in Hub.shared.devices where device.owningServerId == server {
-            for project in Hub.shared.live(device.core).view?.workspace.projects ?? [] {
-                guard let org = project.shared, found[org.org] == nil else { continue }
-                found[org.org] = ServerOrg(id: org.org, name: org.name, logo: org.logo)
+            for org in Hub.shared.live(device.core).view?.workspace.orgs ?? []
+            where found[org.id] == nil || (found[org.id]?.logo == nil && org.logo != nil) {
+                found[org.id] = org
             }
         }
         return found.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }

@@ -56,15 +56,17 @@ struct Row<Mark: View, End: View, After: View>: View {
     var name: String?
     /// The agent it works under, named before its own name when the row does not hang under that agent's row.
     var lead: String?
-    /// Quiet words after the title on its line, such as what a chief's chat is on.
-    var aside: String?
+    /// The handle after a title that is a role, as @Chief stands after its own.
+    var handle: String?
+    /// What a chief is the chief of, after its handle on the same line.
+    var aside: AnyView?
     var detail: String?
     /// A detail with its own styling, in place of `detail`.
     var detailText: Text?
     /// The project the row belongs to, marked with the folder the Mac's rail puts beside it.
     var place: String?
     /// Quiet inline project label placed on the same line beside the handle for compact one-line agent rows.
-    var inlinePlace: String?
+    var inlinePlace: AnyView?
     var under: String?
     var underText: Text?
     var dim = false
@@ -114,15 +116,15 @@ struct Row<Mark: View, End: View, After: View>: View {
     }
 
     private var content: some View {
-        let handle = name.map { "@\($0)" }
-        let label = title ?? handle ?? ""
-        let named = title != nil ? handle : nil
+        let agent = name.map { "@\($0)" }
+        let label = title ?? agent ?? ""
+        let named = title != nil ? agent : nil
         return HStack(spacing: 10) {
             if Mark.self != EmptyView.self {
                 mark.frame(width: 20, height: 20)
             }
             VStack(alignment: .leading, spacing: 1) {
-                HStack(alignment: folder ? .center : .firstTextBaseline, spacing: folder ? 5 : 0) {
+                HStack(alignment: folder || aside != nil ? .center : .firstTextBaseline, spacing: folder ? 5 : 0) {
                     if folder {
                         IconView(icon: Icons.folder, size: 13).foregroundStyle(palette.live)
                     }
@@ -131,12 +133,17 @@ struct Row<Mark: View, End: View, After: View>: View {
                         .tracking(-0.15)
                         .foregroundStyle(dim ? palette.tertiary : palette.ink)
                         .lineLimit(1)
-                        .layoutPriority(aside == nil ? 0 : 1)
-                    if let aside {
-                        Text("  \(aside)")
+                        .layoutPriority(handle == nil ? 0 : 1)
+                    if let handle {
+                        Text(verbatim: handle)
                             .font(Theme.ui(13))
                             .foregroundStyle(palette.tertiary)
                             .lineLimit(1)
+                            .layoutPriority(1)
+                            .padding(.leading, 7)
+                    }
+                    if let aside {
+                        aside.padding(.leading, 8)
                     }
                 }
                 if let place {
@@ -161,11 +168,7 @@ struct Row<Mark: View, End: View, After: View>: View {
             if inlinePlace != nil || named != nil || lead != nil || End.self != EmptyView.self {
                 HStack(spacing: 6) {
                     if let inlinePlace {
-                        Text(inlinePlace)
-                            .font(Theme.ui(11.5))
-                            .foregroundStyle(palette.inkFaint)
-                            .lineLimit(1)
-                            .frame(maxWidth: 72, alignment: .trailing)
+                        NaturalWidth(upTo: 92) { inlinePlace }
                     }
                     if let lead {
                         Text(verbatim: "@\(lead) ›")
@@ -174,15 +177,17 @@ struct Row<Mark: View, End: View, After: View>: View {
                             .lineLimit(1)
                     }
                     if let named {
-                        Text(named)
-                            .font(Theme.ui(11.5))
-                            .foregroundStyle(palette.tertiary)
-                            .lineLimit(1)
-                            .frame(maxWidth: 96, alignment: .trailing)
+                        NaturalWidth(upTo: 96) {
+                            Text(named)
+                                .font(Theme.ui(11.5))
+                                .foregroundStyle(palette.tertiary)
+                                .lineLimit(1)
+                        }
                     }
                     end
                 }
                 .frame(minWidth: 20)
+                .layoutPriority(inlinePlace == nil ? 0 : 1)
             }
         }
         .padding(.horizontal, 8)
@@ -195,19 +200,34 @@ struct Row<Mark: View, End: View, After: View>: View {
 extension Row where After == EmptyView {
     init(
         title: String? = nil, folder: Bool = false, name: String? = nil, lead: String? = nil,
-        aside: String? = nil, detail: String? = nil,
-        detailText: Text? = nil, place: String? = nil, inlinePlace: String? = nil, under: String? = nil,
+        handle: String? = nil, aside: AnyView? = nil, detail: String? = nil,
+        detailText: Text? = nil, place: String? = nil, inlinePlace: AnyView? = nil, under: String? = nil,
         underText: Text? = nil, dim: Bool = false,
         detailLines: Int = 1, onPress: (() -> Void)? = nil, onLongPress: (() -> Void)? = nil,
         @ViewBuilder mark: () -> Mark, @ViewBuilder end: () -> End
     ) {
         self.init(
-            title: title, folder: folder, name: name, lead: lead, aside: aside,
+            title: title, folder: folder, name: name, lead: lead, handle: handle, aside: aside,
             detail: detail, detailText: detailText, place: place, inlinePlace: inlinePlace,
             under: under,
             underText: underText, dim: dim,
             detailLines: detailLines, onPress: onPress, onLongPress: onLongPress, mark: mark, end: end,
             after: { EmptyView() })
+    }
+}
+
+/// Its content at the width it wants, cut short only past `upTo`.
+private struct NaturalWidth: Layout {
+    let upTo: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let content = subviews.first else { return .zero }
+        let wanted = content.sizeThatFits(.unspecified)
+        return CGSize(width: min(wanted.width, upTo), height: wanted.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
     }
 }
 

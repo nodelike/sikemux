@@ -76,13 +76,8 @@ internal fun HomeSidebarNormalBody(
             )
         }
 
-        if (data.orgs.isEmpty()) {
-            data.projects.forEach { SidebarProjectBranch(it, under = null, activeTab, data, actions) }
-        }
-        data.orgs.forEach { org ->
-            SidebarOrgHeading(org)
-            org.projects.forEach { SidebarProjectBranch(it, under = org, activeTab, data, actions) }
-        }
+        data.projects.forEach { SidebarProjectBranch(it, activeTab, data, actions) }
+        if (data.projects.any(SidebarProject::lastSynced)) SidebarLastSyncedNote()
 
         if (data.hosts.isNotEmpty()) {
             val allHostsSelected = data.hosts.none { it.selected }
@@ -121,7 +116,6 @@ internal fun HomeSidebarNormalBody(
 @Composable
 private fun SidebarProjectBranch(
     project: SidebarProject,
-    under: SidebarOrg?,
     activeTab: HomeTab,
     data: HomeSidebarData,
     actions: HomeSidebarActions,
@@ -130,7 +124,6 @@ private fun SidebarProjectBranch(
     val selected = data.selectedProjectKey == project.key
     SidebarProjectRow(
         project = project,
-        under = under,
         selected = selected,
         onClick = {
             haptics.tabSwitch()

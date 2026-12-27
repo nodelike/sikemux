@@ -1347,13 +1347,9 @@ pub(crate) async fn dispatch_part_live(
                 peer,
                 AnswerCallParams {
                     id: ask_id.clone(),
-                    option: None,
-                    options: Vec::new(),
-                    note: None,
                     words: Some(answer_text),
-                    fine: false,
                     paths: attachments.to_vec(),
-                    from_push: false,
+                    ..AnswerCallParams::default()
                 },
             )
             .await?;

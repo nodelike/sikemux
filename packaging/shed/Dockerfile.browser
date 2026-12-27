@@ -1,0 +1,89 @@
+# syntax=docker/dockerfile:1.7
+# Self-hosted 24x7 Org Shed container with the standalone headless Linux browser
+# companion (`sikemux-browserd` + Xvfb + WebKitGTK 4.1).
+#
+# Build:
+#   docker build -f packaging/shed/Dockerfile.browser \
+#     --build-arg SIKEMUX_VERSION=0.6.5 \
+#     -t sikemux-shed:0.6.5-browser .
+#
+# Run (enroll once into a persistent volume, then run):
+#   docker run --rm -v sikemux-shed-data:/var/lib/sikemux-shed \
+#     sikemux-shed:0.6.5-browser shed enroll --org-id <ORG_ID> --name shed-1
+#
+#   docker run -d --name sikemux-shed --restart unless-stopped \
+#     -p 127.0.0.1:9191:9191 \
+#     -v sikemux-shed-data:/var/lib/sikemux-shed \
+#     -e SIKEMUX_BROWSER_ALLOW_CONTAINER_NO_USERNS=1 \
+#     sikemux-shed:0.6.5-browser
+#
+# Sandbox note:
+#   WebKitGTK's bubblewrap sandbox requires unprivileged user namespaces (`CLONE_NEWUSER`).
+#   If your container runtime blocks user namespaces (default Docker/Kubernetes seccomp),
+#   pass `-e SIKEMUX_BROWSER_ALLOW_CONTAINER_NO_USERNS=1` only when container-level isolation
+#   substitutes for nested bwrap sandboxing.
+
+FROM debian:bookworm-slim
+
+ARG SIKEMUX_VERSION
+ARG SIKEMUX_REPO=https://github.com/nodelike/sikemux
+ARG TARGETARCH
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    SIKEMUX_SHED_DATA_DIR=/var/lib/sikemux-shed \
+    SIKEMUX_BROWSER_IDLE_TIMEOUT_SECS=900
+
+RUN set -eux; \
+    test -n "${SIKEMUX_VERSION:?SIKEMUX_VERSION build-arg is required}"; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      bubblewrap \
+      ca-certificates \
+      curl \
+      fonts-dejavu-core \
+      git \
+      libwebkit2gtk-4.1-0 \
+      tini \
+      xvfb; \
+    rm -rf /var/lib/apt/lists/*; \
+    case "${TARGETARCH}" in \
+      amd64) HOST_ARCH="x86_64"; BROWSER_ARCH="x86_64" ;; \
+      arm64) HOST_ARCH="aarch64"; BROWSER_ARCH="arm64" ;; \
+      *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    TMPDIR="$(mktemp -d)"; \
+    trap 'rm -rf "$TMPDIR"' EXIT; \
+    BASE_URL="${SIKEMUX_REPO}/releases/download/v${SIKEMUX_VERSION}"; \
+    HOST_ASSET="sikemux-host-${SIKEMUX_VERSION}-linux-${HOST_ARCH}.tar.gz"; \
+    BROWSER_ASSET="sikemux-browserd-linux-${BROWSER_ARCH}.tar.gz"; \
+    curl -fsSL --retry 3 -o "${TMPDIR}/${HOST_ASSET}" "${BASE_URL}/${HOST_ASSET}"; \
+    curl -fsSL --retry 3 -o "${TMPDIR}/${BROWSER_ASSET}" "${BASE_URL}/${BROWSER_ASSET}"; \
+    curl -fsSL --retry 3 -o "${TMPDIR}/${BROWSER_ASSET}.sha256" "${BASE_URL}/${BROWSER_ASSET}.sha256"; \
+    (cd "${TMPDIR}" && sha256sum -c "${BROWSER_ASSET}.sha256"); \
+    install -d -m 0755 /usr/local/lib/sikemux "/usr/local/lib/sikemux/versions/${SIKEMUX_VERSION}"; \
+    tar -xzf "${TMPDIR}/${HOST_ASSET}" -C "${TMPDIR}" sikemux-host; \
+    tar -xzf "${TMPDIR}/${BROWSER_ASSET}" -C "${TMPDIR}" sikemux-browserd; \
+    install -m 0755 "${TMPDIR}/sikemux-host" "/usr/local/lib/sikemux/versions/${SIKEMUX_VERSION}/sikemux-host"; \
+    install -m 0755 "${TMPDIR}/sikemux-browserd" "/usr/local/lib/sikemux/versions/${SIKEMUX_VERSION}/sikemux-browserd"; \
+    printf '%s\n' "${SIKEMUX_VERSION}" >"/usr/local/lib/sikemux/versions/${SIKEMUX_VERSION}/VERSION"; \
+    ln -sfn "versions/${SIKEMUX_VERSION}" /usr/local/lib/sikemux/current; \
+    ln -sfn current/sikemux-host /usr/local/lib/sikemux/sikemux-host; \
+    ln -sfn current/sikemux-browserd /usr/local/lib/sikemux/sikemux-browserd; \
+    ln -sfn /usr/local/lib/sikemux/sikemux-host /usr/local/bin/sikemux; \
+    ln -sfn /usr/local/lib/sikemux/sikemux-host /usr/local/bin/sikemux-host; \
+    /usr/local/lib/sikemux/sikemux-browserd --version; \
+    groupadd --system sikemux; \
+    useradd --system --gid sikemux --create-home --home-dir /home/sikemux --shell /bin/bash sikemux; \
+    install -d -o sikemux -g sikemux -m 0750 /var/lib/sikemux-shed
+
+USER sikemux
+WORKDIR /home/sikemux
+
+EXPOSE 9191
+VOLUME ["/var/lib/sikemux-shed"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:9191/healthz >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/sikemux"]
+CMD ["shed", "run", "--health-bind", "0.0.0.0:9191"]

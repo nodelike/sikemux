@@ -3,31 +3,60 @@ import { useEffect, useState } from "react";
 
 import { useClient } from "./client.ts";
 
-/** Whether billing answers this account: it does for staff, and for everyone once it is live. */
+const keptKey = (userId: string) => `sikemux.billing:${userId}`;
+
+function kept(userId: string): true | undefined {
+  try {
+    return localStorage.getItem(keptKey(userId)) ? true : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function keep(userId: string, shown: boolean) {
+  try {
+    if (shown) localStorage.setItem(keptKey(userId), "shown");
+    else localStorage.removeItem(keptKey(userId));
+  } catch {
+    // A browser that keeps nothing only loses the head start.
+  }
+}
+
+/** Whether billing answers this account: it does for staff, and for everyone once it is live. The last answer in this browser stands until the API gives a new one, so the page list doesn't jump. */
 export function useBillingShown(
+  userId: string | null,
   ready: boolean,
   version: number,
 ): boolean | undefined {
   const client = useClient();
-  const [shown, setShown] = useState<boolean>();
+  const [answer, setAnswer] = useState<{ userId: string; shown: boolean }>();
   useEffect(() => {
-    if (!ready) return;
+    if (!userId || !ready) return;
     let current = true;
+    const settle = (shown: boolean) => {
+      if (!current) return;
+      setAnswer({ userId, shown });
+      keep(userId, shown);
+    };
     void client("see your plan")
       .then((routes) => routes.getBilling())
       .then(
-        () => current && setShown(true),
-        (error: unknown) =>
-          current &&
-          setShown((last) =>
-            error instanceof ApiProblem && error.status === 404
-              ? false
-              : (last ?? false),
-          ),
+        () => settle(true),
+        (error: unknown) => {
+          if (error instanceof ApiProblem && error.status === 404)
+            settle(false);
+          else if (current)
+            setAnswer((last) =>
+              last?.userId === userId
+                ? last
+                : { userId, shown: kept(userId) ?? false },
+            );
+        },
       );
     return () => {
       current = false;
     };
-  }, [ready, client, version]);
-  return shown;
+  }, [userId, ready, client, version]);
+  if (!userId) return undefined;
+  return answer?.userId === userId ? answer.shown : kept(userId);
 }

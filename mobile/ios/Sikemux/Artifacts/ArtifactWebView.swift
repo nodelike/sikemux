@@ -6,6 +6,7 @@ struct ArtifactWebView: UIViewRepresentable {
     let core: String
     let pageId: String
     let html: String
+    let shownAt: Int
     let lazyAssets: Bool
     let onFinish: @MainActor () -> Void
     let onFail: @MainActor (String) -> Void
@@ -15,6 +16,7 @@ struct ArtifactWebView: UIViewRepresentable {
             core: core,
             pageId: pageId,
             html: html,
+            shownAt: shownAt,
             onFinish: onFinish,
             onFail: onFail
         )
@@ -41,9 +43,9 @@ struct ArtifactWebView: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {
         context.coordinator.onFinish = onFinish
         context.coordinator.onFail = onFail
-        context.coordinator.schemeHandler.update(core: core, pageId: pageId, html: html)
+        context.coordinator.schemeHandler.update(core: core, pageId: pageId, html: html, shownAt: shownAt)
 
-        let loadKey = "\(pageId)|\(lazyAssets)|\(html.hashValue)"
+        let loadKey = "\(pageId)|\(shownAt)|\(lazyAssets)|\(html.hashValue)"
         if context.coordinator.lastLoadedKey != loadKey || context.coordinator.lastLoadedHTML != html {
             context.coordinator.lastLoadedKey = loadKey
             context.coordinator.lastLoadedHTML = html
@@ -72,10 +74,12 @@ struct ArtifactWebView: UIViewRepresentable {
             core: String,
             pageId: String,
             html: String,
+            shownAt: Int,
             onFinish: @escaping @MainActor () -> Void,
             onFail: @escaping @MainActor (String) -> Void
         ) {
-            self.schemeHandler = ArtifactSchemeHandler(core: core, pageId: pageId, html: html)
+            self.schemeHandler = ArtifactSchemeHandler(
+                core: core, pageId: pageId, html: html, shownAt: shownAt)
             self.onFinish = onFinish
             self.onFail = onFail
         }

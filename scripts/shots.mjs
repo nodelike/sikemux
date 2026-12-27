@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /*
  * Takes before/after pictures of a landed commit on throwaway data (stand-in Claude, real core):
- * no account, no paired device, no signed-in simulator. Builds incrementally in a single shared
- * checkout (~/Library/Caches/com.nodelike.sikemux/shots), one run at a time, so take shots after
- * landing rather than from your own checkout.
+ * no account, no paired device, no signed-in simulator. Builds run concurrently in pooled checkouts
+ * (~/Library/Caches/com.nodelike.sikemux/shots/builds/slot-*) and cache per-commit binaries in
+ * ~/Library/Caches/com.nodelike.sikemux/shots/bins; only the short macOS capture + compare step
+ * serializes on the global capture queue.
  *
  * The "before" of each picture is the last shot taken under the same scene name (keep scene names
  * stable when changing how something looks). Keep fixture data what a real core folded (showcase's
@@ -35,7 +36,29 @@ import { basename, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 import { stopProcessTree } from "./dev-process.mjs";
-import { guardCheckout, SAFE_SHOOTER } from "./lib/shots-checkout.mjs";
+import {
+  acquireBinLease,
+  acquireBuildSlot,
+  acquireLock,
+  binCacheEntryDir,
+  binCacheKey,
+  binCacheLockPath,
+  copyFast,
+  hasMatchingNodeModules,
+  pidAlive,
+  pruneBinCache,
+  publishBinCacheAtomic,
+  readValidBinCache,
+  tryAcquireLock,
+  writeNodeModulesStamp,
+} from "./lib/shots-cache.mjs";
+import {
+  fetchCommitArgs,
+  guardCheckout,
+  hasCommit,
+  isShallowRepo,
+  SAFE_SHOOTER,
+} from "./lib/shots-checkout.mjs";
 
 const HELP = `Usage:
   node scripts/shots.mjs mac <commit> <scene>...            snap steps of film/scenes/<scene>.film on throwaway core
@@ -46,7 +69,7 @@ const HELP = `Usage:
   [--out <folder>]  default ~/Library/Caches/com.nodelike.sikemux/shots/out/<commit>
 
 Notes:
-  - Builds incrementally in ~/Library/Caches/com.nodelike.sikemux/shots after landing (one run at a time).
+  - Builds run concurrently in ~/Library/Caches/com.nodelike.sikemux/shots/builds/ and reuse cached per-commit binaries; only Mac capture + compare holds the global queue lock.
   - "Before" is the last picture under the same scene name; keep scene names stable for visual changes.
   - --scene-file shoots an uncommitted/scratch .film file without touching committed "before" baselines; relative fixtures resolve beside the file and fall back to film/scenes/.
   - Use real-core folded data (recorded showcase chats or film scene replies), never hand-drawn rows.
@@ -67,7 +90,7 @@ if (options.help) {
 }
 const [platform, wanted, ...scenes] = positionals;
 const sceneFiles = options["scene-file"] ?? [];
-const PLATFORMS = { mac: shootMac, phone: shootPhone, iphone: buildIphone };
+const PLATFORMS = { mac: runMac, phone: runPhone, iphone: runIphone };
 if (sceneFiles.length > 0 && platform !== "mac") {
   console.error("--scene-file is only supported for mac");
   process.exit(2);
@@ -121,10 +144,22 @@ if (platform === "mac") {
 const here = resolve(import.meta.dirname, "..");
 const git = (cwd, ...args) =>
   execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+const tryGit = (cwd, ...args) => {
+  try {
+    return execFileSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return null;
+  }
+};
 const store = resolve(here, git(here, "rev-parse", "--git-common-dir"));
 const commit = git(here, "rev-parse", "--verify", `${wanted}^{commit}`);
 const home = join(homedir(), "Library/Caches/com.nodelike.sikemux/shots");
-const checkout = join(home, "checkout");
+const buildsRoot = join(home, "builds");
+const captureCheckout = join(home, "capture");
 const kept = join(home, "last", platform);
 const out = resolve(options.out ?? join(home, "out", commit.slice(0, 10)));
 
@@ -132,25 +167,50 @@ const SCENE_TIMEOUT_MS =
   Number(process.env.SIKEMUX_SHOT_TIMEOUT_MS) || 5 * 60 * 1000;
 const PHONE_TIMEOUT_MS =
   Number(process.env.SIKEMUX_SHOT_TIMEOUT_MS) || 10 * 60 * 1000;
+const BUILD_SLOTS = Math.max(
+  1,
+  Number(process.env.SIKEMUX_SHOT_BUILD_SLOTS) || 2,
+);
+const BINS_KEEP = Math.max(1, Number(process.env.SIKEMUX_SHOT_BINS_KEEP) || 4);
+const NO_CACHE = process.env.SIKEMUX_SHOT_NO_CACHE === "1";
 const OUT_KEEP = 10;
 const DERIVED_DATA_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
+const SECONDARY_SLOT_IDLE_MS = 6 * 60 * 60 * 1000;
+const LEGACY_CHECKOUT_IDLE_MS = 24 * 60 * 60 * 1000;
 const STALE_TEMP_IDLE_MS = 24 * 60 * 60 * 1000;
+
+const MAC_REQUIRED_BINS = [
+  "sikemux-host",
+  "sikemux-fake-claude",
+  "sikemux-fake-acp-agent",
+  "sikemux-fake-codex",
+  "examples/film",
+];
+const PHONE_REQUIRED_BINS = ["app.apk", "showcase.json"];
+const IPHONE_REQUIRED_BINS = ["Sikemux.app", "showcase.json"];
 
 const activeChildren = new Set();
 const activeWorkDirs = new Set();
-let queueTurnPath = null;
+const heldPaths = new Set();
 let stopping = false;
 
 function cleanupFiles() {
   for (const work of activeWorkDirs) {
-    rmSync(work, { recursive: true, force: true });
+    rmSync(work, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 100,
+    });
   }
   activeWorkDirs.clear();
-  if (queueTurnPath) {
-    rmSync(queueTurnPath, { force: true });
-    queueTurnPath = null;
+  for (const path of heldPaths) {
+    rmSync(path, { recursive: true, force: true });
   }
+  heldPaths.clear();
 }
+
+process.on("exit", cleanupFiles);
 
 for (const [signal, code] of [
   ["SIGHUP", 129],
@@ -217,62 +277,81 @@ async function run(command, args, cwd, env = {}, { timeoutMs = 0 } = {}) {
   return (Date.now() - started) / 1000;
 }
 
-function running(pid) {
-  try {
-    return process.kill(pid, 0);
-  } catch {
-    return false;
-  }
-}
-
-/** One shooter at a time, in order of arrival: the checkout and its builds are shared. */
-async function takeTurn() {
+/** One Mac capture at a time, in order of arrival: shares shots/queue with older shooters. */
+async function takeCaptureTurn() {
   const queue = join(home, "queue");
   const mine = `${Date.now()}-${process.pid}`;
   mkdirSync(queue, { recursive: true });
-  queueTurnPath = join(queue, mine);
-  writeFileSync(queueTurnPath, "");
-  process.on("exit", cleanupFiles);
+  const turnPath = join(queue, mine);
+  writeFileSync(turnPath, "");
+  heldPaths.add(turnPath);
   for (let told = false; ; told = true) {
     const ahead = readdirSync(queue)
       .filter((turn) => turn < mine)
       .filter((turn) => {
-        const alive = running(Number(turn.split("-")[1]));
+        const alive = pidAlive(Number(turn.split("-")[1]));
         if (!alive) rmSync(join(queue, turn), { force: true });
         return alive;
       });
-    if (!ahead.length) return;
+    if (!ahead.length) {
+      return {
+        release() {
+          heldPaths.delete(turnPath);
+          rmSync(turnPath, { force: true });
+        },
+      };
+    }
     if (!told)
       say(
-        `waiting for the pictures checkout, ${ahead.length} ahead of this run`,
+        `waiting for the screenshot capture queue, ${ahead.length} ahead of this run`,
       );
     await new Promise((resolveTick) => setTimeout(resolveTick, 1000));
   }
 }
 
-async function moveTo(rev) {
-  if (!existsSync(join(checkout, ".git"))) {
+function hasLiveQueueEntry() {
+  const queue = join(home, "queue");
+  if (!existsSync(queue)) return false;
+  return readdirSync(queue).some((turn) =>
+    pidAlive(Number(turn.split("-")[1])),
+  );
+}
+
+const cargoPathFor = (dir) => ({
+  PATH: `${join(dir, "scripts/bin")}:${process.env.PATH}`,
+});
+
+async function moveTo(dir, rev, { label = dir, checkIphone = false } = {}) {
+  if (isShallowRepo(here)) {
     say(
-      `making the pictures checkout at ${checkout}; its first build is a cold one`,
+      `warning: ${store} is shallow (.git/shallow exists), so git disables --shared alternates; fetching missing commits into ${dir}. Run \`git fetch --unshallow origin\` in the main repo to restore shared clones.`,
     );
+  }
+  if (!existsSync(join(dir, ".git"))) {
+    mkdirSync(join(dir, ".."), { recursive: true });
+    say(`making pictures checkout at ${label}`);
     await run(
       "git",
-      ["clone", "--quiet", "--shared", "--no-checkout", store, checkout],
+      ["clone", "--quiet", "--shared", "--no-checkout", store, dir],
       home,
     );
   }
-  guardCheckout(checkout);
+  guardCheckout(dir);
+  if (!hasCommit(dir, rev)) {
+    say(`fetching ${rev.slice(0, 10)} into ${label}`);
+    await run("git", fetchCommitArgs(here, rev), dir);
+  }
   await run(
     "git",
     ["checkout", "--quiet", "--force", "--detach", rev],
-    checkout,
+    dir,
     SAFE_SHOOTER,
   );
-  if (git(checkout, "status", "--porcelain", "--untracked-files=all"))
-    await run("git", ["clean", "-fdq"], checkout);
+  if (git(dir, "status", "--porcelain", "--untracked-files=all"))
+    await run("git", ["clean", "-fdq"], dir);
   if (
-    platform === "iphone" &&
-    !existsSync(join(checkout, "mobile/ios/Sikemux/Core/Showcase.swift"))
+    checkIphone &&
+    !existsSync(join(dir, "mobile/ios/Sikemux/Core/Showcase.swift"))
   ) {
     console.error(
       `${rev.slice(0, 10)} has no iPhone showcase mode, which came in 4819b46d8; take this commit's pictures on phone instead`,
@@ -281,148 +360,417 @@ async function moveTo(rev) {
   }
 }
 
-const cargoPath = {
-  PATH: `${join(checkout, "scripts/bin")}:${process.env.PATH}`,
-};
+async function ensurePnpmInstall(dir) {
+  if (hasMatchingNodeModules(dir)) return 0;
+  const elapsed = await run(
+    "pnpm",
+    ["install", "--silent", "--frozen-lockfile", "--prefer-offline"],
+    dir,
+  );
+  writeNodeModulesStamp(dir);
+  return elapsed;
+}
 
-const scenePath = (scene) =>
-  scene.path ?? join(checkout, `film/scenes/${scene.name}.film`);
+const scenePathIn = (dir, scene) =>
+  scene.path ?? join(dir, `film/scenes/${scene.name}.film`);
 
 /** Whether a scene signs in to the film's local accounts API, which runs from `server/`. */
-const signsIn = (scene) =>
-  /^(signed-in|host)\b/m.test(readFileSync(scenePath(scene), "utf8"));
+function sceneSignsIn(scene) {
+  const content = scene.path
+    ? readFileSync(scene.path, "utf8")
+    : tryGit(here, "show", `${commit}:film/scenes/${scene.name}.film`);
+  return content ? /^(signed-in|host)\b/m.test(content) : false;
+}
 
-async function shootMac(side) {
-  const built =
-    (await run(
-      "cargo",
-      [
-        "build",
-        "--quiet",
-        "-p",
-        "sikemux-host",
-        "-p",
-        "sikemux-core",
-        "--bin",
-        "sikemux-host",
-        "--bin",
-        "sikemux-fake-claude",
-        "--bin",
-        "sikemux-fake-acp-agent",
-        "--bin",
-        "sikemux-fake-codex",
-        "--features",
-        "sikemux-core/host-addresses-file,sikemux-host/stand-in-sign-ins",
-      ],
-      checkout,
-      cargoPath,
-    )) +
-    (await run(
-      "cargo",
-      [
-        "build",
-        "--quiet",
-        "--manifest-path",
-        "app/Cargo.toml",
-        "--example",
-        "film",
-        "--features",
-        "drive",
-      ],
-      checkout,
-      cargoPath,
-    )) +
-    (macScenes.some(signsIn)
-      ? await run(
-          "pnpm",
-          ["install", "--silent", "--frozen-lockfile", "--prefer-offline"],
-          join(checkout, "server"),
-        )
-      : 0);
-  say(`${side}: built in ${Math.round(built)} s`);
-  const bin = join(checkout, "target/debug");
-  for (const scene of macScenes) {
-    const work = mkdtempSync(join(tmpdir(), "sxshot"));
-    activeWorkDirs.add(work);
-    // The film puts run/bin first on its cores' PATH. Builds older than its own stand-in `open`
-    // would let a signed-out agent CLI open its sign-in page in the person's browser.
-    mkdirSync(join(work, "run/bin"), { recursive: true });
-    writeFileSync(join(work, "run/bin/open"), "#!/bin/sh\nexit 0\n", {
-      mode: 0o755,
-    });
-    try {
-      const filmArgs = [
-        scenePath(scene),
-        ...(scene.path ? ["--scenes-dir", join(checkout, "film/scenes")] : []),
-        "--core",
-        join(bin, "sikemux-host"),
-        "--claude",
-        join(bin, "sikemux-fake-claude"),
-        "--work",
-        join(work, "run"),
-        "--lockup",
-        "brand/wordmark/lockup-white-2048.png",
-        "--world",
-        "film/world.json",
-        "--stills",
-        "",
-        "--out",
-        join(out, side, scene.name),
-      ];
-      await run(
-        join(bin, "examples/film"),
-        filmArgs,
-        checkout,
-        { SIKEMUX_CONFIG_DIR: join(work, "config") },
-        { timeoutMs: SCENE_TIMEOUT_MS },
+function serverReadyForManifest(manifest, expectedServerTree) {
+  if (!manifest?.manifestCheckout || !manifest?.serverTree) return false;
+  if (expectedServerTree && manifest.serverTree !== expectedServerTree)
+    return false;
+  if (
+    !existsSync(
+      join(manifest.manifestCheckout, "server/api/dev/film-account.ts"),
+    )
+  )
+    return false;
+  if (!existsSync(join(manifest.manifestCheckout, "server/node_modules")))
+    return false;
+  return (
+    tryGit(manifest.manifestCheckout, "rev-parse", "HEAD:server") ===
+    manifest.serverTree
+  );
+}
+
+async function prepareMacBinaries(side, needsServer) {
+  const key = binCacheKey(commit);
+  const entryDir = binCacheEntryDir(home, "mac", key);
+  const expectedServerTree = needsServer
+    ? tryGit(here, "rev-parse", `${commit}:server`)
+    : null;
+
+  const tryHit = () => {
+    if (NO_CACHE) return null;
+    const manifest = readValidBinCache(entryDir, MAC_REQUIRED_BINS);
+    if (!manifest) return null;
+    let serverSlot = null;
+    if (needsServer) {
+      if (!manifest.manifestCheckout) return null;
+      const slotLock = tryAcquireLock(
+        `${manifest.manifestCheckout}.lock`,
+        { platform: "mac", commit, serverLease: true },
+        heldPaths,
       );
-    } finally {
-      activeWorkDirs.delete(work);
-      rmSync(work, { recursive: true, force: true });
+      if (!slotLock) return null;
+      if (!serverReadyForManifest(manifest, expectedServerTree)) {
+        slotLock.release();
+        return null;
+      }
+      serverSlot = slotLock;
     }
+    const lease = acquireBinLease(home, "mac", key, heldPaths);
+    if (!readValidBinCache(entryDir, MAC_REQUIRED_BINS)) {
+      lease.release();
+      serverSlot?.release();
+      return null;
+    }
+    return { binDir: entryDir, key, lease, serverSlot, cached: true };
+  };
+
+  const fastHit = tryHit();
+  if (fastHit) {
+    say(
+      `${side}: reused cached mac binaries for ${commit.slice(0, 10)} (0s build)`,
+    );
+    return fastHit;
+  }
+
+  const commitLock = await acquireLock(
+    binCacheLockPath(home, "mac", key),
+    { platform: "mac", commit },
+    {
+      heldPaths,
+      onWait: () =>
+        say(
+          `waiting for another worker building mac binaries for ${commit.slice(0, 10)}`,
+        ),
+    },
+  );
+  try {
+    const afterWaitHit = tryHit();
+    if (afterWaitHit) {
+      say(
+        `${side}: reused cached mac binaries for ${commit.slice(0, 10)} after peer build (0s build)`,
+      );
+      return afterWaitHit;
+    }
+
+    const slot = await acquireBuildSlot(buildsRoot, BUILD_SLOTS, {
+      heldPaths,
+      meta: { platform: "mac", commit },
+      onWait: (count) =>
+        say(
+          `waiting for a build slot (${count} busy); capture queue stays unblocked`,
+        ),
+    });
+    let keepSlotForServer = false;
+    try {
+      await moveTo(slot.dir, commit, { label: `build slot-${slot.index}` });
+      const env = cargoPathFor(slot.dir);
+      const built =
+        (await run(
+          "cargo",
+          [
+            "build",
+            "--quiet",
+            "-p",
+            "sikemux-host",
+            "-p",
+            "sikemux-core",
+            "--bin",
+            "sikemux-host",
+            "--bin",
+            "sikemux-fake-claude",
+            "--bin",
+            "sikemux-fake-acp-agent",
+            "--bin",
+            "sikemux-fake-codex",
+            "--features",
+            "sikemux-core/host-addresses-file,sikemux-host/stand-in-sign-ins",
+          ],
+          slot.dir,
+          env,
+        )) +
+        (await run(
+          "cargo",
+          [
+            "build",
+            "--quiet",
+            "--manifest-path",
+            "app/Cargo.toml",
+            "--example",
+            "film",
+            "--features",
+            "drive",
+          ],
+          slot.dir,
+          env,
+        )) +
+        (needsServer ? await ensurePnpmInstall(join(slot.dir, "server")) : 0);
+      say(`${side}: built in ${Math.round(built)} s (slot ${slot.index})`);
+
+      const builtBin = join(slot.dir, "target/debug");
+      const serverTree = tryGit(slot.dir, "rev-parse", "HEAD:server");
+      publishBinCacheAtomic(
+        home,
+        "mac",
+        key,
+        MAC_REQUIRED_BINS.map((rel) => ({
+          source: join(builtBin, rel),
+          target: rel,
+        })),
+        { commit, manifestCheckout: slot.dir, serverTree },
+        heldPaths,
+      );
+      const lease = acquireBinLease(home, "mac", key, heldPaths);
+      trimTarget(slot.dir, slot.index === 0 ? 12 : 8);
+      // film embeds CARGO_MANIFEST_DIR/../server/api at compile time; keep this slot pinned
+      // only for the short capture window when a scene actually boots the local accounts API.
+      if (needsServer) {
+        keepSlotForServer = true;
+        return {
+          binDir: entryDir,
+          key,
+          lease,
+          serverSlot: slot,
+          cached: false,
+        };
+      }
+      return { binDir: entryDir, key, lease, serverSlot: null, cached: false };
+    } finally {
+      if (!keepSlotForServer) slot.release();
+    }
+  } finally {
+    commitLock.release();
+  }
+}
+
+async function runMac(side) {
+  const needsServer = macScenes.some(sceneSignsIn);
+  const prepared = await prepareMacBinaries(side, needsServer);
+  try {
+    const captureLock = await takeCaptureTurn();
+    const lockStarted = Date.now();
+    try {
+      rmSync(out, { recursive: true, force: true });
+      mkdirSync(out, { recursive: true });
+      await moveTo(captureCheckout, commit, { label: "capture checkout" });
+      const captureStarted = Date.now();
+      for (const scene of macScenes) {
+        const work = mkdtempSync(join(tmpdir(), "sxshot"));
+        activeWorkDirs.add(work);
+        // The film puts run/bin first on its cores' PATH. Builds older than its own stand-in `open`
+        // would let a signed-out agent CLI open its sign-in page in the person's browser.
+        mkdirSync(join(work, "run/bin"), { recursive: true });
+        writeFileSync(join(work, "run/bin/open"), "#!/bin/sh\nexit 0\n", {
+          mode: 0o755,
+        });
+        try {
+          const filmArgs = [
+            scenePathIn(captureCheckout, scene),
+            ...(scene.path
+              ? ["--scenes-dir", join(captureCheckout, "film/scenes")]
+              : []),
+            "--core",
+            join(prepared.binDir, "sikemux-host"),
+            "--claude",
+            join(prepared.binDir, "sikemux-fake-claude"),
+            "--work",
+            join(work, "run"),
+            "--lockup",
+            "brand/wordmark/lockup-white-2048.png",
+            "--world",
+            "film/world.json",
+            "--stills",
+            "",
+            "--out",
+            join(out, side, scene.name),
+          ];
+          await run(
+            join(prepared.binDir, "examples/film"),
+            filmArgs,
+            captureCheckout,
+            { SIKEMUX_CONFIG_DIR: join(work, "config") },
+            { timeoutMs: SCENE_TIMEOUT_MS },
+          );
+        } finally {
+          activeWorkDirs.delete(work);
+          rmSync(work, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+        }
+      }
+      compare();
+      const captureSec = (Date.now() - captureStarted) / 1000;
+      const lockHeldSec = (Date.now() - lockStarted) / 1000;
+      say(
+        `${side}: captured in ${Math.round(captureSec)} s (capture lock held ${Math.round(lockHeldSec)} s)`,
+      );
+      say(`wrote ${join(out, "compare.html")}`);
+    } finally {
+      captureLock.release();
+    }
+  } finally {
+    prepared.lease.release();
+    prepared.serverSlot?.release();
+    pruneBinCache(home, "mac", BINS_KEEP, prepared.key);
+    pruneOldShots();
+    pruneIdleBuildSlots();
   }
 }
 
 const androidApps = join(here, "mobile/android/app/build/shots");
+const iphoneApps = join(here, "mobile/ios/build/shots");
+const showcaseData = join(out, "showcase.json");
 
-async function shootPhone(side) {
-  const android = join(checkout, "mobile/android");
-  const built =
-    (await run(
-      "pnpm",
-      ["install", "--silent", "--frozen-lockfile", "--prefer-offline"],
-      checkout,
-    )) +
-    (await run(
-      "mobile/android/scripts/build-core.sh",
-      ["--abis", "arm64-v8a"],
-      checkout,
-      cargoPath,
-    )) +
-    (await run(
-      "./gradlew",
-      [":app:assembleDevDebug", "-PabiFilters=arm64-v8a", "--no-daemon"],
-      android,
-      cargoPath,
-      { timeoutMs: PHONE_TIMEOUT_MS },
-    ));
-  say(`${side}: built in ${Math.round(built)} s`);
-  if (!existsSync(showcaseData))
-    await run(
-      "node",
-      ["showcase/export.mjs", showcaseData],
-      join(checkout, "mobile"),
-      cargoPath,
+async function preparePhoneArtifact(
+  side,
+  targetPlatform,
+  requiredFiles,
+  buildFn,
+) {
+  const key = binCacheKey(commit);
+  const entryDir = binCacheEntryDir(home, targetPlatform, key);
+
+  const tryHit = () => {
+    if (NO_CACHE) return null;
+    if (!readValidBinCache(entryDir, requiredFiles)) return null;
+    const lease = acquireBinLease(home, targetPlatform, key, heldPaths);
+    if (!readValidBinCache(entryDir, requiredFiles)) {
+      lease.release();
+      return null;
+    }
+    return { entryDir, key, lease };
+  };
+
+  const fastHit = tryHit();
+  if (fastHit) {
+    say(
+      `${side}: reused cached ${targetPlatform} build for ${commit.slice(0, 10)} (0s build)`,
     );
-  mkdirSync(androidApps, { recursive: true });
-  rmSync(join(androidApps, `${side}.apk`), { force: true });
-  cpSync(
-    join(
-      android,
-      "app/build/outputs/apk/dev/debug/app-dev-arm64-v8a-debug.apk",
-    ),
-    join(androidApps, `${side}.apk`),
+    return fastHit;
+  }
+
+  const commitLock = await acquireLock(
+    binCacheLockPath(home, targetPlatform, key),
+    { platform: targetPlatform, commit },
+    {
+      heldPaths,
+      onWait: () =>
+        say(
+          `waiting for another worker building ${targetPlatform} for ${commit.slice(0, 10)}`,
+        ),
+    },
   );
+  try {
+    const afterWaitHit = tryHit();
+    if (afterWaitHit) {
+      say(
+        `${side}: reused cached ${targetPlatform} build for ${commit.slice(0, 10)} after peer build (0s build)`,
+      );
+      return afterWaitHit;
+    }
+
+    const slot = await acquireBuildSlot(buildsRoot, BUILD_SLOTS, {
+      heldPaths,
+      meta: { platform: targetPlatform, commit },
+      onWait: (count) => say(`waiting for a build slot (${count} busy)`),
+    });
+    try {
+      await moveTo(slot.dir, commit, {
+        label: `build slot-${slot.index}`,
+        checkIphone: targetPlatform === "iphone",
+      });
+      const files = await buildFn(slot);
+      publishBinCacheAtomic(
+        home,
+        targetPlatform,
+        key,
+        files,
+        { commit },
+        heldPaths,
+      );
+      const lease = acquireBinLease(home, targetPlatform, key, heldPaths);
+      trimTarget(slot.dir, slot.index === 0 ? 12 : 8);
+      return { entryDir, key, lease };
+    } finally {
+      slot.release();
+    }
+  } finally {
+    commitLock.release();
+  }
+}
+
+async function runPhone(side) {
+  const prepared = await preparePhoneArtifact(
+    side,
+    "phone",
+    PHONE_REQUIRED_BINS,
+    async (slot) => {
+      const android = join(slot.dir, "mobile/android");
+      const env = cargoPathFor(slot.dir);
+      const built =
+        (await ensurePnpmInstall(slot.dir)) +
+        (await run(
+          "mobile/android/scripts/build-core.sh",
+          ["--abis", "arm64-v8a"],
+          slot.dir,
+          env,
+        )) +
+        (await run(
+          "./gradlew",
+          [":app:assembleDevDebug", "-PabiFilters=arm64-v8a", "--no-daemon"],
+          android,
+          env,
+          { timeoutMs: PHONE_TIMEOUT_MS },
+        ));
+      say(`${side}: built in ${Math.round(built)} s (slot ${slot.index})`);
+      const stageShowcase = join(android, "app/build/shots-showcase.json");
+      await run(
+        "node",
+        ["showcase/export.mjs", stageShowcase],
+        join(slot.dir, "mobile"),
+        env,
+      );
+      return [
+        {
+          source: join(
+            android,
+            "app/build/outputs/apk/dev/debug/app-dev-arm64-v8a-debug.apk",
+          ),
+          target: "app.apk",
+        },
+        { source: stageShowcase, target: "showcase.json" },
+      ];
+    },
+  );
+  try {
+    rmSync(out, { recursive: true, force: true });
+    mkdirSync(out, { recursive: true });
+    copyFast(join(prepared.entryDir, "showcase.json"), showcaseData);
+    mkdirSync(androidApps, { recursive: true });
+    copyFast(
+      join(prepared.entryDir, "app.apk"),
+      join(androidApps, `${side}.apk`),
+    );
+    androidSteps();
+  } finally {
+    prepared.lease.release();
+    pruneBinCache(home, "phone", BINS_KEEP, prepared.key);
+    pruneOldShots();
+    pruneIdleBuildSlots();
+  }
 }
 
 function androidSteps() {
@@ -435,62 +783,74 @@ function androidSteps() {
 then run this again with --compare for compare.html; a picture keeps its name across commits to have a before.`);
 }
 
-/** sim install takes an app only from inside the caller's project, so it is copied into its ignored build folder. */
-const iphoneApps = join(here, "mobile/ios/build/shots");
-const showcaseData = join(out, "showcase.json");
-
-async function buildIphone(side) {
-  const ios = join(checkout, "mobile/ios");
-  const built =
-    (await run(
-      "pnpm",
-      ["install", "--silent", "--frozen-lockfile", "--prefer-offline"],
-      checkout,
-    )) +
-    (await run("scripts/build-core.sh", ["--sim-only"], ios)) +
-    (await run("xcodegen", ["generate", "--quiet"], ios)) +
-    (await run(
-      "xcodebuild",
-      [
-        "-quiet",
-        "-project",
-        "Sikemux.xcodeproj",
-        "-scheme",
-        "Sikemux",
-        "-configuration",
-        "Debug",
-        "-destination",
-        "generic/platform=iOS Simulator",
-        "-derivedDataPath",
-        "build/derived",
-        "ARCHS=arm64",
-        "CODE_SIGNING_ALLOWED=NO",
-        "build",
-      ],
-      ios,
-    ));
-  say(`${side}: built in ${Math.round(built)} s`);
-  if (!existsSync(showcaseData))
-    await run(
-      "node",
-      ["showcase/export.mjs", showcaseData],
-      join(checkout, "mobile"),
-      cargoPath,
-    );
-  mkdirSync(iphoneApps, { recursive: true });
-  rmSync(join(iphoneApps, `${side}.app`), { recursive: true, force: true });
-  await run(
-    "cp",
-    [
-      "-R",
-      join(
-        ios,
-        "build/derived/Build/Products/Debug-iphonesimulator/Sikemux.app",
-      ),
-      join(iphoneApps, `${side}.app`),
-    ],
-    here,
+async function runIphone(side) {
+  const prepared = await preparePhoneArtifact(
+    side,
+    "iphone",
+    IPHONE_REQUIRED_BINS,
+    async (slot) => {
+      const ios = join(slot.dir, "mobile/ios");
+      const env = cargoPathFor(slot.dir);
+      const built =
+        (await ensurePnpmInstall(slot.dir)) +
+        (await run("scripts/build-core.sh", ["--sim-only"], ios, env)) +
+        (await run("xcodegen", ["generate", "--quiet"], ios)) +
+        (await run(
+          "xcodebuild",
+          [
+            "-quiet",
+            "-project",
+            "Sikemux.xcodeproj",
+            "-scheme",
+            "Sikemux",
+            "-configuration",
+            "Debug",
+            "-destination",
+            "generic/platform=iOS Simulator",
+            "-derivedDataPath",
+            "build/derived",
+            "ARCHS=arm64",
+            "CODE_SIGNING_ALLOWED=NO",
+            "build",
+          ],
+          ios,
+        ));
+      say(`${side}: built in ${Math.round(built)} s (slot ${slot.index})`);
+      const stageShowcase = join(ios, "build/shots-showcase.json");
+      await run(
+        "node",
+        ["showcase/export.mjs", stageShowcase],
+        join(slot.dir, "mobile"),
+        env,
+      );
+      return [
+        {
+          source: join(
+            ios,
+            "build/derived/Build/Products/Debug-iphonesimulator/Sikemux.app",
+          ),
+          target: "Sikemux.app",
+        },
+        { source: stageShowcase, target: "showcase.json" },
+      ];
+    },
   );
+  try {
+    rmSync(out, { recursive: true, force: true });
+    mkdirSync(out, { recursive: true });
+    copyFast(join(prepared.entryDir, "showcase.json"), showcaseData);
+    mkdirSync(iphoneApps, { recursive: true });
+    copyFast(
+      join(prepared.entryDir, "Sikemux.app"),
+      join(iphoneApps, `${side}.app`),
+    );
+    iphoneSteps();
+  } finally {
+    prepared.lease.release();
+    pruneBinCache(home, "iphone", BINS_KEEP, prepared.key);
+    pruneOldShots();
+    pruneIdleBuildSlots();
+  }
 }
 
 function iphoneSteps() {
@@ -563,13 +923,6 @@ function pruneOldShots() {
       rmSync(runDir.path, { recursive: true, force: true });
     }
   }
-  const derived = join(checkout, "mobile/ios/build/derived");
-  if (platform !== "iphone" && existsSync(derived)) {
-    const mtime = statSync(derived, { throwIfNoEntry: false })?.mtimeMs ?? 0;
-    if (Date.now() - mtime > DERIVED_DATA_IDLE_MS) {
-      rmSync(derived, { recursive: true, force: true });
-    }
-  }
   const tempRoot = tmpdir();
   for (const name of readdirSync(tempRoot)) {
     if (!name.startsWith("sxshot")) continue;
@@ -582,11 +935,77 @@ function pruneOldShots() {
   }
 }
 
-function trimTarget() {
-  const target = join(checkout, "target");
+function pruneIdleBuildSlots() {
+  const now = Date.now();
+  if (existsSync(buildsRoot)) {
+    for (const name of readdirSync(buildsRoot)) {
+      if (!name.startsWith("slot-") || name.endsWith(".lock")) continue;
+      const index = Number(name.slice("slot-".length));
+      const slotDir = join(buildsRoot, name);
+      const lock = tryAcquireLock(
+        join(buildsRoot, `${name}.lock`),
+        { prune: true },
+        heldPaths,
+      );
+      if (!lock) continue;
+      try {
+        const derived = join(slotDir, "mobile/ios/build/derived");
+        if (platform !== "iphone" && existsSync(derived)) {
+          const mtime =
+            statSync(derived, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+          if (now - mtime > DERIVED_DATA_IDLE_MS) {
+            rmSync(derived, { recursive: true, force: true });
+          }
+        }
+        if (index > 0) {
+          const target = join(slotDir, "target");
+          const mtime =
+            statSync(target, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+          if (existsSync(target) && now - mtime > SECONDARY_SLOT_IDLE_MS) {
+            rmSync(target, { recursive: true, force: true });
+          }
+        }
+      } finally {
+        lock.release();
+      }
+    }
+  }
+  // Keep legacy shots/checkout/.git/shots-hooks intact for old-shooter guards, and only reclaim
+  // its target/ when completely idle and no shooter is active in shots/queue.
+  const legacyTarget = join(home, "checkout/target");
+  if (!hasLiveQueueEntry() && existsSync(legacyTarget)) {
+    const mtime =
+      statSync(legacyTarget, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+    if (now - mtime > LEGACY_CHECKOUT_IDLE_MS) {
+      rmSync(legacyTarget, { recursive: true, force: true });
+    }
+  }
+}
+
+function trimTarget(dir, maxGb = 12) {
+  const target = join(dir, "target");
   if (!existsSync(target)) return;
+  const pruner = join(here, "scripts/prune-rust-caches.sh");
+  if (existsSync(pruner)) {
+    const result = spawnSync(
+      pruner,
+      [
+        "--local-only",
+        "--local-target",
+        target,
+        "--max-age-hours",
+        "24",
+        "--max-gb",
+        String(maxGb),
+      ],
+      { cwd: here, encoding: "utf8" },
+    );
+    const line = result.stdout?.trim();
+    if (line) say(line);
+    return;
+  }
   const host = [
-    join(checkout, "target/debug/sikemux-host"),
+    join(dir, "target/debug/sikemux-host"),
     join(here, "target/debug/sikemux-host"),
   ].find((candidate) => existsSync(candidate));
   if (!host) return;
@@ -603,22 +1022,6 @@ if (options.compare && platform !== "mac") {
   say(`wrote ${join(out, "compare.html")}`);
   process.exit(0);
 }
-await takeTurn();
-rmSync(out, { recursive: true, force: true });
-mkdirSync(out, { recursive: true });
+
 say(`after: ${commit.slice(0, 10)}`);
-await moveTo(commit);
-try {
-  await PLATFORMS[platform]("after");
-} finally {
-  trimTarget();
-  pruneOldShots();
-}
-if (platform === "iphone") {
-  iphoneSteps();
-} else if (platform === "phone") {
-  androidSteps();
-} else {
-  compare();
-  say(`wrote ${join(out, "compare.html")}`);
-}
+await PLATFORMS[platform]("after");

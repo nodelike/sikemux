@@ -1,14 +1,17 @@
 package com.nodelike.sikemux.core
 
 import android.os.Build
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -19,6 +22,7 @@ import uniffi.sikemux_mobile.DeviceIdentity
 import uniffi.sikemux_mobile.DeviceInterface
 import uniffi.sikemux_mobile.MobileException
 import uniffi.sikemux_mobile.RelaySetting
+import uniffi.sikemux_mobile.clearServerDirectCache
 import uniffi.sikemux_mobile.newDeviceKey
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -36,7 +40,13 @@ class DeviceIdentityStore(
     },
     private val installationIdProvider: () -> String? = { null },
     private val createDevice: suspend (DeviceIdentity, List<RelaySetting>) -> DeviceInterface = { id, relays ->
-        Device.create(identity = id, relays = relays)
+        Device.createForServer(serverId = serverId.value, identity = id, relays = relays)
+    },
+    private val clearDirectCache: (ServerId) -> Unit = { id ->
+        runCatching {
+            ensureNativeCoreLoaded()
+            clearServerDirectCache(serverId = id.value)
+        }
     },
     private val generateKeyBytes: () -> ByteArray = {
         ensureNativeCoreLoaded()
@@ -46,19 +56,30 @@ class DeviceIdentityStore(
         ensureNativeCoreLoaded()
         DeviceIdentity(key = bytes).id()
     },
+    private val createIdentity: (ByteArray) -> DeviceIdentity = { bytes ->
+        ensureNativeCoreLoaded()
+        DeviceIdentity(key = bytes)
+    },
+    private val onlineWaitMs: Long = ONLINE_WAIT_MS,
 ) {
     private val deviceKeyItem =
         if (serverId.isCloud) DEVICE_KEY_ITEM else "$DEVICE_KEY_ITEM.${serverId.value}"
     private val replacedKeysItem =
         if (serverId.isCloud) REPLACED_KEYS_ITEM else "$REPLACED_KEYS_ITEM.${serverId.value}"
+    private val identityMutex = Mutex()
     private val mutex = Mutex()
     private var cachedIdentity: DeviceIdentity? = null
+
+    @Volatile
     private var online: Deferred<DeviceInterface>? = null
     private var ready: DeviceInterface? = null
     private var closing: Job? = null
     private var refreshing: Job? = null
     private var generation: Long = 0L
     private var joiningCount: Int = 0
+
+    internal val onlineAttempt: Job?
+        get() = online
 
     fun warmUpNativeCore() {
         scope.launch(ioDispatcher) {
@@ -82,11 +103,10 @@ class DeviceIdentityStore(
         }
 
     suspend fun deviceIdentity(): DeviceIdentity =
-        mutex.withLock {
+        identityMutex.withLock {
             cachedIdentity?.let { return it }
             val keyBytes = withContext(ioDispatcher) { loadOrCreateKeyBytes() }
-            ensureNativeCoreLoaded()
-            val created = DeviceIdentity(key = keyBytes)
+            val created = createIdentity(keyBytes)
             cachedIdentity = created
             created
         }
@@ -94,17 +114,23 @@ class DeviceIdentityStore(
     suspend fun keyHex(): String = withContext(ioDispatcher) { loadOrCreateKeyBytes().toLowerHex() }
 
     suspend fun device(): DeviceInterface {
-        val existing =
+        val (deferred, refreshJob) =
             mutex.withLock {
-                val active = online
-                val refreshJob = refreshing
-                if (active != null) active to refreshJob else null
+                online?.let { it to refreshing }
+            } ?: run {
+                val identity = deviceIdentity()
+                mutex.withLock {
+                    online?.let { it to refreshing } ?: (startOnlineAttemptLocked(identity) to null)
+                }
             }
-        if (existing != null) {
-            existing.second?.join()
-            return existing.first.await()
+        refreshJob?.join()
+        currentCoroutineContext().ensureActive()
+        return try {
+            deferred.await()
+        } catch (error: Throwable) {
+            currentCoroutineContext().ensureActive()
+            throw error
         }
-        return bringDeviceOnline()
     }
 
     suspend fun <T> whileJoining(work: suspend (DeviceInterface) -> T): T {
@@ -117,27 +143,13 @@ class DeviceIdentityStore(
     }
 
     fun goOffline(): Job? =
-        scope.launch(ioDispatcher) {
-            val (going, priorClose) =
+        scope.launch(ioDispatcher, start = CoroutineStart.UNDISPATCHED) {
+            val closeJob =
                 mutex.withLock {
                     if (joiningCount > 0) return@launch
-                    generation += 1
-                    val current = online
-                    online = null
-                    ready = null
-                    current to closing
+                    startGoOfflineLocked()
                 }
-            if (going == null) return@launch
-            val closeJob =
-                scope.launch(ioDispatcher) {
-                    priorClose?.join()
-                    withTimeoutOrNull(CLOSE_WAIT_MS) {
-                        val active = runCatching { going.await() }.getOrNull() ?: return@withTimeoutOrNull
-                        active.goOffline()
-                    }
-                }
-            mutex.withLock { closing = closeJob }
-            closeJob.join()
+            closeJob?.join()
         }
 
     fun notifyNetworkChange() {
@@ -150,25 +162,14 @@ class DeviceIdentityStore(
 
     fun refreshDevice(): Job {
         relayDirectory.askAgain()
-        return scope.launch(ioDispatcher) {
-            val active =
+        return scope.launch(ioDispatcher, start = CoroutineStart.UNDISPATCHED) {
+            val workJob =
                 mutex.withLock {
                     if (joiningCount > 0) return@launch
-                    ready
+                    val active = ready
+                    if (active != null) startRefreshLocked(active) else startGoOfflineLocked()
                 }
-            if (active == null) {
-                goOffline()?.join()
-                return@launch
-            }
-            val prior = mutex.withLock { refreshing }
-            val next =
-                scope.launch(ioDispatcher) {
-                    prior?.join()
-                    val relays = relayDirectory.relaySettings()
-                    withTimeoutOrNull(REFRESH_WAIT_MS) { active.refresh(relays) }
-                }
-            mutex.withLock { refreshing = next }
-            next.join()
+            workJob?.join()
         }
     }
 
@@ -193,8 +194,9 @@ class DeviceIdentityStore(
         withContext(ioDispatcher) {
             vault.delete(deviceKeyItem)
             vault.delete(replacedKeysItem)
+            clearDirectCache(serverId)
         }
-        mutex.withLock { cachedIdentity = null }
+        identityMutex.withLock { cachedIdentity = null }
         goOffline()?.join()
     }
 
@@ -217,52 +219,63 @@ class DeviceIdentityStore(
             }
             vault.delete(deviceKeyItem)
         }
-        mutex.withLock { cachedIdentity = null }
+        identityMutex.withLock { cachedIdentity = null }
         goOffline()?.join()
     }
 
-    private suspend fun bringDeviceOnline(): DeviceInterface {
-        val identity = deviceIdentity()
+    private fun startOnlineAttemptLocked(identity: DeviceIdentity): Deferred<DeviceInterface> {
+        val currentGen = generation
+        val previousClose = closing
         val completed = AtomicBoolean(false)
-        val (coming, gen) =
-            mutex.withLock {
-                online?.let { return it.await() }
-                val currentGen = generation
-                val previousClose = closing
-                val deferred =
-                    scope.async(ioDispatcher) {
-                        try {
-                            bindOnlineDevice(identity, currentGen, previousClose)
-                        } finally {
-                            completed.set(true)
-                        }
-                    }
-                online = deferred
-                deferred to currentGen
+        lateinit var created: Deferred<DeviceInterface>
+        created =
+            scope.async(ioDispatcher, start = CoroutineStart.LAZY) {
+                runOnlineAttempt(identity, currentGen, previousClose, created, completed)
             }
+        val timeoutJob = scheduleOnlineTimeout(created, completed)
+        created.invokeOnCompletion { timeoutJob.cancel() }
+        online = created
+        created.start()
+        return created
+    }
 
-        scheduleOnlineTimeout(coming, completed)
-
-        return try {
-            val created = coming.await()
-            mutex.withLock {
-                if (online === coming && generation == gen) {
-                    ready = created
+    private suspend fun runOnlineAttempt(
+        identity: DeviceIdentity,
+        expectedGen: Long,
+        previousClose: Job?,
+        self: Deferred<DeviceInterface>,
+        completed: AtomicBoolean,
+    ): DeviceInterface =
+        try {
+            val created = bindOnlineDevice(identity, expectedGen, previousClose)
+            val kept =
+                mutex.withLock {
+                    if (online === self && generation == expectedGen) {
+                        ready = created
+                        completed.set(true)
+                        true
+                    } else {
+                        false
+                    }
                 }
+            if (!kept) {
+                scope.launch(ioDispatcher) { runCatching { created.goOffline() } }
+                throw MobileException.Connection("The network changed.")
             }
             created
-        } catch (cancelled: CancellationException) {
-            throw cancelled
         } catch (error: Throwable) {
-            mutex.withLock {
-                if (online === coming) {
-                    online = null
-                    ready = null
+            withContext(NonCancellable) {
+                mutex.withLock {
+                    if (online === self) {
+                        online = null
+                        ready = null
+                    }
                 }
             }
             throw error
+        } finally {
+            completed.set(true)
         }
-    }
 
     private suspend fun bindOnlineDevice(
         identity: DeviceIdentity,
@@ -273,44 +286,58 @@ class DeviceIdentityStore(
         if (relayDirectory.updateRequired.value != null) {
             throw MobileException.Outdated(macIsOlder = false)
         }
-        val staleBefore = expectedGen != mutex.withLock { generation }
-        val relays = if (staleBefore) emptyList() else relayDirectory.relaySettings()
-        val created = if (staleBefore) null else createDevice(identity, relays)
-        val staleAfter = expectedGen != mutex.withLock { generation }
-        if (created == null || staleAfter) {
-            if (created != null) {
-                scope.launch(ioDispatcher) { runCatching { created.goOffline() } }
-            }
+        if (expectedGen != mutex.withLock { generation }) {
             throw MobileException.Connection("The network changed.")
         }
-        return created
+        val relays = relayDirectory.relaySettings()
+        return createDevice(identity, relays)
+    }
+
+    private fun startGoOfflineLocked(): Job? {
+        generation += 1
+        val going = online
+        online = null
+        ready = null
+        if (going == null) return null
+        val priorClose = closing
+        val next =
+            scope.launch(ioDispatcher) {
+                priorClose?.join()
+                withTimeoutOrNull(CLOSE_WAIT_MS) {
+                    val active = runCatching { going.await() }.getOrNull() ?: return@withTimeoutOrNull
+                    active.goOffline()
+                }
+            }
+        closing = next
+        return next
+    }
+
+    private fun startRefreshLocked(active: DeviceInterface): Job {
+        val prior = refreshing
+        val next =
+            scope.launch(ioDispatcher) {
+                prior?.join()
+                val relays = relayDirectory.relaySettings()
+                withTimeoutOrNull(REFRESH_WAIT_MS) { active.refresh(relays) }
+            }
+        refreshing = next
+        return next
     }
 
     private fun scheduleOnlineTimeout(
         coming: Deferred<DeviceInterface>,
         completed: AtomicBoolean,
-    ) {
+    ): Job =
         scope.launch(ioDispatcher) {
-            delay(ONLINE_WAIT_MS)
+            delay(onlineWaitMs)
             if (completed.get()) return@launch
-            val timedOut =
-                mutex.withLock {
-                    if (online === coming && !completed.get()) {
-                        online = null
-                        ready = null
-                        true
-                    } else {
-                        false
-                    }
-                }
-            if (timedOut) {
-                val created = runCatching { coming.await() }.getOrNull()
-                if (created != null) {
-                    runCatching { created.goOffline() }
+            mutex.withLock {
+                if (online === coming && !completed.get()) {
+                    online = null
+                    ready = null
                 }
             }
         }
-    }
 
     private fun readReplacedKeys(): List<String> =
         vault

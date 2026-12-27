@@ -157,6 +157,7 @@ fn the_devices_survive_a_write_and_read() {
         joined_through: BTreeMap::new(),
         links: Vec::new(),
         require_approval: false,
+        tailnet_only: false,
         removed_here: BTreeMap::new(),
         declined_links: BTreeSet::new(),
         hands_only: BTreeSet::new(),
@@ -764,4 +765,55 @@ async fn the_account_letting_go_of_this_host_turns_remote_access_off() {
     );
     assert!(!core.remote().status().enabled);
     assert!(core.remote().inner.locked().running.is_none());
+}
+
+#[test]
+fn tailnet_only_is_protected_by_the_trusted_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("core.sock");
+    let path = file_path(&socket);
+    let keeper = Keeper::new(&socket, false).unwrap();
+
+    let mut stored = Stored {
+        enabled: true,
+        owner: Some("user_2abc".into()),
+        tailnet_only: true,
+        ..Stored::default()
+    };
+    let locked_digest = stored.trusted().unwrap();
+    stored.tailnet_only = false;
+    let open_digest = stored.trusted().unwrap();
+    assert_ne!(
+        locked_digest, open_digest,
+        "toggling tailnet_only must change the trusted digest"
+    );
+
+    stored.tailnet_only = true;
+    write_stored(&path, &stored).unwrap();
+    keeper
+        .save(&HostKey {
+            secret: SecretKey::generate(),
+            trusted: locked_digest,
+            account: Some("user_2abc".into()),
+            retired: None,
+            written: None,
+        })
+        .unwrap();
+
+    let (loaded, _, _) = load(&keeper, &path).unwrap();
+    assert!(loaded.tailnet_only);
+    assert!(loaded.enabled);
+
+    // Tampering tailnetOnly from true to false on disk must fail trust verification.
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("\"tailnetOnly\": true") || raw.contains("\"tailnetOnly\":true"));
+    std::fs::write(
+        &path,
+        raw.replace("\"tailnetOnly\": true", "\"tailnetOnly\": false")
+            .replace("\"tailnetOnly\":true", "\"tailnetOnly\":false"),
+    )
+    .unwrap();
+    let (tampered, _, _) = load(&keeper, &path).unwrap();
+    assert!(!tampered.enabled);
+    assert!(!tampered.tailnet_only);
 }

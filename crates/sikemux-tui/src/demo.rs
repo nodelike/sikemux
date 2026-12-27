@@ -16,10 +16,11 @@ use sikemux_view::chat::{
 use sikemux_view::device::{AccountInfo, DeviceView, FaceStyle, HostKind, HostLoad, RecentInfo};
 use sikemux_view::inbox::{AgentShown, Inbox, RemoteAgent};
 use sikemux_view::layout::Layout;
+use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
 use sikemux_view::owners::{FileOwners, LineAuthor, LineRun, Owners};
 use sikemux_view::workspace::{
-    AgentFace, ConfigChoice, ConfigPicker, LauncherInfo, PinnedChat, ProjectGit, ProjectInfo,
-    ProjectStanding, SpaceInfo, Workspace,
+    AgentFace, AttachedRepo, ConfigChoice, ConfigPicker, LauncherInfo, PinnedChat, ProjectGit,
+    ProjectInfo, ProjectStanding, SpaceInfo, Workspace,
 };
 use sikemux_wire::protocol::{
     AgentGroup, AgentStatus, ChatInfo, ChatMark, ChatState, PermissionMode,
@@ -185,6 +186,54 @@ pub fn demo_state() -> AppState {
     state
 }
 
+/// A project's place in the demo org, as the core says it.
+fn org_link(slug: &str, org_sync_state: OrgSyncState) -> OrgProjectLink {
+    let open = org_sync_state == OrgSyncState::Active;
+    OrgProjectLink {
+        org_id: "org-nodelike".into(),
+        org_name: Some("Nodelike".into()),
+        org_logo: None,
+        org_project_id: format!("op-{slug}"),
+        slug: slug.into(),
+        role: ProjectRole::Contributor,
+        can_write: open,
+        can_manage: false,
+        can_approve_production: false,
+        git_permission: if open {
+            GitPermission::Write
+        } else {
+            GitPermission::Read
+        },
+        org_sync_state,
+        execution_policy: None,
+        access_source: None,
+        via_break_glass: false,
+        vault_epoch: None,
+        last_synced_at: None,
+        discoverable: false,
+        paused: false,
+    }
+}
+
+fn repo(name: &str, primary: bool) -> AttachedRepo {
+    AttachedRepo {
+        id: format!("repo-{name}"),
+        name: name.into(),
+        path: Some(PathBuf::from("/Users/nodelike/proj/pers").join(name)),
+        primary,
+        identity: Some(format!("github.com/nodelike/{name}")),
+        git: None,
+        code_host: None,
+        org_repo_id: None,
+        remote_url: None,
+        repo_slug: None,
+        provider: None,
+        default_branch: None,
+        suggested_local_path: None,
+        existing_project: None,
+    }
+}
+
 fn sample_device_view() -> DeviceView {
     let projects = vec![
         ProjectInfo {
@@ -199,9 +248,12 @@ fn sample_device_view() -> DeviceView {
             space_unassigned: false,
             code_hosts: BTreeMap::new(),
             identity: Some("github.com/nodelike/sikemux".into()),
+            repos: vec![repo("sikemux", true), repo("sikemux-skills", false)],
+            attached_folders: Vec::new(),
             copies: Vec::new(),
             git: Some(ProjectGit {
                 branch: "main".into(),
+                upstream: true,
                 ahead: 2,
                 behind: 0,
                 dirty: true,
@@ -225,6 +277,10 @@ fn sample_device_view() -> DeviceView {
             space_home: false,
             execution_lease: None,
             work_badge: None,
+            org_project: Some(org_link("sikemux", OrgSyncState::Active)),
+            org_match_hint: None,
+            org_affinity: None,
+            kept_separate: Vec::new(),
         },
         ProjectInfo {
             id: "proj-front".into(),
@@ -238,9 +294,12 @@ fn sample_device_view() -> DeviceView {
             space_unassigned: false,
             code_hosts: BTreeMap::new(),
             identity: None,
+            repos: Vec::new(),
+            attached_folders: Vec::new(),
             copies: Vec::new(),
             git: Some(ProjectGit {
                 branch: "main".into(),
+                upstream: true,
                 ahead: 0,
                 behind: 0,
                 dirty: false,
@@ -264,6 +323,10 @@ fn sample_device_view() -> DeviceView {
             space_home: false,
             execution_lease: None,
             work_badge: None,
+            org_project: None,
+            org_match_hint: None,
+            org_affinity: None,
+            kept_separate: Vec::new(),
         },
         ProjectInfo {
             id: "proj-bench".into(),
@@ -277,9 +340,12 @@ fn sample_device_view() -> DeviceView {
             space_unassigned: false,
             code_hosts: BTreeMap::new(),
             identity: None,
+            repos: Vec::new(),
+            attached_folders: Vec::new(),
             copies: Vec::new(),
             git: Some(ProjectGit {
                 branch: "feat/cuda".into(),
+                upstream: true,
                 ahead: 1,
                 behind: 0,
                 dirty: false,
@@ -303,6 +369,10 @@ fn sample_device_view() -> DeviceView {
             space_home: false,
             execution_lease: None,
             work_badge: None,
+            org_project: Some(org_link("benchnode", OrgSyncState::Archived)),
+            org_match_hint: None,
+            org_affinity: None,
+            kept_separate: Vec::new(),
         },
     ];
 
@@ -511,6 +581,7 @@ fn sample_device_view() -> DeviceView {
         work: None,
         task_id: None,
         work_id: None,
+        org_project_request: None,
     };
 
     DeviceView {
@@ -631,6 +702,7 @@ fn sample_device_view() -> DeviceView {
                 cwd: PathBuf::from("/Users/nodelike/proj/pers/sikemux"),
                 active_at: 1_796_944_200_000,
                 agent_id: None,
+                chief: false,
                 pinned: true,
                 triggers: Vec::new(),
             },
@@ -642,6 +714,7 @@ fn sample_device_view() -> DeviceView {
                 cwd: PathBuf::from("/Users/nodelike/proj/pers/sikemux"),
                 active_at: 1_796_940_000_000,
                 agent_id: None,
+                chief: false,
                 pinned: true,
                 triggers: Vec::new(),
             },
@@ -653,6 +726,7 @@ fn sample_device_view() -> DeviceView {
                 cwd: PathBuf::from("/Users/nodelike/proj/pers/sikemux"),
                 active_at: 1_796_946_000_000 - 39 * 60 * 1000,
                 agent_id: None,
+                chief: false,
                 pinned: false,
                 triggers: Vec::new(),
             },
@@ -664,6 +738,7 @@ fn sample_device_view() -> DeviceView {
                 cwd: PathBuf::from("/Users/nodelike/proj/pers/sikemux"),
                 active_at: 1_796_946_000_000 - 65 * 60 * 1000,
                 agent_id: None,
+                chief: false,
                 pinned: false,
                 triggers: Vec::new(),
             },
@@ -675,6 +750,7 @@ fn sample_device_view() -> DeviceView {
                 cwd: PathBuf::from("/Users/nodelike/proj/pers/sikemux"),
                 active_at: 1_796_946_000_000 - 4 * 3600 * 1000,
                 agent_id: None,
+                chief: false,
                 pinned: false,
                 triggers: Vec::new(),
             },
@@ -733,6 +809,7 @@ fn sample_device_view() -> DeviceView {
         swarm_safety: None,
         voice_call: None,
         thoughts_need_you: 0,
+        org_creation: Default::default(),
     }
 }
 
@@ -900,7 +977,7 @@ fn sample_chat_store() -> ChatStore {
                 id: "fold-1".into(),
                 last: "row-2".into(),
                 from: 4,
-                shown: Vec::new(),
+                shown: vec![4],
                 calls: 2,
                 took: Some(39_000),
                 thought: false,

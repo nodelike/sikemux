@@ -1,0 +1,44 @@
+# Several windows: a project opened in its own, the card left where it was, and bringing it back.
+stage 1440 900
+window 1440 900
+project storefront line-shop
+chat Flint
+title "Fix the rounding in cart totals"
+chat Otter
+title "Check the refund totals"
+project marketing shop-site
+chat Cleo
+title "Search results page"
+settle 6
+snap windows-one
+rclick 80,176
+settle 2
+snap windows-project-menu
+click "Open in New Window"
+settle 4
+use-window 2
+settle 3
+snap windows-project
+use-window 1
+settle 2
+snap windows-card
+rclick 1220,214
+settle 2
+snap windows-chat-menu
+key escape
+settle 1
+click "Bring here"
+settle 3
+snap windows-brought
+use-window 2
+settle 2
+snap windows-project-card
+click "Show all projects in this window"
+settle 2
+snap windows-shown-all
+use-window 1
+key cmd-alt-n
+settle 4
+use-window 3
+settle 3
+snap windows-new

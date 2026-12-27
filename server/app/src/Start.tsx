@@ -5,28 +5,40 @@ import type {
   OrgOffer,
   TeamAccess,
 } from "@sikemux/protocol";
-import {
-  IconLink,
-  IconMinus,
-  IconPlus,
-  IconUser,
-  IconUsers,
-} from "@shared/ui/Icons";
-import { type MouseEvent, useEffect, useState } from "react";
+import { IconLink, IconPlus, IconUser, IconUsers } from "@shared/ui/Icons";
+import { useEffect, useState } from "react";
 
-import "./account.css";
 import { problemText } from "./api.ts";
 import { OrgAvatar } from "./Avatar.tsx";
-import { NOT_OPEN, useCheckout } from "./BillingShared.tsx";
+import {
+  NOT_OPEN,
+  Quote,
+  seatsWord,
+  Stepper,
+  useCheckout,
+} from "./BillingShared.tsx";
 import { useClient } from "./client.ts";
-import { useCheer } from "./Field.tsx";
 import { BringSeat } from "./Fold.tsx";
-import { iconMark } from "./marks.ts";
+import {
+  Btn,
+  btnClass,
+  Card,
+  Field,
+  Labelled,
+  Notice,
+  Page,
+  Problem,
+  Row,
+  Rows,
+  Section,
+  SkeletonWords,
+  Tile,
+  useAction,
+  type Follow,
+} from "./kit/index.ts";
 import { money, PER, priceOf, productOf, times } from "./money.ts";
 import { HOSTS, JOIN, orgPath } from "./navigation.ts";
-import { Btn, btnClass, Notice, Page, Problem, useAction } from "./ui.tsx";
 
-type Follow = (to: string) => (event: MouseEvent<HTMLAnchorElement>) => void;
 type Joined = (orgId: string) => Promise<void>;
 
 const NAME_MAX = 64;
@@ -61,112 +73,133 @@ export function StartPage({
 
   if (naming && !own)
     return (
-      <div className="start-page">
-        <Page
-          title="Name your org"
-          lede="You can change it later."
-          mark={iconMark("org")}
-          scene="you"
-        >
-          {preview ? (
-            <PreviewForm
-              perSeat={perSeat}
-              onBack={() => setNaming(false)}
-              onJoined={onJoined}
-            />
-          ) : (
-            <SoldForm
-              catalog={catalog}
-              canBuy={canBuy}
-              problem={problem}
-              onBack={() => setNaming(false)}
-            />
-          )}
-        </Page>
-      </div>
+      <Page narrow title="Name your org" sub="You can change it later.">
+        {preview ? (
+          <PreviewForm
+            perSeat={perSeat}
+            onBack={() => setNaming(false)}
+            onJoined={onJoined}
+          />
+        ) : (
+          <SoldForm
+            catalog={catalog}
+            canBuy={canBuy}
+            problem={problem}
+            onBack={() => setNaming(false)}
+          />
+        )}
+      </Page>
     );
 
   return (
-    <div className="start-page">
-      <Page
-        title={
-          own
-            ? "Orgs"
-            : `Welcome${user?.firstName ? `, ${user.firstName}` : ""}`
-        }
-        lede="Sikemux works on your own. Bring others in when you want to."
-        notice={
-          own ? (
-            <Notice
-              icon={<IconUsers size={16} />}
-              title="One org each, for now"
-              actions={
-                <a
-                  className={btnClass({ quiet: true, small: true })}
-                  href={orgPath(own.id)}
-                  onClick={follow(orgPath(own.id))}
-                >
-                  Open {own.name}
-                </a>
-              }
-            >
-              You already started {own.name}.
-            </Notice>
-          ) : undefined
-        }
-        mark={iconMark("org")}
-        scene="you"
-      >
-        <div className="start-list">
-          {offers.map((offer) => (
-            <OfferPath key={offer.orgId} offer={offer} onJoined={onJoined} />
-          ))}
-          <button
-            type="button"
-            className="start-path"
-            disabled={Boolean(own)}
-            onClick={() => setNaming(true)}
+    <Page
+      narrow
+      title={
+        own || orgs.length > 0
+          ? "Start or join an org"
+          : `Welcome${user?.firstName ? `, ${user.firstName}` : ""}`
+      }
+      sub="Sikemux works on your own. Bring others in when you want to."
+      notice={
+        own ? (
+          <Notice
+            icon={<IconUsers size={16} />}
+            title="One org each, for now"
+            actions={
+              <a
+                className={btnClass({ small: true })}
+                href={orgPath(own.id)}
+                onClick={follow(orgPath(own.id))}
+              >
+                Open {own.name}
+              </a>
+            }
           >
-            <span className="start-ic">
-              <IconPlus size={20} />
-            </span>
-            <span className="start-copy">
-              <b>{offers.length > 0 ? "Start your own org" : "Start an org"}</b>
-              <small>
-                {preview
-                  ? "Free for up to 20 people in the preview."
-                  : (perSeat ?? "Seats are paid by the month.")}
-              </small>
-            </span>
-            <em className="start-pill">Start</em>
-          </button>
-          <a className="start-path" href={JOIN} onClick={follow(JOIN)}>
-            <span className="start-ic">
-              <IconLink size={20} />
-            </span>
-            <span className="start-copy">
-              <b>Join with a link</b>
-              <small>Paste the link somebody sent you.</small>
-            </span>
-            <em className="start-pill">Paste</em>
-          </a>
-          <a className="start-path" href={skipTo} onClick={follow(skipTo)}>
-            <span className="start-ic">
-              <IconUser size={20} />
-            </span>
-            <span className="start-copy">
-              <b>Just me for now</b>
-              <small>Sikemux works on your own.</small>
-            </span>
-            <em className="start-pill">Skip</em>
-          </a>
-        </div>
-        <p className="start-fine">
-          Hold a seat on another account? Sign in with that account once and its
-          seat moves here. It must hold nothing but the seat. <BringSeat />
-        </p>
-      </Page>
-    </div>
+            You already started {own.name}.
+          </Notice>
+        ) : undefined
+      }
+    >
+      {offers.length > 0 ? (
+        <Section label="Open to your work address">
+          <Rows>
+            {offers.map((offer) => (
+              <OfferRow key={offer.orgId} offer={offer} onJoined={onJoined} />
+            ))}
+          </Rows>
+        </Section>
+      ) : null}
+      <Section
+        foot={
+          <>
+            Have a seat on another account? <BringSeat /> That account must have
+            nothing else on it.
+          </>
+        }
+      >
+        <Rows>
+          <Row
+            lead={
+              <Tile>
+                <IconPlus size={15} />
+              </Tile>
+            }
+            name={offers.length > 0 ? "Start your own org" : "Start an org"}
+            detail={
+              preview
+                ? "Free for up to 20 people in the preview."
+                : (perSeat ?? "Seats are paid by the month.")
+            }
+            end={
+              <Btn
+                primary
+                small
+                disabled={Boolean(own)}
+                onClick={() => setNaming(true)}
+              >
+                Start
+              </Btn>
+            }
+          />
+          <Row
+            lead={
+              <Tile>
+                <IconLink size={15} />
+              </Tile>
+            }
+            name="Join with a link"
+            detail="Paste the link somebody sent you."
+            end={
+              <a
+                className={btnClass({ small: true })}
+                href={JOIN}
+                onClick={follow(JOIN)}
+              >
+                Paste a link
+              </a>
+            }
+          />
+          <Row
+            lead={
+              <Tile>
+                <IconUser size={15} />
+              </Tile>
+            }
+            name="Just me for now"
+            detail="You can start or join an org any time."
+            end={
+              <a
+                className={btnClass({ small: true })}
+                href={skipTo}
+                onClick={follow(skipTo)}
+              >
+                Skip
+              </a>
+            }
+          />
+        </Rows>
+      </Section>
+    </Page>
   );
 }
 
@@ -214,12 +247,11 @@ function PreviewForm({
   onJoined: Joined;
 }) {
   const client = useClient();
-  const cheer = useCheer();
   const action = useAction();
   const [name, setName] = useState("");
   return (
     <form
-      className="start-name"
+      className="card form-card"
       onSubmit={(event) => {
         event.preventDefault();
         if (!name.trim() || action.busy) return;
@@ -227,33 +259,32 @@ function PreviewForm({
           async () => {
             const routes = await client("start a Team");
             const org = await routes.createOrg({ name: name.trim() });
-            cheer();
             await onJoined(org.id);
           },
-          (error) => `${problemText(error)} No org was made.`,
+          (error) => `${problemText(error)} No org was started.`,
         );
       }}
     >
-      <input
-        className="start-name-in"
-        aria-label="Org name"
-        placeholder="Your org's name"
-        value={name}
-        maxLength={40}
-        autoFocus
-        disabled={action.busy}
-        onChange={(event) => setName(event.target.value)}
-      />
-      <p className="start-hint">
+      <Labelled name="Org name">
+        <Field
+          placeholder="Acme"
+          value={name}
+          maxLength={40}
+          autoFocus
+          disabled={action.busy}
+          onChange={(event) => setName(event.target.value)}
+        />
+      </Labelled>
+      <p className="hint">
         Free for up to 20 people in the preview.
         {perSeat ? ` After that, ${perSeat}` : ""}
       </p>
       <Problem>{action.problem}</Problem>
-      <div className="start-acts">
-        <Btn type="submit" busy={action.busy} disabled={!name.trim()}>
-          {action.busy ? "Making it" : "Make the org"}
+      <div className="form-acts">
+        <Btn primary type="submit" busy={action.busy} disabled={!name.trim()}>
+          Start org
         </Btn>
-        <Btn quiet disabled={action.busy} onClick={onBack}>
+        <Btn disabled={action.busy} onClick={onBack}>
           Back
         </Btn>
       </div>
@@ -278,33 +309,35 @@ function SoldForm({
   const [createdOrgId, setCreatedOrgId] = useState<string | null>(null);
   if (problem)
     return (
-      <div className="start-name">
+      <Card className="form-card">
         <Problem>{problem}</Problem>
-        <div className="start-acts">
-          <Btn quiet onClick={onBack}>
-            Back
-          </Btn>
+        <div className="form-acts">
+          <Btn onClick={onBack}>Back</Btn>
         </div>
-      </div>
+      </Card>
     );
-  if (!catalog) return null;
+  if (!catalog)
+    return (
+      <Card className="form-card" aria-busy="true">
+        <SkeletonWords width={90} under={260} />
+        <SkeletonWords width={60} under={130} />
+      </Card>
+    );
   if (!canBuy)
     return (
-      <div className="start-name">
-        <p className="start-hint">{NOT_OPEN}.</p>
-        <div className="start-acts">
-          <Btn quiet onClick={onBack}>
-            Back
-          </Btn>
+      <Card className="form-card">
+        <p className="hint">{NOT_OPEN}.</p>
+        <div className="form-acts">
+          <Btn onClick={onBack}>Back</Btn>
         </div>
-      </div>
+      </Card>
     );
   const team = productOf(catalog, "team");
   const unit = priceOf(team, "month");
   const maxSeats = team?.maxQuantity ?? 1000;
   return (
     <form
-      className="start-name"
+      className="card form-card"
       onSubmit={(event) => {
         event.preventDefault();
         if (!name.trim() || checkout.busy) return;
@@ -324,57 +357,41 @@ function SoldForm({
         });
       }}
     >
-      <input
-        className="start-name-in"
-        aria-label="Org name"
-        placeholder="Your org's name"
-        value={name}
-        maxLength={NAME_MAX}
-        autoFocus
-        disabled={checkout.busy || createdOrgId !== null}
-        onChange={(event) => setName(event.target.value)}
-      />
-      <p className="start-hint">People see it when you invite them.</p>
-      <div className="start-buy">
-        <span className="start-step">
-          <button
-            type="button"
-            aria-label="Fewer seats"
-            disabled={checkout.busy || seats <= 1}
-            onClick={() => setSeats((now) => Math.max(1, now - 1))}
-          >
-            <IconMinus size={14} />
-          </button>
-          <b>{seats}</b>
-          <button
-            type="button"
-            aria-label="More seats"
-            disabled={checkout.busy || seats >= maxSeats}
-            onClick={() => setSeats((now) => Math.min(maxSeats, now + 1))}
-          >
-            <IconPlus size={14} />
-          </button>
-        </span>
-        <span className="start-price">
-          <b>
-            {unit
-              ? `${money(times(unit, seats), { cents: false })} ${PER.month}`
-              : `${seats} ${seats === 1 ? "seat" : "seats"}`}
-          </b>
-          {unit ? (
-            <small>
-              {seats} {seats === 1 ? "seat" : "seats"} at{" "}
-              {money(unit, { cents: false })}
-            </small>
-          ) : null}
-        </span>
-      </div>
+      <Labelled name="Org name">
+        <Field
+          placeholder="Acme"
+          value={name}
+          maxLength={NAME_MAX}
+          autoFocus
+          disabled={checkout.busy || createdOrgId !== null}
+          onChange={(event) => setName(event.target.value)}
+        />
+      </Labelled>
+      <p className="hint">People see it when you invite them.</p>
+      <Labelled group name="Seats">
+        <Stepper
+          label="Seats"
+          value={seats}
+          min={1}
+          max={maxSeats}
+          onChange={setSeats}
+        />
+      </Labelled>
+      {unit ? (
+        <Quote
+          lines={[[seatsWord(seats), `${money(unit, { cents: false })} each`]]}
+          total={[
+            "Total",
+            `${money(times(unit, seats), { cents: false })} ${PER.month}`,
+          ]}
+        />
+      ) : null}
       <Problem>{checkout.problem}</Problem>
-      <div className="start-acts">
-        <Btn type="submit" busy={checkout.busy} disabled={!name.trim()}>
+      <div className="form-acts">
+        <Btn primary type="submit" busy={checkout.busy} disabled={!name.trim()}>
           Start Team
         </Btn>
-        <Btn quiet disabled={checkout.busy} onClick={onBack}>
+        <Btn disabled={checkout.busy} onClick={onBack}>
           Back
         </Btn>
       </div>
@@ -382,9 +399,8 @@ function SoldForm({
   );
 }
 
-function OfferPath({ offer, onJoined }: { offer: OrgOffer; onJoined: Joined }) {
+function OfferRow({ offer, onJoined }: { offer: OrgOffer; onJoined: Joined }) {
   const client = useClient();
-  const cheer = useCheer();
   const action = useAction();
   const join = () =>
     void action.run(
@@ -392,33 +408,33 @@ function OfferPath({ offer, onJoined }: { offer: OrgOffer; onJoined: Joined }) {
         const org = await (
           await client("join the org")
         ).joinOrgByDomain({ orgId: offer.orgId });
-        cheer();
         await onJoined(org.id);
       },
       (error) => `${problemText(error)} You did not join.`,
     );
   return (
-    <>
-      <button
-        type="button"
-        className="start-path big"
-        disabled={!offer.seatFree || action.busy}
-        onClick={join}
-      >
-        <OrgAvatar org={{ id: offer.orgId }} size={40} />
-        <span className="start-copy">
-          <b>{offer.name} uses your work address</b>
-          <small>
-            {offer.seatFree
-              ? `Open to everyone at ${offer.domain}. You'd join as Member, on one of its free seats.`
-              : "Every seat is taken. Ask its owner to add one."}
-          </small>
-        </span>
-        <em className="start-pill">
-          {!offer.seatFree ? "Full" : action.busy ? "Joining" : "Join"}
-        </em>
-      </button>
-      <Problem>{action.problem}</Problem>
-    </>
+    <Row
+      wrap
+      lead={<OrgAvatar org={{ id: offer.orgId }} size={28} />}
+      name={offer.name}
+      detail={
+        offer.seatFree
+          ? `Open to everyone at ${offer.domain}. You'd join as Member, on one of its free seats.`
+          : "Every seat is taken. Ask its owner to add one."
+      }
+      end={
+        <Btn
+          small
+          primary
+          disabled={!offer.seatFree}
+          busy={action.busy}
+          onClick={join}
+        >
+          {offer.seatFree ? "Join" : "Full"}
+        </Btn>
+      }
+    >
+      {action.problem ? <Problem>{action.problem}</Problem> : null}
+    </Row>
   );
 }

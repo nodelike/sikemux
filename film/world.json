@@ -134,6 +134,15 @@
     { "name": "db-replica", "hostName": "db-replica.acme.dev" },
     { "name": "pi-hole", "hostName": "192.168.1.2", "user": "pi" }
   ],
+  "tailnet": {
+    "name": "tail4c1e.ts.net",
+    "machines": [
+      { "name": "render-box", "os": "linux", "online": true },
+      { "name": "studio-mini", "os": "macOS", "online": true },
+      { "name": "attic-nas", "os": "linux", "online": false },
+      { "name": "pixel", "os": "android", "online": true }
+    ]
+  },
   "sikemuxAccount": {
     "person": "ines",
     "host": "studio"

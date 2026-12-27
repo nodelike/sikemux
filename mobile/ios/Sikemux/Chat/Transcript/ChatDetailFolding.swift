@@ -14,21 +14,14 @@ enum ChatDetailFolding {
         return start < messages.count ? start : nil
     }
 
-    /// Whether a transcript part is a failed tool call (never tucked behind `Worked for Ns`).
-    static func isToolFailure(_ part: ChatPart) -> Bool {
-        guard case .tool(let tool) = part else { return false }
-        return tool.failure != nil || tool.tool.status == .failed
-    }
-
-    /// Failed tools, replies, notices, accounts, handoffs, pages, deliverables, apps, and gifs stay visible.
+    /// Replies, notices, accounts, handoffs, pages, deliverables, apps, and gifs stay visible.
     static func partTuckedWhileLive(_ part: ChatPart) -> Bool {
         switch part {
         case .thought:
             return true
         case .tool(let tool):
             let hasDeliverables = !(tool.deliverables?.items.isEmpty ?? true)
-            return tool.page == nil && !hasDeliverables && tool.app == nil && tool.gif == nil && tool.sent == nil
-                && tool.failure == nil && tool.tool.status != .failed
+            return tool.page == nil && !hasDeliverables && tool.app == nil && tool.gif == nil
         default:
             return false
         }
@@ -40,35 +33,62 @@ enum ChatDetailFolding {
         return messages[start...].contains { row in row.parts.contains(where: partTuckedWhileLive) }
     }
 
-    /// The live turn's latest thought as one preview line, until the agent writes something after it.
+    /// The newest finished sentence the running turn has thought, until the agent writes something after it. Before any
+    /// sentence is finished it is the one being written.
     static func liveThoughtPeek(_ messages: [ChatMessage], running: Bool) -> String? {
         guard let start = liveTurnStart(messages, running: running) else { return nil }
+        var writing: String?
+        var newest = true
         for row in messages[start...].reversed() {
             for part in row.parts.reversed() {
                 switch part {
                 case .thought(let thought):
-                    if let peek = thoughtPreview(thought.text) { return peek }
+                    let latest = latestSentence(thought.text, ended: !newest)
+                    if let done = latest.done { return clipped(done) }
+                    writing = writing ?? latest.writing
                 case .text(let text):
-                    if thoughtPreview(text.text) != nil { return nil }
-                default: continue
+                    if text.text.contains(where: { !$0.isWhitespace }) { return writing.map { clipped($0) } }
+                default: break
                 }
+                newest = false
             }
         }
-        return nil
+        return writing.map { clipped($0) }
     }
 
-    /// Collapses prose into a single trimmed preview line capped at `maxChars`.
-    static func thoughtPreview(_ text: String, maxChars: Int = 88) -> String? {
-        let words = text.split(whereSeparator: \.isWhitespace)
-        guard !words.isEmpty else { return nil }
-        let single = words.joined(separator: " ")
-        guard single.count > maxChars else { return single }
-        let clipped = String(single.prefix(maxChars - 1)).trimmingCharacters(in: .whitespaces)
-        return "\(clipped)…"
+    /// Whether `next` is the same sentence as `shown` with more of it written.
+    static func sameSentence(_ shown: String, _ next: String) -> Bool {
+        next.hasPrefix(shown.hasSuffix("…") ? String(shown.dropLast()) : shown)
     }
 
-    static func isToolFailure(_ part: ToolPart) -> Bool {
-        part.tool.status == .failed || part.failure != nil
+    /// The last whole sentence or line near the end of a thought, and the one still being written. A few words alone
+    /// ("Hmm.", "1.") join what follows them.
+    private static func latestSentence(_ thought: String, ended: Bool) -> (done: String?, writing: String?) {
+        var text = String(thought.suffix(1200))
+        for mark in ["。", "！", "？"] { text = text.replacingOccurrences(of: mark, with: mark + " ") }
+        for mark in ["**", "__", "`"] { text = text.replacingOccurrences(of: mark, with: "") }
+        var done: String?
+        var sentence = ""
+        func finish() {
+            guard sentence.count(where: { $0.isLetter || $0.isNumber }) >= 12 else { return }
+            done = sentence
+            sentence = ""
+        }
+        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        for (index, line) in lines.enumerated() {
+            for word in line.drop(while: { "#-*> \t".contains($0) }).split(whereSeparator: \.isWhitespace) {
+                let end = sentence.last { !"\"'”’)]".contains($0) }
+                if let end, ".!?。！？".contains(end), word.first?.isLowercase != true { finish() }
+                sentence += sentence.isEmpty ? String(word) : " \(word)"
+            }
+            if index < lines.count - 1 || ended { finish() }
+        }
+        return (done, sentence.isEmpty ? nil : sentence)
+    }
+
+    private static func clipped(_ words: String, maxChars: Int = 88) -> String {
+        guard words.count > maxChars else { return words }
+        return words.prefix(maxChars - 1).trimmingCharacters(in: .whitespaces) + "…"
     }
 
     /// Ensures a resumed agent name always displays with a single leading `@`.

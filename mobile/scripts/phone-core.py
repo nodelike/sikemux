@@ -53,7 +53,15 @@ def dependency_tables(manifest):
 
 def local_crates():
     """Each local crate the phone library links, by path, with the package names it depends on."""
-    workspace = read_toml("Cargo.toml").get("workspace", {}).get("dependencies", {})
+    root = read_toml("Cargo.toml")
+    workspace = root.get("workspace", {}).get("dependencies", {})
+    patches = {
+        read_toml(f"{path}/Cargo.toml")["package"]["name"]: path
+        for table in root.get("patch", {}).values()
+        for spec in table.values()
+        if isinstance(spec, dict) and "path" in spec
+        for path in (os.path.normpath(spec["path"]),)
+    }
     crates, todo = {}, [ROOT_CRATE]
     while todo:
         crate = todo.pop()
@@ -68,9 +76,12 @@ def local_crates():
                     spec, base = (workspace.get(name) if isinstance(workspace.get(name), dict) else {}), "."
                 else:
                     base = crate
-                names.add(spec.get("package", name))
+                package = spec.get("package", name)
+                names.add(package)
                 if "path" in spec:
                     todo.append(os.path.normpath(os.path.join(base, spec["path"])))
+                elif package in patches:
+                    todo.append(patches[package])
         crates[crate] = (manifest["package"]["name"], names)
     return crates
 
@@ -132,24 +143,28 @@ def content_key(extra):
 
 
 def check():
-    metadata = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", "aarch64-apple-ios"],
-        cwd=REPO, capture_output=True, text=True, check=True,
-    ).stdout
-    metadata = json.loads(metadata)
-    by_id = {p["id"]: p for p in metadata["packages"]}
-    nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
-    root = next(p["id"] for p in metadata["packages"] if p["name"] == "sikemux-mobile")
-    linked, todo = set(), [root]
-    while todo:
-        node = nodes[todo.pop()]
-        if node["id"] in linked:
-            continue
-        linked.add(node["id"])
-        todo += [d["pkg"] for d in node["deps"] if any(k["kind"] in (None, "build") for k in d["dep_kinds"])]
-    cargo_local = {
-        os.path.relpath(os.path.dirname(by_id[i]["manifest_path"]), REPO) for i in linked if by_id[i]["source"] is None
-    }
+    cargo_local = set()
+    for platform in ("aarch64-apple-ios", "aarch64-linux-android"):
+        metadata = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", platform],
+            cwd=REPO, capture_output=True, text=True, check=True,
+        ).stdout
+        metadata = json.loads(metadata)
+        by_id = {p["id"]: p for p in metadata["packages"]}
+        nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
+        root = next(p["id"] for p in metadata["packages"] if p["name"] == "sikemux-mobile")
+        linked, todo = set(), [root]
+        while todo:
+            node = nodes[todo.pop()]
+            if node["id"] in linked:
+                continue
+            linked.add(node["id"])
+            todo += [d["pkg"] for d in node["deps"] if any(k["kind"] in (None, "build") for k in d["dep_kinds"])]
+        cargo_local.update(
+            os.path.relpath(os.path.dirname(by_id[i]["manifest_path"]), REPO)
+            for i in linked
+            if by_id[i]["source"] is None
+        )
     followed = set(local_crates())
     if cargo_local != followed:
         print(f"phone-core.py follows {sorted(followed)}, but the phone links {sorted(cargo_local)}", file=sys.stderr)
@@ -164,16 +179,38 @@ def clone(source, target):
     elif os.path.lexists(target):
         os.unlink(target)
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    subprocess.run(["cp", "-c", "-R", "-p", source, target], check=True)
+    if sys.platform == "darwin":
+        if subprocess.run(["cp", "-c", "-R", "-p", source, target], stderr=subprocess.DEVNULL).returncode == 0:
+            return
+    elif sys.platform.startswith("linux"):
+        if subprocess.run(["cp", "-a", "--reflink=auto", source, target], stderr=subprocess.DEVNULL).returncode == 0:
+            return
+    subprocess.run(["cp", "-R", "-p", source, target], check=True)
+
+
+def entry_bucket(name):
+    parts = name.split("-", 2)
+    return parts[1] if len(parts) >= 2 else "default"
 
 
 def evict():
-    entries = [os.path.join(STORE, e) for e in os.listdir(STORE) if not e.endswith((".lock", ".new"))]
-    entries.sort(key=os.path.getmtime, reverse=True)
-    for entry in entries[KEPT_ENTRIES:]:
-        shutil.rmtree(entry, ignore_errors=True)
-        with contextlib.suppress(OSError):
-            os.unlink(f"{entry}.lock")
+    buckets = {}
+    for name in os.listdir(STORE):
+        if name.endswith((".lock", ".new")):
+            continue
+        buckets.setdefault(entry_bucket(name), []).append(os.path.join(STORE, name))
+    for entries in buckets.values():
+        entries.sort(key=os.path.getmtime, reverse=True)
+        for entry in entries[KEPT_ENTRIES:]:
+            lock_path = f"{entry}.lock"
+            try:
+                with open(lock_path, "a+") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    shutil.rmtree(entry, ignore_errors=True)
+                    with contextlib.suppress(OSError):
+                        os.unlink(lock_path)
+            except (BlockingIOError, OSError):
+                continue
 
 
 def hold(lock_path, kind):

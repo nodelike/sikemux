@@ -315,11 +315,11 @@ mod tests {
         terminals.mark_missing(key);
         let (tx, mut rx) = mpsc::unbounded_channel();
 
-        terminals.keep(|_, _| false, &tx);
+        terminals.keep(|_, _| false, &tx.clone().into());
         assert!(terminals.is_missing(key));
         assert!(rx.try_recv().is_err());
 
-        terminals.keep(|_, id| id == key.session, &tx);
+        terminals.keep(|_, id| id == key.session, &tx.into());
         assert!(!terminals.is_missing(key));
     }
 }

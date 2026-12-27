@@ -1,13 +1,11 @@
 use gpui_kit::{App, Context, Entity, Focusable};
 use sikemux_view::chat::ChatPart;
-use sikemux_view::layout::PaneKind;
-use sikemux_wire::protocol::ChatAttachment;
 
 use super::{files, Chat, CHAT_RESTS_AFTER, MOST_ARRIVING};
 use crate::agents::rows::AgentRow;
 use crate::calls::reply::About;
-use crate::core::{Ask, ChatAsk, ChatNews, Target};
-use crate::tabs::shows;
+use crate::core::{Ask, ChatAsk, ChatAttached, ChatNews, Target};
+use crate::tabs::chats;
 use crate::workbench::Workbench;
 
 impl Workbench {
@@ -109,7 +107,7 @@ impl Workbench {
         chat.announcer.update(cx, |announcer, _| {
             announcer.wear(level, agent.name.as_deref())
         });
-        let mut calls = self.calls_of(chat.target.place(), &agent.id, chat.last_said(cx));
+        let mut calls = self.calls_of(chat.target.place(), &agent.id, chat.last_said(cx), cx);
         if !calls.settled.is_empty() {
             // The answer may be a row heard since the last frame, which would draw it twice.
             let last_row = chat.said_now(cx);
@@ -127,22 +125,26 @@ impl Workbench {
     }
 
     pub(crate) fn sync_chat_views(&self, cx: &mut Context<Self>) {
-        let ids: Vec<String> = self.chats.open.keys().cloned().collect();
-        for id in ids {
+        for id in self.ids_on_stage() {
             self.sync_chat_view(&id, cx);
         }
     }
 
-    pub(crate) fn open_chat(&mut self, cx: &mut Context<Self>) {
-        let Some(AgentRow {
+    /// Opens every chat the tab in front shows.
+    pub(crate) fn open_chats(&mut self, cx: &mut Context<Self>) {
+        for agent in self.agents_on_stage() {
+            self.open_chat(agent, cx);
+        }
+    }
+
+    fn open_chat(&mut self, agent: AgentRow, cx: &mut Context<Self>) {
+        let AgentRow {
             id: agent,
             provider,
             place,
             ..
-        }) = self.agent()
-        else {
-            return;
-        };
+        } = agent;
+        self.chats.touch(&agent);
         let tab_place = self.place();
         if let Some(chat) = self.chats.open.get_mut(&agent) {
             chat.tab_place = tab_place;
@@ -182,9 +184,57 @@ impl Workbench {
         }
     }
 
+    /// Keeps the chat targeted by an active live call attached so agent replies stream in even
+    /// when the call is minimized or another tab is in front.
+    pub(crate) fn ensure_live_call_chat_attached(
+        &mut self,
+        agent_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.chats.touch(agent_id);
+        if let Some(chat) = self.chats.open.get_mut(agent_id) {
+            if std::mem::take(&mut chat.resting) {
+                let since = chat.resume_mark();
+                self.ask_chat(ChatAsk::Attach {
+                    agent: agent_id.to_owned(),
+                    since,
+                });
+            }
+            return;
+        }
+        let Some(AgentRow {
+            id: agent,
+            provider,
+            place,
+            ..
+        }) = self.agent_by_id(agent_id)
+        else {
+            return;
+        };
+        let tab_place = self.place();
+        let mut chat = Chat::new(
+            agent.clone(),
+            &provider,
+            cx.weak_entity(),
+            Target::new(&self.asks, place.clone()),
+            self.calls.clone(),
+            self.vault_cards.signal(),
+            cx,
+        );
+        chat.tab_place = tab_place.clone();
+        chat.rescale(self.preferences().chat_text_scale as f32, cx);
+        chat.said = place != tab_place
+            || self.view_at(&place).is_some_and(|view| {
+                (view.workspace.agents.iter())
+                    .any(|saved| saved.id == agent && saved.resume_id.is_some())
+            });
+        self.chats.open.insert(agent.clone(), chat);
+        self.ask_chat(ChatAsk::Attach { agent, since: None });
+    }
+
     pub(crate) fn chat_arrives(&mut self, agent: String, news: ChatNews) {
         match (&mut self.chats.arriving, news) {
-            (arriving, news @ ChatNews::Arrived(ChatAttachment::Live { .. })) => {
+            (arriving, news @ ChatNews::Arrived(ChatAttached::Live { .. })) => {
                 *arriving = Some((agent, vec![news]));
             }
             (Some((new, said)), news @ ChatNews::Changes { .. }) if *new == agent => {
@@ -198,13 +248,19 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn ids_on_stage(&self) -> Vec<String> {
+        self.agents_on_stage()
+            .into_iter()
+            .map(|agent| agent.id)
+            .collect()
+    }
+
     pub(crate) fn rest_chats_later(&mut self, cx: &mut Context<Self>) {
-        let front = self.agent().map(|agent| agent.id);
-        let anyone = self
-            .chats
-            .open
-            .iter()
-            .any(|(agent, chat)| !chat.resting && Some(agent) != front.as_ref());
+        let shown = self.ids_on_stage();
+        let warm = self.chats.warm_set();
+        let anyone = self.chats.open.iter().any(|(agent, chat)| {
+            !chat.resting && !shown.contains(agent) && !warm.contains(agent.as_str())
+        });
         if !anyone {
             self.chats.resting = None;
             return;
@@ -213,29 +269,44 @@ impl Workbench {
             .chats
             .resting
             .as_ref()
-            .is_some_and(|(counted_from, _)| *counted_from == front)
+            .is_some_and(|(counted_from, _)| *counted_from == shown)
         {
             return;
         }
         let task = cx.spawn(async move |bench, cx| {
             cx.background_executor().timer(CHAT_RESTS_AFTER).await;
             let _ = bench.update(cx, |bench, cx| {
-                bench.rest_chats();
+                bench.rest_chats(cx);
                 bench.rest_chats_later(cx);
             });
         });
-        self.chats.resting = Some((front, task));
+        self.chats.resting = Some((shown, task));
     }
 
-    pub(crate) fn rest_chats(&mut self) {
+    pub(crate) fn rest_chats(&mut self, cx: &App) {
         self.chats.resting = None;
-        let front = self.agent().map(|agent| agent.id);
+        let shown = self.ids_on_stage();
+        let warm: std::collections::HashSet<String> = self
+            .chats
+            .warm_set()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let call_agent = self
+            .live_call
+            .read(cx)
+            .active()
+            .and_then(|call| call.agent_id.clone());
         let resting: Vec<String> = self
             .chats
             .open
             .iter_mut()
             .filter(|(agent, chat)| {
-                Some(*agent) != front.as_ref() && !chat.resting && chat.can_rest()
+                !shown.contains(agent)
+                    && !warm.contains(agent.as_str())
+                    && Some(*agent) != call_agent.as_ref()
+                    && !chat.resting
+                    && chat.can_rest()
             })
             .map(|(agent, chat)| {
                 chat.resting = true;
@@ -261,12 +332,13 @@ impl Workbench {
                     .projects
                     .values()
                     .flat_map(|layout| &layout.tabs)
-                    .any(|tab| shows(tab, PaneKind::Agent).is_some_and(|shown| shown == *agent))
+                    .any(|tab| chats(tab).any(|shown| shown == *agent))
             })
             .map(|(agent, _)| agent.clone())
             .collect();
         let closed = !gone.is_empty();
         for agent in gone {
+            self.chats.forget(&agent);
             let removed = self.chats.open.remove(&agent);
             if let Some(composing) = removed.as_ref().and_then(|chat| chat.composer.as_ref()) {
                 self.release_keys(composing.draft.read(cx).focus_handle(cx), cx);

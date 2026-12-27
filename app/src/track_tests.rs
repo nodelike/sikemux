@@ -108,7 +108,7 @@ fn stranded_swipe_settles_on_cancel_click_or_new_gesture_elsewhere(cx: &mut Test
     cx.simulate_event(scroll(200., 0., TouchPhase::Started));
     cx.simulate_event(scroll(200., -40., TouchPhase::Moved));
     view.read_with(cx, |view, _| assert!(view.slide.swipe.held()));
-    view.update(cx, |_, cx| cancel_active(cx));
+    cx.update(|window, cx| cancel_active(window, cx));
     view.read_with(cx, |view, _| {
         assert!(!view.slide.swipe.held());
         assert_eq!(view.slide.swipe.offset, 0.);

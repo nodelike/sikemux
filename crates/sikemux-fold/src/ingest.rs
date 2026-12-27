@@ -136,10 +136,10 @@ impl Fold {
                 self.read_pickers();
             }
             ChatEventKind::SessionUpdate => {
-                let updates: Vec<&Value> = match payload.get("updates").and_then(Value::as_array) {
-                    Some(updates) => updates.iter().collect(),
-                    None => vec![payload],
-                };
+                let updates: &[Value] = payload
+                    .get("updates")
+                    .and_then(Value::as_array)
+                    .map_or_else(|| std::slice::from_ref(payload), Vec::as_slice);
                 for notification in updates {
                     let (Some(session), Some(update)) = (
                         text_of(notification.get("sessionId")),
@@ -249,6 +249,7 @@ impl Fold {
         };
         let ended = matches!(state, ChatConnection::Stopped | ChatConnection::Error);
         if ended {
+            self.close_open_assistant(&None, false);
             self.settle_transcript(&None, at, false);
             self.place_decided();
             self.head.running = false;
@@ -271,6 +272,9 @@ impl Fold {
                 .to_owned(),
             message: text_of(payload.get("message")).map(str::to_owned),
             failure: text_of(payload.get("failure")).and_then(failure_kind),
+            sign_in_methods: (payload.get("signInMethods"))
+                .and_then(|methods| Vec::deserialize(methods).ok())
+                .unwrap_or_default(),
         });
         self.set_head("ended");
         self.head.connection = state;
@@ -294,9 +298,11 @@ impl Fold {
             })
             .unwrap_or_default();
         self.main.ask = payload.get("ask").and_then(Value::as_u64);
+        let mid_turn = self.head.running;
         let id = self.row_id(index, &None);
         let mut row = Row::new(id, ChatRole::User, index);
         row.local = true;
+        row.mid_turn = mid_turn;
         row.msg.prompt_id = text_of(payload.get("messageId")).map(str::to_owned);
         row.msg.sent_at = Some(payload.get("at").and_then(Value::as_u64).unwrap_or(at));
         row.msg.attachments = paths;
@@ -325,7 +331,9 @@ impl Fold {
             });
         }
         read_sent(&mut row, &self.head.commands);
-        self.close_open_assistant(&None, true);
+        if !mid_turn {
+            self.close_open_assistant(&None, true);
+        }
         let at = self.main.push(row);
         self.main.split_mixed_letters(at);
         self.note_main_change(&None, at);
@@ -713,20 +721,16 @@ impl Fold {
         self.prefix_bare_agents();
         self.place_decided();
         if was_running {
-            if let Some(last) = self
-                .main
-                .rows
-                .last_mut()
-                .filter(|row| row.msg.role == ChatRole::Assistant)
-            {
-                last.drop_said_nothing();
-                last.msg.ended_at = Some(at);
-                last.finished = stop_reason == Some(StopReason::EndTurn);
-                last.stopped = stop_reason == Some(StopReason::Cancelled);
-                last.set("endedAt");
-                let position = self.main.rows.len() - 1;
-                self.main.touch(position);
-                self.note_main_change(&None, position);
+            if let Some(position) = self.main.trailing_mid_turn_assistant() {
+                if let Some(last) = self.main.rows.get_mut(position) {
+                    last.drop_said_nothing();
+                    last.msg.ended_at = Some(at);
+                    last.finished = stop_reason == Some(StopReason::EndTurn);
+                    last.stopped = stop_reason == Some(StopReason::Cancelled);
+                    last.set("endedAt");
+                    self.main.touch(position);
+                    self.note_main_change(&None, position);
+                }
             }
         } else {
             self.close_open_assistant(&None, false);
@@ -749,25 +753,24 @@ impl Fold {
         self.settle_last_run();
     }
 
-    /// Drops a trailing empty or bare-marker text part on the last assistant row
+    /// Drops a trailing empty or bare-marker text part on the last open assistant row
     /// when something else closes it out.
     pub(crate) fn close_open_assistant(&mut self, within: &Within, finish_silent: bool) {
         let Some(transcript) = self.transcript(within) else {
             return;
         };
-        let Some(prev) = transcript.rows.len().checked_sub(1) else {
+        let Some(prev) = transcript.trailing_mid_turn_assistant() else {
             return;
         };
-        let Some(last) = transcript
-            .rows
-            .get_mut(prev)
-            .filter(|row| row.msg.role == ChatRole::Assistant)
-        else {
+        let had_trailing = prev + 1 < transcript.rows.len();
+        let Some(last) = transcript.rows.get_mut(prev) else {
             return;
         };
         match last.drop_said_nothing() {
             TrailingTextCleanup::None => return,
-            TrailingTextCleanup::Dropped if finish_silent && last.msg.ended_at.is_none() => {
+            TrailingTextCleanup::Dropped
+                if (finish_silent || had_trailing) && last.msg.ended_at.is_none() =>
+            {
                 last.finished = true;
             }
             TrailingTextCleanup::Dropped | TrailingTextCleanup::Trimmed => {}

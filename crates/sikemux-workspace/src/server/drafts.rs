@@ -38,6 +38,9 @@ struct Stored {
     shown: Draft,
     /// When it was last typed, in ms since the epoch, so the oldest goes first.
     at: u64,
+    /// When this non-empty draft was first created, in ms since the epoch.
+    #[serde(default)]
+    created_at: u64,
 }
 
 /// What the core itself put in a draft, such as an item shared to the chat: a file and words
@@ -151,7 +154,7 @@ impl Drafts {
     /// no app's later save puts it back.
     pub fn set(&self, key: &str, text: String, extra: Option<DraftExtra>) -> CoreResult<()> {
         let mut drafts = self.0.drafts.locked();
-        self.put(&mut drafts, key, text, extra)?;
+        self.put(&mut drafts, key, text, extra, false)?;
         self.0.delivered.locked().remove(key);
         drop(drafts);
         self.save_soon();
@@ -160,13 +163,14 @@ impl Drafts {
 
     /// An app's save of the draft for `key`, written over revision `read`, the last it read.
     /// What the core delivered after that revision is put back in, as the app never saw it.
+    /// Returns any `(key, dwell_ms)` drafts abandoned by clearing without send or eviction.
     pub fn save(
         &self,
         key: &str,
         mut text: String,
         mut extra: Option<DraftExtra>,
         read: Option<u64>,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<Vec<(String, u64)>> {
         let mut drafts = self.0.drafts.locked();
         let mut delivered = self.0.delivered.locked();
         let unseen: Vec<Delivery> = delivered
@@ -179,7 +183,7 @@ impl Drafts {
         for delivery in &unseen {
             delivery.add_to(&mut text, &mut extra);
         }
-        let rev = self.put(&mut drafts, key, text, extra)?;
+        let (rev, abandoned) = self.put(&mut drafts, key, text, extra, true)?;
         delivered.remove(key);
         if read.is_some() && !unseen.is_empty() {
             delivered.insert(
@@ -189,7 +193,7 @@ impl Drafts {
         }
         drop((drafts, delivered));
         self.save_soon();
-        Ok(())
+        Ok(abandoned)
     }
 
     /// Adds `delivery` to the draft for `key`, after what is written there.
@@ -200,7 +204,7 @@ impl Drafts {
             .map(|draft| (draft.shown.text.clone(), draft.shown.extra.clone()))
             .unwrap_or_default();
         delivery.add_to(&mut text, &mut extra);
-        let rev = self.put(&mut drafts, key, text, extra)?;
+        let (rev, _) = self.put(&mut drafts, key, text, extra, false)?;
         let mut delivered = self.0.delivered.locked();
         let unseen = delivered.entry(key.to_owned()).or_default();
         unseen.push((rev, delivery));
@@ -218,7 +222,8 @@ impl Drafts {
         key: &str,
         text: String,
         extra: Option<DraftExtra>,
-    ) -> CoreResult<u64> {
+        track_abandonment: bool,
+    ) -> CoreResult<(u64, Vec<(String, u64)>)> {
         if key.is_empty() || key.len() > MAX_KEY {
             return Err(CoreError::from("a draft's key must be 1 to 512 bytes"));
         }
@@ -232,16 +237,39 @@ impl Drafts {
                 "that draft is longer than the 256 KB a draft can be",
             ));
         }
+        let now = epoch_ms();
         let rev = self.0.rev.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut abandoned = Vec::new();
         if text.is_empty() && extra.is_none() {
-            drafts.remove(key);
+            if let Some(prev) = drafts.remove(key) {
+                let had_content = !prev.shown.text.trim().is_empty() || prev.shown.extra.is_some();
+                if track_abandonment && had_content {
+                    let started = if prev.created_at > 0 {
+                        prev.created_at
+                    } else {
+                        prev.at
+                    };
+                    abandoned.push((key.to_owned(), now.saturating_sub(started)));
+                }
+            }
         } else {
+            let created_at = drafts
+                .get(key)
+                .map(|prev| {
+                    if prev.created_at > 0 {
+                        prev.created_at
+                    } else {
+                        prev.at
+                    }
+                })
+                .unwrap_or(now);
             let shown = Draft { text, extra, rev };
             drafts.insert(
                 key.to_owned(),
                 Stored {
                     shown,
-                    at: epoch_ms(),
+                    at: now,
+                    created_at,
                 },
             );
         }
@@ -253,9 +281,18 @@ impl Drafts {
             else {
                 break;
             };
-            drafts.remove(&oldest);
+            if let Some(evicted) = drafts.remove(&oldest) {
+                if track_abandonment {
+                    let started = if evicted.created_at > 0 {
+                        evicted.created_at
+                    } else {
+                        evicted.at
+                    };
+                    abandoned.push((oldest, now.saturating_sub(started)));
+                }
+            }
         }
-        Ok(rev)
+        Ok((rev, abandoned))
     }
 
     pub fn rename_project(
@@ -396,8 +433,12 @@ impl super::part::Part for Drafts {
 
 /// Keeps the draft `params` names and tells every client.
 pub fn set(core: &Core, params: SetDraftParams) -> CoreResult<()> {
-    core.drafts()
+    let abandoned = core
+        .drafts()
         .save(&params.key, params.text, params.extra, params.rev)?;
+    for (key, dwell_ms) in abandoned {
+        (core.workspace_above().draft_abandoned)(core, &key, dwell_ms);
+    }
     changed(core, vec![params.key]);
     Ok(())
 }
@@ -422,5 +463,29 @@ mod tests {
         drafts.set(key, String::new(), None).unwrap();
         drafts.save(key, "see".into(), None, None).unwrap();
         assert_eq!(drafts.get(Some(&[key.to_owned()]))[key].text, "see");
+    }
+
+    #[test]
+    fn clearing_non_empty_draft_via_save_reports_abandonment_but_take_text_does_not() {
+        let drafts = Drafts::new(None);
+        let key = "chat:agent-1";
+        assert!(drafts
+            .save(key, "unsent prompt".into(), None, None)
+            .unwrap()
+            .is_empty());
+        let abandoned = drafts.save(key, String::new(), None, None).unwrap();
+        assert_eq!(abandoned.len(), 1);
+        assert_eq!(abandoned[0].0, key);
+
+        // Normal send path uses take_text -> set(..., track_abandonment=false), not abandoned.
+        assert!(drafts
+            .save(key, "sent prompt".into(), None, None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(drafts.take_text(key).unwrap(), "sent prompt");
+        assert!(drafts
+            .save(key, String::new(), None, None)
+            .unwrap()
+            .is_empty());
     }
 }

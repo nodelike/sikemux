@@ -1865,3 +1865,75 @@ async fn read_page_uses_clean_artifact_error_copy_without_fuzzy_matching() {
     };
     assert_eq!(missing.message, "that artifact could not be found");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn markdown_page_show_emits_non_blocking_readability_warnings_and_stays_silent_when_clean() {
+    let data = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project_dir = data.path().join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_path = project_dir.to_string_lossy().into_owned();
+
+    let mut dense = String::from(
+        "# UI Cleanup Plan\n\n\
+         Chief audited the sidebar — several controls overflow.\n\n\
+         | Screen | File | Line | Owner | Severity | Effort |\n\
+         | --- | --- | --- | --- | --- | --- |\n\
+         | Chat | `app/src/chat/sync.rs:42` | 42 | @Askin | High | M |\n\n\
+         Refs: `app/src/agents/terminal_pages.rs:118`, \
+         `crates/sikemux-core/src/server/harness/pages.rs:943`, \
+         `server/src/routes/auth.ts:45`.\n\n",
+    );
+    dense.push_str(&"verbose technical prose describing every internal state flag ".repeat(360));
+    let dense_path = project_dir.join("v1-plan.md");
+    std::fs::write(&dense_path, dense).unwrap();
+
+    let dense_res = show_page(
+        &core,
+        show_request(&project_path, "agent-1", &dense_path, "UI Cleanup Plan v1"),
+    )
+    .await
+    .expect("readability warnings must not block page_show");
+    assert!(dense_res["page"]["id"].as_str().is_some());
+    let warnings = dense_res["warnings"]
+        .as_array()
+        .expect("dense v1 markdown should return readability warnings");
+    for expected in [
+        "wallOfText",
+        "wideTable",
+        "codePathJargon",
+        "emDash",
+        "unprefixedAgentName",
+    ] {
+        assert!(
+            warnings.iter().any(|w| w["kind"] == expected),
+            "missing expected warning {expected}: {warnings:?}"
+        );
+    }
+
+    let clean = "# UI Cleanup Plan\n\n\
+         @Chief trimmed the top bar so the active screen stays scannable on Mac and phone.\n\n\
+         | Screen | Problem | Fix | Effort |\n\
+         | --- | --- | --- | --- |\n\
+         | Top bar | Crowded tabs | Single title row | Small |\n\n\
+         <details>\n\
+         <summary>Appendix: file paths</summary>\n\n\
+         - `app/src/chat/sync.rs:42`\n\
+         - `app/src/agents/terminal_pages.rs:118`\n\
+         - `crates/sikemux-core/src/server/harness/pages.rs:943`\n\
+         - `server/src/routes/auth.ts:45`\n\n\
+         </details>\n";
+    let clean_path = project_dir.join("v2-plan.md");
+    std::fs::write(&clean_path, clean).unwrap();
+
+    let clean_res = show_page(
+        &core,
+        show_request(&project_path, "agent-1", &clean_path, "UI Cleanup Plan v2"),
+    )
+    .await
+    .expect("clean v2 markdown should publish");
+    assert!(
+        clean_res.get("warnings").is_none(),
+        "clean v2 markdown should omit warnings: {clean_res:?}"
+    );
+}

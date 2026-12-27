@@ -90,7 +90,7 @@ fn execution_host_from_summary(host: &DeviceHostSummary) -> WorkExecutionHost {
 fn open_calls_by_id(core: &Core) -> HashMap<String, PersonCall> {
     super::person_calls::shown(core)
         .into_iter()
-        .filter(|call| call.state == CallState::Open && !call.snoozed())
+        .filter(|call| call.state == CallState::Open)
         .map(|call| (call.id.clone(), call))
         .collect()
 }
@@ -282,11 +282,35 @@ pub(crate) fn detail_sync(
     let deliverables = resolve_deliverables(core, &item, pending_ask.as_ref(), &runs, &open_calls);
     let activity = fold_activity(&item.baton_history);
 
-    let board_owner = board::project_view(core, &folder)
-        .cards
-        .into_iter()
-        .find(|card| card.id == params.work_id)
-        .and_then(|card| card.owner);
+    let card = (board::project_view(core, &folder).cards.into_iter())
+        .find(|card| card.id == params.work_id);
+    // The stream carries the request cut short; this is where all of it is read.
+    let request = (card.as_ref()).map(|card| card.details.trim().to_owned());
+    item.details = request.filter(|words| !words.is_empty()).or(item.details);
+    let board_owner = card.and_then(|card| card.owner);
+    let mut related_agents: Vec<String> = Vec::new();
+    if let Some(id) = board_owner.as_ref() {
+        related_agents.push(id.clone());
+    }
+    if let Some(id) = pending_ask
+        .as_ref()
+        .map(|call| call.asker.agent_id.clone())
+        .filter(|id| !id.is_empty())
+    {
+        related_agents.push(id);
+    }
+    if let Some(id) = item
+        .standing
+        .as_ref()
+        .and_then(|standing| standing.standing_seat.clone())
+    {
+        related_agents.push(id);
+    }
+    for run in &runs {
+        if let Some(id) = run.agent_id.as_ref() {
+            related_agents.push(id.clone());
+        }
+    }
     let steer_agent_id = pending_ask
         .as_ref()
         .map(|call| call.asker.agent_id.clone())
@@ -299,6 +323,11 @@ pub(crate) fn detail_sync(
         .or_else(|| runs.first().and_then(|run| run.agent_id.clone()))
         .or(board_owner)
         .or_else(|| project_info.and_then(|project| project.chief.clone()));
+    if let Some(id) = steer_agent_id.as_ref() {
+        related_agents.push(id.clone());
+    }
+    core.work_graph()
+        .note_work_viewed(params.work_id, related_agents);
 
     let triggers = item.triggers.clone();
     let playbook = item.rules.clone();
@@ -430,6 +459,22 @@ fn fold_activity(hops: &[BatonHop]) -> Vec<WorkActivityRow> {
     rows
 }
 
+pub(crate) fn build_context(
+    core: &Core,
+    folder: &str,
+    now_ms: u64,
+    calls: Vec<PersonCall>,
+    teammate_tasks: Vec<sikemux_view::task_list::TeammateTask>,
+) -> WorkFoldContext {
+    WorkFoldContext {
+        now_ms,
+        calls,
+        teammate_tasks,
+        batons: baton_signals(core, folder),
+        external_triggers: super::triggers::external_waits(core, folder),
+    }
+}
+
 pub(crate) fn of_folder(core: &Core, folder: &str) -> WorkStreamView {
     of_folder_at(core, folder, epoch_ms())
 }
@@ -437,24 +482,13 @@ pub(crate) fn of_folder(core: &Core, folder: &str) -> WorkStreamView {
 pub(crate) fn of_folder_at(core: &Core, folder: &str, now_ms: u64) -> WorkStreamView {
     let calls = super::person_calls::shown(core)
         .into_iter()
-        .filter(|call| call.state == CallState::Open && !call.snoozed() && call.project == folder)
+        .filter(|call| call.state == CallState::Open && call.project == folder)
         .collect();
 
     let teammate_tasks = super::peer::tasks(core, folder);
-    let batons = baton_signals(core, folder);
-    let external_triggers = super::triggers::external_waits(core, folder);
+    let context = build_context(core, folder, now_ms, calls, teammate_tasks);
 
-    board_work::work_stream(
-        core,
-        folder,
-        WorkFoldContext {
-            now_ms,
-            calls,
-            teammate_tasks,
-            batons,
-            external_triggers,
-        },
-    )
+    board_work::work_stream(core, folder, context)
 }
 
 /// Handles "Check now" for a `BlockedExternal` work item by firing any linked external
@@ -769,7 +803,7 @@ fn baton_signals(core: &Core, folder: &str) -> Vec<WorkBatonSignal> {
             let resumed_actor = core
                 .names()
                 .name(resumed_agent_id)
-                .unwrap_or_else(|| "Owner".to_owned());
+                .unwrap_or_else(|| "Agents".to_owned());
             signals.push(WorkBatonSignal {
                 at: resumed_at,
                 actor: resumed_actor,

@@ -19,14 +19,16 @@ impl Render for Shown {
         let settings = self
             .0
             .update(cx, |bench, cx| crate::settings::view(bench, window, cx));
-        let dialogs = self
-            .0
-            .update(cx, |bench, cx| crate::overlays::dialogs(bench, cx));
+        let front = self.0.update(cx, |bench, cx| bench.front(None, cx));
+        let dialog = front.and_then(|front| match front {
+            crate::overlays::Front::Dialog(dialog) => Some(dialog),
+            _ => None,
+        });
         div()
             .relative()
             .size_full()
             .child(settings)
-            .children(dialogs)
+            .children(dialog)
     }
 }
 
@@ -58,7 +60,7 @@ fn clicking_new_profile_opens_modal_and_creates_without_panicking(cx: &mut TestA
     let (asks, mut asked) = mpsc::unbounded_channel();
     let link = Link {
         updates: from_core,
-        asks,
+        asks: asks.into(),
     };
     let mut profiles = vec![
         default_profile(),
@@ -187,7 +189,7 @@ fn modal_space_prefill_submits_and_assigns_without_duplicating(cx: &mut TestAppC
     let (asks, mut asked) = mpsc::unbounded_channel();
     let link = Link {
         updates: from_core,
-        asks,
+        asks: asks.into(),
     };
     let mut profiles = vec![default_profile()];
     let mut bench_handle = None;

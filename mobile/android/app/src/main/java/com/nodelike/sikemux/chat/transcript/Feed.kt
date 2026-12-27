@@ -72,7 +72,7 @@ class Feed(
 
     fun keep() {
         val currentMark = mark ?: return
-        if (chat == keptChat) return
+        if (chat === keptChat) return
         keptChat = chat
         store.save(KeptChatRecord(chat = chat, feed = currentMark.feed, seq = currentMark.seq.toLong()))
     }
@@ -119,11 +119,16 @@ class Feed(
     fun open(
         view: ChatView,
         nextMark: ChatMark,
+    ) = open(ChatRows.fromView(view), nextMark)
+
+    fun open(
+        rows: ChatRows,
+        nextMark: ChatMark,
     ) {
         pending.clear()
         frameJob?.cancel()
         frameJob = null
-        apply { ChatRows.fromView(view) to Touched(all = true, head = true) }
+        apply { rows to Touched(all = true, head = true) }
         attachMark(nextMark)
     }
 
@@ -135,13 +140,26 @@ class Feed(
         attachMark(nextMark)
     }
 
+    fun applyResumed(
+        nextRows: ChatRows,
+        delta: Touched,
+        nextMark: ChatMark,
+    ) {
+        apply { nextRows to delta }
+        attachMark(nextMark)
+    }
+
     fun take(deliveries: List<ChatDelivery>) {
         if (deliveries.isEmpty()) return
         for (delivery in deliveries) {
             val currentTaken = taken
             if (currentTaken != null && delivery.seq <= currentTaken) continue
+            if (delivery.decodeFailed) {
+                onFellBehind(true)
+                return
+            }
             val changes =
-                try {
+                delivery.decodedChanges ?: try {
                     WireJson.decodeFromString(changesSerializer, delivery.changesJson)
                 } catch (_: Exception) {
                     onFellBehind(true)

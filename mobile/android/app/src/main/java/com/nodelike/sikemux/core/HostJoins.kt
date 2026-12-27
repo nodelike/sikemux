@@ -1,54 +1,23 @@
 package com.nodelike.sikemux.core
 
-import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
 import uniffi.sikemux_mobile.JoinAnswer
 import uniffi.sikemux_mobile.MobileException
 import java.io.File
 
-@Immutable
-@Serializable
-data class JoinFailure(
-    val title: String,
-    val detail: String,
-    val held: Boolean = false,
-)
-
-@Immutable
-sealed interface HostJoinState {
-    data class Joining(val dialingSinceMs: Long? = null) : HostJoinState
-
-    data class Stopped(val failure: JoinFailure) : HostJoinState
-}
-
-@Immutable
-data class AccountHostDescriptor(
-    val key: String,
-    val name: String,
-    val serverId: ServerId = ServerId.CLOUD,
-)
-
-@Serializable
-private data class HeldHostsRecord(
-    val account: String,
-    val hosts: Map<String, JoinFailure> = emptyMap(),
-)
-
 @Stable
 class HostJoins(
-    private val heldFile: File,
+    heldFile: File,
     private val identityStore: DeviceIdentityStore,
     private val hub: Hub,
     private val fetchTicketJson: suspend (hostCore: String) -> String,
@@ -59,11 +28,14 @@ class HostJoins(
     private val identityStoreFor: (ServerId) -> DeviceIdentityStore = { identityStore },
     private val fetchTicketFor: (suspend (ServerId, String) -> String)? = null,
 ) {
+    private val heldStore = HeldHostsStore(heldFile, scope, ioDispatcher)
     private val _states = MutableStateFlow<Map<String, HostJoinState>>(emptyMap())
     val states: StateFlow<Map<String, HostJoinState>> = _states.asStateFlow()
 
+    private val stateLock = Any()
     private val running = LinkedHashMap<String, Job>()
-    private var accountId: String? = null
+    private val hostServers = LinkedHashMap<String, ServerId>()
+    private val serverGenerations = LinkedHashMap<ServerId, Long>()
     private var accountsByServer: Map<ServerId, String> = emptyMap()
 
     suspend fun followAccount(nextAccountId: String?) {
@@ -71,102 +43,189 @@ class HostJoins(
     }
 
     suspend fun followAccounts(nextAccounts: Map<ServerId, String>) {
-        val combinedKey =
-            nextAccounts.entries
-                .sortedBy { it.key.value }
-                .joinToString("|") { "${it.key.value}:${it.value}" }
-                .ifEmpty { null }
-        if (combinedKey == accountId && nextAccounts == accountsByServer) return
-        running.values.forEach { it.cancel() }
-        running.clear()
-        accountsByServer = nextAccounts
-        accountId = combinedKey
-        if (combinedKey == null) {
-            _states.value = emptyMap()
-            return
+        val (jobsToCancel, addedOrChanged) =
+            synchronized(stateLock) {
+                if (nextAccounts == accountsByServer) return
+                val previous = accountsByServer
+                val removed = previous.keys.filter { nextAccounts[it] != previous[it] }
+                val added =
+                    nextAccounts.entries.mapNotNull { (id, account) ->
+                        if (previous[id] != account) Triple(id, account, bumpGenerationLocked(id)) else null
+                    }
+                for (id in removed) {
+                    if (id !in nextAccounts) bumpGenerationLocked(id)
+                }
+                accountsByServer = nextAccounts.toMap()
+                removed.flatMap(::clearServerStateLocked) to added
+            }
+
+        jobsToCancel.forEach { it.cancel() }
+        if (addedOrChanged.isEmpty()) return
+
+        val loaded = addedOrChanged.map { (id, account, gen) -> Triple(id, gen, heldStore.read(id, account)) }
+        synchronized(stateLock) {
+            val updated = LinkedHashMap(_states.value)
+            for ((serverId, expectedGen, held) in loaded) {
+                if (serverGenerations[serverId] != expectedGen) continue
+                for ((core, failure) in held) {
+                    if (updated.containsKey(core)) continue
+                    hostServers[core] = serverId
+                    updated[core] = HostJoinState.Stopped(failure)
+                }
+            }
+            _states.value = updated
         }
-        val legacyKey = nextAccounts[ServerId.CLOUD].takeIf { nextAccounts.size == 1 }
-        val held = readHeld(combinedKey, legacyKey)
-        _states.value = held.mapValues { HostJoinState.Stopped(it.value) }
     }
 
-    fun forgetServer(serverId: ServerId) {
-        val toRemove =
-            hub.paired.value.devices
-                .filter { it.owningServerId == serverId }
-                .map { it.core }
-                .toSet()
-        for (core in toRemove) {
-            running.remove(core)?.cancel()
-            setJoinState(core, null)
-        }
+    suspend fun forgetServer(serverId: ServerId) {
+        val (jobsToCancel, deleteJob) =
+            synchronized(stateLock) {
+                accountsByServer = accountsByServer - serverId
+                bumpGenerationLocked(serverId)
+                clearServerStateLocked(serverId) to heldStore.enqueueDelete(serverId)
+            }
+        jobsToCancel.forEach { it.cancel() }
+        deleteJob.start()
+        deleteJob.join()
     }
 
     fun joinNew(hosts: List<AccountHostDescriptor>) {
-        if (accountsByServer.isEmpty() || !hub.paired.value.loaded) return
-        val currentStates = _states.value
-        for (host in hosts) {
-            val eligible =
-                accountsByServer.containsKey(host.serverId) &&
-                    !currentStates.containsKey(host.key) &&
-                    hub.device(host.key) == null
-            if (eligible) startJoin(host)
-        }
+        if (!hub.paired.value.loaded) return
+        val eligible =
+            synchronized(stateLock) {
+                if (accountsByServer.isEmpty()) return
+                val current = _states.value
+                hosts.filter {
+                    accountsByServer.containsKey(it.serverId) &&
+                        !current.containsKey(it.key) &&
+                        hub.device(it.key) == null
+                }
+            }
+        eligible.forEach(::startJoin)
     }
 
     fun retry(host: AccountHostDescriptor) {
-        if (running.containsKey(host.key)) return
-        startJoin(host)
+        val resolvedHost =
+            synchronized(stateLock) {
+                if (running.containsKey(host.key)) return
+                val server =
+                    if (!host.serverId.isCloud) {
+                        host.serverId
+                    } else {
+                        hostServers[host.key] ?: accountsByServer.keys.singleOrNull() ?: ServerId.CLOUD
+                    }
+                if (server == host.serverId) host else host.copy(serverId = server)
+            }
+        startJoin(resolvedHost)
     }
 
-    fun forgotHost(core: String) {
-        running.remove(core)?.cancel()
-        if (accountId == null) return
-        setStopped(
-            core,
-            JoinFailure(
-                title = "Forgotten on this phone",
-                detail = "Try again to use it here.",
-                held = true,
-            ),
-        )
+    fun forgotHost(
+        core: String,
+        serverId: ServerId? = null,
+    ) {
+        val (jobToCancel, persistJob) =
+            synchronized(stateLock) {
+                val cancelled = running.remove(core)
+                val resolved = resolveServerIdLocked(core, serverId)
+                if (resolved != null && accountsByServer.containsKey(resolved)) {
+                    val failure = JoinFailure("Forgotten on this phone", "Try again to use it here.", held = true)
+                    setStoppedLocked(core, resolved, failure)
+                    cancelled to persistHeldLocked(resolved)
+                } else {
+                    cancelled to null
+                }
+            }
+        jobToCancel?.cancel()
+        persistJob?.start()
     }
 
     private fun startJoin(host: AccountHostDescriptor) {
-        val activeAccount = accountId ?: return
-        setJoinState(host.key, HostJoinState.Joining())
-        running[host.key] =
-            scope.launch(ioDispatcher) {
-                try {
-                    performJoin(host, activeAccount)
-                    if (accountId != activeAccount) return@launch
-                    running.remove(host.key)
-                    setJoinState(host.key, null)
-                    onJoinedHost(host.key)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Throwable) {
-                    if (accountId != activeAccount) return@launch
-                    running.remove(host.key)
-                    val failure =
-                        (error as? JoinFailedException)?.failure
-                            ?: JoinFailure(title = "Connecting stopped", detail = problemOf(error))
-                    setStopped(host.key, failure)
-                }
+        val (clearHeldJob, joinJob) =
+            synchronized(stateLock) {
+                if (running.containsKey(host.key)) return
+                val account = accountsByServer[host.serverId] ?: return
+                val wasHeld = (_states.value[host.key] as? HostJoinState.Stopped)?.failure?.held == true
+                hostServers[host.key] = host.serverId
+                setJoinStateLocked(host.key, HostJoinState.Joining())
+                val clearJob = if (wasHeld) persistHeldLocked(host.serverId) else null
+                lateinit var job: Job
+                job =
+                    scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+                        runJoinJob(host, account, job, clearJob)
+                    }
+                running[host.key] = job
+                clearJob to job
             }
+        clearHeldJob?.start()
+        joinJob.start()
+    }
+
+    private suspend fun runJoinJob(
+        host: AccountHostDescriptor,
+        activeAccount: String,
+        job: Job,
+        clearHeldJob: Job?,
+    ) {
+        try {
+            performJoin(host, activeAccount, job)
+            val finished =
+                synchronized(stateLock) {
+                    val ok = isCurrentLocked(host, activeAccount, job)
+                    if (ok) {
+                        running.remove(host.key)
+                        hostServers.remove(host.key)
+                        setJoinStateLocked(host.key, null)
+                    }
+                    ok
+                }
+            if (!finished) return
+            clearHeldJob?.join()
+            onJoinedHost(host.key)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            val failure =
+                (error as? JoinFailedException)?.failure
+                    ?: JoinFailure(title = "Connecting stopped", detail = problemOf(error))
+            val (current, persistJob) =
+                synchronized(stateLock) {
+                    if (isCurrentLocked(host, activeAccount, job)) {
+                        running.remove(host.key)
+                        val shouldPersist = setStoppedLocked(host.key, host.serverId, failure)
+                        true to if (shouldPersist) persistHeldLocked(host.serverId) else null
+                    } else {
+                        false to null
+                    }
+                }
+            if (!current) return
+            if (persistJob != null) persistJob.start() else clearHeldJob?.join()
+        }
     }
 
     private suspend fun performJoin(
         host: AccountHostDescriptor,
         activeAccount: String,
+        job: Job,
     ) {
         val ticketJson = fetchTicketOrFail(host)
-        if (accountId != activeAccount) return
         val askedMs = clockMs()
-        setJoinState(host.key, HostJoinState.Joining(dialingSinceMs = askedMs))
+        val activeAfterTicket =
+            synchronized(stateLock) {
+                val ok = isCurrentLocked(host, activeAccount, job)
+                if (ok) setJoinStateLocked(host.key, HostJoinState.Joining(dialingSinceMs = askedMs))
+                ok
+            }
+        if (!activeAfterTicket) return
         val answer = dialJoinOrFail(host, ticketJson)
+        if (!synchronized(stateLock) { isCurrentLocked(host, activeAccount, job) }) return
         handleJoinAnswer(host, answer, askedMs)
     }
+
+    private fun isCurrentLocked(
+        host: AccountHostDescriptor,
+        activeAccount: String,
+        job: Job,
+    ): Boolean = accountsByServer[host.serverId] == activeAccount && running[host.key] === job
 
     private suspend fun fetchTicketOrFail(host: AccountHostDescriptor): String =
         try {
@@ -174,9 +233,7 @@ class HostJoins(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
-            throw JoinFailedException(
-                JoinFailure(title = "Sikemux couldn't invite this phone", detail = problemOf(error)),
-            )
+            throw JoinFailedException(JoinFailure("Sikemux couldn't invite this phone", problemOf(error)))
         }
 
     private suspend fun dialJoinOrFail(
@@ -186,9 +243,7 @@ class HostJoins(
         val store = identityStoreFor(host.serverId)
         val phoneName = store.deviceName()
         return try {
-            store.whileJoining { device ->
-                device.join(core = host.key, ticket = ticketJson, name = phoneName, platform = "android")
-            }
+            store.whileJoining { it.join(core = host.key, ticket = ticketJson, name = phoneName, platform = "android") }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
@@ -206,11 +261,8 @@ class HostJoins(
                 val timedOut = clockMs() - askedMs >= WAITS.APPROVAL_TIMEOUT_SECONDS * 1_000L
                 val failure =
                     if (timedOut) {
-                        val minutes = WAITS.APPROVAL_TIMEOUT_SECONDS / 60L
-                        JoinFailure(
-                            title = "${host.name} did not answer",
-                            detail = "Nobody allowed this phone within $minutes minutes.",
-                        )
+                        val mins = WAITS.APPROVAL_TIMEOUT_SECONDS / 60L
+                        JoinFailure("${host.name} did not answer", "Nobody allowed this phone within $mins minutes.")
                     } else {
                         JoinFailure(
                             title = "${host.name} said no",
@@ -236,15 +288,52 @@ class HostJoins(
         }
     }
 
-    private fun setStopped(
-        core: String,
-        failure: JoinFailure,
-    ) {
-        setJoinState(core, HostJoinState.Stopped(failure))
-        if (failure.held) persistHeld()
+    private fun clearServerStateLocked(serverId: ServerId): List<Job> {
+        val ownedCores =
+            buildSet {
+                hostServers.forEach { (core, owner) -> if (owner == serverId) add(core) }
+                hub.paired.value.devices.forEach { if (it.owningServerId == serverId) add(it.core) }
+            }
+        val updated = LinkedHashMap(_states.value)
+        val jobs = ArrayList<Job>()
+        for (core in ownedCores) {
+            running.remove(core)?.let(jobs::add)
+            hostServers.remove(core)
+            updated.remove(core)
+        }
+        _states.value = updated
+        return jobs
     }
 
-    private fun setJoinState(
+    private fun bumpGenerationLocked(serverId: ServerId): Long {
+        val next = (serverGenerations[serverId] ?: 0L) + 1L
+        serverGenerations[serverId] = next
+        return next
+    }
+
+    private fun resolveServerIdLocked(
+        core: String,
+        explicit: ServerId?,
+    ): ServerId? =
+        explicit
+            ?: hostServers[core]
+            ?: hub.device(core)?.owningServerId
+            ?: accountsByServer.keys.singleOrNull()
+            ?: ServerId.CLOUD.takeIf { it in accountsByServer }
+            ?: accountsByServer.keys.firstOrNull()
+
+    private fun setStoppedLocked(
+        core: String,
+        serverId: ServerId,
+        failure: JoinFailure,
+    ): Boolean {
+        val wasHeld = (_states.value[core] as? HostJoinState.Stopped)?.failure?.held == true
+        hostServers[core] = serverId
+        setJoinStateLocked(core, HostJoinState.Stopped(failure))
+        return failure.held || wasHeld
+    }
+
+    private fun setJoinStateLocked(
         core: String,
         next: HostJoinState?,
     ) {
@@ -253,39 +342,14 @@ class HostJoins(
         _states.value = updated
     }
 
-    private suspend fun readHeld(
-        account: String,
-        legacyAccount: String? = null,
-    ): Map<String, JoinFailure> =
-        withContext(ioDispatcher) {
-            if (!heldFile.exists()) return@withContext emptyMap()
-            try {
-                val parsed = WireJson.decodeFromString<HeldHostsRecord>(heldFile.readText(Charsets.UTF_8))
-                if (parsed.account == account || (legacyAccount != null && parsed.account == legacyAccount)) {
-                    parsed.hosts
-                } else {
-                    emptyMap()
-                }
-            } catch (_: Exception) {
-                emptyMap()
-            }
-        }
-
-    private fun persistHeld() {
-        val activeAccount = accountId ?: return
-        val held =
+    private fun persistHeldLocked(serverId: ServerId): Job? {
+        val account = accountsByServer[serverId] ?: return null
+        val heldForServer =
             _states.value.mapNotNull { (core, state) ->
                 val failure = (state as? HostJoinState.Stopped)?.failure ?: return@mapNotNull null
-                if (failure.held) core to failure else null
+                if (failure.held && hostServers[core] == serverId) core to failure else null
             }.toMap()
-        scope.launch(ioDispatcher) {
-            runCatching {
-                val bytes =
-                    WireJson.encodeToString(HeldHostsRecord(account = activeAccount, hosts = held))
-                        .toByteArray(Charsets.UTF_8)
-                writeAtomicBytes(heldFile, bytes)
-            }
-        }
+        return heldStore.enqueueWrite(serverId, account, heldForServer)
     }
 
     private class JoinFailedException(val failure: JoinFailure) : Exception(failure.title)
@@ -316,13 +380,9 @@ class HostJoins(
         ): JoinFailure =
             when (error) {
                 is MobileException.Connection ->
-                    JoinFailure(
-                        title = "Can't reach $host",
-                        detail = "It may be asleep, offline, or have remote access turned off.",
-                    )
-                is MobileException.Invalid ->
-                    JoinFailure(title = "Sikemux's invitation didn't fit", detail = error.detail)
-                else -> JoinFailure(title = "Connecting stopped", detail = problemOf(error))
+                    JoinFailure("Can't reach $host", "It may be asleep, offline, or have remote access turned off.")
+                is MobileException.Invalid -> JoinFailure("Sikemux's invitation didn't fit", error.detail)
+                else -> JoinFailure("Connecting stopped", problemOf(error))
             }
     }
 }

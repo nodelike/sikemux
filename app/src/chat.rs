@@ -38,7 +38,6 @@ use sikemux_view::layout::PaneKind;
 use sikemux_view::questions::{AgentQuestion, QuestionState};
 use sikemux_view::workspace::{ConfigPicker, WorkspaceAgent};
 use sikemux_wire::protocol::{AgentStatus, ChatContext, ChatMark, PermissionMode};
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::agents::rows::AgentRow;
 use crate::agents::setup::Installing;
@@ -89,8 +88,8 @@ mod rotation;
 mod row_state;
 mod sync;
 pub(crate) use attach::{
-    agent_pill, agent_pill_of, context_chip, file_chip, named, named_agents, pill, site_icon,
-    unknown_agent_pill, with_agent_chips, Made, Mention, SNIP_NAME,
+    agent_pill, agent_pill_of, named, named_agents, pill, site_icon, unknown_agent_pill,
+    with_agent_chips, Made, Mention, SNIP_NAME,
 };
 pub(crate) use composing::{append, StashState};
 pub(crate) use mention::find_mention_ranges;
@@ -127,12 +126,14 @@ pub(crate) use composing::{drafting, mounted};
 pub(crate) use mention::{AGENT, FILE, TRACKED};
 pub(crate) use meta::clock;
 pub use pane::pane;
+pub(crate) use questions::radio;
 pub use questions::{question_keys, Answering, Question};
 pub use row_state::ChatRow;
 pub(crate) use rows::ROW_SIDE;
 
 const LONG_TEXT: usize = 20_000;
 const CHAT_RESTS_AFTER: Duration = Duration::from_secs(60);
+const WARM_CHAT_LIMIT: usize = 16;
 const MOST_ARRIVING: usize = 64;
 
 actions!(
@@ -235,7 +236,41 @@ pub struct Chats {
     pub(crate) held_files: HashMap<String, (Vec<PathBuf>, Vec<ChatContext>)>,
     pub(crate) replies: HashMap<String, Composing>,
     pub(crate) pictures_for_new_chat: Option<Vec<attach::Made>>,
-    pub(crate) resting: Option<(Option<String>, gpui_kit::Task<()>)>,
+    pub(crate) resting: Option<(Vec<String>, gpui_kit::Task<()>)>,
+    /// Recently visited chats ordered oldest-to-newest; the newest `WARM_CHAT_LIMIT` stay
+    /// attached across project switches instead of detaching after `CHAT_RESTS_AFTER`.
+    pub(crate) warm_lru: Vec<String>,
+}
+
+impl Chats {
+    /// Whether what `agent`'s chat streams belongs in this window.
+    pub(crate) fn hears(&self, agent: &str) -> bool {
+        (self.open.get(agent)).is_some_and(|chat| !chat.resting)
+            || (self.arriving.as_ref()).is_some_and(|(arriving, _)| arriving == agent)
+    }
+
+    pub(crate) fn touch(&mut self, agent: &str) {
+        if self.warm_lru.last().map(String::as_str) == Some(agent) {
+            return;
+        }
+        self.warm_lru.retain(|id| id != agent);
+        self.warm_lru.push(agent.to_owned());
+    }
+
+    pub(crate) fn forget(&mut self, agent: &str) {
+        self.warm_lru.retain(|id| id != agent);
+    }
+
+    /// Up to `WARM_CHAT_LIMIT` most recently visited open chats that stay attached off-stage.
+    pub(crate) fn warm_set(&self) -> HashSet<&str> {
+        self.warm_lru
+            .iter()
+            .rev()
+            .filter(|id| self.open.contains_key(id.as_str()))
+            .take(WARM_CHAT_LIMIT)
+            .map(String::as_str)
+            .collect()
+    }
 }
 
 pub struct Chat {
@@ -536,7 +571,8 @@ impl Chat {
     }
 
     fn follow_activity(&self, cx: &mut App) {
-        let live = self.live_work(cx);
+        let held = self.live_rows();
+        let live = self.live_work(held.as_ref(), cx);
         let turn = (self.state.as_ref())
             .and_then(|head| head.turn.as_ref())
             .filter(|_| !self.is_new(cx));
@@ -548,6 +584,12 @@ impl Chat {
             (reading.live_work.clone(), reading.live_open)
         };
         let open = was_open && self.same_work(was_work.as_deref(), from.as_deref(), cx);
+        if self.reader.read(cx).live_rows != held {
+            self.reader.update(cx, |reading, cx| {
+                reading.live_rows = held;
+                cx.notify();
+            });
+        }
         if (&from, &open) != (&was_work, &was_open) {
             self.reader.update(cx, |reading, cx| {
                 (reading.live_work, reading.live_open) = (from.clone(), open);
@@ -557,7 +599,12 @@ impl Chat {
         let named = turn.is_some_and(|turn| turn.on.is_some());
         let waits = turn
             .filter(|turn| turn.state == sikemux_view::turn::TurnPhase::NeedsYou)
-            .map(|turn| turn.since);
+            .map(|turn| turn.since)
+            // The permission can come before the turn says since when it waits.
+            .or_else(|| {
+                let head = self.state.as_ref()?;
+                (!head.permissions.is_empty()).then_some(0)
+            });
         let headed = live.is_some();
         self.working.update(cx, |working, cx| {
             working.set(live, doing.clone().filter(|_| !named), waits, cx)
@@ -591,36 +638,31 @@ impl Chat {
         was == now || at(was).is_none_or(|was| at(now).is_some_and(|now| now < was))
     }
 
-    /// The work `Quiet` folds away while the turn runs, when it has any: its first row, when
-    /// the agent began it, and a line of its latest thought until a reply is being written.
-    fn live_work(&self, cx: &App) -> Option<working::Live> {
+    /// The rows the core says are running work, unless the rows held stop short of the latest.
+    fn live_rows(&self) -> Option<reading::LiveRows> {
+        if self.detached || self.newer_after.is_some() {
+            return None;
+        }
+        let work = self.state.as_ref()?.live_work.as_ref()?;
+        Some(reading::LiveRows {
+            from: work.from.clone(),
+            last: self.narrowed.is_some().then(|| work.last.clone()),
+            more_above: self.older_before.is_some(),
+        })
+    }
+
+    /// The work `Quiet` folds away while the turn runs, when the core says it has any.
+    fn live_work(&self, held: Option<&reading::LiveRows>, cx: &App) -> Option<working::Live> {
         if detail::current(cx) != sikemux_view::prefs::ChatDetail::Quiet {
             return None;
         }
-        let transcript = self.transcript.read(cx);
-        let rows = transcript.rows();
-        let from = rows::live_from(rows, self.running())?;
-        let live = rows.get(from..).unwrap_or_default();
-        let mut parts = (live.iter().rev()).flat_map(|row| row.message.parts.iter().rev());
-        let writes = matches!(parts.clone().next(), Some(ChatPart::Text { .. }));
-        let mut work = parts.by_ref().filter(|part| rows::tucked_while_live(part));
-        let latest = work.next()?;
-        let peek = (!writes)
-            .then(|| {
-                [latest]
-                    .into_iter()
-                    .chain(work)
-                    .find_map(|part| match part {
-                        ChatPart::Thought { text, .. } => rows::thought_preview(text),
-                        _ => None,
-                    })
-            })
-            .flatten();
-        let first = live.first()?;
+        let work = self.state.as_ref()?.live_work.as_ref()?;
+        let rows = self.transcript.read(cx).rows();
+        let first = rows.get(rows::live_from(rows, held?)?)?;
         Some(working::Live {
             from: first.message.id.clone(),
-            began: first.message.sent_at,
-            peek,
+            began: work.began,
+            peek: work.peek.clone().map(SharedString::from),
         })
     }
 
@@ -713,7 +755,7 @@ impl Chat {
         std::mem::take(&mut self.head_moved)
     }
 
-    fn last_said(&self, cx: &App) -> u64 {
+    pub(crate) fn last_said(&self, cx: &App) -> u64 {
         said_at(self.transcript.read(cx).rows())
     }
 
@@ -799,6 +841,74 @@ impl Chat {
     pub fn placed(&self) -> Option<&sikemux_view::chat::AccountMove> {
         self.state.as_ref()?.placed.as_ref()
     }
+
+    pub fn has_snapshot(&self) -> bool {
+        self.state.is_some()
+    }
+
+    pub fn activity_step(&self) -> Option<String> {
+        self.activity().map(|doing| doing.whole().to_string())
+    }
+
+    pub fn latest_assistant_reply(&self, cx: &App) -> Option<(String, String)> {
+        latest_assistant_reply(self.transcript.read(cx).rows())
+    }
+
+    pub fn latest_user_text(&self, cx: &App) -> Option<String> {
+        latest_user_text(self.transcript.read(cx).rows())
+    }
+}
+
+/// Text of the most recent user message in `rows`, if any.
+pub(crate) fn latest_user_text(rows: &[ChatRow]) -> Option<String> {
+    let row = rows
+        .iter()
+        .rev()
+        .find(|row| row.message.role == ChatRole::User)?;
+    let texts: Vec<&str> = row
+        .message
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            ChatPart::Text { text, .. } => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            _ => None,
+        })
+        .collect();
+    (!texts.is_empty()).then(|| texts.join("\n\n"))
+}
+
+/// Latest assistant text reply after the most recent user message, keyed by its last row/part
+/// and length so live calls only speak genuinely new finished replies once.
+pub(crate) fn latest_assistant_reply(rows: &[ChatRow]) -> Option<(String, String)> {
+    let start = rows
+        .iter()
+        .rposition(|row| row.message.role == ChatRole::User)
+        .map_or(0, |at| at + 1);
+    let mut texts = Vec::new();
+    let mut last_key = None;
+    for row in rows.iter().skip(start) {
+        if row.message.role != ChatRole::Assistant
+            || row.message.fold.is_some()
+            || row.message.team.is_some()
+        {
+            continue;
+        }
+        for part in &row.message.parts {
+            if let ChatPart::Text { id, text, .. } = part {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    texts.push(trimmed);
+                    last_key = Some((row.message.id.as_str(), id.as_str()));
+                }
+            }
+        }
+    }
+    let (row_id, part_id) = last_key?;
+    let joined = texts.join("\n\n");
+    Some((format!("{row_id}:{part_id}:{}", joined.len()), joined))
 }
 
 /// When the last of `rows` was said.
@@ -806,4 +916,58 @@ fn said_at(rows: &[ChatRow]) -> u64 {
     (rows.iter().rev())
         .find_map(|row| row.message.ended_at.or(row.message.sent_at))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use sikemux_view::chat::ChatMessage;
+
+    use super::*;
+
+    fn row_from_json(value: serde_json::Value) -> ChatRow {
+        let message: ChatMessage = serde_json::from_value(value).expect("chat message");
+        ChatRow::new(message)
+    }
+
+    #[test]
+    fn latest_assistant_reply_ignores_pre_user_folds_and_thoughts() {
+        let rows = [
+            row_from_json(serde_json::json!({
+                "id": "m1",
+                "role": "assistant",
+                "parts": [{ "kind": "text", "id": "p1", "text": "Old greeting" }],
+            })),
+            row_from_json(serde_json::json!({
+                "id": "m2",
+                "role": "user",
+                "parts": [{ "kind": "text", "id": "p2", "text": "Check CI status" }],
+            })),
+            row_from_json(serde_json::json!({
+                "id": "m3",
+                "role": "assistant",
+                "fold": {
+                    "id": "m3",
+                    "last": "m3",
+                    "from": 0,
+                    "shown": [],
+                    "calls": 2,
+                    "thought": false,
+                },
+                "parts": [{ "kind": "text", "id": "p3", "text": "Folded summary" }],
+            })),
+            row_from_json(serde_json::json!({
+                "id": "m4",
+                "role": "assistant",
+                "parts": [
+                    { "kind": "thought", "id": "p4a", "text": "internal thinking" },
+                    { "kind": "text", "id": "p4b", "text": "All green." },
+                ],
+            })),
+        ];
+
+        assert_eq!(latest_user_text(&rows).as_deref(), Some("Check CI status"));
+        let (key, text) = latest_assistant_reply(&rows).expect("latest reply");
+        assert_eq!(text, "All green.");
+        assert_eq!(key, "m4:p4b:10");
+    }
 }

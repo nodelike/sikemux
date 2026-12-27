@@ -109,11 +109,11 @@ export type ShedWords = {
 export const SHED_WORDS: Partial<Record<BillingProductId, ShedWords>> = {
   shed: {
     tag: "Sleeps when idle",
-    line: "Up to 8 GiB of memory · wakes in about a second",
+    line: "Up to 8 GB of memory · wakes in about a second",
     specs: [
       "Agents keep working with your laptop shut",
       "Sleeps when no agent is working and nobody is connected, wakes in about a second",
-      "Up to 8 GiB of memory",
+      "Up to 8 GB of memory",
       "No hours counted",
     ],
     runsOn: "Runs on boxd, which bills us on use",

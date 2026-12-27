@@ -1,4 +1,4 @@
-//! Read-only peer channel for sharing boards, active intents, batons, and asks across teammates.
+//! Peer channel for sharing boards, active intents, batons, and bounded A2A across teammates.
 
 mod ask;
 mod directory;
@@ -12,12 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sikemux_accounts::peer::SharedBoard;
 use sikemux_process::clock::epoch_secs;
 use sikemux_process::sync::Locked;
 use sikemux_view::teammates::Teammate;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::accounts::protocol::ShareRegistry;
@@ -28,16 +27,17 @@ use crate::server::Core;
 
 use super::shares;
 
-pub(crate) use ask::{ask, ask_board, with_teammates};
+pub(crate) use ask::with_teammates;
 pub(crate) use directory::{
     resolve_teammate, teammate_hint, teammates_of, teammates_summary, TeammateLookup,
     TeammateStatus,
 };
 pub(crate) use read::{
-    batons, connected_org, heed_asking, hosts_for_member, local_folder_for_key, member_teammate,
-    online_members, registry_teammates, shared_by, tasks, teammate_of_host,
+    batons, connected_org, folder_snapshot, heed_asking, heed_asking_sync, hosts_for_member,
+    local_folder_for_key, member_teammate, online_members, org_member, registry_teammates, tasks,
+    teammate_of_host,
 };
-pub(crate) use serve::{active_intents_for, agent_edit_paths, child_folder, serve};
+pub(crate) use serve::{serve, shared_folder};
 
 #[cfg(test)]
 use self::read::receive_frame;
@@ -50,13 +50,11 @@ use crate::server::remote_state::RemoteParts;
 #[cfg(test)]
 use crate::server::roster;
 #[cfg(test)]
-use serde_json::json;
+use serde_json::{json, Value};
 #[cfg(test)]
 use sikemux_accounts::peer::{PeerSay, SharedAgentIntent};
 #[cfg(test)]
 use sikemux_client::join;
-#[cfg(test)]
-use sikemux_git::remote::ChildRepo;
 #[cfg(test)]
 use sikemux_process::clock::epoch_ms;
 #[cfg(test)]
@@ -70,7 +68,6 @@ const LINGER: Duration = Duration::from_secs(2);
 const RENEW_EARLY_SECS: i64 = 60;
 const RETRY_FIRST: Duration = Duration::from_secs(5);
 const RETRY_MOST: Duration = Duration::from_secs(300);
-const ANSWERING: Duration = Duration::from_secs(120);
 const MAX_ACTIVE_AGENTS: usize = 8;
 const MAX_INTENT_PATHS: usize = 8;
 
@@ -84,6 +81,7 @@ pub(crate) struct Peer {
     kept: Kept,
     pub(crate) shares: shares::Reconciling,
     pub(crate) outbox: super::peer_send::Outbox,
+    pub(crate) a2a: super::peer_a2a::PeerA2A,
 }
 
 impl Peer {
@@ -99,7 +97,23 @@ impl Peer {
             kept,
             shares: shares::Reconciling::new(data_dir),
             outbox: super::peer_send::Outbox::new(data_dir),
+            a2a: super::peer_a2a::PeerA2A::new(data_dir),
         }
+    }
+
+    pub(crate) fn registry_member_ids(&self, core: &Core, org_id: &str) -> Vec<String> {
+        self.registry
+            .locked()
+            .as_ref()
+            .map(|registry| {
+                registry
+                    .orgs
+                    .iter()
+                    .filter(|list| shares::orgs_equal(core, &list.org, org_id))
+                    .flat_map(|list| list.members.iter().map(|m| m.id.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -111,6 +125,15 @@ impl Peer {
     #[cfg(test)]
     pub(crate) fn set_registry_for_test(&self, registry: ShareRegistry) {
         *self.registry.locked() = Some(registry);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_board_for_test(&self, org: &str, project_key: &str) -> bool {
+        self.copies
+            .locked()
+            .boards
+            .iter()
+            .any(|copy| copy.org == org && copy.project == project_key)
     }
 
     #[cfg(test)]
@@ -142,11 +165,13 @@ impl super::part::Part for Peer {
     fn flush(&self) {
         self.kept.flush();
         self.outbox.flush_file();
+        self.a2a.flush_file();
     }
 
     fn start(&self, core: &Arc<Core>) -> Vec<JoinHandle<()>> {
         let core_read = core.clone();
         let core_outbox = core.clone();
+        let core_a2a = core.clone();
         vec![
             tokio::spawn(async move {
                 read::read_teammates(&core_read).await;
@@ -157,6 +182,15 @@ impl super::part::Part for Peer {
                 loop {
                     ticker.tick().await;
                     super::peer_send::flush_outbox(&core_outbox, None, None).await;
+                }
+            }),
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(300));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    super::peer_a2a::pull_dead_drops_all(&core_a2a).await;
                 }
             }),
         ]
@@ -174,16 +208,6 @@ struct Session {
     task: JoinHandle<()>,
     member: String,
     connected: Arc<AtomicBool>,
-    asks: mpsc::Sender<Asking>,
-}
-
-struct Asking {
-    task: Option<u64>,
-    focus: Option<String>,
-    question: String,
-    agent: String,
-    cli: Option<String>,
-    answer: oneshot::Sender<Result<Value, String>>,
 }
 
 /// Tracks org membership departures because tickets can outlive seat removal by minutes.
@@ -270,6 +294,62 @@ pub(crate) fn heard(core: &Arc<Core>) {
     tokio::spawn(async move { read::read_teammates(&core).await });
 }
 
+/// Immediately purges cached teammate boards, active peer reading sessions, and A2A bindings
+/// for a revoked/archived/disconnected org project.
+pub(crate) fn purge_org_project(
+    core: &Core,
+    org_id: &str,
+    org_project_id: &str,
+    project_folder: &str,
+) {
+    let canonical = shares::canonical_org_id(core, org_id);
+    let mut keys = vec![shares::org_project_key(&canonical, org_project_id)];
+    if canonical != org_id {
+        keys.push(shares::org_project_key(org_id, org_project_id));
+    }
+
+    let mut aborted = false;
+    {
+        let mut reading = core.peer().reading.locked();
+        reading.retain(|open, session| {
+            let matches = shares::orgs_equal(core, &open.org, org_id)
+                && keys.iter().any(|k| k == &open.project);
+            if matches {
+                session.task.abort();
+                aborted = true;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    let forgot_copies = {
+        let mut copies = core.peer().copies.locked();
+        let before = copies.boards.len();
+        copies.boards.retain(|copy| {
+            !(shares::orgs_equal(core, &copy.org, org_id)
+                && keys.iter().any(|k| k == &copy.project))
+        });
+        let removed = copies.boards.len() != before;
+        if removed {
+            core.peer().kept.save_soon(&*copies);
+        }
+        removed
+    };
+
+    let purged_a2a =
+        core.peer()
+            .a2a
+            .purge_org_project(core, org_id, org_project_id, &keys, project_folder);
+
+    if aborted || forgot_copies || purged_a2a {
+        changed(core);
+        core.changed(What::Read(Topic::Boards));
+        core.changed(What::Read(Topic::Batons));
+    }
+}
+
 fn has_left(core: &Core, org: &str, member: &str) -> bool {
     let members = core.peer().members.locked();
     members.left.contains(&(org.to_owned(), member.to_owned()))
@@ -294,6 +374,11 @@ fn note_members(core: &Core, registry: &ShareRegistry) {
 
 fn now() -> i64 {
     i64::try_from(epoch_secs()).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+pub(crate) fn serve_folder_for_test(core: &Core, org: &str, project_key: &str) -> Option<String> {
+    serve::shared_folder(core, org, project_key).map(|(folder, _)| folder)
 }
 
 #[cfg(test)]

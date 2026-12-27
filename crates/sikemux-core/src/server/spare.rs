@@ -3,11 +3,14 @@
 //! opens on a prompt instead of waiting on the person's rc files. At most one
 //! runs, and one nobody takes is stopped after a while.
 
+use crate::server::chat_state::ChatParts;
 use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
 use crate::server::serving::ServeCore;
+use crate::server::workspace_state::WorkspaceParts;
 use crate::server::ServerCore;
 pub use sikemux_calls::spare::{NewTerminal, RunCommandParams, SshParams};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use sikemux_process::clock::epoch_ms;
@@ -44,6 +47,7 @@ struct Held {
 
 struct Spare {
     project: String,
+    cwd: String,
     size: (u16, u16),
     id: SessionId,
     pane_id: String,
@@ -90,10 +94,13 @@ impl Spares {
     }
 }
 
-fn take(core: &Core, project: &str) -> Option<SessionId> {
+fn take(core: &Core, target: &ShellTarget, cwd: &str) -> Option<SessionId> {
+    if super::yolo_policy::kept_elsewhere(core, Path::new(&target.project_path)).is_some() {
+        return None;
+    }
     let mut held = core.spares().held.locked();
-    let fits =
-        held.spare.as_ref()?.project == project && Some(held.spare.as_ref()?.size) == held.size;
+    let spare = held.spare.as_ref()?;
+    let fits = spare.project == target.id && spare.cwd == cwd && Some(spare.size) == held.size;
     let spare = held.spare.take().filter(|_| fits)?;
     core.spares().changed(&mut held);
     Some(spare.id)
@@ -111,8 +118,8 @@ pub(crate) fn settle(core: &Arc<Core>) {
     }
     let wanted = front.zip(held.size);
     if let Some(spare) = &held.spare {
-        let fits = wanted.as_ref().is_some_and(|((project, _, _), size)| {
-            *project == spare.project && *size == spare.size
+        let fits = wanted.as_ref().is_some_and(|(target, size)| {
+            target.id == spare.project && target.cwd == spare.cwd && *size == spare.size
         });
         let idle_until = spare.started_at.max(held.changed_at) + IDLE_LIMIT_MS;
         let stale = now >= idle_until;
@@ -127,51 +134,145 @@ pub(crate) fn settle(core: &Arc<Core>) {
             return;
         }
     }
-    let (Some(((project, path, name), size)), None) = (wanted, &held.starting) else {
+    let (Some((target, size)), None) = (wanted, &held.starting) else {
         return;
     };
     let pane_id = format!("pane-spare-{}", uuid::Uuid::new_v4().simple());
     held.starting = Some(pane_id.clone());
     drop(held);
-    tokio::spawn(start(core.clone(), project, path, name, size, pane_id));
+    tokio::spawn(start(core.clone(), target, size, pane_id));
 }
 
-/// The project in front, by id, with its folder and name.
-fn front_project(core: &Core) -> Option<(String, String, String)> {
+struct ShellTarget {
+    id: String,
+    project_path: String,
+    cwd: String,
+    name: String,
+}
+
+/// The project in front, by id, with its resolved CWD and name.
+fn front_project(core: &Core) -> Option<ShellTarget> {
     let id = super::layout::front_project(core)?;
-    let (path, name) = project_folder(core, &id)?;
-    Some((id, path, name))
+    project_target(core, &id).filter(|target| {
+        super::yolo_policy::kept_elsewhere(core, Path::new(&target.project_path)).is_none()
+    })
 }
 
-/// A project's folder and name.
-fn project_folder(core: &Core, id: &str) -> Option<(String, String)> {
+/// Resolves a project's default new-terminal CWD deterministically:
+/// (a) active chat/file's repo root if inside one of the project's local roots,
+/// (b) primary local repo, (c) first attached folder, (d) managed project directory.
+fn project_target(core: &Core, id: &str) -> Option<ShellTarget> {
     let project = core
         .workspace_view()
         .projects
         .into_iter()
         .find(|project| project.id == id)?;
-    Some((project.path.to_string_lossy().into_owned(), project.name))
+    let cwd = resolve_terminal_cwd(core, &project);
+    Some(ShellTarget {
+        id: project.id,
+        project_path: project.path.to_string_lossy().into_owned(),
+        cwd: cwd.to_string_lossy().into_owned(),
+        name: project.name,
+    })
 }
 
-async fn start(
-    core: Arc<Core>,
-    project: String,
-    path: String,
-    name: String,
-    size: (u16, u16),
-    pane_id: String,
-) {
+fn resolve_terminal_cwd(core: &Core, project: &sikemux_view::workspace::ProjectInfo) -> PathBuf {
+    let roots: Vec<PathBuf> = project
+        .local_roots()
+        .into_iter()
+        .map(|root| root.path)
+        .filter(|path| path.is_dir())
+        .collect();
+
+    if !roots.is_empty() {
+        for (kind, target) in super::layout::active_views_in_project(core, &project.id) {
+            if let Some(root) = view_local_root(core, kind, &target, &roots) {
+                return root;
+            }
+        }
+    }
+
+    if let Some((_, primary)) = project.primary_local_repo() {
+        if primary.is_dir() {
+            return primary.to_path_buf();
+        }
+    }
+    if let Some((_, local)) = project.local_repos().find(|(_, path)| path.is_dir()) {
+        return local.to_path_buf();
+    }
+    if let Some(folder) = project
+        .attached_folders
+        .iter()
+        .find(|folder| folder.path.is_dir())
+    {
+        return folder.path.clone();
+    }
+    if !project.path.is_dir() {
+        let _ = std::fs::create_dir_all(&project.path);
+    }
+    project.path.clone()
+}
+
+fn view_local_root(
+    core: &Core,
+    kind: PaneKind,
+    target: &str,
+    roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let candidate = match kind {
+        PaneKind::Files | PaneKind::Git if !target.is_empty() => PathBuf::from(target),
+        PaneKind::Agent | PaneKind::Desk => {
+            let agent = core.workspaces().agent(target)?;
+            agent
+                .worktree
+                .as_ref()
+                .map(|wt| wt.path.clone())
+                .unwrap_or(agent.cwd)
+        }
+        PaneKind::Terminal => {
+            let sid = target.parse::<SessionId>().ok()?;
+            core.session(sid)?.cwd()?
+        }
+        _ => return None,
+    };
+    matching_local_root(&candidate, roots)
+}
+
+fn matching_local_root(candidate: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let real_candidate =
+        sikemux_process::files::real_path(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let mut best: Option<(usize, &PathBuf)> = None;
+    for root in roots {
+        let real_root =
+            sikemux_process::files::real_path(root).unwrap_or_else(|_| root.to_path_buf());
+        if real_candidate.starts_with(&real_root) {
+            let depth = real_root.as_os_str().len();
+            if best.is_none_or(|(best_depth, _)| depth > best_depth) {
+                best = Some((depth, root));
+            }
+        }
+    }
+    if let Some((_, root)) = best {
+        return Some(root.clone());
+    }
+    // An agent running in an isolated git worktree resolves back to its repo's main checkout.
+    let main = crate::git::main_checkout(&real_candidate)?;
+    let real_main = sikemux_process::files::real_path(&main).unwrap_or(main);
+    roots
+        .iter()
+        .find(|root| {
+            let real_root =
+                sikemux_process::files::real_path(root).unwrap_or_else(|_| root.to_path_buf());
+            real_main == real_root || real_main.starts_with(&real_root)
+        })
+        .cloned()
+}
+
+async fn start(core: Arc<Core>, target: ShellTarget, size: (u16, u16), pane_id: String) {
     let window_id = format!("win-spare-{}", uuid::Uuid::new_v4().simple());
-    let started = shell(
-        &core,
-        &project,
-        path,
-        name,
-        size,
-        (&window_id, &pane_id),
-        None,
-    )
-    .await;
+    let project_id = target.id.clone();
+    let cwd = target.cwd.clone();
+    let started = shell(&core, target, size, (&window_id, &pane_id), None).await;
     let id = match started {
         Ok(id) => id,
         Err(error) => {
@@ -183,7 +284,8 @@ async fn start(
     let mut held = core.spares().held.locked();
     held.starting = None;
     held.spare = Some(Spare {
-        project,
+        project: project_id,
+        cwd,
         size,
         id,
         pane_id,
@@ -195,15 +297,21 @@ async fn start(
 
 async fn shell(
     core: &Arc<Core>,
-    project: &str,
-    path: String,
-    name: String,
+    target: ShellTarget,
     size: (u16, u16),
     (window_id, pane_id): (&str, &str),
     startup: Option<String>,
 ) -> CoreResult<SessionId> {
-    let context = in_project(project, path.clone(), name, (window_id, pane_id));
-    terminal(core, size, Some(path), context, startup).await
+    if !Path::new(&target.cwd).is_dir() {
+        let _ = std::fs::create_dir_all(&target.cwd);
+    }
+    let context = in_project(
+        &target.id,
+        target.project_path,
+        target.name,
+        (window_id, pane_id),
+    );
+    terminal(core, size, Some(target.cwd), context, startup).await
 }
 
 fn in_project(
@@ -263,7 +371,10 @@ pub(crate) async fn new_terminal(core: &Arc<Core>, params: NewTerminal) -> CoreR
         let id = home_shell(core).await?;
         return super::layout::show_terminal(core, At::terminals(), id, None);
     }
-    let id = project_shell(core, &params.project).await?;
+    let id = match params.folder {
+        Some(folder) => shell_in(core, folder_target(core, &params.project, folder)?).await?,
+        None => project_shell(core, &params.project).await?,
+    };
     super::layout::show_terminal(core, At::project(&params.project), id, None)
 }
 
@@ -312,24 +423,35 @@ fn at_home(session_id: String, session_name: String) -> PtyContext {
 /// A shell in `project`'s folder for a new terminal: the one started ahead
 /// when it fits, or a new one.
 pub(crate) async fn project_shell(core: &Arc<Core>, project: &str) -> CoreResult<SessionId> {
-    if let Some(id) = take(core, project) {
+    let target = project_target(core, project)
+        .ok_or_else(|| CoreError::from("that project is not on this host"))?;
+    shell_in(core, target).await
+}
+
+/// `project` with its shell in `folder`, which has to be in one of the project's own folders.
+fn folder_target(core: &Core, project: &str, folder: PathBuf) -> CoreResult<ShellTarget> {
+    let target = project_target(core, project)
+        .ok_or_else(|| CoreError::from("that project is not on this host"))?;
+    let held = (core.workspace_view().projects.iter())
+        .find(|held| held.id == project)
+        .is_some_and(|held| (held.local_roots().iter()).any(|root| folder.starts_with(&root.path)));
+    if !held || !folder.is_dir() {
+        return Err("that folder is not in this project".into());
+    }
+    Ok(ShellTarget {
+        cwd: folder.to_string_lossy().into_owned(),
+        ..target
+    })
+}
+
+async fn shell_in(core: &Arc<Core>, target: ShellTarget) -> CoreResult<SessionId> {
+    if let Some(id) = take(core, &target, &target.cwd) {
         return Ok(id);
     }
-    let (path, name) = project_folder(core, project)
-        .ok_or_else(|| CoreError::from("that project is not on this host"))?;
     let size = opening_size(core);
     let window_id = super::layout::window_id();
     let pane_id = super::layout::view_id();
-    shell(
-        core,
-        project,
-        path,
-        name,
-        size,
-        (&window_id, &pane_id),
-        None,
-    )
-    .await
+    shell(core, target, size, (&window_id, &pane_id), None).await
 }
 
 /// Opens a terminal tab titled `title` in `project`, running `startup` in a
@@ -349,21 +471,12 @@ pub(crate) async fn command_shell(
     project: &str,
     startup: String,
 ) -> CoreResult<SessionId> {
-    let (path, name) = project_folder(core, project)
+    let target = project_target(core, project)
         .ok_or_else(|| CoreError::from("that project is not on this host"))?;
     let window_id = super::layout::window_id();
     let pane_id = super::layout::view_id();
     let size = opening_size(core);
-    shell(
-        core,
-        project,
-        path,
-        name,
-        size,
-        (&window_id, &pane_id),
-        Some(startup),
-    )
-    .await
+    shell(core, target, size, (&window_id, &pane_id), Some(startup)).await
 }
 
 /// Runs a command in the terminal it was suggested for while that waits at its prompt, else in a
@@ -446,6 +559,151 @@ pub(crate) async fn strip_shell(core: &Arc<Core>, at: At) -> CoreResult<SessionI
     } else {
         project_shell(core, &at.project).await
     }
+}
+
+fn existing_dir(path: PathBuf) -> Option<PathBuf> {
+    path.is_dir().then_some(path)
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!(
+        (
+            sikemux_process::files::real_path(a),
+            sikemux_process::files::real_path(b),
+        ),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+fn agent_checkout_dir(
+    core: &Core,
+    agent_id: &str,
+    ws_agent: Option<&sikemux_view::workspace::WorkspaceAgent>,
+) -> Option<PathBuf> {
+    if let Some(path) = ws_agent
+        .and_then(|agent| agent.worktree.as_ref())
+        .map(|wt| wt.path.clone())
+        .and_then(existing_dir)
+    {
+        return Some(path);
+    }
+    if let Some(path) = core
+        .hosts()
+        .team
+        .tree(agent_id)
+        .map(|tree| tree.path)
+        .and_then(existing_dir)
+    {
+        return Some(path);
+    }
+    if let Some(path) = core
+        .chats()
+        .get(agent_id)
+        .map(|chat| chat.current_launch().cwd)
+        .and_then(existing_dir)
+    {
+        return Some(path);
+    }
+    if let Some(path) = core
+        .chats()
+        .resting
+        .locked()
+        .iter()
+        .find(|resting| resting.agent_id == agent_id)
+        .and_then(|resting| resting.launch.as_ref())
+        .map(|launch| launch.cwd.clone())
+        .and_then(existing_dir)
+    {
+        return Some(path);
+    }
+    if let Some(path) = core
+        .all_sessions()
+        .into_iter()
+        .find(|session| {
+            !session.is_task()
+                && session
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.agent_id() == agent_id)
+        })
+        .and_then(|session| session.cwd())
+        .and_then(existing_dir)
+    {
+        return Some(path);
+    }
+    ws_agent
+        .map(|agent| agent.cwd.clone())
+        .and_then(existing_dir)
+}
+
+/// A shell in `agent_id`'s checkout or worktree folder for its desk. Reuses the project's
+/// warm spare shell only when the agent runs in the project's main folder.
+pub(crate) async fn agent_desk_shell(core: &Arc<Core>, agent_id: &str) -> CoreResult<SessionId> {
+    let ws_agent = core.workspaces().agent(agent_id);
+    let checkout = agent_checkout_dir(core, agent_id, ws_agent.as_ref());
+    let project = ws_agent
+        .as_ref()
+        .and_then(|agent| project_target(core, &agent.project))
+        .or_else(|| {
+            let tree = core.hosts().team.tree(agent_id)?;
+            core.workspace_view()
+                .projects
+                .into_iter()
+                .find(|project| {
+                    same_dir(&project.path, &tree.repo)
+                        || project
+                            .local_roots()
+                            .iter()
+                            .any(|root| same_dir(&root.path, &tree.repo))
+                })
+                .map(|project| {
+                    let cwd = resolve_terminal_cwd(core, &project);
+                    ShellTarget {
+                        id: project.id,
+                        project_path: project.path.to_string_lossy().into_owned(),
+                        cwd: cwd.to_string_lossy().into_owned(),
+                        name: project.name,
+                    }
+                })
+        });
+
+    if let Some(target) = project {
+        let cwd = checkout.unwrap_or_else(|| PathBuf::from(&target.cwd));
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        if let Some(id) = take(core, &target, &cwd_str) {
+            return Ok(id);
+        }
+        let window_id = super::layout::window_id();
+        let pane_id = super::layout::view_id();
+        let context = in_project(
+            &target.id,
+            target.project_path,
+            target.name,
+            (&window_id, &pane_id),
+        );
+        return terminal(core, opening_size(core), Some(cwd_str), context, None).await;
+    }
+
+    if let Some(cwd) = checkout {
+        let name = cwd
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let context = at_home(format!("desk:{agent_id}"), name);
+        return terminal(
+            core,
+            opening_size(core),
+            Some(cwd.to_string_lossy().into_owned()),
+            context,
+            None,
+        )
+        .await;
+    }
+
+    Err("that agent is not on this host".into())
 }
 
 /// A shell in the home folder for the strip `at` names, running `startup`, which sets `host` up

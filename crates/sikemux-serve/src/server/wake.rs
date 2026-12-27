@@ -13,7 +13,7 @@ use super::Core;
 
 pub struct Wake {
     notify: Notify,
-    due: Mutex<Option<Instant>>,
+    due: Mutex<Option<u64>>,
 }
 
 impl Default for Wake {
@@ -37,7 +37,6 @@ impl Wake {
     /// The work runs again by `at`, in Unix milliseconds, unless it runs
     /// sooner.
     pub fn at(&self, at: u64) {
-        let at = Instant::now() + Duration::from_millis(at.saturating_sub(epoch_ms()));
         let mut due = self.due.locked();
         if due.is_none_or(|due| at < due) {
             *due = Some(at);
@@ -47,18 +46,27 @@ impl Wake {
     }
 
     async fn woken(&self) {
+        self.woken_with(epoch_ms).await;
+    }
+
+    async fn woken_with(&self, now_ms: impl Fn() -> u64) {
         let due = *self.due.locked();
         match due {
-            Some(due) => {
-                tokio::select! {
-                    () = self.notify.notified() => {}
-                    () = tokio::time::sleep_until(due) => {}
+            Some(at) => {
+                // Recompute the wait against wall time so system sleep (which freezes macOS
+                // monotonic clocks) re-arms or fires immediately once woken.
+                let wait = Duration::from_millis(at.saturating_sub(now_ms()));
+                if !wait.is_zero() {
+                    tokio::select! {
+                        () = self.notify.notified() => {}
+                        () = tokio::time::sleep_until(Instant::now() + wait) => {}
+                    }
                 }
             }
             None => self.notify.notified().await,
         }
         let mut due = self.due.locked();
-        if due.is_some_and(|due| due <= Instant::now()) {
+        if due.is_some_and(|at| at <= now_ms()) {
             *due = None;
         }
     }
@@ -78,5 +86,93 @@ pub fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use sikemux_process::sync::Locked;
+
+    use super::Wake;
+
+    #[tokio::test]
+    async fn wake_clears_overdue_wall_deadline_after_sleep_clock_jump() {
+        let now = Arc::new(AtomicU64::new(1_000));
+        let wake = Arc::new(Wake {
+            notify: tokio::sync::Notify::new(),
+            due: std::sync::Mutex::new(None),
+        });
+        wake.at(10_000);
+        // Consume the initial permit from `at()`, leaving `due = Some(10_000)` armed.
+        wake.woken_with(|| now.load(Ordering::SeqCst)).await;
+        assert_eq!(*wake.due.locked(), Some(10_000));
+
+        let wake_task = wake.clone();
+        let now_task = now.clone();
+        let waiter = tokio::spawn(async move {
+            wake_task
+                .woken_with(|| now_task.load(Ordering::SeqCst))
+                .await;
+        });
+        tokio::task::yield_now().await;
+
+        // Simulate macOS sleep: monotonic clock barely moved while wall clock jumped past `due`.
+        now.store(60_000, Ordering::SeqCst);
+        wake.now();
+
+        tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("wake must unblock promptly after sleep wakeup")
+            .expect("waiter task succeeded");
+        assert_eq!(
+            *wake.due.locked(),
+            None,
+            "overdue wall-clock deadline must clear on wake even if monotonic Instant froze"
+        );
+    }
+
+    #[tokio::test]
+    async fn wake_rearms_shorter_wait_when_wall_clock_advances_partway_during_sleep() {
+        let now = Arc::new(AtomicU64::new(1_000));
+        let wake = Arc::new(Wake {
+            notify: tokio::sync::Notify::new(),
+            due: std::sync::Mutex::new(None),
+        });
+        wake.at(100_000);
+        wake.woken_with(|| now.load(Ordering::SeqCst)).await;
+
+        let wake_task = wake.clone();
+        let now_task = now.clone();
+        let waiter = tokio::spawn(async move {
+            wake_task
+                .woken_with(|| now_task.load(Ordering::SeqCst))
+                .await;
+        });
+        tokio::task::yield_now().await;
+
+        // Wall clock jumps to 99_970 (30ms before due); waking must re-arm for ~30ms, not 99s.
+        now.store(99_970, Ordering::SeqCst);
+        wake.now();
+        tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("first wake unblocks")
+            .expect("task ok");
+        assert_eq!(*wake.due.locked(), Some(100_000));
+
+        let wake_task = wake.clone();
+        let now_task = now.clone();
+        let second = tokio::spawn(async move {
+            wake_task
+                .woken_with(|| now_task.load(Ordering::SeqCst))
+                .await;
+        });
+        tokio::time::timeout(Duration::from_millis(250), second)
+            .await
+            .expect("re-armed wait fires in remaining wall time")
+            .expect("task ok");
     }
 }

@@ -262,7 +262,7 @@ impl super::super::session::SinkPort for StubSink {
     fn withdraw_permission(&self, _tool_call_id: &str) {}
     fn prompted(&self, _text: &str, _paths: &[String], _person: bool) {}
     fn error_text(&self, _message: String) {}
-    fn needs_sign_in(&self) {}
+    fn needs_sign_in(&self, _: Vec<sikemux_view::chat::SignInMethod>) {}
     fn broke(&self, _reason: String) {}
     fn approves(&self) -> bool {
         true
@@ -287,7 +287,7 @@ fn test_driver() -> (Driver, Arc<StubSink>, super::process::TestInput) {
         compact: COMPACT,
         free_models: false,
         antigravity: true,
-        account_config: None,
+        account_config: Some("/nonexistent-sikemux-test-antigravity-config".to_owned()),
         subagents: Default::default(),
         gateway_calls: Arc::default(),
         asked_questions: Arc::default(),
@@ -939,12 +939,110 @@ async fn antigravity_surfaces_verify_banner_after_second_403_validation_required
     assert_eq!(turn, 8);
     match end {
         TurnEnd::Failed { failure, .. } => {
+            assert_eq!(failure.kind, crate::acp::failure::FailureKind::Payment);
             assert_eq!(
                 failure.title,
                 "Google wants to confirm this account is yours"
             );
             assert_eq!(failure.verify_at.as_deref(), Some(second_url));
             assert_eq!(failure.details.as_deref(), Some(said));
+        }
+        _ => panic!("expected TurnEnd::Failed"),
+    }
+}
+
+#[tokio::test]
+async fn antigravity_suppresses_duplicate_verification_required_chunks_and_enriches_verify_url() {
+    let (mut driver, sink, mut rx) = test_driver();
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("antigravity-cli")).expect("mkdir");
+    std::fs::write(
+        dir.path().join("antigravity-cli/antigravity-oauth-token"),
+        r#"{"token":{"access_token":"ya29.tok"},"id_token_email":"king.ruby1423@gmail.com"}"#,
+    )
+    .expect("write token");
+    driver.account_config = Some(dir.path().to_string_lossy().into_owned());
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 9;
+        turns.session_id = "ses-verify-dup".to_owned();
+    }
+
+    let raw_url = "https://accounts.google.com/v3/signin/continue?plt=TOKEN123&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser";
+    let said = "PERMISSION_DENIED (code 403): Verify your account to continue.";
+
+    driver.deliver_update(
+        "ses-verify-dup",
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "\n⚠ Verification Required\n" }
+        }),
+    );
+    driver
+        .finish_antigravity_turn(
+            9,
+            json!({ "stopReason": "end_turn" }),
+            Some((
+                sessions::antigravity::TurnError {
+                    said: said.to_owned(),
+                    verify_at: Some(raw_url.to_owned()),
+                    after_answer: false,
+                    had_response_id: false,
+                    ran_tools: false,
+                },
+                ("ses-verify-dup".to_owned(), 301),
+            )),
+        )
+        .await;
+    let _retry = rx.recv().await.expect("first 403 triggers 1x silent retry");
+
+    driver.deliver_update(
+        "ses-verify-dup",
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "\n⚠ Verification Required\n" }
+        }),
+    );
+    driver
+        .finish_antigravity_turn(
+            9,
+            json!({ "stopReason": "end_turn" }),
+            Some((
+                sessions::antigravity::TurnError {
+                    said: said.to_owned(),
+                    verify_at: Some(raw_url.to_owned()),
+                    after_answer: false,
+                    had_response_id: false,
+                    ran_tools: false,
+                },
+                ("ses-verify-dup".to_owned(), 303),
+            )),
+        )
+        .await;
+
+    assert!(
+        sink.updates.locked().is_empty(),
+        "canned ⚠ Verification Required chunks must be suppressed on both attempts"
+    );
+
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("second 403 surfaces failure");
+    assert_eq!(turn, 9);
+    match end {
+        TurnEnd::Failed { failure, .. } => {
+            assert_eq!(failure.kind, crate::acp::failure::FailureKind::Payment);
+            let verify_at = failure.verify_at.expect("enriched verify_at");
+            assert!(
+                verify_at.starts_with(
+                    "https://accounts.google.com/AccountChooser?Email=king.ruby1423%40gmail.com&continue="
+                ),
+                "unexpected verify_at: {verify_at}"
+            );
+            assert!(
+                verify_at.contains("authuser%3Dking.ruby1423%2540gmail.com"),
+                "inner continue URL must replace bare authuser with account email: {verify_at}"
+            );
         }
         _ => panic!("expected TurnEnd::Failed"),
     }
@@ -2195,4 +2293,101 @@ fn cache_cliff_predicate_ignores_first_turn_small_context_and_cache_hits() {
         !is_cache_cliff(3, &hit_usage),
         ">=50% cache read is a hit, not a cliff"
     );
+}
+
+#[tokio::test]
+async fn antigravity_network_issue_notice_emits_quiet_reconnecting_and_scrubs_raw_warnings() {
+    let (mut driver, sink, _rx) = test_driver();
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 1;
+        turns.unanswered = 1;
+    }
+
+    let notice_msg = json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": "⚠ There was a network issue connecting to the server, please try again."
+                }
+            }
+        }
+    });
+    driver.message(notice_msg.clone());
+    driver.message(notice_msg);
+
+    {
+        let updates = sink.updates.locked();
+        assert_eq!(updates.len(), 2);
+        let first = &updates[0]["_meta"]["jetbrains"]["air"]["sessionFailure"];
+        assert_eq!(first["severity"], "warning");
+        assert_eq!(first["category"], "connection");
+        assert_eq!(first["attempt"], 1);
+        assert_eq!(first["title"], "");
+
+        let second = &updates[1]["_meta"]["jetbrains"]["air"]["sessionFailure"];
+        assert_eq!(second["attempt"], 2);
+        assert_eq!(second["title"], "");
+    }
+
+    // Normal agent output resets the transient retry counter.
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Back online." }
+            }
+        }
+    }));
+    assert_eq!(driver.turns.locked().network_retry_attempt, 0);
+
+    // Raw ACP sessionFailure warnings with transport dumps are sanitized cleanly.
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-1",
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "_meta": { "jetbrains": { "air": { "version": 1, "sessionFailure": {
+                    "id": "upstream:retry",
+                    "revision": 1,
+                    "category": "other",
+                    "severity": "warning",
+                    "title": "error sending request for url (https://daily-cloudcode-pa.googleapis.com): dns error",
+                    "attempt": 1,
+                    "actions": []
+                } } } }
+            }
+        }
+    }));
+    let updates = sink.updates.locked();
+    let sanitized = &updates.last().unwrap()["_meta"]["jetbrains"]["air"]["sessionFailure"];
+    assert_eq!(sanitized["category"], "connection");
+    assert_eq!(sanitized["title"], "");
+}
+
+#[test]
+fn antigravity_mid_turn_checkpoint_notifies_compacted_once() {
+    let (driver, sink, _rx) = test_driver();
+    driver.turns.locked().last_used = 44_801;
+
+    // No checkpoint, cancelled turn, or manual /compact must not double-notify compacted().
+    driver.note_antigravity_mid_turn_compaction(false, false, false);
+    driver.note_antigravity_mid_turn_compaction(true, false, true);
+    driver.note_antigravity_mid_turn_compaction(false, true, true);
+    assert!(sink.compacted.locked().is_empty());
+
+    // Unrequested mid-turn SYSTEM checkpoint notifies sink.compacted(last_used) so after-compaction
+    // continuity re-injects on the next turn and idle compact_over_cap does not re-compact.
+    driver.note_antigravity_mid_turn_compaction(false, false, true);
+    assert_eq!(*sink.compacted.locked(), vec![44_801]);
 }

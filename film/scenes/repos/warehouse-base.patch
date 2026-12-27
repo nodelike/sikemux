@@ -1,0 +1,12 @@
+diff --git a/src/stock.js b/src/stock.js
+new file mode 100644
+index 0000000..da48528
+--- /dev/null
++++ b/src/stock.js
+@@ -0,0 +1,6 @@
++export function reserve(stock, order) {
++  for (const line of order.lines) {
++    stock[line.sku] -= line.quantity;
++  }
++  return stock;
++}

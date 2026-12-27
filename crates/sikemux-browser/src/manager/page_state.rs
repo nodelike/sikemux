@@ -484,7 +484,10 @@ impl BrowserManager {
         view.navigate(parsed.as_str());
         self.note_page(agent_id, tab_id, |page| {
             page.url = url.clone();
-            page.loading |= !within_page;
+            if !within_page {
+                page.loading = true;
+                page.document_ready = false;
+            }
             if !is_page {
                 page.artifact_file = None;
                 page.artifact_group = None;

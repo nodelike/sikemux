@@ -1,12 +1,21 @@
 [workspace]
-members = ["app", "app/lib", "app/crates/*", "crates/*", "plugins/*", "helpers/desktop"]
+members = [
+    "app",
+    "app/lib",
+    "app/crates/*",
+    "crates/*",
+    "plugins/*",
+    "helpers/browserd",
+    "helpers/desktop",
+]
 # A bare cargo run here leaves out the GPUI app and its crates, which take far longer to build than the
 # core; name them with -p to build them.
 default-members = ["crates/*", "plugins/*"]
+exclude = ["patches/rustls-platform-verifier"]
 resolver = "2"
 
 [workspace.package]
-version = "0.6.8"
+version = "0.6.2"
 
 [workspace.dependencies]
 base64 = "0.22"
@@ -25,7 +34,9 @@ unreachable = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [profile.dev]
-debug = "line-tables-only"
+# Match CI and scripts/bin/cargo so human and agent builds share cache keys;
+# override with CARGO_PROFILE_DEV_DEBUG=line-tables-only when debugging.
+debug = false
 
 # `make dev` runs an unoptimized build, and the crates that read git objects,
 # diff them and parse terminal output are all third party. Leaving them at the
@@ -61,13 +72,10 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-# The two largest crates by far. In one piece each compiles on a single processor and outgrows a
-# release runner's memory, which was most of a release build. The link's LTO still joins them.
-[profile.release.package.sikemux-core]
-codegen-units = 16
-# Cargo drops the profile's strip from a package with an override, so the app's names it again.
+# Keep sikemux-core at codegen-units = 1 so thin LTO does not duplicate async state machines
+# across 16 units; sikemux-gpui uses 4 to keep release runner builds parallel and within RAM.
 [profile.release.package.sikemux-gpui]
-codegen-units = 16
+codegen-units = 4
 strip = "symbols"
 
 # Layout, input and drawing run every frame.
@@ -76,6 +84,12 @@ opt-level = 3
 [profile.release.package.gpui-pre-apple]
 opt-level = 3
 [profile.release.package.gpui-pre-macos]
+opt-level = 3
+[profile.release.package.gpui-pre-linux]
+opt-level = 3
+[profile.release.package.gpui-pre-wgpu]
+opt-level = 3
+[profile.release.package.gpui-pre-windows]
 opt-level = 3
 [profile.release.package.gpui-pre-platform]
 opt-level = 3
@@ -202,32 +216,35 @@ opt-level = "s"
 
 # GPUI from our fork of sonorahq/gpui, published under the gpui-pre names GPUI Kit pins.
 [patch.crates-io]
-gpui-pre = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-apple = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-collections = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-derive-refineable = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-http-client = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-linux = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-macos = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-macros = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-platform = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-refineable = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-scheduler = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-shared-string = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-sum-tree = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-util = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-wgpu = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-windows = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-ztracing = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-gpui-pre-ztracing-macro = { git = "https://github.com/sikemux/gpui", rev = "a9ffb98c2e310047785f5982f43440fc86577210" }
-# GPUI Kit with section-scoped small menu icons, the pointing hand on every click, and a find field
-# that keeps the first typed character; all its crates come from the one commit, so they share their types.
-gpui-base = { git = "https://github.com/sikemux/gpui-kit", rev = "7183be41b34d66a68bdb0f0f25483185d51c5631" }
-gpui-component = { git = "https://github.com/sikemux/gpui-kit", rev = "7183be41b34d66a68bdb0f0f25483185d51c5631" }
-gpui-component-macros = { git = "https://github.com/sikemux/gpui-kit", rev = "7183be41b34d66a68bdb0f0f25483185d51c5631" }
-gpui-kit = { git = "https://github.com/sikemux/gpui-kit", rev = "7183be41b34d66a68bdb0f0f25483185d51c5631" }
-gpui-kit-assets = { git = "https://github.com/sikemux/gpui-kit", rev = "7183be41b34d66a68bdb0f0f25483185d51c5631" }
+gpui-pre = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-apple = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-collections = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-derive-refineable = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-http-client = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-linux = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-macos = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-macros = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-platform = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-refineable = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-scheduler = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-shared-string = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-sum-tree = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-util = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-wgpu = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-windows = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-ztracing = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre-ztracing-macro = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+# GPUI Kit with section-scoped small menu icons, the pointing hand on every click, a find field that keeps
+# the first typed character, and toasts above dialogs; all its crates come from the one commit, so they share types.
+gpui-base = { git = "https://github.com/sikemux/gpui-kit", rev = "03b284413b01316eeceaf855d98df61a6ad6db42" }
+gpui-component = { git = "https://github.com/sikemux/gpui-kit", rev = "03b284413b01316eeceaf855d98df61a6ad6db42" }
+gpui-component-macros = { git = "https://github.com/sikemux/gpui-kit", rev = "03b284413b01316eeceaf855d98df61a6ad6db42" }
+gpui-kit = { git = "https://github.com/sikemux/gpui-kit", rev = "03b284413b01316eeceaf855d98df61a6ad6db42" }
+gpui-kit-assets = { git = "https://github.com/sikemux/gpui-kit", rev = "03b284413b01316eeceaf855d98df61a6ad6db42" }
 # crash-handler 0.7 with 0.8.1's fix for crashing child processes, until minidumper-child takes 0.8.
 crash-handler = { git = "https://github.com/sikemux/crash-handling", rev = "7443679fda95eb546cd4ec33100a13d3c6674aab" }
 # irosashi with C Oniguruma and Shiki's injection rules, until frostybee/irosashi takes them.
 irosashi = { git = "https://github.com/sikemux/irosashi", rev = "80b45db8aaf19a060d05fa27caf752a72cee8a21" }
+# rustls-platform-verifier 0.7.1 with NULL checks around Apple's SecPolicyCreateSSL /
+# SecTrustEvaluateWithError so Security.framework failures return a TLS error instead of panicking.
+rustls-platform-verifier = { path = "patches/rustls-platform-verifier" }

@@ -48,20 +48,81 @@ enum class DictationPhase {
     IDLE,
     LISTENING,
     CLEANING,
+    RETRY_PENDING,
+}
+
+@Immutable
+data class PendingRetryDictation(
+    val target: DictationTarget,
+    val bufferedBytes: Int,
+    val durationMs: Int,
+    val reason: String,
+    val refused: Boolean = false,
+)
+
+/**
+ * The composer the spoken words go to, and the agent or project whose names the host listens for.
+ * A chat that has not started has a project but no agent yet.
+ */
+@Immutable
+data class DictationTarget(
+    val core: String,
+    val composer: String,
+    val agentId: String? = null,
+    val project: String? = null,
+) {
+    fun sameComposer(other: DictationTarget): Boolean = core == other.core && composer == other.composer
+
+    companion object {
+        fun chat(
+            core: String,
+            agentId: String,
+        ) = DictationTarget(core, "chat:$agentId", agentId = agentId)
+
+        fun newChat(
+            core: String,
+            project: String?,
+        ) = DictationTarget(core, "new", project = project)
+
+        fun artifact(
+            core: String,
+            key: String,
+            agentId: String?,
+        ) = DictationTarget(core, "artifact:$key", agentId = agentId)
+
+        fun ask(
+            core: String,
+            callId: String,
+            agentId: String?,
+        ) = DictationTarget(core, "ask:$callId", agentId = agentId)
+
+        fun quick(
+            core: String,
+            project: String?,
+            agentId: String? = null,
+        ) = DictationTarget(core, "quick", agentId = agentId, project = project)
+    }
 }
 
 @Immutable
 data class DictationSession(
     val phase: DictationPhase = DictationPhase.IDLE,
     val sessionId: String? = null,
-    val core: String? = null,
-    val agentId: String? = null,
+    val target: DictationTarget? = null,
     val elapsedSec: Int = 0,
     val levels: List<Float> = emptyList(),
     val transcript: String = "",
+    val connectingHost: Boolean = false,
+    val bufferedBytes: Int = 0,
+    val bufferedDurationMs: Int = 0,
+    val bufferTruncated: Boolean = false,
+    val retryPending: PendingRetryDictation? = null,
 ) {
     val active: Boolean
-        get() = phase != DictationPhase.IDLE
+        get() = phase == DictationPhase.LISTENING || phase == DictationPhase.CLEANING
+
+    val hasRetryPending: Boolean
+        get() = phase == DictationPhase.RETRY_PENDING && retryPending != null
 }
 
 enum class VoiceCallPhase {
@@ -129,6 +190,7 @@ data class VoiceCallSession(
 data class VoiceNotice(
     val message: String,
     val isWarning: Boolean = true,
+    val target: DictationTarget? = null,
 )
 
 @Immutable
@@ -139,7 +201,10 @@ data class VoiceUiState(
     val notice: VoiceNotice? = null,
     val settingsOpen: Boolean = false,
     val coreVoiceSupported: Boolean = true,
-)
+) {
+    val keepsScreenAwake: Boolean
+        get() = dictation.phase == DictationPhase.LISTENING || call.active
+}
 
 internal fun formatVoiceElapsed(seconds: Int): String {
     val safe = seconds.coerceAtLeast(0)

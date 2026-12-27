@@ -60,6 +60,10 @@ impl Workbench {
         {
             return;
         }
+        let held = self.project_at(&project).map(|held| held.id.clone());
+        if let Some(held) = held.filter(|held| !self.runs_there(&self.place(), held)) {
+            return self.say_kept(&self.place(), &held, cx);
+        }
         let label = self.task_label(&task);
         let asked = self
             .target()

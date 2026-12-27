@@ -1,30 +1,30 @@
-import { formatDay } from "./shared/lib/format";
 import {
   IconCircleAlert,
   IconClock,
   IconCreditCard,
   IconHourglass,
-  IconMail,
+  IconPause,
 } from "@shared/ui/Icons";
-import type { ChangeWhen, Org, OrgMember, TeamAccess } from "@sikemux/protocol";
-import { useEffect, useState } from "react";
+import type { ChangeWhen, Org, Subscription } from "@sikemux/protocol";
+import { useState } from "react";
 
 import { problemText } from "./api.ts";
 import {
   BillNotLoaded,
   CancelPlanConfirm,
   canPay,
-  cardExpiry,
   cardName,
   chargedToday,
   heldChange,
-  InvoiceTable,
+  Invoices,
   isRefundable,
   mayChange,
   NOT_OPEN,
+  PaymentMethod,
   planSubOf,
+  PreviewQuote,
   previewReady,
-  PreviewWords,
+  Quote,
   RefundConfirm,
   seatsWord,
   Stepper,
@@ -33,102 +33,81 @@ import {
   useChangePreview,
   useCheckout,
   usePortal,
-  useShow,
-  type BillWear,
   type LoadedBill,
+  type Show,
 } from "./BillingShared.tsx";
 import { useClient } from "./client.ts";
-import { iconMark } from "./marks.ts";
-import { money, priceOf, productOf, times } from "./money.ts";
-import { frozen, useLoad } from "./orgs.ts";
-import { orgScene } from "./scenes.ts";
-import { MemberAvatar } from "./Seats.tsx";
+import type { OrgPart } from "./extensions.tsx";
 import {
   Btn,
-  Confirm,
-  Ending,
-  Figure,
-  Figures,
+  Labelled,
+  Modal,
   Notice,
   Page,
   Problem,
   Row,
   Rows,
   Section,
-  Txt,
+  StatusPill,
   useAction,
-} from "./ui.tsx";
-import "./billing.css";
+  useToast,
+} from "./kit/index.ts";
+import { money, priceOf, productOf, times } from "./money.ts";
+import { frozen, useLoad } from "./orgs.ts";
+import { freeSeats } from "./Seats.tsx";
+import { formatDay } from "./shared/lib/format";
 
 /** The org's own plan and bill, for its owners. */
 export function OrgBillingPage({
   org,
   version,
   team,
-}: {
-  org: Org;
-  version: number;
-  team: TeamAccess;
-}) {
+}: OrgPart & { version: number }) {
   const { load, reload } = useBill(version, org.id);
-  const client = useClient();
-  const members = useLoad(
-    async () =>
-      (await (await client("see your org")).listOrgMembers(org.id)).members,
-    String(version),
-  );
-  const wear: BillWear = {
-    mark: iconMark("card"),
-    scene: orgScene(org.id),
-  };
   if (load.state !== "loaded")
     return (
       <BillNotLoaded
         load={load}
         reload={reload}
-        wear={wear}
-        lede={`Team for ${org.name}.`}
-        failTitle="Billing didn't load"
+        sub={subOf(org)}
+        planRows={4}
         failBody="We couldn't reach Sikemux. Nothing was changed."
       />
     );
   return (
     <OrgBill
       loaded={load}
-      members={members}
-      wear={wear}
       org={org}
+      version={version}
       team={team}
       reload={reload}
     />
   );
 }
 
+const subOf = (org: Org) => `The plan, seats and invoices for ${org.name}.`;
+
 function OrgBill({
   loaded,
-  members,
-  wear,
   org,
+  version,
   team,
   reload,
 }: {
   loaded: LoadedBill;
-  members: { data?: OrgMember[]; problem?: string };
-  wear: BillWear;
   org: Org;
-  team: TeamAccess;
+  version: number;
+  team: OrgPart["team"];
   reload: () => void;
 }) {
   const { catalog, overview, invoices, readAt } = loaded;
   const { live, canBuy } = overview;
   const client = useClient();
-  const show = useShow();
-  const query = { org: org.id };
-  const checkout = useCheckout();
-  const portal = usePortal(query);
+  const say = useToast();
+  const portal = usePortal({ org: org.id });
   const resumeAction = useAction();
   const keepAction = useAction();
-  const seatAction = useAction();
+  const [open, setOpen] = useState<"seats" | "cancel" | "refund">();
 
   const planSub = planSubOf(loaded);
   const pays = canPay(overview);
@@ -136,72 +115,60 @@ function OrgBill({
   const unit = priceOf(product, "month");
   const each = unit ? money(unit, { cents: false }) : undefined;
   const ends = planSub ? formatDay(planSub.currentPeriodEnd, "long") : "";
-  const endsShort = planSub ? formatDay(planSub.currentPeriodEnd, "short") : "";
   const lapsed = planSub?.status === "lapsed";
   const refunding = Boolean(planSub?.refundRequestedAt);
   const ending = Boolean(planSub?.cancelAtPeriodEnd || refunding);
   const held = planSub ? heldChange(planSub) : undefined;
   const preview = org.preview && !planSub && !frozen(org);
-
   const ended = overview.subscriptions
     .filter((sub) => sub.status === "ended" && sub.product === "team")
     .sort((a, b) => b.currentPeriodEnd.localeCompare(a.currentPeriodEnd))[0];
-  const least = Math.max(1, org.seats.held);
-  const [buySeats, setBuySeats] = useState(
-    Math.max(least, ended?.quantity ?? 1),
-  );
-  const effectiveBuySeats = Math.max(least, buySeats);
-
-  const canEditSeats = Boolean(
-    planSub && planSub.status === "active" && mayChange(planSub, pays, canBuy),
-  );
-  const currentSeats = planSub?.quantity ?? least;
-  const [pickedSeats, setPickedSeats] = useState<{
-    base: number;
-    count: number;
-  }>({ base: currentSeats, count: currentSeats });
-  const desiredSeats =
-    pickedSeats.base === currentSeats
-      ? Math.max(least, pickedSeats.count)
-      : Math.max(least, currentSeats);
-  const setDesiredSeats = (count: number) =>
-    setPickedSeats({ base: currentSeats, count });
-
-  const [confirmSeats, setConfirmSeats] = useState(false);
-  const [cancelling, setCancelling] = useState(false);
-  const [askingRefund, setAskingRefund] = useState(false);
-
-  const seatDelta = planSub ? desiredSeats - planSub.quantity : 0;
-  const seatWhen: ChangeWhen = seatDelta > 0 ? "now" : "renewal";
-  const seatChange =
-    planSub && canEditSeats && seatDelta !== 0
-      ? { quantity: desiredSeats, when: seatWhen }
-      : undefined;
-  const seatPreview = useChangePreview(planSub?.id ?? "", seatChange);
-
-  const sells = team === "sold" && !planSub && !preview;
-  const paused = team !== "sold" && !planSub && !preview;
-  const buyTotal = unit
-    ? money(times(unit, effectiveBuySeats), { cents: false })
-    : undefined;
-  const nextTotal =
-    planSub && unit
-      ? money(times(unit, (planSub.atRenewal ?? planSub).quantity), {
-          cents: false,
-        })
-      : undefined;
   const failedInvoice = lapsed
     ? invoices.find((invoice) => invoice.status === "failed")
     : undefined;
-  const canRefund = isRefundable(planSub, readAt);
+  const cost = (seats: number) =>
+    unit ? `${money(times(unit, seats), { cents: false })} a month` : "";
+  const people = useLoad(async () => {
+    const routes = await client("see who holds the seats");
+    return (await routes.listOrgMembers(org.id)).members.length;
+  }, `${org.id}:${version}`).data;
+  const heldWords =
+    people === undefined
+      ? `${org.seats.held} used by members and open invites.`
+      : `${[
+          `${people} ${people === 1 ? "person" : "people"}`,
+          org.seats.held > people && `${org.seats.held - people} invited`,
+          `${freeSeats(org)} free`,
+        ]
+          .filter(Boolean)
+          .join(", ")}.`;
 
   const notice = (() => {
-    if (!planSub) return undefined;
+    if (!planSub) {
+      if (preview) return undefined;
+      if (team !== "sold")
+        return (
+          <Notice icon={<IconPause size={16} />} title="Team is paused">
+            It isn&apos;t open to your account now. People stay in {org.name}{" "}
+            and keep their own hosts. Nothing is deleted.
+          </Notice>
+        );
+      return ended ? (
+        <Notice
+          tone="warn"
+          icon={<IconHourglass size={16} />}
+          title={`Team ended on ${formatDay(ended.currentPeriodEnd, "long")}`}
+        >
+          {org.name} is frozen. Its people, groups and rules are kept, and come
+          back the moment you renew.
+        </Notice>
+      ) : undefined;
+    }
     if (lapsed)
       return (
         <Notice
           tone="bad"
-          icon={<IconCircleAlert size={18} />}
+          icon={<IconCircleAlert size={16} />}
           title={
             failedInvoice
               ? `The card was declined on ${formatDay(failedInvoice.at, "long")}`
@@ -209,7 +176,7 @@ function OrgBill({
           }
           actions={
             pays ? (
-              <Btn busy={portal.busy} onClick={() => void portal.open()}>
+              <Btn small busy={portal.busy} onClick={() => void portal.open()}>
                 Change card
               </Btn>
             ) : null
@@ -222,7 +189,7 @@ function OrgBill({
       );
     if (refunding)
       return (
-        <Notice icon={<IconClock size={18} />} title="A refund is on its way">
+        <Notice icon={<IconClock size={16} />} title="A refund is on its way">
           {planSub.refundAmount
             ? `${money(planSub.refundAmount)} goes back`
             : "Your refund goes back"}
@@ -234,7 +201,7 @@ function OrgBill({
       return (
         <Notice
           tone="bad"
-          icon={<IconCircleAlert size={18} />}
+          icon={<IconCircleAlert size={16} />}
           title="The person who paid left"
         >
           Whoever paid for it no longer owns the org, so it ends on {ends} and
@@ -244,7 +211,7 @@ function OrgBill({
     if (overview.payer === "another_owner")
       return (
         <Notice
-          icon={<IconCreditCard size={18} />}
+          icon={<IconCreditCard size={16} />}
           title="Another owner pays for Team"
         >
           Only they can change the card or cancel. You can still see the bill.
@@ -253,12 +220,13 @@ function OrgBill({
     if (planSub.cancelAtPeriodEnd)
       return (
         <Notice
-          tone="cold"
-          icon={<IconHourglass size={18} />}
+          tone="warn"
+          icon={<IconHourglass size={16} />}
           title={`Team ends on ${ends}`}
           actions={
             pays ? (
               <Btn
+                small
                 busy={resumeAction.busy}
                 onClick={() =>
                   void resumeAction.run(
@@ -267,7 +235,7 @@ function OrgBill({
                         await client("keep your plan")
                       ).resumeSubscription(planSub.id);
                       reload();
-                      show(`Team renews on ${ends}.`);
+                      say(`Team renews on ${ends}.`);
                     },
                     (error) =>
                       `${problemText(error)} It still ends on ${ends}.`,
@@ -285,12 +253,12 @@ function OrgBill({
     if (held)
       return (
         <Notice
-          icon={<IconClock size={18} />}
+          icon={<IconClock size={16} />}
           title={`${seatsWord(held.quantity)} from ${ends}`}
           actions={
             pays ? (
               <Btn
-                quiet
+                small
                 busy={keepAction.busy}
                 onClick={() =>
                   void keepAction.run(
@@ -303,7 +271,7 @@ function OrgBill({
                         quantity: planSub.quantity,
                       });
                       reload();
-                      show("Team renews as it is now.");
+                      say("Team renews as it is now.");
                     },
                     (error) =>
                       `${problemText(error)} The change still happens on ${ends}.`,
@@ -321,97 +289,275 @@ function OrgBill({
     return undefined;
   })();
 
-  const topProblem =
-    checkout.problem ??
-    portal.problem ??
-    resumeAction.problem ??
-    keepAction.problem;
+  const changeSeats =
+    planSub?.status === "active" && mayChange(planSub, pays, canBuy);
 
   return (
     <Page
-      {...wear}
-      tone={lapsed ? "failed" : !planSub && !preview ? "waiting" : undefined}
-      title="Billing"
-      tag={<TestMode live={live} />}
-      lede={`Team for ${org.name}.`}
+      narrow
+      title={
+        <>
+          Billing <TestMode live={live} />
+        </>
+      }
+      sub={subOf(org)}
       notice={notice}
     >
-      <Problem>{topProblem}</Problem>
+      <Problem>
+        {portal.problem ?? resumeAction.problem ?? keepAction.problem}
+      </Problem>
 
       {preview ? (
+        <Section label="Plan">
+          <Rows>
+            <Row
+              name="Team"
+              detail="Free while we finish it. Nothing is charged without your yes."
+              end={<StatusPill>Preview</StatusPill>}
+            />
+            <Row
+              name="Seats"
+              detail={heldWords}
+              end={`${org.seats.limit} included`}
+            />
+            <Row
+              name="After the preview"
+              detail="Owners get 30 days' notice, then choose whether to keep it. People, domains and the log carry over."
+              end={each ? `${each} a seat each month` : undefined}
+            />
+          </Rows>
+        </Section>
+      ) : planSub ? (
         <>
-          <div className="bill-hero">
-            <h2>Free while we finish Team</h2>
-            <p>
-              Up to {org.seats.limit} people. You&apos;ll have 30 days&apos;
-              notice before it costs anything
-              {each ? `, then ${each} a seat each month` : ""}, and nothing is
-              charged without your yes.
-            </p>
-          </div>
-          <OrgSeats org={org} members={members} totalSeats={org.seats.limit} />
-          <Section label="What happens next">
+          <Section label="Plan">
             <Rows>
               <Row
-                name="30 days' notice"
-                detail="We write to owners before it costs anything."
+                name="Team"
+                detail={each ? `${each} a seat each month.` : undefined}
+                end={
+                  <StatusPill
+                    tone={
+                      lapsed
+                        ? "bad"
+                        : ending || overview.payer === "departed"
+                          ? "wait"
+                          : "ok"
+                    }
+                  >
+                    {lapsed
+                      ? "Payment failed"
+                      : refunding
+                        ? "Refunding"
+                        : ending
+                          ? "Cancelling"
+                          : "Active"}
+                  </StatusPill>
+                }
               />
               <Row
-                name="Nothing is lost"
-                detail="People, domains and the log carry over."
+                name="Seats"
+                detail={
+                  held ? `${seatsWord(held.quantity)} from ${ends}.` : heldWords
+                }
+                end={
+                  <>
+                    <span>{seatsWord(planSub.quantity)}</span>
+                    {changeSeats ? (
+                      <Btn small onClick={() => setOpen("seats")}>
+                        Change seats
+                      </Btn>
+                    ) : null}
+                  </>
+                }
               />
-              {each ? (
-                <Row
-                  name={`${each} a seat each month, after`}
-                  detail="You choose whether to keep it."
-                />
-              ) : null}
+              <Row
+                name={ending ? "Ends" : lapsed ? "Unpaid" : "Next bill"}
+                detail={
+                  lapsed && failedInvoice
+                    ? `Declined on ${formatDay(failedInvoice.at, "long")}.`
+                    : undefined
+                }
+                end={
+                  refunding
+                    ? "When the refund settles"
+                    : ending
+                      ? ends
+                      : lapsed
+                        ? failedInvoice
+                          ? money(failedInvoice.total)
+                          : "Past due"
+                        : unit
+                          ? `${money(times(unit, (planSub.atRenewal ?? planSub).quantity))} on ${ends}`
+                          : ends
+                }
+              />
+              <Row
+                name="Paid by"
+                detail="The owner who holds the payment method."
+                end={
+                  overview.payer === "another_owner"
+                    ? "Another owner"
+                    : overview.payer === "departed"
+                      ? "Nobody"
+                      : "You"
+                }
+              />
             </Rows>
           </Section>
-          <Section label="Invoices" count={invoices.length || undefined}>
-            <InvoiceTable
-              invoices={invoices}
-              catalog={catalog}
-              empty="None while it's free."
+          {pays ? (
+            <PaymentMethod
+              card={overview.card}
+              declined={lapsed}
+              query={{ org: org.id }}
             />
-          </Section>
+          ) : null}
         </>
-      ) : sells ? (
-        <>
-          <div className="bill-hero">
-            <h2>
-              {ended
-                ? `Team ended on ${formatDay(ended.currentPeriodEnd, "long")}`
-                : "No Team plan"}
-            </h2>
-            <p>
-              {ended
-                ? `${org.name} is frozen. Its people, groups and rules are kept, and come back the moment you renew.`
-                : "Seats give your org shared rules, model keys, groups, domains and an audit log."}
-            </p>
-            <div className="bill-buy">
-              <Stepper
-                large
-                value={effectiveBuySeats}
-                min={least}
-                max={product?.maxQuantity ?? 1000}
-                onChange={setBuySeats}
-                label="Seats"
-              />
-              <span className="bill-price-note">
-                <b>
-                  {buyTotal
-                    ? `${buyTotal} a month`
-                    : seatsWord(effectiveBuySeats)}
+      ) : team === "sold" ? (
+        <BuyTeam
+          org={org}
+          ended={ended}
+          unit={unit}
+          max={product?.maxQuantity ?? 1000}
+          canBuy={canBuy}
+        />
+      ) : null}
+
+      {planSub || preview || invoices.length > 0 || team === "sold" ? (
+        <Invoices
+          invoices={invoices}
+          catalog={catalog}
+          empty={preview ? "None while it's free." : undefined}
+        />
+      ) : null}
+
+      {planSub && pays && isRefundable(planSub, readAt) ? (
+        <Section label="Refund">
+          <Rows>
+            <Row
+              wrap
+              name="Ask for a refund"
+              detail={`What you pay for Team in its first ${catalog.refundDays} days comes back in full, once for each plan.${planSub.refundableUntil ? ` Open until ${formatDay(planSub.refundableUntil, "long")}.` : ""}`}
+              end={
+                <Btn onClick={() => setOpen("refund")}>Ask for a refund</Btn>
+              }
+            />
+          </Rows>
+        </Section>
+      ) : null}
+
+      {planSub && pays && !ending ? (
+        <Section label="Cancel">
+          <Rows>
+            <Row
+              wrap
+              name="Cancel plan"
+              detail={`Everyone keeps it until ${ends}, the end of the month you paid for.`}
+              end={
+                <Btn bad onClick={() => setOpen("cancel")}>
+                  Cancel plan
+                </Btn>
+              }
+            />
+          </Rows>
+        </Section>
+      ) : null}
+
+      {planSub && open === "seats" ? (
+        <SeatsDialog
+          org={org}
+          sub={planSub}
+          max={product?.maxQuantity ?? 1000}
+          cost={cost}
+          onClose={() => setOpen(undefined)}
+          reload={reload}
+          show={say}
+        />
+      ) : null}
+      {planSub && open === "cancel" ? (
+        <CancelPlanConfirm
+          sub={planSub}
+          name="Team"
+          onClose={() => setOpen(undefined)}
+          reload={reload}
+          show={say}
+        />
+      ) : null}
+      {planSub && open === "refund" ? (
+        <RefundConfirm
+          sub={planSub}
+          catalog={catalog}
+          onClose={() => setOpen(undefined)}
+          reload={reload}
+          show={say}
+        />
+      ) : null}
+    </Page>
+  );
+}
+
+/** No plan now: how many seats to start, or renew, Team with. */
+function BuyTeam({
+  org,
+  ended,
+  unit,
+  max,
+  canBuy,
+}: {
+  org: Org;
+  ended?: Subscription;
+  unit?: ReturnType<typeof priceOf>;
+  max: number;
+  canBuy: boolean;
+}) {
+  const checkout = useCheckout();
+  const least = Math.max(1, org.seats.held);
+  const [picked, setPicked] = useState(ended?.quantity ?? least);
+  const seats = Math.max(least, picked);
+  return (
+    <Section
+      label="Plan"
+      foot="Payment opens on the payment provider's own page."
+    >
+      <Rows>
+        <Row
+          name="Team"
+          detail={
+            unit
+              ? `${money(unit, { cents: false })} a seat each month. Shared rules, model keys, groups, domains and an audit log.`
+              : "Shared rules, model keys, groups, domains and an audit log."
+          }
+          end={
+            <StatusPill tone={ended ? "wait" : undefined}>
+              {ended ? "Frozen" : "No plan"}
+            </StatusPill>
+          }
+        />
+        <Row
+          wrap
+          name="Seats"
+          detail={`${org.seats.held} used by members and open invites.`}
+          end={
+            <Stepper
+              label="Seats"
+              value={seats}
+              min={least}
+              max={max}
+              onChange={setPicked}
+            />
+          }
+        />
+        <Row
+          name="Total"
+          detail="Billed monthly."
+          end={
+            <>
+              {unit ? (
+                <b className="amount">
+                  {money(times(unit, seats), { cents: false })} a month
                 </b>
-                <small>
-                  {each
-                    ? `${seatsWord(effectiveBuySeats)} at ${each}`
-                    : seatsWord(effectiveBuySeats)}
-                  {org.seats.held > 0 ? ` · ${org.seats.held} held` : ""}
-                </small>
-              </span>
+              ) : null}
               <Btn
+                primary
                 disabled={!canBuy}
                 busy={checkout.busy}
                 onClick={() =>
@@ -419,7 +565,7 @@ function OrgBill({
                     routes.startCheckout({
                       product: "team",
                       interval: "month",
-                      quantity: effectiveBuySeats,
+                      quantity: seats,
                       orgId: org.id,
                     }),
                   )
@@ -427,333 +573,114 @@ function OrgBill({
               >
                 {canBuy ? (ended ? "Renew Team" : "Start Team") : NOT_OPEN}
               </Btn>
-            </div>
-          </div>
-          <Section label="Invoices" count={invoices.length || undefined}>
-            <InvoiceTable invoices={invoices} catalog={catalog} />
-          </Section>
-        </>
-      ) : paused ? (
-        <>
-          <div className="bill-hero">
-            <h2>Team paused</h2>
-            <p>
-              {org.name} is paused. Team isn&apos;t open to your account now.
-              Nothing is deleted.
-            </p>
-          </div>
-          {org.seats.held > 0 ? (
-            <Section label="Seats">
-              <Rows>
-                <Row
-                  name={`${seatsWord(org.seats.held)} held`}
-                  detail="People stay in it, and keep their own hosts."
-                />
-              </Rows>
-            </Section>
-          ) : null}
-          {invoices.length > 0 ? (
-            <Section label="Invoices" count={invoices.length}>
-              <InvoiceTable invoices={invoices} catalog={catalog} />
-            </Section>
-          ) : null}
-        </>
-      ) : planSub ? (
-        <>
-          <Figures>
-            <Figure
-              label={ending ? "Ends" : "Next bill"}
-              detail={
-                ending
-                  ? refunding
-                    ? "When the refund settles"
-                    : "No more bills"
-                  : lapsed && failedInvoice
-                    ? `Includes ${money(failedInvoice.total)} unpaid from ${formatDay(failedInvoice.at, "short")}`
-                    : lapsed
-                      ? "Past due"
-                      : `On ${ends}`
-              }
-            >
-              {ending
-                ? endsShort
-                : lapsed && failedInvoice
-                  ? money(failedInvoice.total, { cents: false })
-                  : (nextTotal ?? "—")}
-            </Figure>
-            <Figure
-              label="Seats"
-              detail={each ? `${each} a seat, a month` : undefined}
-            >
-              {canEditSeats ? (
-                <Stepper
-                  large
-                  value={desiredSeats}
-                  min={least}
-                  max={product?.maxQuantity ?? 1000}
-                  onChange={setDesiredSeats}
-                  label="Seats"
-                />
-              ) : (
-                planSub.quantity
-              )}
-            </Figure>
-            <Figure
-              label="Paid with"
-              detail={
-                !pays ? undefined : overview.card ? (
-                  <span className="bill-card-meta">
-                    {lapsed ? (
-                      <span className="bill-bad">Declined</span>
-                    ) : (
-                      `${overview.card.brand.charAt(0).toUpperCase()}${overview.card.brand.slice(1)}, ends ${cardExpiry(overview.card)}`
-                    )}
-                    <Txt onClick={() => void portal.open()}>Change</Txt>
-                  </span>
-                ) : (
-                  <Txt onClick={() => void portal.open()}>Add card</Txt>
-                )
-              }
-            >
-              <span className="bill-card-fig">
-                <IconCreditCard size={22} />
-                {!pays
-                  ? overview.payer === "another_owner"
-                    ? "Another owner"
-                    : "Payer left"
-                  : overview.card
-                    ? overview.card.last4
-                    : "No card"}
-              </span>
-            </Figure>
-          </Figures>
-
-          <OrgSeats
-            org={org}
-            members={members}
-            totalSeats={canEditSeats ? desiredSeats : planSub.quantity}
-          />
-
-          {seatChange ? (
-            <div className="seat-save">
-              <span>
-                <PreviewWords
-                  seen={seatPreview}
-                  when={seatWhen}
-                  interval={planSub.interval}
-                  until={
-                    seatWhen === "renewal"
-                      ? `All ${seatsWord(planSub.quantity)} stay until then.`
-                      : undefined
-                  }
-                />
-                {seatPreview?.state === "failed" ? (
-                  <Problem>{seatPreview.problem}</Problem>
-                ) : null}
-              </span>
-              <Btn quiet onClick={() => setDesiredSeats(planSub.quantity)}>
-                Keep {planSub.quantity}
-              </Btn>
-              <Btn
-                disabled={!previewReady(seatPreview)}
-                onClick={() => {
-                  seatAction.clear();
-                  setConfirmSeats(true);
-                }}
-              >
-                {seatDelta > 0
-                  ? `Add ${seatsWord(seatDelta)}`
-                  : `Drop ${seatsWord(-seatDelta)}`}
-              </Btn>
-            </div>
-          ) : null}
-
-          <Section label="Invoices" count={invoices.length || undefined}>
-            <InvoiceTable invoices={invoices} catalog={catalog} />
-          </Section>
-
-          {pays && canRefund ? (
-            <Ending
-              title="Something wrong with a charge?"
-              actions={
-                <Txt onClick={() => setAskingRefund(true)}>
-                  Ask for a refund
-                </Txt>
-              }
-            >
-              What you pay for Team in its first {catalog.refundDays} days comes
-              back in full if you ask within them, once for each plan.
-            </Ending>
-          ) : null}
-
-          {pays && !ending ? (
-            <Ending
-              title="Cancel Team"
-              actions={
-                <Btn bad onClick={() => setCancelling(true)}>
-                  Cancel Team
-                </Btn>
-              }
-            >
-              Everyone keeps it until {ends}, the end of the month you paid for.
-            </Ending>
-          ) : null}
-
-          {confirmSeats && seatChange ? (
-            <Confirm
-              title={
-                seatDelta > 0
-                  ? `Add ${seatsWord(seatDelta)}?`
-                  : `Drop ${seatsWord(-seatDelta)}?`
-              }
-              problem={
-                seatAction.problem ??
-                (seatPreview?.state === "failed"
-                  ? seatPreview.problem
-                  : undefined)
-              }
-              busy={seatAction.busy}
-              unchanged={!previewReady(seatPreview)}
-              label={
-                seatDelta > 0
-                  ? `Add ${seatsWord(seatDelta)}`
-                  : `Go to ${seatsWord(desiredSeats)} at renewal`
-              }
-              onCancel={() => {
-                seatAction.clear();
-                setConfirmSeats(false);
-              }}
-              onConfirm={() =>
-                void seatAction.run(
-                  async () => {
-                    const previewData = previewReady(seatPreview);
-                    await (
-                      await client("change your seats")
-                    ).changeSubscription(planSub.id, seatChange);
-                    setConfirmSeats(false);
-                    reload();
-                    show(
-                      seatDelta > 0
-                        ? `${seatsWord(seatDelta)} added.${chargedToday(previewData)}`
-                        : `Team goes to ${seatsWord(desiredSeats)} on ${ends}.`,
-                    );
-                  },
-                  (error) => `${problemText(error)} Nothing was charged.`,
-                )
-              }
-            >
-              <p>
-                <PreviewWords
-                  seen={seatPreview}
-                  when={seatWhen}
-                  interval={planSub.interval}
-                  until={
-                    seatWhen === "renewal"
-                      ? `All ${seatsWord(planSub.quantity)} stay until then.`
-                      : undefined
-                  }
-                />
-              </p>
-            </Confirm>
-          ) : null}
-
-          {cancelling ? (
-            <CancelPlanConfirm
-              sub={planSub}
-              name="Team"
-              onClose={() => setCancelling(false)}
-              reload={reload}
-              show={show}
-            />
-          ) : null}
-
-          {askingRefund ? (
-            <RefundConfirm
-              sub={planSub}
-              catalog={catalog}
-              onClose={() => setAskingRefund(false)}
-              reload={reload}
-              show={show}
-            />
-          ) : null}
-        </>
-      ) : null}
-    </Page>
+            </>
+          }
+        />
+      </Rows>
+      <Problem>{checkout.problem}</Problem>
+    </Section>
   );
 }
 
-const DOT_STRIDE = 36;
-const DOT_GAP = 6;
-
-/** Real seat counts, with avatar/invite/free dots drawn only when they fit cleanly without a short orphan row. */
-function OrgSeats({
+function SeatsDialog({
   org,
-  members,
-  totalSeats,
+  sub,
+  max,
+  cost,
+  onClose,
+  reload,
+  show,
 }: {
   org: Org;
-  members: { data?: OrgMember[]; problem?: string };
-  totalSeats: number;
+  sub: Subscription;
+  max: number;
+  cost: (seats: number) => string;
+  onClose: () => void;
+  reload: () => void;
+  show: Show;
 }) {
-  const [box, setBox] = useState<HTMLDivElement | null>(null);
-  const [width, setWidth] = useState(0);
+  const client = useClient();
+  const action = useAction();
+  const least = Math.max(1, org.seats.held);
+  const [seats, setSeats] = useState(Math.max(least, sub.quantity));
+  const more = seats - sub.quantity;
+  const when: ChangeWhen = more > 0 ? "now" : "renewal";
+  const change = more === 0 ? undefined : { quantity: seats, when };
+  const seen = useChangePreview(sub.id, change);
+  const ends = formatDay(sub.currentPeriodEnd, "long");
 
-  useEffect(() => {
-    if (!box) return;
-    const measure = () => setWidth(box.clientWidth);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(box);
-    return () => observer.disconnect();
-  }, [box]);
-
-  if (!members.data)
-    return members.problem ? (
-      <Problem>{members.problem}</Problem>
-    ) : (
-      <Section label="Seats" busy />
+  const save = () =>
+    change &&
+    void action.run(
+      async () => {
+        await (
+          await client("change your seats")
+        ).changeSubscription(sub.id, change);
+        onClose();
+        reload();
+        show(
+          more > 0
+            ? `${seatsWord(more)} added.${chargedToday(previewReady(seen))}`
+            : `Team goes to ${seatsWord(seats)} on ${ends}.`,
+        );
+      },
+      (error) => `${problemText(error)} Nothing was charged.`,
     );
 
-  const peopleCount = members.data.length;
-  const invitedCount = Math.max(0, org.seats.held - peopleCount);
-  const freeCount = Math.max(0, totalSeats - peopleCount - invitedCount);
-  const totalDots = peopleCount + invitedCount + freeCount;
-  const perRow = Math.floor((width + DOT_GAP) / DOT_STRIDE);
-  const rows = perRow > 0 ? Math.ceil(totalDots / perRow) : 0;
-  const remainder = perRow > 0 ? totalDots % perRow : 0;
-  const balanced =
-    rows === 1 ||
-    (rows === 2 && (remainder === 0 || remainder >= Math.ceil(perRow * 0.6)));
-  const drawDots = totalDots > 0 && perRow > 0 && balanced;
-
   return (
-    <div className="seat-strip" ref={setBox}>
-      {drawDots ? (
-        <div className="seat-dots" aria-hidden="true">
-          {members.data.map((member) => (
-            <MemberAvatar key={member.id} member={member} size={30} />
-          ))}
-          {Array.from({ length: invitedCount }, (_, at) => (
-            <span key={`inv${at}`} className="seat-inv">
-              <IconMail size={13} />
-            </span>
-          ))}
-          {Array.from({ length: freeCount }, (_, at) => (
-            <span key={`free${at}`} className="seat-free" />
-          ))}
-        </div>
-      ) : null}
-      <p className="seat-counts">
-        <span>
-          <b>{peopleCount}</b> {peopleCount === 1 ? "person" : "people"}
-        </span>
-        <span>
-          <b>{invitedCount}</b> invited
-        </span>
-        <span>
-          <b>{freeCount}</b> free
-        </span>
+    <Modal
+      title="Change seats"
+      busy={action.busy}
+      onClose={onClose}
+      onSubmit={save}
+      foot={
+        <>
+          <Btn quiet onClick={onClose} disabled={action.busy}>
+            Cancel
+          </Btn>
+          <Btn
+            primary
+            type="submit"
+            busy={action.busy}
+            disabled={!previewReady(seen)}
+          >
+            {more > 0
+              ? `Add ${seatsWord(more)}`
+              : more < 0
+                ? `Go to ${seatsWord(seats)}`
+                : "Change seats"}
+          </Btn>
+        </>
+      }
+    >
+      <Labelled group name="Seats">
+        <Stepper
+          label="Seats"
+          value={seats}
+          min={least}
+          max={max}
+          onChange={setSeats}
+        />
+      </Labelled>
+      <p className="hint">
+        {more < 0
+          ? `All ${seatsWord(sub.quantity)} stay until ${ends}.`
+          : `${org.seats.held} are in use, so that's the fewest you can have.`}
       </p>
-    </div>
+      {change ? (
+        <PreviewQuote
+          seen={seen}
+          when={when}
+          interval={sub.interval}
+          at={sub.currentPeriodEnd}
+        />
+      ) : (
+        <Quote lines={[]} total={["Now", cost(sub.quantity)]} />
+      )}
+      <Problem>
+        {action.problem ??
+          (seen?.state === "failed" ? seen.problem : undefined)}
+      </Problem>
+    </Modal>
   );
 }

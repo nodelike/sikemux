@@ -193,6 +193,7 @@ impl Question {
             work: None,
             task_id: self.task_id,
             work_id: self.work_id.clone(),
+            org_project_request: None,
         }
     }
 
@@ -388,6 +389,56 @@ impl Questions {
         }
     }
 
+    /// Moves a merging project's questions, with the card each is about and who leads it.
+    pub(crate) fn move_project(
+        &self,
+        moving: &ProjectMove,
+        items: &mut Items,
+        name_of: impl Fn(&str) -> Option<String>,
+    ) {
+        let mut state = self.state.locked();
+        let State { open, answered, .. } = &mut *state;
+        let answered = answered.iter_mut().map(|answered| &mut answered.question);
+        let mut changed = false;
+        for question in open.iter_mut().chain(answered) {
+            let ours = question.project == moving.from.folder;
+            if ours {
+                if let Stage::Lead {
+                    lead_id, lead_name, ..
+                } = &mut question.stage
+                {
+                    if let Some(chief) = moving.answers_to(items, lead_id, &question.id) {
+                        chief.clone_into(lead_id);
+                        if let Some(name) = name_of(lead_id) {
+                            *lead_name = name;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            if !moving.takes(items, &question.project, &question.id) {
+                continue;
+            }
+            question.project.clone_from(&moving.into.folder);
+            question.task_id = question.task_id.map(|card| moving.card(card));
+            if let Some(card) =
+                (question.work_id.as_deref()).and_then(|work| work.strip_prefix('#')?.parse().ok())
+            {
+                question.work_id = Some(format!("#{}", moving.card(card)));
+            }
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        state.dirty = true;
+        self.kept.save(&QuestionsRecord {
+            open: state.open.clone(),
+        });
+        drop(state);
+        self.wake.now();
+    }
+
     /// Takes up the questions left open by agents `known` says still exist.
     pub(crate) fn new(data_dir: Option<&Path>, known: impl Fn(&str) -> bool) -> Self {
         let kept = Kept::new(data_dir, FILE);
@@ -440,6 +491,14 @@ impl Questions {
             .any(|question| question.agent_id == agent_id)
     }
 
+    pub(crate) fn has_open_for_lead(&self, agent_id: &str) -> bool {
+        self.state
+            .locked()
+            .open
+            .iter()
+            .any(|question| question.agent_id == agent_id && question.lead_id().is_some())
+    }
+
     pub(crate) fn has_open_tab_ask(&self, agent_id: &str) -> bool {
         self.state
             .locked()
@@ -477,6 +536,26 @@ impl Questions {
     pub(crate) fn open_ids(&self) -> HashSet<String> {
         (self.state.locked().open.iter())
             .map(|question| question.id.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_approvals_for_test(&self) -> Vec<Approval> {
+        self.state
+            .locked()
+            .open
+            .iter()
+            .filter_map(|question| question.approval.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_calls_for_test(&self) -> Vec<PersonCall> {
+        self.state
+            .locked()
+            .open
+            .iter()
+            .map(Question::call)
             .collect()
     }
 

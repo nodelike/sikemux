@@ -17,9 +17,7 @@ use crate::accounts::{self, SignIn};
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::settings::rows;
-use crate::theme::{
-    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, TEXT_2XS_H, TEXT_3XS_H, TEXT_XS,
-};
+use crate::theme::{Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, TEXT_2XS_H, TEXT_SM, TEXT_XS};
 use crate::ui::{self, dialog, sign_in};
 use crate::workbench::Workbench;
 use sikemux_view::agent_accounts::BUILT_IN;
@@ -206,7 +204,8 @@ fn account_row(
     let t = Tokens::get(cx).clone();
     let status = accounts::status_on(bench, place, profile);
     let known = status.and_then(|status| status.as_ref().ok());
-    let name = profile.shown_name(known);
+    let (name, detail) = accounts::who(bench, place, profile);
+    let said = accounts::who_said(&name, detail.as_deref());
     let signed_in = known.is_some_and(|status| status.signed_in);
     let who: Option<SharedString> = match status {
         None => Some(t!("Checking…").into()),
@@ -267,14 +266,14 @@ fn account_row(
         let (sign_out, remove, choose) = (this.clone(), this.clone(), this.clone());
         let (out_id, remove_id) = (id.clone(), id.clone());
         let (out_place, remove_place) = (place_owned.clone(), place_owned.clone());
-        let remove_label: SharedString = t!("Remove {name}", name = name).into();
+        let remove_label: SharedString = t!("Remove {name}", name = said).into();
         ui::menu_button(
             SharedString::from(format!("account-more-{id}")),
             Anchor::TopRight,
             ui::IconButton::new(
                 SharedString::from(format!("account-more-button-{id}")),
                 Icon::More,
-                t!("More for {name}", name = name),
+                t!("More for {name}", name = said),
             ),
             move |mut popup, _, _| {
                 if signed_in && !itself {
@@ -325,21 +324,12 @@ fn account_row(
         )
     });
     let label = div()
+        .min_w_0()
         .flex()
         .items_center()
         .gap(SPACE_1H)
-        .child(name)
-        .when(in_use, |label| {
-            label.child(
-                div()
-                    .px(px(5.))
-                    .rounded(theme::radius_1())
-                    .bg(t.surface_chosen)
-                    .text_size(crate::theme::ui_text(TEXT_3XS_H))
-                    .text_color(t.text_secondary)
-                    .child(t!("In use")),
-            )
-        });
+        .child(accounts::who_line(&name, detail.as_deref(), TEXT_XS, cx))
+        .when(in_use, |label| label.child(ui::Tag::new(t!("In use"))));
     div()
         .flex()
         .items_center()
@@ -356,12 +346,7 @@ fn account_row(
                 .flex()
                 .items_baseline()
                 .gap(SPACE_2)
-                .child(
-                    div()
-                        .text_size(crate::theme::ui_text(TEXT_XS))
-                        .text_color(t.text_primary)
-                        .child(label),
-                )
+                .child(div().min_w_0().text_color(t.text_primary).child(label))
                 .children(who.map(|who| {
                     div()
                         .truncate()
@@ -456,7 +441,7 @@ pub fn dialog(
     Some(dialog::floating(px(440.), body, go, close).into_any_element())
 }
 
-/// Answers the add-account dialog as its main button does: adds the named account, hands on the
+/// Answers the add-account dialog as its main button does: adds the account, hands on the
 /// code typed, or closes the dialog once the account has signed in.
 fn submit(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
     let Some(open) = &bench.accounts.dialog else {
@@ -487,8 +472,8 @@ fn brand(bench: &Workbench, provider: &str) -> String {
         .to_owned()
 }
 
-/// What the add-account dialog shows: a name, then the agent's own login
-/// in the browser, then who it signed in as.
+/// What the add-account dialog shows: the agent's own login in the browser, then who it
+/// signed in as.
 fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_in::Screen> {
     let open = bench.accounts.dialog.as_ref()?;
     let place = &open.place;
@@ -530,7 +515,6 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
         }
         (None, _) => {
             let brand = brand.clone();
-            let empty = open.name.read(cx).value().trim().is_empty();
             let signed_out: Vec<&Profile> = bench
                 .accounts
                 .of_on(place, &open.provider)
@@ -544,6 +528,8 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
             let again = (!signed_out.is_empty()).then(|| {
                 sign_in::choices().children(signed_out.into_iter().map(|profile| {
                     let id = profile.id.clone();
+                    let (name, detail) = accounts::who(bench, place, profile);
+                    let said = accounts::who_said(&name, detail.as_deref());
                     let again = {
                         let id = id.clone();
                         on(this, move |bench, window, cx| {
@@ -558,7 +544,7 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
                             sign_in::choice(
                                 SharedString::from(format!("sign-in-again-{id}")),
                                 accounts::avatar(bench.accounts.avatar_on(place, profile), 18.),
-                                profile.name.clone(),
+                                accounts::who_line(&name, detail.as_deref(), TEXT_SM, cx),
                                 t!("Signed out"),
                                 cx,
                             )
@@ -575,7 +561,7 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
                                 sign_in::choice_beside(
                                     SharedString::from(format!("sign-in-remove-{id}")),
                                     Icon::Trash,
-                                    t!("Remove {name}", name = profile.name),
+                                    t!("Remove {name}", name = said),
                                     cx,
                                 )
                                 .clicks(remove),
@@ -596,7 +582,6 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
                     "Sign in with {label}'s own login in your browser.",
                     label = label
                 ))
-                .child(sign_in::Field::new(t!("Name"), &open.name))
                 .children((open.failed.clone()).map(|why| sign_in::error(why, cx)))
                 .child(
                     ui::Button::new(
@@ -609,7 +594,7 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
                         ui::Variant::Primary,
                     )
                     .wide()
-                    .disabled(open.busy || empty)
+                    .disabled(open.busy)
                     .on_click(on(this, move |bench, window, cx| {
                         accounts::add(bench, brand.clone(), window, cx)
                     })),
@@ -717,12 +702,8 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
                     }),
             });
             let title = match &host_suffix {
-                Some(host) => t!(
-                    "Sign in to {name} on {host}",
-                    name = profile.name,
-                    host = host
-                ),
-                None => t!("Sign in to {name}", name = profile.name),
+                Some(host) => t!("Sign in to {name} on {host}", name = label, host = host),
+                None => t!("Sign in to {name}", name = label),
             };
             let lede = match (user_code.is_some(), *relay_fallback) {
                 (true, _) => t!(
@@ -757,12 +738,8 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
         (Some(profile), Some(SignIn::Failed(message))) => {
             let id = profile.id.clone();
             let title = match &host_suffix {
-                Some(host) => t!(
-                    "Sign in to {name} on {host}",
-                    name = profile.name,
-                    host = host
-                ),
-                None => t!("Sign in to {name}", name = profile.name),
+                Some(host) => t!("Sign in to {name} on {host}", name = label, host = host),
+                None => t!("Sign in to {name}", name = label),
             };
             sign_in::Screen::new("account-dialog", mark, title)
                 .lede(t!(
@@ -859,12 +836,8 @@ fn pasted_sign_in(
         })),
     };
     let title = match host_name {
-        Some(host) => t!(
-            "Sign in to {name} on {host}",
-            name = profile.name,
-            host = host
-        ),
-        None => t!("Sign in to {name}", name = profile.name),
+        Some(host) => t!("Sign in to {name} on {host}", name = label, host = host),
+        None => t!("Sign in to {name}", name = label),
     };
     sign_in::Screen::new("account-dialog", mark, title)
         .lede(t!(
@@ -892,7 +865,8 @@ fn signed_in(
     this: &Entity<Workbench>,
 ) -> sign_in::Screen {
     let status = accounts::status_on(bench, place, profile).and_then(|status| status.as_ref().ok());
-    let named = profile.shown_name(status);
+    let (name, detail) = accounts::who(bench, place, profile);
+    let named = accounts::who_said(&name, detail.as_deref());
     let lede = match status {
         None => t!("Checking who signed in…").to_owned(),
         Some(status) if !status.signed_in => t!("It is not signed in yet.").to_owned(),
@@ -922,8 +896,7 @@ fn signed_in(
         .filter(|current| current.id != profile.id)
     {
         Some(current) => {
-            let current_status =
-                accounts::status_on(bench, place, current).and_then(|status| status.as_ref().ok());
+            let (name, detail) = accounts::who(bench, place, current);
             let (switch_to, place_owned) = (profile.clone(), place.clone());
             screen
                 .child(
@@ -943,7 +916,7 @@ fn signed_in(
                         "account-dialog-keep",
                         t!(
                             "Keep using {name}",
-                            name = current.shown_name(current_status)
+                            name = accounts::who_said(&name, detail.as_deref())
                         ),
                         ui::Variant::Outline,
                     )

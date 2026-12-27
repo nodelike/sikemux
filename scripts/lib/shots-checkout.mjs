@@ -1,9 +1,36 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /** Set on every git call a shots.mjs that keeps throwaway cores out of the person's browser makes. */
 export const SAFE_SHOOTER = { SIKEMUX_SHOTS_SAFE: "1" };
+
+export function isShallowRepo(cwd) {
+  const result = spawnSync("git", ["rev-parse", "--is-shallow-repository"], {
+    cwd,
+    encoding: "utf8",
+  });
+  return result.status === 0 && result.stdout.trim() === "true";
+}
+
+export function hasCommit(cwd, rev) {
+  const result = spawnSync("git", ["cat-file", "-e", `${rev}^{commit}`], {
+    cwd,
+    stdio: "ignore",
+  });
+  return result.status === 0;
+}
+
+export function fetchCommitArgs(source, rev) {
+  return [
+    "fetch",
+    "--quiet",
+    "--no-tags",
+    "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack",
+    source,
+    rev,
+  ];
+}
 
 /*
  * The pictures checkout is shared by every copy of shots.mjs, including the old one on a branch

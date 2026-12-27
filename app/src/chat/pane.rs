@@ -245,7 +245,6 @@ pub fn pane(
                 &cx.weak_entity(),
             )
         })
-        .child(bench.minimized_call_bar.clone())
         .child(rows)
         .children(file_menu)
         .children(status::plan(agent, chat, cx))
@@ -253,27 +252,10 @@ pub fn pane(
         .children(permissions)
         .children(notice)
         .children(dock)
-        .children(
-            chat.composer
-                .as_ref()
-                .map(|composing| composing.view.clone().into_element().isolated()),
-        )
-        .when(
-            bench
-                .live_call
-                .read(cx)
-                .active()
-                .is_some_and(|call| !call.minimized),
-            |pane| {
-                pane.child(
-                    div()
-                        .absolute()
-                        .right(px(22.))
-                        .bottom(px(164.))
-                        .child(bench.live_call_overlay.clone()),
-                )
-            },
-        )
+        .children(chat.composer.as_ref().map(|composing| {
+            let composer = composing.view.clone().into_element().isolated();
+            attach::takes_chats(composer.into_any_element(), id, bench, cx)
+        }))
         .child({
             let gone = chat.welcome_gone(cx);
             crate::motion::replay(
@@ -288,8 +270,7 @@ pub fn pane(
             )
         })
         .when(composing && cx.has_active_drag(), |pane| {
-            let hint =
-                attach::drop_hint(t!("Drop files or folders into this session"), id, bench, cx);
+            let hint = attach::drop_hint(t!("Drop files or folders into this session"), cx);
             pane.child(gpui_kit::deferred(hint))
         });
     let subagent = super::subagent::pane(agent, chat, cx);

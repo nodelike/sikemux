@@ -1,0 +1,4 @@
+[
+ {"when":"cart a drawer","steps":[{"say":"The cart drawer slides in from the right now, and the totals update as you change a quantity. Start the dev server to see it: the change is in `src/server.js`.","perSecond":400}]},
+ {"when":"flaky","steps":[{"say":"The checkout test fails about one run in five. It reads the total before the discount request comes back. I'm waiting on the response instead of a fixed delay.","perSecond":400}]}
+]

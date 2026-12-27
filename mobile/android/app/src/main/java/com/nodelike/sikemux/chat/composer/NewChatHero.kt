@@ -45,7 +45,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.core.AccountMove
+import com.nodelike.sikemux.core.AgentNeed
+import com.nodelike.sikemux.core.LauncherInfo
 import com.nodelike.sikemux.core.ProjectInfo
+import com.nodelike.sikemux.core.need
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxMark
@@ -65,7 +68,8 @@ internal fun NewChatHero(
     problem: String?,
     blocked: String?,
     smartPick: AccountMove?,
-    provider: String?,
+    launcher: LauncherInfo?,
+    otherAgents: Boolean,
     smartPickRow: @Composable (AccountMove, String) -> Unit,
     onPickHost: (() -> Unit)?,
     onPickProject: () -> Unit,
@@ -109,7 +113,7 @@ internal fun NewChatHero(
             }
         }
 
-        NewChatGreeting(project = project, noAgents = noAgents, compact = imeOpen)
+        NewChatGreeting(project = project, hostName = hostName, noAgents = noAgents, compact = imeOpen)
 
         if (project != null || onPickHost != null || hostName.isNotBlank()) {
             NewChatTargetPill(
@@ -132,6 +136,7 @@ internal fun NewChatHero(
                 textAlign = TextAlign.Center,
             )
         }
+        val need = launcher?.need
         when {
             blocked != null ->
                 Text(
@@ -140,7 +145,13 @@ internal fun NewChatHero(
                     color = palette.tertiary,
                     textAlign = TextAlign.Center,
                 )
-            smartPick != null && provider != null -> smartPickRow(smartPick, provider)
+            smartPick != null && launcher != null -> smartPickRow(smartPick, launcher.provider)
+            need != null ->
+                AgentNeedNote(
+                    need = need,
+                    title = need.title(launcher.label, hostName),
+                    hint = if (otherAgents) "Or pick another agent below." else null,
+                )
         }
     }
 }
@@ -149,6 +160,7 @@ internal fun NewChatHero(
 @Composable
 private fun NewChatGreeting(
     project: ProjectInfo?,
+    hostName: String,
     noAgents: Boolean,
     compact: Boolean,
 ) {
@@ -161,11 +173,10 @@ private fun NewChatGreeting(
 
     when {
         noAgents ->
-            Text(
-                text = "No agents on the host.",
-                style = typography.meta,
-                color = palette.tertiary,
-                textAlign = TextAlign.Center,
+            AgentNeedNote(
+                need = AgentNeed.Install,
+                title = "Install an agent on $hostName",
+                hint = "Then start a chat with it here.",
             )
         project != null ->
             FlowRow(

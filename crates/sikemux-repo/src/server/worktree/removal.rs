@@ -339,6 +339,7 @@ pub async fn remove(core: &Arc<Core>, params: RemoveWorktreeParams) -> CoreResul
         let worktree = worktree.clone();
         blocking(move || {
             if gone(&worktree) {
+                super::build_output::sweep_claude_tmp_for_worktree(&worktree.path);
                 return Ok(false);
             }
             let path = worktree.path.to_string_lossy().into_owned();
@@ -352,6 +353,9 @@ pub async fn remove(core: &Arc<Core>, params: RemoveWorktreeParams) -> CoreResul
                 .map_err(CoreError::from)?;
             if worktree.path.exists() {
                 let _ = std::fs::remove_dir_all(&worktree.path);
+            }
+            if !worktree.path.exists() {
+                super::build_output::sweep_claude_tmp_for_worktree(&worktree.path);
             }
             let deleted = unmerged == 0 || delete;
             if deleted {
@@ -406,8 +410,14 @@ pub async fn remove_left(core: &Arc<Core>, repo: &Path, tree: &Path, work: Work)
         }
         ports::checkout::removing(core, tree).await;
         let path = tree.to_owned();
-        let removed =
-            blocking(move || std::fs::remove_dir_all(&path).map_err(CoreError::from)).await;
+        let removed = blocking(move || {
+            std::fs::remove_dir_all(&path).map_err(CoreError::from)?;
+            if !path.exists() {
+                super::build_output::sweep_claude_tmp_for_worktree(&path);
+            }
+            Ok(())
+        })
+        .await;
         drop(removal);
         if let Err(error) = removed {
             eprintln!(
@@ -460,6 +470,9 @@ pub async fn remove_left(core: &Arc<Core>, repo: &Path, tree: &Path, work: Work)
             Work::Left => Some(left::keep(&main, &tree).map_err(|why| format!("{path}: {why}"))?),
         };
         take_folder(&main, &tree, work == Work::Left).map_err(CoreError::from)?;
+        if !tree.exists() {
+            super::build_output::sweep_claude_tmp_for_worktree(&tree);
+        }
         if let (Some(branch), Work::Landed) = (&branch, work) {
             Git::at(&main)
                 .text(&["branch", "-D", branch])

@@ -22,11 +22,10 @@ use gpui_kit::{
 };
 
 use serde_json::{json, Value};
-use tokio::sync::mpsc::UnboundedSender;
 
-use crate::core::{self, Ask};
+use crate::core::{self, Asks};
 use crate::icons::Icon;
-use crate::theme::{self, Tokens, SPACE_0, SPACE_2, TEXT_2XS, TEXT_SM};
+use crate::theme::{self, Tokens, SPACE_0, SPACE_2, TEXT_2XS};
 use crate::ui::IconButton;
 use dbml::{Ref, Schema};
 
@@ -118,7 +117,7 @@ const LOAD_WAIT: Duration = Duration::from_millis(800);
 
 /// Where the core keeps a diagram's arrangement across restarts.
 pub(crate) struct Kept {
-    pub asks: UnboundedSender<Ask>,
+    pub asks: Asks,
     pub key: KeptKey,
 }
 
@@ -685,14 +684,11 @@ impl Render for Diagram {
         }
         let t = Tokens::get(cx).clone();
         if self.schema.tables.is_empty() {
+            let state = crate::ui::EmptyState::new(Icon::Table, t!("No tables in this file yet"));
             return div()
                 .size_full()
                 .flex()
-                .items_center()
-                .justify_center()
-                .text_size(theme::ui_text(TEXT_SM))
-                .text_color(t.text_tertiary)
-                .child(t!("No tables in this file yet"))
+                .child(state.filling())
                 .into_any_element();
         }
         let frame = Frame {
@@ -1073,7 +1069,7 @@ impl Frame {
 
     fn paint_dots(&self, bounds: Bounds<Pixels>, seen: Bounds<Pixels>, window: &mut Window) {
         let (pan, step) = (self.pan, 24. * self.zoom);
-        paint_dot_grid(bounds, seen, pan, step, self.t.line_soft, window);
+        paint_dot_grid(bounds, seen, pan, step, self.t.line, window);
     }
 
     fn paint_groups(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
@@ -2092,7 +2088,7 @@ pub(crate) fn paint_dot_grid(
         step *= 2.;
     }
     let dot = Hsla {
-        a: ink.a.max(0.08) * 1.6,
+        a: (ink.a.max(0.08) * 1.6).min(1.),
         ..ink
     };
     let Some(tile) = dot_tile(dot) else {

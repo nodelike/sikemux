@@ -1,0 +1,7 @@
+{
+  "scopeId": "personal:user_2abc",
+  "pollerKey": "mail:acct_gmail_01",
+  "ttlMs": 30000,
+  "requiredCapabilities": ["mail"],
+  "hostCapabilities": ["mail", "git"]
+}

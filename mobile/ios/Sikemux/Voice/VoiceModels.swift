@@ -125,28 +125,76 @@ struct VoiceConfigState: Equatable, Sendable {
     }
 }
 
-/// Inline dictation session state shown inside the chat composer.
+/// The composer that spoken words belong to, and what the host is told so it knows the names they may hold.
+struct DictationTarget: Equatable, Sendable {
+    let core: String
+    let composer: String
+    var agentId: String?
+    var project: String?
+
+    func sameComposer(as other: DictationTarget?) -> Bool {
+        core == other?.core && composer == other?.composer
+    }
+
+    static func chat(core: String, agentId: String) -> DictationTarget {
+        DictationTarget(core: core, composer: "chat:\(agentId)", agentId: agentId)
+    }
+
+    static func newChat(core: String, project: String?) -> DictationTarget {
+        DictationTarget(core: core, composer: "new", project: project)
+    }
+
+    static func artifact(core: String, id: String, agentId: String?) -> DictationTarget {
+        DictationTarget(core: core, composer: "artifact:\(id)", agentId: agentId)
+    }
+
+    static func ask(core: String, callId: String, agentId: String) -> DictationTarget {
+        DictationTarget(core: core, composer: "ask:\(callId)", agentId: agentId.isEmpty ? nil : agentId)
+    }
+
+    static func quick(core: String, project: String?, agentId: String?) -> DictationTarget {
+        DictationTarget(
+            core: core,
+            composer: "quick:\(project ?? agentId ?? "default")",
+            agentId: agentId,
+            project: project
+        )
+    }
+
+    var isQuick: Bool { composer.hasPrefix("quick:") }
+}
+
+/// Inline or quick dictation session state.
 struct VoiceDictationState: Equatable, Sendable {
     enum Phase: Equatable, Sendable {
         case idle
         case recording
         case polishing
+        case retryPending(PendingRetryDictation)
         case error(String, opensSettings: Bool)
     }
 
     var phase: Phase = .idle
-    var core: String?
-    var agentId: String?
+    var target: DictationTarget?
     var sessionId: String?
     var startedAt: Date?
     var partialText: String = ""
     var rmsLevel: Float = 0
+    var connectingHost: Bool = false
+    var bufferedBytes: Int = 0
+    var bufferedDurationMs: Int = 0
+    var bufferTruncated: Bool = false
 
     var isActive: Bool {
         switch phase {
         case .recording, .polishing: true
-        case .idle, .error: false
+        case .idle, .retryPending, .error: false
         }
+    }
+
+    var retryPending: PendingRetryDictation? {
+        if case .retryPending(let pending) = phase { return pending }
+        return nil
     }
 
     var elapsedMs: Int {

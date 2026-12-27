@@ -32,7 +32,7 @@ const MAX_ACTIVITY_CHARS: usize = 40;
 const MAX_DETAIL_CHARS: usize = 120;
 const MAX_VERB_CHARS: usize = 12;
 
-pub(super) fn row(tool: &ToolCall) -> ToolRow {
+pub(super) fn row(tool: &ToolCall, full_input: Option<&Value>) -> ToolRow {
     let args = arguments(tool.raw_input.as_ref());
     let mut row = match spec(&sikemux_tool_of(
         &tool.title,
@@ -44,11 +44,11 @@ pub(super) fn row(tool: &ToolCall) -> ToolRow {
         Some(spec) => ours(spec, &args),
         None => {
             let mut row = theirs(tool, &args);
-            own::reword(tool, &args, &mut row);
+            own::reword(tool, &args, &mut row, full_input);
             row
         }
     };
-    let kind = kinds::kind(tool, &args, row.action, row.server.as_deref());
+    let kind = kinds::kind(tool, &args, row.action, row.server.as_deref(), full_input);
     row.family = kind.family;
     row.intent = kind.intent;
     let names = matches!(row.family, ToolFamily::Agents | ToolFamily::Waiting);

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
@@ -11,12 +11,12 @@ use gpui_kit::{
 use gpui_native_view::NativeSurface;
 use sikemux_browser::BrowserManager;
 use sikemux_calls::call;
-use sikemux_calls::layout::DeskModParams;
+use sikemux_calls::layout::{DeskModParams, DeskTerminalParams, OpenDeskTerminalParams};
 use sikemux_view::device::DeviceView;
 use sikemux_view::layout::PaneKind;
 use sikemux_view::runs::RunStatus;
 use sikemux_view::turn::TurnPhase;
-use sikemux_wire::protocol::AgentStatus;
+use sikemux_wire::protocol::{AgentStatus, SessionId};
 
 use super::dialog;
 use super::downloads::downloaded;
@@ -24,11 +24,12 @@ use super::engine::DeskPage;
 use super::render::{idle_blank, shown_address, view_of};
 use super::{
     listen, BlindFillBadge, DeskEars, DeskItem, DeskKind, Desks, Heard, Page, PlacedAgent,
-    WantedMod, BLIND_FILL_BADGE_TTL, DESKS_SETTLE, SIM_TAB,
+    WantedMod, BLIND_FILL_BADGE_TTL, DESKS_SETTLE, DESK_WANTED_FOR, SIM_TAB,
 };
 use crate::agents::rows::AgentRow;
-use crate::core::{Ask, Target, TerminalAsk};
-use crate::tabs::shows;
+use crate::core::Target;
+use crate::hosts::Place;
+use crate::keyboard::TakesKeys;
 use crate::toast;
 use crate::workbench::{PartSet, Strip, Workbench};
 
@@ -110,13 +111,70 @@ impl Workbench {
                 if let Some(keystroke) = keys
                     .and_then(|keys| Keystroke::parse_with_os(&keys, cx.platform_info().os).ok())
                 {
-                    let page = self.desks.read(cx).pages.get(&shortcut.agent_id);
-                    if let Some(focus) = page.map(|page| page.focus.clone()) {
-                        focus.focus(window, cx);
+                    let current_wid = window.window_handle().window_id();
+                    let target_ptr = shortcut.window_ptr;
+                    let owner_key = self
+                        .desks
+                        .read(cx)
+                        .engine
+                        .as_ref()
+                        .and_then(|engine| engine.owner_window(&shortcut.agent_id));
+                    let handles = self.store.read(cx).windows.all_handles();
+                    let mut target = None;
+                    if let Some(ptr) = target_ptr {
+                        for (wid, handle) in &handles {
+                            if *wid == current_wid {
+                                if super::window_pointer(window) == Some(ptr) {
+                                    target = Some((*wid, *handle));
+                                    break;
+                                }
+                            } else if let Ok(true) =
+                                handle.update(cx, |_, w, _| super::window_pointer(w) == Some(ptr))
+                            {
+                                target = Some((*wid, *handle));
+                                break;
+                            }
+                        }
                     }
-                    window.defer(cx, move |window, cx| {
-                        window.dispatch_keystroke(keystroke, cx);
-                    });
+                    if target.is_none() {
+                        if let Some(key) = owner_key {
+                            target = handles.iter().find(|(wid, _)| wid.as_u64() == key).copied();
+                        }
+                    }
+                    if target.is_none() {
+                        target = self
+                            .store
+                            .read(cx)
+                            .windows
+                            .focused_or_primary()
+                            .map(|(wid, handle, _)| (wid, handle));
+                    }
+                    let (target_wid, target_handle) =
+                        target.unwrap_or((current_wid, window.window_handle()));
+                    if target_wid == current_wid {
+                        let page = self.desks.read(cx).page(current_wid, &shortcut.agent_id);
+                        if let Some(focus) = page.map(|page| page.focus.clone()) {
+                            focus.focus(window, cx);
+                        }
+                        window.defer(cx, move |window, cx| {
+                            window.dispatch_keystroke(keystroke, cx);
+                        });
+                    } else {
+                        let desks = self.desks.clone();
+                        let agent_id = shortcut.agent_id.clone();
+                        cx.defer(move |cx| {
+                            let focus = desks
+                                .read(cx)
+                                .page(target_wid, &agent_id)
+                                .map(|page| page.focus.clone());
+                            let _ = target_handle.update(cx, |_, window, cx| {
+                                if let Some(focus) = focus {
+                                    focus.focus(window, cx);
+                                }
+                                window.dispatch_keystroke(keystroke, cx);
+                            });
+                        });
+                    }
                 }
             }
             Heard::Acting(agent) => {
@@ -124,7 +182,12 @@ impl Workbench {
                 self.show_pages(&agent, cx);
                 if !self.desk_in_sight(&agent) {
                     if let Some(engine) = self.desks.read(cx).engine.clone() {
-                        let _ = engine.set_bounds(&agent, None);
+                        let _ = engine.set_bounds_in(
+                            &agent,
+                            window.window_handle().window_id().as_u64(),
+                            None,
+                            None,
+                        );
                     }
                 }
             }
@@ -288,7 +351,7 @@ impl Workbench {
                 .collect();
             for agent in &ended {
                 if let Some(engine) = &desks.engine {
-                    let called: Vec<String> = (self.calls_held(&place, agent))
+                    let called: Vec<String> = (self.calls_held(&place, agent, cx))
                         .filter_map(|call| call.link.as_ref().map(|link| link.url.clone()))
                         .collect();
                     engine.end_turn(agent, &called);
@@ -649,6 +712,131 @@ impl Workbench {
         self.parts.redraw(&self.parts.agents, cx);
     }
 
+    /// Puts on the desks of the host at `place` the terminals its core persists on each, and
+    /// takes off those it no longer does.
+    pub(crate) fn keep_desk_terminals(
+        &mut self,
+        place: &crate::hosts::Place,
+        cx: &mut Context<Self>,
+    ) {
+        const PENDING_SHELL_TTL: Duration = Duration::from_secs(5);
+        let Some(view) = self.view_at(place) else {
+            return;
+        };
+        let listed = &view.layout.desk_terminals;
+        let now = Instant::now();
+        let desks = self.desks.read(cx);
+        let mut came: Vec<(String, u64, String)> = Vec::new();
+        let mut settled: Vec<(crate::hosts::Place, u64)> = Vec::new();
+        let mut ensure_shells: Vec<(crate::hosts::Place, u64)> = Vec::new();
+        for (agent, sessions) in listed {
+            for &session in sessions {
+                let key = (place.clone(), session);
+                if desks.pending_shells.contains_key(&key) {
+                    settled.push(key.clone());
+                }
+                if !desks.shells.contains(&key) {
+                    ensure_shells.push(key);
+                }
+                let probe = DeskItem::Terminal {
+                    place: place.clone(),
+                    session,
+                    title: String::new(),
+                };
+                if !desks.holds(agent, &probe) {
+                    let title = self
+                        .session_at(place, session)
+                        .map_or_else(|| t!("Terminal").to_owned(), crate::terminal::name_of);
+                    came.push((agent.clone(), session, title));
+                }
+            }
+        }
+        let mut gone: Vec<(String, DeskItem, u64)> = Vec::new();
+        for (agent, items) in &desks.items {
+            let active = listed.get(agent).map_or(&[][..], Vec::as_slice);
+            for item in items {
+                let DeskItem::Terminal {
+                    place: held_place,
+                    session,
+                    ..
+                } = item
+                else {
+                    continue;
+                };
+                if held_place != place {
+                    continue;
+                }
+                let key = (place.clone(), *session);
+                if !desks.shells.contains(&key) {
+                    continue;
+                }
+                if active.contains(session) {
+                    continue;
+                }
+                let still_pending = desks
+                    .pending_shells
+                    .get(&key)
+                    .is_some_and(|since| now.saturating_duration_since(*since) < PENDING_SHELL_TTL);
+                if !still_pending {
+                    gone.push((agent.clone(), item.clone(), *session));
+                }
+            }
+        }
+        let has_expired = desks
+            .pending_shells
+            .values()
+            .any(|since| now.saturating_duration_since(*since) >= PENDING_SHELL_TTL);
+        let has_deferred_restore = desks
+            .restored
+            .as_ref()
+            .is_some_and(|restored| !restored.is_empty());
+        if came.is_empty()
+            && gone.is_empty()
+            && settled.is_empty()
+            && ensure_shells.is_empty()
+            && !has_expired
+        {
+            if has_deferred_restore {
+                self.parts.redraw_stage(cx);
+            }
+            return;
+        }
+        self.desks.update(cx, |desks, cx| {
+            for key in settled {
+                desks.pending_shells.remove(&key);
+            }
+            desks
+                .pending_shells
+                .retain(|_, since| now.saturating_duration_since(*since) < PENDING_SHELL_TTL);
+            for key in ensure_shells {
+                desks.shells.insert(key);
+            }
+            for (agent, session, title) in &came {
+                desks.shells.insert((place.clone(), *session));
+                let show_front = !desks.front.contains_key(agent)
+                    && !desks.has_tabs(agent)
+                    && desks.kinds.get(agent).copied().unwrap_or_default() == DeskKind::Pages;
+                let item = DeskItem::Terminal {
+                    place: place.clone(),
+                    session: *session,
+                    title: title.clone(),
+                };
+                desks.put(agent, item, show_front, cx);
+            }
+            for (agent, item, session) in &gone {
+                desks.shells.remove(&(place.clone(), *session));
+                desks.take_off(agent, item, cx);
+            }
+        });
+        for (agent, _, _) in &gone {
+            self.shut_empty_desk(agent, cx);
+        }
+        if !came.is_empty() || !gone.is_empty() || has_deferred_restore {
+            self.parts.redraw_stage(cx);
+            self.parts.redraw(&self.parts.agents, cx);
+        }
+    }
+
     /// Turns the agent's desk to its simulator, bringing the desk out if it is closed.
     pub(crate) fn show_simulator(&mut self, agent: &str, cx: &mut Context<Self>) {
         self.desks.update(cx, |desks, cx| {
@@ -670,34 +858,123 @@ impl Workbench {
         self.shut_empty_desk(agent, cx);
     }
 
-    /// Opens a shell in the project on the agent's desk, in front.
-    pub(super) fn open_desk_shell(&mut self, agent: &str, cx: &mut Context<Self>) {
-        let Some(strip) = self.strip() else {
-            return;
-        };
-        let core = self.target();
+    /// Opens a shell in the agent's checkout on its execution host, on the agent's desk in front.
+    pub(crate) fn open_desk_shell(&mut self, agent: &str, cx: &mut Context<Self>) {
+        self.take_keys_when_shown(TakesKeys::Terminal, cx);
+        let core = self.chat_target(agent);
+        let place = core.place().clone();
         let agent = agent.to_owned();
         cx.spawn(async move |bench, cx| {
             let session = match core
-                .request_typed::<sikemux_calls::call::StripShell>(strip.at())
+                .request_typed::<call::OpenDeskTerminal>(OpenDeskTerminalParams {
+                    agent: agent.clone(),
+                })
                 .await
             {
                 Ok(session) => session,
                 Err(error) => {
-                    eprintln!("sikemux: no shell for the desk: {error}");
+                    let note =
+                        toast::error(t!("The terminal did not open: {error}", error = error));
+                    let _ = bench.update(cx, |bench, cx| {
+                        bench.claims_keys(TakesKeys::Terminal);
+                        bench.notify(note, cx)
+                    });
                     return;
                 }
             };
             let _ = bench.update(cx, |bench, cx| {
-                bench
-                    .desks
-                    .update(cx, |desks, _| desks.shells.insert(session));
-                let title = t!("Terminal").to_owned();
-                bench.put_on_desk(&agent, DeskItem::Terminal { session, title }, true, cx);
+                let listed = bench
+                    .view_at(&place)
+                    .and_then(|view| view.layout.desk_terminals.get(&agent))
+                    .is_some_and(|sessions| sessions.contains(&session));
+                bench.desks.update(cx, |desks, _| {
+                    let key = (place.clone(), session);
+                    desks.shells.insert(key.clone());
+                    if !listed {
+                        desks.pending_shells.insert(key, Instant::now());
+                    }
+                });
+                let title = bench
+                    .session_at(&place, session)
+                    .map_or_else(|| t!("Terminal").to_owned(), crate::terminal::desk_name_of);
+                bench.put_on_desk(
+                    &agent,
+                    DeskItem::Terminal {
+                        place,
+                        session,
+                        title,
+                    },
+                    true,
+                    cx,
+                );
+                bench.parts.redraw_stage(cx);
                 bench.parts.redraw(&bench.parts.agents, cx);
             });
         })
         .detach();
+    }
+
+    /// Brings the chat `agent` of the host at `place` to the front, its desk out with the
+    /// terminal `session` in front.
+    pub(crate) fn open_chat_terminal(
+        &mut self,
+        agent: &str,
+        place: Place,
+        session: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let title = self
+            .session_at(&place, session)
+            .map_or_else(|| t!("Terminal").to_owned(), crate::terminal::desk_name_of);
+        self.open_agent_at(agent, place.clone(), cx);
+        let item = DeskItem::Terminal {
+            place,
+            session,
+            title,
+        };
+        self.put_on_desk(agent, item, true, cx);
+        if self.agent_place(agent).is_none() {
+            self.desks.update(cx, |desks, _| {
+                desks.desk_wanted = Some((agent.to_owned(), Instant::now()));
+            });
+        }
+        self.parts.redraw_stage(cx);
+        self.parts.redraw(&self.parts.agents, cx);
+    }
+
+    /// Brings out the desk of a chat that had no tab yet when the person asked for it, once it
+    /// has one.
+    pub(crate) fn bring_out_wanted_desk(&mut self, cx: &mut Context<Self>) {
+        let Some((agent, at)) = self.desks.read(cx).desk_wanted.clone() else {
+            return;
+        };
+        let late = at.elapsed() > DESK_WANTED_FOR;
+        if !late && self.agent_place(&agent).is_none() {
+            return;
+        }
+        self.desks.update(cx, |desks, _| desks.desk_wanted = None);
+        if !late {
+            self.ensure_desk_open(&agent, cx);
+        }
+    }
+
+    /// Whether `agent`'s desk is out in the tab in front with the terminal `session` of `place`
+    /// showing on it.
+    pub(crate) fn desk_shows_terminal(
+        &self,
+        agent: &str,
+        place: &Place,
+        session: SessionId,
+        cx: &App,
+    ) -> bool {
+        self.stage_elsewhere.is_none()
+            && self.desk_in_front(agent)
+            && self.desk_kind(agent, cx) == DeskKind::Terminals
+            && matches!(
+                self.desks.read(cx).front_item(agent),
+                Some(DeskItem::Terminal { place: held, session: shown, .. })
+                    if held == place && *shown == session
+            )
     }
 
     /// Whether `agent` is a spawned child agent (has a lead/parent), rather than a root agent
@@ -868,7 +1145,7 @@ impl Workbench {
     }
 
     /// Takes an item off the agent's desk, asking first when that loses a file's unsaved edits.
-    pub(super) fn close_desk_item(&mut self, agent: &str, item: DeskItem, cx: &mut Context<Self>) {
+    pub(crate) fn close_desk_item(&mut self, agent: &str, item: DeskItem, cx: &mut Context<Self>) {
         let closing = match &item {
             DeskItem::File(path) => vec![crate::editor::FileKey::new(self.place(), path)],
             DeskItem::Terminal { .. } => Vec::new(),
@@ -889,15 +1166,25 @@ impl Workbench {
             move |bench, cx| {
                 let shell = bench.desks.update(cx, |desks, cx| {
                     desks.take_off(&agent, &item, cx);
-                    match item {
-                        DeskItem::Terminal { session, .. } => {
-                            desks.shells.remove(&session).then_some(session)
+                    match &item {
+                        DeskItem::Terminal { place, session, .. } => {
+                            let key = (place.clone(), *session);
+                            desks.pending_shells.remove(&key);
+                            desks
+                                .shells
+                                .remove(&key)
+                                .then_some((place.clone(), *session))
                         }
                         DeskItem::File(_) | DeskItem::Mod(_) => None,
                     }
                 });
-                if let Some(session) = shell {
-                    let _ = bench.asks.send(Ask::Terminal(session, TerminalAsk::Kill));
+                if let Some((place, session)) = shell {
+                    Target::new(&bench.asks, place).call_typed::<call::CloseDeskTerminal>(
+                        DeskTerminalParams {
+                            agent: agent.clone(),
+                            session,
+                        },
+                    );
                 }
                 bench.shut_empty_desk(&agent, cx);
             },
@@ -905,18 +1192,34 @@ impl Workbench {
         );
     }
 
-    /// Brings to the front the desk terminal showing `session`, and says which agent's it is.
+    /// Brings to the front the desk terminal showing `session` on `place`, and says which agent's
+    /// it is.
     pub(crate) fn show_desk_terminal(
         &mut self,
+        place: &crate::hosts::Place,
         session: u64,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let (agent, item) = self.desks.read(cx).items.iter().find_map(|(agent, items)| {
-            items
-                .iter()
-                .find(|item| matches!(item, DeskItem::Terminal { session: held, .. } if *held == session))
-                .map(|item| (agent.clone(), item.clone()))
-        })?;
+        let (agent, item) = self
+            .desks
+            .read(cx)
+            .items
+            .iter()
+            .find_map(|(agent, items)| {
+                items
+                    .iter()
+                    .find(|item| {
+                        matches!(
+                            item,
+                            DeskItem::Terminal {
+                                place: held_place,
+                                session: held,
+                                ..
+                            } if held_place == place && *held == session
+                        )
+                    })
+                    .map(|item| (agent.clone(), item.clone()))
+            })?;
         self.put_on_desk(&agent, item, true, cx);
         Some(agent)
     }
@@ -925,7 +1228,7 @@ impl Workbench {
     /// in place of the terminal of the task's earlier run or of its earlier run under the same
     /// label, and takes it off once the run is stopped. Runs going when the window first reads
     /// them join their desks behind.
-    pub(crate) fn place_agent_runs(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn place_agent_runs(&mut self, place: &crate::hosts::Place, cx: &mut Context<Self>) {
         struct AgentRun {
             execution: String,
             agent: String,
@@ -934,7 +1237,10 @@ impl Workbench {
             title: String,
             stopped: bool,
         }
-        let runs: Vec<AgentRun> = (self.feeds.in_front().runs.iter())
+        let Some(feed) = self.feeds.at(place) else {
+            return;
+        };
+        let runs: Vec<AgentRun> = (feed.runs.iter())
             .filter_map(|listed| {
                 let run = &listed.run;
                 Some(AgentRun {
@@ -947,19 +1253,29 @@ impl Workbench {
                 })
             })
             .collect();
-        let finished = (self.feeds.in_front().runs.iter())
+        let finished: HashSet<u64> = (feed.runs.iter())
             .filter(|listed| matches!(listed.run.status, RunStatus::Completed | RunStatus::Failed))
             .filter_map(|listed| listed.run.pty_id)
             .collect();
-        self.desks
-            .update(cx, |desks, _| desks.finished_runs = finished);
+        self.desks.update(cx, |desks, _| {
+            desks
+                .finished_runs
+                .retain(|(held_place, _)| held_place != place);
+            for session in finished {
+                desks.finished_runs.insert((place.clone(), session));
+            }
+        });
         let terminal = |session| DeskItem::Terminal {
+            place: place.clone(),
             session,
             title: String::new(),
         };
-        let front = self
-            .desks
-            .update(cx, |desks, _| std::mem::replace(&mut desks.runs_read, true));
+        let front = self.desks.update(cx, |desks, _| {
+            if *place == crate::hosts::Place::This {
+                desks.runs_read = true;
+            }
+            !desks.runs_read_at.insert(place.clone())
+        });
         let mut emptied = HashSet::new();
         for run in &runs {
             if run.stopped {
@@ -978,7 +1294,7 @@ impl Workbench {
             let placed = self.desks.update(cx, |desks, _| {
                 desks
                     .placed_runs
-                    .insert(run.execution.clone(), run.agent.clone())
+                    .insert((place.clone(), run.execution.clone()), run.agent.clone())
                     .is_none()
             });
             if !placed || self.agent_place(&run.agent).is_none() {
@@ -995,6 +1311,7 @@ impl Workbench {
                     .update(cx, |desks, cx| desks.take_off(&run.agent, &item, cx));
             }
             let item = DeskItem::Terminal {
+                place: place.clone(),
                 session: run.session,
                 title: run.title.clone(),
             };
@@ -1003,9 +1320,9 @@ impl Workbench {
         let active_executions: HashSet<&str> =
             runs.iter().map(|run| run.execution.as_str()).collect();
         self.desks.update(cx, |desks, _| {
-            desks
-                .placed_runs
-                .retain(|execution, _| active_executions.contains(execution.as_str()));
+            desks.placed_runs.retain(|(held_place, execution), _| {
+                held_place != place || active_executions.contains(execution.as_str())
+            });
         });
         for agent in emptied {
             self.shut_empty_desk(&agent, cx);
@@ -1045,6 +1362,9 @@ impl Workbench {
             return;
         };
         let Some(desk) = self.desk_of(tab, agent) else {
+            if let Some(other) = self.pane_beside(tab, view) {
+                return self.desk_for_pane(&other, view, agent, cx);
+            }
             self.split_desk(&self.target(), &strip, tab, view, agent, false);
             return self.open_first_page(agent, cx);
         };
@@ -1058,6 +1378,36 @@ impl Workbench {
             }
             false => self.shut_desk(self.target(), strip, tab.to_owned(), desk, cx),
         }
+    }
+
+    /// The other view of the tab in front, when it is split in two.
+    fn pane_beside(&self, tab: &str, view: &str) -> Option<String> {
+        let tab = self.tab().filter(|front| front.id == tab)?;
+        let mut others = crate::panes::views(&tab.pane)
+            .filter(|other| other.kind != PaneKind::Desk && other.id != view);
+        let other = others.next()?.id.clone();
+        others.next().is_none().then_some(other)
+    }
+
+    /// Puts `agent`'s desk where `other` is in a split, which has no room for a third pane, and
+    /// `other` back on Undo.
+    fn desk_for_pane(&mut self, other: &str, view: &str, agent: &str, cx: &mut Context<Self>) {
+        let (Some(strip), Some(tab)) = (self.strip(), self.tab()) else {
+            return;
+        };
+        let (tab, view, agent) = (tab.id.clone(), view.to_owned(), agent.to_owned());
+        let target = self.target();
+        self.take_out(other, cx, move |bench, undo, cx| {
+            bench.split_desk(&target, &strip, &tab, &view, &agent, false);
+            bench.open_first_page(&agent, cx);
+            let title = bench.agent_by_id(&agent).map(|row| row.title);
+            let words = match title {
+                Some(title) => t!("Opened the desk for {title}.", title = title),
+                None => t!("Opened the desk.").to_string(),
+            };
+            let note = crate::toast::undoable(words, move |_, cx| undo(cx));
+            bench.notify(note, cx);
+        });
     }
 
     /// Slides the agent `owner` back beside `desk` if the desk fills its tab or is on its way
@@ -1129,17 +1479,7 @@ impl Workbench {
     /// The agent in the pane the person last used, else the tab's first agent, with its view.
     pub(crate) fn front_agent(&self) -> Option<(String, String, String)> {
         let tab = self.tab()?;
-        let focused = self
-            .panes
-            .focused
-            .as_deref()
-            .and_then(|focused| crate::panes::find_view(&tab.pane, focused));
-        let agent = match focused {
-            Some(view) if matches!(view.kind, PaneKind::Agent | PaneKind::Desk) => {
-                view.target.clone()
-            }
-            _ => shows(tab, PaneKind::Agent)?.clone(),
-        };
+        let agent = self.chat_in(tab)?.clone();
         let view = view_of(&tab.pane, PaneKind::Agent, &agent)?;
         Some((tab.id.clone(), view, agent))
     }
@@ -1165,7 +1505,7 @@ impl Workbench {
         self.bring_latest(latest, cx)
     }
 
-    pub(super) fn latest_here(&self) -> Option<PlacedAgent> {
+    pub(crate) fn latest_here(&self) -> Option<PlacedAgent> {
         self.latest_agent(self.agents_of(&self.project()?.id))
     }
 
@@ -1209,7 +1549,11 @@ impl Workbench {
             .filter(|finding| finding.input.read(cx).focus_handle(cx).is_focused(window))
             .map(|finding| finding.agent.clone());
         floating.or(finding).or_else(|| {
-            desks.pages.iter().find_map(|(agent, page)| {
+            let wid = self.window_id;
+            desks.pages.iter().find_map(|((page_wid, agent), page)| {
+                if *page_wid != wid {
+                    return None;
+                }
                 let address = page.address.read(cx).focus_handle(cx);
                 (page.focus.is_focused(window) || address.is_focused(window)).then(|| agent.clone())
             })
@@ -1238,6 +1582,30 @@ impl Workbench {
         });
         if let Some((tab, view)) = place {
             self.toggle_alone(&tab, &view, agent, cx);
+        }
+    }
+
+    /// Whether `agent`'s chat is drawn beside its desk in the tab in front, not hidden by either
+    /// one filling the tab.
+    pub(crate) fn chat_beside_desk(&self, agent: &str) -> bool {
+        self.agent_in_front(agent)
+            && self.desk_in_front(agent)
+            && self.panes.zoomed.is_none()
+            && self.panes.widening.is_none()
+    }
+
+    /// Brings `agent`'s chat and desk back side by side when either fills the tab in front.
+    pub(crate) fn put_chat_beside_desk(&mut self, agent: &str, cx: &mut Context<Self>) {
+        let Some((tab, view)) = self
+            .tab()
+            .and_then(|tab| Some((tab.id.clone(), view_of(&tab.pane, PaneKind::Agent, agent)?)))
+        else {
+            return;
+        };
+        let narrowed =
+            (self.desk_of(&tab, agent)).is_some_and(|desk| self.narrow_desk(&desk, &view, cx));
+        if !narrowed && self.panes.zoomed.take().is_some() {
+            self.parts.redraw_stage(cx);
         }
     }
 
@@ -1331,7 +1699,13 @@ fn shut_desks_restored_empty(
         .desks
         .update(cx, |desks, _| desks.restored.replace(HashSet::new()))
         .unwrap_or_default();
+    let mut deferred = HashSet::new();
     for agent in restored {
+        let exec_place = bench.chat_target(&agent).place().clone();
+        if exec_place != crate::hosts::Place::This && bench.view_at(&exec_place).is_none() {
+            deferred.insert(agent);
+            continue;
+        }
         if !bench.desks.read(cx).strips.contains_key(&agent) {
             let Ok(strip) = engine.snapshot(&agent) else {
                 continue;
@@ -1347,11 +1721,17 @@ fn shut_desks_restored_empty(
             let _ = this.update(cx, |bench, cx| bench.shut_empty_desk(&agent, cx));
         });
     }
+    if !deferred.is_empty() {
+        bench
+            .desks
+            .update(cx, |desks, _| desks.restored = Some(deferred));
+    }
 }
 
 /// Makes the page areas and address bars of the desks the tab in front shows.
 pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
-    let agents: Vec<String> = bench.tab().map_or_else(Vec::new, |tab| {
+    let live = bench.tab().filter(|_| bench.stage_elsewhere.is_none());
+    let agents: Vec<String> = live.map_or_else(Vec::new, |tab| {
         crate::panes::views(&tab.pane)
             .filter(|view| view.kind == PaneKind::Desk)
             .map(|view| view.target.clone())
@@ -1361,8 +1741,9 @@ pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Work
         .iter()
         .filter(|agent| bench.desks.read(cx).kinds.get(*agent) == Some(&DeskKind::Simulator))
         .collect();
+    let window_id = bench.window_id;
     bench.sims.update(cx, |sims, cx| {
-        sims.stop_screens_hidden(&agents);
+        sims.stop_screens_hidden_in(window_id, &agents);
         for agent in simulated {
             match sims.live(agent) {
                 true => sims.start_screen(agent, cx),
@@ -1374,8 +1755,9 @@ pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Work
         return;
     };
     shut_desks_restored_empty(bench, &engine, cx);
+    let parent = bench.desks.read(cx).parent_view(window);
     for agent in agents.clone() {
-        if bench.desks.read(cx).pages.contains_key(&agent) {
+        if bench.desks.read(cx).page(window_id, &agent).is_some() {
             continue;
         }
         if !bench.desks.read(cx).strips.contains_key(&agent) {
@@ -1397,7 +1779,7 @@ pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Work
                 if let InputEvent::PressEnter { .. } = event {
                     let input = address.read(cx).value().trim().to_string();
                     bench.go_typed(&typed, &input, cx);
-                    let page = bench.desks.read(cx).pages.get(&typed);
+                    let page = bench.desks.read(cx).page(window_id, &typed);
                     if let Some(focus) = page.map(|page| page.focus.clone()) {
                         focus.focus(window, cx);
                     }
@@ -1408,6 +1790,8 @@ pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Work
             surface: NativeSurface::new(DeskPage {
                 engine: engine.clone(),
                 agent: agent.clone(),
+                window_id,
+                parent,
             }),
             focus: cx.focus_handle(),
             address,
@@ -1415,7 +1799,7 @@ pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Work
         };
         bench
             .desks
-            .update(cx, |desks, _| desks.pages.insert(agent, page));
+            .update(cx, |desks, _| desks.pages.insert((window_id, agent), page));
     }
     let wanted = (bench.desks).update(cx, |desks, _| {
         desks.take_page_wanted(&agents, Instant::now())
@@ -1425,7 +1809,7 @@ pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Work
         bench.focus_view(&desk, window, cx);
     }
     if let Some(agent) = bench.desks.read(cx).address_wanted.clone() {
-        if bench.desks.read(cx).pages.contains_key(&agent) {
+        if bench.desks.read(cx).page(window_id, &agent).is_some() {
             bench
                 .desks
                 .update(cx, |desks, _| desks.address_wanted = None);
@@ -1437,7 +1821,10 @@ pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Work
     let shown: Vec<(Entity<InputState>, String)> = desks
         .pages
         .iter()
-        .filter_map(|(agent, page)| {
+        .filter_map(|((page_wid, agent), page)| {
+            if *page_wid != window_id {
+                return None;
+            }
             let url = desks
                 .displayed_page(agent)
                 .map(|displayed| shown_address(displayed.tab()))?;

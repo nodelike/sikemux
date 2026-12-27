@@ -64,6 +64,7 @@ fn trim_with(target: &Path, dry_run: bool) -> u64 {
     let mut freed = 0;
     for profile in profiles(target, 0) {
         freed += trim_incremental(&profile.join("incremental"), dry_run);
+        freed += trim_kache_incremental(&profile.join("incremental.kache-auto"), dry_run);
         freed += trim_build(&profile.join("build"), dry_run);
         freed += trim_deps(&profile.join("deps"), dry_run);
         freed += trim_deps(&profile.join("examples"), dry_run);
@@ -157,6 +158,40 @@ fn trim_incremental(dir: &Path, dry_run: bool) -> u64 {
         copies.sort_by_key(|(_, idle)| *idle);
         for (path, idle) in copies.iter().skip(COPIES_KEEP) {
             if *idle > COPY_IDLE {
+                freed += remove(path, dry_run);
+            }
+        }
+    }
+    freed
+}
+
+/// kache adaptive incremental stores per-unit directories under `incremental.kache-auto/v2/<unit>/`
+/// with `state.json` updated on each compile and `rustc/<crate>-<hash>/` inside.
+fn trim_kache_incremental(dir: &Path, dry_run: bool) -> u64 {
+    let mut freed = trim_incremental(dir, dry_run);
+    let v2 = dir.join("v2");
+    let mut by_crate: HashMap<String, Vec<(PathBuf, Duration)>> = HashMap::new();
+    for entry in entries(&v2) {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let krate = names(&path.join("rustc"))
+            .into_iter()
+            .next()
+            .map(|name| crate_of(&name).to_owned())
+            .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
+        let state = path.join("state.json");
+        let unit_idle = match state.exists() {
+            true => idle(&state, fs::Metadata::modified),
+            false => idle(&path, fs::Metadata::modified),
+        };
+        by_crate.entry(krate).or_default().push((path, unit_idle));
+    }
+    for mut copies in by_crate.into_values() {
+        copies.sort_by_key(|(_, idle)| *idle);
+        for (at, (path, unit_idle)) in copies.iter().enumerate() {
+            if *unit_idle > DEPS_IDLE || (at >= COPIES_KEEP && *unit_idle > COPY_IDLE) {
                 freed += remove(path, dry_run);
             }
         }
@@ -332,6 +367,50 @@ mod tests {
         assert!(debug.join(".fingerprint/serde-aaaa").exists());
         assert!(debug.join(".fingerprint/serde-bbbb").exists());
         assert!(!debug.join(".fingerprint/serde-cccc").exists());
+    }
+
+    #[test]
+    fn trim_kache_incremental_keeps_recent_units_and_drops_stale_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        let debug = target.join("debug");
+        fs::create_dir_all(debug.join("deps")).unwrap();
+        fs::create_dir_all(debug.join(".fingerprint")).unwrap();
+        fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+
+        let v2 = debug.join("incremental.kache-auto/v2");
+        let units = [
+            ("unit1", "sikemux_core-aaa", Duration::from_secs(3600)),
+            ("unit2", "sikemux_core-bbb", Duration::from_secs(2 * 3600)),
+            ("unit3", "sikemux_core-ccc", Duration::from_secs(3 * 3600)),
+            ("unit4", "sikemux_core-ddd", Duration::from_secs(30 * 3600)),
+            (
+                "unit_abandoned",
+                "sikemux_gpui-eee",
+                Duration::from_secs(4 * 24 * 3600),
+            ),
+        ];
+        for (unit, rustc_dir, age) in units {
+            let dir = v2.join(unit);
+            fs::create_dir_all(dir.join("rustc").join(rustc_dir)).unwrap();
+            fs::write(
+                dir.join("rustc").join(rustc_dir).join("dep.bin"),
+                vec![b'x'; 512],
+            )
+            .unwrap();
+            let state = dir.join("state.json");
+            fs::write(&state, "{}").unwrap();
+            set_age(&state, age);
+            set_age(&dir, age);
+        }
+
+        let freed = prune_target(&target, false, false).unwrap();
+        assert!(freed >= 1024);
+        assert!(v2.join("unit1").exists());
+        assert!(v2.join("unit2").exists());
+        assert!(v2.join("unit3").exists());
+        assert!(!v2.join("unit4").exists());
+        assert!(!v2.join("unit_abandoned").exists());
     }
 
     #[test]

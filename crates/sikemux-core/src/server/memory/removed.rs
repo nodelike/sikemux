@@ -15,6 +15,7 @@ use crate::server::chat::feed::Feed;
 use crate::server::chat::Chat;
 use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
+use crate::server::project_move::ProjectMove;
 use crate::server::Core;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -35,6 +36,15 @@ pub(super) struct Removed {
 }
 
 impl Removed {
+    pub(super) fn id_mut(&mut self) -> &mut u64 {
+        &mut self.id
+    }
+
+    /// Follows its project into the one it merged into.
+    pub(super) fn follow(&mut self, moving: &ProjectMove) {
+        moving.repoint(&mut self.project);
+    }
+
     pub(super) fn of(
         agent: &str,
         project: &str,

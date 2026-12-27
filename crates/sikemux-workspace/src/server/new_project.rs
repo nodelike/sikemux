@@ -6,7 +6,7 @@ use crate::server::changed::ChangedCore;
 use crate::server::workspace::AddProjectParamsExt;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::new_project::repo_name;
-pub use sikemux_calls::new_project::{CloneProjectParams, NewProjectParams};
+pub use sikemux_calls::new_project::{AttachRepoSpec, CloneProjectParams, NewProjectParams};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -93,8 +93,11 @@ pub fn projects_folder(core: &Core) -> Option<PathBuf> {
     let roots = (core.preferences().get().project_roots.into_iter())
         .map(|root| sikemux_process::paths::expand_home(&root.path))
         .filter(|root| root.is_dir());
-    let mut parents: Vec<PathBuf> = (core.workspaces().project_paths().into_iter())
-        .filter_map(|path| path.parent().map(Path::to_path_buf))
+    let mut parents: Vec<PathBuf> = (core.workspaces().projects().into_iter())
+        .filter(|project| {
+            !project.space_home && !core.workspaces().is_managed_project(&project.path)
+        })
+        .filter_map(|project| project.path.parent().map(Path::to_path_buf))
         .collect();
     parents.sort();
     let mut groups: Vec<&[PathBuf]> = parents.chunk_by(|a, b| a == b).collect();
@@ -133,34 +136,60 @@ fn home_of(core: &Core) -> CoreResult<PathBuf> {
         .ok_or_else(|| CoreError::from("this host has no folder outside a git repository for it"))
 }
 
-/// A new repository named for the project, in the projects folder.
+/// A new project folder named for the project (0-repo by default unless `init_git` is set or
+/// `repos` are supplied to attach).
 pub async fn create(core: &Arc<Core>, params: NewProjectParams) -> CoreResult<ProjectInfo> {
     let name = params.name.trim().to_owned();
     if name.is_empty() {
         return Err("a new project needs a name".into());
     }
-    let parent = home_of(core)?;
-    let folder = folder_name(&name);
-    let dir = blocking(move || {
-        let dir = claim_folder(&parent, &folder)?;
-        let branch = Git::quick(&dir)
-            .trimmed(&["config", "--get", "init.defaultBranch"])
-            .ok()
-            .filter(|branch| !branch.is_empty())
-            .unwrap_or_else(|| "main".into());
-        let made = Git::quick(&dir).trimmed(&["init", "--quiet", "--initial-branch", &branch]);
-        match made {
-            Ok(_) => Ok(dir),
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                Err(CoreError::from(format!(
-                    "git could not start the repository: {error}"
-                )))
+    let init_git = params.init_git;
+    let (dir, created_dir) = match params.folder {
+        Some(folder) => {
+            if !folder.is_absolute() {
+                return Err("a project's folder must be an absolute path".into());
             }
+            blocking(move || {
+                let existed = folder.exists();
+                if existed && !folder.is_dir() {
+                    return Err(format!("{} is not a folder", folder.display()).into());
+                }
+                if !existed {
+                    std::fs::create_dir_all(&folder).map_err(|error| {
+                        CoreError::from(format!("could not make {}: {error}", folder.display()))
+                    })?;
+                }
+                let dir = sikemux_process::files::real_path(&folder).unwrap_or(folder);
+                if init_git && !crate::git::is_git_repo(&dir) {
+                    if let Err(error) = init_git_repo(&dir) {
+                        if !existed {
+                            let _ = std::fs::remove_dir_all(&dir);
+                        }
+                        return Err(error);
+                    }
+                }
+                Ok((dir, !existed))
+            })
+            .await?
         }
-    })
-    .await?;
-    match super::workspace::add_project(
+        None => {
+            let parent = home_of(core)?;
+            let folder = folder_name(&name);
+            let dir = blocking(move || {
+                let dir = claim_folder(&parent, &folder)?;
+                if init_git {
+                    if let Err(error) = init_git_repo(&dir) {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return Err(error);
+                    }
+                }
+                Ok(dir)
+            })
+            .await?;
+            (dir, true)
+        }
+    };
+    let mut project = match super::workspace::add_project(
         core,
         AddProjectParams {
             space: params.space,
@@ -169,12 +198,55 @@ pub async fn create(core: &Arc<Core>, params: NewProjectParams) -> CoreResult<Pr
     )
     .await
     {
-        Ok(project) => Ok(project),
+        Ok(project) => project,
         Err(error) => {
-            let _ = std::fs::remove_dir_all(&dir);
-            Err(error)
+            if created_dir {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            return Err(error);
+        }
+    };
+    for spec in params.repos {
+        match super::workspace::attach_project_repo(
+            core,
+            super::workspace::AttachProjectRepoParams {
+                project_id: project.id.clone(),
+                path: spec.path,
+                name: spec.name,
+                primary: spec.primary,
+            },
+        )
+        .await
+        {
+            Ok(updated) => project = updated,
+            Err(error) => {
+                let _ = super::workspace::drop_project(
+                    core,
+                    super::workspace::RemoveProjectParams {
+                        path: project.path,
+                        project_id: Some(project.id),
+                    },
+                );
+                if created_dir {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                return Err(error);
+            }
         }
     }
+    Ok(project)
+}
+
+fn init_git_repo(dir: &Path) -> CoreResult<()> {
+    let branch = Git::quick(dir)
+        .trimmed(&["config", "--get", "init.defaultBranch"])
+        .ok()
+        .filter(|branch| !branch.is_empty())
+        .unwrap_or_else(|| "main".into());
+    Git::quick(dir)
+        .trimmed(&["init", "--quiet", "--initial-branch", &branch])
+        .map(|_| ())
+        .map_err(|error| CoreError::from(format!("git could not start the repository: {error}")))
 }
 
 /// Starts cloning `url` into a new folder in the projects folder, a project from the start.
@@ -228,6 +300,9 @@ async fn run(core: Arc<Core>, project: String, url: String, dir: PathBuf) {
     match said {
         Ok(()) => {
             core.clones().0.locked().remove(&project);
+            let _ = core
+                .workspaces()
+                .attach_project_repo(&project, dir.clone(), None, true);
             (core.workspace_above().projects_changed)(&core);
             let folder = dir.to_string_lossy();
             core.changed(What::ReadIn(Topic::Git, Some(&folder), None));

@@ -36,6 +36,9 @@ crate::calls! {
     "newProject" NewProject (crate::new_project::NewProjectParams) -> sikemux_view::workspace::ProjectInfo;
     "cloneProject" CloneProject (crate::new_project::CloneProjectParams) -> sikemux_view::workspace::ProjectInfo;
     "renameProject" RenameProject (crate::workspace::RenameProjectParams) -> crate::workspace::RenameProjectResult;
+    "previewMergeProjects" PreviewMergeProjects (crate::merge_projects::MergeProjectsParams) -> crate::merge_projects::MergePreview;
+    "mergeProjects" MergeProjects (crate::merge_projects::MergeProjectsParams) -> crate::merge_projects::MergeProjectsResult;
+    "undoProjectMerge" UndoProjectMerge (crate::merge_projects::UndoProjectMergeParams) -> ();
     "liveActivity" LiveActivity (crate::notify::ActivityParams) -> ();
     "showFiles" ShowFiles (crate::open_files::ShowFiles) -> ();
     "turnPicture" TurnPicture (crate::pictures::TurnPictureParams) -> crate::pictures::TurnPictureData;
@@ -118,6 +121,7 @@ crate::calls! {
     "sleepAgent" SleepAgent (crate::params::AgentParams) -> ();
     "sleepIdleChats" SleepIdleChats (crate::params::NoParams) -> serde_json::Value;
     "commandUsed" CommandUsed (crate::activity_log::CommandUsed) -> ();
+    "registerHeadlessBrowser" RegisterHeadlessBrowser (crate::params::NoParams) -> ();
     "composing" Composing (crate::params::AgentParams) -> ();
     "readModels" ReadModels (crate::params::AgentParams) -> ();
     "startChat" StartChat (crate::launching::StartParams) -> ();
@@ -137,6 +141,12 @@ crate::calls! {
     "removeProject" RemoveProject (crate::workspace::RemoveProjectParams) -> ();
     "updateProject" UpdateProject (crate::workspace::UpdateProjectParams) -> sikemux_view::workspace::ProjectInfo;
     "moveProject" MoveProject (crate::workspace::MoveProjectParams) -> ();
+    "projectRepos" ProjectRepos (crate::workspace::ProjectReposParams) -> Vec<sikemux_view::workspace::AttachedRepo>;
+    "attachProjectRepo" AttachProjectRepo (crate::workspace::AttachProjectRepoParams) -> sikemux_view::workspace::ProjectInfo;
+    "detachProjectRepo" DetachProjectRepo (crate::workspace::DetachProjectRepoParams) -> sikemux_view::workspace::ProjectInfo;
+    "setPrimaryProjectRepo" SetPrimaryProjectRepo (crate::workspace::SetPrimaryProjectRepoParams) -> sikemux_view::workspace::ProjectInfo;
+    "attachProjectFolder" AttachProjectFolder (crate::workspace::AttachProjectFolderParams) -> sikemux_view::workspace::ProjectInfo;
+    "detachProjectFolder" DetachProjectFolder (crate::workspace::DetachProjectFolderParams) -> sikemux_view::workspace::ProjectInfo;
     "setSpaces" SetSpaces (crate::workspace::SpacesParams) -> ();
     "pinChat" PinChat (crate::workspace::PinChatParams) -> ();
     "snoozePresets" SnoozePresets (crate::params::NoParams) -> Vec<crate::settling::SnoozePreset>;
@@ -179,9 +189,12 @@ crate::calls! {
     "openPaths" OpenPaths (crate::layout::OpenPaths) -> Vec<crate::layout::PathOpened>;
     "chooseHost" ChooseHost (crate::layout::HostParams) -> ();
     "closePane" ClosePane (crate::layout::PaneParams) -> ();
-    "separatePane" SeparatePane (crate::layout::PaneParams) -> String;
+    "separatePane" SeparatePane (crate::layout::SeparatePane) -> String;
+    "movePane" MovePane (crate::layout::MovePane) -> ();
     "openDeskMod" OpenDeskMod (crate::layout::DeskModParams) -> ();
     "closeDeskMod" CloseDeskMod (crate::layout::DeskModParams) -> ();
+    "openDeskTerminal" OpenDeskTerminal (crate::layout::OpenDeskTerminalParams) -> sikemux_wire::protocol::SessionId;
+    "closeDeskTerminal" CloseDeskTerminal (crate::layout::DeskTerminalParams) -> ();
     "resizeSplit" ResizeSplit (crate::layout::ResizeSplit) -> ();
     "accountSignInByCode" AccountSignInByCode (crate::params::NoParams) -> crate::account::SignInCode;
     "accountSignInFinish" AccountSignInFinish (crate::params::NoParams) -> sikemux_view::device::AccountInfo;
@@ -197,6 +210,13 @@ crate::calls! {
     "servers.sign_out" ServersSignOut (crate::servers::ServerIdParams) -> ();
     "servers.remove" ServersRemove (crate::servers::ServerIdParams) -> ();
     "sshHosts" SshHosts (crate::params::NoParams) -> Vec<crate::ssh::SshHost>;
+    "tailscale" Tailscale (crate::params::NoParams) -> sikemux_view::tailscale::TailscaleView;
+    "tailscaleShares" TailscaleShares (Option<crate::tailscale::TailscaleSharesParams>) -> crate::tailscale::TailscaleSharesView;
+    "tailscaleShareStart" TailscaleShareStart (crate::tailscale::TailscaleShareStartParams) -> crate::tailscale::TailscaleShareOutcome;
+    "tailscaleShareStop" TailscaleShareStop (crate::tailscale::TailscaleShareStopParams) -> crate::tailscale::TailscaleShareStopResult;
+    "tailscaleFunnelStart" TailscaleFunnelStart (crate::tailscale::TailscaleFunnelStartParams) -> crate::tailscale::TailscaleShareOutcome;
+    "tailscaleFunnelStop" TailscaleFunnelStop (crate::tailscale::TailscaleFunnelStopParams) -> crate::tailscale::TailscaleShareOutcome;
+    "tailscaleAcknowledgeCertLog" TailscaleAcknowledgeCertLog (crate::params::NoParams) -> sikemux_view::tailscale::TailscaleCapabilities;
     "cancelResume" CancelResume (crate::agent_accounts::ChatAccountsParams) -> ();
     "forgetAgentStatus" ForgetAgentStatus (crate::agent_accounts::Forget) -> ();
     "removeAgentAccount" RemoveAgentAccount (crate::agent_accounts::Removing) -> sikemux_view::agent_accounts::Book;
@@ -250,6 +270,22 @@ crate::calls! {
     "org_catalog.break_glass" OrgCatalogBreakGlass (crate::org_catalog::OrgCatalogBreakGlassParams) -> crate::org_catalog::OrgCatalogBreakGlassResult;
     "org_catalog.rbac_settings" OrgCatalogRbacSettings (crate::org_catalog::OrgCatalogRbacSettingsParams) -> crate::org_catalog::OrgRbacSettings;
     "org_catalog.update_rbac_settings" OrgCatalogUpdateRbacSettings (crate::org_catalog::UpdateOrgRbacSettingsParams) -> crate::org_catalog::OrgRbacSettingsUpdated;
+    "org_catalog.sync" OrgCatalogSync (crate::org_catalog::OrgCatalogSyncParams) -> crate::org_catalog::OrgCatalogSyncResult;
+    "org_catalog.link_repo" OrgCatalogLinkRepo (crate::org_catalog::OrgCatalogLinkRepoParams) -> crate::org_catalog::OrgCatalogLinkRepoResult;
+    "org_catalog.connect_project" OrgCatalogConnectProject (crate::org_catalog::OrgCatalogConnectProjectParams) -> crate::org_catalog::OrgCatalogConnectProjectResult;
+    "org_catalog.keep_local" OrgCatalogKeepLocal (crate::org_catalog::OrgCatalogKeepLocalParams) -> sikemux_view::workspace::ProjectInfo;
+    "org_catalog.publish" OrgCatalogPublish (crate::org_catalog::OrgCatalogPublishParams) -> sikemux_view::workspace::ProjectInfo;
+    "org_catalog.archive" OrgCatalogArchive (crate::org_catalog::OrgCatalogProjectParams) -> ();
+    "org_catalog.restore" OrgCatalogRestore (crate::org_catalog::OrgCatalogProjectParams) -> ();
+    "org_catalog.keep_personal" OrgCatalogKeepPersonal (crate::org_catalog::OrgCatalogKeepPersonalParams) -> ();
+    "org_catalog.directory" OrgCatalogDirectory (crate::org_catalog::OrgCatalogListParams) -> crate::org_catalog::OrgDirectory;
+    "org_catalog.request" OrgCatalogRequest (crate::org_catalog::OrgCatalogRequestParams) -> crate::org_catalog::OrgProjectRequest;
+    "org_catalog.requests" OrgCatalogRequests (crate::org_catalog::OrgCatalogRequestsParams) -> std::collections::BTreeMap<String, String>;
+    "org_catalog.cancel_request" OrgCatalogCancelRequest (crate::org_catalog::OrgCatalogCancelRequestParams) -> ();
+    "org_catalog.scan_and_link" OrgCatalogScanAndLink (crate::org_catalog::OrgCatalogScanAndLinkParams) -> crate::org_catalog::OrgCatalogScanAndLinkResult;
+    "org_catalog.list_org_requests" OrgCatalogListOrgRequests (crate::org_catalog::OrgCatalogListOrgRequestsParams) -> crate::org_catalog::OrgCatalogListOrgRequestsResponse;
+    "org_catalog.approve_request" OrgCatalogApproveRequest (crate::org_catalog::OrgCatalogApproveRequestParams) -> crate::org_catalog::OrgCatalogApproveRequestResponse;
+    "org_catalog.reject_request" OrgCatalogRejectRequest (crate::org_catalog::OrgCatalogRejectRequestParams) -> crate::org_catalog::OrgCatalogRejectRequestResponse;
     "vaultRecoverySaved" VaultRecoverySaved (crate::params::NoParams) -> ();
     "vaultShowRecovery" VaultShowRecovery (crate::params::NoParams) -> ();
     "vaultList" VaultList (Option<crate::vault::VaultListParams>) -> Vec<crate::vault::VaultEntrySummary>;
@@ -267,6 +303,8 @@ crate::calls! {
     "setPreference" SetPreference (sikemux_view::prefs::PreferenceChange) -> sikemux_view::prefs::Preferences;
     "newTerminal" NewTerminal (crate::spare::NewTerminal) -> String;
     "runCommand" RunCommand (crate::spare::RunCommandParams) -> sikemux_wire::protocol::SessionId;
+    "stopCommand" StopCommand (crate::session::SessionParams) -> ();
+    "terminalIdle" TerminalIdle (crate::session::SessionParams) -> bool;
     "showTerminals" ShowTerminals (crate::params::NoParams) -> ();
     "stripShell" StripShell (sikemux_view::layout::At) -> sikemux_wire::protocol::SessionId;
     "openSshTerminal" OpenSshTerminal (crate::spare::SshParams) -> String;
@@ -409,15 +447,24 @@ crate::calls! {
     "workSetLifecycle" WorkSetLifecycle (crate::work::WorkSetLifecycleParams) -> crate::work::WorkSetLifecycleResult;
     "teammateAsking" TeammateAsking (crate::board::TeammateAskingParams) -> sikemux_view::task_list::ProjectTasks;
     "setTeammateAskTrust" SetTeammateAskTrust (crate::board::SetTeammateAskTrustParams) -> sikemux_view::teammates::TeamSharing;
+    "a2aThreads" A2AThreads (crate::peer_a2a::A2AThreadsParams) -> Vec<sikemux_view::peer_a2a::A2AThreadSummary>;
+    "a2aThreadControl" A2AThreadControl (crate::peer_a2a::A2AThreadControlParams) -> sikemux_view::peer_a2a::A2AThreadSummary;
+    "a2aTrustList" A2ATrustList (crate::peer_a2a::A2ATrustListParams) -> Vec<sikemux_view::peer_a2a::A2ATrustEntry>;
+    "setTeammateA2ATrust" SetTeammateA2ATrust (crate::peer_a2a::SetTeammateA2ATrustParams) -> sikemux_view::peer_a2a::A2ATrustEntry;
     "boardUpdate" BoardUpdate (crate::board::BoardUpdateParams) -> crate::board::ProjectBoard;
     "boardSettings" BoardSettings (crate::board::BoardSettingsParams) -> crate::board::ProjectBoard;
     "overruleDecision" OverruleDecision (crate::board::OverruleParams) -> crate::board::ProjectBoard;
     "undoOverrule" UndoOverrule (crate::board::UndoOverruleParams) -> crate::board::ProjectBoard;
+    // phone-compat: 0.2.0
     "shareProject" ShareProject (crate::board::ShareProjectParams) -> sikemux_view::teammates::ProjectSharing;
+    // phone-compat: 0.2.0
     "unshareProject" UnshareProject (crate::board::BoardParams) -> sikemux_view::teammates::ProjectSharing;
     "setProjectSharePaused" SetProjectSharePaused (crate::board::SetSharePausedParams) -> sikemux_view::teammates::ProjectSharing;
+    // phone-compat: 0.2.0
     "dismissShareSuggestion" DismissShareSuggestion (crate::board::DismissShareSuggestionParams) -> sikemux_view::teammates::TeamSharing;
+    // phone-compat: 0.2.0
     "requestOrgRepoApproval" RequestOrgRepoApproval (crate::board::RequestOrgRepoApprovalParams) -> sikemux_view::teammates::TeamSharing;
+    // phone-compat: 0.2.0
     "projectSharing" ProjectSharing (crate::board::BoardParams) -> sikemux_view::teammates::ProjectSharing;
     "teamSharing" TeamSharing (crate::params::NoParams) -> sikemux_view::teammates::TeamSharing;
     "tasks" Tasks (crate::tasks::ProjectParams) -> crate::tasks::TaskList;

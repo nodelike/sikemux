@@ -1,0 +1,21 @@
+# A tailnet on this Mac: its machines behind Connect…, one's menu, and Tailscale among the connectors.
+stage 1440 900
+window 1440 900
+prefer themeId aura-day
+tailnet
+project storefront shop
+settle 6
+key cmd-shift-s
+settle 2
+snap tailnet-picker-light
+move 515,405 0.2
+settle 1
+snap tailnet-hover-light
+rclick 515,405
+settle 1
+snap tailnet-menu-light
+key escape
+key escape
+settings Connectors
+settle 3
+snap tailnet-connectors-light

@@ -73,6 +73,8 @@ pub struct RemoteStatus {
     pub notifications: Vec<PhoneNotifications>,
     #[serde(default)]
     pub require_approval: bool,
+    #[serde(default)]
+    pub tailnet_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<HeldTrust>,
 }

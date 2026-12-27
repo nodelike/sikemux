@@ -25,7 +25,7 @@ use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::picture::Picture;
-use crate::theme::{self, radius_2, Tokens, SPACE_1, SPACE_1H, SPACE_2};
+use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2};
 use crate::ui::{self, selectable, Button, Clicks, Variant};
 use crate::workbench::Workbench;
 
@@ -132,22 +132,8 @@ pub(super) fn tab_host_label(url: &str) -> String {
         .unwrap_or_else(|| url.to_owned())
 }
 
-pub(super) fn profile_badge(name: String, t: &Tokens) -> gpui_kit::Div {
-    div()
-        .h(px(19.))
-        .px(px(6.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .rounded(radius_2())
-        .bg(t.surface_hover)
-        .border(crate::theme::border())
-        .border_color(t.border)
-        .text_size(theme::ui_text(11.))
-        .text_color(t.text_secondary)
-        .child(ui::icon(Icon::User, 10.).text_color(t.text_tertiary))
-        .child(name)
+pub(super) fn profile_badge(name: String) -> ui::Tag {
+    ui::Tag::new(name).icon(Icon::User)
 }
 
 /// The name of `agent_id` as a call about its work shows it.
@@ -456,10 +442,11 @@ pub(super) fn card(
         .is_some_and(|field| !field.read(cx).value().trim().is_empty());
     // What a teammate did with a request is read and put away: it takes no option and no words.
     let notice = call.work.is_some() && !call.is_work_request();
-    let tail = snoozed_pill(call, &t).or_else(|| super::page::work_tag(call, false, &t));
+    let tail = snoozed_pill(call).or_else(|| super::page::work_tag(call, false, &t));
     let who = who(
         call,
         through,
+        None,
         tail.map(|pill| div().ml_auto().child(pill).into_any_element()),
         cx,
     );
@@ -569,16 +556,21 @@ pub(super) fn card(
             })
         }
     };
-    let rows =
-        (call.options.iter()).map(|option| option_row(call, option, &chosen, sending, cards, &t));
-    let hint = match call.is_work_request() {
+    // An org request is answered from the buttons, so its card holds only the note.
+    let org_request = call.org_project_request.as_ref();
+    let options = match org_request {
+        Some(_) => &[],
+        None => call.options.as_slice(),
+    };
+    let rows = (options.iter()).map(|option| option_row(call, option, &chosen, sending, cards, &t));
+    let hint = match call.is_work_request() || org_request.is_some() {
         true => t!("Add a note (optional)…"),
         false => note_hint(call, &chosen),
     };
     let note = match &field {
         Some(field) => {
             let focused = field.read(cx).focus_handle(cx).is_focused(window);
-            note_row(field, hint, focused || typed, !call.options.is_empty(), &t).into_any_element()
+            note_row(field, hint, focused || typed, !options.is_empty(), &t).into_any_element()
         }
         None => div()
             .h(px(crate::theme::dense(ROW_HEIGHT)))
@@ -596,9 +588,9 @@ pub(super) fn card(
         .action
         .as_ref()
         .map(|action| what_runs(call, action, action_open, cards, &t));
-    let ready = match &call.work {
-        Some(_) => notice || !chosen.is_empty(),
-        None => !chosen.is_empty() || typed,
+    let ready = match call.settles_on_a_pick() {
+        true => notice || !chosen.is_empty(),
+        false => !chosen.is_empty() || typed,
     };
     let takeover_state = call.tab.as_ref().and_then(|tab| {
         bench
@@ -616,26 +608,64 @@ pub(super) fn card(
         bench,
         Workbench::go_with,
     );
-    let open_chat = (!call.asker.agent_id.is_empty()).then(|| {
-        let (owner, bench_chat, agent) = (target.clone(), bench.clone(), call.desk().to_owned());
+    let open_ask = (!call.asker.agent_id.is_empty()).then(|| {
+        let (bench_ask, id) = (bench.clone(), call.id.clone());
         let dismiss = dismiss.clone();
         Button::new(
-            SharedString::from(format!("call-chat-{}", call.id)),
-            t!("Open chat"),
+            SharedString::from(format!("call-open-{}", call.id)),
+            t!("Open ask"),
             Variant::Ghost,
         )
-        .icon(Icon::Message)
+        .icon(Icon::Bell)
         .sized(26., 9., 12.)
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             dismiss(window, cx);
-            bench_chat
-                .update(cx, |bench, cx| {
-                    bench.open_agent_from(&agent, owner.clone(), cx)
-                })
+            bench_ask
+                .update(cx, |bench, cx| bench.open_ask(&id, cx))
                 .ok();
         })
     });
+    let settle = |option: &'static str, words: &'static str, variant: Variant| {
+        let (bench, id) = (bench.clone(), call.id.clone());
+        Button::new(
+            SharedString::from(format!("call-{option}-{}", call.id)),
+            words,
+            variant,
+        )
+        .sized(26., 11., 12.)
+        .disabled(sending)
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            bench
+                .update(cx, |bench, cx| {
+                    bench.calls.update(cx, |cards, cx| {
+                        cards.set_chosen(&id, option.to_owned(), cx);
+                    });
+                    bench.go_with(&id, cx);
+                })
+                .ok();
+        })
+    };
+    let change = org_request
+        .filter(|request| crate::org_requests::can_change(request))
+        .map(|_| {
+            let (bench, id, dismiss) = (bench.clone(), call.id.clone(), dismiss.clone());
+            Button::new(
+                SharedString::from(format!("call-change-{}", call.id)),
+                t!("Change & Approve…"),
+                Variant::Ghost,
+            )
+            .sized(26., 9., 12.)
+            .disabled(sending)
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                dismiss(window, cx);
+                bench
+                    .update(cx, |bench, cx| bench.review_asked_request(&id, window, cx))
+                    .ok();
+            })
+        });
     let buttons = match (call.tab.as_ref(), takeover_state) {
         (Some(_), Some(TabTakeoverState::Waiting)) => {
             let (bench_take, id_take, dismiss_take) =
@@ -659,7 +689,7 @@ pub(super) fn card(
                 .flex()
                 .items_center()
                 .gap(SPACE_1)
-                .children(open_chat)
+                .children(open_ask)
                 .child(take_over)
         }
         (Some(tab), Some(TabTakeoverState::Projected)) => {
@@ -708,7 +738,7 @@ pub(super) fn card(
                 .flex()
                 .items_center()
                 .gap(SPACE_1)
-                .children(open_chat)
+                .children(open_ask)
                 .child(return_btn)
                 .child(done_btn)
         }
@@ -716,8 +746,14 @@ pub(super) fn card(
             .flex()
             .items_center()
             .gap(SPACE_1)
-            .children(open_chat)
-            .child(go),
+            .children(open_ask)
+            .map(|buttons| match org_request {
+                Some(_) => buttons
+                    .child(settle("reject", t!("Reject"), Variant::Ghost))
+                    .children(change)
+                    .child(settle("approve", t!("Approve"), Variant::Primary)),
+                None => buttons.child(go),
+            }),
     };
     let snooze = snooze_control(call, bench, "call-card", 26., cx);
     let foot = div()
@@ -756,10 +792,12 @@ pub(super) fn card(
 
 pub(super) const SPACE_3_PX: gpui_kit::Pixels = theme::SPACE_3;
 
-/// Who asks `call`, how long ago, and whom it is about, with `tail` at the end of the line.
+/// Who asks `call`, from `place` when nothing near it says so, how long ago, and whom it is about,
+/// with `tail` at the end of the line.
 pub(super) fn who(
     call: &PersonCall,
     through: Through,
+    place: Option<&super::popover::CallPlace>,
     tail: Option<AnyElement>,
     cx: &mut App,
 ) -> gpui_kit::Div {
@@ -807,8 +845,12 @@ pub(super) fn who(
                 cx,
             ))
         })
+        .when_some(place, |who, place| {
+            who.child(div().text_color(t.text_disabled).child("·"))
+                .child(place.tag(12., cx).text_color(t.text_secondary))
+        })
         .child(div().text_color(t.text_disabled).child("·"))
-        .child(ui::time::age(call.raised_at))
+        .child(div().flex_none().child(prose::age(call)))
         .when_some(call.about.as_ref(), |who, about| {
             who.child(div().text_color(t.text_disabled).child("·"))
                 .child(t!("about"))
@@ -832,7 +874,7 @@ pub(super) fn context_words(call: &PersonCall) -> Option<String> {
             "{} {} {}",
             brief.tried, brief.shows, brief.cannot_undo
         )),
-        None => call.context.clone(),
+        None => (call.context.clone()).filter(|context| *context != call.question),
     }
 }
 

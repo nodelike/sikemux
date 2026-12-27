@@ -1,0 +1,21 @@
+{
+  "triggerId": "trg_daily_standup_01",
+  "scopeId": "personal:user_2abc",
+  "kind": "daily",
+  "scheduleSpec": {
+    "minute": 540,
+    "weekdays": [1, 2, 3, 4, 5]
+  },
+  "timezone": "Asia/Kolkata",
+  "nextFireAt": "2026-12-28T03:30:00.000Z",
+  "misfirePolicy": "fire_once",
+  "requiredCapabilities": ["browser"],
+  "preferredHostKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "targetKind": "chief",
+  "epoch": 1,
+  "sealedSpec": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5",
+  "enabled": true,
+  "pausedReason": null,
+  "updatedAt": "2026-12-26T12:00:00.000Z",
+  "deletedAt": null
+}

@@ -26,9 +26,8 @@ use gpui_kit::{
     RenderImage, Resource, SharedString, Size, StatefulInteractiveElement, Style as LayoutStyle,
     Styled, StyledImage, SvgSize, WeakEntity, Window,
 };
-use tokio::sync::mpsc;
 
-use crate::core::{Ask, Target};
+use crate::core::{Asks, Target};
 use crate::icons::Icon;
 use crate::reads::Read;
 use crate::theme;
@@ -56,11 +55,11 @@ pub enum Picture {
 pub struct Remote {
     url: SharedString,
     stashed: bool,
-    asks: mpsc::UnboundedSender<Ask>,
+    asks: Asks,
 }
 
 impl Remote {
-    pub fn new(url: impl Into<SharedString>, asks: mpsc::UnboundedSender<Ask>) -> Self {
+    pub fn new(url: impl Into<SharedString>, asks: Asks) -> Self {
         Remote {
             url: url.into(),
             stashed: false,
@@ -69,7 +68,7 @@ impl Remote {
     }
 
     /// The picture stash item `id` holds.
-    pub fn stashed(id: impl Into<SharedString>, asks: mpsc::UnboundedSender<Ask>) -> Self {
+    pub fn stashed(id: impl Into<SharedString>, asks: Asks) -> Self {
         Remote {
             url: id.into(),
             stashed: true,
@@ -490,7 +489,7 @@ impl AccountPicture {
     }
 
     /// Asks the core for the picture named `hash` when it is not the one held.
-    pub fn follow(&mut self, hash: Option<String>, asks: &mpsc::UnboundedSender<Ask>) {
+    pub fn follow(&mut self, hash: Option<String>, asks: &Asks) {
         if hash == self.hash {
             return;
         }
@@ -512,7 +511,38 @@ impl AccountPicture {
 
 enum LogoState {
     Loading,
-    Ready(Option<Arc<Image>>),
+    Ready(Option<OrgLogo>),
+}
+
+/// An org's logo as it is drawn.
+#[derive(Clone)]
+pub struct OrgLogo {
+    pub image: Arc<Image>,
+    /// Mostly near-white over nothing, so a light theme's surface would swallow it.
+    pub pale: bool,
+}
+
+impl OrgLogo {
+    /// Reads every pixel, so a window makes one off its main thread.
+    pub fn new(image: Arc<Image>) -> Self {
+        let pale = image::load_from_memory(&image.bytes)
+            .is_ok_and(|decoded| is_pale(&decoded.into_rgba8()));
+        Self { image, pale }
+    }
+}
+
+fn is_pale(pixels: &image::RgbaImage) -> bool {
+    let (mut seen, mut white, mut clear) = (0u64, 0u64, 0u64);
+    for image::Rgba([r, g, b, alpha]) in pixels.pixels() {
+        match alpha {
+            0..=127 => clear += 1,
+            _ => {
+                seen += 1;
+                white += u64::from(*r.min(g).min(b) >= 200);
+            }
+        }
+    }
+    clear * 20 > seen && white * 2 > seen
 }
 
 #[derive(Default)]
@@ -524,10 +554,10 @@ pub struct OrgLogos {
 impl Global for OrgLogos {}
 
 impl OrgLogos {
-    pub fn image(&self, org_id: &str) -> Option<Arc<Image>> {
+    pub fn logo(&self, org_id: &str) -> Option<OrgLogo> {
         let logo = self.wanted.get(org_id)?;
         match self.logos.get(logo) {
-            Some(LogoState::Ready(image)) => image.clone(),
+            Some(LogoState::Ready(logo)) => logo.clone(),
             _ => None,
         }
     }
@@ -553,13 +583,26 @@ impl OrgLogos {
         fetch
     }
 
-    pub fn finish(&mut self, logo: &str, image: Option<Arc<Image>>) -> bool {
+    pub fn finish(&mut self, logo: &str, read: Option<OrgLogo>) -> bool {
         if !self.wanted.values().any(|wanted| wanted == logo) {
             return false;
         }
-        let loaded = image.is_some();
-        self.logos.insert(logo.to_owned(), LogoState::Ready(image));
+        let loaded = read.is_some();
+        self.logos.insert(logo.to_owned(), LogoState::Ready(read));
         loaded
+    }
+
+    /// Puts a scene's own picture in for `logo`, which its throwaway core does not hold.
+    #[cfg(feature = "drive")]
+    pub fn stage(&mut self, logo: &str, png: &[u8]) -> bool {
+        !matches!(self.logos.get(logo), Some(LogoState::Ready(Some(_))))
+            && self.finish(
+                logo,
+                Some(OrgLogo::new(Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    png.to_vec(),
+                )))),
+            )
     }
 }
 
@@ -793,21 +836,38 @@ fn natural_size(thumb: &Thumb, cx: &mut App) -> Option<Size<Pixels>> {
     Some(natural)
 }
 
+fn dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
+/// Reads an image's pixel dimensions via `Cursor<&[u8]>` so callers share `render_raster_at`'s
+/// image codec instantiations instead of pulling in `BufReader<File>` decoders.
+pub(crate) fn file_dimensions(path: &Path) -> Option<(u32, u32)> {
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.by_ref().take(65_536).read_to_end(&mut bytes).ok()?;
+    if let Some(dims) = dimensions_from_bytes(&bytes) {
+        return Some(dims);
+    }
+    if bytes.len() < 65_536 {
+        return None;
+    }
+    file.read_to_end(&mut bytes).ok()?;
+    dimensions_from_bytes(&bytes)
+}
+
 impl Shrunk {
     /// The picture's size as its header gives it, read without decoding the picture.
     fn header_size(&self) -> Option<Size<Pixels>> {
         let (width, height) = match self {
-            Shrunk::File(path) => image::ImageReader::open(path)
-                .ok()?
-                .with_guessed_format()
-                .ok()?
-                .into_dimensions()
-                .ok()?,
-            Shrunk::Sent(image) => image::ImageReader::new(std::io::Cursor::new(&image.bytes))
-                .with_guessed_format()
-                .ok()?
-                .into_dimensions()
-                .ok()?,
+            Shrunk::File(path) => file_dimensions(path)?,
+            Shrunk::Sent(image) => dimensions_from_bytes(&image.bytes)?,
             Shrunk::Remote(_) => return None,
         };
         Some(size(px(width as f32), px(height as f32)))
@@ -1339,7 +1399,7 @@ impl Workbench {
 }
 
 fn write(
-    asks: &mpsc::UnboundedSender<Ask>,
+    asks: &Asks,
     dir: &Path,
     name: &str,
     base64: String,

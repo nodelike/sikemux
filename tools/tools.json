@@ -15,12 +15,15 @@
     {"name": "page", "description": "Show .md/.html artifacts (preview .html); keep images inline."},
     {"name": "task", "description": "Shared task board (add, claim, update, close)."},
     {"name": "memory", "description": "Persistent rules, knowledge, and decisions (memory_list first)."},
+    {"name": "research", "description": "Save Topic Cards, ingest sources, read untrusted excerpts."},
     {"name": "trigger", "description": "Wake chat on timer, schedule+check, CI, process, agent, mail, webhook."},
     {"name": "mail", "description": "Gmail/IMAP mail: read, draft, approval-gated send."},
     {"name": "vault", "description": "Encrypted secrets, TOTP, payments, docs (blind fill)."},
     {"name": "bug", "description": "Sikemux diagnostics; report only when asked."},
     {"name": "mod", "description": "Read or atomically edit project Mod collections with undo."},
-    {"name": "theme", "description": "Inspect or restyle Sikemux's own UI when asked."}
+    {"name": "theme", "description": "Inspect or restyle Sikemux's own UI when asked."},
+    {"name": "project", "description": "Plan-first Space/Org project management (Space @Chief only)."},
+    {"name": "org", "description": "Org governance: groups, members, grants, requests, audit, fleet, policies, plan/apply."}
   ],
   "tools": [
     {
@@ -918,7 +921,13 @@
           "items": {"type": "string", "minLength": 1, "maxLength": 4096}
         },
         "title": {"type": "string", "minLength": 1, "maxLength": 120},
-        "id": {"description": "Reopen or overwrite artifact id", "type": "string", "minLength": 32, "maxLength": 32}
+        "id": {"description": "Reopen or overwrite artifact id", "type": "string", "minLength": 32, "maxLength": 32},
+        "derivedFrom": {
+          "description": "Provenance refs: {cardId, version} or {sourceId, anchor}",
+          "type": "array",
+          "maxItems": 32,
+          "items": {}
+        }
       },
       "required": []
     },
@@ -1007,7 +1016,7 @@
       "properties": {
         "task": {"description": "Task #", "type": "integer", "minimum": 1},
         "work": {"description": "true: start work asked this turn", "type": "boolean"},
-        "to": {"description": "Name/id (comma-separated) or team", "type": "string", "minLength": 1, "maxLength": 2000},
+        "to": {"description": "Name/id (comma-separated), team, or teammate#@Chief for active A2A", "type": "string", "minLength": 1, "maxLength": 2000},
         "text": {"type": "string", "minLength": 1, "maxLength": 65536},
         "answers": {"description": "Question id that agent asked you", "type": "string", "minLength": 1, "maxLength": 200},
         "why": {"description": "Decision log reason", "type": "string", "minLength": 1, "maxLength": 8192},
@@ -1049,7 +1058,24 @@
         "project": {"description": "Target project (Space @Chief)", "type": "string", "minLength": 1, "maxLength": 4096},
         "resume": {"description": "sessionId or closed remote worker", "type": "string", "minLength": 1, "maxLength": 4096},
         "host": {"description": "Host, auto, or os/arch", "type": "string", "minLength": 1, "maxLength": 200},
-        "uncommitted": {"description": "Carry uncommitted work", "type": "boolean"}
+        "uncommitted": {"description": "Carry uncommitted work", "type": "boolean"},
+        "group": {
+          "description": "Completion barrier group id linking sibling workers",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "groupPolicy": {
+          "description": "best_effort (default) or first_fail",
+          "type": "string",
+          "enum": ["best_effort", "first_fail"]
+        },
+        "groupTimeoutMs": {
+          "description": "Barrier timeout ms (default 600000)",
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 3600000
+        }
       },
       "required": ["title", "prompt"]
     },
@@ -1106,10 +1132,10 @@
       "name": "agent_read",
       "row": {"verb": "read", "kind": "read", "icon": "message", "target": ["{agent}"]},
       "method": "agent.read",
-      "description": "Read an agent or ask a teammate read-only.",
+      "description": "Read an agent, ask a local agent aside, or ask a teammate via active A2A.",
       "properties": {
         "agent": {
-          "description": "Agent name/id, or teammate with question",
+          "description": "Agent name/id, or teammate / teammate#<agent|task> with question",
           "type": "string",
           "minLength": 1,
           "maxLength": 200
@@ -1219,7 +1245,9 @@
           "maxItems": 4,
           "items": {"type": "string", "minLength": 32, "maxLength": 32}
         },
-        "requestId": {"type": "string", "minLength": 32, "maxLength": 32}
+        "requestId": {"type": "string", "minLength": 32, "maxLength": 32},
+        "status": {"type": "string", "enum": ["accepted", "declined", "done"]},
+        "taskId": {"type": "integer", "minimum": 1}
       },
       "required": ["to"],
       "gatewayOnly": true
@@ -1289,7 +1317,7 @@
         },
         "tabId": {"description": "Tab for takeover, or \"simulator\"", "type": "string", "minLength": 1, "maxLength": 128},
         "pick": {"description": "Recommended choice", "type": "string", "minLength": 1, "maxLength": 200},
-        "about": {"description": "Agent whose work it is", "type": "string", "minLength": 1, "maxLength": 200},
+        "about": {"description": "Agent whose work it is (binds to their sole active task)", "type": "string", "minLength": 1, "maxLength": 200},
         "page": {"description": "Artifact page id", "type": "string", "minLength": 32, "maxLength": 32},
         "pages": {
           "description": "Page ids in order",
@@ -1299,8 +1327,8 @@
         },
         "edit": {"description": "Open questionId to edit", "type": "string", "minLength": 1, "maxLength": 64},
         "withdraw": {"description": "With edit: cancel call", "type": "boolean"},
-        "task": {"description": "Task #", "type": "integer", "minimum": 1},
-        "workId": {"description": "Work id (e.g. #7)", "type": "string", "minLength": 1, "maxLength": 64}
+        "task": {"description": "Task # to attach (required for @Chief / multi-task asks)", "type": "integer", "minimum": 1},
+        "workId": {"description": "Work id (e.g. #7) to attach", "type": "string", "minLength": 1, "maxLength": 64}
       },
       "required": []
     },
@@ -1319,7 +1347,8 @@
           "items": {"type": "integer", "minimum": 1}
         },
         "claim": {"type": "boolean"},
-        "lifecycle": {"type": "string", "enum": ["finite", "standing"]}
+        "lifecycle": {"type": "string", "enum": ["finite", "standing"]},
+        "workRequestId": {"description": "Teammate work request id to bind for status pings", "type": "string", "minLength": 32, "maxLength": 32}
       },
       "required": ["title"]
     },
@@ -1370,7 +1399,8 @@
         },
         "parent": {"description": "0: none", "type": "integer", "minimum": 0},
         "asked": {"description": "Close ask # instead of task", "type": "integer", "minimum": 1},
-        "commit": {"description": "Commit that closed it", "type": "string", "minLength": 4, "maxLength": 64}
+        "commit": {"description": "Commit that closed it", "type": "string", "minLength": 4, "maxLength": 64},
+        "workRequestId": {"description": "Teammate work request id to bind for status pings", "type": "string", "minLength": 32, "maxLength": 32}
       },
       "required": []
     },
@@ -1485,6 +1515,61 @@
         "about": {"type": "string", "maxLength": 200},
         "includeSuperseded": {"type": "boolean"},
         "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+      },
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "research_ingest",
+      "row": {"verb": "ingest", "kind": "edit", "icon": "book", "target": ["{title}", "research source"]},
+      "method": "research.ingest",
+      "description": "Save a primary source (projects trusted bodies to mirror).",
+      "properties": {
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "text": {"type": "string", "minLength": 1, "maxLength": 200000},
+        "kind": {"type": "string", "maxLength": 40},
+        "trustClass": {"type": "string", "enum": ["internal_authored", "human_curated", "external_untrusted"]},
+        "scope": {"type": "string", "enum": ["project", "space", "personal", "org"]},
+        "canonicalUrl": {"type": "string", "maxLength": 2048}
+      },
+      "required": ["title", "text"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "research_read_source",
+      "row": {"verb": "read", "kind": "read", "icon": "book", "target": ["{sourceRef}", "{sourceId}", "research source"]},
+      "method": "research.read.source",
+      "description": "Read an anchored/paginated source excerpt (taint-enforced).",
+      "properties": {
+        "sourceRef": {"type": "string", "maxLength": 200},
+        "sourceId": {"type": "string", "maxLength": 128},
+        "anchor": {"type": "string", "maxLength": 64},
+        "charOffset": {"type": "integer", "minimum": 0},
+        "windowChars": {"type": "integer", "minimum": 120, "maximum": 12000}
+      },
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "research_save",
+      "row": {"verb": "save", "kind": "edit", "icon": "book", "target": ["{topicKey}", "{cardId}", "topic card"]},
+      "method": "research.save",
+      "description": "Create, update (deltas or markdown/fromFile CAS), or retire a Topic Card.",
+      "properties": {
+        "cardId": {"type": "string", "maxLength": 128},
+        "topicKey": {"type": "string", "maxLength": 120},
+        "title": {"type": "string", "maxLength": 160},
+        "scope": {"type": "string", "enum": ["project", "space", "personal", "org"]},
+        "triggers": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 120}},
+        "addClaims": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 500}},
+        "addConstraints": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 240}},
+        "addDeadEnds": {"type": "array", "maxItems": 16, "items": {"type": "string", "maxLength": 500}},
+        "sources": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 200}},
+        "markdown": {"type": "string", "maxLength": 65536},
+        "fromFile": {"type": "string", "maxLength": 1024},
+        "baseVersion": {"type": "integer", "minimum": 0},
+        "retire": {"type": "boolean"},
+        "opId": {"type": "string", "maxLength": 128}
       },
       "required": [],
       "gatewayOnly": true
@@ -1937,12 +2022,34 @@
       "name": "sikemux_drive",
       "row": {"verb": "script", "kind": "execute", "icon": "steps", "target": ["{script}"]},
       "method": "sikemux.drive",
-      "description": "Batch multi-step/parallel Sikemux tool + plugin calls via JS Promise.all.",
+      "description": "Batch multi-step/parallel Sikemux tool + plugin calls via JS Promise.all (includes blob.{slice,grep,jq,info}; spills >12 KB).",
       "properties": {
         "script": {"type": "string", "minLength": 1, "maxLength": 40000},
-        "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 115000}
+        "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000}
       },
       "required": ["script"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "blob_read",
+      "row": {"verb": "read blob", "kind": "read", "icon": "file", "target": ["{mode}", "{blob}"]},
+      "method": "blob.read",
+      "description": "Inspect a spilled tool/script output from your session with slice, grep, jq, or info.",
+      "properties": {
+        "blob": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "mode": {"type": "string", "enum": ["slice", "grep", "jq", "info"]},
+        "startLine": {"type": "integer", "minimum": 1},
+        "maxLines": {"type": "integer", "minimum": 1, "maximum": 500},
+        "offsetBytes": {"type": "integer", "minimum": 0},
+        "maxBytes": {"type": "integer", "minimum": 256, "maximum": 8192},
+        "pattern": {"type": "string", "minLength": 1, "maxLength": 512},
+        "regex": {"type": "boolean"},
+        "caseInsensitive": {"type": "boolean"},
+        "contextLines": {"type": "integer", "minimum": 0, "maximum": 5},
+        "maxMatches": {"type": "integer", "minimum": 1, "maximum": 200},
+        "query": {"type": "string", "minLength": 1, "maxLength": 512}
+      },
+      "required": ["blob"],
       "gatewayOnly": true
     },
     {
@@ -1961,6 +2068,287 @@
         "mode": {"type": "string", "enum": ["unblock", "plan_check", "second_opinion"]}
       },
       "required": ["question"]
+    },
+    {
+      "name": "project_list",
+      "row": {"verb": "list", "kind": "read", "icon": "folder", "target": ["{orgId}", "projects"]},
+      "method": "project.list",
+      "offered": "space_chief",
+      "description": "List Space/org projects with RBAC capabilities, activity, and grouping hints.",
+      "properties": {
+        "refreshCatalog": {"type": "boolean", "description": "Conditional ETag catalog refresh"},
+        "includeArchived": {"type": "boolean"},
+        "includeGroupingHints": {"type": "boolean"},
+        "orgId": {"type": "string", "minLength": 1, "maxLength": 128}
+      },
+      "required": []
+    },
+    {
+      "name": "project_plan",
+      "row": {"verb": "plan", "kind": "read", "icon": "folder", "target": ["{summary}", "project changes"]},
+      "method": "project.plan",
+      "offered": "space_chief",
+      "description": "Dry-run, validate RBAC/boundaries, order operations, and preview diffs.",
+      "properties": {
+        "summary": {"type": "string", "maxLength": 200},
+        "operations": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "properties": {
+              "op": {
+                "type": "string",
+                "enum": [
+                  "create",
+                  "rename",
+                  "attach_repo",
+                  "detach_repo",
+                  "set_primary_repo",
+                  "merge",
+                  "connect_org",
+                  "keep_local",
+                  "publish_org",
+                  "org_update",
+                  "org_attach_repo",
+                  "org_detach_repo",
+                  "org_archive",
+                  "org_restore"
+                ]
+              },
+              "scope": {"type": "string", "enum": ["local", "org"]},
+              "ref": {"type": "string", "maxLength": 64},
+              "projectId": {"type": "string", "maxLength": 128},
+              "targetProjectId": {"type": "string", "maxLength": 128},
+              "sourceProjectIds": {
+                "type": "array",
+                "maxItems": 16,
+                "items": {"type": "string", "maxLength": 128}
+              },
+              "orgId": {"type": "string", "maxLength": 128},
+              "orgProjectId": {"type": "string", "maxLength": 128},
+              "orgRepoId": {"type": "string", "maxLength": 128},
+              "name": {"type": "string", "minLength": 1, "maxLength": 120},
+              "slug": {"type": "string", "minLength": 1, "maxLength": 80},
+              "description": {"type": "string", "maxLength": 500},
+              "defaultAccess": {"type": "string", "enum": ["all_members", "assigned_only"]},
+              "discoverable": {"type": "boolean"},
+              "folder": {"type": "string", "maxLength": 4096},
+              "initGit": {"type": "boolean"},
+              "repoPath": {"type": "string", "maxLength": 4096},
+              "repoId": {"type": "string", "maxLength": 128},
+              "alias": {"type": "string", "maxLength": 120},
+              "provider": {
+                "type": "string",
+                "enum": ["github", "bitbucket_cloud", "bitbucket_dc", "gitlab", "generic"]
+              },
+              "remoteUrl": {"type": "string", "maxLength": 2048},
+              "repoSlug": {"type": "string", "maxLength": 256},
+              "defaultBranch": {"type": "string", "maxLength": 128},
+              "isPrimary": {"type": "boolean"},
+              "repos": {
+                "type": "array",
+                "maxItems": 32,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "provider": {
+                      "type": "string",
+                      "enum": ["github", "bitbucket_cloud", "bitbucket_dc", "gitlab", "generic"]
+                    },
+                    "remoteUrl": {"type": "string", "maxLength": 2048},
+                    "repoSlug": {"type": "string", "maxLength": 256},
+                    "alias": {"type": "string", "maxLength": 120},
+                    "defaultBranch": {"type": "string", "maxLength": 128},
+                    "isPrimary": {"type": "boolean"}
+                  },
+                  "required": ["provider", "remoteUrl", "repoSlug"]
+                }
+              },
+              "primary": {"type": "boolean"},
+              "stopChief": {"type": "boolean"}
+            },
+            "required": ["op"]
+          }
+        }
+      },
+      "required": ["operations"]
+    },
+    {
+      "name": "project_apply",
+      "row": {"verb": "apply", "kind": "edit", "icon": "folder", "target": ["{planId}", "project plan"]},
+      "method": "project.apply",
+      "offered": "space_chief",
+      "description": "Apply a validated planId (blocks on human approval for bulk, merge, or org writes).",
+      "properties": {
+        "planId": {"type": "string", "minLength": 1, "maxLength": 128},
+        "stateRevision": {"type": "string", "minLength": 1, "maxLength": 128}
+      },
+      "required": ["planId"]
+    },
+    {
+      "name": "project_undo",
+      "row": {"verb": "undo", "kind": "edit", "icon": "folder", "target": ["{batchUndoToken}", "project changes"]},
+      "method": "project.undo",
+      "offered": "space_chief",
+      "description": "Roll back reversible local ops from a batchUndoToken in reverse order.",
+      "properties": {
+        "batchUndoToken": {"type": "string", "minLength": 1, "maxLength": 128}
+      },
+      "required": ["batchUndoToken"]
+    },
+    {
+      "name": "org_roster",
+      "row": {"verb": "list", "kind": "read", "icon": "briefcase", "target": ["org roster"]},
+      "method": "org.roster",
+      "offered": "org_space_chief",
+      "description": "Org summary, role, seats, counts, capabilities.",
+      "properties": {},
+      "required": []
+    },
+    {
+      "name": "org_groups",
+      "row": {"verb": "list", "kind": "read", "icon": "agents", "target": ["{groupId}", "org groups"]},
+      "method": "org.groups",
+      "offered": "org_space_chief",
+      "description": "List org groups or inspect one by groupId.",
+      "properties": {
+        "groupId": {"type": "string", "minLength": 1, "maxLength": 128}
+      },
+      "required": []
+    },
+    {
+      "name": "org_members",
+      "row": {"verb": "list", "kind": "read", "icon": "user", "target": ["org members"]},
+      "method": "org.members",
+      "offered": "org_space_chief",
+      "description": "List org members and optional pending invites.",
+      "properties": {
+        "includeInvites": {"type": "boolean"}
+      },
+      "required": []
+    },
+    {
+      "name": "org_grants",
+      "row": {"verb": "list", "kind": "read", "icon": "check", "target": ["{projectId}", "{groupId}", "{memberId}", "org grants"]},
+      "method": "org.grants",
+      "offered": "org_space_chief",
+      "description": "List grants by projectId, groupId, or memberId.",
+      "properties": {
+        "projectId": {"type": "string", "minLength": 1, "maxLength": 128},
+        "groupId": {"type": "string", "minLength": 1, "maxLength": 128},
+        "memberId": {"type": "string", "minLength": 1, "maxLength": 128}
+      },
+      "required": []
+    },
+    {
+      "name": "org_requests",
+      "row": {"verb": "list", "kind": "read", "icon": "board", "target": ["{status}", "org requests"]},
+      "method": "org.requests",
+      "offered": "org_space_chief",
+      "description": "List project and repo requests.",
+      "properties": {
+        "status": {"type": "string", "enum": ["pending", "approved", "rejected", "denied", "cancelled", "all"]},
+        "kind": {"type": "string", "enum": ["all", "project", "repo", "create_project", "attach_repo", "access_project"]},
+        "mine": {"type": "boolean"}
+      },
+      "required": []
+    },
+    {
+      "name": "org_audit",
+      "row": {"verb": "list", "kind": "read", "icon": "board", "target": ["org audit log"]},
+      "method": "org.audit",
+      "offered": "org_space_chief",
+      "description": "Paginated unified org, governance, and break-glass audit log.",
+      "properties": {
+        "cursor": {"type": "string", "maxLength": 128},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 50}
+      },
+      "required": []
+    },
+    {
+      "name": "org_fleet",
+      "row": {"verb": "list", "kind": "read", "icon": "terminal", "target": ["{section}", "org fleet"]},
+      "method": "org.fleet",
+      "offered": "org_space_chief",
+      "description": "Read sheds, active runs, execution leases, and pending devices.",
+      "properties": {
+        "section": {"type": "string", "enum": ["all", "sheds", "leases", "devices"]},
+        "projectId": {"type": "string", "minLength": 1, "maxLength": 128}
+      },
+      "required": []
+    },
+    {
+      "name": "org_policies",
+      "row": {"verb": "list", "kind": "read", "icon": "check", "target": ["{section}", "org policies"]},
+      "method": "org.policies",
+      "offered": "org_space_chief",
+      "description": "Read org/RBAC/autonomy policies, OIDC mappings, repos, git connections, federations.",
+      "properties": {
+        "section": {"type": "string", "enum": ["all", "policy", "rbac", "autonomy", "oidc", "repos", "git", "federations"]}
+      },
+      "required": []
+    },
+    {
+      "name": "org_plan",
+      "row": {"verb": "plan", "kind": "read", "icon": "briefcase", "target": ["{summary}", "org changes"]},
+      "method": "org.plan",
+      "offered": "org_space_chief",
+      "description": "Validate ops, tier, blast radius, and diff before apply.",
+      "properties": {
+        "summary": {"type": "string", "maxLength": 200},
+        "ops": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "description": "Org ops (group_*, grant_*, *_request_*, invite_*, member_*, project_break_glass, shed_*, lease_takeover, device_*, repo_rule_*, git_connection_delete, federation_*)",
+          "items": {"type": "object"}
+        }
+      },
+      "required": ["ops"]
+    },
+    {
+      "name": "org_apply",
+      "row": {"verb": "apply", "kind": "edit", "icon": "briefcase", "target": ["{planId}", "org plan"]},
+      "method": "org.apply",
+      "offered": "org_space_chief",
+      "description": "Execute planId (Tier B blocks on human approval).",
+      "properties": {
+        "planId": {"type": "string", "minLength": 1, "maxLength": 128},
+        "stateRevision": {"type": "string", "minLength": 1, "maxLength": 128}
+      },
+      "required": ["planId", "stateRevision"]
+    },
+    {
+      "name": "org_project_access",
+      "row": {"verb": "manage", "kind": "edit", "icon": "briefcase", "target": ["{op}", "project org access"]},
+      "method": "org.project.access",
+      "offered": "org_project_chief",
+      "gatewayOnly": true,
+      "description": "Org-linked project access: directory lookup, own grants/requests/sheds, request filing, own-project grant plan/apply.",
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": ["directory", "grants", "requests", "sheds", "request_access", "request_repo", "plan", "apply"]
+        },
+        "query": {"type": "string", "maxLength": 120},
+        "kind": {"type": "string", "enum": ["groups", "members", "both", "all", "project", "repo", "create_project", "attach_repo", "access_project"]},
+        "status": {"type": "string", "enum": ["pending", "approved", "rejected", "denied", "cancelled", "all"]},
+        "target": {"type": "string", "maxLength": 256},
+        "requestedRole": {"type": "string", "enum": ["viewer", "contributor", "lead"]},
+        "reason": {"type": "string", "maxLength": 500},
+        "summary": {"type": "string", "maxLength": 200},
+        "ops": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {"type": "object"}
+        },
+        "planId": {"type": "string", "minLength": 1, "maxLength": 128},
+        "stateRevision": {"type": "string", "minLength": 1, "maxLength": 128}
+      },
+      "required": ["op"]
     }
   ]
 }

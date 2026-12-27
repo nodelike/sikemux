@@ -144,7 +144,7 @@ pub fn announce(core: &Core) -> RemoteStatus {
     core.changed(What::Read(Topic::Hosts));
     let status = core.remote().status();
     core.changed(What::Event(&Event::Remote {
-        status: status.clone(),
+        status: Box::new(status.clone()),
     }));
     status
 }

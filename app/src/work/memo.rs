@@ -1,20 +1,21 @@
 //! One Work read top to bottom in one column: where it stands and who has it, what it needs
-//! now, what it made, and one Activity line of everything that happened, then a bar to steer
-//! it. No tabs; a block with nothing to say takes no room.
+//! now, what it made, and one Activity line of everything that happened, then the composer
+//! writing about it. No tabs; a block with nothing to say takes no room.
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    div, px, AnyElement, App, Canvas, Context, Div, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 
 use super::list::{button, key_id};
+use sikemux_view::now::AskSaid;
 use sikemux_view::work::{RunOutcome, WorkRun};
 
-use super::model::{Event, Lifecycle, With, WorkItem, WorkState};
-use super::parts::{self, Me};
-use super::{Page, EVENTS, FILES};
+use super::model::{Event, Holder, Lifecycle, With, WorkItem, WorkState};
+use super::parts::{self, Faces};
+use super::{Page, Source, EVENTS, FILES};
 use crate::icons::Icon;
 use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, SPACE_4};
 use crate::ui::{self, Clicks};
@@ -24,6 +25,10 @@ const SIDE_WIDE: f32 = 40.;
 const SIDE_NARROW: f32 = 16.;
 /// A note longer than this reads in a quote card under its line.
 const QUOTE: usize = 120;
+/// Lines of a request shown before the rest folds away.
+const REQUEST_LINES: usize = 3;
+/// A wide guess at a letter's width, so a request that may be cut always offers the rest.
+const LETTER: f32 = 7.;
 
 pub(super) fn memo(
     page: &mut Page,
@@ -32,27 +37,34 @@ pub(super) fn memo(
     cx: &mut Context<Page>,
 ) -> AnyElement {
     let this = cx.entity().downgrade();
-    let me = page.me(cx);
+    let faces = page.faces(cx);
     let narrow = page.is_narrow();
     let side = match narrow {
         true => SIDE_NARROW,
         false => SIDE_WIDE,
     };
-    let composer = steer(page, item, window, cx);
+    let composer = writing(page, item, window, cx);
     let runs = page.runs_of(item, cx);
     let watch = watch_band(item, narrow, side, &this, cx);
     let surface = Tokens::get(cx).surface;
     let activity = item.activity();
     // Each block is its own child of the scroll, so a jump can land on Activity.
-    let mut blocks: Vec<AnyElement> = vec![
-        head(item, &activity, &me, &this, cx).into_any_element(),
-        stage(page, item, &this, cx).into_any_element(),
-    ];
+    let said = page.request_of(item, cx);
+    let (words, drag) = ask_words(page, item, window, cx).unzip();
+    let mut blocks: Vec<AnyElement> =
+        vec![head(item, &activity, &faces, &this, cx).into_any_element()];
+    blocks.extend(
+        stage(page, item, words, said.as_deref(), &this, cx).map(IntoElement::into_any_element),
+    );
+    blocks.extend(
+        said.and_then(|said| request(page, item, &said, side, &this, cx))
+            .map(IntoElement::into_any_element),
+    );
     blocks.extend(wakes(page, item, &this, cx).map(IntoElement::into_any_element));
     blocks.extend(ledger(item, &runs, &this, cx).map(IntoElement::into_any_element));
     blocks.extend(files(page, item, &this, cx).map(IntoElement::into_any_element));
     let activity_at = blocks.len();
-    blocks.extend(timeline(page, &activity, &me, &this, cx).map(IntoElement::into_any_element));
+    blocks.extend(timeline(page, &activity, &faces, &this, cx).map(IntoElement::into_any_element));
     page.activity_at = activity_at;
     let scroll = div()
         .id(SharedString::from(format!("work-memo-{}", page.agent)))
@@ -78,7 +90,16 @@ pub(super) fn memo(
         .flex_col()
         .bg(surface)
         .child(super::width_probe(page, cx))
-        .child(scroll)
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(scroll)
+                .children(drag),
+        )
         .children(watch)
         .children(composer.map(|(owner, view)| {
             let composer = view.into_element().isolated().into_any_element();
@@ -105,12 +126,21 @@ pub(super) fn memo(
 
 /// State, title, then one row that stays the same width however many hands it passed through:
 /// who has it and for how long, everyone else who touched it, and how many hand-offs.
-fn head(item: &WorkItem, activity: &[Event], me: &Me, this: &WeakEntity<Page>, cx: &App) -> Div {
+fn head(
+    item: &WorkItem,
+    activity: &[Event],
+    faces: &Faces,
+    this: &WeakEntity<Page>,
+    cx: &App,
+) -> Div {
     let t = Tokens::get(cx);
-    let (with, since) = item.with();
+    let with = item.with();
     let besides = match &with {
-        With::Holder(holder) => Some(holder),
-        With::Outside { .. } => None,
+        Some((With::Holder(holder), _)) => Some(holder),
+        // An agent's face here would read as somebody having it; Activity names who began it.
+        Some((With::Nobody, _)) => Some(&Holder::Agents),
+        Some(_) => None,
+        None => item.finisher().map(|(who, _)| who),
     };
     let others = item.participants(besides);
     let handoffs = item.handoffs();
@@ -118,34 +148,50 @@ fn head(item: &WorkItem, activity: &[Event], me: &Me, this: &WeakEntity<Page>, c
         .into_iter()
         .flatten()
         .collect();
-    let holder = div()
-        .flex()
-        .items_center()
-        .gap(SPACE_1H)
-        .min_w_0()
-        .child(div().text_color(t.text_tertiary).child(t!("With")))
-        .child(parts::with_face(&with, 20., me, cx))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_primary)
-                .child(parts::with_words(&with)),
-        )
-        .when(matches!(with, With::Outside { .. }), |it| {
-            it.child(parts::external_tag(cx))
-        })
-        .when(item.state != WorkState::Done, |it| {
-            it.child(
+    let holder = div().flex().items_center().gap(SPACE_1H).min_w_0();
+    let quiet = |words: String| {
+        div()
+            .text_color(t.text_tertiary)
+            .font_features(theme::tabular())
+            .child(words)
+    };
+    let holder = match (&with, item.finisher()) {
+        (Some((with, since)), _) => holder
+            .child(quiet(t!("With").to_owned()))
+            .child(match with {
+                With::Holder(who) => parts::named_face(who, item.with_agent(), 20., faces, cx),
+                _ => parts::with_face(with, 20., &faces.me, cx),
+            })
+            .child(
                 div()
-                    .text_color(t.text_tertiary)
-                    .font_features(theme::tabular())
-                    .child(format!("· {}", ui::time::age(since))),
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_primary)
+                    .child(match with {
+                        With::Holder(who) => parts::named_words(who, item.with_agent()),
+                        _ => parts::with_words(with),
+                    }),
             )
-        });
+            .when(matches!(with, With::Outside { .. }), |it| {
+                it.child(parts::external_tag())
+            })
+            .child(quiet(format!("· {}", ui::time::age(*since)))),
+        (None, Some((who, agent))) => holder
+            .child(quiet(t!("Done by").to_owned()))
+            .child(parts::named_face(who, agent, 20., faces, cx))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(t.text_secondary)
+                    .child(parts::named_words(who, agent)),
+            )
+            .child(quiet(format!("· {}", parts::ago(item.since)))),
+        (None, None) => holder.child(quiet(parts::ago(item.since))),
+    };
     let divider = || div().w(px(1.)).h(px(14.)).bg(t.line);
-    let pile = parts::facepile(&others, 20., me, cx);
+    let pile = parts::facepile(&others, 20., &faces.me, cx);
     let jump = (handoffs > 0 && !activity.is_empty()).then(|| {
         let this = this.clone();
         let words = match handoffs {
@@ -175,7 +221,7 @@ fn head(item: &WorkItem, activity: &[Event], me: &Me, this: &WeakEntity<Page>, c
                 .items_center()
                 .gap(SPACE_2)
                 .child(parts::state_pill(item, cx))
-                .children(parts::standing_tag(item, cx))
+                .children(parts::standing_tag(item))
                 .when(!place.is_empty(), |it| {
                     it.child(
                         div()
@@ -209,22 +255,218 @@ fn head(item: &WorkItem, activity: &[Event], me: &Me, this: &WeakEntity<Page>, c
         )
 }
 
-/// What the Work needs now and the buttons that do it, shaped by its state alone.
-fn stage(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div {
+/// What the Work needs now and the buttons that do it, shaped by its state alone. Work nobody
+/// has says so in the head, and there is nothing to do or open.
+fn stage(
+    page: &Page,
+    item: &WorkItem,
+    words: Option<Div>,
+    said: Option<&[AskSaid]>,
+    this: &WeakEntity<Page>,
+    cx: &App,
+) -> Option<Div> {
     match item.state {
-        WorkState::NeedsYou if item.snoozed_until.is_none() => ask_card(page, item, this, cx),
-        _ => strip(page, item, this, cx),
+        WorkState::NeedsYou if item.snoozed_until.is_none() => {
+            Some(ask_card(page, item, words, this, cx))
+        }
+        WorkState::WithOthers if item.unowned() => None,
+        _ => Some(strip(page, item, said, this, cx)),
     }
 }
 
+/// `text` on one line.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What was asked for, in the asker's own words, then whatever was said under it since. None
+/// when it only repeats the title.
+fn request(
+    page: &Page,
+    item: &WorkItem,
+    said: &[AskSaid],
+    side: f32,
+    this: &WeakEntity<Page>,
+    cx: &mut App,
+) -> Option<Div> {
+    let t = Tokens::get(cx).clone();
+    let (text, images, later) = match said.split_first() {
+        Some((first, later)) => (first.text.trim().to_owned(), &first.images[..], later),
+        None => (item.request.clone()?, &[][..], &[][..]),
+    };
+    if images.is_empty() && later.is_empty() && one_line(&text) == one_line(&item.title) {
+        return None;
+    }
+    let from = match (&item.requester, &item.requester_agent) {
+        _ if said.is_empty() => None,
+        (Holder::You, _) => Some(t!("from you").to_owned()),
+        (who, agent) => Some(t!(
+            "from {name}",
+            name = parts::named_words(who, agent.as_deref())
+        )),
+    };
+    let room = (page.pane_width.get() - side * 2.).clamp(200., COLUMN) - 28.;
+    let letters = (room / LETTER).max(1.) as usize;
+    let lines: usize = (text.lines())
+        .map(|line| line.chars().count().div_ceil(letters).max(1))
+        .sum();
+    let long = lines > REQUEST_LINES;
+    let open = page.request_open;
+    let pictures = |at: usize, images: &[String], cx: &mut App| {
+        let thumbs: Vec<Div> = (images.iter().enumerate())
+            .map(|(nth, path)| {
+                crate::picture::thumb(
+                    SharedString::from(format!("work-request-{at}-{nth}")),
+                    crate::picture::Picture::File(path.into()),
+                    px(120.),
+                    px(80.),
+                    page.bench.clone(),
+                    t.text_tertiary,
+                    None,
+                    cx,
+                )
+            })
+            .collect();
+        (!thumbs.is_empty()).then(|| div().flex().flex_wrap().gap(SPACE_1H).children(thumbs))
+    };
+    let mut card = div()
+        .mt(SPACE_2)
+        .px(px(13.))
+        .py(px(11.))
+        .flex()
+        .flex_col()
+        .gap(SPACE_2)
+        .rounded(theme::radius_3())
+        .border_1()
+        .border_color(t.line)
+        .bg(t.surface_sunken)
+        .text_size(theme::ui_text(theme::TEXT_SM))
+        .line_height(theme::ui_text(20.))
+        .text_color(t.text_primary)
+        .when(!text.is_empty(), |it| {
+            it.child(match long && !open {
+                true => (div().line_clamp(REQUEST_LINES).text_ellipsis()).child(one_line(&text)),
+                false => div().child(text),
+            })
+        })
+        .children(pictures(0, images, cx));
+    if open {
+        for (at, said) in later.iter().enumerate() {
+            let kind = match said.call {
+                Some(_) => t!("Answered"),
+                None => t!("Follow-up"),
+            };
+            card = card.child(
+                div()
+                    .pt(SPACE_2)
+                    .flex()
+                    .flex_col()
+                    .gap(SPACE_1)
+                    .border_t_1()
+                    .border_color(t.line_soft)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_color(t.text_tertiary)
+                            .child(kind)
+                            .child(parts::stamp(parts::ago(said.at), cx)),
+                    )
+                    .children((said.call.as_ref()).map(|call| {
+                        (div().text_color(t.text_tertiary)).child(call.question.clone())
+                    }))
+                    .when(!said.text.trim().is_empty(), |it| {
+                        it.child(div().child(said.text.trim().to_owned()))
+                    })
+                    .children(pictures(at + 1, &said.images, cx)),
+            );
+        }
+    }
+    let more = (long || !later.is_empty()).then(|| {
+        let this = this.clone();
+        let words = match open {
+            true => t!("Show less"),
+            false => t!("Show all"),
+        };
+        div().flex().child(
+            div()
+                .id("work-request-all")
+                .role(Role::Button)
+                .aria_label(SharedString::from(words))
+                .test_support()
+                .cursor_pointer()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.accent)
+                .hover(|it| it.text_color(t.text_primary))
+                .child(words)
+                .clicks(move |_, _, cx| {
+                    let _ = this.update(cx, |page, cx| {
+                        page.request_open = !page.request_open;
+                        cx.notify();
+                    });
+                }),
+        )
+    });
+    Some(
+        div()
+            .child(
+                parts::section_head(t!("Request"), None, cx)
+                    .children(from.map(|from| div().text_color(t.text_tertiary).child(from))),
+            )
+            .child(card.children(more)),
+    )
+}
+
+/// The words of the ask waiting on the person, and the layer that follows a drag across them.
+fn ask_words(
+    page: &mut Page,
+    item: &WorkItem,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<(Div, Canvas<()>)> {
+    if item.state != WorkState::NeedsYou || item.snoozed_until.is_some() {
+        return None;
+    }
+    let scroll = page.memo_scroll.clone();
+    (page.ask).draw(
+        item.call.as_deref()?,
+        &item.title,
+        &page.bench,
+        scroll,
+        window,
+        cx,
+    )
+}
+
 /// The question put to the person, why, what each answer means, and the answers.
-fn ask_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div {
+fn ask_card(
+    page: &Page,
+    item: &WorkItem,
+    words: Option<Div>,
+    this: &WeakEntity<Page>,
+    cx: &App,
+) -> Div {
     let t = Tokens::get(cx);
     let id = key_id(&item.key);
-    let question = (item.ask.clone()).unwrap_or_else(|| item.title.clone());
-    let context = (item.context.clone())
-        .filter(|context| *context != question)
-        .map(|context| parts::prose(context, 12, cx));
+    let words = words.unwrap_or_else(|| {
+        let context = (item.context.clone())
+            .filter(|context| *context != item.title)
+            .map(|context| parts::prose(context, 12, cx));
+        div()
+            .flex()
+            .flex_col()
+            .gap(SPACE_2)
+            .child(
+                div()
+                    .text_size(theme::ui_text(theme::TEXT_MD))
+                    .line_height(theme::ui_text(21.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_primary)
+                    .child(item.title.clone()),
+            )
+            .children(context)
+    });
     let details: Vec<Div> = (item.choices.iter())
         .filter_map(|choice| {
             let detail = choice.detail.as_ref()?;
@@ -280,24 +522,16 @@ fn ask_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> 
                         .rounded_full()
                         .bg(t.warn),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(theme::ui_text(theme::TEXT_MD))
-                        .line_height(theme::ui_text(21.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_primary)
-                        .child(question),
-                )
-                .children(parts::trust_badge(item.production, cx)),
+                .child(words.flex_1().min_w_0())
+                .children(parts::trust_badge(item.production)),
         )
-        .children(context)
         .when(!details.is_empty(), |it| it.child(div().children(details)))
         .children(runs_line(item, cx))
         .child(answers(item, proof_open, this, cx))
         .when(proof_open, |it| it.child(proof(item, cx)))
-        .children(source_button(item, &id, this).map(|btn| div().ml(px(-9.)).flex().child(btn)))
+        .children(
+            source_button(page, item, &id, this).map(|btn| div().ml(px(-9.)).flex().child(btn)),
+        )
 }
 
 /// What a yes sets off outside, said before the buttons that give it.
@@ -417,35 +651,48 @@ fn proof(item: &WorkItem, cx: &App) -> Div {
         }))
 }
 
-fn source_button(item: &WorkItem, id: &str, this: &WeakEntity<Page>) -> Option<ui::Button> {
-    let words = if item.call.is_some() {
-        t!("Open in Asks")
-    } else if item.task.is_some()
-        || item
-            .external_url
-            .as_deref()
-            .is_some_and(|url| url.starts_with("https://") || url.starts_with("http://"))
-    {
-        t!("Open")
-    } else {
-        return None;
+fn source_button(
+    page: &Page,
+    item: &WorkItem,
+    id: &str,
+    this: &WeakEntity<Page>,
+) -> Option<ui::Button> {
+    let source = page.source_of(item)?;
+    let (words, icon) = match &source {
+        Source::Ask(_) => (t!("Open ask"), Icon::Bell),
+        Source::Chat(_) => (t!("Open chat"), Icon::Message),
+        Source::Link(_) => (t!("Open link"), Icon::ExternalLink),
     };
-    let (this, work) = (this.clone(), item.clone());
+    let this = this.clone();
     Some(
         button(&format!("{id}-source"), words, ui::Variant::Ghost)
-            .icon(Icon::Window)
+            .icon(icon)
             .on_click(move |_, _, cx| {
-                let _ = this.update(cx, |page, cx| page.open_source(&work, cx));
+                let _ = this.update(cx, |page, cx| page.open_source(&source, cx));
             }),
     )
 }
 
 /// A one-line card for Work that needs nothing from the person now: its mark, the core's line,
 /// and the one button it may carry.
-fn strip(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div {
+fn strip(
+    page: &Page,
+    item: &WorkItem,
+    said: Option<&[AskSaid]>,
+    this: &WeakEntity<Page>,
+    cx: &App,
+) -> Div {
     let t = Tokens::get(cx);
     let id = key_id(&item.key);
     let line = Some(item.line.clone()).filter(|line| !line.trim().is_empty());
+    let live = page.is_live(item, cx);
+    // The core's line for Work on the move is its request cut short, which sits right below.
+    let asked = (said.and_then(|said| said.first())).map(|first| one_line(&first.text));
+    let repeats = |line: &str| {
+        let line = one_line(line.trim_end_matches('…'));
+        (asked.iter().chain([&item.title])).any(|told| told.starts_with(&line))
+    };
+    let check = || (item.can_check).then(|| check_button(page, item, this).into_any_element());
     let (mark, words, note): (AnyElement, String, Option<AnyElement>) = match item.state {
         WorkState::NeedsYou => (
             ui::icon(Icon::Clock, 14.)
@@ -466,9 +713,14 @@ fn strip(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div
             }),
         ),
         WorkState::Running => (
-            crate::ui::sign_in::spinner("work-live", cx),
-            line.clone().unwrap_or_else(|| t!("Running").to_owned()),
-            Some(
+            match live {
+                true => crate::ui::sign_in::spinner("work-live", cx),
+                false => parts::state_mark(item.state, 14., cx),
+            },
+            (line.clone())
+                .filter(|line| !repeats(line))
+                .unwrap_or_else(|| t!("In progress").to_owned()),
+            live.then(|| {
                 div()
                     .flex()
                     .items_center()
@@ -477,27 +729,22 @@ fn strip(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div
                     .text_color(t.accent)
                     .child(div().size(px(6.)).rounded_full().bg(t.accent))
                     .child(t!("Live"))
-                    .into_any_element(),
-            ),
+                    .into_any_element()
+            }),
         ),
         WorkState::WithOthers => (
             parts::state_mark(item.state, 14., cx),
             line.clone().unwrap_or_else(|| {
                 t!("Nothing is needed from you until it comes back.").to_owned()
             }),
-            None,
+            check(),
         ),
-        WorkState::BlockedExternal => {
-            let check = (item.blocker.as_ref())
-                .filter(|blocker| blocker.can_check_now)
-                .map(|_| check_button(page, item, this).into_any_element());
-            (
-                parts::state_mark(item.state, 14., cx),
-                line.clone()
-                    .unwrap_or_else(|| t!("Waiting outside").to_owned()),
-                check,
-            )
-        }
+        WorkState::BlockedExternal => (
+            parts::state_mark(item.state, 14., cx),
+            line.clone()
+                .unwrap_or_else(|| t!("Waiting outside").to_owned()),
+            check(),
+        ),
         WorkState::Watching => (
             parts::state_mark(item.state, 14., cx),
             (item.standing.as_ref())
@@ -567,7 +814,7 @@ fn strip(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div
                 )
                 .children(note.map(|note| div().flex_none().child(note)))
                 .children(
-                    source_button(item, &id, this)
+                    source_button(page, item, &id, this)
                         .map(|btn| div().flex_none().mr(px(-6.)).child(btn)),
                 ),
         )
@@ -576,10 +823,7 @@ fn strip(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div
 
 /// When the core last looked outside, and when it looks next.
 fn blocker_note(item: &WorkItem, cx: &App) -> Option<Div> {
-    let blocker = item
-        .blocker
-        .as_ref()
-        .filter(|_| item.state == WorkState::BlockedExternal)?;
+    let blocker = item.blocker.as_ref()?;
     let words = match (blocker.last_checked_at, blocker.next_check_at) {
         (Some(last), _) => t!("Checked {when}", when = parts::ago(last)),
         (None, Some(next)) => t!("Next check {time}", time = ui::time::clock(next)),
@@ -701,7 +945,7 @@ fn wakes(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Opt
                     .text_ellipsis()
                     .child(words),
             )
-            .when(inherited, |it| it.child(quiet_tag(t!("Inherited"), cx)))
+            .when(inherited, |it| it.child(ui::Tag::new(t!("Inherited"))))
             .children(right.map(|right| parts::stamp(right, cx)))
     };
     let mut card = div()
@@ -805,19 +1049,6 @@ fn wakes(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Opt
         }
     }
     Some(card)
-}
-
-fn quiet_tag(words: &'static str, cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    div()
-        .flex_none()
-        .px(SPACE_1)
-        .rounded(theme::radius_2())
-        .border_1()
-        .border_color(t.line)
-        .text_size(theme::ui_text(theme::TEXT_3XS_H))
-        .text_color(t.text_tertiary)
-        .child(words)
 }
 
 /// A standing Work's recent runs, newest first: how each ended, what it saw, and the Work it
@@ -1070,7 +1301,7 @@ fn files(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Opt
     };
     let rows = (item.outputs.iter().take(shown).enumerate()).map(|(at, output)| {
         let (this, page_id, work) = (this.clone(), output.page.clone(), item.clone());
-        let title = (output.title.clone()).unwrap_or_else(|| t!("Page").to_owned());
+        let title = (output.title.clone()).unwrap_or_else(|| t!("Artifact").to_owned());
         div()
             .id(SharedString::from(format!("work-output-{at}")))
             .role(Role::Button)
@@ -1150,7 +1381,7 @@ fn files(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Opt
 fn timeline(
     page: &Page,
     activity: &[Event],
-    me: &Me,
+    faces: &Faces,
     this: &WeakEntity<Page>,
     cx: &App,
 ) -> Option<Div> {
@@ -1250,16 +1481,17 @@ fn timeline(
             .child(
                 div().mt(SPACE_2).flex().flex_col().gap(SPACE_3).children(
                     (picked.into_iter().take(shown))
-                        .map(|(at, event)| event_row(event, Some(at) == oldest, me, cx)),
+                        .map(|(at, event)| event_row(event, Some(at) == oldest, faces, cx)),
                 ),
             )
             .children(earlier),
     )
 }
 
-fn event_row(event: &Event, first: bool, me: &Me, cx: &App) -> Div {
+fn event_row(event: &Event, first: bool, faces: &Faces, cx: &App) -> Div {
     let t = Tokens::get(cx);
-    let who = parts::holder_words(&event.who);
+    let agent = event.agent.as_deref();
+    let who = parts::named_words(&event.who, agent);
     let strong = |words: String| {
         div()
             .font_weight(FontWeight::MEDIUM)
@@ -1273,6 +1505,7 @@ fn event_row(event: &Event, first: bool, me: &Me, cx: &App) -> Div {
         .is_some_and(|note| note.chars().count() > QUOTE);
     let (mark, line): (Div, Div) = match &event.handoff {
         Some(handoff) => {
+            let from = parts::named_words(&handoff.from, handoff.from_agent.as_deref());
             let mut line = div()
                 .flex()
                 .flex_wrap()
@@ -1287,9 +1520,9 @@ fn event_row(event: &Event, first: bool, me: &Me, cx: &App) -> Div {
                         true => t!(
                             "· {held} with {from}",
                             held = ui::time::total(handoff.held as f64),
-                            from = parts::holder_words(&handoff.from)
+                            from = from
                         ),
-                        false => t!("· from {from}", from = parts::holder_words(&handoff.from)),
+                        false => t!("· from {from}", from = from),
                     }));
                 if let Some(groups) = &handoff.groups {
                     line = line.child(quiet(format!("· {groups}")));
@@ -1339,7 +1572,7 @@ fn event_row(event: &Event, first: bool, me: &Me, cx: &App) -> Div {
                     _ if first => quiet(t!("started this").to_owned()),
                     _ => quiet(t!("added a note").to_owned()),
                 });
-            (parts::face(&event.who, 20., me, cx), line)
+            (parts::named_face(&event.who, agent, 20., faces, cx), line)
         }
     };
     let quote = (note.filter(|_| long || event.handoff.is_some())).map(|note| {
@@ -1380,26 +1613,19 @@ fn event_row(event: &Event, first: bool, me: &Me, cx: &App) -> Div {
         )
 }
 
-/// The shared composer, writing to whoever holds the Work; none once it is with others.
-fn steer(
+/// The shared composer, writing about the Work to whom [`Page::writes_to`] picks.
+fn writing(
     page: &Page,
     item: &WorkItem,
     window: &mut Window,
     cx: &mut Context<Page>,
 ) -> Option<(String, gpui_kit::Entity<crate::chat::ComposerView>)> {
-    let owner = page.steer_owner(item)?;
-    let hint = match (item.lifecycle, item.state) {
-        (Lifecycle::Standing, WorkState::Paused) => {
-            t!("Leave a note for when it resumes, or steer this standing work…")
-        }
-        (Lifecycle::Standing, _) => t!("Add a note, @teammate, or steer this standing work…"),
-        (Lifecycle::Finite, _) => t!("Add a note, @teammate, or steer this work…"),
-    };
-    let view = (page.bench)
+    (page.bench)
         .update(cx, |bench, cx| {
-            bench.reply_view(&owner, hint.into(), window, cx)
+            let (owner, hint) = page.writes_to(bench, item)?;
+            let view = bench.work_view(&owner, hint.into(), window, cx)?;
+            Some((owner, view))
         })
         .ok()
-        .flatten()?;
-    Some((owner, view))
+        .flatten()
 }

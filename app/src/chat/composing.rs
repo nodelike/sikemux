@@ -96,6 +96,8 @@ pub struct Composing {
     /// Where the composer is drawn, apart from the chat around it.
     pub view: Entity<ComposerView>,
     pub hint: SharedString,
+    /// Whether the Work page drew it last, where an ask's composer says whom it answers.
+    pub on_work: bool,
     /// What the agent predicts the person sends next, while the empty draft offers it.
     pub suggested: Option<SharedString>,
     /// The suggestion the person turned away with Escape, which is not offered again.
@@ -227,19 +229,17 @@ impl Composing {
 
 /// The composer's mic: it listens and then types what was said, and the first click turns
 /// dictation on.
-pub fn dictate(agent: &str, this: WeakEntity<Workbench>) -> crate::voice::Act {
-    let agent = agent.to_owned();
+pub fn dictate(owner: &str, this: WeakEntity<Workbench>) -> crate::voice::Act {
+    let owner = owner.to_owned();
     Rc::new(move |window, cx| {
         this.update(cx, |bench, cx| {
-            let (off, started) = bench.voice.update(cx, |voice, cx| voice.toggle(&agent, cx));
+            let off = bench.voice.update(cx, |voice, cx| voice.toggle(&owner, cx));
             if off {
                 crate::settings::set(bench, PreferenceChange::VoiceDictation(true));
                 window.push_notification(
                     t!("Dictation is on. The speech model downloads once, about 600 MB, then click the microphone again."),
                     cx,
                 );
-            } else if started {
-                bench.open_core_dictation_session(Some(agent.clone()), cx);
             }
         })
         .ok();
@@ -509,8 +509,9 @@ pub(super) fn notice(
 }
 
 /// What every composer offers, whatever it sends to: the files and chips going with the
-/// message, the menu over the word at the caret, and why the core turned the last message
-/// down or that it was just stashed; and whether the menu is open over it.
+/// message, the menu over the word at the caret, the mic and the words spoken into it, and why
+/// the core turned the last message down or that it was just stashed; and whether the menu is
+/// open over it.
 pub fn drafting(
     bench: &Workbench,
     owner: &str,
@@ -578,6 +579,7 @@ pub fn drafting(
     )
     .map(IntoElement::into_any_element);
     let notice = sent_notice(composing, owner, &this);
+    let acts = bench.dictation_acts(owner, cx);
     let composer = Composer::new(&composing.draft, provider, label, on_send, on_stop)
         .notice(notice)
         .attachments(
@@ -586,8 +588,21 @@ pub fn drafting(
             Rc::new(attach::on_paste(owner, cx)),
             attach::chip(cx.weak_entity(), attach::numbers(owner, cx.weak_entity())),
         )
+        .folders(bench.adds_folders(owner, cx))
+        .lines(lines(owner))
+        .dictation(composing.mic.clone())
+        .inline_dictation(bench.voice.read(cx).inline_for(owner, acts))
         .menu(dock);
     Some((composer, offering))
+}
+
+/// How many lines tall `owner`'s draft is while it holds fewer: a chat's has room to write in,
+/// and a reply is one line until it is more.
+fn lines(owner: &str) -> usize {
+    match About::of(owner) {
+        None => 2,
+        Some(_) => 1,
+    }
 }
 
 /// Takes a SnapShot into `owner`'s draft.
@@ -714,31 +729,6 @@ pub(super) fn composer(
         (on_send, on_stop),
         cx,
     )?;
-    let on_discard: crate::voice::dictation::Act = {
-        let this = this.clone();
-        Rc::new(move |_: &mut Window, cx: &mut App| {
-            this.update(cx, |bench, cx| bench.discard_dictation(cx))
-                .ok();
-        })
-    };
-    let on_keep: crate::voice::dictation::Act = {
-        let this = this.clone();
-        Rc::new(move |_: &mut Window, cx: &mut App| {
-            this.update(cx, |bench, cx| bench.keep_dictation(cx)).ok();
-        })
-    };
-    let on_dictation_send: crate::voice::dictation::Act = {
-        let (this, agent_id) = (this.clone(), agent.id.clone());
-        Rc::new(move |_: &mut Window, cx: &mut App| {
-            this.update(cx, |bench, cx| bench.send_dictation(&agent_id, cx))
-                .ok();
-        })
-    };
-    let inline_dictation =
-        bench
-            .voice
-            .read(cx)
-            .inline_for(&agent.id, on_discard, on_keep, on_dictation_send);
     let call_active = bench.is_agent_live_call(&agent.id, agent.chief, cx);
     let on_live_call: Act = {
         let (this, agent_id, agent_name, project) = (
@@ -775,8 +765,6 @@ pub(super) fn composer(
         .when(cfg!(target_os = "macos"), |composer| {
             composer.snapshot(snapshot(&agent.id, &this))
         })
-        .dictation(composing.mic.clone())
-        .inline_dictation(inline_dictation)
         .live_call(call_active, on_live_call)
         .suggestion(composing.suggested.clone());
     let (mut composer, tray_open) = with_stash(bench, &agent.id, composer, cx);
@@ -953,13 +941,17 @@ pub(super) fn composer(
     Some((composer, offering || tray_open))
 }
 
-/// Whether no agent is running the chat: it rests until the person writes, or it ended.
+/// Whether no agent is running the chat: it rests until the person writes, is connecting, or ended.
 fn idle(head: Option<&ChatHead>) -> bool {
     head.is_none_or(|head| {
         !head.running
             && matches!(
                 head.connection,
-                ChatConnection::Connecting | ChatConnection::Stopped | ChatConnection::Error
+                ChatConnection::Connecting
+                    | ChatConnection::Starting
+                    | ChatConnection::Initializing
+                    | ChatConnection::Stopped
+                    | ChatConnection::Error
             )
     })
 }
@@ -1015,12 +1007,27 @@ pub(super) fn strip(
         .find(|project| project.id == saved.project);
     let folder = project.map_or(saved.cwd.as_path(), |project| project.path.as_path());
     let switch = bench.worktree_switch(&agent.id, cx);
-    let elsewhere = switch
-        .as_ref()
-        .is_some_and(|(switch, _)| !matches!(switch, Switch::Choosing { .. }));
-    let worktree = switch.map(|(switch, flip)| {
-        crate::worktrees::switch::toggle(format!("worktree-{}", agent.id), &switch, flip, cx)
-    });
+    let path: SharedString = {
+        let home = bench.home_at(bench.chat_target(&agent.id).place());
+        crate::ui::path::tilde(&folder.to_string_lossy(), home.as_deref()).into()
+    };
+    let branch = match &switch {
+        Some((switch @ Switch::In { branch, .. }, _)) => {
+            Some((branch.clone().into(), switch.about().into()))
+        }
+        None | Some((Switch::Choosing { .. }, _)) => {
+            project.and_then(|project| project.git.as_ref()).map(|git| {
+                let about = format!("{}\n{path}", git.branch);
+                (git.branch.clone().into(), about.into())
+            })
+        }
+        Some((Switch::Always | Switch::Preparing { .. }, _)) => None,
+    };
+    let worktree = switch
+        .filter(|(switch, _)| !matches!(switch, Switch::In { .. }))
+        .map(|(switch, flip)| {
+            crate::worktrees::switch::toggle(format!("worktree-{}", agent.id), &switch, flip, cx)
+        });
     let on = saved.profile_id.clone().or_else(|| {
         bench
             .accounts
@@ -1028,7 +1035,6 @@ pub(super) fn strip(
             .map(|profile| profile.id.clone())
     });
     let place = bench.chat_target(&agent.id).place().clone();
-    let home = bench.home_at(&place);
     let host = match &place {
         crate::hosts::Place::Account(host) => Some(bench.host_name(host)),
         crate::hosts::Place::This => None,
@@ -1092,22 +1098,23 @@ pub(super) fn strip(
                 .into()
             }),
         fresh,
+        names_host: any_other || host.is_some(),
         host,
         host_kind: bench.host_kind_at(&place),
         hosts,
-        project: match project.filter(|project| project.space_home) {
-            // A space's own folder is one Sikemux made, so it goes by the space's name.
-            Some(home) => home.name.clone().into(),
-            None => folder
-                .file_name()
-                .map_or_else(|| folder.to_string_lossy(), |name| name.to_string_lossy())
-                .into_owned()
-                .into(),
-        },
-        path: crate::ui::path::tilde(&folder.to_string_lossy(), home.as_deref()).into(),
-        branch: project
-            .filter(|_| !elsewhere)
-            .and_then(|project| Some(project.git.as_ref()?.branch.clone().into())),
+        project: fresh.then(|| {
+            match project.filter(|project| project.space_home || project.kept_by_sikemux()) {
+                // A folder Sikemux made has no name worth reading, so it goes by its project's.
+                Some(made) => made.name.clone().into(),
+                None => folder
+                    .file_name()
+                    .map_or_else(|| folder.to_string_lossy(), |name| name.to_string_lossy())
+                    .into_owned()
+                    .into(),
+            }
+        }),
+        path,
+        branch,
         sync,
         moves: pickable.then(|| {
             let (agent, cwd, this) = (
@@ -1355,7 +1362,7 @@ impl Chat {
     }
 
     /// A turn is running that takes words mid-turn.
-    pub(super) fn steers(&self) -> bool {
+    pub(crate) fn steers(&self) -> bool {
         self.state
             .as_ref()
             .is_some_and(|head| head.running && head.capabilities.steering)
@@ -1385,16 +1392,19 @@ impl Chat {
 }
 
 impl Workbench {
-    /// Makes the composer of the chat in front, which needs the window.
+    /// Makes the composers of the chats the tab in front shows, which needs the window.
     pub(crate) fn compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(agent) = self.agent().map(|agent| agent.id) else {
-            return;
-        };
-        if !(self.chats.open.get(&agent)).is_some_and(|chat| chat.composer.is_none()) {
+        for agent in self.ids_on_stage() {
+            self.compose_chat(&agent, window, cx);
+        }
+    }
+
+    fn compose_chat(&mut self, agent: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !(self.chats.open.get(agent)).is_some_and(|chat| chat.composer.is_none()) {
             return;
         }
-        let mut composing = self.new_composing(&agent, 2, window, cx);
-        let Some(chat) = self.chats.open.get_mut(&agent) else {
+        let mut composing = self.new_composing(agent, window, cx);
+        let Some(chat) = self.chats.open.get_mut(agent) else {
             return;
         };
         let drafts = match crate::chat::draft::is_elsewhere(chat) {
@@ -1402,30 +1412,29 @@ impl Workbench {
             false => self.feeds.this.drafts.as_ref(),
         };
         if let Some(drafts) = drafts {
-            composing.start_from(drafts, &agent, window, cx);
+            composing.start_from(drafts, agent, window, cx);
         }
         chat.composer = Some(composing);
         self.watch_drafts();
-        if let Some(text) = self.chats.deliveries.remove(&agent) {
-            self.deliver(&agent, text, window, cx);
+        if let Some(text) = self.chats.deliveries.remove(agent) {
+            self.deliver(agent, text, window, cx);
         }
-        if let Some((paths, notes)) = self.chats.held_files.remove(&agent) {
-            self.attach_there(&agent, paths, notes, window, cx);
+        if let Some((paths, notes)) = self.chats.held_files.remove(agent) {
+            self.attach_there(agent, paths, notes, window, cx);
         }
     }
 
-    /// A composer named `owner`, its draft at least `lines` tall, sending what it holds on
-    /// Return and keeping it as the person types.
+    /// A composer named `owner`, sending what it holds on Return and keeping it as the person
+    /// types.
     pub(crate) fn new_composing(
         &mut self,
         owner: &str,
-        lines: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Composing {
         let draft = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(lines, 12)
+                .auto_grow(lines(owner), 12)
                 .submit_on_enter(true)
         });
         let sending = {
@@ -1438,10 +1447,7 @@ impl Workbench {
                     InputEvent::PressEnter {
                         shift: false,
                         secondary,
-                    } => match About::of(&owner) {
-                        Some(About::Call(call)) if *secondary => bench.follow_up(call, window, cx),
-                        _ => bench.send(&owner, *secondary, window, cx),
-                    },
+                    } => bench.send(&owner, *secondary, window, cx),
                     InputEvent::Change => {
                         let empty = draft.read(cx).value().is_empty();
                         if was_empty.replace(empty) != empty {
@@ -1496,6 +1502,7 @@ impl Workbench {
             view,
             mic,
             hint: SharedString::default(),
+            on_work: false,
             suggested: None,
             dismissed: None,
             attachments: super::pills::Files::default(),
@@ -1605,31 +1612,48 @@ impl Workbench {
         }
     }
 
-    /// Keeps what the empty draft of the chat in front says in step with how the chat stands.
+    /// Keeps what the empty drafts of the chats shown say in step with how each chat stands, and
+    /// the keys in the one in front.
     pub(crate) fn hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(agent) = self.agent().map(|agent| agent.id) else {
+        let front = self.agent().map(|agent| agent.id);
+        if front.is_none() {
             self.chats.front = None;
-            return;
-        };
+        }
+        for row in self.agents_on_stage() {
+            let in_front = front.as_deref() == Some(row.id.as_str());
+            self.hint_chat(row, in_front, window, cx);
+        }
+    }
+
+    fn hint_chat(
+        &mut self,
+        row: AgentRow,
+        in_front: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let agent = row.id.clone();
         self.send_after_worktree(&agent, window, cx);
         self.settle_composer(&agent, window, cx);
         if !self.chats.open.contains_key(&agent) {
             return;
         }
-        self.focus_draft(&agent, window, cx);
+        if in_front {
+            self.focus_draft(&agent, window, cx);
+        }
         let steer_first = self.steers_mid_turn();
         let chief_hears = (self.chats.open.get(&agent))
             .and_then(|chat| chat.state.as_ref())
             .is_some_and(|head| head.chief_hears.is_some());
         let narrowed = (self.chats.open.get(&agent)).and_then(Chat::narrowed_to);
-        let to = self.agent().and_then(|row| match (narrowed, row.chief) {
+        let to = match (narrowed, row.chief) {
             (Some(ask), _) => Some((t!("Reply on #{ask}", ask = ask).to_owned(), true)),
             (None, true) => Some((t!("Tell @Chief what you want").to_owned(), true)),
             (None, false) => chief_hears
                 .then_some(row.name)
                 .flatten()
                 .map(|name| (t!("Send to @{name} · @Chief is told", name = name), false)),
-        });
+        };
         let waiting = (self.chats.open.get(&agent))
             .and_then(|chat| self.waiting_call(chat.target.place(), &agent, cx));
         let call_waits = waiting.is_some();
@@ -1746,18 +1770,19 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match About::of(agent) {
-            Some(About::Call(call)) => return self.reply(call, window, cx),
-            Some(About::Page { .. }) => return self.write_about_page(agent, primary, window, cx),
-            Some(About::Work { .. }) => return self.write_about_work(agent, primary, window, cx),
-            Some(About::Thoughts) => return self.dump_thought(window, cx),
-            None => {}
-        }
         let waits = self
             .voice
             .update(cx, |voice, cx| voice.send_after_words(agent, primary, cx));
         if waits {
             return;
+        }
+        match About::of(agent) {
+            Some(About::Call(call)) if primary => return self.follow_up(call, window, cx),
+            Some(About::Call(call)) => return self.reply(call, window, cx),
+            Some(About::Page { .. }) => return self.write_about_page(agent, primary, window, cx),
+            Some(About::Work { .. }) => return self.write_about_work(agent, primary, window, cx),
+            Some(About::Thoughts) => return self.dump_thought(window, cx),
+            None => {}
         }
         let preparing = self
             .chats

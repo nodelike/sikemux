@@ -1,6 +1,9 @@
 package com.nodelike.sikemux.asks
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntSize
 import com.nodelike.sikemux.design.InlinePillSizer
@@ -69,5 +72,38 @@ class CallMarkdownTest {
         val widths = inlines.values.map { it.placeholder.width.value }
         assertTrue(widths[0] >= (5 * 9 + 4) + 30f, "Expected @Zeno placeholder (${widths[0]}) to fit text + chrome")
         assertTrue(widths[1] >= (8 * 9 + 4) + 30f, "Expected @Hatchan placeholder (${widths[1]}) to fit text + chrome")
+    }
+
+    @Test
+    fun drawsAnArtifactLinkWithItsMarkAndOpensThatArtifact() {
+        val url = "sikemux://artifact/7003c4fda33247dd88a1124787c5c458?ask=q1"
+        val opened = ArrayList<String>()
+        val (text, inlines) =
+            CallMdBuilder(
+                strong = Color.White,
+                palette = SikemuxPalette.Standard,
+                crew = AskCrew.Empty,
+                onOpenUrl = { openAskLink(it, NoWeb) { page -> opened.add(page) } },
+                onOpenAgent = {},
+            ).build(parseCallMarkdown("Compare the [mockups]($url) first"))
+
+        assertEquals(1, inlines.size)
+        val link = text.getLinkAnnotations(0, text.length).single()
+        assertEquals("mockups", text.text.substring(link.start, link.end))
+        val clickable = link.item as LinkAnnotation.Clickable
+        assertEquals(TextDecoration.Underline, clickable.styles?.style?.textDecoration)
+        clickable.linkInteractionListener?.onClick(clickable)
+        assertEquals(listOf("7003c4fda33247dd88a1124787c5c458"), opened)
+        assertEquals("Compare the mockups first", stripCallMarkdown("Compare the [mockups]($url) first"))
+    }
+
+    @Test
+    fun leavesOtherAppAddressesAsWords() {
+        val line = "[why](sikemux://why/7003c4fda33247dd88a1124787c5c458)"
+        assertEquals(listOf(CallMdSpan.Text(line)), parseCallMarkdown(line))
+    }
+
+    private object NoWeb : UriHandler {
+        override fun openUri(uri: String) = error("$uri went to the phone")
     }
 }

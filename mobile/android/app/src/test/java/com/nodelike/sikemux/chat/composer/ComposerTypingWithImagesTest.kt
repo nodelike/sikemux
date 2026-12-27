@@ -202,32 +202,15 @@ class ComposerTypingWithImagesTest {
     @Test
     fun `new chat fast typing with concurrent image attach keeps every character and tag`() {
         val state = NewChatState("core", scope, DraftStore(folder)) { null }
-        val field = TextFieldState("")
-        state.onExternalEdit = { next ->
-            if (field.text.toString() != next.text) {
-                field.edit {
-                    replace(0, length, next.text)
-                    selection = TextRange(next.selection.end.coerceIn(0, length))
-                }
-            }
-        }
+        val (field, input) = bindField(state.draft)
 
-        fun typeNewChat(ch: Char) {
-            field.edit {
-                val at = selection.end.coerceIn(0, length)
-                replace(at, at, ch.toString())
-                selection = TextRange(at + 1)
-                state.syncFromField(asCharSequence().toString(), selection)
-            }
-        }
-
-        for (ch in "check") typeNewChat(ch)
+        for (ch in "check") typeChar(field, input, ch)
         state.attach(listOf(picture("a")))
-        for (ch in "this fast") typeNewChat(ch)
+        for (ch in "this fast") typeChar(field, input, ch)
 
         assertEquals("check [Image #1] this fast", state.draft.text)
         assertEquals("check [Image #1] this fast", field.text.toString())
-        assertEquals(listOf("a"), state.attachments.map { it.id })
+        assertEquals(listOf("a"), state.draft.attachments.map { it.id })
     }
 
     @Test

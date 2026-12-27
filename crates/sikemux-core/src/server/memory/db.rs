@@ -17,7 +17,7 @@ use super::Held;
 use crate::server::kept;
 
 const DATABASE: &str = "memory.sqlite3";
-pub(super) const SCHEMA_VERSION: i64 = 3;
+pub(super) const SCHEMA_VERSION: i64 = 4;
 const WAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 const RECEIPT: &str = "receipt";
 
@@ -256,68 +256,6 @@ impl Db {
             .collect()
     }
 
-    pub(crate) fn list_entries_with_topics(&self, store_keys: &[String]) -> Vec<EntrySignalRow> {
-        if store_keys.is_empty() {
-            return Vec::new();
-        }
-        let key_places = vec!["?"; store_keys.len()].join(", ");
-        let sql = format!(
-            "SELECT key, kind, id, body, entry_subtype, source_refs_json, topics_json, review_after
-             FROM entries
-             WHERE key IN ({key_places})
-               AND topics_json IS NOT NULL
-               AND topics_json != '[]'
-             ORDER BY rowid DESC"
-        );
-        let values: Vec<rusqlite::types::Value> =
-            store_keys.iter().map(|k| k.clone().into()).collect();
-        let Ok(mut stmt) = self.connection.prepare(&sql) else {
-            return Vec::new();
-        };
-        let Ok(rows) = stmt.query_map(params_from_iter(values), |row| {
-            let store_key: String = row.get(0)?;
-            let kind_tag: String = row.get(1)?;
-            let id: i64 = row.get(2)?;
-            let body: String = row.get(3)?;
-            let entry_subtype: Option<String> = row.get(4)?;
-            let source_refs_json: Option<String> = row.get(5)?;
-            let topics_json: Option<String> = row.get(6)?;
-            let review_after: Option<i64> = row.get(7)?;
-            Ok((
-                store_key,
-                kind_tag,
-                id,
-                body,
-                EntrySignalMeta {
-                    entry_subtype,
-                    source_refs: source_refs_json
-                        .as_deref()
-                        .and_then(|s| serde_json::from_str(s).ok())
-                        .unwrap_or_default(),
-                    topics: topics_json
-                        .as_deref()
-                        .and_then(|s| serde_json::from_str(s).ok())
-                        .unwrap_or_default(),
-                    review_after: review_after.and_then(|v| u64::try_from(v).ok()),
-                },
-            ))
-        }) else {
-            return Vec::new();
-        };
-        rows.flatten()
-            .filter_map(|(store_key, kind_tag, id, body, meta)| {
-                let kind = EntryKind::from_tag(&kind_tag)?;
-                Some(EntrySignalRow {
-                    store_key,
-                    kind,
-                    id: id.max(0) as u64,
-                    body,
-                    meta,
-                })
-            })
-            .collect()
-    }
-
     /// Opens the store, kept in memory alone when the core keeps no data folder, and carries
     /// over the stores an earlier core kept as one JSON file each in `json_folder`.
     pub(super) fn open(data_dir: Option<&Path>, json_folder: &str) -> (Self, Vec<Held>) {
@@ -393,6 +331,9 @@ impl Db {
             })?;
             for row in rows {
                 let (key, meta) = row?;
+                if key == super::mirror::MIRROR_HOST_SALT_KEY {
+                    continue;
+                }
                 match serde_json::from_str::<serde_json::Value>(&meta)
                     .and_then(serde_json::from_value::<Held>)
                 {
@@ -906,6 +847,11 @@ fn archive_for(folder: &Path) -> PathBuf {
     folder.with_extension(format!("migrated-{at}"))
 }
 
+#[cfg(test)]
+pub(super) fn test_connection() -> Connection {
+    in_memory()
+}
+
 #[expect(
     clippy::panic,
     reason = "an in-memory sqlite fails only when the process is broken"
@@ -1176,6 +1122,34 @@ pub(super) fn create_schema(connection: &Connection) -> rusqlite::Result<()> {
                 tokenize = 'porter unicode61'
              );
 
+             PRAGMA user_version = 3;
+             COMMIT;"
+        ))?;
+    }
+    if version < 4 {
+        let mut alter_sql = String::new();
+        for (table, cols) in [
+            (
+                "entries",
+                &[("deleted_at_ms", "INTEGER"), ("updated_at_ms", "INTEGER")][..],
+            ),
+            ("sources", &[("deleted_at_ms", "INTEGER")][..]),
+        ] {
+            let mut existing = std::collections::HashSet::new();
+            let mut stmt = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                existing.insert(name);
+            }
+            for (col, ty) in cols {
+                if !existing.contains(*col) {
+                    alter_sql.push_str(&format!("ALTER TABLE {table} ADD COLUMN {col} {ty};\n"));
+                }
+            }
+        }
+        connection.execute_batch(&format!(
+            "BEGIN;
+             {alter_sql}
              PRAGMA user_version = {SCHEMA_VERSION};
              COMMIT;"
         ))?;

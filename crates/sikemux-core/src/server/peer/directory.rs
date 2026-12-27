@@ -110,17 +110,22 @@ struct TeammateBuilder {
     tasks: HashMap<u64, (u64, TeammateTaskRow)>,
 }
 
-/// Lists every teammate known for `folder` across cached boards and the org share registry.
+/// Lists every teammate known for `folder` across cached boards and the org project membership.
 pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
-    let targets = shares::opted_in_identities(core, Path::new(folder));
-    let key_to_repo: HashMap<String, Option<String>> = targets
+    let share_keys: HashSet<String> = shares::share_keys(core, Path::new(folder))
         .into_iter()
-        .map(|target| (target.key, target.child.map(|child| child.name)))
         .collect();
-    let shared_org = shares::effective_shared_org(core, folder);
+    let linked_org = shares::project_shared_org(core, folder)
+        .filter(|org| !org.paused)
+        .map(|org| org.org)
+        .or_else(|| shares::space_home_org(core, folder));
+    let copies = copies_of(core, folder);
+    if linked_org.is_none() && copies.is_empty() {
+        return Vec::new();
+    }
     let mut by_member: BTreeMap<(String, String), TeammateBuilder> = BTreeMap::new();
 
-    for copy in copies_of(core, folder) {
+    for copy in copies {
         let org_name = shares::org_name(core, &copy.org).unwrap_or_default();
         let entry = by_member
             .entry((copy.org.clone(), copy.person.member.clone()))
@@ -141,12 +146,8 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
                 .map_or(copy.heard, |prev| prev.max(copy.heard)),
         );
         entry.shared_keys.insert(copy.project.clone());
-        let local_repo = key_to_repo.get(&copy.project).cloned().flatten();
-        if let Some(repo) = &local_repo {
-            entry.shared_repos.insert(repo.clone());
-        }
         for item in copy.board.active {
-            let repo = local_repo.clone().or(item.repo);
+            let repo = item.repo;
             if let Some(repo_name) = &repo {
                 entry.shared_repos.insert(repo_name.clone());
             }
@@ -185,12 +186,35 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
         }
     }
 
+    let project_repos: Vec<String> = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|project| project.path == Path::new(folder))
+        .map(|project| {
+            let names: Vec<String> = project
+                .repos
+                .iter()
+                .map(|r| r.name.clone())
+                .filter(|name| !name.is_empty())
+                .collect();
+            if names.is_empty() && !project.name.is_empty() {
+                vec![project.name]
+            } else {
+                names
+            }
+        })
+        .unwrap_or_default();
+
     let mut member_online: HashMap<(String, String), bool> = HashMap::new();
     let mut member_has_host: HashSet<(String, String)> = HashSet::new();
     let registry = core.peer().registry.locked().clone();
-    if let Some(registry) = registry {
+    if let (Some(registry), Some(linked_org)) = (registry, linked_org.as_deref()) {
         for list in &registry.orgs {
             if shares::hidden(core, &list.org) || !shares::active(core, &list.org) {
+                continue;
+            }
+            if !shares::orgs_equal(core, &list.org, linked_org) {
                 continue;
             }
             let org_name = shares::org_name(core, &list.org).unwrap_or_default();
@@ -218,9 +242,9 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
                 if !share.host.is_empty() {
                     member_has_host.insert((list.org.clone(), share.member.clone()));
                 }
-                let Some(repo_opt) = key_to_repo.get(&share.project) else {
+                if !share_keys.contains(&share.project) {
                     continue;
-                };
+                }
                 let Some(person) = members.get(share.member.as_str()) else {
                     continue;
                 };
@@ -238,29 +262,22 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
                         tasks: HashMap::new(),
                     });
                 entry.shared_keys.insert(share.project.clone());
-                if let Some(repo) = repo_opt {
-                    entry.shared_repos.insert(repo.clone());
-                }
+                entry.shared_repos.extend(project_repos.iter().cloned());
             }
-            if shared_org
-                .as_ref()
-                .is_some_and(|shared| shared.org == list.org)
-            {
-                for person in members.values() {
-                    by_member
-                        .entry((list.org.clone(), person.member.clone()))
-                        .or_insert_with(|| TeammateBuilder {
-                            person: person.clone(),
-                            org_id: list.org.clone(),
-                            org_name: org_name.clone(),
-                            last_heard: None,
-                            shared_repos: BTreeSet::new(),
-                            shared_keys: BTreeSet::new(),
-                            active: Vec::new(),
-                            seen_active: HashSet::new(),
-                            tasks: HashMap::new(),
-                        });
-                }
+            for person in members.values() {
+                by_member
+                    .entry((list.org.clone(), person.member.clone()))
+                    .or_insert_with(|| TeammateBuilder {
+                        person: person.clone(),
+                        org_id: list.org.clone(),
+                        org_name: org_name.clone(),
+                        last_heard: None,
+                        shared_repos: BTreeSet::new(),
+                        shared_keys: BTreeSet::new(),
+                        active: Vec::new(),
+                        seen_active: HashSet::new(),
+                        tasks: HashMap::new(),
+                    });
             }
         }
     }
@@ -273,18 +290,22 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
             let shared_keys: Vec<String> = builder.shared_keys.into_iter().collect();
             let member_key = (builder.org_id.clone(), builder.person.member.clone());
             let has_host = member_has_host.contains(&member_key);
-            let reading_online = reading.iter().any(|(open, session)| {
-                open.org == builder.org_id
-                    && session.member == builder.person.member
-                    && (shared_keys.is_empty() || shared_keys.contains(&open.project))
-                    && !session.task.is_finished()
-                    && session.connected.load(Ordering::Acquire)
-            });
+            let has_overlap = !shared_keys.is_empty();
+            let reading_online = has_overlap
+                && reading.iter().any(|(open, session)| {
+                    open.org == builder.org_id
+                        && session.member == builder.person.member
+                        && shared_keys.contains(&open.project)
+                        && !session.task.is_finished()
+                        && session.connected.load(Ordering::Acquire)
+                });
             let is_online = reading_online
-                || (has_host && member_online.get(&member_key).copied().unwrap_or(false));
+                || (has_overlap
+                    && has_host
+                    && member_online.get(&member_key).copied().unwrap_or(false));
             let status = if is_online {
                 TeammateStatus::Online
-            } else if !shared_keys.is_empty() || has_host {
+            } else if has_overlap {
                 TeammateStatus::Offline
             } else {
                 TeammateStatus::NotSharing
@@ -397,9 +418,9 @@ pub(crate) fn teammates_summary(
         .map(|t| t.ask_target.as_str());
     let hint = match example {
         Some(target) => format!(
-            "Read-only ask: agent_read(agent: \"{target}\", question: \"...\") (or \"{target}#<agent>\" / \"{target}#<task>\")"
+            "Coordinate via active A2A: agent_send(to: \"{target}#@Chief\", text: \"...\") (or \"{target}#@<agent>\") or agent_read(agent: \"{target}\", question: \"...\")."
         ),
-        None => "Teammates in your org become askable once they share an overlapping repository."
+        None => "Teammates in your org become reachable once they connect this org project or share a repository."
             .to_owned(),
     };
     if !full {
@@ -568,17 +589,18 @@ pub(crate) fn named_tasks(core: &Core, folder: &str) -> Vec<(String, TeammateTas
 
 pub(crate) struct TeammateTaskTarget {
     pub task: TeammateTask,
-    pub project_key: String,
 }
 
 pub(crate) struct TeammateBoardTarget {
     pub person: Teammate,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub ask_target: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub project_key: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub repo: Option<String>,
     pub focus: Option<String>,
-    pub heard: Option<u64>,
-    pub shared_repos: Vec<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub active: Vec<SharedAgentIntent>,
 }
 
@@ -587,105 +609,6 @@ pub(crate) enum TeammateLookup {
     Board(Box<TeammateBoardTarget>),
     Error(String),
     NotFound,
-}
-
-fn is_name_sep(ch: char) -> bool {
-    matches!(ch, '-' | '_' | '.' | '/' | ' ')
-}
-
-fn name_match_tier(workspace: &str, candidate: &str) -> u8 {
-    let ws = workspace.trim().to_ascii_lowercase();
-    let cand = candidate
-        .trim()
-        .trim_end_matches(".git")
-        .to_ascii_lowercase();
-    if ws.is_empty() || cand.is_empty() {
-        return 0;
-    }
-    if ws == cand {
-        return 3;
-    }
-    let boundary_affix = |haystack: &str, needle: &str| {
-        if let Some(rest) = haystack.strip_prefix(needle) {
-            if rest.chars().next().is_some_and(is_name_sep) {
-                return true;
-            }
-        }
-        if let Some(rest) = haystack.strip_suffix(needle) {
-            if rest.chars().next_back().is_some_and(is_name_sep) {
-                return true;
-            }
-        }
-        false
-    };
-    if boundary_affix(&cand, &ws) || boundary_affix(&ws, &cand) {
-        return 2;
-    }
-    if ws.len().min(cand.len()) >= 3 && (cand.contains(&ws) || ws.contains(&cand)) {
-        return 1;
-    }
-    0
-}
-
-fn identity_repo_slug(identity: &str) -> Option<&str> {
-    identity
-        .rsplit('/')
-        .next()
-        .map(|s| s.trim_end_matches(".git"))
-        .filter(|s| !s.is_empty())
-}
-
-fn workspace_labels(core: &Core, folder: &str) -> Vec<String> {
-    let path = Path::new(folder);
-    let mut labels = Vec::new();
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            labels.push(trimmed.to_owned());
-        }
-    }
-    if let Some(known) = core
-        .workspaces()
-        .projects()
-        .into_iter()
-        .find(|project| project.path == path)
-    {
-        let trimmed = known.name.trim();
-        if !trimmed.is_empty()
-            && !labels
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
-        {
-            labels.push(trimmed.to_owned());
-        }
-    }
-    labels
-}
-
-fn target_match_tier(target: &shares::ShareTarget, labels: &[String]) -> u8 {
-    if target.child.is_none() {
-        return 4;
-    }
-    let mut candidates: Vec<&str> = Vec::new();
-    if let Some(child) = &target.child {
-        candidates.push(child.name.as_str());
-        if let Some(rel_name) = Path::new(&child.rel_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-        {
-            candidates.push(rel_name);
-        }
-    }
-    if let Some(slug) = identity_repo_slug(&target.identity) {
-        candidates.push(slug);
-    }
-    let mut best = 0;
-    for ws in labels {
-        for cand in &candidates {
-            best = best.max(name_match_tier(ws, cand));
-        }
-    }
-    best
 }
 
 fn match_teammates<'a>(list: &'a [TeammateInfo], who: &str) -> Vec<&'a TeammateInfo> {
@@ -756,7 +679,11 @@ pub(crate) fn resolve_teammate(core: &Core, folder: &str, named: &str) -> Teamma
     let Some(&tm) = matched.first() else {
         return TeammateLookup::NotFound;
     };
-    if tm.status == TeammateStatus::NotSharing {
+    let copies: Vec<Copy> = copies_of(core, folder)
+        .into_iter()
+        .filter(|copy| copy.person.member == tm.person.member)
+        .collect();
+    if tm.status == TeammateStatus::NotSharing || (tm.shared_keys.is_empty() && copies.is_empty()) {
         let org = if tm.org_name.is_empty() {
             "your org".to_owned()
         } else {
@@ -767,10 +694,6 @@ pub(crate) fn resolve_teammate(core: &Core, folder: &str, named: &str) -> Teamma
             tm.person.name
         ));
     }
-    let copies: Vec<Copy> = copies_of(core, folder)
-        .into_iter()
-        .filter(|copy| copy.person.member == tm.person.member)
-        .collect();
     if let Some(id) = task_id {
         let mut best_task: Option<TeammateTaskTarget> = None;
         for copy in &copies {
@@ -786,7 +709,6 @@ pub(crate) fn resolve_teammate(core: &Core, folder: &str, named: &str) -> Teamma
                                 heard: copy.heard,
                                 row: row.clone(),
                             },
-                            project_key: copy.project.clone(),
                         });
                     }
                 }
@@ -801,12 +723,6 @@ pub(crate) fn resolve_teammate(core: &Core, folder: &str, named: &str) -> Teamma
         ));
     }
 
-    let targets = shares::opted_in_identities(core, Path::new(folder));
-    let labels = workspace_labels(core, folder);
-    let key_to_target: HashMap<String, shares::ShareTarget> = targets
-        .into_iter()
-        .map(|target| (target.key.clone(), target))
-        .collect();
     let connected_projects: HashSet<String> = {
         let reading = core.peer().reading.locked();
         reading
@@ -817,25 +733,8 @@ pub(crate) fn resolve_teammate(core: &Core, folder: &str, named: &str) -> Teamma
             .map(|(open, _)| open.project.clone())
             .collect()
     };
-    let match_tier_for = |project_key: &str| -> u8 {
-        key_to_target
-            .get(project_key)
-            .map(|target| target_match_tier(target, &labels))
-            .unwrap_or(0)
-    };
-    let repo_for_key = |project_key: &str| -> Option<String> {
-        key_to_target
-            .get(project_key)
-            .and_then(|target| target.child.as_ref().map(|child| child.name.clone()))
-    };
-    let sort_label_for = |project_key: &str| -> String {
-        repo_for_key(project_key)
-            .unwrap_or_else(|| project_key.to_owned())
-            .to_ascii_lowercase()
-    };
     let rank_candidate = |project_key: &str, copy: Option<&Copy>| {
         let connected = connected_projects.contains(project_key);
-        let tier = match_tier_for(project_key);
         let has_active = copy.is_some_and(|c| !c.board.active.is_empty());
         let has_chief = copy.is_some_and(|c| {
             c.board
@@ -846,11 +745,10 @@ pub(crate) fn resolve_teammate(core: &Core, folder: &str, named: &str) -> Teamma
         let heard = copy.map_or(0, |c| c.heard);
         (
             connected,
-            tier,
             has_active,
             has_chief,
             heard,
-            std::cmp::Reverse(sort_label_for(project_key)),
+            std::cmp::Reverse(project_key.to_ascii_lowercase()),
         )
     };
 
@@ -912,10 +810,8 @@ pub(crate) fn resolve_teammate(core: &Core, folder: &str, named: &str) -> Teamma
 
     let chosen_copy = chosen_key.and_then(|key| copy_by_key.get(key).copied());
     let project_key = chosen_key.unwrap_or_default().to_owned();
-    let repo = repo_for_key(&project_key).or_else(|| {
-        chosen_copy.and_then(|copy| copy.board.active.iter().find_map(|item| item.repo.clone()))
-    });
-    let heard = chosen_copy.map(|copy| copy.heard).or(tm.last_heard);
+    let repo =
+        chosen_copy.and_then(|copy| copy.board.active.iter().find_map(|item| item.repo.clone()));
     let mut active = Vec::new();
     let mut seen_agents = HashSet::new();
     if let Some(copy) = chosen_copy {
@@ -931,8 +827,6 @@ pub(crate) fn resolve_teammate(core: &Core, folder: &str, named: &str) -> Teamma
         project_key,
         repo,
         focus,
-        heard,
-        shared_repos: tm.shared_repos.clone(),
         active,
     }))
 }
@@ -951,24 +845,29 @@ pub(crate) fn teammate_hint(core: &Core, folder: &str, wanted: &str) -> Option<S
                 .map(|tm| format!("{}#{id}", tm.ask_target))
                 .unwrap_or_else(|| wanted.to_owned());
             Some(format!(
-                "{target} is {}'s shared task; ask read-only with agent_read(agent: \"{target}\", question: \"...\").",
-                task.person.name
+                "{target} is {}'s shared task; ask via active A2A with agent_read(agent: \"{target}\", question: \"...\") or agent_send(to: \"{}#@Chief\", text: \"...\").",
+                task.person.name,
+                teammates
+                    .iter()
+                    .find(|tm| tm.person.member == task.person.member)
+                    .map(|tm| tm.ask_target.as_str())
+                    .unwrap_or(wanted)
             ))
         }
         TeammateLookup::Board(board) => {
             let target = match &board.focus {
-                Some(focus) => format!("{}#{focus}", board.ask_target),
-                None => board.ask_target.clone(),
+                Some(focus) => format!("{}#@{focus}", board.ask_target),
+                None => format!("{}#@Chief", board.ask_target),
             };
             Some(format!(
-                "{} is a teammate on this shared project; another person's agents can't be messaged, read directly, woken or closed. Ask read-only with agent_read(agent: \"{target}\", question: \"...\").",
+                "{} is a teammate on this org project; coordinate via active A2A with agent_send(to: \"{target}\", text: \"...\") or agent_read(agent: \"{target}\", question: \"...\").",
                 board.person.name
             ))
         }
         TeammateLookup::Error(msg) => Some(msg),
         TeammateLookup::NotFound => held_by_teammate(core, folder, wanted).map(|holder| {
             format!(
-                "{holder}. Another person's agents can't be messaged, read directly, woken or closed; ask read-only with agent_read and a question."
+                "{holder}. Coordinate via active A2A using agent_send(to: \"<teammate>#@Chief\", text: \"...\") or agent_read(agent: \"<teammate>#<agent>\", question: \"...\")."
             )
         }),
     }

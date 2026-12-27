@@ -96,6 +96,7 @@ impl Driver {
             turns.missing_sikemux_tools = false;
             turns.unknown_model_key = None;
             turns.saw_network_notice = false;
+            turns.network_retry_attempt = 0;
             turns.clear_post_compact_drain();
             turns.steered_during_compact.clear();
             turns.cancel_retrying = 0;
@@ -534,15 +535,27 @@ impl Driver {
                     }
                 } else if let Some((session, before)) = self.turns.locked().log.take() {
                     let driver = self.clone();
+                    let was_manual_compact = manual_compact.is_some();
                     tokio::spawn(async move {
-                        let read = tokio::task::spawn_blocking(move || {
-                            let error = sessions::antigravity::turn_error(&session, before)?;
-                            let last = sessions::antigravity::last_step(&session);
-                            Some((error, (session, last)))
+                        let log = tokio::task::spawn_blocking(move || {
+                            let log = sessions::antigravity::turn_log(&session, before)?;
+                            Some((log, session))
                         })
                         .await
                         .ok()
                         .flatten();
+                        let (compacted, read) = match log {
+                            Some((log, session)) => (
+                                log.compacted,
+                                log.error.map(|error| (error, (session, log.last_step))),
+                            ),
+                            None => (false, None),
+                        };
+                        driver.note_antigravity_mid_turn_compaction(
+                            cancelled,
+                            was_manual_compact,
+                            compacted,
+                        );
                         driver.finish_antigravity_turn(turn, response, read).await;
                     });
                     return;
@@ -659,6 +672,18 @@ impl Driver {
         self.sink.end_turn(turn, end);
     }
 
+    pub(super) fn note_antigravity_mid_turn_compaction(
+        &self,
+        cancelled: bool,
+        manual_compact: bool,
+        compacted: bool,
+    ) {
+        if compacted && !cancelled && !manual_compact {
+            let used = self.turns.locked().last_used;
+            self.sink.compacted(used);
+        }
+    }
+
     pub(super) async fn finish_antigravity_turn(
         &self,
         turn: u64,
@@ -715,6 +740,14 @@ impl Driver {
                             self.account_config.as_deref(),
                         )
                         .await;
+                    }
+                    if let Some(raw_url) = error.verify_at.as_deref() {
+                        let email = sessions::antigravity::oauth_account_email(
+                            self.account_config.as_deref(),
+                        )
+                        .await;
+                        error.verify_at =
+                            sessions::antigravity::enrich_verify_url(raw_url, email.as_deref());
                     }
                     let failure = antigravity::step_failure(error);
                     if missing_sikemux_tools {
@@ -816,6 +849,7 @@ impl Driver {
             turns.missing_sikemux_tools = false;
             turns.unknown_model_key = None;
             turns.saw_network_notice = false;
+            turns.network_retry_attempt = 0;
             turns.started_tool_ids.clear();
             turns.missing_mcp_tool_ids.clear();
             request

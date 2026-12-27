@@ -22,12 +22,20 @@ use super::{
 
 pub(crate) const WORKSPACE_DIR_CHARS: usize = 1_200;
 
-pub(crate) async fn digest(core: &Arc<Core>, chief: &str) -> Vec<ChatContext> {
+pub(crate) async fn digest(
+    core: &Arc<Core>,
+    chief: &str,
+    carries_carryover: bool,
+) -> Vec<ChatContext> {
     if !is_chief(core, chief) {
         return Vec::new();
     }
     let (core, chief) = (core.clone(), chief.to_owned());
     super::super::connection::blocking(move || {
+        if carries_carryover {
+            checkpoint_digest_baseline(&core, &chief);
+            return Ok(Vec::new());
+        }
         let digest = digest_now(&core, &chief);
         Ok(can_start_untold(&core, &chief)
             .into_iter()
@@ -39,6 +47,36 @@ pub(crate) async fn digest(core: &Arc<Core>, chief: &str) -> Vec<ChatContext> {
     })
     .await
     .unwrap_or_default()
+}
+
+/// Advances `@Chief`'s digest baseline across a Turn-1 `<sikemux-carryover>` handoff without
+/// double-injecting pre-rotation state, recording rollback state in `in_flight_digest`.
+fn checkpoint_digest_baseline(core: &Core, chief: &str) {
+    let Some(project) = project_of_chief(core, chief) else {
+        return;
+    };
+    ensure_seat(core, chief, &project.id);
+    if core.chiefs().in_flight_digest.locked().contains_key(chief) {
+        return;
+    }
+    let now = epoch_ms();
+    let mut saved = core.chiefs().state.locked();
+    let Some(seat) = saved.seats.get_mut(chief) else {
+        return;
+    };
+    let prev_digested = std::mem::replace(&mut seat.digested, now);
+    let feeds = std::mem::take(&mut seat.feeds);
+    let wrote = std::mem::take(&mut seat.wrote);
+    let notes = std::mem::take(&mut seat.notes);
+    core.chiefs().in_flight_digest.locked().insert(
+        chief.to_owned(),
+        PendingDigest {
+            prev_digested,
+            feeds,
+            wrote,
+            notes,
+        },
+    );
 }
 
 /// Strips volatile quota tags so `can-start` dedup only triggers on actual catalog changes.
@@ -142,6 +180,26 @@ fn standing_roles_untold(core: &Core, chief: &str) -> Option<ChatContext> {
     })
 }
 
+/// Strips volatile pressure hints so `hosts` dedup only fires on topology or CLI changes.
+pub(super) fn hosts_key(text: &str) -> String {
+    text.split("; ")
+        .map(|entry| {
+            if let Some((before, rest)) = entry.split_once(", pressure:") {
+                if let Some((_, after)) = rest.split_once(", update-peer:") {
+                    format!("{before}, update-peer:{after}")
+                } else if let Some((_, after)) = rest.rsplit_once(')') {
+                    format!("{before}){after}")
+                } else {
+                    before.to_owned()
+                }
+            } else {
+                entry.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
     use super::super::hosts::machine::{status_here, HostStatus, PROTOCOL_GEN};
     const GIB: u64 = 1 << 30;
@@ -223,12 +281,14 @@ fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
         }
     }
     let text = crate::text::clipped(&lines.join("; "), HOSTS_CHARS);
+    let key = hosts_key(&text);
     let forgot = (core.chats().get(chief)).map_or(0, |chat| chat.meter.forgot_at());
     let now = epoch_ms();
     let told = core.chiefs().seat(chief, |seat| {
-        let told = (seat.hosts_told.as_ref()).is_some_and(|(was, at)| *was == text && *at > forgot);
+        let told = (seat.hosts_told.as_ref())
+            .is_some_and(|(was, at)| hosts_key(was) == key && *at > forgot);
         if !told {
-            seat.hosts_told = Some((text.clone(), now));
+            seat.hosts_told = Some((key.clone(), now));
         }
         told
     });
@@ -269,7 +329,7 @@ pub(crate) fn format_workspace_directory(
             }
             for member in core.workspaces().projects_in_space(&other.id) {
                 let member_path = member.path.to_string_lossy();
-                if super::super::shares::effective_shared_org(core, &member_path).is_some() {
+                if super::super::shares::boundary_org_id(core, &member_path).is_some() {
                     continue;
                 }
                 if exclude_id == Some(member.id.as_str()) || !seen_paths.insert(member.path.clone())

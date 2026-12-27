@@ -54,6 +54,12 @@ fn scrubbers() -> &'static Scrubbers {
     })
 }
 
+/// Private key blocks, known token shapes, and `name = value` secret assignments.
+pub(crate) fn secret_patterns() -> (&'static Regex, &'static Regex, &'static Regex) {
+    let s = scrubbers();
+    (&s.pem_block, &s.known_token, &s.kv_secret)
+}
+
 fn replace_counted(
     text: &mut String,
     regex: &Regex,

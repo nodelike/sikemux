@@ -2453,6 +2453,95 @@ pub fn read(core: &Core, org: &str, id: &str) -> Option<Reading> {
     })
 }
 
+/// Evicts cached org-vault entries belonging to a revoked/archived org project from RAM and
+/// re-seals the persisted entries file without them.
+pub async fn evict_project_cache(
+    core: &Core,
+    org: &str,
+    project_keys: &[String],
+    member_ids: &[String],
+) {
+    let Some((server, raw)) = resolve_org(core, org) else {
+        return;
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for key in project_keys {
+        if key.is_empty() {
+            continue;
+        }
+        ids.push(project_entry_id(PROJECT_MEMORY, key));
+        ids.push(project_entry_id(PROJECT_MEMORY_DROPS, key));
+        for member in member_ids {
+            if !member.is_empty() {
+                ids.push(waiting_entry_id(PROJECT_MEMORY_WAITING, key, member));
+            }
+        }
+    }
+    if ids.is_empty() {
+        return;
+    }
+    let _busy = core.vault().orgs().busy.lock().await;
+    let (changed, account) = {
+        let mut states = core.vault().orgs().states.locked();
+        let Some(state) = states.get_mut(&server.server_id) else {
+            return;
+        };
+        let account = state.account.clone();
+        let Some(org_state) = state.orgs.get_mut(&raw) else {
+            return;
+        };
+        let mut removed = false;
+        for id in &ids {
+            removed |= org_state.held.entries.remove(id).is_some();
+            removed |= org_state.held.ended.remove(id).is_some();
+            removed |= org_state.unreadable.remove(id);
+        }
+        if removed {
+            org_state.changes = None;
+        }
+        (removed, account)
+    };
+    if changed {
+        let _ = keep_on(core, &server, account.as_deref()).await;
+        core.vault().orgs().changed.notify_one();
+    }
+}
+
+/// Immediately drops cached PDEK/key material and all cached vault entries for an org whose
+/// membership was revoked, persisting the cleared state to the secret store and entries folder.
+pub async fn evict_org_cache(core: &Core, org: &str) {
+    let Some((server, raw)) = resolve_org(core, org) else {
+        return;
+    };
+    let _busy = core.vault().orgs().busy.lock().await;
+    let (changed, account) = {
+        let mut states = core.vault().orgs().states.locked();
+        let Some(state) = states.get_mut(&server.server_id) else {
+            return;
+        };
+        let account = state.account.clone();
+        let Some(org_state) = state.orgs.get_mut(&raw) else {
+            return;
+        };
+        let had_data = org_state.held.key.is_some()
+            || !org_state.held.entries.is_empty()
+            || !org_state.unreadable.is_empty()
+            || !org_state.left;
+        org_state.held = std::mem::take(&mut org_state.held).let_go(0);
+        org_state.status = OrgVaultStatus::Waiting;
+        org_state.unreadable.clear();
+        org_state.openers = None;
+        org_state.changes = None;
+        org_state.left = true;
+        state.heard.remove(&raw);
+        (had_data, account)
+    };
+    if changed {
+        let _ = keep_on(core, &server, account.as_deref()).await;
+        core.vault().orgs().changed.notify_one();
+    }
+}
+
 /// Whether this host holds the key to `org`'s vault, so the org's entries can be read and
 /// written; None while it holds one it may not use now, or holds none and the accounts server has
 /// not answered for the vault yet.

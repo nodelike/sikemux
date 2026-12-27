@@ -7,10 +7,15 @@ enum TraceColumns {
     static let slot: CGFloat = 17
     static let gap: CGFloat = 8
     static let icon: CGFloat = 14
-    /// Room for `1m 12s`.
-    static let time: CGFloat = 34
+    /// Room for `2m 12s`, so every time down the trace stands in one column.
+    static let time: CGFloat = 38
     /// Where rows start beside the spine.
     static let inset = slot + gap
+    /// How far under its top a call's line, and a thought's or other prose's first one, has its middle.
+    static let callMiddle: CGFloat = 16
+    static let proseMiddle: CGFloat = 13
+    /// What a thought keeps clear of the line before it, over its own space.
+    static let thoughtAbove: CGFloat = 5
 
     /// The column of the calls' verbs, cut for the longest among them so what they were about starts on one line.
     static func verb(_ longest: Int) -> CGFloat { CGFloat(min(10, max(4, longest))) * 6.9 + 1 }
@@ -30,28 +35,6 @@ enum TraceColumns {
 
     /// Down the middle of the mark, on whole pixels so it stays one crisp line.
     static func spine(scale: CGFloat) -> CGFloat { ((slot - 1) / 2 * scale).rounded() / scale }
-}
-
-extension View {
-    /// Stands a row of opened work beside the spine, which each row draws its own length of.
-    func besideSpine(_ on: Bool) -> some View { modifier(BesideSpine(on: on)) }
-}
-
-private struct BesideSpine: ViewModifier {
-    @Environment(\.palette) private var palette
-    @Environment(\.displayScale) private var scale
-    let on: Bool
-
-    func body(content: Content) -> some View {
-        content
-            .padding(.leading, on ? TraceColumns.inset : 0)
-            .background(alignment: .leading) {
-                if on {
-                    Rectangle().fill(palette.borderStrong).frame(width: 1)
-                        .padding(.leading, TraceColumns.spine(scale: scale))
-                }
-            }
-    }
 }
 
 /// One call as a flat row: its icon and verb in the colour of what it did, what it was about, how often and how long. A
@@ -137,16 +120,21 @@ struct TraceCall: View {
         return HStack(spacing: TraceColumns.gap) {
             IconView(icon: icon, size: 13).foregroundStyle(color)
                 .frame(width: TraceColumns.icon, alignment: .leading)
-            Text(verbatim: verb).font(Theme.mono(11.5)).foregroundStyle(color)
-                .frame(width: width, alignment: .leading)
-            if let part {
-                ToolAbout(tool: part.tool)
-            } else {
-                Text(verbatim: said).font(Theme.mono(11.5)).foregroundStyle(palette.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(alignment: .firstTextBaseline, spacing: TraceColumns.gap) {
+                Text(verbatim: verb).font(Theme.mono(11.5)).foregroundStyle(color)
+                    .frame(width: width, alignment: .leading)
+                if let part {
+                    ToolAbout(tool: part.tool)
+                } else {
+                    Text(verbatim: said).font(Theme.mono(11.5)).foregroundStyle(palette.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let diff = part?.diff {
+                    DiffText.counts(adds: diff.adds, dels: diff.dels, palette).font(Theme.mono(10.5)).fixedSize()
+                }
+                if times > 1 { faint("×\(times)").fixedSize() }
+                time
             }
-            if times > 1 { faint("×\(times)").fixedSize() }
-            time
         }
         .lineLimit(1)
         .frame(minHeight: 32)
@@ -173,7 +161,7 @@ struct TraceCall: View {
     }
 }
 
-/// A thought as quiet prose from where the calls' verbs start, held to two lines until `more` opens it where it is.
+/// A thought as quiet prose from where the calls' icons start, held to two lines until `more` opens it where it is.
 /// `Full` shows it whole.
 struct TraceThought: View {
     @Environment(\.palette) private var palette
@@ -209,7 +197,6 @@ struct TraceThought: View {
                 }
             }
         }
-        .padding(.leading, TraceColumns.icon + TraceColumns.gap)
         .padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
     }

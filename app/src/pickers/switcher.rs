@@ -1,10 +1,11 @@
 //! ⌃`: holding ⌃ and pressing ` steps through the projects and the SSH hosts
 //! open beside them; letting go of ⌃ opens the one reached, and Esc stays put.
 
+use crate::rail::PlaceMark;
 use crate::ui::Clicks;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
     Modifiers, ModifiersChangedEvent, ParentElement, SharedString, StatefulInteractiveElement,
     Styled, Window,
 };
@@ -18,14 +19,14 @@ use sikemux_calls::params::NoParams;
 
 /// The modifier the person holds while stepping, which opens the place when let go.
 #[derive(Clone, Copy, PartialEq)]
-enum Held {
+pub(crate) enum Held {
     Control,
     Alt,
     Command,
 }
 
 impl Held {
-    fn of(modifiers: &Modifiers) -> Option<Self> {
+    pub(crate) fn of(modifiers: &Modifiers) -> Option<Self> {
         if modifiers.control {
             Some(Held::Control)
         } else if modifiers.alt {
@@ -37,7 +38,7 @@ impl Held {
         }
     }
 
-    fn held(self, modifiers: &Modifiers) -> bool {
+    pub(crate) fn held(self, modifiers: &Modifiers) -> bool {
         match self {
             Held::Control => modifiers.control,
             Held::Alt => modifiers.alt,
@@ -45,7 +46,7 @@ impl Held {
         }
     }
 
-    fn glyph(self) -> &'static str {
+    pub(crate) fn glyph(self) -> &'static str {
         match (self, cfg!(target_os = "macos")) {
             (Held::Control, true) => "⌃",
             (Held::Alt, true) => "⌥",
@@ -104,19 +105,22 @@ impl Workbench {
         let at = crate::ui::list_picker::stepped(here, by, places.len());
         match Held::of(&window.modifiers()) {
             Some(held) => {
+                self.overlays.recents = None;
                 self.overlays.switcher = Some(PlaceSwitcher { places, at, held });
                 self.parts.redraw(&self.parts.finder, cx);
                 cx.notify();
             }
             None => {
-                if let Some(place) = places.get(at) {
-                    self.show_strip(place);
+                if let Some(place) = places.get(at).cloned() {
+                    self.show_strip(&place, cx);
                 }
             }
         }
     }
 
     pub fn modifiers_changed(&mut self, event: &ModifiersChangedEvent, cx: &mut Context<Self>) {
+        self.number_rows(&event.modifiers, cx);
+        self.recents_let_go(&event.modifiers, cx);
         if self
             .overlays
             .switcher
@@ -132,6 +136,7 @@ impl Workbench {
             self.end_switch(false, cx);
             cx.stop_propagation();
         }
+        self.recents_key(&event.keystroke, cx);
     }
 
     fn end_switch(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -139,16 +144,16 @@ impl Workbench {
             return;
         };
         if let Some(place) = switcher.places.get(switcher.at).filter(|_| open) {
-            self.show_strip(place);
+            self.show_strip(place, cx);
         }
         self.parts.redraw(&self.parts.finder, cx);
         cx.notify();
     }
 
     /// Brings a project, or the terminals of no project, to the front.
-    pub fn show_strip(&self, strip: &Strip) {
+    pub fn show_strip(&mut self, strip: &Strip, cx: &mut Context<Self>) {
         match strip {
-            Strip::Project(project) => self.activate_project(project),
+            Strip::Project(project) => self.activate_project(project, cx),
             Strip::Terminals => self.target().call_typed::<call::ShowTerminals>(NoParams {}),
         }
     }
@@ -158,20 +163,27 @@ pub fn overlay(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElem
     let switcher = bench.overlays.switcher.as_ref()?;
     let t = Tokens::get(cx).clone();
     let rows = switcher.places.iter().enumerate().map(|(place, strip)| {
-        let (glyph, name, line): (Icon, SharedString, SharedString) = match strip {
+        type Place = (PlaceMark, SharedString, Option<SharedString>);
+        let (mark, name, line): Place = match strip {
             Strip::Project(id) => match bench.projects().iter().find(|project| &project.id == id) {
                 Some(project) => (
-                    Icon::Folder,
+                    PlaceMark::of_project(bench, Some(project)),
                     project.name.clone().into(),
-                    crate::ui::path::tilde(
-                        &project.path.to_string_lossy(),
-                        bench.home_at(&bench.place()).as_deref(),
-                    )
-                    .into(),
+                    (!project.kept_by_sikemux()).then(|| {
+                        crate::ui::path::tilde(
+                            &project.path.to_string_lossy(),
+                            bench.home_at(&bench.place()).as_deref(),
+                        )
+                        .into()
+                    }),
                 ),
-                None => (Icon::Folder, id.clone().into(), SharedString::default()),
+                None => (PlaceMark::Folder, id.clone().into(), None),
             },
-            Strip::Terminals => (Icon::Terminal, t!("Terminals").into(), "~".into()),
+            Strip::Terminals => (
+                PlaceMark::Icon(Some(Icon::Terminal)),
+                t!("Terminals").into(),
+                Some("~".into()),
+            ),
         };
         let chosen = place == switcher.at;
         div()
@@ -189,11 +201,7 @@ pub fn overlay(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElem
                 }
                 bench.end_switch(true, cx);
             }))
-            .child(ui::icon(glyph, 16.).text_color(if chosen {
-                t.text_primary
-            } else {
-                t.text_tertiary
-            }))
+            .child(mark.draw(16., cx))
             .child(
                 div()
                     .flex()
@@ -211,7 +219,7 @@ pub fn overlay(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElem
                             })
                             .child(name),
                     )
-                    .child(ui::meta(line, cx).truncate()),
+                    .children(line.map(|line| ui::meta(line, cx).truncate())),
             )
     });
     let held = switcher.held.glyph();
@@ -222,10 +230,7 @@ pub fn overlay(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElem
             .flex()
             .justify_center()
             .items_center()
-            .bg(Hsla {
-                a: 0.4,
-                ..t.surface_sunken
-            })
+            .bg(theme::scrim())
             .child(
                 ui::float(cx)
                     .w(px(420.))

@@ -1,0 +1,6 @@
+{
+  "type": "trigger_done",
+  "id": "42",
+  "handled": true,
+  "fencingEpoch": 1
+}

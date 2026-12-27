@@ -7,7 +7,7 @@ use super::{command_help, current_project};
 
 pub(super) fn worktree(args: &[String]) -> Result<i32, String> {
     let Some((sub, rest)) = args.split_first() else {
-        print!("{}", command_help("worktree").unwrap_or_default());
+        sikemux_hostkit::out!("{}", command_help("worktree").unwrap_or_default());
         return Ok(0);
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -65,6 +65,6 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
 
 fn print_json(value: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
-    println!("{text}");
+    sikemux_hostkit::outln!("{text}");
     Ok(())
 }

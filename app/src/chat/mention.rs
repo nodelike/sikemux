@@ -35,9 +35,10 @@ use crate::agents::rows::AgentRow;
 use crate::agents::terminal_pages::{self, Readable};
 use crate::drag::DraggedChat;
 use crate::icons::Icon;
+use crate::pages::find::{self, FoundPage, Searches};
 use crate::ui::{self, DockMenu, DockRow, DockScope};
 use crate::workbench::Workbench;
-use sikemux_view::chat::{SentSpan, AGENT_URI, EARLIER_URI, SKILL_URI, TERMINAL_URI};
+use sikemux_view::chat::{SentSpan, AGENT_URI, ARTIFACT_URI, EARLIER_URI, SKILL_URI, TERMINAL_URI};
 use sikemux_view::sent::SentNames;
 
 const SHOWN: usize = 8;
@@ -189,6 +190,8 @@ enum Choice {
         path: String,
         folder: bool,
     },
+    /// An artifact of the project's Library.
+    Page(FoundPage),
     Command {
         name: String,
         description: String,
@@ -912,12 +915,32 @@ impl Workbench {
         let project = self
             .project()
             .map(|project| project.path.to_string_lossy().into_owned());
-        if self.project_files.project != project || self.project_files.files.is_empty() {
+        let searches = self.searches();
+        let pages = match searches {
+            Searches::Files => None,
+            _ => self.found_pages(),
+        };
+        if searches != Searches::Library
+            && (self.project_files.project != project || !self.project_files.listed())
+        {
             self.project_files
                 .read(project.as_deref(), &self.chat_target(agent));
         }
+        if searches != Searches::Files && pages.is_none() && !self.reads_library() {
+            self.refresh_front_pages(cx);
+        }
         let files = self.project_files.files.clone();
-        let ranking = cx.background_spawn(async move { ranked_entries(&needle, &files) });
+        let pages = pages.unwrap_or_default();
+        let ranking = cx.background_spawn(async move {
+            let found = find::rank_pages(&needle, &pages, searches, SHOWN);
+            let found = (found.into_iter())
+                .filter_map(|place| pages.get(place).cloned().map(Choice::Page))
+                .collect();
+            match searches {
+                Searches::Library => found,
+                _ => find::among(ranked_entries(&needle, &files), found, SHOWN),
+            }
+        });
         let agent = agent.to_owned();
         cx.spawn(async move |this, cx| {
             let entries = ranking.await;
@@ -1060,6 +1083,13 @@ impl Workbench {
     ) {
         let project = self.project().map(|project| project.path.clone());
         let target = self.chat_target(agent);
+        let entry_at = (self.composing(agent))
+            .and_then(|composing| composing.menu.as_ref())
+            .and_then(|menu| menu.choices.get(index.unwrap_or(menu.selected)))
+            .and_then(|choice| match choice {
+                Choice::Entry { path, .. } => self.project_files.path_in_root(path),
+                _ => None,
+            });
         let Some(composing) = self.composing_mut(agent) else {
             return;
         };
@@ -1086,7 +1116,7 @@ impl Workbench {
             match own {
                 Own::Side => {}
                 Own::Model => composing.model_open = true,
-                Own::Clear => self.fresh_chat(agent),
+                Own::Clear => self.fresh_chat(agent, cx),
                 Own::Fork => self.fork_chat(agent, cx),
                 Own::Yolo => {
                     crate::keymap::count(crate::workbench::actions::ToggleYolo::ID.name(), cx);
@@ -1159,6 +1189,19 @@ impl Workbench {
                 });
             }
         }
+        if let Choice::Page(page) = &choice {
+            let uri = format!("{ARTIFACT_URI}{}", page.id);
+            if !composing.context.iter().any(|held| held.uri == uri) {
+                composing.context.push(ChatContext {
+                    uri,
+                    title: page.title.clone(),
+                    text: format!(
+                        "The person attached the artifact \"{}\" (page id {}).",
+                        page.title, page.id
+                    ),
+                });
+            }
+        }
         composing.draft.update(cx, |draft, cx| {
             let end = draft.cursor();
             draft.set_selected_range(menu.typed.start..end, cx);
@@ -1167,10 +1210,12 @@ impl Workbench {
                     Some(InlineToken::new(format!("{AGENT}{id}"), format!("@{name}")))
                 }
                 Choice::Entry { path, folder } => {
-                    let whole = project.as_deref().map_or_else(
-                        || Path::new(path).to_path_buf(),
-                        |project| project.join(path),
-                    );
+                    let whole = entry_at.clone().unwrap_or_else(|| {
+                        project.as_deref().map_or_else(
+                            || Path::new(path).to_path_buf(),
+                            |project| project.join(path),
+                        )
+                    });
                     let tag = super::pills::file_tag(
                         &whole.to_string_lossy(),
                         draft.tokens().iter().map(InlineTokenSpan::token),
@@ -1202,7 +1247,7 @@ impl Workbench {
                     format!("{EARLIER}{cli}/{session}"),
                     format!("@{name}"),
                 )),
-                Choice::Earlier { .. } | Choice::Stashed(_) | Choice::Own(..) => {
+                Choice::Earlier { .. } | Choice::Page(_) | Choice::Stashed(_) | Choice::Own(..) => {
                     draft.replace("", window, cx);
                     None
                 }
@@ -1416,6 +1461,7 @@ pub fn dock(
     cx: &mut Context<Workbench>,
 ) -> Option<DockMenu> {
     let files = &bench.project_files;
+    let searches = bench.searches();
     let t = crate::theme::Tokens::get(cx).clone();
     let trigger = menu.typed.trigger;
     if trigger == '&' {
@@ -1461,9 +1507,17 @@ pub fn dock(
             ))),
             '$' if blank => Some(DockMenu::empty(t!("No skills in Sikemux yet"))),
             '$' => Some(DockMenu::empty(t!("No skill matches"))),
-            '+' if files.project.is_none() => {
+            '+' if bench.project().is_none() => {
                 Some(DockMenu::empty(t!("Open a project to pick its files")))
             }
+            '+' if searches == Searches::Library => Some(match bench.found_pages() {
+                Some(pages) if pages.is_empty() => {
+                    DockMenu::empty(t!("Nothing in the Library yet"))
+                }
+                Some(_) => DockMenu::empty(t!("Nothing in the Library matches")),
+                None if bench.reads_library() => DockMenu::loading(),
+                None => DockMenu::empty(t!("The Library didn't open")),
+            }),
             '+' if !files.listed() => Some(DockMenu::loading()),
             '+' => Some(DockMenu::empty(t!("Nothing in the project matches"))),
             '#' | '!' => Some(
@@ -1508,8 +1562,17 @@ pub fn dock(
                 .place(project.clone())
                 .state(row.and_then(|agent| ui::turn_mark(&agent.id, agent.turn.as_ref())))
             }
+            Choice::Page(page) => DockRow::new(clipped(&page.title), choose)
+                .mark(ui::icon(page.icon, 13.).text_color(tint).into_any_element())
+                .aside(Some(t!("Library").into())),
             Choice::Entry { path, folder } => {
-                let parent = path.rsplit_once('/').map_or(".", |(parent, _)| parent);
+                let root = files.root_of(path);
+                let path = root.map_or(path.as_str(), |(root, inside)| match inside {
+                    "" => root.name.as_str(),
+                    inside => inside,
+                });
+                let top = if root.is_some() { "" } else { "." };
+                let parent = path.rsplit_once('/').map_or(top, |(parent, _)| parent);
                 let mark = if *folder {
                     ui::icon(Icon::Folder, 13.)
                         .text_color(tint)
@@ -1528,6 +1591,7 @@ pub fn dock(
                     .code()
                     .mark(mark)
                     .detail(parent.to_owned())
+                    .aside(root.map(|(root, _)| root.name.clone().into()))
             }
             Choice::Command {
                 name,

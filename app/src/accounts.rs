@@ -11,8 +11,8 @@ use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, img, px, AppContext, Context, Entity, Image, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, img, px, App, AppContext, Context, Div, Entity, FontWeight, Image, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_calls::agent_accounts::Account as AgentAccount;
 use sikemux_calls::agent_accounts::AccountUsage;
@@ -43,10 +43,10 @@ use sikemux_view::agent_accounts::Book;
 use sikemux_view::agent_accounts::Profile;
 use sikemux_view::agent_catalog::AgentKind;
 
-use crate::core::{typed_call, Ask, Target};
+use crate::core::{typed_call, Asks, Target};
 use crate::hosts::Place;
 use crate::theme;
-use crate::theme::{SPACE_2, TEXT_3XS_H};
+use crate::theme::{Tokens, SPACE_2, TEXT_3XS, TEXT_3XS_H};
 use crate::workbench::Workbench;
 use sikemux_view::agent_accounts::BUILT_IN;
 
@@ -75,7 +75,6 @@ pub enum SignIn {
 pub struct Dialog {
     pub place: Place,
     pub provider: String,
-    pub name: Entity<InputState>,
     /// The code the sign-in page shows, for an agent whose page always shows one.
     pub code: Entity<InputState>,
     /// The code last handed to the agent.
@@ -255,7 +254,7 @@ pub fn avatar(picture: Arc<Image>, size: f32) -> impl IntoElement {
         .flex_none()
 }
 
-/// An account's avatar with its agent's mark on its corner, as the limits list draws it. The mark
+/// An account's avatar with its agent's mark on its corner. The mark
 /// sits on a raised disc cut out of the avatar by a ring of the panel, so it reads on any marble.
 pub fn face(picture: Arc<Image>, provider: &str, size: f32, cx: &gpui_kit::App) -> gpui_kit::Div {
     let t = crate::theme::Tokens::get(cx);
@@ -290,11 +289,100 @@ pub fn face(picture: Arc<Image>, provider: &str, size: f32, cx: &gpui_kit::App) 
         )
 }
 
+/// What an account is called, and the email or organisation that tells it from another of
+/// the same name. A signed-out account has only its name.
+pub fn who(bench: &Workbench, place: &Place, profile: &Profile) -> (String, Option<String>) {
+    let status = status_on(bench, place, profile).and_then(|status| status.as_ref().ok());
+    let name = profile.shown_name(status);
+    // Grok's email comes only with its plan usage.
+    let read = || match place {
+        Place::This => usage(bench, profile)?.email.clone(),
+        Place::Account(_) => None,
+    };
+    let email = status.and_then(|status| status.email.clone()).or_else(read);
+    if name.contains('@') {
+        return (profile.canonical_name(), email.or(Some(name)));
+    }
+    let organization = status
+        .and_then(|status| status.organization.clone())
+        .filter(|organization| *organization != name);
+    (name, email.or(organization))
+}
+
+/// `who` on one line, with most of the email hidden.
+pub fn who_line(name: &str, detail: Option<&str>, size: f32, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    let part = |text: String| crate::ui::text(text, size, FontWeight::NORMAL);
+    let detail = detail.map(|detail| match detail.contains('@') {
+        true => masked_email(detail, size, cx),
+        false => part(detail.to_owned()).min_w_0().truncate(),
+    });
+    div()
+        .min_w_0()
+        .flex()
+        .items_baseline()
+        .overflow_hidden()
+        .child(part(name.to_owned()).flex_none())
+        .when_some(detail, |line, detail| {
+            line.child(
+                part("·".into())
+                    .flex_none()
+                    .mx(px(4.))
+                    .text_color(t.icon_quiet),
+            )
+            .child(detail.text_color(t.text_secondary))
+        })
+}
+
+/// `who` in words, for menus and screen readers.
+pub fn who_said(name: &str, detail: Option<&str>) -> String {
+    match detail {
+        Some(mail) if mail.contains('@') => {
+            let (start, end) = masked(mail);
+            format!("{name} {start}•••{end}")
+        }
+        Some(detail) => format!("{name} {detail}"),
+        None => name.to_owned(),
+    }
+}
+
+/// An email with most of it hidden.
+pub fn masked_email(mail: &str, size: f32, cx: &App) -> Div {
+    let part = |text: String| crate::ui::text(text, size, FontWeight::NORMAL);
+    let (start, end) = masked(mail);
+    div()
+        .min_w_0()
+        .flex()
+        .items_baseline()
+        .overflow_hidden()
+        .child(part(start).flex_none())
+        .child(
+            crate::ui::text("•••", TEXT_3XS, FontWeight::NORMAL)
+                .flex_none()
+                .mx(px(1.))
+                .text_color(Tokens::get(cx).text_tertiary),
+        )
+        .child(part(end).min_w_0().truncate())
+}
+
+/// An email cut to what tells accounts apart: `vik` and `s@gmail.com`.
+pub fn masked(mail: &str) -> (String, String) {
+    let (local, domain) = mail.split_once('@').unwrap_or((mail, ""));
+    let letters: Vec<char> = local.chars().collect();
+    let start = letters.iter().take(3.min(letters.len() / 2)).collect();
+    let last = letters.last().filter(|_| letters.len() > 4);
+    let end = last.into_iter().collect::<String>();
+    match domain {
+        "" => (start, end),
+        domain => (start, format!("{end}@{domain}")),
+    }
+}
+
 /// The account of `provider` a chat names by `label`, the name it is shown by.
 pub fn named<'a>(bench: &'a Workbench, provider: &str, label: &str) -> Option<&'a Profile> {
     bench.accounts.of(provider).into_iter().find(|profile| {
         let shown = status(bench, profile).and_then(|status| status.as_ref().ok());
-        profile.shown_name(shown) == label || profile.name == label
+        profile.shown_name(shown) == label
     })
 }
 
@@ -624,7 +712,8 @@ pub fn move_chat(bench: &Workbench, agent: &str, profile: &Profile, cx: &mut Con
         account_id: profile.id.clone(),
     };
     let asked = Target::here(&bench.asks).request_typed::<call::MoveChatAccount>(params);
-    let name = profile.name.clone();
+    let known = status(bench, profile).and_then(|status| status.as_ref().ok());
+    let name = profile.shown_name(known);
     cx.spawn(async move |bench, cx| {
         let answer = asked.await;
         let _ = bench.update(cx, |bench, cx| {
@@ -814,6 +903,36 @@ fn launcher_of(bench: &Workbench, profile: &Profile) -> String {
         None if profile.id.starts_with(BUILT_IN) => profile.provider.clone(),
         _ => own,
     }
+}
+
+/// Accounts a film shows in place of the core's own, with resets and past-due plans no
+/// stand-in agent can report.
+#[cfg(feature = "drive")]
+#[derive(Clone)]
+pub struct Staged {
+    pub book: Book,
+    /// Who each of the book's accounts is signed in as, in its order.
+    pub statuses: Vec<AccountStatus>,
+    pub usage: Vec<AccountUsage>,
+}
+
+#[cfg(feature = "drive")]
+pub fn stage(bench: &mut Workbench, staged: &Staged, cx: &mut Context<Workbench>) {
+    let status: StatusMap = (staged.book.profiles.iter().map(key))
+        .zip(staged.statuses.iter().cloned().map(Ok))
+        .collect();
+    let host = &mut bench.accounts.this;
+    if host.book.as_ref() == Some(&staged.book)
+        && host.status == status
+        && bench.reads.usage == staged.usage
+    {
+        return;
+    }
+    host.book = Some(staged.book.clone());
+    host.status = status;
+    bench.reads.usage.clone_from(&staged.usage);
+    bench.accounts.forget_takers();
+    redraw(bench, cx);
 }
 
 /// The account's plan usage as the core last read it, or why it has none.
@@ -1470,7 +1589,7 @@ struct LoopbackRelay {
     port: u16,
     ttl: Duration,
     stop_rx: tokio::sync::oneshot::Receiver<()>,
-    asks: tokio::sync::mpsc::UnboundedSender<Ask>,
+    asks: Asks,
     place: Place,
     sign_in_id: String,
     expected_path: String,
@@ -1519,7 +1638,7 @@ async fn run_single_use_relay(
     listener: tokio::net::TcpListener,
     ttl: Duration,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
-    asks: tokio::sync::mpsc::UnboundedSender<Ask>,
+    asks: Asks,
     place: Place,
     sign_in_id: String,
     expected_path: String,
@@ -1863,13 +1982,10 @@ pub fn open_dialog_on(
     cx: &mut Context<Workbench>,
 ) {
     read_on(bench, place, cx);
-    let name = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Work")));
-    name.update(cx, |name, cx| name.focus(window, cx));
     let code = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Code from the page")));
     bench.accounts.dialog = Some(Dialog {
         place: place.clone(),
         provider: provider.to_owned(),
-        name,
         code,
         sent: None,
         account: None,
@@ -1959,21 +2075,21 @@ fn again_on(
     start_sign_in_on(bench, place, id, by_code, card_agent, window, cx);
 }
 
-/// Makes the account named in the dialog: a folder of its own sharing the default one's
+/// Makes the dialog's account: a folder of its own sharing the default one's
 /// chats and settings, then signs it in.
 pub fn add(bench: &mut Workbench, brand: String, window: &mut Window, cx: &mut Context<Workbench>) {
     let Some(dialog) = bench.accounts.dialog.as_mut() else {
         return;
     };
-    let field = dialog.name.clone();
-    let name = field.read(cx).value().trim().to_owned();
-    if name.is_empty() || dialog.busy {
+    if dialog.busy {
         return;
     }
     dialog.busy = true;
     dialog.failed = None;
     let place = dialog.place.clone();
     let provider = dialog.provider.clone();
+    let code = dialog.code.clone();
+    let name = bench.agent_name(&provider).to_owned();
     let asks = bench.asks.clone();
     redraw(bench, cx);
     cx.spawn_in(window, async move |bench, cx| {
@@ -2003,7 +2119,7 @@ pub fn add(bench: &mut Workbench, brand: String, window: &mut Window, cx: &mut C
         }
         .await;
         let _ = bench.update_in(cx, |bench, window, cx| {
-            let mut dialog = (bench.accounts.dialog.as_mut()).filter(|open| open.name == field);
+            let mut dialog = (bench.accounts.dialog.as_mut()).filter(|open| open.code == code);
             if let Some(dialog) = dialog.as_mut() {
                 dialog.busy = false;
             }
@@ -2018,7 +2134,7 @@ pub fn add(bench: &mut Workbench, brand: String, window: &mut Window, cx: &mut C
                 }
             };
             adopt_on(bench, &place, book, cx);
-            let dialog = (bench.accounts.dialog.as_mut()).filter(|open| open.name == field);
+            let dialog = (bench.accounts.dialog.as_mut()).filter(|open| open.code == code);
             let card_agent = if let Some(dialog) = dialog {
                 dialog.made = Some(id.clone());
                 dialog.account = Some(id.clone());
@@ -2111,7 +2227,7 @@ mod tests {
             port: 0,
             ttl: Duration::from_secs(5),
             stop_rx,
-            asks: asks_tx,
+            asks: asks_tx.into(),
             place: Place::Account("temple".to_owned()),
             sign_in_id: "sign-in-123".to_owned(),
             expected_path: "/oauth/callback".to_owned(),
@@ -2183,7 +2299,7 @@ mod tests {
             port: 0,
             ttl: Duration::from_secs(5),
             stop_rx,
-            asks: asks_tx,
+            asks: asks_tx.into(),
             place: Place::Account("temple".to_owned()),
             sign_in_id: "sign-in-cancel".to_owned(),
             expected_path: "/oauth/callback".to_owned(),

@@ -16,11 +16,15 @@ pub use calibration::{
     CalibrationDelta, CalibrationKpis, ReportedCalibration, CACHE_CLIFF_MIN_CONTEXT,
     COLD_REWRITE_MIN_CONTEXT,
 };
-pub use context::{Compaction, ModelCall};
+pub use context::{
+    rotation_trigger, Compaction, ModelCall, TRIGGER_ROTATION_ACCOUNT, TRIGGER_ROTATION_EXPIRED,
+    TRIGGER_ROTATION_FULL, TRIGGER_ROTATION_MODEL, TRIGGER_ROTATION_OTHER,
+};
 pub use features::Counted;
 
 use super::changed::Topic;
 use super::connection::blocking;
+use super::project_move::ProjectMove;
 use super::CoreResult;
 use crate::server::activity_log::pricing::ModelRateExt;
 use crate::server::changed::ChangedCore;
@@ -36,7 +40,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -57,6 +61,17 @@ pub use report::{
 use super::Core;
 use crate::sessions::tokens::{ReadState, TokenCount};
 use crate::sessions::transcript;
+
+/// The tables whose rows say which project they are of.
+const BY_PROJECT: [&str; 7] = [
+    "launches",
+    "turns",
+    "commits",
+    "tokens",
+    "model_calls",
+    "compactions",
+    "session_days",
+];
 
 const DAY_MS: i64 = 86_400_000;
 const HEATMAP_DAYS: i64 = 371;
@@ -175,15 +190,313 @@ struct OpenTurn {
 
 type SpendListener = Arc<dyn Fn(&str, &str, f64) + Send + Sync>;
 
+const MAX_SUMMARY_CACHE: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SummaryKey {
+    offset_ms: i64,
+    project: Option<String>,
+    since_ms: Option<i64>,
+    today: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PricingStamp {
+    overrides_version: u64,
+    feed_fetched_at_ms: i64,
+}
+
+#[derive(Default)]
+struct SummaryCache {
+    pricing: Option<PricingStamp>,
+    entries: HashMap<SummaryKey, SummaryRollup>,
+}
+
+struct SummaryRollup {
+    first_day: i64,
+    offset_ms: i64,
+    today: i64,
+    totals: ActivityTotals,
+    days: HashMap<i64, ActivityDay>,
+    agents: HashMap<String, ActivityShare>,
+    projects: HashMap<String, ActivityShare>,
+    models: HashMap<String, ActivityModel>,
+    cached: Option<ActivitySummary>,
+}
+
+impl SummaryRollup {
+    fn new(offset_ms: i64, today: i64) -> Self {
+        Self {
+            first_day: today - HEATMAP_DAYS,
+            offset_ms,
+            today,
+            totals: ActivityTotals::default(),
+            days: HashMap::new(),
+            agents: HashMap::new(),
+            projects: HashMap::new(),
+            models: HashMap::new(),
+            cached: None,
+        }
+    }
+
+    fn day_of(&self, at_ms: i64) -> Option<i64> {
+        let day = (at_ms + self.offset_ms).div_euclid(DAY_MS);
+        (day > self.first_day).then_some(day)
+    }
+
+    fn bucket(
+        &mut self,
+        day: Option<i64>,
+        agent: Option<&str>,
+        project: &str,
+        amount: i64,
+        add_day: fn(&mut ActivityDay, i64),
+        add_share: fn(&mut ActivityShare, i64),
+    ) {
+        if let Some(day) = day.filter(|day| *day > self.first_day) {
+            add_day(
+                self.days.entry(day).or_insert_with(|| ActivityDay {
+                    day,
+                    ..ActivityDay::default()
+                }),
+                amount,
+            );
+        }
+        if let Some(agent) = agent {
+            add_share(
+                self.agents
+                    .entry(agent.to_owned())
+                    .or_insert_with(|| ActivityShare {
+                        name: agent.to_owned(),
+                        ..ActivityShare::default()
+                    }),
+                amount,
+            );
+        }
+        add_share(
+            self.projects
+                .entry(project.to_owned())
+                .or_insert_with(|| ActivityShare {
+                    name: project.to_owned(),
+                    ..ActivityShare::default()
+                }),
+            amount,
+        );
+    }
+
+    fn add_launch(
+        &mut self,
+        min_at_ms: i64,
+        day: Option<i64>,
+        agent: &str,
+        project: &str,
+        count: i64,
+        resumed: i64,
+    ) {
+        self.totals.sessions += count;
+        self.totals.resumed += resumed;
+        self.totals.first_at_ms = Some(
+            self.totals
+                .first_at_ms
+                .map_or(min_at_ms, |first| first.min(min_at_ms)),
+        );
+        self.bucket(
+            day,
+            Some(agent),
+            project,
+            count,
+            |day, n| day.sessions += n,
+            |share, n| share.sessions += n,
+        );
+        self.cached = None;
+    }
+
+    fn add_turn(&mut self, day: Option<i64>, agent: &str, project: &str, count: i64, elapsed: i64) {
+        self.totals.turns += count;
+        self.totals.agent_ms += elapsed;
+        self.bucket(
+            day,
+            Some(agent),
+            project,
+            elapsed,
+            |day, n| day.agent_ms += n,
+            |share, n| share.agent_ms += n,
+        );
+        self.cached = None;
+    }
+
+    fn add_commit(&mut self, day: Option<i64>, agent: Option<&str>, project: &str, count: i64) {
+        self.totals.commits += count;
+        if agent.is_some() {
+            self.totals.agent_commits += count;
+        }
+        self.bucket(
+            day,
+            agent,
+            project,
+            count,
+            |day, n| day.commits += n,
+            |share, n| share.commits += n,
+        );
+        self.cached = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_tokens(
+        &mut self,
+        day: Option<i64>,
+        agent: &str,
+        project: &str,
+        model: &str,
+        speed: &str,
+        input: i64,
+        output: i64,
+        cache_read: i64,
+        cache_write: i64,
+        prices: &Prices,
+    ) {
+        self.totals.input += input;
+        self.totals.output += output;
+        self.totals.cache_read += cache_read;
+        self.totals.cache_write += cache_write;
+        let tokens = input + output + cache_write;
+        self.bucket(
+            day,
+            Some(agent),
+            project,
+            tokens,
+            |day, n| day.tokens += n,
+            |share, n| share.tokens += n,
+        );
+        self.cached = None;
+        let rate = prices.lookup(model);
+        if model.is_empty() {
+            self.totals.unpriced_tokens += tokens;
+            return;
+        }
+        let entry = self
+            .models
+            .entry(model.to_owned())
+            .or_insert_with(|| ActivityModel {
+                model: model.to_owned(),
+                agent: agent.to_owned(),
+                ..ActivityModel::default()
+            });
+        entry.input += input;
+        entry.output += output;
+        entry.cache_read += cache_read;
+        entry.cache_write += cache_write;
+        let Some(rate) = rate else {
+            self.totals.unpriced_tokens += tokens;
+            return;
+        };
+        entry.priced = true;
+        let rates = rate.at(speed);
+        let costs = TokenCosts {
+            input: input as f64 * rates.input,
+            output: output as f64 * rates.output,
+            cache_read: cache_read as f64 * rates.cache_read,
+            cache_write: cache_write as f64 * rates.cache_write,
+        };
+        let cost = costs.total();
+        entry.cost_usd += cost;
+        entry.costs.add(&costs);
+        self.totals.costs.add(&costs);
+        if speed != "standard" {
+            entry.fast_cost_usd += cost;
+        }
+        self.totals.cost_usd += cost;
+        if let Some(day) = day.filter(|day| *day > self.first_day) {
+            self.days
+                .entry(day)
+                .or_insert_with(|| ActivityDay {
+                    day,
+                    ..ActivityDay::default()
+                })
+                .cost_usd += cost;
+        }
+        if let Some(share) = self.agents.get_mut(agent) {
+            share.cost_usd += cost;
+        }
+        if let Some(share) = self.projects.get_mut(project) {
+            share.cost_usd += cost;
+        }
+    }
+
+    fn finalize(&mut self, pricing: &PricingInfo) -> ActivitySummary {
+        if let Some(cached) = &self.cached {
+            return cached.clone();
+        }
+        let mut models: Vec<ActivityModel> = self.models.values().cloned().collect();
+        models.sort_by(|a, b| {
+            b.cost_usd
+                .total_cmp(&a.cost_usd)
+                .then_with(|| {
+                    (b.input + b.output + b.cache_write).cmp(&(a.input + a.output + a.cache_write))
+                })
+                .then_with(|| a.model.cmp(&b.model))
+        });
+
+        let mut days: Vec<ActivityDay> = self.days.values().cloned().collect();
+        days.sort_by_key(|day| day.day);
+        level(
+            &mut days,
+            |day| day.sessions as f64,
+            |levels| &mut levels.sessions,
+        );
+        level(
+            &mut days,
+            |day| day.agent_ms as f64,
+            |levels| &mut levels.agent_ms,
+        );
+        level(
+            &mut days,
+            |day| day.commits as f64,
+            |levels| &mut levels.commits,
+        );
+        level(
+            &mut days,
+            |day| day.tokens as f64,
+            |levels| &mut levels.tokens,
+        );
+        level(&mut days, |day| day.cost_usd, |levels| &mut levels.cost_usd);
+        let streaks = streaks(&days, self.today);
+        let ranked = |shares: &HashMap<String, ActivityShare>| {
+            let mut shares: Vec<ActivityShare> = shares.values().cloned().collect();
+            shares.sort_by(|a, b| {
+                (b.agent_ms, b.sessions, b.commits)
+                    .cmp(&(a.agent_ms, a.sessions, a.commits))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            shares
+        };
+        let summary = ActivitySummary {
+            totals: self.totals.clone(),
+            days,
+            streaks,
+            agents: ranked(&self.agents),
+            projects: ranked(&self.projects),
+            models,
+            pricing: pricing.clone(),
+        };
+        self.cached = Some(summary.clone());
+        summary
+    }
+}
+
 pub struct ActivityLog {
     path: Option<PathBuf>,
     prices_path: Option<PathBuf>,
+    prices_cache: Mutex<Option<HashMap<String, PriceOverride>>>,
+    prices_version: AtomicU64,
     database: Mutex<Option<Connection>>,
     turns: Mutex<HashMap<String, OpenTurn>>,
     uses: Mutex<features::Uses>,
     chat_turns: Mutex<HashMap<String, u64>>,
     tool_tracker: Mutex<calibration::ToolCallTracker>,
     feed: Option<Feed>,
+    summary_cache: Mutex<SummaryCache>,
+    summary_write_epoch: AtomicU64,
     /// The last UTC day whose chats' model calls were added up.
     rolled_day: AtomicI64,
     writes_since_checkpoint: AtomicUsize,
@@ -196,15 +509,47 @@ impl ActivityLog {
         Self {
             path,
             prices_path: data_dir.map(|dir| dir.join(PRICES)),
+            prices_cache: Mutex::new(None),
+            prices_version: AtomicU64::new(0),
             database: Mutex::new(None),
             turns: Mutex::new(HashMap::new()),
             uses: Mutex::default(),
             chat_turns: Mutex::new(HashMap::new()),
             tool_tracker: Mutex::default(),
             feed: data_dir.map(Feed::new),
+            summary_cache: Mutex::default(),
+            summary_write_epoch: AtomicU64::new(0),
             rolled_day: AtomicI64::new(0),
             writes_since_checkpoint: AtomicUsize::new(0),
             on_spend: OnceLock::new(),
+        }
+    }
+
+    fn invalidate_summary_cache(&self) {
+        self.summary_write_epoch.fetch_add(1, Ordering::AcqRel);
+        self.summary_cache.locked().entries.clear();
+    }
+
+    fn update_summary_cache(
+        &self,
+        project: &str,
+        at_ms: i64,
+        mut apply: impl FnMut(&mut SummaryRollup),
+    ) {
+        self.summary_write_epoch.fetch_add(1, Ordering::AcqRel);
+        let mut cache = self.summary_cache.locked();
+        for (key, rollup) in &mut cache.entries {
+            if key
+                .project
+                .as_deref()
+                .is_some_and(|wanted| wanted != project)
+            {
+                continue;
+            }
+            if key.since_ms.is_some_and(|since| at_ms < since) {
+                continue;
+            }
+            apply(rollup);
         }
     }
 
@@ -241,6 +586,59 @@ impl ActivityLog {
             *cache = None;
         }
         result.ok()
+    }
+
+    /// Moves what a merging project's agents did into the other project, noting the rows so the
+    /// merge can be undone.
+    pub fn move_project(&self, moving: &ProjectMove) -> Result<(), String> {
+        let (from, into) = (&moving.from.folder, &moving.into.folder);
+        if self.path.is_none() {
+            return Ok(());
+        }
+        self.with_database_write(|db| {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS merged_rows (
+                     project TEXT NOT NULL, kind TEXT NOT NULL, row INTEGER NOT NULL
+                 );",
+            )?;
+            for table in BY_PROJECT {
+                if moving.back {
+                    tx.execute(
+                        &format!(
+                            "UPDATE {table} SET project = ?1 WHERE project = ?2 AND rowid IN
+                             (SELECT row FROM merged_rows WHERE project = ?1 AND kind = ?3)"
+                        ),
+                        params![into, from, table],
+                    )?;
+                } else {
+                    tx.execute(
+                        &format!(
+                            "INSERT INTO merged_rows
+                             SELECT project, ?2, rowid FROM {table} WHERE project = ?1"
+                        ),
+                        params![from, table],
+                    )?;
+                    tx.execute(
+                        &format!("UPDATE {table} SET project = ?2 WHERE project = ?1"),
+                        params![from, into],
+                    )?;
+                }
+            }
+            if moving.back {
+                tx.execute("DELETE FROM merged_rows WHERE project = ?1", [into])?;
+            }
+            tx.commit()
+        })
+        .map(|()| self.invalidate_summary_cache())
+        .ok_or_else(|| "What its agents did could not be moved".to_owned())
+    }
+
+    /// Lets go of which rows came with `project`, once its merge can no longer be undone.
+    pub fn forget_merge(&self, project: &str) {
+        self.with_database_write(|db| {
+            db.execute("DELETE FROM merged_rows WHERE project = ?1", [project])
+        });
     }
 
     fn with_database_write<T>(
@@ -292,12 +690,21 @@ impl ActivityLog {
     }
 
     fn record_launched(&self, place: &Place, transport: &'static str, resumed: bool, at_ms: i64) {
-        self.with_database_write(|db| {
-            db.execute(
-                "INSERT INTO launches (at_ms, agent, project, transport, resumed) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![at_ms, place.agent, project_at(&place.cwd), transport, resumed],
-            )
-        });
+        let project = project_at(&place.cwd);
+        if self
+            .with_database_write(|db| {
+                db.execute(
+                    "INSERT INTO launches (at_ms, agent, project, transport, resumed) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![at_ms, place.agent, project, transport, resumed],
+                )
+            })
+            .is_some()
+        {
+            self.update_summary_cache(&project, at_ms, |rollup| {
+                let day = rollup.day_of(at_ms);
+                rollup.add_launch(at_ms, day, &place.agent, &project, 1, i64::from(resumed));
+            });
+        }
         let Some(transcript) = place.transcript.as_ref().filter(|_| resumed) else {
             return;
         };
@@ -338,16 +745,7 @@ impl ActivityLog {
         let new_wt_str = new_worktrees.to_string_lossy().into_owned();
         self.with_database_write(|db| {
             let tx = db.unchecked_transaction()?;
-            let tables = [
-                "launches",
-                "turns",
-                "commits",
-                "tokens",
-                "model_calls",
-                "compactions",
-                "session_days",
-            ];
-            for table in tables {
+            for table in BY_PROJECT {
                 tx.execute(
                     &format!("UPDATE {table} SET project = ?2 WHERE project = ?1"),
                     params![old_str, new_str],
@@ -373,6 +771,7 @@ impl ActivityLog {
             }
             tx.commit()
         });
+        self.invalidate_summary_cache();
     }
 
     /// The agent began a turn; the commit it began on says which commits it made.
@@ -414,12 +813,21 @@ impl ActivityLog {
         let log = self.clone();
         in_background(move || {
             let project = project_at(&place.cwd);
-            log.with_database_write(|db| {
-                db.execute(
-                    "INSERT INTO turns (started_ms, ended_ms, agent, project) VALUES (?1, ?2, ?3, ?4)",
-                    params![turn.started_ms, ended_ms, place.agent, project],
-                )
-            });
+            if log
+                .with_database_write(|db| {
+                    db.execute(
+                        "INSERT INTO turns (started_ms, ended_ms, agent, project) VALUES (?1, ?2, ?3, ?4)",
+                        params![turn.started_ms, ended_ms, place.agent, project],
+                    )
+                })
+                .is_some()
+            {
+                let elapsed = ended_ms - turn.started_ms;
+                log.update_summary_cache(&project, turn.started_ms, |rollup| {
+                    let day = rollup.day_of(turn.started_ms);
+                    rollup.add_turn(day, &place.agent, &project, 1, elapsed);
+                });
+            }
             if let Some(start) = turn.head.as_deref() {
                 log.record_commits_since(&place.cwd, &project, start, Some(&place.agent));
             }
@@ -447,15 +855,26 @@ impl ActivityLog {
         if commits.is_empty() {
             return;
         }
-        self.with_database_write(|db| {
+        let inserted = self.with_database_write(|db| {
             let mut insert = db.prepare_cached(
                 "INSERT OR IGNORE INTO commits (sha, at_ms, project, agent) VALUES (?1, ?2, ?3, ?4)",
             )?;
+            let mut added = Vec::new();
             for (sha, at_ms) in commits {
-                insert.execute(params![sha, at_ms, project, agent])?;
+                if insert.execute(params![sha, at_ms, project, agent])? > 0 {
+                    added.push(*at_ms);
+                }
             }
-            Ok(())
+            Ok(added)
         });
+        if let Some(added) = inserted {
+            for at_ms in added {
+                self.update_summary_cache(project, at_ms, |rollup| {
+                    let day = rollup.day_of(at_ms);
+                    rollup.add_commit(day, agent, project, 1);
+                });
+            }
+        }
     }
 
     /// A commit the person made in Sikemux.
@@ -466,14 +885,17 @@ impl ActivityLog {
     }
 
     fn price_overrides(&self) -> HashMap<String, PriceOverride> {
-        self.prices_path
-            .as_ref()
-            .and_then(|path| {
-                sikemux_process::files::read_or_set_aside(path, |bytes| {
-                    serde_json::from_slice(bytes)
-                })
-            })
-            .unwrap_or_default()
+        let Some(path) = self.prices_path.as_ref() else {
+            return HashMap::new();
+        };
+        if let Some(cached) = self.prices_cache.locked().as_ref() {
+            return cached.clone();
+        }
+        let loaded: HashMap<String, PriceOverride> =
+            sikemux_process::files::read_or_set_aside(path, |bytes| serde_json::from_slice(bytes))
+                .unwrap_or_default();
+        *self.prices_cache.locked() = Some(loaded.clone());
+        loaded
     }
 
     /// What models cost: the prices the person entered over the published ones.
@@ -495,7 +917,12 @@ impl ActivityLog {
             None => prices.remove(model),
         };
         let bytes = serde_json::to_vec(&prices).map_err(|error| error.to_string())?;
-        sikemux_process::files::write_atomic(path, &bytes, false).map_err(|error| error.to_string())
+        sikemux_process::files::write_atomic(path, &bytes, false)
+            .map_err(|error| error.to_string())?;
+        *self.prices_cache.locked() = Some(prices);
+        self.prices_version.fetch_add(1, Ordering::AcqRel);
+        self.invalidate_summary_cache();
+        Ok(())
     }
 
     /// `offset_ms` places each event on the person's own calendar day.
@@ -506,20 +933,65 @@ impl ActivityLog {
         since_ms: Option<i64>,
     ) -> ActivitySummary {
         let overrides = self.price_overrides();
+        let overrides_version = self.prices_version.load(Ordering::Acquire);
         let feed = self.feed.as_ref().map(Feed::current).unwrap_or_default();
+        let stamp = PricingStamp {
+            overrides_version,
+            feed_fetched_at_ms: feed.fetched_at_ms,
+        };
+        let offset_ms = offset_ms.clamp(-DAY_MS, DAY_MS);
+        let now_ms = epoch_ms() as i64;
+        let today = (now_ms + offset_ms).div_euclid(DAY_MS);
+        let key = SummaryKey {
+            offset_ms,
+            project: project.map(str::to_owned),
+            since_ms,
+            today,
+        };
+        {
+            let mut cache = self.summary_cache.locked();
+            if cache.pricing != Some(stamp) {
+                cache.entries.clear();
+                cache.pricing = Some(stamp);
+            } else if let Some(rollup) = cache.entries.get_mut(&key) {
+                let mut pricing = PricingInfo {
+                    fetched_at_ms: (feed.fetched_at_ms > 0).then_some(feed.fetched_at_ms),
+                    overrides,
+                };
+                if let Some(cached) = &rollup.cached {
+                    let mut out = cached.clone();
+                    out.pricing.overrides = pricing.overrides;
+                    return out;
+                }
+                let saved_overrides = std::mem::take(&mut pricing.overrides);
+                let mut out = rollup.finalize(&pricing);
+                out.pricing.overrides = saved_overrides;
+                return out;
+            }
+        }
         let prices = Prices::new(&feed, &overrides);
-        let mut summary = self
-            .with_database(|db| {
-                summarize(
-                    db,
-                    offset_ms.clamp(-DAY_MS, DAY_MS),
-                    epoch_ms() as i64,
-                    project,
-                    since_ms,
-                    &prices,
-                )
-            })
-            .unwrap_or_default();
+        let epoch_before = self.summary_write_epoch.load(Ordering::Acquire);
+        let rollup = self.with_database(|db| {
+            summarize_rollup(db, offset_ms, now_ms, project, since_ms, &prices)
+        });
+        let Some(mut rollup) = rollup else {
+            let mut empty = ActivitySummary::default();
+            empty.pricing.overrides = overrides;
+            return empty;
+        };
+        let mut summary = rollup.finalize(&prices.info);
+        if self.summary_write_epoch.load(Ordering::Acquire) == epoch_before {
+            let mut cache = self.summary_cache.locked();
+            if cache.pricing == Some(stamp) {
+                if cache.entries.len() >= MAX_SUMMARY_CACHE {
+                    cache.entries.retain(|k, _| k.today == today);
+                    if cache.entries.len() >= MAX_SUMMARY_CACHE {
+                        cache.entries.clear();
+                    }
+                }
+                cache.entries.insert(key, rollup);
+            }
+        }
         summary.pricing.overrides = overrides;
         summary
     }
@@ -650,6 +1122,46 @@ fn migrate(connection: &Connection) -> rusqlite::Result<()> {
             index + 1
         ))?;
     }
+    let rotation_version = (MIGRATIONS.len() + 1) as i64;
+    if done < rotation_version {
+        let mut stmt = connection.prepare("PRAGMA table_info(session_days)")?;
+        let existing: std::collections::HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        let mut sql = String::from("BEGIN; ");
+        for (column, def) in context::ROTATION_COLUMNS {
+            if !existing.contains(*column) {
+                sql.push_str(&format!(
+                    "ALTER TABLE session_days ADD COLUMN {column} {def}; "
+                ));
+            }
+        }
+        sql.push_str(&format!(
+            "PRAGMA user_version = {rotation_version}; COMMIT;"
+        ));
+        connection.execute_batch(&sql)?;
+    }
+    let coordination_version = (MIGRATIONS.len() + 2) as i64;
+    if done < coordination_version {
+        let mut stmt = connection.prepare("PRAGMA table_info(harness_calibration_daily)")?;
+        let existing: std::collections::HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        let mut sql = String::from("BEGIN; ");
+        for (column, def) in calibration::COORDINATION_COLUMNS {
+            if !existing.contains(*column) {
+                sql.push_str(&format!(
+                    "ALTER TABLE harness_calibration_daily ADD COLUMN {column} {def}; "
+                ));
+            }
+        }
+        sql.push_str(&format!(
+            "PRAGMA user_version = {coordination_version}; COMMIT;"
+        ));
+        connection.execute_batch(&sql)?;
+    }
     Ok(())
 }
 
@@ -716,7 +1228,7 @@ impl ActivityLog {
             }
         }
         let (tally, next) = count(&text, state);
-        self.with_database_write(|db| {
+        let wrote = self.with_database_write(|db| {
             db.execute(
                 "INSERT INTO transcripts (session, path, offset, mark, model, speed) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(session) DO UPDATE SET path = excluded.path, offset = excluded.offset,
@@ -751,9 +1263,27 @@ impl ActivityLog {
             }
             Ok(())
         });
-        if let Some(listener) = self.on_spend.get() {
-            if tally.0.iter().any(|entry| !entry.count.is_empty()) {
-                let prices = self.prices();
+        let has_tokens = tally.0.iter().any(|entry| !entry.count.is_empty());
+        if wrote.is_some() && has_tokens {
+            let prices = self.prices();
+            self.update_summary_cache(project, at_ms, |rollup| {
+                let day = rollup.day_of(at_ms);
+                for entry in tally.0.iter().filter(|entry| !entry.count.is_empty()) {
+                    rollup.add_tokens(
+                        day,
+                        transcript.kind.as_str(),
+                        project,
+                        &entry.model,
+                        &entry.speed,
+                        entry.count.input as i64,
+                        entry.count.output as i64,
+                        entry.count.cache_read as i64,
+                        entry.count.cache_write as i64,
+                        &prices,
+                    );
+                }
+            });
+            if let Some(listener) = self.on_spend.get() {
                 let usd: f64 = tally
                     .0
                     .iter()
@@ -827,7 +1357,7 @@ impl ActivityLog {
         let log = self.clone();
         in_background(move || {
             let project = project_at(&cwd.to_string_lossy());
-            log.with_database_write(|db| {
+            let wrote = log.with_database_write(|db| {
                 let tx = db.unchecked_transaction()?;
                 tx.execute(
                     "INSERT INTO tokens (at_ms, agent, project, input, output, cache_read, cache_write, model, speed, account, chat)
@@ -848,11 +1378,28 @@ impl ActivityLog {
                 calibration::upsert(&tx, day, &agent, &cal)?;
                 tx.commit()
             });
-            if let Some(listener) = log.on_spend.get() {
+            if wrote.is_some() {
                 let prices = log.prices();
-                let usd = log.price_count(&prices, &model, "standard", &count);
-                if usd > 0.0 {
-                    listener(&chat, &project, usd);
+                log.update_summary_cache(&project, at_ms, |rollup| {
+                    let rollup_day = rollup.day_of(at_ms);
+                    rollup.add_tokens(
+                        rollup_day,
+                        &agent,
+                        &project,
+                        &model,
+                        "standard",
+                        count.input as i64,
+                        count.output as i64,
+                        count.cache_read as i64,
+                        count.cache_write as i64,
+                        &prices,
+                    );
+                });
+                if let Some(listener) = log.on_spend.get() {
+                    let usd = log.price_count(&prices, &model, "standard", &count);
+                    if usd > 0.0 {
+                        listener(&chat, &project, usd);
+                    }
                 }
             }
         });
@@ -882,6 +1429,7 @@ fn read_complete_lines(path: &Path, offset: u64) -> Option<(String, u64)> {
 
 // ---- summary -----------------------------------------------------------
 
+#[cfg(test)]
 fn filter_clause(project: Option<&str>, since_ms: Option<i64>, time_col: &str) -> String {
     match (project, since_ms) {
         (Some(_), Some(_)) => format!(" WHERE project = ?1 AND {time_col} >= ?2"),
@@ -891,21 +1439,41 @@ fn filter_clause(project: Option<&str>, since_ms: Option<i64>, time_col: &str) -
     }
 }
 
-fn query_filtered(
+fn grouped_where(project: Option<&str>, since_ms: Option<i64>, time_col: &str) -> String {
+    match (project, since_ms) {
+        (Some(_), Some(_)) => format!(" WHERE project = ?3 AND {time_col} >= ?4"),
+        (Some(_), None) => " WHERE project = ?3".to_owned(),
+        (None, Some(_)) => format!(" WHERE {time_col} >= ?3"),
+        (None, None) => String::new(),
+    }
+}
+
+fn day_bucket_sql(time_col: &str) -> String {
+    let day = format!(
+        "(CASE WHEN ({time_col} + ?1) >= 0 THEN ({time_col} + ?1) / {DAY_MS} ELSE (({time_col} + ?1) - {}) / {DAY_MS} END)",
+        DAY_MS - 1
+    );
+    format!("CASE WHEN {day} > ?2 THEN {day} ELSE NULL END")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_grouped(
     db: &Connection,
-    select: &str,
-    time_col: &str,
+    sql: &str,
+    offset_ms: i64,
+    first_day: i64,
     project: Option<&str>,
     since_ms: Option<i64>,
     mut visit: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
 ) -> rusqlite::Result<()> {
-    let sql = format!("{select}{}", filter_clause(project, since_ms, time_col));
-    let mut statement = db.prepare(&sql)?;
+    let mut statement = db.prepare_cached(sql)?;
     let mut rows = match (project, since_ms) {
-        (Some(project), Some(since)) => statement.query(params![project, since])?,
-        (Some(project), None) => statement.query(params![project])?,
-        (None, Some(since)) => statement.query(params![since])?,
-        (None, None) => statement.query([])?,
+        (Some(project), Some(since)) => {
+            statement.query(params![offset_ms, first_day, project, since])?
+        }
+        (Some(project), None) => statement.query(params![offset_ms, first_day, project])?,
+        (None, Some(since)) => statement.query(params![offset_ms, first_day, since])?,
+        (None, None) => statement.query(params![offset_ms, first_day])?,
     };
     while let Some(row) = rows.next()? {
         visit(row)?;
@@ -913,6 +1481,127 @@ fn query_filtered(
     Ok(())
 }
 
+fn summarize_rollup(
+    db: &Connection,
+    offset_ms: i64,
+    now_ms: i64,
+    project: Option<&str>,
+    since_ms: Option<i64>,
+    prices: &Prices,
+) -> rusqlite::Result<SummaryRollup> {
+    let today = (now_ms + offset_ms).div_euclid(DAY_MS);
+    let mut rollup = SummaryRollup::new(offset_ms, today);
+    let first_day = rollup.first_day;
+
+    let launches_sql = format!(
+        "SELECT {} AS d, agent, project, COUNT(*), COALESCE(SUM(resumed), 0), MIN(at_ms) FROM launches{} GROUP BY d, agent, project",
+        day_bucket_sql("at_ms"),
+        grouped_where(project, since_ms, "at_ms")
+    );
+    query_grouped(
+        db,
+        &launches_sql,
+        offset_ms,
+        first_day,
+        project,
+        since_ms,
+        |row| {
+            let day: Option<i64> = row.get(0)?;
+            let agent: String = row.get(1)?;
+            let project: String = row.get(2)?;
+            let count: i64 = row.get(3)?;
+            let resumed: i64 = row.get(4)?;
+            let min_at_ms: i64 = row.get(5)?;
+            rollup.add_launch(min_at_ms, day, &agent, &project, count, resumed);
+            Ok(())
+        },
+    )?;
+
+    let turns_sql = format!(
+        "SELECT {} AS d, agent, project, COUNT(*), COALESCE(SUM(ended_ms - started_ms), 0) FROM turns{} GROUP BY d, agent, project",
+        day_bucket_sql("started_ms"),
+        grouped_where(project, since_ms, "started_ms")
+    );
+    query_grouped(
+        db,
+        &turns_sql,
+        offset_ms,
+        first_day,
+        project,
+        since_ms,
+        |row| {
+            let day: Option<i64> = row.get(0)?;
+            let agent: String = row.get(1)?;
+            let project: String = row.get(2)?;
+            let count: i64 = row.get(3)?;
+            let elapsed: i64 = row.get(4)?;
+            rollup.add_turn(day, &agent, &project, count, elapsed);
+            Ok(())
+        },
+    )?;
+
+    let commits_sql = format!(
+        "SELECT {} AS d, agent, project, COUNT(*) FROM commits{} GROUP BY d, agent, project",
+        day_bucket_sql("at_ms"),
+        grouped_where(project, since_ms, "at_ms")
+    );
+    query_grouped(
+        db,
+        &commits_sql,
+        offset_ms,
+        first_day,
+        project,
+        since_ms,
+        |row| {
+            let day: Option<i64> = row.get(0)?;
+            let agent: Option<String> = row.get(1)?;
+            let project: String = row.get(2)?;
+            let count: i64 = row.get(3)?;
+            rollup.add_commit(day, agent.as_deref(), &project, count);
+            Ok(())
+        },
+    )?;
+
+    let tokens_sql = format!(
+        "SELECT {} AS d, agent, project, model, speed, COALESCE(SUM(input), 0), COALESCE(SUM(output), 0), COALESCE(SUM(cache_read), 0), COALESCE(SUM(cache_write), 0) FROM tokens{} GROUP BY d, agent, project, model, speed",
+        day_bucket_sql("at_ms"),
+        grouped_where(project, since_ms, "at_ms")
+    );
+    query_grouped(
+        db,
+        &tokens_sql,
+        offset_ms,
+        first_day,
+        project,
+        since_ms,
+        |row| {
+            let day: Option<i64> = row.get(0)?;
+            let agent: String = row.get(1)?;
+            let project: String = row.get(2)?;
+            let model: String = row.get(3)?;
+            let speed: String = row.get(4)?;
+            let [input, output, cache_read, cache_write]: [i64; 4] =
+                [row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?];
+            rollup.add_tokens(
+                day,
+                &agent,
+                &project,
+                &model,
+                &speed,
+                input,
+                output,
+                cache_read,
+                cache_write,
+                prices,
+            );
+            Ok(())
+        },
+    )?;
+
+    Ok(rollup)
+}
+
+#[cfg(test)]
 fn summarize(
     db: &Connection,
     offset_ms: i64,
@@ -921,276 +1610,8 @@ fn summarize(
     since_ms: Option<i64>,
     prices: &Prices,
 ) -> rusqlite::Result<ActivitySummary> {
-    let mut totals = ActivityTotals::default();
-    let first_day = (now_ms + offset_ms).div_euclid(DAY_MS) - HEATMAP_DAYS;
-    let mut days: HashMap<i64, ActivityDay> = HashMap::new();
-    let mut agents: HashMap<String, ActivityShare> = HashMap::new();
-    let mut projects: HashMap<String, ActivityShare> = HashMap::new();
-
-    let bucket = |days: &mut HashMap<i64, ActivityDay>,
-                  agents: &mut HashMap<String, ActivityShare>,
-                  projects: &mut HashMap<String, ActivityShare>,
-                  at_ms: i64,
-                  agent: Option<&str>,
-                  project: &str,
-                  amount: i64,
-                  add_day: fn(&mut ActivityDay, i64),
-                  add_share: fn(&mut ActivityShare, i64)| {
-        let day = (at_ms + offset_ms).div_euclid(DAY_MS);
-        if day > first_day {
-            add_day(
-                days.entry(day).or_insert_with(|| ActivityDay {
-                    day,
-                    ..ActivityDay::default()
-                }),
-                amount,
-            );
-        }
-        if let Some(agent) = agent {
-            add_share(
-                agents
-                    .entry(agent.to_owned())
-                    .or_insert_with(|| ActivityShare {
-                        name: agent.to_owned(),
-                        ..ActivityShare::default()
-                    }),
-                amount,
-            );
-        }
-        add_share(
-            projects
-                .entry(project.to_owned())
-                .or_insert_with(|| ActivityShare {
-                    name: project.to_owned(),
-                    ..ActivityShare::default()
-                }),
-            amount,
-        );
-    };
-
-    query_filtered(
-        db,
-        "SELECT at_ms, agent, project, resumed FROM launches",
-        "at_ms",
-        project,
-        since_ms,
-        |row| {
-            let at_ms: i64 = row.get(0)?;
-            let agent: String = row.get(1)?;
-            let project: String = row.get(2)?;
-            let resumed: i64 = row.get(3)?;
-            totals.sessions += 1;
-            totals.resumed += resumed;
-            totals.first_at_ms = Some(totals.first_at_ms.map_or(at_ms, |first| first.min(at_ms)));
-            bucket(
-                &mut days,
-                &mut agents,
-                &mut projects,
-                at_ms,
-                Some(&agent),
-                &project,
-                1,
-                |day, n| day.sessions += n,
-                |share, n| share.sessions += n,
-            );
-            Ok(())
-        },
-    )?;
-
-    query_filtered(
-        db,
-        "SELECT started_ms, agent, project, ended_ms - started_ms FROM turns",
-        "started_ms",
-        project,
-        since_ms,
-        |row| {
-            let started_ms: i64 = row.get(0)?;
-            let agent: String = row.get(1)?;
-            let project: String = row.get(2)?;
-            let elapsed: i64 = row.get(3)?;
-            totals.turns += 1;
-            totals.agent_ms += elapsed;
-            bucket(
-                &mut days,
-                &mut agents,
-                &mut projects,
-                started_ms,
-                Some(&agent),
-                &project,
-                elapsed,
-                |day, n| day.agent_ms += n,
-                |share, n| share.agent_ms += n,
-            );
-            Ok(())
-        },
-    )?;
-
-    query_filtered(
-        db,
-        "SELECT at_ms, agent, project FROM commits",
-        "at_ms",
-        project,
-        since_ms,
-        |row| {
-            let at_ms: i64 = row.get(0)?;
-            let agent: Option<String> = row.get(1)?;
-            let project: String = row.get(2)?;
-            totals.commits += 1;
-            if agent.is_some() {
-                totals.agent_commits += 1;
-            }
-            bucket(
-                &mut days,
-                &mut agents,
-                &mut projects,
-                at_ms,
-                agent.as_deref(),
-                &project,
-                1,
-                |day, n| day.commits += n,
-                |share, n| share.commits += n,
-            );
-            Ok(())
-        },
-    )?;
-
-    let mut models: HashMap<String, ActivityModel> = HashMap::new();
-    query_filtered(
-        db,
-        "SELECT at_ms, agent, project, model, speed, input, output, cache_read, cache_write FROM tokens",
-        "at_ms",
-        project,
-        since_ms,
-        |row| {
-            let at_ms: i64 = row.get(0)?;
-            let agent: String = row.get(1)?;
-            let project: String = row.get(2)?;
-            let model: String = row.get(3)?;
-            let speed: String = row.get(4)?;
-            let [input, output, cache_read, cache_write]: [i64; 4] =
-                [row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?];
-            totals.input += input;
-            totals.output += output;
-            totals.cache_read += cache_read;
-            totals.cache_write += cache_write;
-            let tokens = input + output + cache_write;
-            bucket(
-                &mut days,
-                &mut agents,
-                &mut projects,
-                at_ms,
-                Some(&agent),
-                &project,
-                tokens,
-                |day, n| day.tokens += n,
-                |share, n| share.tokens += n,
-            );
-            let rate = prices.lookup(&model);
-            if model.is_empty() {
-                totals.unpriced_tokens += tokens;
-                return Ok(());
-            }
-            let entry = models
-                .entry(model.clone())
-                .or_insert_with(|| ActivityModel {
-                    model,
-                    agent: agent.clone(),
-                    ..ActivityModel::default()
-                });
-            entry.input += input;
-            entry.output += output;
-            entry.cache_read += cache_read;
-            entry.cache_write += cache_write;
-            let Some(rate) = rate else {
-                totals.unpriced_tokens += tokens;
-                return Ok(());
-            };
-            entry.priced = true;
-            let rates = rate.at(&speed);
-            let costs = TokenCosts {
-                input: input as f64 * rates.input,
-                output: output as f64 * rates.output,
-                cache_read: cache_read as f64 * rates.cache_read,
-                cache_write: cache_write as f64 * rates.cache_write,
-            };
-            let cost = costs.total();
-            entry.cost_usd += cost;
-            entry.costs.add(&costs);
-            totals.costs.add(&costs);
-            if speed != "standard" {
-                entry.fast_cost_usd += cost;
-            }
-            totals.cost_usd += cost;
-            let day = (at_ms + offset_ms).div_euclid(DAY_MS);
-            if day > first_day {
-                days.entry(day)
-                    .or_insert_with(|| ActivityDay {
-                        day,
-                        ..ActivityDay::default()
-                    })
-                    .cost_usd += cost;
-            }
-            if let Some(share) = agents.get_mut(&agent) {
-                share.cost_usd += cost;
-            }
-            if let Some(share) = projects.get_mut(&project) {
-                share.cost_usd += cost;
-            }
-            Ok(())
-        },
-    )?;
-    let mut models: Vec<ActivityModel> = models.into_values().collect();
-    models.sort_by(|a, b| {
-        b.cost_usd
-            .total_cmp(&a.cost_usd)
-            .then_with(|| {
-                (b.input + b.output + b.cache_write).cmp(&(a.input + a.output + a.cache_write))
-            })
-            .then_with(|| a.model.cmp(&b.model))
-    });
-
-    let mut days: Vec<ActivityDay> = days.into_values().collect();
-    days.sort_by_key(|day| day.day);
-    level(
-        &mut days,
-        |day| day.sessions as f64,
-        |levels| &mut levels.sessions,
-    );
-    level(
-        &mut days,
-        |day| day.agent_ms as f64,
-        |levels| &mut levels.agent_ms,
-    );
-    level(
-        &mut days,
-        |day| day.commits as f64,
-        |levels| &mut levels.commits,
-    );
-    level(
-        &mut days,
-        |day| day.tokens as f64,
-        |levels| &mut levels.tokens,
-    );
-    level(&mut days, |day| day.cost_usd, |levels| &mut levels.cost_usd);
-    let streaks = streaks(&days, (now_ms + offset_ms).div_euclid(DAY_MS));
-    let ranked = |shares: HashMap<String, ActivityShare>| {
-        let mut shares: Vec<ActivityShare> = shares.into_values().collect();
-        shares.sort_by(|a, b| {
-            (b.agent_ms, b.sessions, b.commits)
-                .cmp(&(a.agent_ms, a.sessions, a.commits))
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        shares
-    };
-    Ok(ActivitySummary {
-        totals,
-        days,
-        streaks,
-        agents: ranked(agents),
-        projects: ranked(projects),
-        models,
-        pricing: prices.info.clone(),
-    })
+    let mut rollup = summarize_rollup(db, offset_ms, now_ms, project, since_ms, prices)?;
+    Ok(rollup.finalize(&prices.info))
 }
 
 fn level(

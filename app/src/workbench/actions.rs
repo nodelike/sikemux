@@ -6,13 +6,14 @@
 use gpui_kit::{App, Context, Div, InteractiveElement, Stateful, Window};
 use sikemux_calls::call;
 use sikemux_view::layout::SplitDir;
-use tokio::sync::mpsc;
 
 use super::Workbench;
-use crate::core::Ask;
+use crate::core::{Ask, Asks};
 use crate::keymap::{Minimize, RunProjectAction, ToggleFullScreen, Zoom};
 use crate::panes::Towards;
-use crate::tabs::same_kind;
+use crate::rail::Rail;
+use crate::store::WindowScope;
+use crate::windows::Start;
 use sikemux_calls::params::NoParams;
 
 /// A command's id, made only by its row below, so naming a command that is not there does not
@@ -100,9 +101,9 @@ commands! {
     /// work or lose unsaved files.
     ClosePlace = "session.close" (ClosesSettings) acts |bench, _, cx| bench.close_place(cx);
     /// Goes back to the project or host in front before this one.
-    LastPlace = "session.lastUsed" acts |bench, _, _| bench.go_to_last_place();
+    LastPlace = "session.lastUsed" acts |bench, _, cx| bench.go_to_last_place(cx);
     /// Jumps from the projects to the hosts, or back.
-    NextGroup = "session.nextGroup" acts |bench, _, _| bench.next_group();
+    NextGroup = "session.nextGroup" acts |bench, _, cx| bench.next_group(cx);
     /// Starts or ends a live voice call with the active agent or @Chief.
     ToggleLiveCall = "voice.liveCall" acts |bench, window, cx| bench.toggle_live_call(window, cx);
     /// Lets the agent in front run without asking, or has it ask again.
@@ -135,6 +136,17 @@ commands! {
     OpenCommands = "palette.commands" (OverModals) acts |bench, window, cx| {
         bench.toggle_commands(window, cx)
     };
+    /// Another window over the same projects and agents.
+    NewWindow = "window.new" acts |_, window, cx| {
+        crate::windows::open_beside(window, WindowScope::All, Start::Free, cx)
+    };
+    CloseWindow = "window.close" acts |bench, window, cx| bench.close_window(window, cx);
+    OpenSpaceWindow = "window.openSpace" acts |bench, window, cx| {
+        bench.toggle_space_windows(window, cx)
+    };
+    OpenProjectWindow = "window.openProject" acts |bench, window, cx| {
+        bench.toggle_project_windows(window, cx)
+    };
     ChooseAgent = "agent.choose" acts |bench, window, cx| bench.toggle_agent_palette(window, cx);
     OpenProject = "project.open" acts |bench, window, cx| {
         bench.toggle_picker(crate::pickers::picker::Picking::Projects, window, cx)
@@ -151,7 +163,8 @@ commands! {
         bench.toggle_finder(window, cx);
         bench.redraw(super::PartSet::FINDER | super::PartSet::SHELL, cx);
     };
-    NewTerminal = "terminal.new" opens |bench, _, cx| bench.new_terminal(cx);
+    /// Beside the chat in front, on its desk, else in the project.
+    NewTerminal = "terminal.new" opens |bench, _, cx| bench.new_terminal_here(cx);
     Triage = "sikemux.triage" opens |bench, _, cx| bench.triage(cx);
     /// Bigger text in the chat, editor or terminal that has the focus, or zooms a desk page.
     TextSizeIncrease = "text.sizeIncrease" (KeepsSettings) acts |bench, window, cx| {
@@ -192,29 +205,28 @@ commands! {
         bench.front_simulator(cx);
         bench.parts.redraw_stage(cx);
     };
-    PreviousTab = "window.previous" acts |bench, _, _| bench.step_tab(-1, |_, _| true);
-    NextTab = "window.next" acts |bench, _, _| bench.step_tab(1, |_, _| true);
-    /// The previous tab showing the same kind of pane as the one in front.
-    PreviousOfKind = "tab.previous" acts |bench, window, cx| {
+    PreviousTab = "window.previous" acts |bench, window, cx| {
         if !bench.step_desk_page(-1, window, cx) {
-            bench.step_tab(-1, same_kind);
+            bench.step_tab(-1);
         }
     };
-    NextOfKind = "tab.next" acts |bench, window, cx| {
+    NextTab = "window.next" acts |bench, window, cx| {
         if !bench.step_desk_page(1, window, cx) {
-            bench.step_tab(1, same_kind);
+            bench.step_tab(1);
         }
     };
-    GoToTab1 = "tab.goto1" acts |bench, _, _| bench.go_to_tab(Some(1));
-    GoToTab2 = "tab.goto2" acts |bench, _, _| bench.go_to_tab(Some(2));
-    GoToTab3 = "tab.goto3" acts |bench, _, _| bench.go_to_tab(Some(3));
-    GoToTab4 = "tab.goto4" acts |bench, _, _| bench.go_to_tab(Some(4));
-    GoToTab5 = "tab.goto5" acts |bench, _, _| bench.go_to_tab(Some(5));
-    GoToTab6 = "tab.goto6" acts |bench, _, _| bench.go_to_tab(Some(6));
-    GoToTab7 = "tab.goto7" acts |bench, _, _| bench.go_to_tab(Some(7));
-    GoToTab8 = "tab.goto8" acts |bench, _, _| bench.go_to_tab(Some(8));
-    /// The last tab, wherever it is.
-    GoToLastTab = "tab.goto9" acts |bench, _, _| bench.go_to_tab(None);
+    /// The chat in front before this one, through a list while ⌃ is held.
+    PreviousRecent = "tab.previous" acts |bench, window, cx| bench.step_recent(-1, window, cx);
+    NextRecent = "tab.next" acts |bench, window, cx| bench.step_recent(1, window, cx);
+    GoToRow1 = "tab.goto1" acts |bench, _, cx| bench.open_numbered(1, cx);
+    GoToRow2 = "tab.goto2" acts |bench, _, cx| bench.open_numbered(2, cx);
+    GoToRow3 = "tab.goto3" acts |bench, _, cx| bench.open_numbered(3, cx);
+    GoToRow4 = "tab.goto4" acts |bench, _, cx| bench.open_numbered(4, cx);
+    GoToRow5 = "tab.goto5" acts |bench, _, cx| bench.open_numbered(5, cx);
+    GoToRow6 = "tab.goto6" acts |bench, _, cx| bench.open_numbered(6, cx);
+    GoToRow7 = "tab.goto7" acts |bench, _, cx| bench.open_numbered(7, cx);
+    GoToRow8 = "tab.goto8" acts |bench, _, cx| bench.open_numbered(8, cx);
+    GoToRow9 = "tab.goto9" acts |bench, _, cx| bench.open_numbered(9, cx);
     GoToSpace1 = "space.goto1" acts |bench, _, cx| bench.go_to_space(0, cx);
     GoToSpace2 = "space.goto2" acts |bench, _, cx| bench.go_to_space(1, cx);
     GoToSpace3 = "space.goto3" acts |bench, _, cx| bench.go_to_space(2, cx);
@@ -227,6 +239,9 @@ commands! {
     CloseTab = "pane.close" (ClosesSettings) acts |bench, window, cx| bench.close_front(window, cx);
     /// Hides both rails.
     FocusMode = "view.focusMode" acts |bench, _, cx| bench.toggle_focus_mode(cx);
+    /// Keeps a rail open, or closes it, from the View menu.
+    ToggleSideRail = "view.sideRail" acts |bench, _, cx| bench.toggle_rail(Rail::Side, cx);
+    ToggleAgentsRail = "view.agentsRail" acts |bench, _, cx| bench.toggle_rail(Rail::Agents, cx);
     /// A new shell beside the view in focus, to its right or below it, or behind it as a tab.
     SplitRow = "pane.splitRow" acts |bench, _, cx| bench.split_front(SplitDir::Row, cx);
     SplitColumn = "pane.splitColumn" acts |bench, _, cx| bench.split_front(SplitDir::Column, cx);
@@ -253,6 +268,10 @@ commands! {
     QuitAndStopEverything = "app.quitAndStopEverything" acts |bench, _, _| {
         let _ = bench.asks.send(Ask::Shutdown);
     };
+    /// Asks for a newer version and says in a toast how that went.
+    CheckForUpdates = "app.checkForUpdates" acts |bench, _, cx| {
+        crate::settings::check_now(bench, cx)
+    };
     /// The sheet a bug report is written in, before it is filed on the public tracker.
     ReportBug = "support.reportBug" opens |bench, window, cx| {
         crate::screens::bug_report::open(bench, Default::default(), window, cx)
@@ -278,7 +297,7 @@ pub(super) fn listen_others(shell: Stateful<Div>, cx: &Context<Workbench>) -> St
 }
 
 /// Sets up what each part of the app binds or keeps for the whole app, once.
-pub(super) fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
+pub(crate) fn install(asks: Asks, cx: &mut App) {
     crate::faces::install(cx);
     crate::file_icons::install(cx);
     crate::syntax::install(cx);
@@ -293,6 +312,7 @@ pub(super) fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
     crate::files::install(cx);
     crate::ui::keyed::install(cx);
     crate::command_popup::install(cx);
+    crate::process_share::install(cx);
     crate::pairing::install(cx);
     crate::editor::install(cx);
     crate::settings::install(cx);

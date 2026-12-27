@@ -1,4 +1,5 @@
 mod account;
+mod mark;
 mod projects;
 mod spaces;
 
@@ -17,13 +18,14 @@ use sikemux_view::prefs::{PreferenceChange, Preferences, ProjectSort, TabRailPag
 
 pub(crate) use account::avatar;
 use account::{account, add_account_bar};
-pub(crate) use projects::project_glyph;
+pub(crate) use mark::{chief_of, project_glyph, PlaceMark};
 use projects::{actions, masthead, project_sort, project_tree};
 use spaces::space_chief_row;
 pub(crate) use spaces::workspace_menu;
 
 use crate::hosts::HostChoice;
 use crate::icons::Icon;
+use crate::store::WindowScope;
 use crate::theme::{SPACE_0, SPACE_2H, SPACE_4};
 use crate::ui::keyed::{self, KeyedRows};
 use crate::ui::{self, Clicks, Group, IconButton};
@@ -122,12 +124,14 @@ impl Rails {
             folded_groups: Vec::new(),
             seen: Default::default(),
             derived: Default::default(),
+            numbers: Default::default(),
             scroll,
             glide: Default::default(),
             frame: Rc::default(),
             slide: crate::track::Slide::default(),
             spaces: crate::track::Slide::default(),
             project_menu: Default::default(),
+            lit: Vec::new(),
             keyed,
         }
     }
@@ -204,6 +208,8 @@ pub struct Rails {
     /// The agent rows the rail drew last, for telling the rows that have just arrived.
     pub(crate) seen: std::cell::RefCell<crate::agents::RailSeen>,
     pub(crate) derived: std::cell::RefCell<Option<crate::agents::DerivedAgents>>,
+    /// The numbers on the tab rail's first rows while ⌘ is held.
+    pub(crate) numbers: crate::agents::numbers::Numbers,
     /// The tab rail's list of agents and chats, whose foot brings older chats into view.
     pub(crate) scroll: gpui_kit::ScrollHandle,
     /// Where the rail's agent rows were drawn, for the chosen surface to glide between them.
@@ -218,6 +224,8 @@ pub struct Rails {
     pub(crate) spaces: crate::track::Slide<Option<String>>,
     /// The project whose right-click menu is open, so its row's tooltip stays off the menu.
     pub(crate) project_menu: Rc<RefCell<Option<String>>>,
+    /// The projects whose rows light up, by id, while the line offering to merge them is pointed at.
+    pub(crate) lit: Vec<String>,
 }
 
 pub const SIDE_RAIL: RailWidth = RailWidth {
@@ -352,6 +360,9 @@ fn pager_dots(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<impl Int
 impl Workbench {
     /// The workspaces the side rail pages through: every project first, then each workspace.
     pub(crate) fn workspace_order(&self) -> Vec<Option<String>> {
+        if let WindowScope::Space(only) = &self.scope {
+            return vec![Some(only.clone())];
+        }
         let spaces = self
             .this_view()
             .map_or(&[][..], |view| view.workspace.spaces.as_slice());
@@ -365,6 +376,12 @@ impl Workbench {
         let spaces = self
             .this_view()
             .map_or(&[][..], |view| view.workspace.spaces.as_slice());
+        if let WindowScope::Space(only) = &self.scope {
+            return (spaces.iter())
+                .filter(|space| space.id == *only)
+                .map(|space| space.name.clone().into())
+                .collect();
+        }
         std::iter::once(t!("All workspaces").into())
             .chain(spaces.iter().map(|space| space.name.clone().into()))
             .collect()
@@ -589,12 +606,21 @@ impl Workbench {
 
     /// Takes the rails as the person last left them, from the core's preferences.
     pub(crate) fn follow_rails(&mut self, preferences: &Preferences) {
+        let side_open = self.rails.side_open;
         self.rails.follow(preferences);
+        if self.keeps_own_rail() {
+            self.rails.side_open = side_open;
+        }
         self.recent_commands = preferences
             .recent_command_keys
             .iter()
             .map(|key| SharedString::from(key.clone()))
             .collect();
+    }
+
+    /// A project's own window opens and closes its project rail by itself, starting closed.
+    fn keeps_own_rail(&self) -> bool {
+        matches!(self.scope, WindowScope::Project(_))
     }
 
     /// Keeps the rails and the commands run lately in the core's preferences once changes
@@ -640,6 +666,9 @@ impl Workbench {
         ];
         let kept = self.preferences.as_ref();
         for change in now {
+            if self.keeps_own_rail() && matches!(change, PreferenceChange::SideRailOpen(_)) {
+                continue;
+            }
             if !kept.is_some_and(|kept| change.is_in(kept)) {
                 crate::settings::set(self, change);
             }

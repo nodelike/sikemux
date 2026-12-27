@@ -11,6 +11,7 @@ impl Workspaces {
         let path = canonical_path(&path);
         let (path, name) = normalize_project_input(path, name);
         let path = canonical_path(&path);
+        let still = self.standing_still();
         let project = self.change(|saved| {
             if let Some(project) = saved
                 .projects
@@ -19,6 +20,11 @@ impl Workspaces {
             {
                 return Ok(project.clone());
             }
+            let merged = |merged: &MergedFolder| canonical_path(&merged.from) == path;
+            let _still = match saved.merged.iter().any(merged) {
+                true => Some(still?),
+                false => None,
+            };
             if saved.projects.len() >= MAX_PROJECTS {
                 return Err("this host already keeps as many projects as it can".into());
             }
@@ -40,6 +46,11 @@ impl Workspaces {
                 })
                 .unwrap_or_else(|| path.display().to_string());
             let name = sikemux_view::workspace::canonical_project_name(&name, &path, None);
+            let repos = if crate::git::is_git_repo(&path) {
+                vec![make_project_repo(path.clone(), None, true, None)]
+            } else {
+                Vec::new()
+            };
             let project = ProjectInfo {
                 id,
                 name,
@@ -56,6 +67,8 @@ impl Workspaces {
                 )),
                 copies: Vec::new(),
                 git: None,
+                repos,
+                attached_folders: Vec::new(),
                 launcher: None,
                 code_host: None,
                 worktree_default: false,
@@ -72,8 +85,15 @@ impl Workspaces {
                 space_home: false,
                 execution_lease: None,
                 work_badge: None,
+                org_project: None,
+                org_match_hint: None,
+                org_affinity: None,
+                kept_separate: Vec::new(),
             };
             check_project(&project, saved)?;
+            saved
+                .merged
+                .retain(|merged| canonical_path(&merged.from) != project.path);
             saved.projects.push(project.clone());
             Ok(project)
         })?;
@@ -98,6 +118,54 @@ impl Workspaces {
             }
             Ok(())
         })
+    }
+
+    /// Root folder for managed project homes (`data_dir/projects/`).
+    pub fn projects_dir(&self) -> PathBuf {
+        managed_projects_root(self.data_dir.as_deref())
+    }
+
+    /// Managed directory for a 0-repo or org-materialized project (`data_dir/projects/<project_id>`).
+    pub fn project_dir(&self, project_id: &str) -> PathBuf {
+        let safe: String = project_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let slug = if safe.is_empty() {
+            "project".to_owned()
+        } else {
+            safe
+        };
+        self.projects_dir().join(slug)
+    }
+
+    /// Whether `path` lies inside this host's managed project homes (`data_dir/projects/`).
+    pub fn is_managed_project(&self, path: &Path) -> bool {
+        is_managed_project_in(self.data_dir.as_deref(), path)
+    }
+
+    /// Atomically mutates the persisted projects list (used by org catalog sync and linking).
+    pub fn mutate_projects<R>(
+        &self,
+        f: impl FnOnce(&mut Vec<ProjectInfo>, &[SpaceInfo], &Path) -> CoreResult<R>,
+    ) -> CoreResult<R> {
+        let projects_root = self.projects_dir();
+        let result = self.change(|saved| {
+            let spaces = saved.spaces.clone();
+            let out = f(&mut saved.projects, &spaces, &projects_root)?;
+            for project in &saved.projects {
+                check_project(project, saved)?;
+            }
+            Ok(out)
+        })?;
+        self.recent_stale();
+        Ok(result)
     }
 
     /// Managed directory for a Space entourage (`data_dir/spaces/<space_id>`).
@@ -164,6 +232,8 @@ impl Workspaces {
                 identity: Some(identity),
                 copies: Vec::new(),
                 git: None,
+                repos: Vec::new(),
+                attached_folders: Vec::new(),
                 launcher: None,
                 code_host: None,
                 worktree_default: false,
@@ -180,6 +250,10 @@ impl Workspaces {
                 space_home: true,
                 execution_lease: None,
                 work_badge: None,
+                org_project: None,
+                org_match_hint: None,
+                org_affinity: None,
+                kept_separate: Vec::new(),
             };
             saved.projects.push(project.clone());
             Ok(project)
@@ -280,22 +354,40 @@ impl Workspaces {
         Ok(self.add_project(path, None, None, None)?.id)
     }
 
-    /// Stops offering a project, and forgets the agents in it, answering its id.
-    pub(super) fn remove_project(&self, path: &Path) -> CoreResult<String> {
-        let id = self.change(|saved| {
-            let id = saved
-                .projects
-                .iter()
-                .find(|project| project.path == path)
-                .map(|project| project.id.clone())
+    /// Stops offering a project, and forgets the agents in it, answering its id, path, and
+    /// locally attached repository paths. Resolves by `project_id` first when provided.
+    pub(super) fn remove_project(
+        &self,
+        path: &Path,
+        project_id: Option<&str>,
+    ) -> CoreResult<(String, PathBuf, Vec<PathBuf>)> {
+        let removed = self.change(|saved| {
+            let target = project_id
+                .and_then(|wanted| saved.projects.iter().find(|project| project.id == wanted))
+                .or_else(|| {
+                    let canonical = canonical_path(path);
+                    saved.projects.iter().find(|project| {
+                        project.path == path || canonical_path(&project.path) == canonical
+                    })
+                })
                 .ok_or_else(|| CoreError::from("that folder is not a project on this host"))?;
+            let id = target.id.clone();
+            let removed_path = target.path.clone();
+            let mut released: Vec<PathBuf> = target
+                .local_repos()
+                .map(|(_, repo_path)| repo_path.to_path_buf())
+                .collect();
+            if !target.space_home && !self.is_managed_project(&removed_path) {
+                released.push(removed_path.clone());
+            }
             saved.projects.retain(|project| project.id != id);
             saved.agents.retain(|kept| kept.agent.project != id);
+            saved.merged.retain(|merged| merged.into != id);
             self.reaches.prune_redundant_unassigned(&mut saved.projects);
-            Ok(id)
+            Ok((id, removed_path, released))
         })?;
         self.recent_stale();
-        Ok(id)
+        Ok(removed)
     }
 
     pub(super) fn update_project(
@@ -316,6 +408,8 @@ impl Workspaces {
                     "path",
                     "identity",
                     "copies",
+                    "repos",
+                    "attachedFolders",
                     "chief",
                     "agents",
                     "standing",
@@ -323,6 +417,8 @@ impl Workspaces {
                     "spaceParent",
                     "spaceFollowed",
                     "spaceUnassigned",
+                    "orgProject",
+                    "orgMatchHint",
                 ],
             )?;
             check_project(&project, saved)?;
@@ -357,14 +453,322 @@ impl Workspaces {
             .ok_or_else(|| CoreError::from("that project is not on this host"))
     }
 
-    /// Keeps what each project is known by.
-    pub fn set_identities(&self, identities: Vec<(PathBuf, Option<String>)>) {
-        let changed = |saved: &Saved| {
-            identities.iter().any(|(path, identity)| {
-                saved
+    /// Lists the repositories attached to `project_id`.
+    pub fn project_repos(&self, project_id: &str) -> CoreResult<Vec<AttachedRepo>> {
+        self.published
+            .locked()
+            .saved
+            .project(project_id)
+            .map(|project| project.repos.clone())
+            .ok_or_else(|| CoreError::from("that project is not on this host"))
+    }
+
+    /// Attaches a git repository at `path` to `project_id`, maintaining the single-primary
+    /// invariant whenever `repos` is non-empty. Idempotent when `path` is already attached.
+    pub fn attach_project_repo(
+        &self,
+        project_id: &str,
+        path: PathBuf,
+        name: Option<String>,
+        primary: bool,
+    ) -> CoreResult<ProjectInfo> {
+        let path = canonical_path(&path);
+        let (path, name) = normalize_project_input(path, name);
+        let path = canonical_path(&path);
+        self.change(|saved| {
+            let duplicate = saved
+                .projects
+                .iter()
+                .find(|other| {
+                    other.id != project_id
+                        && !other.space_home
+                        && !self.is_managed_project(&other.path)
+                        && canonical_path(&other.path) == path
+                })
+                .map(|other| sikemux_view::workspace::DuplicateProjectHint {
+                    project_id: other.id.clone(),
+                    project_name: other.name.clone(),
+                    path: other.path.clone(),
+                });
+            let mut updated = {
+                let project = saved
                     .projects
-                    .iter()
-                    .any(|project| &project.path == path && &project.identity != identity)
+                    .iter_mut()
+                    .find(|project| project.id == project_id)
+                    .ok_or_else(|| CoreError::from("that project is not on this host"))?;
+                if project.space_home {
+                    return Err(
+                        "a space home cannot attach repositories directly; attach repositories to a project in the space"
+                            .into(),
+                    );
+                }
+                if let Some(pos) = project.repos.iter().position(|repo| {
+                    repo.path
+                        .as_deref()
+                        .is_some_and(|existing| canonical_path(existing) == path)
+                }) {
+                    if let Some(alias) = name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|alias| !alias.is_empty())
+                    {
+                        if let Some(repo) = project.repos.get_mut(pos) {
+                            repo.name = alias.chars().take(MAX_TITLE_CHARS).collect();
+                        }
+                    }
+                    if primary {
+                        for (i, repo) in project.repos.iter_mut().enumerate() {
+                            repo.primary = i == pos;
+                        }
+                    }
+                    ensure_single_primary(&mut project.repos);
+                    project.clone()
+                } else {
+                    if project.repos.len() >= MAX_PROJECT_REPOS {
+                        return Err(
+                            "this project already has as many attached repositories as it can"
+                                .into(),
+                        );
+                    }
+                    let make_primary = primary || project.repos.is_empty();
+                    if make_primary {
+                        for repo in &mut project.repos {
+                            repo.primary = false;
+                        }
+                    }
+                    let repo = make_project_repo(path.clone(), name, make_primary, None);
+                    project.repos.push(repo);
+                    ensure_single_primary(&mut project.repos);
+                    project.clone()
+                }
+            };
+            check_project(&updated, saved)?;
+            for repo in &mut updated.repos {
+                if repo
+                    .path
+                    .as_deref()
+                    .is_some_and(|existing| canonical_path(existing) == path)
+                {
+                    repo.existing_project = duplicate.clone();
+                }
+            }
+            Ok(updated)
+        })
+    }
+
+    /// Detaches `repo_id` from `project_id`. If the detached repo was primary and other repos
+    /// remain, promotes the first remaining repo to primary.
+    pub fn detach_project_repo(&self, project_id: &str, repo_id: &str) -> CoreResult<ProjectInfo> {
+        self.detach_project_repo_with_path(project_id, repo_id)
+            .map(|(project, _)| project)
+    }
+
+    pub(super) fn detach_project_repo_with_path(
+        &self,
+        project_id: &str,
+        repo_id: &str,
+    ) -> CoreResult<(ProjectInfo, Option<PathBuf>)> {
+        self.change(|saved| {
+            let project = saved
+                .projects
+                .iter_mut()
+                .find(|project| project.id == project_id)
+                .ok_or_else(|| CoreError::from("that project is not on this host"))?;
+            let pos = project
+                .repos
+                .iter()
+                .position(|repo| repo.id == repo_id || repo.org_repo_id.as_deref() == Some(repo_id))
+                .ok_or_else(|| {
+                    CoreError::from("that repository is not attached to this project")
+                })?;
+            let (detached_path, is_org_repo) = match project.repos.get(pos) {
+                Some(repo) => (repo.path.clone(), repo.org_repo_id.is_some()),
+                None => {
+                    return Err(CoreError::from(
+                        "that repository is not attached to this project",
+                    ));
+                }
+            };
+            if is_org_repo && detached_path.is_some() {
+                // Unlink local checkout while retaining the org catalog repo entry.
+                let was_primary = if let Some(repo) = project.repos.get_mut(pos) {
+                    repo.path = None;
+                    repo.git = None;
+                    repo.code_host = None;
+                    repo.primary
+                } else {
+                    false
+                };
+                if was_primary {
+                    if let Some(local_idx) = project.repos.iter().position(|r| r.path.is_some()) {
+                        for (i, repo) in project.repos.iter_mut().enumerate() {
+                            repo.primary = i == local_idx;
+                        }
+                    }
+                }
+            } else {
+                let was_primary = project.repos.remove(pos).primary;
+                if was_primary {
+                    if let Some(first) = project.repos.first_mut() {
+                        first.primary = true;
+                    }
+                }
+            }
+            ensure_single_primary(&mut project.repos);
+            Ok((project.clone(), detached_path))
+        })
+    }
+
+    /// Marks `repo_id` as the primary repository of `project_id`.
+    pub fn set_primary_project_repo(
+        &self,
+        project_id: &str,
+        repo_id: &str,
+    ) -> CoreResult<ProjectInfo> {
+        self.change(|saved| {
+            let project = saved
+                .projects
+                .iter_mut()
+                .find(|project| project.id == project_id)
+                .ok_or_else(|| CoreError::from("that project is not on this host"))?;
+            if !project.repos.iter().any(|repo| repo.id == repo_id) {
+                return Err("that repository is not attached to this project".into());
+            }
+            for repo in &mut project.repos {
+                repo.primary = repo.id == repo_id;
+            }
+            Ok(project.clone())
+        })
+    }
+
+    /// Attaches an existing local folder at `path` to `project_id`. Idempotent when `path` is
+    /// already attached (updates alias if provided).
+    pub fn attach_project_folder(
+        &self,
+        project_id: &str,
+        path: PathBuf,
+        name: Option<String>,
+    ) -> CoreResult<ProjectInfo> {
+        let path = canonical_path(&path);
+        self.change(|saved| {
+            let updated = {
+                let project = saved
+                    .projects
+                    .iter_mut()
+                    .find(|project| project.id == project_id)
+                    .ok_or_else(|| CoreError::from("that project is not on this host"))?;
+                if project.space_home {
+                    return Err(
+                        "a space home cannot attach folders directly; attach folders to a project in the space"
+                            .into(),
+                    );
+                }
+                if let Some(existing) = project
+                    .attached_folders
+                    .iter_mut()
+                    .find(|folder| canonical_path(&folder.path) == path)
+                {
+                    if let Some(alias) = name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|alias| !alias.is_empty())
+                    {
+                        existing.name = alias.chars().take(MAX_TITLE_CHARS).collect();
+                    }
+                    project.clone()
+                } else {
+                    if project.attached_folders.len() >= MAX_PROJECT_FOLDERS {
+                        return Err(
+                            "this project already has as many attached folders as it can".into(),
+                        );
+                    }
+                    let folder = make_project_folder(path.clone(), name);
+                    project.attached_folders.push(folder);
+                    project.clone()
+                }
+            };
+            check_project(&updated, saved)?;
+            Ok(updated)
+        })
+    }
+
+    /// Detaches an attached folder (by `folder_id` or exact/canonical path) from `project_id`
+    /// without touching files on disk.
+    pub fn detach_project_folder(
+        &self,
+        project_id: &str,
+        folder_spec: &str,
+    ) -> CoreResult<ProjectInfo> {
+        let spec_path = canonical_path(Path::new(folder_spec));
+        self.change(|saved| {
+            let project = saved
+                .projects
+                .iter_mut()
+                .find(|project| project.id == project_id)
+                .ok_or_else(|| CoreError::from("that project is not on this host"))?;
+            let pos = project
+                .attached_folders
+                .iter()
+                .position(|folder| {
+                    folder.id == folder_spec
+                        || folder.path == Path::new(folder_spec)
+                        || canonical_path(&folder.path) == spec_path
+                })
+                .ok_or_else(|| CoreError::from("that folder is not attached to this project"))?;
+            project.attached_folders.remove(pos);
+            Ok(project.clone())
+        })
+    }
+
+    /// Keeps what each project and attached repository is known by.
+    pub fn set_identities(&self, identities: Vec<(PathBuf, Option<String>)>) {
+        self.set_project_and_repo_identities(identities.clone(), identities);
+    }
+
+    /// Keeps what each project and each attached repository is known by separately, so a
+    /// detached 0-repo project whose folder happens to be attached elsewhere never collides.
+    pub fn set_project_and_repo_identities(
+        &self,
+        project_identities: Vec<(PathBuf, Option<String>)>,
+        repo_identities: Vec<(PathBuf, Option<String>)>,
+    ) {
+        let project_lookup = |target: &Path| -> Option<&Option<String>> {
+            project_identities
+                .iter()
+                .find(|(path, _)| path == target)
+                .map(|(_, identity)| identity)
+        };
+        let repo_identity_for = |target: &Path| -> Option<Option<String>> {
+            repo_identities
+                .iter()
+                .find(|(path, _)| path == target)
+                .map(|(_, found)| {
+                    found
+                        .as_deref()
+                        .filter(|id| {
+                            !sikemux_view::workspace::is_workspace_identity(id)
+                                && !sikemux_view::workspace::is_org_project_identity(id)
+                        })
+                        .map(str::to_owned)
+                })
+        };
+        let changed = |saved: &Saved| {
+            saved.projects.iter().any(|project| {
+                let org_locked = project.org_project.is_some()
+                    || project
+                        .identity
+                        .as_deref()
+                        .is_some_and(sikemux_view::workspace::is_org_project_identity);
+                let project_changed = !org_locked
+                    && project_lookup(&project.path)
+                        .is_some_and(|identity| &project.identity != identity);
+                let repo_changed = project.repos.iter().any(|repo| {
+                    repo.path
+                        .as_deref()
+                        .and_then(repo_identity_for)
+                        .is_some_and(|identity| repo.identity != identity)
+                });
+                project_changed || repo_changed
             })
         };
         if !changed(&self.published.locked().saved) {
@@ -372,10 +776,20 @@ impl Workspaces {
         }
         let _ = self.change(|saved| {
             for project in &mut saved.projects {
-                if let Some((_, identity)) =
-                    identities.iter().find(|(path, _)| *path == project.path)
-                {
-                    project.identity = identity.clone();
+                let org_locked = project.org_project.is_some()
+                    || project
+                        .identity
+                        .as_deref()
+                        .is_some_and(sikemux_view::workspace::is_org_project_identity);
+                if !org_locked {
+                    if let Some(identity) = project_lookup(&project.path) {
+                        project.identity = identity.clone();
+                    }
+                }
+                for repo in &mut project.repos {
+                    if let Some(identity) = repo.path.as_deref().and_then(repo_identity_for) {
+                        repo.identity = identity;
+                    }
                 }
             }
             Ok(())
@@ -509,6 +923,13 @@ impl Workspaces {
                 .find(|project| project.id == project_id)
                 .ok_or_else(|| CoreError::from("that project is not on this host"))?;
             project.path = new_path.to_path_buf();
+            for repo in &mut project.repos {
+                if let Some(existing) = repo.path.as_deref() {
+                    if let Some(rebased) = rebase(existing) {
+                        repo.path = Some(rebased);
+                    }
+                }
+            }
             if let (Some(old_name), Some(new_name)) =
                 (old_folder_name.as_deref(), new_folder_name.as_deref())
             {
@@ -689,6 +1110,25 @@ impl Workspaces {
         self.published.locked().saved.project(id).cloned()
     }
 
+    /// Finds a project by its id or canonical workspace folder path.
+    pub fn project_by_path_or_id(&self, key: &str) -> Option<ProjectInfo> {
+        let published = self.published.locked();
+        if let Some(project) = published.saved.project(key) {
+            return Some(project.clone());
+        }
+        let canonical = canonical_path(Path::new(key));
+        published
+            .saved
+            .projects
+            .iter()
+            .find(|project| {
+                project.path == Path::new(key)
+                    || project.path.to_string_lossy() == key
+                    || canonical_path(&project.path) == canonical
+            })
+            .cloned()
+    }
+
     pub fn project_path(&self, id: &str) -> CoreResult<PathBuf> {
         self.published
             .locked()
@@ -733,20 +1173,238 @@ impl Workspaces {
             .collect()
     }
 
-    /// The project an agent working in `cwd` belongs to, as [`project_of`] finds it among
-    /// this host's projects.
+    /// Every unique non-managed project workspace path and locally attached repository path on
+    /// this host. Managed 0-repo homes (`data_dir/projects/<id>`) and Space homes are excluded
+    /// so they never spawn git watchers or git subprocesses.
+    pub fn tracked_paths(&self) -> Vec<PathBuf> {
+        let published = self.published.locked();
+        let mut seen = HashSet::new();
+        let mut paths = Vec::new();
+        for project in &published.saved.projects {
+            if !project.space_home && !self.is_managed_project(&project.path) {
+                let key = canonical_path(&project.path);
+                if seen.insert(key) {
+                    paths.push(project.path.clone());
+                }
+            }
+            for (_, repo_path) in project.local_repos() {
+                let key = canonical_path(repo_path);
+                if seen.insert(key) {
+                    paths.push(repo_path.to_path_buf());
+                }
+            }
+        }
+        paths
+    }
+
+    /// Every unique local path to watch for file changes across projects: all `tracked_paths()`
+    /// plus every non-git folder attached via `attached_folders`.
+    pub fn watched_paths(&self) -> Vec<PathBuf> {
+        let published = self.published.locked();
+        let mut seen = HashSet::new();
+        let mut paths = Vec::new();
+        for project in &published.saved.projects {
+            if !project.space_home && !self.is_managed_project(&project.path) {
+                let key = canonical_path(&project.path);
+                if seen.insert(key) {
+                    paths.push(project.path.clone());
+                }
+            }
+            for (_, repo_path) in project.local_repos() {
+                let key = canonical_path(repo_path);
+                if seen.insert(key) {
+                    paths.push(repo_path.to_path_buf());
+                }
+            }
+            for folder in &project.attached_folders {
+                let key = canonical_path(&folder.path);
+                if seen.insert(key) {
+                    paths.push(folder.path.clone());
+                }
+            }
+        }
+        paths
+    }
+
+    /// How many open projects on this host currently reference the canonical checkout at
+    /// `repo_path` (either as a locally attached repo or as a non-managed project folder).
+    pub fn repo_refcount(&self, repo_path: &Path) -> usize {
+        let target = canonical_path(repo_path);
+        let published = self.published.locked();
+        let mut count = 0usize;
+        for project in &published.saved.projects {
+            if project.space_home {
+                continue;
+            }
+            let in_attached = project
+                .local_repos()
+                .any(|(_, p)| canonical_path(p) == target);
+            let is_direct =
+                !self.is_managed_project(&project.path) && canonical_path(&project.path) == target;
+            if in_attached || is_direct {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Whether the canonical checkout at `repo_path` is shared across more than one open project.
+    pub fn is_shared_repo(&self, repo_path: &Path) -> bool {
+        self.repo_refcount(repo_path) > 1
+    }
+
+    /// Whether `project_id` attaches or sits on any repository shared with another open project.
+    pub fn project_has_shared_repo(&self, project_id: &str) -> bool {
+        let Some(project) = self.project_info(project_id) else {
+            return false;
+        };
+        if project
+            .local_repos()
+            .any(|(_, p)| self.repo_refcount(p) > 1)
+        {
+            return true;
+        }
+        !project.space_home
+            && !self.is_managed_project(&project.path)
+            && self.repo_refcount(&project.path) > 1
+    }
+
+    /// Canonical repo paths still referenced by at least one open project (`tracked_paths()`).
+    pub fn tracked_canonical_set(&self) -> HashSet<PathBuf> {
+        self.tracked_paths()
+            .into_iter()
+            .map(|p| canonical_path(&p))
+            .collect()
+    }
+
+    /// The project an agent working in `cwd` belongs to, checking project workspace folders first
+    /// and falling back to an unambiguously attached repository.
     pub fn project_of(&self, cwd: &Path) -> String {
-        project_of(cwd, &self.project_paths())
+        let projects = self.projects();
+        let paths: Vec<PathBuf> = projects
+            .iter()
+            .map(|project| project.path.clone())
+            .collect();
+        let canonical_cwd = canonical_path(cwd);
+        let resolved = in_main_checkout(&canonical_cwd).unwrap_or(canonical_cwd);
+        let merged = self.merged_homes();
+        if let Some((_, home)) = (merged.iter().map(|(from, home)| (from, home)))
+            .chain(paths.iter().map(|path| (path, path)))
+            .map(|(folder, home)| (canonical_path(folder), home))
+            .filter(|(folder, _)| resolved.starts_with(folder))
+            .max_by_key(|(folder, _)| folder.as_os_str().len())
+        {
+            return canonical_path(home).to_string_lossy().into_owned();
+        }
+        // Check attached repositories and attached folders when `cwd` sits inside an external
+        // root attached to a single project.
+        let mut matching_projects: Vec<(usize, PathBuf)> = Vec::new();
+        for project in &projects {
+            if let Some(best_len) = project
+                .local_repos()
+                .map(|(_, path)| canonical_path(path))
+                .chain(
+                    project
+                        .attached_folders
+                        .iter()
+                        .map(|folder| canonical_path(&folder.path)),
+                )
+                .filter(|root_path| resolved.starts_with(root_path))
+                .map(|root_path| root_path.as_os_str().len())
+                .max()
+            {
+                matching_projects.push((best_len, canonical_path(&project.path)));
+            }
+        }
+        if let Some(max_len) = matching_projects.iter().map(|(len, _)| *len).max() {
+            let best: Vec<PathBuf> = matching_projects
+                .into_iter()
+                .filter(|(len, _)| *len == max_len)
+                .map(|(_, path)| path)
+                .collect();
+            if let [only] = best.as_slice() {
+                return only.to_string_lossy().into_owned();
+            }
+        }
+        resolved.to_string_lossy().into_owned()
     }
 
     /// The project the checkout at `top` belongs to, and whether it is that
-    /// project's own checkout, whose branch is the project's, rather than an
-    /// agent's checkout of its own.
+    /// project's own main checkout (including any attached local repository), rather than an
+    /// agent's worktree checkout of its own.
     pub fn project_checkout(&self, top: &Path) -> (String, bool) {
         let project = self.project_of(top);
-        let own = Path::new(&project).starts_with(top);
+        let canonical_top = canonical_path(top);
+        if Path::new(&project).starts_with(top)
+            || canonical_path(Path::new(&project)).starts_with(&canonical_top)
+        {
+            return (project, true);
+        }
+        let own = self.projects().iter().any(|info| {
+            info.local_repos()
+                .any(|(_, repo_path)| canonical_path(repo_path).starts_with(&canonical_top))
+        });
         (project, own)
     }
+}
+
+fn managed_projects_root(data_dir: Option<&Path>) -> PathBuf {
+    match data_dir {
+        Some(dir) => dir.join("projects"),
+        None => std::env::temp_dir().join("sikemux-projects"),
+    }
+}
+
+/// Whether `path` lies inside the managed project homes root for `data_dir`.
+pub fn is_managed_project_in(data_dir: Option<&Path>, path: &Path) -> bool {
+    let root = managed_projects_root(data_dir);
+    if path != root && path.starts_with(&root) {
+        return true;
+    }
+    let canonical_root = canonical_path(&root);
+    let canonical_target = canonical_path(path);
+    if canonical_target != canonical_root && canonical_target.starts_with(&canonical_root) {
+        return true;
+    }
+    is_managed_project_segment(path)
+}
+
+/// Whether `path` lies inside Sikemux's managed project homes directory (`data_dir/projects/`).
+pub fn is_managed_project(path: &Path) -> bool {
+    let default_data = sikemux_process::paths::data_dir();
+    if is_managed_project_in(default_data.as_deref(), path) {
+        return true;
+    }
+    let temp_root = std::env::temp_dir().join("sikemux-projects");
+    if path != temp_root && path.starts_with(&temp_root) {
+        return true;
+    }
+    let canonical_temp = canonical_path(&temp_root);
+    let canonical_target = canonical_path(path);
+    canonical_target != canonical_temp && canonical_target.starts_with(&canonical_temp)
+}
+
+/// Recognizes managed project paths serialized from another OS or host where `data_dir`
+/// differs (e.g. `.../com.nodelike.sikemux/projects/<id>`).
+fn is_managed_project_segment(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let parts: Vec<&str> = raw
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    for window in parts.windows(3) {
+        if let [root, seg, id] = window {
+            if matches!(*root, "com.nodelike.sikemux" | "sikemux-projects")
+                && *seg == "projects"
+                && !id.is_empty()
+            {
+                return true;
+            }
+        }
+    }
+    parts
+        .windows(2)
+        .any(|w| matches!(w, ["sikemux-projects", id] if !id.is_empty()))
 }
 
 /// The project an agent working in `cwd` belongs to: the app's project that
@@ -837,7 +1495,10 @@ pub(super) fn reconcile_worktree_projects(saved: &mut Saved) -> bool {
     let canonical_path =
         |path: &Path| sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
     fn non_ws_identity(identity: Option<&str>) -> Option<&str> {
-        identity.filter(|id| !sikemux_view::workspace::is_workspace_identity(id))
+        identity.filter(|id| {
+            !sikemux_view::workspace::is_workspace_identity(id)
+                && !sikemux_view::workspace::is_org_project_identity(id)
+        })
     }
 
     let resolved: Vec<Option<PathBuf>> = saved
@@ -903,6 +1564,7 @@ pub(super) fn reconcile_worktree_projects(saved: &mut Saved) -> bool {
             continue;
         }
         if main_path.is_dir() {
+            let old_path = project.path.clone();
             let old_basename = project
                 .path
                 .file_name()
@@ -912,7 +1574,12 @@ pub(super) fn reconcile_worktree_projects(saved: &mut Saved) -> bool {
                 &project.path,
                 project.identity.as_deref(),
             );
-            project.path = main_path;
+            project.path = main_path.clone();
+            for repo in &mut project.repos {
+                if repo.path.as_deref() == Some(old_path.as_path()) {
+                    repo.path = Some(main_path.clone());
+                }
+            }
             if project.name.trim().is_empty()
                 || old_basename.as_deref() == Some(project.name.trim())
             {
@@ -994,7 +1661,115 @@ pub(super) fn check_project(project: &ProjectInfo, saved: &Saved) -> CoreResult<
             return Err("that space is not on this host".into());
         }
     }
+    if project.repos.len() > MAX_PROJECT_REPOS {
+        return Err("the project has more attached repositories than the core keeps".into());
+    }
+    if project.attached_folders.len() > MAX_PROJECT_FOLDERS {
+        return Err("the project has more attached folders than the core keeps".into());
+    }
+    for folder in &project.attached_folders {
+        if folder.id.is_empty()
+            || folder.name.is_empty()
+            || too_long(&folder.id, MAX_FIELD_CHARS)
+            || too_long(&folder.name, MAX_TITLE_CHARS)
+        {
+            return Err("an attached folder has a field outside the core's limits".into());
+        }
+        if !folder.path.is_absolute() {
+            return Err(format!("folder {} has no absolute path", folder.name).into());
+        }
+    }
+    if project.kept_separate.len() > MAX_PROJECTS
+        || (project.kept_separate.iter()).any(|id| id.is_empty() || too_long(id, MAX_FIELD_CHARS))
+    {
+        return Err("the projects it is kept apart from are outside the core's limits".into());
+    }
+    for repo in &project.repos {
+        if repo.id.is_empty()
+            || repo.name.is_empty()
+            || too_long(&repo.id, MAX_FIELD_CHARS)
+            || too_long(&repo.name, MAX_TITLE_CHARS)
+        {
+            return Err("an attached repository has a field outside the core's limits".into());
+        }
+        if let Some(repo_path) = repo.path.as_deref() {
+            if !repo_path.is_absolute() {
+                return Err(format!("repository {} has no absolute path", repo.name).into());
+            }
+        }
+    }
     Ok(())
+}
+
+pub(super) fn make_project_repo(
+    path: PathBuf,
+    name: Option<String>,
+    primary: bool,
+    identity: Option<String>,
+) -> AttachedRepo {
+    let raw_name = name
+        .map(|name| {
+            name.trim()
+                .chars()
+                .take(MAX_TITLE_CHARS)
+                .collect::<String>()
+        })
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| path.display().to_string());
+    let name =
+        sikemux_view::workspace::canonical_project_name(&raw_name, &path, identity.as_deref());
+    AttachedRepo {
+        id: uuid::Uuid::new_v4().to_string(),
+        name,
+        path: Some(path),
+        primary,
+        identity,
+        git: None,
+        code_host: None,
+        org_repo_id: None,
+        remote_url: None,
+        repo_slug: None,
+        provider: None,
+        default_branch: None,
+        suggested_local_path: None,
+        existing_project: None,
+    }
+}
+
+pub(super) fn make_project_folder(path: PathBuf, name: Option<String>) -> AttachedFolder {
+    let name = name
+        .map(|name| {
+            name.trim()
+                .chars()
+                .take(MAX_TITLE_CHARS)
+                .collect::<String>()
+        })
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or_else(|| path.display().to_string());
+    AttachedFolder {
+        id: uuid::Uuid::new_v4().to_string(),
+        name,
+        path,
+    }
+}
+
+pub(super) fn ensure_single_primary(repos: &mut [AttachedRepo]) {
+    if repos.is_empty() {
+        return;
+    }
+    let first_primary = repos.iter().position(|repo| repo.primary).unwrap_or(0);
+    for (index, repo) in repos.iter_mut().enumerate() {
+        repo.primary = index == first_primary;
+    }
 }
 
 /// The project among `projects` that `folder` lies in, a worktree of one counting as in it.
@@ -1070,13 +1845,155 @@ pub async fn add_project(core: &Arc<Core>, params: AddProjectParams) -> CoreResu
     Ok(project)
 }
 
+fn resolve_project_id(core: &Core, id_or_path: &str) -> CoreResult<String> {
+    core.workspaces()
+        .project_by_path_or_id(id_or_path)
+        .map(|project| project.id)
+        .ok_or_else(|| CoreError::from("that project is not on this host"))
+}
+
+fn resolve_repo_id(core: &Core, project_id: &str, repo_spec: &str) -> CoreResult<String> {
+    let project = core
+        .workspaces()
+        .project_info(project_id)
+        .ok_or_else(|| CoreError::from("that project is not on this host"))?;
+    if project.repos.iter().any(|repo| repo.id == repo_spec) {
+        return Ok(repo_spec.to_owned());
+    }
+    project
+        .resolve_repo(repo_spec)
+        .map(|repo| repo.id.clone())
+        .map_err(CoreError::from)
+}
+
+/// Lists the repositories attached to a project.
+pub fn project_repos(core: &Core, params: ProjectReposParams) -> CoreResult<Vec<AttachedRepo>> {
+    let project_id = resolve_project_id(core, &params.project_id)?;
+    core.workspaces().project_repos(&project_id)
+}
+
+/// Attaches an existing git repository on this host to a project.
+pub async fn attach_project_repo(
+    core: &Arc<Core>,
+    params: AttachProjectRepoParams,
+) -> CoreResult<ProjectInfo> {
+    if !params.path.is_absolute() {
+        return Err("a repository's folder must be an absolute path".into());
+    }
+    let project_id = resolve_project_id(core, &params.project_id)?;
+    let path = params.path;
+    let name = params.name;
+    let (path, name) = blocking(move || {
+        let path = sikemux_process::files::real_path(&path)
+            .map_err(|error| CoreError::from(format!("{}: {error}", path.display())))?;
+        if !path.is_dir() {
+            return Err(format!("{} is not a folder", path.display()).into());
+        }
+        let (path, name) = normalize_project_input(path, name);
+        if !crate::git::is_git_repo(&path) {
+            return Err(format!("{} is not a git repository", path.display()).into());
+        }
+        Ok((path, name))
+    })
+    .await?;
+    let project = core
+        .workspaces()
+        .attach_project_repo(&project_id, path, name, params.primary)?;
+    (core.workspace_above().projects_changed)(core);
+    core.changed(What::View);
+    Ok(project)
+}
+
+/// Detaches a repository from a project without touching files on disk.
+pub fn detach_project_repo(
+    core: &Core,
+    params: DetachProjectRepoParams,
+) -> CoreResult<ProjectInfo> {
+    let project_id = resolve_project_id(core, &params.project_id)?;
+    let repo_id = resolve_repo_id(core, &project_id, &params.repo_id)?;
+    let (project, detached_path) = core
+        .workspaces()
+        .detach_project_repo_with_path(&project_id, &repo_id)?;
+    if let Some(path) = detached_path {
+        (core.workspace_above().repo_paths_released)(core, vec![path]);
+    }
+    (core.workspace_above().projects_changed)(core);
+    core.changed(What::View);
+    Ok(project)
+}
+
+/// Marks one of a project's attached repositories as primary.
+pub fn set_primary_project_repo(
+    core: &Core,
+    params: SetPrimaryProjectRepoParams,
+) -> CoreResult<ProjectInfo> {
+    let project_id = resolve_project_id(core, &params.project_id)?;
+    let repo_id = resolve_repo_id(core, &project_id, &params.repo_id)?;
+    let project = core
+        .workspaces()
+        .set_primary_project_repo(&project_id, &repo_id)?;
+    (core.workspace_above().projects_changed)(core);
+    core.changed(What::View);
+    Ok(project)
+}
+
+/// Attaches an existing local folder on this host to a project.
+pub async fn attach_project_folder(
+    core: &Arc<Core>,
+    params: AttachProjectFolderParams,
+) -> CoreResult<ProjectInfo> {
+    if !params.path.is_absolute() {
+        return Err("a folder must be an absolute path".into());
+    }
+    let project_id = resolve_project_id(core, &params.project_id)?;
+    let path = params.path;
+    let path = blocking(move || {
+        let path = sikemux_process::files::real_path(&path)
+            .map_err(|error| CoreError::from(format!("{}: {error}", path.display())))?;
+        if !path.is_dir() {
+            return Err(format!("{} is not a folder", path.display()).into());
+        }
+        Ok(path)
+    })
+    .await?;
+    let project = core
+        .workspaces()
+        .attach_project_folder(&project_id, path, params.name)?;
+    (core.workspace_above().projects_changed)(core);
+    core.changed(What::View);
+    Ok(project)
+}
+
+/// Detaches a folder from a project without touching files on disk.
+pub fn detach_project_folder(
+    core: &Core,
+    params: DetachProjectFolderParams,
+) -> CoreResult<ProjectInfo> {
+    let project_id = resolve_project_id(core, &params.project_id)?;
+    let project = core
+        .workspaces()
+        .detach_project_folder(&project_id, &params.folder_id)?;
+    (core.workspace_above().projects_changed)(core);
+    core.changed(What::View);
+    Ok(project)
+}
+
 /// Stops offering a project, and closes its agents.
 pub fn remove_project(core: &Core, params: RemoveProjectParams) -> CoreResult<()> {
+    let _still = core.workspaces().standing_still()?;
+    drop_project(core, params)
+}
+
+/// As [`remove_project`], for a project too new to be part of a merge.
+pub(crate) fn drop_project(core: &Core, params: RemoveProjectParams) -> CoreResult<()> {
     let before = core.workspaces().agent_ids();
-    let id = core.workspaces().remove_project(&params.path)?;
-    crate::server::new_project::forget(core, &id, &params.path);
+    let (id, removed_path, released_repos) = core
+        .workspaces()
+        .remove_project(&params.path, params.project_id.as_deref())?;
+    crate::server::new_project::forget(core, &id, &removed_path);
     agents_closed(core, before);
-    (core.workspace_above().project_removed)(core, &params.path.to_string_lossy());
+    (core.workspace_above().repo_paths_released)(core, released_repos);
+    (core.workspace_above().project_removed)(core, &removed_path.to_string_lossy());
     (core.workspace_above().projects_changed)(core);
     Ok(())
 }

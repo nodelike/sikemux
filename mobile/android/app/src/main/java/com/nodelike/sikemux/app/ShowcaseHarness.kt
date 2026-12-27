@@ -6,7 +6,10 @@ import android.net.Uri
 import com.nodelike.sikemux.BuildConfig
 import com.nodelike.sikemux.core.ShowcaseWorld
 import com.nodelike.sikemux.core.WireJson
+import com.nodelike.sikemux.dictate.DictateStage
 import com.nodelike.sikemux.home.HomeTab
+import com.nodelike.sikemux.voice.DictationTarget
+import com.nodelike.sikemux.voice.PendingDictationDraft
 import com.nodelike.sikemux.voice.VoiceUiState
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -20,11 +23,16 @@ internal data class ShowcaseLaunch(
     val openSettings: Boolean = false,
     val openUrl: Uri? = null,
     val voice: VoiceUiState? = null,
+    val dictate: DictateStage? = null,
+    val draft: PendingDictationDraft? = null,
+    val palette: Map<String, String>? = null,
+    val homeHost: String? = null,
 )
 
 internal object ShowcaseHarness {
     const val EXTRA_SHOWCASE = "showcase"
     const val EXTRA_SCENE = "showcase_scene"
+    const val EXTRA_LIGHT = "showcase_light"
     const val EXTRA_SERVERS = "sikemux_showcase_servers"
 
     const val CHAT_CHIEF = "showcase-chief"
@@ -65,11 +73,39 @@ internal object ShowcaseHarness {
         val openUrl = openRaw?.let(Uri::parse)
         val core = world.paired.firstOrNull()?.core ?: ShowcaseWorld.STUDIO_CORE
         val (route, tab, settings) = resolveScene(core, scene)
-        val chat = openUrl?.pathSegments?.takeIf { "chat" in it }?.last() ?: (route as? Route.Chat)?.agentId
-        val voice = chat?.let { ShowcaseVoice.scene(scene, core, it) }
+        val composer = openUrl?.let { composerOf(core, it) } ?: composerOf(route)
+        val voice = ShowcaseVoice.scene(scene, composer)
         val servers = ShowcaseServers(file, main.paired)
-        return ShowcaseLaunch(world, servers, route, tab, settings, openUrl, voice)
+        val palette = ShowcasePalette.LIGHT.takeIf { intent.getBooleanExtra(EXTRA_LIGHT, false) }
+        val painted = palette?.let { ShowcasePalette.paint(world, it) } ?: world
+        val dictate = ShowcaseDictate.scene(scene)
+        val draft = ShowcaseDictate.draft(scene)
+        val homeHost = ShowcaseDictate.target.core.takeIf { palette != null }
+        return ShowcaseLaunch(painted, servers, route, tab, settings, openUrl, voice, dictate, draft, palette, homeHost)
     }
+
+    private fun composerOf(
+        core: String,
+        link: Uri,
+    ): DictationTarget? {
+        val (page, id) = link.pathSegments.takeLast(2).takeIf { it.size == 2 } ?: return null
+        return when {
+            page == "chat" -> DictationTarget.chat(core, id)
+            page == "artifact" -> DictationTarget.artifact(core, "$core/$id", agentId = null)
+            page == "call" -> DictationTarget.ask(core, id, agentId = null)
+            id == "new" -> DictationTarget.newChat(core, project = null)
+            else -> null
+        }
+    }
+
+    private fun composerOf(route: Route): DictationTarget? =
+        when (route) {
+            is Route.Chat -> DictationTarget.chat(route.core, route.agentId)
+            is Route.NewChat -> route.core?.let { DictationTarget.newChat(it, route.projectId) }
+            is Route.Artifact -> DictationTarget.artifact(route.core, "${route.core}/${route.pageId}", agentId = null)
+            is Route.Call -> DictationTarget.ask(route.core, route.callId, agentId = null)
+            else -> null
+        }
 
     private fun resolveScene(
         core: String,
@@ -83,15 +119,20 @@ internal object ShowcaseHarness {
             "dictation", "voice_call", "voice_call_minimized" ->
                 Triple(Route.Chat(core = core, agentId = CHAT_LOGIN_FIX), HomeTab.Agents, false)
             "answered_ask" -> Triple(Route.Chat(core = core, agentId = CHAT_ASK_ANSWERED), HomeTab.Agents, false)
-            "call", "ask" -> Triple(Route.Call(core = core, callId = CALL_DB_MIGRATION), HomeTab.Asks, false)
+            "call", "ask", "ask_dictation" ->
+                Triple(
+                    Route.Call(core = core, callId = CALL_DB_MIGRATION),
+                    HomeTab.Asks,
+                    false,
+                )
             "secret_call" -> Triple(Route.Call(core = core, callId = CALL_PROD_SECRET), HomeTab.Asks, false)
-            "artifact", "page" ->
+            "artifact", "page", "artifact_dictation" ->
                 Triple(
                     Route.Artifact(core = core, pageId = PAGE_PERF_REPORT, title = "Startup latency report"),
                     HomeTab.Artifacts,
                     false,
                 )
-            "new_chat", "new-chat" ->
+            "new_chat", "new-chat", "new_chat_dictation" ->
                 Triple(Route.NewChat(core = core, projectId = "proj-sikemux"), HomeTab.Agents, false)
             "settings", "account" -> Triple(Route.Home, HomeTab.Agents, true)
             "asks" -> Triple(Route.Home, HomeTab.Asks, false)

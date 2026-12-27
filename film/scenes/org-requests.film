@@ -1,0 +1,76 @@
+# An org admin answers what teammates ask for: in Asks, changed before it is approved, and in the
+# org's own list of requests.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+chat Senku
+title "Invoice pay button"
+settle 4
+org-catalog org-projects.json org_acme=decides
+settle 6
+key ctrl-4
+settle 3
+click "Asks"
+settle 1
+move 720,860
+settle 1
+snap org-requests-bell
+prefer themeId aura-day
+settle 1
+snap org-requests-bell-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+click 95,176
+settle 6
+click 1190,184
+settle 3
+click "3 asks"
+settle 3
+click "Create Gift cards"
+settle 3
+snap org-requests-ask
+prefer themeId aura-day
+settle 1
+snap org-requests-ask-light
+prefer themeId aura-noir
+settle 1
+click "Change & Approve…"
+settle 2
+snap org-requests-change
+prefer themeId aura-day
+settle 1
+snap org-requests-change-light
+prefer themeId aura-noir
+settle 1
+click "Existing project"
+settle 2
+snap org-requests-attach
+prefer themeId aura-day
+settle 1
+snap org-requests-attach-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+settings Team
+settle 4
+snap org-requests-team
+prefer themeId aura-day
+settle 1
+snap org-requests-team-light
+prefer themeId aura-noir
+settle 1
+click "Requests · 3"
+settle 3
+snap org-requests-list
+prefer themeId aura-day
+settle 1
+snap org-requests-list-light
+prefer themeId aura-noir
+settle 1

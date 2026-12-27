@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sikemux_plugin_api::{params, reply, PluginContext, PluginResult};
+use sikemux_plugin_api::{params, reply, PluginContext, PluginFuture, PluginResult};
 
 use crate::auth;
 use crate::common::{aws_json, Target};
@@ -128,25 +128,25 @@ struct Route53Upsert {
 }
 
 /// Answers an agent tool's method, or `None` when `method` is not one.
-pub(crate) async fn call(
-    ctx: &PluginContext,
-    method: &str,
+pub(crate) fn call<'a>(
+    ctx: &'a PluginContext,
+    method: &'a str,
     input: Value,
-) -> Option<PluginResult<Value>> {
+) -> Option<PluginFuture<'a, Value>> {
     Some(match method {
-        "agentProfiles" => profiles(ctx).await,
-        "agentIdentity" => identity(ctx, input).await,
-        "agentEcs" => ecs_view(ctx, input).await,
-        "agentTaskDefinition" => task_definition(ctx, input).await,
-        "agentTargetHealth" => target_health(ctx, input).await,
-        "agentLogs" => log_search(ctx, input).await,
-        "agentMetrics" => metric_series(ctx, input).await,
-        "agentEc2" => instances(ctx, input).await,
-        "agentCost" => spending(ctx, input).await,
-        "agentRoute53Zones" => route53_zones(ctx, input).await,
-        "agentRoute53Records" => route53_records(ctx, input).await,
-        "agentRoute53UpsertCheck" => route53_upsert_check(ctx, input).await,
-        "agentRoute53Upsert" => route53_upsert(ctx, input).await,
+        "agentProfiles" => Box::pin(profiles(ctx)),
+        "agentIdentity" => Box::pin(identity(ctx, input)),
+        "agentEcs" => Box::pin(ecs_view(ctx, input)),
+        "agentTaskDefinition" => Box::pin(task_definition(ctx, input)),
+        "agentTargetHealth" => Box::pin(target_health(ctx, input)),
+        "agentLogs" => Box::pin(log_search(ctx, input)),
+        "agentMetrics" => Box::pin(metric_series(ctx, input)),
+        "agentEc2" => Box::pin(instances(ctx, input)),
+        "agentCost" => Box::pin(spending(ctx, input)),
+        "agentRoute53Zones" => Box::pin(route53_zones(ctx, input)),
+        "agentRoute53Records" => Box::pin(route53_records(ctx, input)),
+        "agentRoute53UpsertCheck" => Box::pin(route53_upsert_check(ctx, input)),
+        "agentRoute53Upsert" => Box::pin(route53_upsert(ctx, input)),
         _ => return None,
     })
 }

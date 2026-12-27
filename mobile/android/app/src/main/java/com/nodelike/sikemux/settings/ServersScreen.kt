@@ -52,7 +52,7 @@ import com.nodelike.sikemux.auth.reach
 import com.nodelike.sikemux.auth.rememberServerSignIn
 import com.nodelike.sikemux.auth.statusLine
 import com.nodelike.sikemux.core.ServerId
-import com.nodelike.sikemux.core.SharedOrg
+import com.nodelike.sikemux.core.ServerOrg
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.IconActionButton
 import com.nodelike.sikemux.design.InsetCard
@@ -73,7 +73,7 @@ private const val FLASH_FADE_MS = 1_800
 @Composable
 fun ServersScreen(
     servers: Servers,
-    orgs: Map<ServerId, List<SharedOrg>>,
+    orgs: Map<ServerId, List<ServerOrg>>,
     onCloudSignIn: (email: String) -> Unit,
     onOpenUrl: (String) -> Unit,
     onBack: () -> Unit,

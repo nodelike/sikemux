@@ -39,7 +39,7 @@ struct VoiceConfigSetWire: Encodable {
 
 struct VoiceDictationStartWire: Encodable {
     let project: String?
-    let agentId: String
+    let agentId: String?
     let sampleRateHz: Int
     let channels: Int
     let encoding: String
@@ -88,11 +88,11 @@ enum VoiceWireError {
             || msg.contains("unimplemented")
     }
 
-    static func format(_ error: Error, fallback: String) -> String {
+    static func format(_ error: Error, detail: String? = nil, fallback: String) -> String {
         if isUnsupportedRpc(error) {
             return String(localized: "Update your host to use unified dictation.")
         }
-        let detail = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = (detail ?? error.localizedDescription).trimmingCharacters(in: .whitespacesAndNewlines)
         return detail.isEmpty ? fallback : detail
     }
 }
@@ -118,9 +118,7 @@ struct VoiceDuetUpdateWire: Encodable {
     @MainActor
     extension VoiceStore {
         func applyShowcaseVoiceLaunchIfNeeded() {
-            let args = ProcessInfo.processInfo.arguments
-            guard let idx = args.firstIndex(of: "-SikemuxShowcaseVoice"), idx + 1 < args.count else { return }
-            let mode = args[idx + 1]
+            guard let mode = Self.showcaseMode else { return }
             let core = Showcase.current?.paired.first?.core ?? "showcase"
             let chiefAgent = "chat-team"
             switch mode {
@@ -143,7 +141,7 @@ struct VoiceDuetUpdateWire: Encodable {
                 )
             case "dictation":
                 dictation = VoiceDictationState(
-                    phase: .recording, core: core, agentId: nil, sessionId: "showcase-dict",
+                    phase: .recording, target: showcaseComposer(core), sessionId: "showcase-dict",
                     startedAt: Date().addingTimeInterval(-6),
                     partialText: "Check PR #389 and ping @Suzi when the mobile checks turn green",
                     rmsLevel: 0.55
@@ -152,6 +150,46 @@ struct VoiceDuetUpdateWire: Encodable {
                 settingsShown = true
             default:
                 break
+            }
+        }
+
+        static let showcaseWords =
+            "Ask someone to look at why refunds are slow since Tuesday, and write up what they find before standup."
+
+        static var showcaseMode: String? {
+            let args = ProcessInfo.processInfo.arguments
+            guard let index = args.firstIndex(of: "-SikemuxShowcaseVoice"), index + 1 < args.count else { return nil }
+            return args[index + 1]
+        }
+
+        /// Quick dictation as it would stand mid-sentence, since the showcase has no microphone and no host.
+        func stageShowcaseQuickDictation(_ target: DictationTarget) -> Bool {
+            guard Showcase.current != nil else { return false }
+            var state = VoiceDictationState(
+                phase: .recording, target: target, startedAt: Date().addingTimeInterval(-12), rmsLevel: 0.55)
+            switch Self.showcaseMode {
+            case "quick-connecting":
+                state.connectingHost = true
+                state.startedAt = Date().addingTimeInterval(-4)
+            case "quick-retry":
+                state.phase = .retryPending(
+                    PendingRetryDictation(
+                        target: target, bufferedBytes: 1_344_000, bufferedDurationMs: 42_000, reason: ""))
+            default:
+                state.partialText =
+                    "Ask someone to look at why refunds are slow since Tuesday, and write up what they find before"
+            }
+            dictation = state
+            return true
+        }
+
+        /// The composer of the screen the showcase opens on.
+        private func showcaseComposer(_ core: String) -> DictationTarget {
+            switch Showcase.opening.flatMap(Route.init(url:)) {
+            case .chat(let core, let agent): .chat(core: core, agentId: agent)
+            case .artifact(let core, let id, _): .artifact(core: core, id: id, agentId: nil)
+            case .call(let core, let call): .ask(core: core, callId: call, agentId: "")
+            default: .newChat(core: core, project: nil)
             }
         }
     }

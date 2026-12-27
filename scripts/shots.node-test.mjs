@@ -11,7 +11,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { guardCheckout } from "./lib/shots-checkout.mjs";
+import {
+  fetchCommitArgs,
+  guardCheckout,
+  hasCommit,
+  isShallowRepo,
+  SAFE_SHOOTER,
+} from "./lib/shots-checkout.mjs";
 
 // On 22 Nov a teammate ran the shots.mjs of its own branch, behind the fix, and the throwaway core
 // it started opened Google's Antigravity sign-in page in the person's browser.
@@ -26,7 +32,16 @@ function oldShooter() {
   try {
     return git(import.meta.dirname, "show", path);
   } catch {
-    git(import.meta.dirname, "fetch", "--quiet", "--depth=1", "origin", BEHIND);
+    const depth = isShallowRepo(import.meta.dirname) ? ["--depth=1"] : [];
+    git(
+      import.meta.dirname,
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      ...depth,
+      "origin",
+      BEHIND,
+    );
     return git(import.meta.dirname, "show", path);
   }
 }
@@ -137,3 +152,81 @@ test("--scene-file validates path existence, platform, and duplicate names", () 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test(
+  "shots checkout fetches worktree commits even when the main repo is shallow",
+  { skip: process.platform === "win32" },
+  () => {
+    const root = mkdtempSync(join(tmpdir(), "shots-shallow-"));
+    const identity = [
+      "-c",
+      "user.name=shots",
+      "-c",
+      "user.email=shots@localhost",
+    ];
+    try {
+      const origin = join(root, "origin");
+      const main = join(root, "main");
+      const wt = join(root, "wt");
+      const checkout = join(root, "checkout");
+
+      git(root, "init", "--quiet", "-b", "main", origin);
+      writeFileSync(join(origin, "a.txt"), "1\n");
+      git(origin, "add", "a.txt");
+      git(origin, ...identity, "commit", "--quiet", "-m", "initial");
+
+      git(origin, "checkout", "--quiet", "--orphan", "pr-assets");
+      git(origin, "rm", "-rf", "--quiet", ".");
+      writeFileSync(join(origin, "img1.png"), "x");
+      git(origin, "add", "img1.png");
+      git(origin, ...identity, "commit", "--quiet", "-m", "asset 1");
+      writeFileSync(join(origin, "img2.png"), "y");
+      git(origin, "add", "img2.png");
+      git(origin, ...identity, "commit", "--quiet", "-m", "asset 2");
+      git(origin, "checkout", "--quiet", "main");
+
+      git(root, "clone", "--quiet", origin, main);
+      assert.equal(isShallowRepo(main), false);
+
+      // Poison main with a shallow fetch of pr-assets, matching the real bug.
+      git(main, "fetch", "--quiet", "--depth=1", "origin", "pr-assets");
+      assert.equal(isShallowRepo(main), true);
+
+      git(
+        root,
+        "clone",
+        "--quiet",
+        "--shared",
+        "--no-checkout",
+        join(main, ".git"),
+        checkout,
+      );
+      guardCheckout(checkout);
+
+      git(main, "worktree", "add", "--quiet", "-b", "feat", wt);
+      writeFileSync(join(wt, "a.txt"), "2\n");
+      git(wt, "add", "a.txt");
+      git(wt, ...identity, "commit", "--quiet", "-m", "branch commit");
+      const branchCommit = git(wt, "rev-parse", "HEAD").trim();
+
+      git(wt, "checkout", "--quiet", "--detach", branchCommit);
+      writeFileSync(join(wt, "a.txt"), "3\n");
+      git(wt, "add", "a.txt");
+      git(wt, ...identity, "commit", "--quiet", "-m", "detached commit");
+      const detachedCommit = git(wt, "rev-parse", "HEAD").trim();
+
+      assert.equal(hasCommit(checkout, detachedCommit), false);
+      git(checkout, ...fetchCommitArgs(wt, detachedCommit));
+      assert.equal(hasCommit(checkout, detachedCommit), true);
+
+      execFileSync(
+        "git",
+        ["checkout", "--quiet", "--force", "--detach", detachedCommit],
+        { cwd: checkout, env: { ...process.env, ...SAFE_SHOOTER } },
+      );
+      assert.equal(git(checkout, "rev-parse", "HEAD").trim(), detachedCommit);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);

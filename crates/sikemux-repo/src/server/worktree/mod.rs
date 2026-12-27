@@ -16,6 +16,7 @@ pub mod cow;
 mod left;
 mod own;
 pub mod published;
+pub mod registry;
 pub mod removal;
 pub mod snapshot;
 pub mod stale_builds;
@@ -181,6 +182,9 @@ pub fn remove(repo: &Path, path: &Path, branch: &str) {
                 );
             }
         }
+        if !path.exists() {
+            build_output::sweep_claude_tmp_for_worktree(path);
+        }
         return;
     }
     let record = git_folder(path);
@@ -213,6 +217,9 @@ pub fn remove(repo: &Path, path: &Path, branch: &str) {
     }
     if !branch.is_empty() {
         let _ = Git::quick(repo).trimmed(&["branch", "-D", branch]);
+    }
+    if !path.exists() {
+        build_output::sweep_claude_tmp_for_worktree(path);
     }
 }
 

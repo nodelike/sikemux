@@ -1838,7 +1838,35 @@ async fn run(
                     .get("proseText")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                warnings.extend(audit_preview_text(visible_text, prose_text, &roster_names));
+                let non_pre_text = lint
+                    .get("nonPreText")
+                    .and_then(Value::as_str)
+                    .unwrap_or(prose_text);
+                let wide_tables: Vec<sikemux_pages::WideTable> = lint
+                    .get("wideTables")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| {
+                                let columns = item.get("columns")?.as_u64()? as usize;
+                                let sample = item
+                                    .get("sample")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                Some(sikemux_pages::WideTable { columns, sample })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                warnings.extend(audit_preview_content(
+                    visible_text,
+                    prose_text,
+                    non_pre_text,
+                    &wide_tables,
+                    &roster_names,
+                ));
             }
             if let Some(ran) = ran {
                 put(&mut result, "script", ran);

@@ -116,9 +116,11 @@ pub fn add_card(
     };
     let mut card = new_card(core, id, adding, maker);
     let mut note = None;
+    let mut took_by = None;
     if let Some(agent) = holder {
         if board.waits_on(&card).is_empty() {
             take(core, &mut card, agent);
+            took_by = Some(agent.to_owned());
         } else {
             note = Some(
                 "It waits on cards not done yet, so it stays open; you will hear when you can claim it.",
@@ -128,9 +130,17 @@ pub fn add_card(
     board.cards.push(card);
     remember_team(core, board, id);
     let card = board.card(id)?;
+    let bind_work = took_by.map(|agent| {
+        let root = board.goal_above(card);
+        let max_usd = root.goal.ledger().budget.as_ref().and_then(|b| b.max_usd);
+        (agent, root.id, max_usd)
+    });
     let mut view = agent_view(core, board, card, true);
     boards.save(&mut state, project);
     drop(state);
+    if let Some((agent, root_id, max_usd)) = bind_work {
+        (core.board_above().swarm_bind_agent_work)(core, &agent, project, root_id, max_usd);
+    }
     let creator = match by {
         By::Agent(agent) => Some(agent.as_str()),
         By::Person | By::Auto(_) => holder,
@@ -463,6 +473,7 @@ pub fn committed(
         return;
     }
     let mut state = core.boards().state.locked();
+    let key = state.key(project);
     let Some(board) = state.of_mut(project) else {
         return;
     };
@@ -491,6 +502,16 @@ pub fn committed(
     let over = card.commits.len().saturating_sub(MAX_COMMITS);
     card.commits.drain(..over);
     core.boards().save(&mut state, project);
+    drop(state);
+    if landed && !commits.is_empty() {
+        let _ = core.boards().working_state.record_landed_commit_watermark(
+            &key,
+            id,
+            commits,
+            Some(agent),
+            at,
+        );
+    }
 }
 
 /// What the code host says of `pull`, which card `id`'s commits went up in.
@@ -550,8 +571,16 @@ pub fn claim_card(core: &Core, project: &str, agent: &str, id: u64) -> Result<Va
     if card.owner_id() == Some(agent) && card.status == CardStatus::Progress {
         let card = board.card_mut(id)?;
         card.acted_at = epoch_ms();
-        let view = agent_view(core, board, board.card(id)?, true);
+        let card = board.card(id)?;
+        let root = board.goal_above(card);
+        let (root_id, max_usd) = (
+            root.id,
+            root.goal.ledger().budget.as_ref().and_then(|b| b.max_usd),
+        );
+        let view = agent_view(core, board, card, true);
         boards.save(&mut state, project);
+        drop(state);
+        (core.board_above().swarm_bind_agent_work)(core, agent, project, root_id, max_usd);
         return Ok(view);
     }
     if card.status == CardStatus::Done {
@@ -574,8 +603,16 @@ pub fn claim_card(core: &Core, project: &str, agent: &str, id: u64) -> Result<Va
     }
     take(core, board.card_mut(id)?, agent);
     remember_team(core, board, id);
-    let view = agent_view(core, board, board.card(id)?, true);
+    let card = board.card(id)?;
+    let root = board.goal_above(card);
+    let (root_id, max_usd) = (
+        root.id,
+        root.goal.ledger().budget.as_ref().and_then(|b| b.max_usd),
+    );
+    let view = agent_view(core, board, card, true);
     boards.save(&mut state, project);
+    drop(state);
+    (core.board_above().swarm_bind_agent_work)(core, agent, project, root_id, max_usd);
     Ok(view)
 }
 
@@ -594,14 +631,35 @@ pub fn change_card(
         );
     }
     let mut state = core.boards().state.locked();
-    let (changed, pause_triggers) =
+    let (changed, effects) =
         change_in_with_side_effects(core, &mut state, project, by, id, changes)?;
     core.boards().save(&mut state, project);
     drop(state);
-    if pause_triggers {
+    if effects.pause_triggers {
         let _ = (core.board_above().work_pause_triggers)(core, project, id);
     }
+    if let Some((kind, is_agent, agent_id, to_group)) = effects.baton_hop {
+        (core.board_above().baton_hop)(
+            core,
+            id,
+            kind,
+            is_agent,
+            agent_id.as_deref(),
+            to_group.as_deref(),
+        );
+    }
     Ok(changed)
+}
+
+#[derive(Default)]
+struct ChangeSideEffects {
+    pause_triggers: bool,
+    baton_hop: Option<(
+        sikemux_view::work::BatonHopKind,
+        bool,
+        Option<String>,
+        Option<String>,
+    )>,
 }
 
 /// Changes a card on the boards held locked: the one way a card's status moves. Says who
@@ -648,6 +706,7 @@ fn apply_lifecycle_transition(
     core: &Core,
     board_key: &str,
     card: &mut Card,
+    sole_progress_owner: bool,
     target: sikemux_view::work::WorkLifecycle,
     reason: Option<&str>,
     now: u64,
@@ -663,7 +722,7 @@ fn apply_lifecycle_transition(
                     .runs
                     .summary(board_key, card.id, now, card.standing.as_ref());
             card.standing = Some(summary);
-            let waits = waits_on_person(core, card);
+            let waits = waits_on_person_with_sole_owner(core, card, sole_progress_owner);
             let has_run = core.boards().runs.has_active_run(board_key, card.id);
             let has_live_owner = holder(core, card).is_some();
             let is_idle_for_watch = matches!(card.status, CardStatus::Open | CardStatus::Done)
@@ -698,7 +757,7 @@ fn change_in_with_side_effects(
     by: &By,
     id: u64,
     changes: Changes,
-) -> Result<((Value, Vec<Notice>), bool), String> {
+) -> Result<((Value, Vec<Notice>), ChangeSideEffects), String> {
     let board_key = state.key(project);
     let board = state
         .of_mut(project)
@@ -752,6 +811,13 @@ fn change_in_with_side_effects(
             ..changes.clone()
         }
         .is_empty();
+    let sole_progress_owner = board
+        .card(id)
+        .ok()
+        .and_then(Card::owner_id)
+        .is_some_and(|owner| {
+            !core.workspaces().is_chief(owner) && !board.has_other_progress_card_owned_by(id, owner)
+        });
     let card = board.card_mut(id)?;
     if changes
         .details
@@ -808,7 +874,19 @@ fn change_in_with_side_effects(
         card.external_blocker = external_blocker;
     }
     let now = epoch_ms();
-    if let Some(hop) = changes.baton_hop {
+    let by_agent_id = match by {
+        By::Agent(agent) => Some(agent.clone()),
+        _ => None,
+    };
+    let mut emitted_baton_hop = None;
+    if let Some(mut hop) = changes.baton_hop {
+        let kind = hop.kind.unwrap_or(if matches!(by, By::Person) {
+            sikemux_view::work::BatonHopKind::TookOver
+        } else {
+            sikemux_view::work::BatonHopKind::HandedOff
+        });
+        hop.kind = Some(kind);
+        emitted_baton_hop = Some((kind, hop.agent, by_agent_id.clone(), hop.to_group.clone()));
         card.baton_history.push(hop);
     } else if previous_group != card.group {
         let (actor, agent) = match by {
@@ -816,12 +894,20 @@ fn change_in_with_side_effects(
             By::Auto(who) => ((*who).to_owned(), true),
             By::Agent(agent) => (name_of(core, agent), true),
         };
+        let kind = if matches!(by, By::Person) {
+            sikemux_view::work::BatonHopKind::TookOver
+        } else {
+            sikemux_view::work::BatonHopKind::HandedOff
+        };
+        emitted_baton_hop = Some((kind, agent, by_agent_id.clone(), card.group.clone()));
         // The groups say the move; a summary would only repeat them.
         card.baton_history.push(sikemux_view::work::BatonHop {
             actor,
             agent,
+            through: None,
             at: now,
             summary: String::new(),
+            kind: Some(kind),
             from_group: previous_group,
             to_group: card.group.clone(),
         });
@@ -901,7 +987,15 @@ fn change_in_with_side_effects(
         None => {}
     }
     let pause_triggers = match changes.lifecycle {
-        Some(target) => apply_lifecycle_transition(core, &board_key, card, target, None, now),
+        Some(target) => apply_lifecycle_transition(
+            core,
+            &board_key,
+            card,
+            sole_progress_owner,
+            target,
+            None,
+            now,
+        ),
         None => false,
     };
     match changes.drop {
@@ -930,6 +1024,9 @@ fn change_in_with_side_effects(
     }
     remember_team(core, board, id);
     let after = board.card(id)?.clone();
+    if before.title != after.title {
+        (core.board_above().goal_title_forget)(core, project, id);
+    }
     if after.status == CardStatus::Done {
         board.ci_failing.forget(&after.ci);
     }
@@ -976,7 +1073,13 @@ fn change_in_with_side_effects(
     if before.status != CardStatus::Done && after.status == CardStatus::Done {
         (core.board_above().card_done)(core, project, id, after.result.as_deref());
     }
-    Ok(((view, notices), pause_triggers))
+    Ok((
+        (view, notices),
+        ChangeSideEffects {
+            pause_triggers,
+            baton_hop: emitted_baton_hop,
+        },
+    ))
 }
 
 /// Metadata a trigger dispatcher reads about a work card before firing a standing run.
@@ -1072,9 +1175,25 @@ pub fn set_lifecycle(
         let board = state
             .of_mut(project)
             .ok_or_else(|| format!("There is no card #{id} on this project's board"))?;
+        let sole_progress_owner =
+            board
+                .card(id)
+                .ok()
+                .and_then(Card::owner_id)
+                .is_some_and(|owner| {
+                    !core.workspaces().is_chief(owner)
+                        && !board.has_other_progress_card_owned_by(id, owner)
+                });
         let card = board.card_mut(id)?;
-        let pause =
-            apply_lifecycle_transition(core, &board_key, card, lifecycle, reason.as_deref(), now);
+        let pause = apply_lifecycle_transition(
+            core,
+            &board_key,
+            card,
+            sole_progress_owner,
+            lifecycle,
+            reason.as_deref(),
+            now,
+        );
         card.updated_at = now;
         let _ = by;
         boards.save(&mut state, project);
@@ -1110,6 +1229,13 @@ pub fn set_paused(
     let board = state
         .of_mut(project)
         .ok_or_else(|| format!("There is no card #{id} on this project's board"))?;
+    let sole_progress_owner = board
+        .card(id)
+        .ok()
+        .and_then(Card::owner_id)
+        .is_some_and(|owner| {
+            !core.workspaces().is_chief(owner) && !board.has_other_progress_card_owned_by(id, owner)
+        });
     let card = board.card_mut(id)?;
     if !card.is_standing() {
         return Err(format!(
@@ -1131,7 +1257,8 @@ pub fn set_paused(
             summary.paused_by = None;
         }
         let has_run = boards.runs.has_active_run(&board_key, id);
-        card.status = if has_run || waits_on_person(core, card) {
+        card.status = if has_run || waits_on_person_with_sole_owner(core, card, sole_progress_owner)
+        {
             CardStatus::Progress
         } else {
             CardStatus::Watching

@@ -23,6 +23,8 @@ pub enum DocumentEvent {
         status: Option<u16>,
         mime_type: String,
     },
+    /// The top-level document finished parsing (DOMContentLoaded), even if subresources remain.
+    Ready,
     Finished {
         navigation: usize,
     },
@@ -55,6 +57,7 @@ pub struct DocumentLoad {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DocumentLog {
     loads: VecDeque<DocumentLoad>,
+    latest_ready: bool,
 }
 
 impl DocumentLog {
@@ -79,6 +82,10 @@ impl DocumentLog {
                     latest.status = status;
                     latest.mime_type = Some(mime_type).filter(|mime| !mime.is_empty());
                 }
+                false
+            }
+            DocumentEvent::Ready => {
+                self.latest_ready = true;
                 false
             }
             DocumentEvent::Finished { navigation } => {
@@ -131,6 +138,10 @@ impl DocumentLog {
         self.loads.back().is_some_and(|load| !load.open)
     }
 
+    pub fn latest_is_ready(&self) -> bool {
+        self.latest_ready || self.latest_is_closed()
+    }
+
     /// Oldest first. `since_current` keeps only the load that produced the
     /// page on screen and any tried after it.
     pub fn loads(&self, since_current: bool) -> Vec<DocumentLoad> {
@@ -146,6 +157,7 @@ impl DocumentLog {
     }
 
     fn begin(&mut self, url: String, navigation: Option<usize>, started: Option<Instant>) {
+        self.latest_ready = false;
         self.loads.push_back(DocumentLoad {
             url,
             status: None,

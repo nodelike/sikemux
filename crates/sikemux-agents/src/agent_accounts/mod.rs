@@ -167,7 +167,22 @@ pub fn takers(book: &Book, provider: &str, current: Option<&str>, started: bool)
     let none_because = taking.is_empty().then(|| match () {
         _ if others.is_empty() => format!("{agent} has no other account here"),
         _ if signed_in.is_empty() => format!("No other {agent} account is signed in"),
-        _ if paid.is_empty() => format!("The other {agent} accounts' plans are unpaid"),
+        _ if paid.is_empty() => {
+            let all_unpaid = signed_in.iter().all(|other| {
+                matches!(
+                    unpaid::reason(provider, other.config_path.as_deref()).as_deref(),
+                    Some(
+                        sikemux_view::agent_accounts::SUBSCRIPTION_PAST_DUE
+                            | sikemux_view::agent_accounts::SUBSCRIPTION_EXPIRED
+                    ) | None
+                )
+            });
+            if all_unpaid {
+                format!("The other {agent} accounts' plans are unpaid")
+            } else {
+                format!("The other {agent} accounts are currently unavailable")
+            }
+        }
         _ => format!("The other {agent} accounts keep their chats apart from this one"),
     });
     Takers {

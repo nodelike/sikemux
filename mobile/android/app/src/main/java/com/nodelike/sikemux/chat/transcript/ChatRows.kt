@@ -12,9 +12,9 @@ import com.nodelike.sikemux.core.ChatRole
 import com.nodelike.sikemux.core.ChatView
 import com.nodelike.sikemux.core.MdChange
 import com.nodelike.sikemux.core.PermissionMode
+import com.nodelike.sikemux.core.SubagentCard
 import com.nodelike.sikemux.core.WireJson
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -33,10 +33,29 @@ data class ChatRows(
 ) {
     val running: Boolean get() = head.running
 
-    // Found as the rows are built, off the main thread, so no row has to look for its stretch.
-    @Transient
-    val stretchIds: Set<String> =
+    // Computed once lazily (and warmed off the main thread on open/resume) so head-only copies avoid scanning rows.
+    val stretchIds: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         messages.mapNotNullTo(HashSet()) { row -> row.fold?.takeIf { it.stretch != null && it.id == row.id }?.id }
+    }
+
+    // Indexed once lazily (and warmed off-main) so NoticeOrSubagentPart lookup is O(1) instead of scanning all rows.
+    val subagentCards: Map<String, SubagentCard> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        buildMap {
+            indexSubagentCards(messages, this)
+            for (rows in subagentRows.values) indexSubagentCards(rows, this)
+        }
+    }
+
+    private fun indexSubagentCards(
+        rows: List<ChatMessage>,
+        out: MutableMap<String, SubagentCard>,
+    ) {
+        for (i in rows.lastIndex downTo 0) {
+            for (part in rows[i].parts) {
+                if (part is ChatPart.Subagent) out.putIfAbsent(part.subagent.sessionId, part.subagent)
+            }
+        }
+    }
 
     val permissionMode: PermissionMode?
         get() = head.permissionMode.takeIf { it != PermissionMode.UNKNOWN }
@@ -101,120 +120,7 @@ data class ChatRows(
         )
     }
 
-    fun apply(changes: List<ChatChange>): Pair<ChatRows, Touched> {
-        var current = this
-        val touchedRows = LinkedHashSet<String>()
-        var all = false
-        var headChanged = false
-        for (change in changes) {
-            val result = current.applyOne(change)
-            current = result.rows
-            touchedRows.addAll(result.touched.rows)
-            all = all || result.touched.all
-            headChanged = headChanged || result.touched.head
-        }
-        return current to Touched(rows = touchedRows, all = all, head = headChanged)
-    }
-
-    private fun applyOne(change: ChatChange): ApplyResult =
-        when (change) {
-            is ChatChange.Head -> ApplyResult(mergeHead(change.set), Touched(head = true))
-            is ChatChange.Row ->
-                within(change.`in`, change.row.id) { rows ->
-                    val at = rows.indexOfLast { it.id == change.row.id }
-                    if (at >= 0) rows.toMutableList().apply { this[at] = change.row } else rows + change.row
-                }
-            is ChatChange.Part -> applyPartChange(change)
-            is ChatChange.Text -> applyTextChange(change)
-            is ChatChange.Set -> applySetChange(change)
-            is ChatChange.Keep -> applyKeepChange(change)
-            is ChatChange.Drop -> {
-                val at = messages.indexOfFirst { it.id == change.from }
-                val next = if (at >= 0) messages.subList(0, at) else messages
-                ApplyResult(copy(messages = next), Touched(all = true))
-            }
-            is ChatChange.View -> ApplyResult(fromView(change.view), Touched(all = true, head = true))
-            is ChatChange.Unknown -> ApplyResult(this, Touched())
-        }
-
-    private fun applyPartChange(change: ChatChange.Part): ApplyResult =
-        within(change.`in`, change.row) { rows ->
-            val at = rows.indexOfLast { it.id == change.row }
-            if (at < 0) return@within rows
-            val msg = rows[at]
-            val partIdx = msg.parts.indexOfFirst { it.partId == change.part.partId }
-            val nextParts =
-                if (partIdx >= 0) {
-                    msg.parts.toMutableList().apply { this[partIdx] = change.part }
-                } else {
-                    msg.parts + change.part
-                }
-            rows.toMutableList().apply { this[at] = msg.copy(parts = nextParts) }
-        }
-
-    private fun applyTextChange(change: ChatChange.Text): ApplyResult =
-        within(change.`in`, change.row) { rows ->
-            val at = rows.indexOfLast { it.id == change.row }
-            if (at < 0) return@within rows
-            val msg = rows[at]
-            val partIdx = msg.parts.indexOfFirst { it.partId == change.part }
-            if (partIdx < 0) return@within rows
-            val updatedPart = msg.parts[partIdx].appendText(change.text, change.md)
-            val nextParts = msg.parts.toMutableList().apply { this[partIdx] = updatedPart }
-            rows.toMutableList().apply { this[at] = msg.copy(parts = nextParts) }
-        }
-
-    private fun applySetChange(change: ChatChange.Set): ApplyResult =
-        within(change.`in`, change.row) { rows ->
-            val at = rows.indexOfLast { it.id == change.row }
-            val patch = change.set as? JsonObject ?: return@within rows
-            if (at < 0) return@within rows
-            val merged = mergeRowJson(rows[at], patch) ?: return@within rows
-            rows.toMutableList().apply { this[at] = merged }
-        }
-
-    private fun applyKeepChange(change: ChatChange.Keep): ApplyResult {
-        val kept = change.rows.toHashSet()
-        val first = messages.indexOfFirst { it.id in kept }
-        val next =
-            if (first >= 0) {
-                messages.subList(0, first) + messages.subList(first, messages.size).filter { it.id in kept }
-            } else {
-                emptyList()
-            }
-        return ApplyResult(copy(messages = next), Touched(all = true))
-    }
-
-    private fun within(
-        session: String?,
-        rowId: String,
-        edit: (List<ChatMessage>) -> List<ChatMessage>,
-    ): ApplyResult =
-        if (session != null) {
-            val current = subagentRows[session].orEmpty()
-            val updated = edit(current)
-            val nextMap = LinkedHashMap(subagentRows).apply { put(session, updated) }
-            ApplyResult(copy(subagentRows = nextMap), Touched(head = true))
-        } else {
-            ApplyResult(copy(messages = edit(messages)), Touched(rows = setOf(rowId)))
-        }
-
-    private fun mergeRowJson(
-        row: ChatMessage,
-        patch: JsonObject,
-    ): ChatMessage? {
-        val base = runCatching { WireJson.encodeToJsonElement(row).jsonObject }.getOrNull() ?: return null
-        val fields = LinkedHashMap(base)
-        for ((key, value) in patch) {
-            if (value is JsonNull) fields.remove(key) else fields[key] = value
-        }
-        return runCatching { WireJson.decodeFromJsonElement<ChatMessage>(JsonObject(fields)) }.getOrNull()
-    }
-
-    private data class ApplyResult(
-        val rows: ChatRows,
-        val touched: Touched,
-    )
+    fun apply(changes: List<ChatChange>): Pair<ChatRows, Touched> = applyChatChanges(this, changes)
 
     companion object {
         val empty: ChatRows by lazy {

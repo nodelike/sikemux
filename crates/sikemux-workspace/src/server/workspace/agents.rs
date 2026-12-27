@@ -423,6 +423,7 @@ impl Workspaces {
             renamed: false,
             titled: false,
             lead: lead.map(|lead| lead.id),
+            group: None,
             side_of: None,
             resume_id: launch.resume_id.clone(),
             permission_mode: launch.permission_mode,
@@ -590,6 +591,7 @@ pub fn new_agent(
         renamed: false,
         titled: false,
         lead: None,
+        group: None,
         side_of: None,
         resume_id: None,
         permission_mode,
@@ -740,6 +742,10 @@ pub(super) fn tidy_tags(tags: Vec<String>) -> Vec<String> {
 
 /// Changes some of an agent's fields; a null one is cleared.
 pub fn update_agent(core: &Core, params: UpdateAgentParams) -> CoreResult<WorkspaceAgent> {
+    let own_look = params.patch.title.is_some() || params.patch.buddy.is_some();
+    if own_look && core.workspaces().is_chief(&params.agent_id) {
+        return Err("@Chief keeps its title and mark".into());
+    }
     core.workspaces()
         .edit_agent(&params.agent_id, |agent| params.patch.apply(agent))
 }

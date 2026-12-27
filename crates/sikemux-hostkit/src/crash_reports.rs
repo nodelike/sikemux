@@ -208,7 +208,7 @@ fn start_sending_to(
             }
         });
     if let Err(error) = spawned {
-        eprintln!("sikemux: crash reports could not start: {error}");
+        crate::errln!("sikemux: crash reports could not start: {error}");
     }
 }
 

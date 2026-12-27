@@ -686,7 +686,7 @@ fn check_outcome(result: Result<&UpdateStatus, &str>, own: &str) -> CheckOutcome
 }
 
 /// A check the person asked for, which says how it went, as on the Mac.
-fn check_now(bench: &mut Workbench, cx: &mut Context<Workbench>) {
+pub(crate) fn check_now(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     let already = super::change_pages(bench, cx, |pages, _| {
         std::mem::replace(&mut pages.checking_update, true)
     });

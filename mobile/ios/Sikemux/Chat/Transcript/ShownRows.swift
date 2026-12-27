@@ -1,16 +1,5 @@
 import Foundation
 
-/// How a row of a run of messages between agents shows.
-struct TeamRow {
-    /// The run, by the row that names it.
-    var id: String
-    /// What its line says, on the first row of it held.
-    var head: TeamLine?
-    var hidden: Bool
-    /// Which parts stay in view, or nil when the row shows whole.
-    var shown: [Int]?
-}
-
 enum RunOpen { case closed, open, all }
 
 /// The rows a transcript draws and how each one looks, from the core's folds and the ones the person opened.
@@ -48,12 +37,6 @@ enum ShownRows {
         return found
     }
 
-    struct Fold {
-        var summary: WorkFold?
-        var hidden: Bool
-        var kept: [Int]?
-    }
-
     /// The quiet stretches in these rows, by the row that carries each one's line.
     static func stretches(_ rows: [ChatMessage]) -> Set<String> {
         var found = Set<String>()
@@ -73,44 +56,59 @@ enum ShownRows {
         return found
     }
 
-    /// The parts of a row whose work is open that its line would fold, which stand beside the spine.
+    /// The parts of a row that are drawn.
+    static func parts(_ row: ChatMessage, _ look: RowLook) -> [ChatPart] {
+        guard let kept = look.kept else { return row.parts }
+        return row.parts.enumerated().filter { kept.contains($0.offset) }.map(\.element)
+    }
+
+    /// The parts a closed turn's reply draws apart from its calls, as the messages it sent are.
+    static func apart(_ row: ChatMessage) -> Set<String> {
+        guard row.team == nil, let fold = row.fold else { return [] }
+        return Set(row.parts.enumerated().filter { fold.shown.contains($0.offset) }.map(\.element.id))
+    }
+
+    /// Joins the rail of a turn's work from each row into the next, and from the line it folds behind.
+    static func joinRails(_ order: [String], _ entries: inout [String: RowEntry]) {
+        var above: RowEntry?
+        for id in order {
+            guard var entry = entries[id] else { continue }
+            let look = entry.look
+            let folds = look.detail == .quiet && look.summary != nil
+            if look.headline != nil || folds {
+                // An opened stretch's own trace stands between the line and what the row says.
+                entry.look.railFromAbove = !(look.workOpen && look.summary?.stretch != nil)
+            } else if let before = above, look.summary == nil, look.team == nil,
+                sameTurn(before.message, entry.message),
+                edge(before, last: true), edge(entry, last: false)
+            {
+                entry.look.railFromAbove = true
+                entries[before.message.id]?.look.railBelow = true
+            }
+            entries[id] = entry
+            above = entry
+        }
+    }
+
+    private static func sameTurn(_ above: ChatMessage, _ below: ChatMessage) -> Bool {
+        above.role == .assistant && below.role == .assistant && above.meta == nil && below.opensTurn == nil
+            && above.fold?.id == below.fold?.id && above.team?.id == below.team?.id
+    }
+
+    /// Whether the first or last thing a row draws is a line of its trace.
+    private static func edge(_ entry: RowEntry, last: Bool) -> Bool {
+        guard !entry.look.hidden, (entry.message.letters ?? []).isEmpty else { return false }
+        let drawn = parts(entry.message, entry.look).filter { $0.hasVisibleContent(restored: nil) }
+        guard let part = last ? drawn.last : drawn.first else { return false }
+        return PartGroup.of([part], apart: apart(entry.message)).first?.traced(beside: entry.look.beside) == true
+    }
+
+    /// The parts of a row whose work is open that its line would fold, which stand on the rail.
     static func beside(_ row: ChatMessage, live: Bool) -> Set<String> {
         if let fold = row.fold {
             return Set(row.parts.enumerated().filter { !fold.shown.contains($0.offset) }.map(\.element.id))
         }
         guard live else { return [] }
-        return Set(
-            row.parts.filter { ChatDetailFolding.partTuckedWhileLive($0) || ChatDetailFolding.isToolFailure($0) }
-                .map(\.id))
-    }
-
-    static func fold(
-        _ row: ChatMessage, detail: ChatDetail = .quiet, liveTuck: Bool = false, stretches: Set<String> = [],
-        _ open: (String) -> Bool, _ run: TeamRow?
-    ) -> Fold {
-        // A stretch's trace stands in for its rows, so each keeps only what the core says stays, opened or not. The
-        // message that woke the agent keeps nothing: the trace names it.
-        if let fold = row.fold, stretches.contains(fold.id) {
-            return Fold(summary: row.id == fold.id ? fold : nil, hidden: fold.shown.isEmpty, kept: fold.shown)
-        }
-        if let run { return Fold(summary: nil, hidden: run.hidden, kept: run.shown) }
-        if detail == .quiet, let fold = row.fold {
-            let summary = row.id == fold.id ? fold : nil
-            if open(fold.id) { return Fold(summary: summary, hidden: false, kept: nil) }
-            let failed = row.parts.enumerated().compactMap {
-                ChatDetailFolding.isToolFailure($0.element) ? $0.offset : nil
-            }
-            let kept = failed.isEmpty ? fold.shown : Array(Set(fold.shown + failed)).sorted()
-            return Fold(summary: summary, hidden: kept.isEmpty, kept: kept)
-        }
-        if detail == .quiet && liveTuck {
-            let kept = row.parts.enumerated().compactMap {
-                ChatDetailFolding.partTuckedWhileLive($0.element) ? nil : $0.offset
-            }
-            if kept.count < row.parts.count {
-                return Fold(summary: nil, hidden: kept.isEmpty, kept: kept)
-            }
-        }
-        return Fold(summary: nil, hidden: false, kept: nil)
+        return Set(row.parts.filter(ChatDetailFolding.partTuckedWhileLive).map(\.id))
     }
 }

@@ -21,6 +21,7 @@ use sikemux_view::git::{DiffRow, ROW_ADDED, ROW_DELETED, ROW_HIDDEN};
 use sikemux_view::git::{DiscoveredRepo, GitStatus};
 use similar::{DiffOp, TextDiff};
 
+use crate::core::Target;
 use crate::editor::OpenAt;
 use crate::hosts::Place;
 use crate::keyboard::TakesKeys;
@@ -39,15 +40,16 @@ pub struct GitTab {
     /// Kept Changes panes for open Changes tabs, by host and project folder, so swiping across
     /// projects shows the incoming project's diff live.
     pub(crate) panes: HashMap<(Place, String), gpui_kit::Entity<GitPane>>,
-    /// The repository picked from the list inside a project folder, by the folder.
-    pub(crate) picked: Option<(String, String)>,
-    /// The list of repositories inside the project folder shows in the Changes tab.
-    pub(crate) listing: bool,
+    /// What stands in for `pane` in a project with several repositories, kept the same way.
+    pub(crate) stream: Option<gpui_kit::Entity<RepoStream>>,
+    pub(crate) streams: HashMap<(Place, String), gpui_kit::Entity<RepoStream>>,
     /// The repository changed while the Changes pane was out of sight, so it reads it and its
     /// review again once it shows rather than on every change.
     pub(crate) behind: bool,
-    /// Child repository statuses changed while the repository picker was out of sight.
+    /// The project's folder changed while its Changes tab was out of sight and had no repository.
     pub(crate) repos_behind: bool,
+    /// Whether the repositories this host has no copy of are unfolded under the changes.
+    pub(crate) elsewhere_open: bool,
     /// A commit to show once the Changes pane is made.
     pub(crate) wanted: Option<String>,
 }
@@ -66,13 +68,15 @@ impl GitTab {
 
 pub use pane::GitPane;
 pub use sikemux_view::git::DiffKind;
+pub use stream::RepoStream;
 
 pub(crate) mod pane;
 pub mod repos;
 mod review;
+mod stream;
 
-/// The project's Changes view: the repository picker while none is chosen, else its pane, which
-/// takes the keys when it was just opened.
+/// The project's Changes view: how to attach a repository while there is none, a pane for one and
+/// a stream for several, which take the keys when just opened.
 pub(crate) fn pane(
     bench: &Workbench,
     place: &Place,
@@ -82,12 +86,21 @@ pub(crate) fn pane(
     cx: &mut gpui_kit::Context<Workbench>,
 ) -> gpui_kit::AnyElement {
     let active = *place == bench.place() && bench.watched.project.as_deref() == Some(target);
-    if active && bench.git_repo().is_none() && bench.git_repos().is_some() {
+    if active && bench.git_repos().is_some_and(Vec::is_empty) {
         return ui::pane(cx)
-            .child(repos::picker(bench, cx))
+            .child(repos::none_yet(bench, cx))
             .into_any_element();
     }
     let key = (place.clone(), target.to_owned());
+    if let Some(stream) = bench.git.streams.get(&key) {
+        if active && in_front && bench.claims_keys(TakesKeys::Git) {
+            let focused = stream.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                focused.update(cx, |stream, cx| stream.take_keys(window, cx));
+            });
+        }
+        return stream.clone().into_any_element();
+    }
     let pane = bench.git.panes.get(&key).or_else(|| {
         active
             .then_some(bench.git.pane.as_ref())
@@ -106,6 +119,26 @@ pub(crate) fn pane(
         }
         None => ui::pane(cx).into_any_element(),
     }
+}
+
+/// The repositories this host has no copy of, folded under the Changes of the project in front
+/// when they are those of `repos` on `place`.
+fn elsewhere_under(
+    bench: &gpui_kit::WeakEntity<Workbench>,
+    place: &Place,
+    repos: &[&str],
+    cx: &mut App,
+) -> Option<gpui_kit::AnyElement> {
+    bench
+        .update(cx, |bench, cx| {
+            let shown = bench.place() == *place
+                && (bench.git_repo()).is_some_and(|repo| repos.contains(&repo.as_str()));
+            shown
+                .then(|| crate::files::elsewhere(bench, crate::files::Under::Changes, cx))
+                .flatten()
+        })
+        .ok()
+        .flatten()
 }
 
 /// A diff side longer than this is drawn without colours.
@@ -349,6 +382,23 @@ impl Diff {
 
     pub fn row_at(&self, index: usize) -> Option<&DiffRow> {
         self.rows.get(index)
+    }
+
+    /// The line number `row` shows; none for lines left out.
+    pub fn line_at(&self, row: usize) -> Option<u32> {
+        self.row_at(row)
+            .filter(|row| row.0 != ROW_HIDDEN)
+            .map(|row| row.1)
+    }
+
+    /// The line numbers the two sides of split row `index` show.
+    pub fn split_lines(&self, index: usize) -> [Option<u32>; 2] {
+        match self.split_at(index) {
+            Some(SplitRow::Pair(left, right)) => {
+                [left, right].map(|side| side.and_then(|row| self.line_at(row)))
+            }
+            _ => [None, None],
+        }
     }
 
     pub fn split_at(&self, index: usize) -> Option<SplitRow> {
@@ -976,20 +1026,31 @@ impl Workbench {
         if let Some(pane) = &self.git.pane {
             let host = self.code_host_of(&pane.read(cx).repo);
             pane.update(cx, |pane, cx| {
-                pane.set_out_of_reach(away, cx);
+                pane.set_out_of_reach(away.clone(), cx);
                 pane.set_code_host(host, cx);
             });
+        }
+        if let Some(stream) = &self.git.stream {
+            stream.update(cx, |stream, cx| stream.set_out_of_reach(away, cx));
         }
     }
 
     /// The code host of the project holding `repo`, with the account chosen for it there.
     pub(crate) fn code_host_of(&self, repo: &str) -> Option<(ProjectCodeHost, Option<String>)> {
-        let project = self
-            .projects()
-            .iter()
-            .filter(|project| Path::new(repo).starts_with(&project.path))
-            .max_by_key(|project| project.path.as_os_str().len())?;
-        let host = project.code_host.clone()?;
+        let attached = self.projects().iter().find_map(|project| {
+            let (held, _) = project
+                .local_repos()
+                .filter(|(_, path)| Path::new(repo).starts_with(path))
+                .max_by_key(|(_, path)| path.as_os_str().len())?;
+            Some((project, held.code_host.clone()))
+        });
+        let (project, host) = attached.or_else(|| {
+            (self.projects().iter())
+                .filter(|project| Path::new(repo).starts_with(&project.path))
+                .max_by_key(|project| project.path.as_os_str().len())
+                .map(|project| (project, project.code_host.clone()))
+        })?;
+        let host = host?;
         let account = project
             .code_hosts
             .get(&host.host)
@@ -997,19 +1058,10 @@ impl Workbench {
         Some((host, account))
     }
 
-    /// The repository the Changes view of the project in front opens on: one picked from the
-    /// list, else the core's pick, the folder when it is one or the one chosen among those
-    /// inside it. None while the person has to pick.
+    /// The repository of the project in front that branches and worktrees are of: its only one,
+    /// or its main one among several. None while it has none.
     pub(crate) fn git_repo(&self) -> Option<String> {
         let folder = self.watched.project.as_ref()?;
-        if self.git.listing {
-            return None;
-        }
-        if let Some((at, repo)) = &self.git.picked {
-            if at == folder {
-                return Some(repo.clone());
-            }
-        }
         let found = self.feeds.in_front().git_project_repo.as_ref()?;
         match &found.repo {
             Some(repo) => Some(repo.clone()),
@@ -1018,7 +1070,7 @@ impl Workbench {
         }
     }
 
-    /// The repositories directly inside the project folder, while it is not one itself.
+    /// The project's repositories, unless its folder is its only one.
     pub(crate) fn git_repos(&self) -> Option<&Vec<DiscoveredRepo>> {
         self.feeds
             .in_front()
@@ -1028,35 +1080,18 @@ impl Workbench {
             .as_ref()
     }
 
-    /// Opens `repo` in the project's Changes view until the project changes.
-    pub(crate) fn pick_git_repo(&mut self, repo: String, cx: &mut Context<Self>) {
-        let was = self.git_repo();
-        self.git.picked = self.watched.project.clone().map(|folder| (folder, repo));
-        self.git.listing = false;
-        self.follow_git_repo(was, cx);
-    }
-
-    /// Shows the repositories inside the project folder again.
-    pub(crate) fn list_git_repos(&mut self, cx: &mut Context<Self>) {
-        let was = self.git_repo();
-        self.git.listing = true;
-        self.git.repos_behind = false;
-        self.follow_git_repo(was, cx);
-        self.refresh_git_repos(cx);
-    }
-
     pub(crate) fn refresh_git_repos(&mut self, cx: &mut Context<Self>) {
         let Some(folder) = self.watched.project.clone() else {
             return;
         };
         let place = self.place();
-        let finding =
-            self.target()
-                .request_typed::<git_call::DiscoverRepos>(git_call::DiscoverRepos {
-                    root: folder.clone(),
-                });
+        let finding = self
+            .target()
+            .request_typed::<git_call::ProjectRepo>(git_call::ProjectRepo {
+                project: folder.clone(),
+            });
         cx.spawn(async move |bench, cx| {
-            let Ok(repos) = finding.await else {
+            let Ok(found) = finding.await else {
                 return;
             };
             let _ = bench.update(cx, |bench, cx| {
@@ -1065,18 +1100,25 @@ impl Workbench {
                 {
                     return;
                 }
-                if let Some(found) = bench.feeds.at_mut(&place).git_project_repo.as_mut() {
-                    found.repos = Some(repos);
-                    bench.parts.redraw_stage(cx);
-                }
+                let was = bench.git_repo();
+                let slot = &mut bench.feeds.at_mut(&place).git_project_repo;
+                let changed = slot.as_ref() != Some(&found);
+                *slot = Some(found);
+                bench.follow_git_repo(was, changed, cx);
             });
         })
         .detach();
     }
 
     /// Points the git status watch at the repository shown, when it moved from `was`.
-    pub(crate) fn follow_git_repo(&mut self, was: Option<String>, cx: &mut Context<Self>) {
+    pub(crate) fn follow_git_repo(
+        &mut self,
+        was: Option<String>,
+        changed: bool,
+        cx: &mut Context<Self>,
+    ) {
         let repo = self.git_repo();
+        let repo_moved = repo != was;
         if let Some(repo) = repo.as_ref().filter(|repo| {
             Some(*repo) != was.as_ref() || self.feeds.in_front().git_status.as_ref().is_none()
         }) {
@@ -1087,7 +1129,9 @@ impl Workbench {
                 repo.clone(),
             );
         }
-        self.parts.redraw_stage(cx);
+        if repo_moved || changed {
+            self.parts.redraw_stage(cx);
+        }
     }
 
     pub(crate) fn git_in_front(&self) -> bool {
@@ -1098,12 +1142,12 @@ impl Workbench {
 
     /// Drops cached Changes panes whose Changes tab is no longer open.
     pub(crate) fn keep_git_panes(&mut self) {
-        if self.git.panes.is_empty() {
+        if self.git.panes.is_empty() && self.git.streams.is_empty() {
             return;
         }
         let feeds = &self.feeds;
-        self.git.panes.retain(|(place, folder), _| {
-            let Some(view) = feeds.at(place).and_then(|feed| feed.view.as_ref()) else {
+        let is_open = |(place, folder): &(Place, String)| {
+            let Some(view) = feeds.at(place).and_then(|feed| feed.view.as_deref()) else {
                 return true;
             };
             view.layout
@@ -1114,7 +1158,9 @@ impl Workbench {
                     crate::panes::views(&tab.pane)
                         .any(|view| view.kind == PaneKind::Git && view.target == folder)
                 })
-        });
+        };
+        self.git.panes.retain(|key, _| is_open(key));
+        self.git.streams.retain(|key, _| is_open(key));
     }
 
     /// Makes the Changes pane when the project's Changes tab comes to the front.
@@ -1134,6 +1180,12 @@ impl Workbench {
         };
         let target = self.target();
         let key = (target.place().clone(), folder);
+        if self.git_repos().is_some_and(|repos| repos.len() > 1) {
+            self.git_stream(key, target, cx);
+            return;
+        }
+        self.git.stream = None;
+        self.git.streams.remove(&key);
         if let Some(pane) = self.git.pane.as_ref().filter(|pane| {
             let pane = pane.read(cx);
             pane.project_repo() == repo && pane.place() == target.place()
@@ -1165,7 +1217,7 @@ impl Workbench {
             .cloned()
         {
             pane.update(cx, |pane, cx| {
-                pane.set_out_of_reach(away, cx);
+                pane.set_out_of_reach(away.clone(), cx);
                 pane.set_code_host(host, cx);
                 if let Some(status) = status.as_ref() {
                     pane.status(status, cx);
@@ -1181,7 +1233,7 @@ impl Workbench {
         let bench = cx.entity().downgrade();
         let pane = cx.new(|cx| GitPane::new(target, repo, bench, cx));
         pane.update(cx, |pane, cx| {
-            pane.set_out_of_reach(away, cx);
+            pane.set_out_of_reach(away.clone(), cx);
             pane.set_code_host(host, cx);
         });
         if let Some(status) = status.as_ref() {
@@ -1194,11 +1246,48 @@ impl Workbench {
         self.git.pane = Some(pane);
     }
 
+    /// Makes the stream of the project's repositories, or brings the one kept for it up to date.
+    fn git_stream(&mut self, key: (Place, String), target: Target, cx: &mut Context<Self>) {
+        self.git.pane = None;
+        self.git.panes.remove(&key);
+        let kept = self.git.streams.get(&key).cloned();
+        let back = kept.is_some() && self.git.stream != kept;
+        let stream = kept.unwrap_or_else(|| {
+            let bench = cx.entity().downgrade();
+            cx.new(|cx| RepoStream::new(target, bench, cx))
+        });
+        let away = self.out_of_reach();
+        let main = self
+            .project()
+            .and_then(|project| project.primary_local_repo())
+            .map(|(_, path)| path.to_string_lossy().into_owned());
+        let repos = self.git_repos().cloned().unwrap_or_default();
+        let reread = std::mem::take(&mut self.git.behind) || back;
+        let wanted = self.git.wanted.take();
+        stream.update(cx, |stream, cx| {
+            stream.set_out_of_reach(away, cx);
+            stream.set_repos(&repos, main.as_deref(), cx);
+            if reread {
+                stream.git_moved(None, None, cx);
+            }
+            if let Some(hash) = wanted {
+                stream.show_named_commit(hash, cx);
+            }
+        });
+        self.git.streams.insert(key, stream.clone());
+        self.git.stream = Some(stream);
+    }
+
     /// Brings the project's Changes tab forward on the commit `hash`.
     pub(crate) fn open_commit(&mut self, hash: String, cx: &mut Context<Self>) {
-        match self.git.pane.clone() {
-            Some(pane) => pane.update(cx, |pane, cx| pane.show_named_commit(hash, cx)),
-            None => self.git.wanted = Some(hash),
+        match (self.git.stream.clone(), self.git.pane.clone()) {
+            (Some(stream), _) => {
+                stream.update(cx, |stream, cx| stream.show_named_commit(hash, cx));
+            }
+            (None, Some(pane)) => {
+                pane.update(cx, |pane, cx| pane.show_named_commit(hash, cx));
+            }
+            (None, None) => self.git.wanted = Some(hash),
         }
         self.open_git(cx);
     }

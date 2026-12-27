@@ -7,6 +7,7 @@ use tokio::sync::oneshot;
 
 use crate::icons::Icon;
 use crate::palette::{Mark, Row, Spec};
+use crate::toast;
 use crate::workbench::{Strip, Workbench};
 use sikemux_calls::call;
 use sikemux_calls::chat::PromptChatParams;
@@ -158,6 +159,16 @@ impl Workbench {
     /// Asks what the person wants of a new mod, or of `editing`, and hands it to an agent in the
     /// project in front.
     pub fn ask_for_mod(&mut self, editing: Option<ModInfo>, cx: &mut Context<Self>) {
+        let kept = (self.project())
+            .filter(|project| !self.runs_there(&self.place(), &project.id))
+            .map(|project| project.name.clone());
+        if let Some(name) = kept {
+            let words = t!(
+                "Mods are made on this host, and {name} doesn't run here. Open another project to make one.",
+                name = name
+            );
+            return self.notify(toast::info(words), cx);
+        }
         let title = match &editing {
             Some(shown) => t!("What should change in {name}?", name = shown.name),
             None => t!("What should the new mod show?").to_owned(),
@@ -186,6 +197,9 @@ impl Workbench {
         let Some(Strip::Project(project)) = self.strip() else {
             return;
         };
+        if !self.runs_there(&self.place(), &project) {
+            return self.say_kept(&self.place(), &project, cx);
+        }
         let Some(launcher) = self
             .launcher()
             .map(|launcher| self.new_chat_launcher(launcher))

@@ -55,6 +55,9 @@ pub(crate) fn park_in_line(
             held: Vec::new(),
             dropped: 0,
             from_github: false,
+            timezone: None,
+            cloud_id: None,
+            scope_id: None,
         };
         state.triggers.push(trigger.clone());
         trigger
@@ -102,6 +105,9 @@ pub(crate) fn park_for_thing(
             held: Vec::new(),
             dropped: 0,
             from_github: false,
+            timezone: None,
+            cloud_id: None,
+            scope_id: None,
         };
         state.triggers.push(trigger.clone());
         trigger
@@ -258,6 +264,9 @@ fn watch_after_push(core: &Arc<Core>, watch: ci::CiWatch) {
                     held: Vec::new(),
                     dropped: 0,
                     from_github: false,
+                    timezone: None,
+                    cloud_id: None,
+                    scope_id: None,
                 });
             }
             (None, _) => {}
@@ -278,27 +287,52 @@ pub(crate) struct HookDelivery {
     pub headers: Vec<(String, String)>,
     pub query: String,
     pub body: Vec<u8>,
+    pub scope_id: Option<String>,
 }
 
 /// Deduplicates and dispatches an incoming webhook delivery to its trigger or board.
 pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), String> {
     if core.host_mode().is_draining_or_standby() {
-        return Ok(());
+        return Err("host is draining or on standby".into());
     }
-    let trigger = core
-        .triggers()
-        .state
-        .locked()
-        .triggers
-        .iter()
-        .find(|trigger| trigger.hook_id.as_deref() == Some(delivery.hook_id.as_str()))
-        .cloned();
-    let Some(trigger) = trigger else {
-        let core = core.clone();
-        tokio::spawn(async move {
-            drop(super::super::hooks::remove_hook(&core, &delivery.hook_id).await)
-        });
-        return Ok(());
+    let find_active = || {
+        core.triggers()
+            .state
+            .locked()
+            .triggers
+            .iter()
+            .find(|trigger| trigger.hook_id.as_deref() == Some(delivery.hook_id.as_str()))
+            .cloned()
+    };
+    let trigger = match find_active() {
+        Some(trigger) => trigger,
+        None => {
+            if core.triggers().has_mirrored_hook(&delivery.hook_id) {
+                return Err(format!(
+                    "webhook {} belongs to a mirrored trigger hosted elsewhere",
+                    delivery.hook_id
+                ));
+            }
+            // Re-check active triggers once in case `kept_here` promoted the hook mid-flight.
+            match find_active() {
+                Some(trigger) => trigger,
+                None => {
+                    // Scope-owned webhooks outlive any single host: never delete the remote URL
+                    // just because this host does not have the local trigger loaded.
+                    if delivery.scope_id.is_some() {
+                        return Err(format!(
+                            "scope webhook {} has no local trigger on this host",
+                            delivery.hook_id
+                        ));
+                    }
+                    let core = core.clone();
+                    tokio::spawn(async move {
+                        drop(super::super::hooks::remove_hook(&core, &delivery.hook_id).await)
+                    });
+                    return Ok(());
+                }
+            }
+        }
     };
     let project_identity = trigger
         .project_folder()
@@ -317,7 +351,9 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
         });
     if let Some(folder) = trigger.project_folder() {
         if super::dispatch::project_lease_epoch_for_firing(core, folder, epoch_ms()).is_none() {
-            return Ok(());
+            return Err(format!(
+                "project {folder} has no active execution lease on this host"
+            ));
         }
     }
     let seen_at = if delivery.received_at > 0 {

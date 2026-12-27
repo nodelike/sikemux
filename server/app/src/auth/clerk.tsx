@@ -15,10 +15,9 @@ import {
   type ReactNode,
 } from "react";
 
-import "../account.css";
 import { problemText } from "../api.ts";
 import { config } from "../config.ts";
-import { Btn, Dialog, Problem } from "../ui.tsx";
+import { Btn, Modal, Problem } from "../kit/index.ts";
 import { CodeEntry, PasswordField } from "./authFields.tsx";
 import {
   AppAuthContext,
@@ -142,22 +141,23 @@ function ClerkReverifyDialog({ ask }: { ask: Ask }) {
   );
 
   return (
-    <Dialog
+    <Modal
       title="Confirm it's you"
       busy={busy}
       onClose={ask.cancel}
       onSubmit={step.kind === "password" ? submitPassword : undefined}
       foot={
         <>
-          <Btn quiet onClick={ask.cancel} disabled={busy}>
+          <Btn onClick={ask.cancel} disabled={busy}>
             Cancel
           </Btn>
           {step.kind === "password" ? (
-            <Btn type="submit" disabled={!password} busy={busy}>
+            <Btn primary type="submit" disabled={!password} busy={busy}>
               Confirm
             </Btn>
           ) : step.kind === "unsupported" ? (
             <Btn
+              primary
               disabled={busy}
               onClick={() => void signOut({ redirectUrl: "/" })}
             >
@@ -167,12 +167,7 @@ function ClerkReverifyDialog({ ask }: { ask: Ask }) {
         </>
       }
     >
-      {step.kind === "starting" && !problem ? (
-        <p className="rv-busy">
-          <span className="rv-spin" aria-hidden="true" />
-          One moment…
-        </p>
-      ) : null}
+      {step.kind === "starting" && !problem ? <p>One moment…</p> : null}
       {step.kind === "email" ? (
         <>
           <p>
@@ -205,7 +200,7 @@ function ClerkReverifyDialog({ ask }: { ask: Ask }) {
         </p>
       ) : null}
       <Problem>{problem}</Problem>
-    </Dialog>
+    </Modal>
   );
 }
 

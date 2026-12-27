@@ -185,7 +185,7 @@ impl Workbench {
         let Some(tab) = self.tab() else {
             return;
         };
-        let agent = crate::tabs::shows(tab, sikemux_view::layout::PaneKind::Agent)
+        let agent = (self.chat_in(tab))
             .or_else(|| crate::tabs::shows(tab, sikemux_view::layout::PaneKind::Desk));
         if let Some(agent) = agent {
             self.toggle_yolo(agent);
@@ -205,7 +205,7 @@ impl Workbench {
     }
 
     /// Starts a new chat in `agent`'s project with the same agent, account, model and mode.
-    pub fn fresh_chat(&self, agent: &str) {
+    pub fn fresh_chat(&mut self, agent: &str, cx: &mut Context<Self>) {
         let Some(saved) = self.saved_agent(agent) else {
             return;
         };
@@ -214,6 +214,11 @@ impl Workbench {
         let launcher = own
             .filter(|own| self.launchers().iter().any(|launcher| &launcher.id == own))
             .unwrap_or_else(|| saved.provider.clone());
+        if !self.runs_there(&self.place(), &saved.project) {
+            let (project, mode) = (saved.project.clone(), Some(saved.permission_mode));
+            let model = (saved.model.clone(), saved.effort.clone());
+            return self.open_chat_where_it_runs(self.place(), launcher, &project, mode, model, cx);
+        }
         self.target().start_chat_as(
             launcher,
             saved.project.clone(),

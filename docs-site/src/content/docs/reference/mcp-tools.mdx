@@ -119,7 +119,7 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `agent send` | Message an agent. |
 | `agent spawn` | Start an agent. |
 | `agent sessions` | Search past agent sessions. |
-| `agent read` | Read an agent or ask a teammate read-only. |
+| `agent read` | Read an agent, ask a local agent aside, or ask a teammate via active A2A. |
 | `agent wait` | Wait until agents stop. |
 | `agent close` | Close agents. |
 | `agent stop` | Stop your agents' turns now. |
@@ -173,6 +173,14 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `memory add` | Keep a rule or knowledge. |
 | `memory update` | Mend what is kept. |
 | `memory list` | List what is kept. |
+
+## research
+
+| Tool | What it does |
+|---|---|
+| `research ingest` | Save a primary source (projects trusted bodies to mirror). |
+| `research read_source` | Read an anchored/paginated source excerpt (taint-enforced). |
+| `research save` | Create, update (deltas or markdown/fromFile CAS), or retire a Topic Card. |
 
 ## trigger
 
@@ -250,10 +258,41 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `sikemux_drive` | Batch multi-step/parallel Sikemux tool + plugin calls via JS Promise.all. |
+| `sikemux_drive` | Batch multi-step/parallel Sikemux tool + plugin calls via JS Promise.all (includes blob.\{slice,grep,jq,info\}; spills >12 KB). |
+
+## blob
+
+| Tool | What it does |
+|---|---|
+| `blob_read` | Inspect a spilled tool/script output from your session with slice, grep, jq, or info. |
 
 ## consult
 
 | Tool | What it does |
 |---|---|
 | `consult` | Ask a frontier advisor for one short turn of strategic guidance (no tools; \<=3 uses/task). |
+
+## project
+
+| Tool | What it does |
+|---|---|
+| `project list` | List Space/org projects with RBAC capabilities, activity, and grouping hints. |
+| `project plan` | Dry-run, validate RBAC/boundaries, order operations, and preview diffs. |
+| `project apply` | Apply a validated planId (blocks on human approval for bulk, merge, or org writes). |
+| `project undo` | Roll back reversible local ops from a batchUndoToken in reverse order. |
+
+## org
+
+| Tool | What it does |
+|---|---|
+| `org roster` | Org summary, role, seats, counts, capabilities. |
+| `org groups` | List org groups or inspect one by groupId. |
+| `org members` | List org members and optional pending invites. |
+| `org grants` | List grants by projectId, groupId, or memberId. |
+| `org requests` | List project and repo requests. |
+| `org audit` | Paginated unified org, governance, and break-glass audit log. |
+| `org fleet` | Read sheds, active runs, execution leases, and pending devices. |
+| `org policies` | Read org/RBAC/autonomy policies, OIDC mappings, repos, git connections, federations. |
+| `org plan` | Validate ops, tier, blast radius, and diff before apply. |
+| `org apply` | Execute planId (Tier B blocks on human approval). |
+| `org project_access` | Org-linked project access: directory lookup, own grants/requests/sheds, request filing, own-project grant plan/apply. |

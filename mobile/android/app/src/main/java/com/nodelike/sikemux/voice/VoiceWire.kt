@@ -2,6 +2,7 @@ package com.nodelike.sikemux.voice
 
 import android.content.SharedPreferences
 import com.nodelike.sikemux.core.WireJson
+import com.nodelike.sikemux.core.problemOf
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -68,12 +69,13 @@ internal object VoiceWire {
     }
 
     fun encodeDictationStart(
-        agentId: String,
+        target: DictationTarget,
         polish: Boolean,
         sampleRateHz: Int,
     ): String =
         buildJsonObject {
-            put("agentId", JsonPrimitive(agentId))
+            target.agentId?.let { put("agentId", JsonPrimitive(it)) }
+            target.project?.let { put("project", JsonPrimitive(it)) }
             put("polish", JsonPrimitive(polish))
             put("sampleRateHz", JsonPrimitive(sampleRateHz))
             put("channels", JsonPrimitive(MONO_CHANNELS))
@@ -190,8 +192,10 @@ internal object VoiceWire {
     ): String =
         if (isUnsupportedRpc(err)) {
             "Update your host to enable unified voice."
+        } else if (err.message.isNullOrBlank()) {
+            fallback
         } else {
-            err.message?.trim()?.takeIf(String::isNotBlank) ?: fallback
+            problemOf(err).trim()
         }
 
     private fun parseEngineChoice(

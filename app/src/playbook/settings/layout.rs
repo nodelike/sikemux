@@ -268,7 +268,7 @@ pub(super) fn value_pill(text: impl Into<SharedString>, mono: bool, cx: &App) ->
         .child(div().min_w_0().truncate().child(text.into()))
 }
 
-pub(super) fn clickable_pill(
+pub(crate) fn clickable_pill(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     mono: bool,
@@ -301,7 +301,7 @@ pub(super) fn clickable_pill(
         .into_any_element()
 }
 
-pub(super) fn quiet_word_pill(text: &str, cx: &App) -> AnyElement {
+pub(crate) fn quiet_word_pill(text: &str, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     div()
         .h(px(24.))

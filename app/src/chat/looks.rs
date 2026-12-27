@@ -204,7 +204,7 @@ impl Looks {
         t: &Tokens,
         provider: &str,
         (reader, running): (Entity<Reading>, Rc<Cell<bool>>),
-        (bench, asks): (WeakEntity<Workbench>, UnboundedSender<Ask>),
+        (bench, asks): (WeakEntity<Workbench>, crate::core::Asks),
         agent: String,
         files: Rc<RefCell<files::Files>>,
     ) -> Looks {

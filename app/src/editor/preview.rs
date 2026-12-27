@@ -15,10 +15,9 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Subscription, Window,
 };
 use gpui_transcript::{Copy, DocFind, DocSelect, Markdown, Picture as MdPicture, Query, Style};
-use tokio::sync::mpsc::UnboundedSender;
 
 use super::{Document, FileKey, OpenAt};
-use crate::core::Ask;
+use crate::core::Asks;
 use crate::picture::{Picture, Remote};
 use crate::theme::{self, Tokens, SPACE_0, SPACE_2, TEXT_XS};
 use crate::ui::{self, FindBar};
@@ -160,7 +159,7 @@ pub(super) struct Body {
     pub(super) focus: FocusHandle,
     /// How pictures on the web are fetched; none while the file is on another host, whose
     /// pictures beside it this one cannot read.
-    pub(super) asks: Option<UnboundedSender<Ask>>,
+    pub(super) asks: Option<Asks>,
 }
 
 impl RenderOnce for Body {
@@ -431,7 +430,7 @@ fn picture(
     pic: &MdPicture,
     dark: bool,
     folder: &Path,
-    asks: Option<&UnboundedSender<Ask>>,
+    asks: Option<&Asks>,
     quiet: Hsla,
 ) -> AnyElement {
     let src = pic.themed(dark);

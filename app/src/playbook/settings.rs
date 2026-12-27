@@ -1,7 +1,7 @@
-mod attention;
 mod automation;
 mod general;
 mod layout;
+mod repos;
 mod setup;
 mod trust;
 mod work;
@@ -9,8 +9,8 @@ mod work;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{div, px, AnyElement, App, Context, Entity, IntoElement, ParentElement, Styled};
 use sikemux_view::playbook::{Playbook, RunsAlone};
+use sikemux_view::workspace::ProjectInfo;
 
-use self::attention::{attention_group, outbound_group};
 use self::automation::{automation_group, schedule};
 use self::general::{general_group, remove_footer};
 use self::layout::gutter_group;
@@ -19,9 +19,11 @@ use self::trust::trust_group;
 use self::work::work_landing_group;
 use super::{new_trigger, PlaybookTab};
 use crate::theme::{self, Tokens, TEXT_XS_H};
+use crate::ui::{Button, Variant};
 use crate::workbench::Workbench;
 
 pub(super) use automation::{sentence, WEEKDAYS};
+pub(crate) use layout::{clickable_pill, quiet_word_pill};
 
 pub(super) fn filter_count(
     bench: &Workbench,
@@ -36,26 +38,35 @@ pub(super) fn filter_count(
     }
     let mut hits = 0usize;
     let check_text = settings.check.read(cx).value().to_lowercase();
+    let kept_by_sikemux = (bench.project_at(folder)).is_some_and(ProjectInfo::kept_by_sikemux);
     let static_rows = [
-        format!("folder path {folder}"),
+        "name rename project".to_owned(),
         "space".to_owned(),
         "browser profile".to_owned(),
-        "language servers lsp trust".to_owned(),
-        "new chats start in a worktree".to_owned(),
-        "who lands agents you".to_owned(),
-        "landed means committed pushed merged".to_owned(),
-        "branch git".to_owned(),
-        "when a turn ends".to_owned(),
-        format!("check command {check_text}"),
-        "new checkouts setup verify fresh checkout sikemux.json".to_owned(),
-        "ports heavy commands one at a time".to_owned(),
-        "attention decision decks quiet hours always rings seen for me daily cap host-wide"
-            .to_owned(),
-        "outbound limits enabled email slack discord stable releases digest reject limit host-wide"
-            .to_owned(),
+        work::who_row(without_code(bench, folder)).to_owned(),
+        "same for every project notifications limits quiet hours outbound host-wide".to_owned(),
         "trust graduate decide without asking".to_owned(),
         "remove from sikemux".to_owned(),
     ];
+    let check_row = format!("check command {check_text}");
+    let code_rows = [
+        "when a turn ends done checks pass",
+        "branch git",
+        "new checkouts setup verify fresh checkout sikemux.json",
+        "ports heavy commands one at a time",
+        "code repositories git attach detach main",
+        "new chats start in a worktree",
+        "landed means committed pushed merged",
+        "language servers lsp trust",
+    ];
+    hits += usize::from(!kept_by_sikemux && format!("folder path {folder}").contains(query));
+    if without_code(bench, folder) {
+        hits += usize::from(repos::NO_CODE_ROW.contains(query));
+        hits += usize::from(!check_text.is_empty() && check_row.contains(query));
+    } else {
+        hits += code_rows.iter().filter(|hay| hay.contains(query)).count();
+        hits += usize::from(check_row.contains(query));
+    }
     for hay in &static_rows {
         if hay.contains(query) {
             hits += 1;
@@ -81,8 +92,13 @@ pub(super) fn filter_count(
             }
         }
     }
-    let _ = bench;
     hits
+}
+
+/// Whether the project in `folder` has no repository at all, so nothing here should talk of one.
+fn without_code(bench: &Workbench, folder: &str) -> bool {
+    (bench.project_at(folder))
+        .is_some_and(|project| project.repos.is_empty() && project.cloning.is_none())
 }
 
 pub(super) fn page(
@@ -98,13 +114,18 @@ pub(super) fn page(
     let wide = settings.wide_gutter();
     let narrow_rows = !settings.wide_rows();
     let mut groups: Vec<AnyElement> = Vec::new();
+    let without_code = without_code(bench, folder);
 
     if let Some(general_rows) = general_group(bench, settings, folder, query, narrow_rows, this, cx)
     {
         groups.push(gutter_group(
             t!("General"),
             None,
-            t!("Where this project lives on this host."),
+            if without_code {
+                t!("Its name and who can see it.")
+            } else {
+                t!("What it's called and where it lives on this host.")
+            },
             None,
             general_rows,
             wide,
@@ -113,28 +134,21 @@ pub(super) fn page(
         ));
     }
 
-    if let Some(attention_rows) = attention_group(bench, query, narrow_rows, this, cx) {
+    if let Some(group) = repos::repos_group(bench, settings, folder, query, narrow_rows, this, cx) {
         groups.push(gutter_group(
-            t!("Attention"),
-            None,
-            t!("Host-wide rules for when agents may reach you."),
-            None,
-            attention_rows,
-            wide,
-            groups.is_empty(),
-            cx,
-        ));
-    }
-
-    if let Some((outbound_action, outbound_rows)) =
-        outbound_group(bench, query, narrow_rows, this, cx)
-    {
-        groups.push(gutter_group(
-            t!("Outbound"),
-            None,
-            t!("Host-wide limits on what agents may send, and how often."),
-            outbound_action,
-            outbound_rows,
+            if without_code {
+                t!("Code")
+            } else {
+                t!("Repositories")
+            },
+            group.count,
+            if without_code {
+                t!("Optional. Everything else works without it.")
+            } else {
+                t!("The code this project works on, if any.")
+            },
+            group.action,
+            group.rows,
             wide,
             groups.is_empty(),
             cx,
@@ -165,9 +179,17 @@ pub(super) fn page(
         cx,
     ) {
         groups.push(gutter_group(
-            t!("Work & landing"),
+            if without_code {
+                t!("Finished work")
+            } else {
+                t!("Work & landing")
+            },
             None,
-            t!("Where agents work, and when their work counts."),
+            if without_code {
+                t!("When an agent's work counts as done.")
+            } else {
+                t!("Where agents work, and when their work counts.")
+            },
             None,
             work_rows,
             wide,
@@ -176,9 +198,10 @@ pub(super) fn page(
         ));
     }
 
-    if let Some((setup_action, setup_rows)) =
-        checkouts_setup_group(settings, folder, query, narrow_rows, this, cx)
-    {
+    let setup = (!without_code)
+        .then(|| checkouts_setup_group(settings, folder, query, narrow_rows, this, cx))
+        .flatten();
+    if let Some((setup_action, setup_rows)) = setup {
         groups.push(gutter_group(
             t!("Checkouts & setup"),
             None,
@@ -192,7 +215,7 @@ pub(super) fn page(
     }
 
     if let Some((auto_count, auto_action, auto_rows)) =
-        automation_group(playbook, folder, query, narrow_rows, this, cx)
+        automation_group(playbook, folder, without_code, query, narrow_rows, this, cx)
     {
         groups.push(gutter_group(
             t!("Automation"),
@@ -200,6 +223,19 @@ pub(super) fn page(
             t!("Work that starts by itself, on a clock or an event."),
             auto_action,
             auto_rows,
+            wide,
+            groups.is_empty(),
+            cx,
+        ));
+    }
+
+    if let Some(host_rows) = host_wide_group(query, narrow_rows, this, cx) {
+        groups.push(gutter_group(
+            t!("Same for every project"),
+            None,
+            t!("Set once for this host."),
+            None,
+            host_rows,
             wide,
             groups.is_empty(),
             cx,
@@ -236,4 +272,36 @@ pub(super) fn page(
         .children(groups)
         .children(form)
         .into_any_element()]
+}
+
+/// Host-wide rows that live in Settings, linked from here rather than repeated.
+fn host_wide_group(
+    query: &str,
+    narrow: bool,
+    this: &Entity<Workbench>,
+    cx: &mut Context<Workbench>,
+) -> Option<Vec<AnyElement>> {
+    if !layout::match_row(
+        query,
+        "same for every project notifications limits quiet hours outbound host-wide",
+    ) {
+        return None;
+    }
+    let this = this.clone();
+    let open = Button::new("home-open-limits", t!("Open in Settings"), Variant::Outline)
+        .sized(26., 10., 12.)
+        .on_click(move |_, window, cx| {
+            this.update(cx, |bench, cx| {
+                crate::settings::open(bench, crate::settings::Page::Notifications, window, cx)
+            })
+        })
+        .into_any_element();
+    Some(vec![layout::setting_row(
+        t!("Notifications & limits"),
+        Some(t!("Quiet hours, daily limits, what agents may send").into()),
+        false,
+        narrow,
+        open,
+        cx,
+    )])
 }

@@ -387,7 +387,7 @@ pub fn note(words: impl Into<SharedString>, cx: &App) -> Div {
 pub fn choice(
     id: impl Into<ElementId>,
     mark: impl IntoElement,
-    name: impl Into<SharedString>,
+    name: impl IntoElement,
     meta: impl Into<SharedString>,
     cx: &App,
 ) -> Stateful<Div> {
@@ -400,7 +400,7 @@ pub fn choice(
         .text_left()
         .text_size(theme::ui_text(TEXT_SM))
         .child(mark)
-        .child(div().flex_1().min_w_0().truncate().child(name.into()))
+        .child(div().flex_1().min_w_0().truncate().child(name))
         .child(text(meta, TEXT_2XS, FontWeight::NORMAL).text_color(t.text_tertiary))
 }
 

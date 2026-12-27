@@ -9,7 +9,7 @@ use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeCore;
 use crate::server::serving::ServeParts;
 use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,8 +25,9 @@ use tokio::time::Instant;
 use crate::cli::protocol::{
     validate_harness, HarnessRequest, ADVISOR_OFFERED_METHOD, COMMIT_FOOTER_METHOD,
     COMMIT_MADE_METHOD, CORE_REPLY_TIMEOUT, GH_MERGE_METHOD, GH_RUN_METHOD, GIT_CREDENTIAL_METHOD,
-    GIT_GUARD_METHOD, GIT_OUTBOX_METHOD, OUTSIDE_CALL_METHOD, OUTSIDE_SIGN_IN_METHOD,
-    OUTSIDE_SIGN_IN_WAIT_METHOD, PLUGINS_CHANGED_METHOD, TOOLS_MANIFEST_METHOD,
+    GIT_GUARD_METHOD, GIT_OUTBOX_METHOD, ORG_OFFERED_METHOD, OUTSIDE_CALL_METHOD,
+    OUTSIDE_SIGN_IN_METHOD, OUTSIDE_SIGN_IN_WAIT_METHOD, PLUGINS_CHANGED_METHOD,
+    PROJECT_OFFERED_METHOD, TOOLS_MANIFEST_METHOD,
 };
 use crate::harness::command::{command_cwd, command_label, command_task_id, COMMAND_TASK_PREFIX};
 #[cfg(unix)]
@@ -38,6 +39,7 @@ use crate::harness::runs::{CommandLaunch, Launch, Run, RunStatus, Runs};
 use sikemux_view::layout::{Pane, PaneKind};
 use sikemux_wire::protocol::{SessionId, TaskSessionInfo, WindowCall};
 
+use super::auto_classifier::Gate;
 use super::connection::blocking;
 use super::messages::{self, Mailbox};
 use super::questions::{self, Questions};
@@ -157,9 +159,13 @@ impl State {
                     return Ok(run.execution_id.clone());
                 }
                 if self.journals.mentions_task(project, task_id) {
-                    return Err(format!("Process {task_id} was started earlier, but its run is gone: it ended a while ago or was stopped with Quit and Stop Everything. Start it again with process_start."));
+                    return Err(format!(
+                        "Process {task_id} was started earlier, but its run is gone: it ended a while ago or was stopped with Quit and Stop Everything. Start it again with process_start."
+                    ));
                 }
-                Err(format!("Process {task_id} has not been started; call workspace_inspect to see the runs Sikemux knows about, or start it with process_start"))
+                Err(format!(
+                    "Process {task_id} has not been started; call workspace_inspect to see the runs Sikemux knows about, or start it with process_start"
+                ))
             }
         }
     }
@@ -169,7 +175,9 @@ impl State {
             return Ok(spec.clone());
         }
         if self.journals.mentions_task(project, task_id) {
-            return Err(format!("Process {task_id} was started earlier, but its run and command are gone; start it again with command"));
+            return Err(format!(
+                "Process {task_id} was started earlier, but its run and command are gone; start it again with command"
+            ));
         }
         Err(format!(
             "Process {task_id} has not been started; start it with command"
@@ -191,6 +199,8 @@ pub(crate) struct Harness {
     pub(crate) page_index: Arc<page_index::PageIndex>,
     pub(crate) page_shares: pages::PageShares,
     pub(crate) advisor: super::advisor::AdvisorTracker,
+    /// Agents whose tasks were renumbered mid-turn, and what the first call naming one is told.
+    renumbered: Mutex<HashMap<String, String>>,
 }
 
 impl Harness {
@@ -214,6 +224,26 @@ impl Harness {
             page_index: Arc::new(page_index::PageIndex::new(data_dir)),
             page_shares: pages::PageShares::default(),
             advisor: super::advisor::AdvisorTracker::default(),
+            renumbered: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn tasks_renumbered(&self, agent: String, told: String) {
+        self.renumbered.locked().insert(agent, told);
+    }
+
+    /// Refuses, once, an agent's call that names a task by a number from before a merge or its
+    /// undo, since that number may be another task's now.
+    fn renumbered_once(&self, request: &HarnessRequest) -> Result<(), String> {
+        let names_task = ["task", "parent", "work"]
+            .iter()
+            .any(|key| (request.params.get(key)).is_some_and(|id| !id.is_null() && *id != 0));
+        let agent = request.agent_id.as_ref().filter(|_| names_task);
+        match agent.and_then(|agent| self.renumbered.locked().remove(agent)) {
+            Some(told) => Err(format!(
+                "Nothing was done. {told} Send it again with the number you mean."
+            )),
+            None => Ok(()),
         }
     }
 
@@ -230,6 +260,13 @@ impl Harness {
 
     fn read<T>(&self, read: impl FnOnce(&mut State) -> T) -> T {
         read(&mut self.state.locked())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_run(&self, run: Run) {
+        self.change(|state| {
+            let _ = state.runs.insert(run);
+        });
     }
 
     /// A task session just spawned. True when its run was stopped before it
@@ -484,17 +521,23 @@ fn integer(params: &Value, key: &str, fallback: u64, max: u64, min: u64) -> Resu
 }
 
 /// A run as agents see it: clients call its process a task, agents a process.
-fn for_agent(run: &Run) -> Value {
+/// Active Tailscale Serve/Funnel URLs are attached read-only when present.
+pub(crate) fn for_agent(core: &Core, run: &Run) -> Value {
     let mut value = serde_json::to_value(run).unwrap_or_else(|_| json!({}));
     if let Some(object) = value.as_object_mut() {
         object.remove("taskId");
         object.insert("processId".into(), run.task_id.clone().into());
+        if let Some(share) = core.tailscale().share_summary_for(&run.execution_id) {
+            if let Ok(share_val) = serde_json::to_value(share) {
+                object.insert("share".into(), share_val);
+            }
+        }
     }
     value
 }
 
-fn with_fields(run: &Run, fields: Value) -> Value {
-    let mut value = for_agent(run);
+fn with_fields(core: &Core, run: &Run, fields: Value) -> Value {
+    let mut value = for_agent(core, run);
     if let (Some(object), Value::Object(fields)) = (value.as_object_mut(), fields) {
         object.extend(fields);
     }
@@ -526,12 +569,64 @@ pub(crate) async fn answer_of(
 }
 
 pub(crate) async fn forward(core: &Core, request: HarnessRequest) -> Result<Value, String> {
-    if request.method.starts_with("browser.") && !core.window().is_open() {
-        if let Some(arc) = core.arc() {
-            if super::hosts::browser_mesh::remote_home(core).is_some() {
-                return super::hosts::browser_mesh::forward_browser(&arc, request).await;
+    if request.method.starts_with("browser.") {
+        use super::hosts::browser_mesh::{self, BrowserTarget};
+
+        let target = browser_mesh::resolve_target(core, &request)?;
+        let method_name = request.method.clone();
+        let agent_id = request.agent_id.clone();
+        let req_tab_id = request
+            .params
+            .get("tabId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let method = methods::of(&request.method);
+        let outcome = match &target {
+            BrowserTarget::LocalWindow => {
+                let pinned = request.agent_id.as_deref().filter(|_| method.pinned);
+                let call = core.window().call(
+                    WindowCall::Harness {
+                        request: serde_json::to_value(&request)
+                            .map_err(|error| error.to_string())?,
+                    },
+                    method.purpose,
+                    false,
+                    pinned,
+                )?;
+                answer_of(core, call, CORE_REPLY_TIMEOUT, no_answer(&request.method)).await
             }
+            BrowserTarget::LocalHeadless => {
+                let encoded = serde_json::to_value(&request).map_err(|error| error.to_string())?;
+                core.headless_browser()
+                    .call(
+                        core,
+                        WindowCall::Harness { request: encoded },
+                        method.purpose,
+                        CORE_REPLY_TIMEOUT,
+                        no_answer(&request.method),
+                    )
+                    .await
+            }
+            BrowserTarget::RemoteMesh {
+                host_id, host_name, ..
+            } => {
+                let arc = core
+                    .arc()
+                    .ok_or_else(|| "browser mesh routing is unavailable".to_owned())?;
+                browser_mesh::forward_browser_to(&arc, host_id, host_name, request).await
+            }
+        };
+        if let Ok(ref value) = outcome {
+            core.hosts().browser_routes.record_call(
+                &method_name,
+                agent_id.as_deref(),
+                req_tab_id.as_deref(),
+                value,
+                &target,
+            );
         }
+        return outcome;
     }
     let method = methods::of(&request.method);
     let pinned = request.agent_id.as_deref().filter(|_| method.pinned);
@@ -626,6 +721,7 @@ pub(crate) async fn record_write(
     core: &Arc<Core>,
     request: &HarnessRequest,
 ) -> Result<Value, String> {
+    core.harness().renumbered_once(request)?;
     match request.method.as_str() {
         "task.add" => board::add(core, request).await,
         "task.claim" => board::claim(core, request).await,
@@ -642,7 +738,15 @@ fn keeps_text(method: &str) -> bool {
     let family = method.split_once('.').map_or(method, |(family, _)| family);
     matches!(
         family,
-        "plugins" | "mail" | "mod" | "theme" | "memory" | "task" | "decision" | "skills"
+        "plugins"
+            | "mail"
+            | "mod"
+            | "theme"
+            | "memory"
+            | "research"
+            | "task"
+            | "decision"
+            | "skills"
     )
 }
 
@@ -652,6 +756,22 @@ pub(crate) async fn dispatch_for_test(
     request: HarnessRequest,
 ) -> Result<Value, String> {
     dispatch(core, request, None).await
+}
+
+/// [`dispatch`] for a call made while handling another.
+pub(crate) fn dispatch_within<'a>(
+    core: &'a Arc<Core>,
+    request: HarnessRequest,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(dispatch(core, request, None))
+}
+
+/// Starts the worker of an `agent_spawn` the person approved.
+pub(crate) async fn spawn_approved(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+) -> Result<Value, String> {
+    handing(core, request, spawn::spawn(core, request).await)
 }
 
 #[inline(never)]
@@ -680,7 +800,14 @@ async fn dispatch(
             crate::cut::MARK
         ));
     }
+    core.harness().renumbered_once(&request)?;
     if let Some(agent_id) = request.agent_id.as_deref() {
+        core.space().taint().check_external_chat_tool(
+            agent_id,
+            &request.project,
+            &request.method,
+            &request.params,
+        )?;
         check_egress_taint(core, agent_id, &request.method, &request.params)?;
     }
     super::evidence_gate::check_harness_gate(
@@ -689,7 +816,12 @@ async fn dispatch(
         &request.method,
         &request.params,
     )?;
-    super::auto_classifier::gate_harness_call(core, &request).await?;
+    if let Gate::AskPerson(why) = super::auto_classifier::gate_harness_call(core, &request).await? {
+        return match request.method.as_str() {
+            "agent.spawn" => super::approvals::propose_spawn(core, &request, &why),
+            _ => super::approvals::propose_push(core, request, &why).await,
+        };
+    }
     let turn_id_for_wal = request
         .agent_id
         .as_deref()
@@ -775,7 +907,7 @@ async fn dispatch(
             DispatchOutcome::Pending(Box::pin(async move {
                 stop_run(core, &execution_id)
                     .await
-                    .map(|run| with_fields(&run, json!({})))
+                    .map(|run| with_fields(core, &run, json!({})))
             }))
         }
         "events.wait" if super::wait_for::asked(&request.params) => {
@@ -853,9 +985,23 @@ async fn dispatch(
                 async move { super::why::tool(core, &request).await },
             ))
         }
-        "task.add" => {
-            DispatchOutcome::Pending(Box::pin(async move { board::add(core, &request).await }))
-        }
+        "task.add" => DispatchOutcome::Pending(Box::pin(async move {
+            let work_request_id = request
+                .params
+                .get("workRequestId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let value = board::add(core, &request).await?;
+            if let (Some(req_id), Some(task_id)) =
+                (work_request_id, value.get("task").and_then(Value::as_u64))
+            {
+                let project = super::caller::project_of(core, &request);
+                super::peer_work::bind_task_to_work_request(core, &req_id, &project, task_id);
+            }
+            Ok(value)
+        })),
         "task.list" => DispatchOutcome::Pending(Box::pin(async move {
             super::peer::with_teammates(core, &request, board::list(core, &request).await)
         })),
@@ -865,9 +1011,27 @@ async fn dispatch(
         "task.update" if request.params.get("asked").is_some() => {
             DispatchOutcome::Ready(super::now::asks::done(core, &request))
         }
-        "task.update" => {
-            DispatchOutcome::Pending(Box::pin(async move { board::update(core, &request).await }))
-        }
+        "task.update" => DispatchOutcome::Pending(Box::pin(async move {
+            let work_request_id = request
+                .params
+                .get("workRequestId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let value = board::update(core, &request).await?;
+            if let (Some(req_id), Some(task_id)) = (
+                work_request_id,
+                value
+                    .get("task")
+                    .and_then(Value::as_u64)
+                    .or_else(|| request.params.get("task").and_then(Value::as_u64)),
+            ) {
+                let project = super::caller::project_of(core, &request);
+                super::peer_work::bind_task_to_work_request(core, &req_id, &project, task_id);
+            }
+            Ok(value)
+        })),
         "decision.keep" => {
             DispatchOutcome::Pending(Box::pin(
                 async move { board::goal::tool(core, &request).await },
@@ -882,6 +1046,15 @@ async fn dispatch(
         "memory.list" => DispatchOutcome::Pending(Box::pin(async move {
             super::memory::tool_list(core, &request).await
         })),
+        "research.ingest" => DispatchOutcome::Pending(Box::pin(async move {
+            super::memory::tool_research_ingest(core, &request).await
+        })),
+        "research.read.source" => DispatchOutcome::Pending(Box::pin(async move {
+            super::memory::tool_research_read_source(core, &request).await
+        })),
+        "research.save" => DispatchOutcome::Pending(Box::pin(async move {
+            super::memory::tool_research_save(core, &request).await
+        })),
         "trigger.add" => DispatchOutcome::Pending(Box::pin(async move {
             super::triggers::add(core, &request).await
         })),
@@ -889,27 +1062,12 @@ async fn dispatch(
         "trigger.remove" => {
             DispatchOutcome::Ready(super::triggers::remove_by_agent(core, &request))
         }
-        "mail.accounts" => DispatchOutcome::Pending(Box::pin(async move {
-            super::mail::dispatch_tool(core, &request).await
-        })),
-        "mail.search" => DispatchOutcome::Pending(Box::pin(async move {
-            super::mail::dispatch_tool(core, &request).await
-        })),
-        "mail.thread" => DispatchOutcome::Pending(Box::pin(async move {
-            super::mail::dispatch_tool(core, &request).await
-        })),
-        "mail.message" => DispatchOutcome::Pending(Box::pin(async move {
-            super::mail::dispatch_tool(core, &request).await
-        })),
-        "mail.draft" => DispatchOutcome::Pending(Box::pin(async move {
-            super::mail::dispatch_tool(core, &request).await
-        })),
-        "mail.label" => DispatchOutcome::Pending(Box::pin(async move {
-            super::mail::dispatch_tool(core, &request).await
-        })),
-        "mail.send" => DispatchOutcome::Pending(Box::pin(async move {
-            super::mail::dispatch_tool(core, &request).await
-        })),
+        "mail.accounts" | "mail.search" | "mail.thread" | "mail.message" => {
+            DispatchOutcome::Pending(Box::pin(mail_dispatch(core, request)))
+        }
+        "mail.draft" | "mail.label" | "mail.send" => {
+            DispatchOutcome::Pending(Box::pin(mail_dispatch(core, request)))
+        }
         "line.hold" => DispatchOutcome::Ready(super::line::hold_tool(core, &request)),
         "git.commit" => DispatchOutcome::Pending(Box::pin(async move {
             super::edits::commit::call(core, &request).await
@@ -1037,7 +1195,9 @@ async fn dispatch(
                     .map_err(|error| error.to_string())
             }))
         }
-        "vault.list" => DispatchOutcome::Ready(super::agent_vault::tool_list(core, &request)),
+        "vault.list" => DispatchOutcome::Pending(Box::pin(async move {
+            super::agent_vault::tool_list_dispatch(core, &request).await
+        })),
         "vault.request" => DispatchOutcome::Pending(Box::pin(async move {
             super::agent_vault::tool_request(core, &request).await
         })),
@@ -1057,20 +1217,7 @@ async fn dispatch(
             if let Value::Object(map) = &mut request.params {
                 map.remove("_prebuilt");
             }
-            let running = core.running_agents();
-            let mut roster: Vec<String> = core
-                .names()
-                .of(&running)
-                .into_iter()
-                .filter(|named| named.project == request.project)
-                .map(|named| named.name)
-                .filter(|name| name.len() >= 3)
-                .collect();
-            if !roster.iter().any(|name| name == "Chief") {
-                roster.push("Chief".to_owned());
-            }
-            roster.sort();
-            roster.dedup();
+            let roster = project_roster_names(core, &request.project);
             set_param(&mut request.params, "_rosterNames", json!(roster));
             DispatchOutcome::Pending(Box::pin(forward(core, request)))
         }
@@ -1080,10 +1227,68 @@ async fn dispatch(
         "advisor.consult" => DispatchOutcome::Pending(Box::pin(async move {
             super::advisor::tool_consult(core, &request).await
         })),
+        PROJECT_OFFERED_METHOD => {
+            DispatchOutcome::Ready(super::project_mgmt::tool_offered(core, &request))
+        }
+        "project.list" => DispatchOutcome::Pending(Box::pin(async move {
+            super::project_mgmt::tool_list(core, &request).await
+        })),
+        "project.plan" => DispatchOutcome::Pending(Box::pin(async move {
+            super::project_mgmt::tool_plan(core, &request).await
+        })),
+        "project.apply" => DispatchOutcome::Pending(Box::pin(async move {
+            super::project_mgmt::tool_apply(core, &request).await
+        })),
+        "project.undo" => DispatchOutcome::Pending(Box::pin(async move {
+            super::project_mgmt::tool_undo(core, &request).await
+        })),
+        ORG_OFFERED_METHOD => DispatchOutcome::Ready(super::org_ops::tool_offered(core, &request)),
+        "org.roster" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_roster(core, &request).await
+        })),
+        "org.groups" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_groups(core, &request).await
+        })),
+        "org.members" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_members(core, &request).await
+        })),
+        "org.grants" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_grants(core, &request).await
+        })),
+        "org.requests" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_requests(core, &request).await
+        })),
+        "org.audit" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_audit(core, &request).await
+        })),
+        "org.fleet" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_fleet(core, &request).await
+        })),
+        "org.policies" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_policies(core, &request).await
+        })),
+        "org.plan" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_plan(core, &request).await
+        })),
+        "org.apply" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_apply(core, &request).await
+        })),
+        "org.project.access" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_project_access(core, &request).await
+        })),
         "sikemux.drive" => {
             DispatchOutcome::Pending(Box::pin(
                 async move { code_mode::run(core, &request).await },
             ))
+        }
+        "blob.read" => {
+            let caller = super::caller::agent_of(&request, "blob_read")?;
+            let params = request.params;
+            DispatchOutcome::Pending(Box::pin(async move {
+                tokio::task::spawn_blocking(move || crate::spill::query_default(&caller, &params))
+                    .await
+                    .map_err(|error| format!("blob_read worker panicked: {error}"))?
+            }))
         }
         _ => DispatchOutcome::Pending(Box::pin(forward(core, request))),
     };
@@ -1295,23 +1500,20 @@ fn record_visual_verification_receipt(
         return;
     }
     let host_key = core.remote().host_key().map(|key| key.public().to_string());
-    board::verifier::record(
-        core,
-        project,
-        board::verifier::NewReceipt {
-            kind: sikemux_view::proof::ProofKind::VisualCheck,
-            tier: sikemux_view::proof::RiskTier::Low,
-            command,
-            exit_code: 0,
-            tree_hash: "visual".to_owned(),
-            commit: None,
-            agents: vec![agent_id.to_owned()],
-            card_id: None,
-            host_key,
-            duration_ms,
-            output_excerpt: None,
-        },
+    let mut new = board::verifier::NewReceipt::org(
+        sikemux_view::proof::ProofKind::VisualCheck,
+        sikemux_view::proof::RiskTier::Low,
+        command.clone(),
+        true,
+        String::new(),
     );
+    new.command = command;
+    new.fresh_context = false;
+    new.verifier_actor = Some("agent-tool".to_owned());
+    new.agents = vec![agent_id.to_owned()];
+    new.host_key = host_key;
+    new.duration_ms = duration_ms;
+    board::verifier::record(core, project, new);
 }
 
 fn check_egress_taint(
@@ -1353,6 +1555,24 @@ fn check_egress_taint(
         }
         "mail.send" => {
             core.space().taint().check_egress(agent_id, "mail_send")?;
+        }
+        "project.apply" | "project.undo" | "org.apply"
+            if core.space().taint().state(agent_id).read_untrusted =>
+        {
+            return Err(format!(
+                "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `{method}`."
+            ));
+        }
+        "org.project.access"
+            if core.space().taint().state(agent_id).read_untrusted
+                && matches!(
+                    params.get("op").and_then(Value::as_str),
+                    Some("request_access" | "request_repo" | "apply")
+                ) =>
+        {
+            return Err(format!(
+                "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `{method}`."
+            ));
         }
         _ => {}
     }
@@ -1536,11 +1756,33 @@ pub(super) fn handing(
         work == Some(true),
         spawn && work != Some(false),
     );
+    if let Some(&task_id) = named.first() {
+        let project = super::caller::project_of(core, request);
+        let (root_id, max_usd) =
+            super::board::verifier::work_budget_target(core, &project, task_id)
+                .unwrap_or((task_id, None));
+        for agent in &reached {
+            super::swarm_safety::bind_agent_work(core, agent, &project, root_id, max_usd);
+        }
+    } else if spawn {
+        if let Some((project, work_id)) = super::swarm_safety::work_of_agent(core, from) {
+            for agent in &reached {
+                super::swarm_safety::bind_agent_work(core, agent, &project, work_id, None);
+            }
+        }
+    }
     let mark = work.or_else(|| (spawn && core.names().for_person(from)).then_some(true));
     if let Some(mark) = mark {
         for agent in &reached {
             core.names().mark_for_person(agent, mark);
         }
+    }
+    // Propagate active untrusted taint and external A2A ChatTaint to any child spawned or messaged
+    // during a tainted turn so an agent cannot launder untrusted input via cross-project consults
+    // or worker delegation.
+    for agent in &reached {
+        core.space().taint().inherit_untrusted(from, agent);
+        core.space().taint().inherit_external_chat(from, agent);
     }
     answer
 }
@@ -1566,11 +1808,13 @@ async fn process_read(core: &Core, request: &HarnessRequest) -> Result<Value, St
     let query = output_query(params)?;
     let Some(pty_id) = run.pty_id else {
         return Ok(with_fields(
+            core,
             &run,
             json!({ "output": "", "cursor": 0, "end": 0, "hasMore": false, "truncated": false }),
         ));
     };
     Ok(with_fields(
+        core,
         &run,
         page_fields(read_output(core, pty_id, query).await?),
     ))
@@ -1671,6 +1915,24 @@ fn set_param(params: &mut Value, key: &str, value: Value) {
     }
 }
 
+pub(super) fn project_roster_names(core: &Core, project: &str) -> Vec<String> {
+    let running = core.running_agents();
+    let mut roster: Vec<String> = core
+        .names()
+        .of(&running)
+        .into_iter()
+        .filter(|named| named.project == project)
+        .map(|named| named.name)
+        .filter(|name| name.len() >= 3)
+        .collect();
+    if !roster.iter().any(|name| name == "Chief") {
+        roster.push("Chief".to_owned());
+    }
+    roster.sort();
+    roster.dedup();
+    roster
+}
+
 pub(super) fn is_background_agent(core: &Core, agent_id: &str) -> bool {
     core.names().reports_to(agent_id).is_some()
         || core
@@ -1689,6 +1951,10 @@ pub(super) fn is_quiet_page_agent(core: &Core, agent_id: &str) -> bool {
     core.chats()
         .get(agent_id)
         .is_some_and(|chat| !chat.feed.has_person_prompt())
+}
+
+async fn mail_dispatch(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, String> {
+    super::mail::dispatch_tool(core, &request).await
 }
 
 /// Opens what the tool names on the agent's desk, each kind with what the window needs of it.

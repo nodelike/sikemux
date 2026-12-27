@@ -645,6 +645,14 @@ impl Backend for Claude {
 
     const EFFORT_MID_TURN: bool = true;
 
+    fn supports_handoff(&self) -> bool {
+        self.shared.locked().tool_hook
+    }
+
+    fn supports_compact(&self) -> bool {
+        true
+    }
+
     async fn start(
         launch: &ChatLaunch,
         brief: Option<&str>,
@@ -1217,6 +1225,28 @@ impl Backend for Claude {
         self.running.process.pid()
     }
 
+    async fn stop(self) {
+        let Self {
+            running,
+            launch: _,
+            shared: _,
+            kept: _,
+            sink: _,
+            note_asked: _,
+        } = self;
+        let Running {
+            process,
+            control,
+            asking: _,
+            apps: _,
+            reading,
+            task_stops: _,
+        } = running;
+        drop(reading);
+        drop(control);
+        process.stop().await;
+    }
+
     async fn release(self) -> Result<(Value, Released), String> {
         let Self {
             launch: _,
@@ -1525,7 +1555,7 @@ done
             fn withdraw_permission(&self, _: &str) {}
             fn prompted(&self, _: &str, _: &[String], _: bool) {}
             fn error_text(&self, _: String) {}
-            fn needs_sign_in(&self) {}
+            fn needs_sign_in(&self, _: Vec<sikemux_view::chat::SignInMethod>) {}
             fn broke(&self, _: String) {}
             fn approves(&self) -> bool {
                 false

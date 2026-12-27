@@ -1,5 +1,6 @@
 import type {
   Org,
+  OrgDomainJoining,
   OrgOffer,
   OrgPolicy,
   OrgRole,
@@ -11,7 +12,7 @@ import { useCallback, useEffect, useEffectEvent, useState } from "react";
 import { problemText } from "./api.ts";
 import { useClient } from "./client.ts";
 import { loadLogos } from "./logos.ts";
-import type { OrgPage } from "./navigation.ts";
+import type { OrgAccess } from "./extensions.tsx";
 
 const LAST_KEY = "sikemux.org";
 
@@ -44,9 +45,15 @@ export function manages(actor: OrgRole, role: OrgRole): boolean {
 }
 
 /** Whether the org's page is one the API answers someone with this role. `billed` is whether billing answers them at all. */
-export function seesPage(org: Org, page: OrgPage, billed: boolean): boolean {
-  if (["people", "groups", "repos", "policy", "details"].includes(page))
-    return true;
+export function seesPage(
+  org: Org,
+  page: string,
+  billed: boolean,
+  access: OrgAccess,
+): boolean {
+  const extra = access.sees(page);
+  if (extra !== undefined) return extra === true;
+  if (["people", "policy", "settings"].includes(page)) return true;
   return page === "billing" ? billed && org.role === "owner" : runs(org);
 }
 
@@ -138,6 +145,23 @@ export function useLoad<T>(load: () => Promise<T>, key: string) {
   const again = useCallback(() => setRound((last) => last + 1), []);
   return { ...state, again };
 }
+
+/** How many repository requests wait for the person to settle. The API sends no event for them, so they are read again whenever `key` changes. */
+export function useAsks(org: Org | undefined, key: string) {
+  const client = useClient();
+  const id = org && runs(org) && !frozen(org) ? org.id : undefined;
+  const { data, again } = useLoad(async () => {
+    if (!id) return undefined;
+    const api = await client("see what waits for you");
+    return { id, count: (await api.listOrgRepoRequests(id)).requests.length };
+  }, `${id} ${key}`);
+  return { count: data?.id === id ? data?.count : undefined, again };
+}
+
+export const JOINING_WORDS: Record<OrgDomainJoining, string> = {
+  open: "Join on their own",
+  offered: "Offered at sign-in",
+};
 
 export const RULE_WORDS: Record<OrgPolicy["ruleAdding"], string> = {
   every_member: "Every member",

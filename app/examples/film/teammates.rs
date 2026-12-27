@@ -8,8 +8,8 @@ use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
 use sha2::Digest as _;
 use sikemux_accounts::peer::{
-    ForwardedPageBlob, PeerHear, PeerSay, WorkRequestMode, WorkRequestPayload, WorkRequestStatus,
-    WorkStatusPayload, PEER_ALPN,
+    ForwardedPageBlob, PeerHear, PeerSay, WorkRequestPayload, WorkRequestStatus, WorkStatusPayload,
+    PEER_ALPN,
 };
 use sikemux_accounts::protocol::PeerTicket;
 use sikemux_client::join;
@@ -21,6 +21,10 @@ use std::sync::{Arc, Mutex};
 /// `profile.json` so `shareProject`/`unshareProject` work in throwaway film runs without Postgres.
 pub(super) struct RecordedApi {
     pub(super) url: String,
+    /// Each org's catalog as the enterprise API would answer it, by org.
+    catalogs: Arc<Mutex<Value>>,
+    /// The hosts' live connections, told when the person's place in an org changes.
+    live: Arc<Mutex<Vec<std::net::TcpStream>>>,
     _guard: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -40,6 +44,11 @@ impl RecordedApi {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_else(|| json!({}));
 
+        let catalogs = Arc::new(Mutex::new(json!({})));
+        let served = catalogs.clone();
+        let live = Arc::new(Mutex::new(Vec::new()));
+        let held = live.clone();
+
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -51,15 +60,129 @@ impl RecordedApi {
                     break;
                 }
                 let Ok(mut stream) = stream else { continue };
-                let _ = handle_recorded_http(&mut stream, &orgs, &shares, &profile);
+                let _ = handle_recorded_http(&mut stream, &orgs, &shares, &profile, &served, &held);
             }
         });
 
         Ok(Self {
             url: format!("http://127.0.0.1:{port}"),
+            catalogs,
+            live,
             _guard: stop,
         })
     }
+
+    /// Serves `catalog` as its org's from now on, with each `(slug, change)` made to it first:
+    /// `gone` drops the project, `archived` puts it away and `viewer` leaves the person reading.
+    /// Made to the org itself, `asks` has the person ask before they add a project and `decides`
+    /// has them answer what others ask, which the catalog lists as `requests`.
+    pub(super) fn serve_catalog(
+        &self,
+        mut catalog: Value,
+        changes: &[(&str, &str)],
+    ) -> anyhow::Result<String> {
+        let org = (catalog.get("orgId").and_then(Value::as_str))
+            .context("the catalog names no orgId")?
+            .to_owned();
+        if changes.contains(&(org.as_str(), "asks")) {
+            for asked in ["/canCreateProjects", "/directory/canCreateProjects"] {
+                if let Some(creates) = catalog.pointer_mut(asked) {
+                    *creates = json!(false);
+                }
+            }
+        }
+        if changes.contains(&(org.as_str(), "decides")) {
+            (catalog.as_object_mut())
+                .context("the catalog is not an object")?
+                .insert("orgRole".into(), json!("admin"));
+        }
+        if let Some(requests) = catalog.get_mut("requests").and_then(Value::as_array_mut) {
+            let decides = changes.contains(&(org.as_str(), "decides"));
+            requests.retain(|asked| (asked["requestedByMemberId"] == "mem_edon") != decides);
+        }
+        let projects = (catalog.get_mut("projects").and_then(Value::as_array_mut))
+            .context("the catalog has no projects")?;
+        for (slug, change) in changes.iter().filter(|(slug, _)| *slug != org) {
+            let named = |project: &Value| project.get("slug").and_then(Value::as_str) == Some(slug);
+            if *change == "gone" {
+                projects.retain(|project| !named(project));
+                continue;
+            }
+            let project = (projects.iter_mut())
+                .find(|project| named(project))
+                .and_then(Value::as_object_mut)
+                .with_context(|| format!("the catalog has no {slug}"))?;
+            match *change {
+                "archived" => {
+                    project.insert("status".into(), json!("archived"));
+                }
+                "viewer" => {
+                    project.insert("effectiveRole".into(), json!("viewer"));
+                    project.insert("canWrite".into(), json!(false));
+                    project.insert("gitPermission".into(), json!("read"));
+                }
+                "org-host" => {
+                    project.insert("executionPolicy".into(), json!("shed_only"));
+                }
+                other => bail!("a catalog project can't be made {other}"),
+            }
+        }
+        let mut served = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
+        (served.as_object_mut())
+            .context("the served catalogs are not an object")?
+            .insert(org.clone(), catalog);
+        drop(served);
+        if changes.contains(&(org.as_str(), "decides")) {
+            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            let now = sikemux_process::clock::epoch_ms();
+            let at = sikemux_accounts::live::rfc3339(now);
+            let changed = json!({ "type": "events", "events": [{ "id": now, "type": "orgs.changed", "at": at }] });
+            live.retain_mut(|stream| send_live(stream, &changed).is_ok());
+        }
+        Ok(org)
+    }
+}
+
+fn send_live(stream: &mut std::net::TcpStream, message: &Value) -> std::io::Result<()> {
+    let text = message.to_string();
+    // A final text frame. The length of anything over 125 bytes takes two more bytes.
+    stream.write_all(&[0x81])?;
+    match u8::try_from(text.len()) {
+        Ok(len) if len < 126 => stream.write_all(&[len])?,
+        _ => {
+            stream.write_all(&[126])?;
+            stream.write_all(&u16::try_from(text.len()).unwrap_or(u16::MAX).to_be_bytes())?;
+        }
+    }
+    stream.write_all(text.as_bytes())
+}
+
+/// Welcomes a host's live connection and keeps it open with nothing to say, so the host counts
+/// the server as reachable.
+fn hold_live(
+    mut stream: std::net::TcpStream,
+    mut reader: BufReader<std::net::TcpStream>,
+    key: &str,
+) -> std::io::Result<()> {
+    use aws_lc_rs::digest;
+    let accept = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        digest::digest(
+            &digest::SHA1_FOR_LEGACY_USE_ONLY,
+            format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+        ),
+    );
+    write!(
+        stream,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    )?;
+    for message in [
+        json!({ "type": "challenge", "nonce": "0".repeat(64), "expiresAt": "2100-01-01T00:00:00Z" }),
+        json!({ "type": "ready", "latest": 0, "heartbeatMs": 3_600_000 }),
+    ] {
+        send_live(&mut stream, &message)?;
+    }
+    std::io::copy(&mut reader, &mut std::io::sink()).map(drop)
 }
 
 fn handle_recorded_http(
@@ -67,6 +190,8 @@ fn handle_recorded_http(
     orgs: &Value,
     shares: &Mutex<Value>,
     profile: &Value,
+    catalogs: &Mutex<Value>,
+    held: &Mutex<Vec<std::net::TcpStream>>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
@@ -82,6 +207,7 @@ fn handle_recorded_http(
         .next()
         .unwrap_or_default();
     let mut content_len = 0usize;
+    let mut live_key = None;
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 || header == "\r\n" || header == "\n" {
@@ -91,15 +217,94 @@ fn handle_recorded_http(
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
             }
+            if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                live_key = Some(v.trim().to_owned());
+            }
         }
+    }
+    if let (("GET", "/v1/live"), Some(key)) = ((method, path), live_key) {
+        let live = stream.try_clone()?;
+        (held.lock().unwrap_or_else(|e| e.into_inner())).push(stream.try_clone()?);
+        std::thread::spawn(move || hold_live(live, reader, &key));
+        return Ok(());
     }
     let mut body = vec![0u8; content_len.min(1024 * 1024)];
     if !body.is_empty() {
         reader.read_exact(&mut body)?;
     }
 
+    let catalog = (path.strip_prefix("/ee/v1/orgs/"))
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(org, asked)| {
+            let mut served = catalogs.lock().unwrap_or_else(|e| e.into_inner());
+            let catalog = served.get_mut(org)?;
+            match (method, asked) {
+                ("GET", "catalog") => Some(catalog.clone()),
+                ("GET", "directory") => catalog.get("directory").cloned(),
+                ("GET", "project-requests") => {
+                    Some(json!({ "orgId": org, "requests": catalog.get("requests") }))
+                }
+                ("POST", "project-requests") => {
+                    let mut request = json!({
+                        "id": "request_1",
+                        "orgId": org,
+                        "status": "pending",
+                        "requestedByUserId": "user_edon",
+                        "requestedByMemberId": "mem_edon",
+                        "createdAt": sikemux_accounts::live::rfc3339(sikemux_process::clock::epoch_ms()),
+                        "canDecide": false,
+                    });
+                    let asked = serde_json::from_slice::<Value>(&body).ok()?;
+                    for (key, value) in asked.as_object()? {
+                        let key = match key.as_str() {
+                            "name" => "proposedName",
+                            "slug" => "proposedSlug",
+                            "repos" => "proposedRepos",
+                            key => key,
+                        };
+                        request.as_object_mut()?.insert(key.into(), value.clone());
+                    }
+                    let requests = catalog.get_mut("requests")?.as_array_mut()?;
+                    requests.push(request.clone());
+                    Some(json!({ "request": request }))
+                }
+                ("POST", answered) => {
+                    let (id, answer) =
+                        (answered.strip_prefix("project-requests/")?).split_once('/')?;
+                    let request = (catalog.get_mut("requests")?.as_array_mut()?.iter_mut())
+                        .find(|request| request.get("id").and_then(Value::as_str) == Some(id))?;
+                    request["status"] = json!(match answer {
+                        "approve" => "approved",
+                        "reject" => "rejected",
+                        _ => "cancelled",
+                    });
+                    request["canDecide"] = json!(false);
+                    request["decidedAt"] = json!("2026-12-27T09:00:00.000Z");
+                    Some(json!({ "request": request }))
+                }
+                _ => None,
+            }
+        });
     let (status, payload) = match (method, path) {
-        ("GET", "/v1/account/orgs") => ("200 OK", serde_json::to_vec(orgs).unwrap_or_default()),
+        _ if catalog.is_some() => ("200 OK", serde_json::to_vec(&catalog).unwrap_or_default()),
+        ("GET", path) if path.starts_with("/ee/v1/orgs/") && path.ends_with("/catalog") => {
+            ("404 Not Found", b"{}".to_vec())
+        }
+        ("GET", "/v1/account/orgs") => {
+            let mut orgs = orgs.clone();
+            let served = catalogs.lock().unwrap_or_else(|e| e.into_inner());
+            for org in (orgs.get_mut("orgs").and_then(Value::as_array_mut))
+                .into_iter()
+                .flatten()
+            {
+                let id = org["id"].as_str().unwrap_or_default();
+                let role = served.get(id).and_then(|catalog| catalog.get("orgRole"));
+                if role == Some(&json!("admin")) {
+                    org["role"] = json!("admin");
+                }
+            }
+            ("200 OK", serde_json::to_vec(&orgs).unwrap_or_default())
+        }
         ("GET", "/v1/account/shares") => {
             let guard = shares.lock().unwrap_or_else(|e| e.into_inner());
             ("200 OK", serde_json::to_vec(&*guard).unwrap_or_default())
@@ -255,7 +460,9 @@ impl Teammates {
         }
         let heard = loop {
             match join::receive::<PeerHear>(&mut link.reader, Duration::from_secs(120)).await? {
-                PeerHear::Board { .. } | PeerHear::Ack { .. } => {}
+                PeerHear::Board { .. }
+                | PeerHear::Ack { .. }
+                | PeerHear::AgentMessageAck { .. } => {}
                 PeerHear::Answered { said, .. } => break Ok(said),
                 PeerHear::NotAnswered { reason, .. } | PeerHear::Refused { reason } => {
                     break Err(anyhow!("{name}'s ask was not answered: {reason}"))
@@ -374,16 +581,11 @@ pub(super) struct WorkAsked {
 
 /// Where a scene says a work request stands, with the task it became.
 pub(super) fn work_status(stage: &str, task: Option<u64>) -> anyhow::Result<WorkRequestStatus> {
-    let accepted = |mode| WorkRequestStatus::Accepted {
-        mode,
-        task_id: task,
-    };
     Ok(match stage {
-        "research" => accepted(WorkRequestMode::Research),
-        "build" => accepted(WorkRequestMode::Build),
+        "accepted" => WorkRequestStatus::Accepted { task_id: task },
         "declined" => WorkRequestStatus::Declined,
         "done" => WorkRequestStatus::Done { task_id: task },
-        other => bail!("a work request is research, build, declined or done, not {other}"),
+        other => bail!("a work request is accepted, declined or done, not {other}"),
     })
 }
 

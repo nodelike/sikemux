@@ -4,6 +4,7 @@
 //! it starts a provider's model moves it onto that provider.
 
 use crate::ui::Clicks;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -257,15 +258,55 @@ fn resolve_need(input: NeedInput<'_>) -> Need {
     }
 }
 
+/// Resolves the browse target when clicking `clicked` in the rail while the chat runs on `own`.
+/// Returns `None` when returning to the chat's own agent, or `Some(clicked)` to browse another
+/// agent without mutating the chat session.
+fn browse_target(own: &str, clicked: &str) -> Option<String> {
+    (clicked != own).then(|| clicked.to_owned())
+}
+
+/// Cached model choices for `provider` on a host, preferring the active profile's launcher.
+fn catalog_models<'a>(
+    provider: &str,
+    profile: Option<&str>,
+    launchers: &'a [sikemux_view::workspace::LauncherInfo],
+) -> &'a [ConfigChoice] {
+    let exact_id = profile.map(|profile| format!("{provider}:{profile}"));
+    let exact = exact_id
+        .as_deref()
+        .and_then(|id| launchers.iter().find(|launcher| launcher.id == id))
+        .or_else(|| launchers.iter().find(|launcher| launcher.id == provider));
+    let owner = exact
+        .filter(|launcher| {
+            launcher
+                .model
+                .as_ref()
+                .is_some_and(|model| !model.choices.is_empty())
+        })
+        .or_else(|| {
+            launchers.iter().find(|launcher| {
+                launcher.provider == provider
+                    && launcher
+                        .model
+                        .as_ref()
+                        .is_some_and(|model| !model.choices.is_empty())
+            })
+        });
+    owner
+        .and_then(|launcher| launcher.model.as_ref())
+        .map(|model| model.choices.as_slice())
+        .unwrap_or_default()
+}
+
 /// The open menu: its search, the row the keys are on, and the connected providers.
 pub struct Menu {
     bench: WeakEntity<Workbench>,
     picked: Picked,
     query: Entity<InputState>,
     chosen: usize,
-    routes: Vec<Route>,
-    /// The host and agent `routes` were read for.
-    routes_of: Option<(Place, String)>,
+    routes: HashMap<(Place, String), Vec<Route>>,
+    /// Host+agent pairs whose `ModelRoutes` request has already been dispatched.
+    routes_asked: HashSet<(Place, String)>,
     close: Dismiss,
     scroll: ScrollHandle,
     /// The keys moved the chosen row, so the list scrolls it into view when it next draws.
@@ -276,8 +317,10 @@ pub struct Menu {
     asked_effort: Option<String>,
     /// The agent the search field names.
     named: Option<String>,
-    /// The agent picked in the rail while it is not ready, whose welcome card shows.
-    viewing: Option<String>,
+    /// The agent currently being browsed in the rail (`None` means the chat's own agent).
+    browsing: Option<String>,
+    /// A browsed agent that was not ready when selected, so we announce when it becomes ready.
+    awaiting_ready: Option<String>,
     /// The agent whose install this menu started, so its card says it installed.
     installed: Option<String>,
     /// What just finished, said in the search bar for a moment.
@@ -360,15 +403,16 @@ impl Menu {
             picked,
             query,
             chosen: 0,
-            routes: Vec::new(),
-            routes_of: None,
+            routes: HashMap::new(),
+            routes_asked: HashSet::new(),
             close,
             scroll: ScrollHandle::new(),
             follow: false,
             older: false,
             asked_effort: None,
             named: None,
-            viewing: None,
+            browsing: None,
+            awaiting_ready: None,
             installed: None,
             said: None,
             _saying: None,
@@ -377,77 +421,100 @@ impl Menu {
         }
     }
 
-    /// Reads the connected providers the chat's agent runs on, when that agent changed.
+    fn routes_for(&self, provider: &str) -> &[Route] {
+        self.routes
+            .get(&(self.picked.target.place().clone(), provider.to_owned()))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// Reads the connected providers the shown agent runs on, cached per `(place, agent)` so
+    /// switching tabs in the rail does not repeat RPCs or flicker.
     fn read_routes(&mut self, cx: &mut Context<Self>) {
-        let key = (
-            self.picked.target.place().clone(),
-            self.picked.provider.clone(),
-        );
-        if self.routes_of.as_ref() == Some(&key) {
+        let provider = self.shown().to_owned();
+        let own = provider == self.picked.provider;
+        if self.picked.locked && (!own || self.picked.model_provider.is_none()) {
             return;
         }
-        self.routes_of = Some(key);
+        let key = (self.picked.target.place().clone(), provider.clone());
+        if !self.routes_asked.insert(key.clone()) {
+            return;
+        }
         let target = self.picked.target.clone();
         let params = RoutesParams {
-            agent: self.picked.provider.clone(),
-            current: self.picked.model_provider.clone(),
+            agent: provider,
+            current: own.then(|| self.picked.model_provider.clone()).flatten(),
             project: Some(self.picked.project.clone()),
         };
         cx.spawn(async move |menu, cx| {
-            let Ok(routes) = target.request_typed::<call::ModelRoutes>(params).await else {
-                return;
-            };
-            let _ = menu.update(cx, |menu, cx| {
-                menu.routes = routes;
-                cx.notify();
+            let result = target.request_typed::<call::ModelRoutes>(params).await;
+            let _ = menu.update(cx, |menu, cx| match result {
+                Ok(routes) => {
+                    menu.routes.insert(key, routes);
+                    cx.notify();
+                }
+                Err(_) => {
+                    menu.routes_asked.remove(&key);
+                }
             });
         })
         .detach();
     }
 
-    /// The group headings and every row under them, matched to the search: the agent's own
-    /// models under its maker, then those of each connected provider it runs, then the row that
-    /// adds one.
+    /// The group headings and every row under them, matched to the search: the shown agent's own
+    /// models under its maker, then those of each connected provider it runs. Browsing another
+    /// agent lists its models with `Act::Move` so the chat switches only when a model is picked.
     fn options(&self, cx: &App) -> (Vec<(String, Option<ProviderOrg>)>, Vec<Row>) {
         let Some(bench) = self.bench.upgrade() else {
             return (Vec::new(), Vec::new());
         };
         let bench = bench.read(cx);
-        let own = self.picked.provider.as_str();
-        let current = self
-            .picked
-            .model
-            .as_ref()
-            .map(|model| model.current.clone())
-            .unwrap_or_default();
-        let listed = self
-            .picked
-            .model
-            .as_ref()
-            .map(|model| model.choices.clone())
-            .unwrap_or_default();
-        let on_route = self.picked.model_provider.is_some();
-        let paying = self
-            .routes
-            .iter()
-            .find(|route| self.picked.model_provider.as_deref() == Some(route.id.as_str()))
-            .filter(|_| self.picked.locked);
+        let shown = self.shown();
+        let own = shown == self.picked.provider;
+        let routes = self.routes_for(shown);
+        let current = if own {
+            self.picked
+                .model
+                .as_ref()
+                .map(|model| model.current.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let listed = if own {
+            self.picked
+                .model
+                .as_ref()
+                .map(|model| model.choices.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let on_route = own && self.picked.model_provider.is_some();
+        let paying = own
+            .then(|| {
+                routes
+                    .iter()
+                    .find(|route| self.picked.model_provider.as_deref() == Some(route.id.as_str()))
+                    .filter(|_| self.picked.locked)
+            })
+            .flatten();
         let maker = bench
             .reads
             .catalog
-            .kind(own)
+            .kind(shown)
             .and_then(|kind| kind.maker.clone());
         let own_mark = match (paying, &maker) {
             (Some(route), _) => route_mark(route),
             (None, Some(maker)) => icons::model_provider(maker),
-            (None, None) => icons::agent(own),
+            (None, None) => icons::agent(shown),
         };
         let mark_of = |choice: &ConfigChoice| match (&paying, &choice.maker) {
             (None, Some(maker)) => icons::model_provider(maker),
             _ => own_mark,
         };
         let paying = paying.map(|route| route.label.clone());
-        let maker = maker.unwrap_or_else(|| bench.agent_name(own).to_owned());
+        let maker = maker.unwrap_or_else(|| bench.agent_name(shown).to_owned());
         let mut groups = vec![
             (t!("Recent").to_owned(), None),
             (paying.unwrap_or(maker), None),
@@ -457,11 +524,11 @@ impl Menu {
         let unfolded = self.older || !query.is_empty();
         let mut folded = false;
         let mut shows = |choice: &ConfigChoice| {
-            let hidden = choice.superseded && choice.value != current;
+            let hidden = choice.superseded && (!own || choice.value != current);
             folded |= hidden;
             unfolded || !hidden
         };
-        if self.picked.locked || !on_route {
+        if own && (self.picked.locked || !on_route) {
             options.extend(
                 listed
                     .iter()
@@ -477,20 +544,24 @@ impl Menu {
                     }),
             );
         } else {
-            let offered = bench
-                .launchers_at(self.picked.target.place())
-                .iter()
-                .find(|launcher| launcher.provider == own)
-                .and_then(|launcher| launcher.model.clone())
-                .map(|model| model.choices)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|choice| !choice.value.starts_with("sikemux-"))
-                .filter(|choice| shows(choice))
-                .collect::<Vec<_>>();
+            let place = self.picked.target.place();
+            let profile = if own {
+                self.picked.profile.as_deref()
+            } else {
+                bench
+                    .accounts
+                    .current_on(place, shown)
+                    .map(|profile| profile.id.as_str())
+            };
+            let offered: Vec<&ConfigChoice> =
+                catalog_models(shown, profile, bench.launchers_at(place))
+                    .iter()
+                    .filter(|choice| !choice.value.starts_with("sikemux-"))
+                    .filter(|choice| shows(choice))
+                    .collect();
             let going = |model: Option<String>| Moving {
-                provider: own.to_owned(),
-                profile: self.picked.profile.clone(),
+                provider: shown.to_owned(),
+                profile: own.then(|| self.picked.profile.clone()).flatten(),
                 model,
                 model_provider: None,
             };
@@ -503,7 +574,7 @@ impl Menu {
                     current: false,
                     act: Act::Move(going(None)),
                 }),
-                false => options.extend(offered.iter().map(|choice| Row {
+                false => options.extend(offered.into_iter().map(|choice| Row {
                     group: OWN,
                     mark: Some(mark_of(choice)),
                     label: choice.label.clone(),
@@ -513,31 +584,33 @@ impl Menu {
                 })),
             }
         }
-        if let Some(update) = self.update_row(bench) {
+        if let Some(update) = self.update_row(bench, shown) {
             options.push(update);
         }
-        if let Some(account) = (self.picked.unread.as_ref())
-            .and_then(|unread| unread.sign_in.clone())
-            .filter(|_| !self.here())
-        {
-            options.push(Row {
-                group: OWN,
-                mark: None,
-                label: t!("Sign in to {agent}", agent = bench.agent_name(own)),
-                meta: None,
-                current: false,
-                act: Act::SignIn(account),
-            });
-        }
-        if (self.picked.unread.as_ref()).is_some_and(|unread| unread.retry.is_some()) {
-            options.push(Row {
-                group: OWN,
-                mark: None,
-                label: t!("Try again").into(),
-                meta: None,
-                current: false,
-                act: Act::Retry,
-            });
+        if own {
+            if let Some(account) = (self.picked.unread.as_ref())
+                .and_then(|unread| unread.sign_in.clone())
+                .filter(|_| !self.here())
+            {
+                options.push(Row {
+                    group: OWN,
+                    mark: None,
+                    label: t!("Sign in to {agent}", agent = bench.agent_name(shown)),
+                    meta: None,
+                    current: false,
+                    act: Act::SignIn(account),
+                });
+            }
+            if (self.picked.unread.as_ref()).is_some_and(|unread| unread.retry.is_some()) {
+                options.push(Row {
+                    group: OWN,
+                    mark: None,
+                    label: t!("Try again").into(),
+                    meta: None,
+                    current: false,
+                    act: Act::Retry,
+                });
+            }
         }
         if folded && query.is_empty() {
             options.push(Row {
@@ -555,8 +628,8 @@ impl Menu {
             });
         }
         if !self.picked.locked {
-            for route in &self.routes {
-                let here = self.picked.model_provider.as_deref() == Some(route.id.as_str());
+            for route in routes {
+                let here = own && self.picked.model_provider.as_deref() == Some(route.id.as_str());
                 let heading = match route.local && !route.label.starts_with("Local") {
                     true => t!("{route} · local", route = route.label),
                     false => route.label.clone(),
@@ -575,8 +648,8 @@ impl Menu {
                     let act = match set {
                         Some(choice) => Act::Set(choice.value.clone()),
                         None => Act::Move(Moving {
-                            provider: own.to_owned(),
-                            profile: self.picked.profile.clone(),
+                            provider: shown.to_owned(),
+                            profile: own.then(|| self.picked.profile.clone()).flatten(),
                             model: Some(model.clone()),
                             model_provider: Some(route.id.clone()),
                         }),
@@ -610,16 +683,28 @@ impl Menu {
             .contains(&query)
         });
         if query.is_empty() {
-            let recent = self.recent(bench, &options);
+            let recent = self.recent(bench, shown, routes, &options);
             options.splice(0..0, recent);
         }
         (groups, options)
     }
 
-    /// The rows of the models new chats of the agent started on lately, as they stand below.
-    fn recent(&self, bench: &Workbench, options: &[Row]) -> Vec<Row> {
-        let paying = (self.routes.iter())
-            .find(|route| self.picked.model_provider.as_deref() == Some(route.id.as_str()));
+    /// The rows of the models new chats of the shown agent started on lately, as they stand below.
+    fn recent(
+        &self,
+        bench: &Workbench,
+        shown: &str,
+        routes: &[Route],
+        options: &[Row],
+    ) -> Vec<Row> {
+        let own = shown == self.picked.provider;
+        let paying = own
+            .then(|| {
+                routes
+                    .iter()
+                    .find(|route| self.picked.model_provider.as_deref() == Some(route.id.as_str()))
+            })
+            .flatten();
         let used = |row: &Row, recent: &RecentModel| match &row.act {
             Act::Move(going) => {
                 going.model.as_ref() == Some(&recent.model)
@@ -634,7 +719,7 @@ impl Menu {
             _ => false,
         };
         (bench.launchers_at(self.picked.target.place()).iter())
-            .find(|launcher| launcher.provider == self.picked.provider)
+            .find(|launcher| launcher.provider == shown)
             .map(|launcher| launcher.recent_models.as_slice())
             .unwrap_or_default()
             .iter()
@@ -664,10 +749,7 @@ impl Menu {
             Act::Move(going) => (self.picked.moving)(going, window, cx),
             Act::Fold => {}
             Act::Update => {
-                let (place, kind) = (
-                    self.picked.target.place().clone(),
-                    self.picked.provider.clone(),
-                );
+                let (place, kind) = (self.picked.target.place().clone(), self.shown().to_owned());
                 if let Some(bench) = self.bench.upgrade() {
                     bench.update(cx, |bench, cx| {
                         crate::agents::setup::update(bench, place, vec![kind], cx)
@@ -704,14 +786,14 @@ impl Menu {
         }
     }
 
-    /// "Update Claude to use Fable 5.2", while the chat's agent on its host has a newer release
+    /// "Update Claude to use Fable 5.2", while the shown agent on its host has a newer release
     /// that brings models, or is updating to one.
-    fn update_row(&self, bench: &Workbench) -> Option<Row> {
+    fn update_row(&self, bench: &Workbench, provider: &str) -> Option<Row> {
         let agent = bench
             .agent_setup
             .on(self.picked.target.place())?
             .iter()
-            .find(|agent| agent.kind == self.picked.provider)?;
+            .find(|agent| agent.kind == provider)?;
         let label = match agent.updating_now() {
             true => t!("Updating {agent}…", agent = agent.label),
             false if agent.unlocks.is_empty() || agent.update_to().is_none() => return None,
@@ -733,6 +815,9 @@ impl Menu {
 
     /// The switch between the model's usual speed and the faster tiers its agent offers.
     fn speed(&self, t: &Tokens) -> Option<AnyElement> {
+        if self.browsing_other() {
+            return None;
+        }
         let speed = self.picked.speed.as_ref()?;
         let chosen = speed
             .choices
@@ -987,6 +1072,9 @@ impl Menu {
     }
 
     fn set_effort(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.browsing_other() {
+            return;
+        }
         let Some(effort) = self.picked.effort.clone() else {
             return;
         };
@@ -1000,6 +1088,9 @@ impl Menu {
 
     /// Steps the effort one choice up or down, from the arrow keys while nothing is typed.
     fn step_effort(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.browsing_other() {
+            return;
+        }
         if !self.query.read(cx).value().is_empty() {
             cx.propagate();
             return;
@@ -1026,12 +1117,18 @@ impl Menu {
     /// The column of efforts the model can think at, each led by its strength bars.
     fn effort(&self, this: &Entity<Self>, cx: &App) -> AnyElement {
         let t = Tokens::get(cx);
-        let model = self
-            .picked
-            .model
-            .as_ref()
-            .filter(|model| !model.current.is_empty())
-            .map(|model| crate::chat::composer::chosen(model, t!("Model")));
+        let browsing_other = self.browsing_other();
+        let model = if browsing_other {
+            self.bench
+                .upgrade()
+                .map(|bench| bench.read(cx).agent_name(self.shown()).to_owned())
+        } else {
+            self.picked
+                .model
+                .as_ref()
+                .filter(|model| !model.current.is_empty())
+                .map(|model| crate::chat::composer::chosen(model, t!("Model")))
+        };
         let header = div()
             .flex_none()
             .h(px(38.))
@@ -1046,7 +1143,7 @@ impl Menu {
             .child(ui::icon(Icon::Gauge, 14.).text_color(t.text_tertiary))
             .child(t!("Effort"))
             .child(div().flex_1())
-            .children(model.map(|model| {
+            .children(model.clone().map(|model| {
                 div()
                     .min_w_0()
                     .truncate()
@@ -1054,15 +1151,28 @@ impl Menu {
                     .text_color(t.text_tertiary)
                     .child(model)
             }));
-        let choices = self
-            .picked
-            .effort
-            .as_ref()
-            .map(|effort| effort.choices.clone())
-            .unwrap_or_default();
+        let choices = if browsing_other {
+            Vec::new()
+        } else {
+            self.picked
+                .effort
+                .as_ref()
+                .map(|effort| effort.choices.clone())
+                .unwrap_or_default()
+        };
         let now = self.effort_now();
         let steps = choices.len();
         let body: Vec<AnyElement> = match steps {
+            0 if browsing_other => vec![div()
+                .px(SPACE_2H)
+                .py(SPACE_1H)
+                .text_size(crate::theme::ui_text(TEXT_XS))
+                .text_color(t.text_tertiary)
+                .child(t!(
+                    "Pick a model to switch to {agent}",
+                    agent = model.unwrap_or_else(|| self.shown().to_owned())
+                ))
+                .into_any_element()],
             0 => vec![div()
                 .px(SPACE_2H)
                 .py(SPACE_1H)
@@ -1145,16 +1255,11 @@ impl Menu {
         let buttons = agents.into_iter().map(|agent| {
             let pressed = agent.provider == shown;
             let menu = this.clone();
-            let going = Moving {
-                provider: agent.provider.clone(),
-                profile: None,
-                model: None,
-                model_provider: None,
-            };
+            let provider = agent.provider.clone();
             agent_button(&agent, pressed, t, cx, move |window, cx| {
                 if !pressed {
-                    let going = going.clone();
-                    menu.update(cx, |menu, cx| menu.show_agent(going, window, cx));
+                    let provider = provider.clone();
+                    menu.update(cx, |menu, cx| menu.browse_agent(provider, window, cx));
                 }
             })
         });
@@ -1216,24 +1321,34 @@ impl Menu {
         )
     }
 
-    /// The agent the menu shows: the one picked in the rail while it is not ready, else the
-    /// chat's own.
+    /// The agent the menu currently displays: the one browsed in the rail, else the chat's own.
     fn shown(&self) -> &str {
-        self.viewing.as_deref().unwrap_or(&self.picked.provider)
+        self.browsing.as_deref().unwrap_or(&self.picked.provider)
     }
 
-    /// Moves the chat to the agent picked in the rail when it can run chats, else shows the
-    /// card that gets it ready.
-    fn show_agent(&mut self, going: Moving, window: &mut Window, cx: &mut Context<Self>) {
-        let own = going.provider == self.picked.provider;
+    fn browsing_other(&self) -> bool {
+        self.shown() != self.picked.provider
+    }
+
+    /// Switches the menu's local browse tab to `provider` without mutating the chat session.
+    /// The chat moves only when the person explicitly picks a model under that agent.
+    fn browse_agent(&mut self, provider: String, window: &mut Window, cx: &mut Context<Self>) {
+        let next = browse_target(&self.picked.provider, &provider);
         let need = match self.bench.upgrade() {
-            Some(bench) => self.need(bench.read(cx), &going.provider),
+            Some(bench) => self.need(bench.read(cx), &provider),
             None => Need::Ready,
         };
-        self.viewing = (need != Need::Ready && !own).then(|| going.provider.clone());
-        if need == Need::Ready && !own {
-            (self.picked.moving)(going, window, cx);
+        self.browsing = next;
+        self.awaiting_ready = (self.browsing.is_some() && need != Need::Ready).then_some(provider);
+        self.chosen = 0;
+        self.older = false;
+        self.follow = false;
+        self.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+        if let Some(bench) = self.bench.upgrade() {
+            let agent = bench.read(cx).agent_name(self.shown()).to_owned();
+            self.name_search(&agent, window, cx);
         }
+        self.read_routes(cx);
         cx.notify();
     }
 
@@ -1288,27 +1403,21 @@ impl Menu {
     /// The agent the welcome card showed, once it can run chats.
     fn settled(&self, cx: &App) -> Option<String> {
         let bench = self.bench.upgrade()?;
-        let viewing = self.viewing.as_deref()?;
-        (self.need(bench.read(cx), viewing) == Need::Ready).then(|| viewing.to_owned())
+        let waiting = self.awaiting_ready.as_deref()?;
+        (self.need(bench.read(cx), waiting) == Need::Ready).then(|| waiting.to_owned())
     }
 
-    /// Hands the chat on once what the card waited on has happened.
-    fn hand_back(&mut self, provider: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Reveals the newly-ready agent's models for browsing without switching the chat until the
+    /// person picks a model.
+    fn hand_back(&mut self, provider: String, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(bench) = self.bench.upgrade() else {
             return;
         };
-        self.viewing = None;
+        self.awaiting_ready = None;
         self.installed = None;
+        self.browsing = browse_target(&self.picked.provider, &provider);
         let label = bench.read(cx).agent_name(&provider).to_owned();
-        if provider != self.picked.provider {
-            let going = Moving {
-                provider,
-                profile: None,
-                model: None,
-                model_provider: None,
-            };
-            (self.picked.moving)(going, window, cx);
-        }
+        self.read_routes(cx);
         self.say(t!("{agent} is ready", agent = label).into(), cx);
         cx.notify();
     }
@@ -1531,6 +1640,9 @@ impl Menu {
 
     /// The accounts the chat's agent has, the chat's own lit, and the chip that adds one.
     fn accounts_row(&self, this: &Entity<Self>, cx: &App) -> Option<AnyElement> {
+        if self.browsing_other() {
+            return None;
+        }
         let pick = self.picked.account.clone()?;
         let bench = self.bench.upgrade()?;
         let bench = bench.read(cx);
@@ -1666,10 +1778,16 @@ impl Render for Menu {
         );
         let this = cx.entity();
         let empty_own = options.iter().all(|row| row.group != OWN);
-        let unread = (self.picked.unread.as_ref())
-            .filter(|_| typed.is_empty())
-            .map(|unread| unread.said.clone());
-        let note = match (typed.is_empty(), self.picked.pending) {
+        let own = !self.browsing_other();
+        let unread = own
+            .then(|| {
+                (self.picked.unread.as_ref())
+                    .filter(|_| typed.is_empty())
+                    .map(|unread| unread.said.clone())
+            })
+            .flatten();
+        let pending = own.then_some(self.picked.pending).flatten();
+        let note = match (typed.is_empty(), pending) {
             _ if unread.is_some() => unread,
             (false, _)
                 if !options
@@ -1678,7 +1796,7 @@ impl Render for Menu {
             {
                 Some(t!("No matches").into())
             }
-            (true, _) if !empty_own || self.picked.model_provider.is_some() => None,
+            (true, _) if !empty_own || (own && self.picked.model_provider.is_some()) => None,
             (true, Some(pending)) => Some(pending.into()),
             (true, None) => Some(t!("This agent offers no models to pick").into()),
             (false, _) => None,
@@ -1895,7 +2013,13 @@ pub fn around(
                 Menu::new(&this, picked, close, window, cx)
             });
             menu.update(cx, |menu, cx| {
+                let provider_changed = menu.picked.provider != shown.provider;
                 menu.picked = shown;
+                if provider_changed
+                    && menu.browsing.as_deref() == Some(menu.picked.provider.as_str())
+                {
+                    menu.browsing = None;
+                }
                 menu.read_routes(cx);
                 let agent = this.read(cx).agent_name(menu.shown()).to_owned();
                 menu.name_search(&agent, window, cx);
@@ -1923,9 +2047,11 @@ fn sign_in_in_settings(
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_need, Need, NeedInput};
+    use super::{browse_target, catalog_models, resolve_need, Need, NeedInput};
     use crate::agents::setup::Installing;
     use sikemux_view::agent_accounts::CliStatus as AgentStatus;
+    use sikemux_view::workspace::{ConfigChoice, ConfigPicker, LauncherInfo};
+    use sikemux_wire::protocol::PermissionMode;
 
     fn base_input<'a>() -> NeedInput<'a> {
         NeedInput {
@@ -2044,5 +2170,63 @@ mod tests {
             }),
             Need::SignIn(Some("antigravity-default".to_owned()))
         );
+    }
+
+    #[test]
+    fn browsing_another_harness_is_pure_local_state_and_resolves_target_catalog() {
+        assert_eq!(
+            browse_target("antigravity", "claude"),
+            Some("claude".to_owned())
+        );
+        assert_eq!(browse_target("antigravity", "antigravity"), None);
+
+        let choice = |value: &str, label: &str| ConfigChoice {
+            value: value.to_owned(),
+            label: label.to_owned(),
+            description: None,
+            is_default: false,
+            superseded: false,
+            maker: None,
+        };
+        let launcher = |id: &str, provider: &str, choices: Vec<ConfigChoice>| LauncherInfo {
+            id: id.to_owned(),
+            provider: provider.to_owned(),
+            label: id.to_owned(),
+            permission_mode: PermissionMode::default(),
+            config_options: serde_json::Value::Null,
+            status: None,
+            model: Some(ConfigPicker {
+                id: "model".to_owned(),
+                current: String::new(),
+                choices,
+            }),
+            effort: None,
+            recent_models: Vec::new(),
+        };
+        let launchers = vec![
+            launcher(
+                "antigravity:main",
+                "antigravity",
+                vec![choice("gemini-4-neon", "Gemini 4 Neon")],
+            ),
+            launcher("claude:empty", "claude", Vec::new()),
+            launcher(
+                "claude:pro",
+                "claude",
+                vec![
+                    choice("claude-opus-5-6", "Claude Opus 5.6"),
+                    choice("claude-sonnet-5", "Claude Sonnet 5"),
+                ],
+            ),
+        ];
+
+        let exact = catalog_models("claude", Some("pro"), &launchers);
+        assert_eq!(exact.len(), 2);
+        assert_eq!(exact[0].value, "claude-opus-5-6");
+
+        // Falls back to another launcher of the same provider when the current profile has no cached models.
+        let fallback = catalog_models("claude", Some("empty"), &launchers);
+        assert_eq!(fallback.len(), 2);
+        assert_eq!(fallback[0].value, "claude-opus-5-6");
     }
 }

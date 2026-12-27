@@ -2,6 +2,7 @@
 //! them. They cannot name those features, so a core is built with these, one function for each.
 
 use std::future::Future;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -21,6 +22,8 @@ use crate::accounts::protocol::{AccountEvent, DeviceList, ShareRegistry};
 
 /// A link being served until it ends.
 type Serving = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// Outcome of checking an incoming Tailscale peer via LocalAPI `whois`.
+type PeerCheck = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 /// A plugin's name, the folder it keeps its sign-ins in, and how it reads them.
 type VaultBook = (String, PathBuf, &'static dyn Book);
 
@@ -56,6 +59,8 @@ pub struct RemoteAbove {
     pub hosts_device_connected: fn(&Core, &str),
     /// Shared pages waiting to upload try again at once.
     pub page_shares_retry_now: fn(&Core),
+    /// Triggers and mail watchers re-evaluate wall-clock deadlines after wake or network return.
+    pub triggers_wake: fn(&Core),
     /// The host signed in to an account, so shared pages waiting on sign-in try again.
     pub page_shares_signed_in: fn(&Core),
     /// The links to other hosts are looked at again.
@@ -86,6 +91,10 @@ pub struct RemoteAbove {
     pub account_heard: fn(&Arc<Core>, &[AccountEvent]),
     /// The account's share registry or orgs were read again, with the registry if it answered.
     pub shares_heard: fn(&Arc<Core>, Option<ShareRegistry>),
+    /// An org project catalog changed (or orgs refreshed); sync catalog state in-memory.
+    pub catalog_changed: fn(&Arc<Core>),
+    /// An E2EE dead-drop message is waiting on `server_id` for this host to pull and unseal.
+    pub dead_drop_ready: fn(&Arc<Core>, crate::accounts::ServerId),
     /// An org teammate's live host presence changed on `/v1/live`.
     pub presence_heard: fn(&Core, String, String, bool),
     /// The live connection is up again: the stash and the mods read what the account kept while
@@ -101,4 +110,8 @@ pub struct RemoteAbove {
     pub attention_quiet_now: fn(&Core, u64) -> bool,
     pub attention_mute_completion_pushes: fn(&Core) -> bool,
     pub attention_note_quiet_held: fn(&Core),
+    /// Tailnet IPs this host may bind when `Tailnet only` is on.
+    pub tailscale_bind_ips: fn(&Core) -> Vec<IpAddr>,
+    /// Verifies an incoming connection belongs to the same Tailscale user via LocalAPI `whois`.
+    pub tailscale_check_peer: fn(Arc<Core>, Connection) -> PeerCheck,
 }

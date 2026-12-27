@@ -34,13 +34,16 @@ impl View {
     }
 }
 
-/// Each screen row's content hash, kept for the version it was taken at.
+/// Each screen row's content hash and reusable frame scratch buffers.
 #[derive(Default)]
 pub(super) struct Hashes {
     version: u64,
     rows: Vec<u64>,
     blank_cols: usize,
     blank: u64,
+    writer: FrameWriter,
+    text: String,
+    old: HashMap<u64, u16>,
 }
 
 const STYLE_FLAGS: Flags = Flags::BOLD
@@ -329,18 +332,33 @@ impl Terminal {
     /// The frame that brings `view` up to date, or nothing when it already
     /// shows this version.
     pub fn frame(&mut self, view: &mut View) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        self.frame_into(view, &mut out).then_some(out)
+    }
+
+    /// Writes the frame that brings `view` up to date into `out`, reusing
+    /// internal scratch buffers and `out`'s capacity across warm frames.
+    /// Returns `false` when `view` already shows this version.
+    pub fn frame_into(&mut self, view: &mut View, out: &mut Vec<u8>) -> bool {
         if view.version == self.version {
-            return None;
+            return false;
         }
         self.refresh_hashes();
         let cols = self.term.columns();
         let rows = self.term.screen_lines();
         let reset = view.rows.len() != rows || usize::from(view.cols) != cols;
         let palette = view.palette_version != Some(self.palette_version);
-        let mut writer = FrameWriter::new();
-        let mut text = String::new();
         let grid = self.term.grid();
-        let mut old: Option<HashMap<u64, u16>> = None;
+        let frames = &mut self.frames;
+        let writer = &mut frames.writer;
+        let text = &mut frames.text;
+        let old = &mut frames.old;
+        writer.reset();
+        text.clear();
+        if text.capacity() < cols {
+            text.reserve(cols);
+        }
+        let mut old_built = false;
         let mut copy: Option<(u16, u16, u16)> = None;
         let mut clear: Option<(u16, u16)> = None;
         let flush_copy = |writer: &mut FrameWriter, copy: &mut Option<(u16, u16, u16)>| {
@@ -353,15 +371,15 @@ impl Terminal {
                 writer.clear(row, count);
             }
         };
-        for (index, hash) in self.frames.rows.iter().enumerate() {
+        for (index, hash) in frames.rows.iter().enumerate() {
             let at = index as u16;
             if !reset && view.rows.get(index) == Some(hash) {
-                flush_copy(&mut writer, &mut copy);
-                flush_clear(&mut writer, &mut clear);
+                flush_copy(writer, &mut copy);
+                flush_clear(writer, &mut clear);
                 continue;
             }
-            if *hash == self.frames.blank {
-                flush_copy(&mut writer, &mut copy);
+            if *hash == frames.blank {
+                flush_copy(writer, &mut copy);
                 if !reset {
                     clear = match clear {
                         Some((row, count)) => Some((row, count + 1)),
@@ -370,19 +388,21 @@ impl Terminal {
                 }
                 continue;
             }
-            flush_clear(&mut writer, &mut clear);
+            flush_clear(writer, &mut clear);
             let source = if reset {
                 None
             } else {
-                old.get_or_insert_with(|| {
-                    let mut map = HashMap::with_capacity(view.rows.len());
-                    for (row, hash) in view.rows.iter().enumerate().rev() {
-                        map.insert(*hash, row as u16);
+                if !old_built {
+                    old.clear();
+                    if old.capacity() < view.rows.len() {
+                        old.reserve(view.rows.len());
                     }
-                    map
-                })
-                .get(hash)
-                .copied()
+                    for (row, hash) in view.rows.iter().enumerate().rev() {
+                        old.insert(*hash, row as u16);
+                    }
+                    old_built = true;
+                }
+                old.get(hash).copied()
             };
             if let Some(src) = source {
                 copy = match copy {
@@ -398,23 +418,24 @@ impl Terminal {
                 };
                 continue;
             }
-            flush_copy(&mut writer, &mut copy);
+            flush_copy(writer, &mut copy);
             let row = &grid[Line(index as i32)];
             writer.row(at, wrapped(row, cols));
-            walk_row(row, cols, &mut text, |style, wide, cluster, text| {
+            walk_row(row, cols, text, |style, wide, cluster, text| {
                 writer.span(style, wide, cluster, text)
             });
             writer.end_row();
         }
-        flush_copy(&mut writer, &mut copy);
-        flush_clear(&mut writer, &mut clear);
+        flush_copy(writer, &mut copy);
+        flush_clear(writer, &mut clear);
         view.frame = view.frame.wrapping_add(1);
         let header = self.header(view.frame, if reset { FRAME_RESET } else { 0 }, palette);
         view.version = self.version;
         view.rows.clone_from(&self.frames.rows);
         view.cols = cols as u16;
         view.palette_version = Some(self.palette_version);
-        Some(writer.finish_frame(&header))
+        self.frames.writer.finish_frame_into(&header, out);
+        true
     }
 
     /// History lines `start..start + count`, as many as are still kept.
@@ -438,3 +459,10 @@ impl Terminal {
         writer.finish_lines(self.epoch, start, count)
     }
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Cell>() <= 24);
+    assert!(std::mem::size_of::<Row<Cell>>() <= 32);
+    assert!(std::mem::size_of::<View>() <= 48);
+};

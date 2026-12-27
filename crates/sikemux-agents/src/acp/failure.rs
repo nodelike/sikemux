@@ -18,31 +18,38 @@ const CONNECTION_WORDS: &[&str] = &[
     "connection dropped",
     "connection aborted",
     "connection lost",
-    "connection closed by",
-    "connection closed before",
-    "connection was closed",
+    "connection closed",
     "closed network connection",
     "peer closed connection",
     "server closed idle connection",
     "lost the connection",
+    "stream disconnected",
+    "reset by peer",
     "econnreset",
     "econnrefused",
     "econnaborted",
     "ehostunreach",
     "enetunreach",
+    "enetreset",
+    "enotconn",
     "enetdown",
     "ehostdown",
     "enotfound",
     "etimedout",
     "epipe",
     "eai_again",
+    "eai_fail",
+    "eai_nodata",
     "eai_noname",
+    "nxdomain",
     "broken pipe",
     "fetch failed",
     "no such host",
     "no route to host",
+    "host is unreachable",
     "socket hang up",
     "network is unreachable",
+    "network unreachable",
     "network error",
     "network changed",
     "network issue connecting to the server",
@@ -51,31 +58,49 @@ const CONNECTION_WORDS: &[&str] = &[
     "err_connection_",
     "err_name_not_resolved",
     "unexpected eof",
+    "unexpected_eof",
     "early eof",
     "error reading a body from connection",
     "tls handshake",
+    "tls error",
     "handshake timeout",
     "remote error: tls",
     "ssl_error",
+    "ssl handshake",
+    "ssl_connect",
+    "certificate verify failed",
+    "unable to verify the first certificate",
+    "x509:",
     "i/o timeout",
     "io timeout",
     "connect timeout",
     "read timeout",
+    "request timed out",
+    "operation timed out",
     "client.timeout exceeded",
     "context deadline exceeded",
     "dial tcp",
     "dial udp",
     "temporary failure in name resolution",
     "name resolution",
+    "could not resolve host",
+    "failed to resolve",
     "dns error",
     "dns lookup",
+    "dns resolution",
     "failed to lookup address",
     "getaddrinfo",
     "http2: client connection lost",
     "http2: server sent goaway",
     "stream error:",
     "transport is closing",
+    "transport error",
+    "rpc error: code = unavailable",
+    "status: unavailable",
     "error sending request for url",
+    "error trying to connect",
+    "tcp connect error",
+    "hyper::error",
     "client error (connect)",
     "wsarecv",
     "wsasend",
@@ -90,6 +115,9 @@ const NON_NETWORK_WORDS: &[&str] = &[
     "permission_denied",
     "validation_required",
     "verify your account",
+    "subscription_required",
+    "do not have a valid license",
+    "#3501",
     "authentication_failed",
     "failed to authenticate",
     "invalid api key",
@@ -338,6 +366,8 @@ impl Failure {
 
     /// The chat's `error` event for it, naming the account it happened on.
     /// A lost connection says so plainly; the agent's own words stay in `details`.
+    /// Verification URLs stay only in structured `failure.verifyAt` so account-targeted
+    /// query parameters (such as `Email=`) never appear in rendered error text.
     pub fn payload(&self, account: Option<&str>) -> Value {
         let message = match &self.details {
             Some(details)
@@ -348,10 +378,6 @@ impl Failure {
                 format!("{}\n{}", self.title, details)
             }
             _ => self.title.clone(),
-        };
-        let message = match &self.verify_at {
-            Some(url) => format!("{message}\nVerify the account at {url}"),
-            None => message,
         };
         json!({
             "message": message,
@@ -364,6 +390,26 @@ impl Failure {
             },
         })
     }
+}
+
+/// Strips raw transport dumps and redundant "Reconnecting..." prefixes so
+/// retry warnings render cleanly without leaking URLs or stack noise.
+pub fn clean_retry_detail(category: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_lowercase();
+    let raw_dump = sounds_offline(trimmed)
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("error sending request")
+        || lower.contains("dial tcp")
+        || lower.contains("getaddrinfo");
+    if raw_dump || (category == "connection" && lower.starts_with("reconnecting")) {
+        return String::new();
+    }
+    trimmed.to_owned()
 }
 
 /// The update that says the agent is retrying a request the network or the
@@ -443,6 +489,28 @@ mod tests {
     }
 
     #[test]
+    fn verify_url_stays_in_structured_failure_without_leaking_email_in_message() {
+        let url = "https://accounts.google.com/AccountChooser?Email=king.ruby1423%40gmail.com&continue=https%3A%2F%2Faccounts.google.com%2Fv3%2Fsignin%2Fcontinue%3Fplt%3DTOK";
+        let failure = Failure {
+            kind: FailureKind::Payment,
+            title: "Google wants to confirm this account is yours".into(),
+            details: Some("PERMISSION_DENIED (code 403): Verify your account to continue.".into()),
+            resets_at: None,
+            verify_at: Some(url.into()),
+        };
+        let payload = failure.payload(Some("profile-ruby"));
+        let message = payload["message"].as_str().expect("message string");
+        assert!(!message.contains("king.ruby1423"));
+        assert!(!message.contains("AccountChooser"));
+        assert_eq!(payload["failure"]["kind"], "payment");
+        assert_eq!(payload["failure"]["verifyAt"], url);
+
+        assert!(!sounds_offline(
+            "PERMISSION_DENIED (code 403): You do not have a valid license of this product. (#3501)"
+        ));
+    }
+
+    #[test]
     fn antigravity_missing_trajectory_db_counts_as_session_gone() {
         let issue_355 = "Failed to load session e22abc87-b3a3-455e-8000-07b03f9f1ce6: \
             failed to ensure trajectory loaded: \
@@ -489,5 +557,47 @@ mod tests {
         assert_eq!(payload["message"], "Limit reached\nResets at 3pm");
         assert_eq!(payload["failure"]["kind"], "limit");
         assert_eq!(payload["failure"]["account"], "work");
+    }
+
+    #[test]
+    fn network_classifier_covers_dns_tls_reqwest_grpc_and_stream_drops() {
+        for raw in [
+            "error sending request for url (https://api.openai.com/v1/responses): client error (Connect)",
+            "dns error: failed to lookup address information: nodename nor servname provided",
+            "could not resolve host: api.anthropic.com (EAI_FAIL)",
+            "NXDOMAIN while resolving daily-cloudcode-pa.googleapis.com",
+            "tls error: certificate verify failed (x509: certificate signed by unknown authority)",
+            "SSL handshake failed: unexpected_eof",
+            "stream disconnected before completion",
+            "connection reset by peer",
+            "rpc error: code = Unavailable desc = transport is closing",
+            "request timed out",
+            "host is unreachable",
+        ] {
+            assert!(sounds_offline(raw), "expected offline for: {raw}");
+        }
+    }
+
+    #[test]
+    fn clean_retry_detail_strips_raw_transport_dumps_and_redundant_reconnecting_copy() {
+        assert_eq!(clean_retry_detail("connection", "Reconnecting... 1/5"), "");
+        assert_eq!(
+            clean_retry_detail(
+                "connection",
+                "error sending request for url (https://api.openai.com/v1/responses): dns error"
+            ),
+            ""
+        );
+        assert_eq!(
+            clean_retry_detail(
+                "other",
+                "Post https://api.anthropic.com/v1/messages: dial tcp 1.2.3.4:443: i/o timeout"
+            ),
+            ""
+        );
+        assert_eq!(
+            clean_retry_detail("service", "Anthropic answered 529"),
+            "Anthropic answered 529"
+        );
     }
 }

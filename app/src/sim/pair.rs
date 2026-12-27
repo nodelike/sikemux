@@ -3,11 +3,10 @@
 
 use std::sync::Arc;
 
-use gpui::{fill, point, size, Bounds};
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    canvas, div, px, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    div, px, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, Styled, WeakEntity, Window,
 };
 use qrcodegen::{QrCode, QrCodeEcc};
@@ -118,34 +117,6 @@ impl PairPhone {
     }
 }
 
-/// The QR code, dark modules on white, as a phone's camera reads it.
-fn qr_picture(code: &QrCode) -> impl IntoElement {
-    let side = code.size();
-    let dark: Vec<(i32, i32)> = (0..side)
-        .flat_map(|y| (0..side).map(move |x| (x, y)))
-        .filter(|&(x, y)| code.get_module(x, y))
-        .collect();
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let module = f32::from(bounds.size.width) / side as f32;
-            for &(x, y) in &dark {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(
-                            bounds.origin.x + px(x as f32 * module),
-                            bounds.origin.y + px(y as f32 * module),
-                        ),
-                        size(px(module.ceil()), px(module.ceil())),
-                    ),
-                    gpui_kit::black(),
-                ));
-            }
-        },
-    )
-    .size(px(QR_SIZE))
-}
-
 impl Render for PairPhone {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Tokens::get(cx).clone();
@@ -170,7 +141,7 @@ impl Render for PairPhone {
                             .p(SPACE_2)
                             .rounded(px(8.))
                             .bg(gpui_kit::white())
-                            .child(qr_picture(code))
+                            .child(ui::qr_picture(code, QR_SIZE))
                     }))
                     .child(line(
                         t!("1. On the phone: Settings › Developer options › Wireless debugging")

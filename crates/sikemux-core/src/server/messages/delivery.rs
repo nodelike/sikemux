@@ -6,7 +6,7 @@ use sikemux_calls::messages::MessageKind;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 
-use super::format::{joined, read_as, Letter, Sender};
+use super::format::{joined, read_as, render_queued, Letter, Sender};
 use super::log::MessageOutcome;
 use super::mailbox::{
     awaited, by_person, put_back, settle_ms, Admitted, Held, Mailbox, Origin, Pasted, Queued, State,
@@ -47,16 +47,20 @@ pub(super) async fn deliver_as(
         return carry(core, target, letter, None, None).await;
     }
     letter.awaited |= agent_stop::may_start(core, &letter.from_id, &target.agent_id);
-    let queued = Queued {
+    let mut queued = Queued {
         text,
         origin: Some(Origin {
             from: letter.from_id.clone(),
             kind: letter.kind,
             awaited: letter.awaited,
             calm: letter.calm,
+            group: letter.group.clone(),
         }),
         mark: letter.puts.clone(),
         paths: letter.paths.clone(),
+        coalesce: letter.coalesce.clone(),
+        delayed_since: None,
+        coalesced: 0,
         after_turn: false,
     };
     let edge =
@@ -72,7 +76,7 @@ pub(super) async fn deliver_as(
                 cross_host,
             )
         });
-    let handed = handed(core, target, letter, &queued).await;
+    let handed = handed(core, target, letter, &mut queued).await;
     let outcome = handed
         .as_ref()
         .map_or(MessageOutcome::Refused, |(_, outcome)| *outcome);
@@ -104,7 +108,7 @@ async fn handed(
     core: &Arc<Core>,
     target: &Listed,
     letter: Letter,
-    queued: &Queued,
+    queued: &mut Queued,
 ) -> Result<(Value, MessageOutcome), String> {
     let name = target
         .name
@@ -163,6 +167,8 @@ async fn handed(
         let by = core.names().name_or_id(&by);
         format!("was stopped by @{by} and starts again only for it, a lead above it or the person")
     });
+    let from_trigger = Sender::of(&letter.from_id) == Some(Sender::Trigger);
+    let mut wake_delayed = false;
     let urgent_report = letter.kind == MessageKind::Report && letter.calm.is_none();
     let wake_stopped = target.reach == Reach::Stopped
         && urgent_report
@@ -185,6 +191,9 @@ async fn handed(
             if crate::server::swarm_safety::is_frozen(core)
                 && Sender::of(&letter.from_id) != Some(Sender::Person) =>
         {
+            if target.reach == Reach::Asleep {
+                wake_delayed = true;
+            }
             held = Some("is frozen while the swarm is paused")
         }
         Reach::Chat | Reach::Terminal | Reach::Asleep | Reach::Stopped if halted.is_some() => {
@@ -199,7 +208,8 @@ async fn handed(
             if !core.window().is_open()
                 && core.hosts().team.get(&letter.from_id).is_none()
                 && core.hosts().peers.get(&letter.from_id).is_none()
-                && !urgent_report =>
+                && !urgent_report
+                && !from_trigger =>
         {
             held = Some("is asleep while Sikemux is closed")
         }
@@ -209,40 +219,66 @@ async fn handed(
             held = Some("was put to sleep when the person stopped everything")
         }
         Reach::Asleep | Reach::Stopped => {
-            let woken = match launching::wake(core, target.agent_id.clone()).await {
-                Ok(()) => Ok(()),
-                Err(_) => launching::wake(core, target.agent_id.clone()).await,
-            };
-            match woken {
-                Ok(()) => {
-                    mailbox.state.locked().wake_failed.remove(&target.agent_id);
-                    woke = " Sikemux woke it first.";
-                    reach = if core.agent_session(&target.agent_id).is_some() {
-                        Reach::Terminal
-                    } else {
-                        Reach::Chat
-                    };
-                }
-                Err(error) => {
-                    let reason = error.to_string();
-                    let fatal = note_wake_failed(core, &target.agent_id, &reason);
-                    let state = if target.reach == Reach::Stopped {
-                        "has stopped"
-                    } else {
-                        "is asleep"
-                    };
-                    not_woken = if fatal {
-                        format!("{state} and could not wake ({reason})")
-                    } else {
-                        format!("{state} and did not wake twice ({reason}); Sikemux tries again within a minute")
-                    };
-                    held = Some(not_woken.as_str());
+            let throttled_backoff = mailbox
+                .state
+                .locked()
+                .wake_failed
+                .get(&target.agent_id)
+                .copied()
+                .filter(|failure| {
+                    !failure.fatal && failure.throttled && failure.at + WAKE_RETRY_MS > epoch_ms()
+                });
+            if throttled_backoff.is_some() {
+                wake_delayed = true;
+                not_woken =
+                    "is asleep while wake is throttled; Sikemux retries once capacity frees"
+                        .to_owned();
+                held = Some(not_woken.as_str());
+            } else {
+                let woken = match launching::wake(core, target.agent_id.clone()).await {
+                    Ok(()) => Ok(()),
+                    Err(error) if is_throttle_wake_error(&error.to_string()) => Err(error),
+                    Err(_) => launching::wake(core, target.agent_id.clone()).await,
+                };
+                match woken {
+                    Ok(()) => {
+                        mailbox.state.locked().wake_failed.remove(&target.agent_id);
+                        woke = " Sikemux woke it first.";
+                        reach = if core.agent_session(&target.agent_id).is_some() {
+                            Reach::Terminal
+                        } else {
+                            Reach::Chat
+                        };
+                    }
+                    Err(error) => {
+                        wake_delayed = true;
+                        let reason = error.to_string();
+                        let throttled = is_throttle_wake_error(&reason);
+                        let fatal = note_wake_failed(core, &target.agent_id, &reason);
+                        let state = if target.reach == Reach::Stopped {
+                            "has stopped"
+                        } else {
+                            "is asleep"
+                        };
+                        not_woken = if fatal {
+                            format!("{state} and could not wake ({reason})")
+                        } else if throttled {
+                            format!(
+                                "{state} and could not wake ({reason}); Sikemux retries once capacity frees"
+                            )
+                        } else {
+                            format!(
+                                "{state} and did not wake twice ({reason}); Sikemux tries again within a minute"
+                            )
+                        };
+                        held = Some(not_woken.as_str());
+                    }
                 }
             }
         }
         Reach::Remote => return Err(format!("{name} runs on another host")),
     }
-    if !notice {
+    if !notice && !from_trigger {
         mailbox.note_sent(&letter, &target.agent_id);
     }
 
@@ -278,7 +314,7 @@ async fn handed(
             Reach::Terminal => ready_terminal(
                 core,
                 &target.agent_id,
-                settle_ms(core, &target.agent_id, [queued]),
+                settle_ms(core, &target.agent_id, [&*queued]),
             )
             .map(|terminal| {
                 paste(core, &target.agent_id, terminal, vec![queued.clone()]);
@@ -336,6 +372,9 @@ async fn handed(
             MessageOutcome::Dropped,
         ));
     }
+    if from_trigger && wake_delayed {
+        queued.delayed_since = Some(letter.at);
+    }
     let (waiting, superseded) = mailbox.wait(&target.agent_id, queued.clone());
     log(core, &target.agent_id, &superseded, MessageOutcome::Dropped);
     let busy = held.unwrap_or_default();
@@ -372,6 +411,18 @@ fn rested(core: &Core, agent_id: &str, settle_ms: u64) -> bool {
     rests_until(core, agent_id, settle_ms).is_none()
 }
 
+fn record_chief_wake(core: &Core, agent_id: &str) {
+    if !core.workspaces().is_chief(agent_id) {
+        return;
+    }
+    let harness = core
+        .workspaces()
+        .agent(agent_id)
+        .map(|agent| agent.provider)
+        .unwrap_or_else(|| "all".to_owned());
+    core.activity_log().record_chief_wake(&harness);
+}
+
 /// Hands `queued` to the chat as one message, or says why it cannot take it
 /// now.
 async fn hand(core: &Core, agent_id: &str, queued: &[Queued]) -> Result<Delivery, &'static str> {
@@ -393,8 +444,14 @@ async fn hand(core: &Core, agent_id: &str, queued: &[Queued]) -> Result<Delivery
         .iter()
         .flat_map(|queued| queued.paths.clone())
         .collect();
-    match chat::letter(core, agent_id, joined(queued), paths, by_person(queued)).await {
-        Ok(Delivery::NewTurn) => Ok(Delivery::NewTurn),
+    let person = by_person(queued);
+    match chat::letter(core, agent_id, joined(queued), paths, person).await {
+        Ok(Delivery::NewTurn) => {
+            if !person {
+                record_chief_wake(core, agent_id);
+            }
+            Ok(Delivery::NewTurn)
+        }
         Ok(Delivery::Steered) => Ok(Delivery::Steered),
         Ok(Delivery::TurnEnded) => Err("has just finished a turn"),
         Ok(Delivery::Refused) | Err(_) => Err("is working and cannot read messages mid-turn"),
@@ -512,6 +569,12 @@ pub(crate) fn from_person(core: &Arc<Core>, agent_id: &str, text: String) -> Cor
     worked(core, agent_id);
     person_wrote(core, agent_id);
     crate::server::now::asks::asked(core, agent_id, &text, &[], None);
+    let group_headers = super::group::status_headers_for_lead(core, agent_id);
+    let text = if group_headers.is_empty() {
+        text
+    } else {
+        format!("{}\n\n{text}", group_headers.join("\n"))
+    };
     let text = match core.harness().questions.open_calls_note(agent_id, |id| {
         use crate::server::repo_state::RepoParts as _;
         core.person_calls().question_snoozed_until(id)
@@ -527,6 +590,9 @@ pub(crate) fn from_person(core: &Arc<Core>, agent_id: &str, text: String) -> Cor
             origin: None,
             mark: None,
             paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
             after_turn: false,
         },
     );
@@ -540,6 +606,8 @@ pub(crate) fn person_wrote(core: &Core, agent_id: &str) {
     core.seen().person_wrote(agent_id);
     core.inbox().may_start(agent_id);
     core.harness().questions.steered(agent_id);
+    core.space().taint().clear_external_chat(agent_id);
+    crate::server::peer_a2a::arm_pull_drain(core, agent_id);
     let mailbox = &core.harness().mailbox;
     mailbox.clear_consult_hop(agent_id);
     {
@@ -625,6 +693,12 @@ pub(crate) fn prompt_taken(core: &Core, agent_id: &str) {
         taken
     };
     mailbox.wake.now();
+    if taken
+        .as_ref()
+        .is_some_and(|pasted| !by_person(&pasted.texts))
+    {
+        record_chief_wake(core, agent_id);
+    }
     log(
         core,
         agent_id,
@@ -748,6 +822,14 @@ pub(crate) fn settle(core: &Arc<Core>) {
         }
     }
     let mut next = None;
+    let (ready_barriers, barrier_next) = super::group::sweep_barriers(core, agent_closed);
+    next = sooner(next, barrier_next);
+    for (barrier, kind) in ready_barriers {
+        let core = core.clone();
+        tokio::spawn(async move {
+            super::group::deliver_group_digest(&core, &barrier, kind, None).await;
+        });
+    }
     for agent_id in due {
         if core.inbox().stopped_by(&agent_id).is_some() && !agent_closed(core, &agent_id) {
             continue;
@@ -817,8 +899,10 @@ pub(crate) fn settle(core: &Arc<Core>) {
         } else if core.workspaces().agent(&agent_id).is_some_and(|agent| {
             agent.asleep || agent.terminal || mailbox.has_urgent_report(&agent_id)
         }) {
-            let urgent_report = mailbox.has_urgent_report(&agent_id);
-            if (!core.window().is_open() && !urgent_report) || core.workspaces().held(&agent_id) {
+            let wake_when_closed =
+                mailbox.has_urgent_report(&agent_id) || mailbox.has_trigger(&agent_id);
+            if (!core.window().is_open() && !wake_when_closed) || core.workspaces().held(&agent_id)
+            {
                 continue;
             }
             let failed = mailbox.state.locked().wake_failed.get(&agent_id).copied();
@@ -872,7 +956,6 @@ pub(crate) fn drop_waiting(core: &Core, agent_id: &str) -> usize {
 /// Puts the messages waiting for the chat in its feed, as it starts or wakes.
 pub(crate) fn seed(core: &Core, feed: &crate::server::chat::feed::Feed, agent_id: &str) {
     feed.set_mail(waiting_texts(core, agent_id));
-    crate::server::teammate_asks::seed_chat(core, feed, agent_id);
 }
 
 pub(crate) fn waiting_texts(core: &Core, agent_id: &str) -> Vec<String> {
@@ -882,7 +965,7 @@ pub(crate) fn waiting_texts(core: &Core, agent_id: &str) -> Vec<String> {
         .get(agent_id)
         .into_iter()
         .flatten()
-        .map(|queued| queued.text.clone())
+        .map(render_queued)
         .collect()
 }
 
@@ -992,12 +1075,42 @@ fn deliver_later(core: &Arc<Core>, agent_id: String, pending: Pending) {
     });
 }
 
+/// Retries asleep agents whose wake was held back by spawn throttling or memory pressure
+/// now that spawn capacity is available again.
+pub(crate) fn capacity_available(core: &Core) {
+    let mailbox = &core.harness().mailbox;
+    let cleared = {
+        let mut state = mailbox.state.locked();
+        if state.wake_failed.is_empty() {
+            false
+        } else {
+            let before = state.wake_failed.len();
+            state
+                .wake_failed
+                .retain(|_, failure| failure.fatal || !failure.throttled);
+            state.wake_failed.len() != before
+        }
+    };
+    if cleared {
+        mailbox.wake.now();
+    }
+}
+
+fn is_throttle_wake_error(reason: &str) -> bool {
+    reason.starts_with("Spawn throttled for ")
+        || reason.starts_with("Spawn governor queue is full")
+        || reason.contains("Memory pressure is critical")
+        || reason.contains("Unfreeze the swarm to start new agents.")
+        || reason == "Queued spawn was cancelled"
+}
+
 /// Records a failed wake of an asleep agent: clears a dead resume session id, marks local CLI
 /// auth-expired when auth failed, and notifies the worker's lead on fatal or repeated failures
 /// so it never sits silently asleep forever.
 pub(super) fn note_wake_failed(core: &Arc<Core>, agent_id: &str, reason: &str) -> bool {
     let missing_session = crate::acp::failure::session_gone(reason);
     let auth_expired = crate::server::hosts::machine::is_auth_expired_error(reason);
+    let throttled = is_throttle_wake_error(reason);
     if missing_session {
         let _ = core
             .workspaces()
@@ -1005,7 +1118,9 @@ pub(super) fn note_wake_failed(core: &Arc<Core>, agent_id: &str, reason: &str) -
     }
     if auth_expired {
         if let Some(agent) = core.workspaces().agent(agent_id) {
-            crate::server::hosts::machine::mark_local_auth_expired(core, &agent.provider, None);
+            if agent.model_provider.is_none() {
+                crate::server::hosts::machine::mark_local_auth_expired(core, &agent.provider, None);
+            }
         }
     }
     let fatal = missing_session || auth_expired;
@@ -1017,12 +1132,14 @@ pub(super) fn note_wake_failed(core: &Arc<Core>, agent_id: &str, reason: &str) -
                     at: 0,
                     attempts: 0,
                     fatal: false,
+                    throttled: false,
                     lead_notified: false,
                 },
             );
             entry.at = epoch_ms();
             entry.attempts = entry.attempts.saturating_add(1);
             entry.fatal |= fatal;
+            entry.throttled = throttled && !entry.fatal;
             if !entry.lead_notified && (entry.fatal || entry.attempts >= 2) {
                 entry.lead_notified = true;
                 true
@@ -1034,9 +1151,19 @@ pub(super) fn note_wake_failed(core: &Arc<Core>, agent_id: &str, reason: &str) -
         if let Some(lead) = core.names().reports_to(agent_id) {
             let core = core.clone();
             let worker = agent_id.to_owned();
-            let text = format!("Could not wake to read your message: {reason}");
+            let reason = reason.to_owned();
             tokio::spawn(async move {
-                super::report(&core, worker, lead, text).await;
+                let text = format!("Could not wake to read your message: {reason}");
+                if !super::group::fail_member(
+                    &core,
+                    &worker,
+                    format!("wake failed: {reason}"),
+                    Some(text.clone()),
+                )
+                .await
+                {
+                    super::report(&core, worker, lead, text).await;
+                }
             });
         }
     }

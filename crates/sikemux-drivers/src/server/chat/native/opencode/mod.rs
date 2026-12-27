@@ -561,6 +561,10 @@ async fn ready(process: &Process, lines: &mut Lines) -> Result<String, String> {
 impl Backend for Opencode {
     type Reply = Asked;
 
+    fn supports_compact(&self) -> bool {
+        true
+    }
+
     async fn start(
         launch: &ChatLaunch,
         _brief: Option<&str>,
@@ -578,9 +582,10 @@ impl Backend for Opencode {
         drop(gate);
         let failed = |error: String| process.start_error(error);
         let client = Client::new(url, password, &launch.cwd);
+        let routed = launch.model_provider.is_some();
         let (catalog, commands, shape) = tokio::select! {
             result = async {
-                let catalog = Catalog::read(&client).await?;
+                let catalog = Catalog::read(&client, launch.model.as_deref(), routed).await?;
                 let ((), commands, version) = tokio::try_join!(
                     Self::register_tools(&client, launch),
                     Self::read_commands(&client),
@@ -590,7 +595,10 @@ impl Backend for Opencode {
             } => result.map_err(failed)?,
             exited = process.exited() => return Err(failed(exited)),
         };
-        let model = catalog.model(launch.model.as_deref());
+        let model = match (routed, launch.model.as_deref()) {
+            (true, Some(wanted)) => catalog.require_model(wanted).map_err(failed)?,
+            _ => catalog.model(launch.model.as_deref()),
+        };
         let effort = catalog.effort(&model, launch.effort.as_deref());
         let driver = Driver {
             client: client.clone(),
@@ -827,6 +835,25 @@ impl Backend for Opencode {
 
     fn pid(&self) -> u32 {
         self.process.pid()
+    }
+
+    async fn stop(self) {
+        let Self {
+            process,
+            reading,
+            driver,
+            events,
+            catalog: _,
+            model: _,
+            effort: _,
+            mode: _,
+            commands: _,
+            permission_mode: _,
+        } = self;
+        drop(events);
+        drop(reading);
+        drop(driver);
+        process.stop().await;
     }
 
     async fn release(self) -> Result<(Value, Released), String> {

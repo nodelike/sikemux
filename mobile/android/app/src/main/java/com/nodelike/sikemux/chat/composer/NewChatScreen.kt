@@ -32,16 +32,18 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.AccountMove
+import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.HostLive
 import com.nodelike.sikemux.core.HostSnapshot
 import com.nodelike.sikemux.core.LauncherInfo
-import com.nodelike.sikemux.core.PermissionMode
 import com.nodelike.sikemux.core.PhoneCall
 import com.nodelike.sikemux.core.ProjectInfo
 import com.nodelike.sikemux.core.RoutesParams
 import com.nodelike.sikemux.core.SmartPickParams
 import com.nodelike.sikemux.core.Workspace
 import com.nodelike.sikemux.core.call
+import com.nodelike.sikemux.core.need
+import com.nodelike.sikemux.core.shownProjects
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.IconActionButton
 import com.nodelike.sikemux.design.PhoneIcons
@@ -56,25 +58,10 @@ import kotlinx.coroutines.launch
 private const val KEEP_AFTER_MS = 400L
 internal const val NEW_CHAT_PLACEHOLDER = "Ask about this project, / for commands, \$ for skills"
 
-// The parts of a new chat drawn the same as in a chat, which the chat screen's composer and transcript own.
+// The parts of a new chat drawn the same as in a chat, which the chat screen owns.
 @Stable
 class NewChatParts(
     val mark: @Composable (provider: String, size: Dp) -> Unit,
-    val input: @Composable (state: NewChatState, placeholder: String, enabled: Boolean) -> Unit,
-    val attachments: @Composable (state: NewChatState) -> Unit,
-    val yolo: @Composable (
-        mode: PermissionMode,
-        provider: String,
-        locked: Boolean,
-        onChange: (PermissionMode) -> Unit,
-    ) -> Unit,
-    val modelChip: @Composable (
-        provider: String,
-        model: String?,
-        effort: String?,
-        enabled: Boolean,
-        onClick: () -> Unit,
-    ) -> Unit,
     val modelSheet: @Composable (state: NewChatState, launcher: LauncherInfo, onDismiss: () -> Unit) -> Unit,
     val sending: @Composable (sending: NewChatSending, provider: String, step: String?) -> Unit,
     val smartPick: @Composable (move: AccountMove, provider: String) -> Unit,
@@ -109,6 +96,7 @@ fun NewChatScreen(
     onStashPrompt: (NewChatKept) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    hostFiles: HostFiles? = null,
     hostIcon: ImageVector = PhoneIcons.Laptop,
     hostOnline: Boolean = true,
     hostConnecting: Boolean = false,
@@ -122,7 +110,8 @@ fun NewChatScreen(
     val launcher = state.launcher(workspace)
     val project = state.project(workspace)
     val accounts = state.accounts(workspace, launcher)
-    val agentLabel = launcher?.let { l -> snapshot.catalog.firstOrNull { it.type == l.provider }?.label ?: l.provider }
+    val agent = snapshot.catalog.firstOrNull { it.type == launcher?.provider }
+    val agentLabel = agent?.label ?: launcher?.provider
     var sheet by rememberSaveable { mutableStateOf<NewChatSheet?>(null) }
     val blocked = blockedBy(snapshot, project)
     val written by remember(state) { derivedStateOf { state.written } }
@@ -167,9 +156,18 @@ fun NewChatScreen(
             onPickProject = { sheet = NewChatSheet.Project },
             modifier = Modifier.weight(1f),
         )
-        NewChatBox(state, launcher, sendable, parts, onAttach, { sheet = NewChatSheet.Model }, ::start) {
-            if (state.stashable) onStashPrompt(state.takeForStash())
-        }
+        NewChatBox(
+            state = state,
+            launcher = launcher,
+            agent = agent,
+            project = project,
+            hostFiles = hostFiles,
+            sendable = sendable,
+            onAttach = onAttach,
+            onModel = { sheet = NewChatSheet.Model },
+            onStart = ::start,
+            onHoldStart = { if (state.stashable) onStashPrompt(state.takeForStash()) },
+        )
         NewChatFooter(project = project, state = state)
     }
 
@@ -212,7 +210,8 @@ private fun NewChatBody(
             problem = state.problem,
             blocked = blocked,
             smartPick = state.smartPick,
-            provider = launcher?.provider,
+            launcher = launcher,
+            otherAgents = workspace?.launchers.orEmpty().any { it.provider != launcher?.provider && it.need == null },
             smartPickRow = parts.smartPick,
             onPickHost = onPickHost,
             onPickProject = onPickProject,
@@ -276,7 +275,13 @@ private fun NewChatEffects(
             }.orEmpty()
     }
     LaunchedEffect(state) {
-        snapshotFlow { Triple(state.draft.text, state.attachments.map { it.id }, state.chips.map { it.uri }) }
+        snapshotFlow {
+            Triple(
+                state.draft.text,
+                state.draft.attachments.map { it.id },
+                state.draft.chips.map { it.uri },
+            )
+        }
             .collectLatest {
                 delay(KEEP_AFTER_MS)
                 state.keepAsync()
@@ -341,7 +346,7 @@ private fun NewChatSheets(
                 }, onDismiss)
             }
         NewChatSheet.Project ->
-            NewChatProjectSheet(workspace?.projects.orEmpty(), project?.id, {
+            NewChatProjectSheet(workspace?.shownProjects.orEmpty(), project?.id, {
                 state.projectId = it.id
                 onDismiss()
             }, onDismiss)

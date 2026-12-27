@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// The prompt of the film's shells: without the name of the person or of the Mac it films on.
+pub(super) const PROMPT: &str = "PROMPT='%F{6}%1~%f %F{5}❯%f '\n";
+
 /// The throwaway core the film talks to, started by this process so a dev core trusts it.
 pub(super) struct World {
     pub(super) core: Child,
@@ -24,7 +27,7 @@ pub(super) struct World {
     pub(super) origin: Option<String>,
     /// The team's other hosts, in a scene where they ask about its tasks.
     teammates: Option<Teammates>,
-    _recorded_api: Option<teammates::RecordedApi>,
+    recorded_api: Option<teammates::RecordedApi>,
     pub(super) claude: PathBuf,
     pub(super) world: Value,
     pub(super) core_program: PathBuf,
@@ -88,7 +91,7 @@ impl World {
         stand_in(
             "agy",
             format!(
-                "#!/bin/sh\n[ \"$1\" = models ] && exec printf '{listed}'\n[ \"$2\" = /usage ] && exec cat '{}'\n[ -e '{}' ] && sleep \"$(cat '{}')\"\nFAKE_ACP_MODELS='{offered}' exec '{}' \"$@\"\n",
+                "#!/bin/sh\n{AGY_FILE_STORE}[ \"$1\" = models ] && exec printf '{listed}'\n[ \"$2\" = /usage ] && exec cat '{}'\n[ -e '{}' ] && sleep \"$(cat '{}')\"\nFAKE_ACP_MODELS='{offered}' exec '{}' \"$@\"\n",
                 agy_usage.display(),
                 slow.display(),
                 slow.display(),
@@ -101,10 +104,7 @@ impl World {
         )?;
         std::fs::write(
             home.join(".zshrc"),
-            format!(
-                "path=({} $path)\nPROMPT='%F{{6}}%1~%f %F{{5}}❯%f '\n",
-                bin.display()
-            ),
+            format!("path=({} $path)\n{PROMPT}", bin.display()),
         )?;
         let ssh: String = args
             .world
@@ -147,6 +147,9 @@ impl World {
         let recorded_api = (team.is_some() && account.is_none())
             .then(|| teammates::RecordedApi::start(work))
             .transpose()?;
+        if let Some(api) = &recorded_api {
+            key_for_server(&socket, &api.url)?;
+        }
         let log = std::fs::File::create(work.join("core.log"))?;
         let mut command = core_command(&args.core, &bin);
         command
@@ -237,7 +240,7 @@ impl World {
             checkout: None,
             origin: team.map(|(_, origin)| origin),
             teammates,
-            _recorded_api: recorded_api,
+            recorded_api,
             claude,
             world: args.world.clone(),
             core_program: args.core.clone(),
@@ -452,19 +455,7 @@ impl World {
                 std::fs::write(path.join("README.md"), format!("# {name}\n"))?;
             }
         }
-        let git = |words: &[&str]| -> anyhow::Result<()> {
-            let done = sikemux_process::user_environment::command("git")
-                .args(["-c", "user.name=edon", "-c", "user.email=edon@acme.dev"])
-                .args(words)
-                .current_dir(&path)
-                .env("HOME", &self.home)
-                .stdout(Stdio::null())
-                .status()?;
-            if !done.success() {
-                bail!("git {} failed", words.join(" "));
-            }
-            Ok(())
-        };
+        let git = |words: &[&str]| self.git(&path, words);
         git(&["init", "-q", "-b", "main"])?;
         if let Some(remote) = remote {
             git(&["remote", "add", "origin", remote])?;
@@ -484,6 +475,20 @@ impl World {
             json!({ "id": name, "name": name, "path": path }),
         )?;
         Ok(path)
+    }
+
+    fn git(&self, path: &Path, words: &[&str]) -> anyhow::Result<()> {
+        let done = sikemux_process::user_environment::command("git")
+            .args(["-c", "user.name=edon", "-c", "user.email=edon@acme.dev"])
+            .args(words)
+            .current_dir(path)
+            .env("HOME", &self.home)
+            .stdout(Stdio::null())
+            .status()?;
+        if !done.success() {
+            bail!("git {} failed", words.join(" "));
+        }
+        Ok(())
     }
 
     /// Opens a terminal, the Git tab, or a file of the project.
@@ -536,6 +541,30 @@ impl World {
             "executablePath": program, "configPath": folder,
         }));
         self.call("setAgentAccounts", json!({ "profiles": profiles }))?;
+        Ok(())
+    }
+
+    /// Signs in one more Antigravity account, `name`, in the folder the core makes for it.
+    fn add_antigravity_account(&self, name: &str) -> anyhow::Result<()> {
+        let folder = self.call(
+            "addAgentAccount",
+            json!({ "provider": "antigravity", "name": name }),
+        )?;
+        let folder = folder
+            .as_str()
+            .ok_or_else(|| anyhow!("the core named no folder for {name}"))?;
+        let at = self.home.join(folder.trim_start_matches("~/"));
+        std::fs::write(
+            at.join("antigravity-cli/antigravity-oauth-token"),
+            "stand-in",
+        )?;
+        let profile = json!({
+            "id": format!("film-{}", name.to_lowercase().replace(' ', "-")),
+            "provider": "antigravity", "accent": "#e0663a", "name": name,
+            "executablePath": self.work.join("bin/agy"), "configPath": folder,
+        });
+        self.call("saveAgentAccount", json!({ "profile": profile }))?;
+        self.call("readAgentUsages", json!({}))?;
         Ok(())
     }
 
@@ -614,6 +643,19 @@ impl World {
                 self.project = Some((name, path));
             }
             "signed-in" => self.sign_in()?,
+            "org-catalog" => {
+                let catalog = std::fs::read(self.scene_path(step.text(0)?))?;
+                let changes = (step.words.iter().skip(1))
+                    .map(|word| {
+                        (word.text.split_once('='))
+                            .ok_or_else(|| anyhow!("write a change as slug=change"))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let org = (self.recorded_api.as_ref())
+                    .context("only a scene on a recorded team has an org's catalog")?
+                    .serve_catalog(serde_json::from_slice(&catalog)?, &changes)?;
+                self.call("org_catalog.sync", json!({ "orgId": org }))?;
+            }
             "slow" => std::fs::write(self.work.join("bin").join(SLOW), step.text(0)?)?,
             "pick" => {
                 let agent_id = self.chat.clone();
@@ -672,6 +714,7 @@ impl World {
                 step.text(1)?.parse()?,
                 step.text(2)?.parse()?,
             )?,
+            "antigravity-account" => self.add_antigravity_account(step.text(0)?)?,
             "lead" => {
                 let chat = (self.chat.clone()).ok_or_else(|| anyhow!("open a chat first"))?;
                 let lead = (self.named.get(step.text(0)?).cloned())
@@ -682,7 +725,10 @@ impl World {
                 )?;
             }
             "front" => {
-                let (project, _) = self.project()?.clone();
+                let project = match step.text(1) {
+                    Ok(project) => project.to_owned(),
+                    Err(_) => self.project()?.0.clone(),
+                };
                 let chat = (self.named.get(step.text(0)?).cloned())
                     .ok_or_else(|| anyhow!("no chat named {}", step.text(0).unwrap_or_default()))?;
                 self.call(
@@ -784,6 +830,11 @@ impl World {
                     self.call(method, params)?;
                 }
             }
+            "git" => {
+                let (_, path) = self.project()?.clone();
+                let words: Vec<&str> = step.words.iter().map(|word| word.text.as_str()).collect();
+                self.git(&path, &words)?;
+            }
             "patch" => {
                 let (_, path) = self.project()?.clone();
                 let applied = sikemux_process::user_environment::command("git")
@@ -878,7 +929,7 @@ impl World {
                     .replace("$chat", self.chat.as_deref().unwrap_or_default())
                     .replace("$checkout", self.checkout.as_deref().unwrap_or_default());
                 let answer = self.call(step.text(0)?, serde_json::from_str(&params)?)?;
-                if let (Ok("openChief"), Some(chief)) =
+                if let (Ok("openChief" | "openSpaceChief"), Some(chief)) =
                     (step.text(0), answer.get("agentId").and_then(Value::as_str))
                 {
                     self.named.insert("Chief".to_owned(), chief.to_owned());
@@ -923,8 +974,8 @@ impl World {
         if !held.starts_with("Waiting for") {
             bail!("the core refused what {name} sent: {held}");
         }
-        let (org, member) = teammates.member(name)?;
-        let let_in = json!({ "org": org, "member": member, "allow": true, "name": name });
+        let (_, member) = teammates.member(name)?;
+        let let_in = json!({ "member": member, "allow": true, "name": name });
         self.call("setTeammateAskTrust", let_in)?;
         send(teammates, &self.client)?
             .map_err(|held| anyhow!("the core refused what {name} sent: {held}"))
@@ -998,6 +1049,19 @@ fn seat_team(folder: &Path, work: &Path, home: &Path, socket: &Path) -> anyhow::
             digest.get(..16).unwrap_or_default()
         )),
     )?;
+    Ok(())
+}
+
+/// Gives the server at `url` the recorded host key: a core keeps one key per server, and drops
+/// the account of a server whose key it does not have.
+fn key_for_server(socket: &Path, url: &str) -> anyhow::Result<()> {
+    let id = sikemux_client::accounts::config::ServerId::from_origin(url)?;
+    let beside = |suffix: String| {
+        let mut path = socket.as_os_str().to_owned();
+        path.push(suffix);
+        path
+    };
+    std::fs::copy(beside(".host".into()), beside(format!(".{id}.host")))?;
     Ok(())
 }
 
@@ -1148,6 +1212,13 @@ fn stand_in(bin: &Path, name: &str, script: &str) -> anyhow::Result<()> {
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     Ok(())
 }
+
+/// Says in agy's own log, as it does for an added account, that the sign-in is kept as a file.
+const AGY_FILE_STORE: &str = r#"if [ -n "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" ]; then
+  mkdir -p "$HOME/.gemini/antigravity-cli/log"
+  echo 'Using file-based token storage' > "$HOME/.gemini/antigravity-cli/log/film-$$.log"
+fi
+"#;
 
 /// The command that starts one of the world's cores, which finds the stand-ins in `bin` first.
 /// Folders in the person's own home leave its PATH, so the agents they installed for

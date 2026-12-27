@@ -14,16 +14,23 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.nodelike.sikemux.core.LocalOrgLogos
 import com.nodelike.sikemux.design.LocalToast
+import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.dictate.dictateIntent
 import com.nodelike.sikemux.haptics.Haptics
 import com.nodelike.sikemux.haptics.LocalHaptics
+import com.nodelike.sikemux.voice.DictateRequest
 import com.nodelike.sikemux.voice.LocalVoiceStage
 import com.nodelike.sikemux.voice.VoiceUiState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class MainActivity : FragmentActivity() {
@@ -31,6 +38,7 @@ class MainActivity : FragmentActivity() {
         get() = (application as SikemuxApp).container
 
     private var voiceStage by mutableStateOf<VoiceUiState?>(null)
+    private var stagePalette by mutableStateOf(SikemuxPalette.Standard)
 
     private val callSecretActive = MutableStateFlow(false)
 
@@ -48,6 +56,7 @@ class MainActivity : FragmentActivity() {
         handleIncomingIntent(intent)
         container.startUpdatesIfNeeded()
         observeWindowSecurity()
+        observeWindowKeepScreenOn()
 
         setContent {
             CompositionLocalProvider(
@@ -56,7 +65,7 @@ class MainActivity : FragmentActivity() {
                 LocalToast provides container.toast,
                 LocalVoiceStage provides voiceStage,
             ) {
-                SikemuxTheme {
+                SikemuxTheme(palette = stagePalette) {
                     RootScreen(
                         container = container,
                         activity = this@MainActivity,
@@ -80,11 +89,10 @@ class MainActivity : FragmentActivity() {
         container.serverRegistry.resumedOidc()
         if (!container.showcaseMode.value) {
             container.lockStore.onAppForeground()
-            container.serverRegistry.foregroundAll()
             container.updateController.onForegroundResume()
             container.syncNotifications()
         }
-        container.hub.onAppForeground()
+        container.hostForeground.hold(this, true)
     }
 
     override fun onPause() {
@@ -98,9 +106,8 @@ class MainActivity : FragmentActivity() {
     override fun onStop() {
         if (!container.showcaseMode.value) {
             container.lockStore.onAppBackground()
-            container.serverRegistry.backgroundAll()
         }
-        container.hub.onAppBackground()
+        container.hostForeground.hold(this, false)
         super.onStop()
     }
 
@@ -108,7 +115,10 @@ class MainActivity : FragmentActivity() {
         val showcase = ShowcaseHarness.parseIntent(this, intent)
         if (showcase != null) {
             voiceStage = showcase.voice
+            stagePalette = SikemuxPalette.fromPublished(showcase.palette)
+            (application as SikemuxApp).dictateStage = showcase.dictate
             container.enterShowcase(showcase)
+            if (showcase.dictate?.sheet != null) startActivity(dictateIntent(this, DictateRequest()))
             return
         }
         val uri = intent?.data ?: return
@@ -126,6 +136,27 @@ class MainActivity : FragmentActivity() {
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+        }
+    }
+
+    private fun observeWindowKeepScreenOn() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                try {
+                    container.voiceStore.state
+                        .map { it.keepsScreenAwake }
+                        .distinctUntilChanged()
+                        .collect { awake ->
+                            if (awake) {
+                                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            } else {
+                                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            }
+                        }
+                } finally {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
             }
         }

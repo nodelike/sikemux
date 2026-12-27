@@ -265,9 +265,21 @@ impl Process {
 
     /// Stops the agent and waits until it has exited.
     pub async fn stop(&self) {
+        const STOP_WAIT: Duration = Duration::from_secs(5);
+        if self.exit.borrow().is_some() {
+            return;
+        }
         let leaf = sikemux_process::cgroups::leaf_of(self.pid);
-        kill_group(self.pid);
-        self.exited().await;
+        if let Some(grace) = self.grace {
+            sikemux_process::terminate_tree(self.pid, false);
+            if tokio::time::timeout(grace, self.exited()).await.is_err() {
+                kill_group(self.pid);
+                let _ = tokio::time::timeout(STOP_WAIT, self.exited()).await;
+            }
+        } else {
+            kill_group(self.pid);
+            let _ = tokio::time::timeout(STOP_WAIT, self.exited()).await;
+        }
         if let Some(leaf) = leaf {
             sikemux_process::cgroups::kill_leaf(&leaf);
         }
@@ -275,7 +287,7 @@ impl Process {
 
     /// The last lines the agent wrote to its error stream.
     pub fn stderr(&self) -> String {
-        String::from_utf8_lossy(&self.stderr_bytes())
+        strip_ansi(&String::from_utf8_lossy(&self.stderr_bytes()))
             .trim()
             .to_owned()
     }
@@ -287,6 +299,7 @@ impl Process {
     /// `error`, with the last lines the agent wrote to its error stream before a blank one. The
     /// source lines a config parse error quotes are left out, since they can hold a secret.
     pub fn start_error(&self, error: String) -> String {
+        let error = strip_ansi(&error);
         if self.private {
             return error;
         }
@@ -314,6 +327,43 @@ impl Process {
 
 const SAID_LINES: usize = 4;
 
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('[') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '\u{07}' || (next == '\u{1b}' && chars.peek() == Some(&'\\')) {
+                        if next == '\u{1b}' {
+                            chars.next();
+                        }
+                        break;
+                    }
+                }
+            }
+            Some(_) => {
+                chars.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
 /// Whether `line` is one of the numbered source lines a parse error quotes, such as `2 | url = "`.
 fn quotes_source(line: &str) -> bool {
     line.trim_start_matches(|c: char| c.is_ascii_digit())
@@ -324,7 +374,7 @@ fn quotes_source(line: &str) -> bool {
 impl Drop for Process {
     fn drop(&mut self) {
         self.stderr_task.abort();
-        if self.released {
+        if self.released || self.exit.borrow().is_some() {
             return;
         }
         let leaf = sikemux_process::cgroups::leaf_of(self.pid);
@@ -659,5 +709,53 @@ mod tests {
 
         drop(writer);
         let _ = task.await;
+    }
+
+    #[test]
+    fn strip_ansi_cleans_colored_stderr_logs() {
+        let raw = "\x1b[2m2026-12-26T23:26:33.481290Z\x1b[0m \x1b[31mERROR\x1b[0m \x1b[2mcodex_core::session::session\x1b[0m: failed to initialize thread persistence: thread-store conflict";
+        assert_eq!(
+            strip_ansi(raw),
+            "2026-12-26T23:26:33.481290Z ERROR codex_core::session::session: failed to initialize thread persistence: thread-store conflict"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_error_strips_ansi_from_stderr_and_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = ChatLaunch {
+            agent_id: "agent-ansi".into(),
+            provider: "codex".into(),
+            program: std::path::PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                "printf '\\033[2m2026-12-26Z\\033[0m \\033[31mERROR\\033[0m: thread-store conflict\\n' >&2; exit 1".into(),
+            ],
+            cwd: dir.path().to_path_buf(),
+            env: std::collections::BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: crate::launch::PermissionMode::Auto,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let (process, _writer, _lines) = Process::spawn(&launch, [], []).unwrap();
+        let _ = process.exited().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while process.stderr().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stderr should arrive");
+
+        let formatted =
+            process.start_error("\x1b[31mthread already has an active writer\x1b[0m".into());
+        assert!(!formatted.contains('\x1b'), "ANSI leaked: {formatted:?}");
+        assert!(formatted.contains("thread already has an active writer"));
+        assert!(formatted.contains("2026-12-26Z ERROR: thread-store conflict"));
     }
 }

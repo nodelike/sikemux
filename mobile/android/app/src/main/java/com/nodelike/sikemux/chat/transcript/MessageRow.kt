@@ -70,22 +70,9 @@ private fun AssistantMessageRow(
     ctx: TranscriptRowContext,
     callbacks: MessageRowCallbacks,
 ) {
-    val shownParts =
-        remember(message.parts, look.kept) {
-            val kept = look.kept
-            if (kept == null) message.parts else message.parts.filterIndexed { idx, _ -> idx in kept }
-        }
-    val apart =
-        remember(message.parts, message.fold, message.team) {
-            val fold = message.fold
-            if (message.team != null || fold == null) {
-                emptySet()
-            } else {
-                val shownIdx = fold.shown.map { it.toInt() }.toHashSet()
-                message.parts.mapIndexedNotNull { idx, p -> if (idx in shownIdx) p.partId else null }.toHashSet()
-            }
-        }
-    val tucked = remember(message.parts, message.fold, look.underLine) { tuckedParts(message, look.underLine) }
+    val shownParts = remember(message.parts, look.kept) { message.shownParts(look.kept) }
+    val apart = remember(message.parts, message.fold, message.team) { message.apartParts() }
+    val tucked = remember(message.parts, message.fold, look.underLine) { message.tuckedParts(look.underLine) }
     val whyChips = remember(message.chips, ctx.agentId) { WhyLink.forChat(message.chips.orEmpty(), ctx.agentId) }
     val rowCrew = remember(ctx.crew, message.named) { ctx.crew.naming(message.named.orEmpty()) }
     val restoredMap = ctx.leftOutRestored[message.id]
@@ -103,8 +90,7 @@ private fun AssistantMessageRow(
             parts = shownParts,
             apart = apart,
             tucked = tucked,
-            verbChars = look.verbChars,
-            live = look.live,
+            look = look,
             restored = restoredMap,
             rowCrew = rowCrew,
             whyChips = whyChips,
@@ -125,22 +111,6 @@ private fun AssistantMessageRow(
     }
 }
 
-// The parts of a row that hang off its work's line where the line is open: what it would fold, and the calls that
-// failed among them.
-private fun tuckedParts(
-    message: ChatMessage,
-    underLine: Boolean,
-): Set<String> {
-    if (!underLine) return emptySet()
-    val shown = message.fold?.shown?.mapTo(HashSet()) { it.toInt() }
-    return message.parts
-        .filterIndexed { index, part ->
-            val folds = if (shown == null) ChatDetailFolding.partTuckedWhileLive(part) else index !in shown
-            folds || (part is ChatPart.Tool && ChatDetailFolding.isToolFailure(part))
-        }
-        .mapTo(HashSet()) { it.partId }
-}
-
 // Keeps what the agent says clear of the work above and below it, which is often a message of its own.
 private val PROSE_GAP = 6.dp
 private val PROSE_TOP_AFTER_PART = 10.dp
@@ -150,8 +120,7 @@ private fun MessagePartsColumn(
     parts: List<ChatPart>,
     apart: Set<String>,
     tucked: Set<String>,
-    verbChars: Int,
-    live: Boolean,
+    look: RowLook,
     restored: Map<String, PartTree>?,
     rowCrew: TranscriptCrew,
     whyChips: List<WhyChip>,
@@ -165,16 +134,22 @@ private fun MessagePartsColumn(
     val mdCallbacks =
         remember(callbacks, ctx.core, ctx.fileCache) { callbacks.markdownCallbacks(ctx) }
     val scope =
-        remember(ctx, callbacks, mdCallbacks, rowCrew, whyChips, verbChars) {
-            TraceScope(ctx, callbacks, mdCallbacks, rowCrew, whyChips, verbWidth(verbChars))
+        remember(ctx, callbacks, mdCallbacks, rowCrew, whyChips, look.verbChars) {
+            TraceScope(ctx, callbacks, mdCallbacks, rowCrew, whyChips, verbWidth(look.verbChars))
         }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         groups.forEachIndexed { index, group ->
-            val isLast = live && index == groups.lastIndex
+            val isLast = look.live && index == groups.lastIndex
             when (group) {
                 is PartGroup.Trace ->
-                    TraceGroup(group = group, live = isLast, scope = scope) { part ->
+                    TraceGroup(
+                        group = group,
+                        live = isLast,
+                        scope = scope,
+                        fromAbove = look.railFromAbove && index == 0,
+                        below = look.railBelow && index == groups.lastIndex,
+                    ) { part ->
                         SinglePartView(part = part, last = false, restored = restored, scope = scope)
                     }
                 is PartGroup.Pages -> PageCardView(group.pages, callbacks.onOpenArtifact, ctx.core, ctx.fileCache)
@@ -232,7 +207,7 @@ private fun SinglePartView(
     }
 }
 
-private fun partHasVisibleContent(
+internal fun partHasVisibleContent(
     part: ChatPart,
     restored: Map<String, PartTree>?,
 ): Boolean {

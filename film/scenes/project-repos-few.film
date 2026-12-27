@@ -1,0 +1,41 @@
+# Changes in a project with one repository, then in one with none. Dark, then light.
+stage 1440 900
+window 1440 900
+prefer paneImage null
+prefer themeId aura-noir
+project storefront line-shop
+patch repos/storefront-base.patch
+git add src
+git commit -q -m "Price the cart"
+git checkout -q -b fix/cart-rounding
+git commit -q --allow-empty -m "Note the rounding rule"
+git clone -q --bare . ../../remotes/storefront.git
+git remote add origin ../../remotes/storefront.git
+git fetch -q
+git branch -q -u origin/fix/cart-rounding
+git reset -q --hard HEAD~1
+git update-ref refs/remotes/origin/fix/cart-rounding HEAD
+git commit -q --allow-empty -m "Round each line"
+patch repos/storefront-changes.patch
+chat Flint
+title "Fix the rounding in cart totals"
+core newProject {"name":"Finance"}
+core activateProject {"project":"storefront"}
+settle 6
+click 100,255
+settle 3
+click 971,868
+move 700,800
+settle 4
+snap repos-one-dark
+core setPreference {"key":"themeId","value":"aura-day"}
+settle 2
+snap repos-one-light
+click 74,393
+settle 3
+key cmd-alt-3
+settle 3
+snap repos-none-light
+core setPreference {"key":"themeId","value":"aura-noir"}
+settle 2
+snap repos-none-dark

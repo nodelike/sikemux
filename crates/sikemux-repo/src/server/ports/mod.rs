@@ -332,37 +332,59 @@ fn belongs_to_project(core: &Core, port: &ListeningPort, project: &str) -> bool 
     })
 }
 
+/// The address the project's `sikemux.json` opens as its preview.
+fn preview_url(core: &Core, project: &Path) -> Option<String> {
+    let ConfigLoad::Valid { config, .. } = config::load(project) else {
+        return None;
+    };
+    let url = config
+        .preview
+        .as_ref()
+        .and_then(Stated::given)?
+        .url
+        .clone()?;
+    Some(checkout::filled(core, project, &url))
+}
+
+fn project_port(core: &Core, listening: ListeningPort, preview: Option<&str>) -> ProjectPort {
+    let preview = preview.filter(|url| preview_port(url) == Some(listening.port));
+    ProjectPort {
+        checkout: core.ports().blocks.holding(listening.port),
+        url: preview.map_or_else(
+            || format!("http://localhost:{}/", listening.port),
+            str::to_owned,
+        ),
+        preview: preview.is_some(),
+        listening,
+    }
+}
+
 pub fn for_project(core: &Core, found: Vec<ListeningPort>, project: &Path) -> Vec<ProjectPort> {
     let project_text = project.to_string_lossy();
-    let preview_url = match config::load(project) {
-        ConfigLoad::Valid { config, .. } => config
-            .preview
-            .as_ref()
-            .and_then(Stated::given)
-            .and_then(|preview| preview.url.as_deref())
-            .map(|url| checkout::filled(core, project, url)),
-        _ => None,
-    };
-    let preview = preview_url.as_deref().and_then(preview_port);
+    let preview = preview_url(core, project);
     let mut ports: Vec<ProjectPort> = found
         .into_iter()
         .filter(|port| belongs_to_project(core, port, &project_text))
-        .map(|listening| {
-            let is_preview = Some(listening.port) == preview;
-            let url = match (&preview_url, is_preview) {
-                (Some(url), true) => url.clone(),
-                _ => format!("http://localhost:{}/", listening.port),
-            };
-            ProjectPort {
-                checkout: core.ports().blocks.holding(listening.port),
-                listening,
-                url,
-                preview: is_preview,
-            }
-        })
+        .map(|listening| project_port(core, listening, preview.as_deref()))
         .collect();
     ports.sort_by_key(|port| (!port.preview, port.listening.port));
     ports
+}
+
+/// Every port found, each with the preview of the project it runs for.
+fn for_every_project(core: &Core, found: Vec<ListeningPort>) -> Vec<ProjectPort> {
+    let mut previews: HashMap<String, Option<String>> = HashMap::new();
+    found
+        .into_iter()
+        .map(|listening| {
+            let preview = listening.project.clone().and_then(|project| {
+                (previews.entry(project))
+                    .or_insert_with_key(|project| preview_url(core, Path::new(project)))
+                    .clone()
+            });
+            project_port(core, listening, preview.as_deref())
+        })
+        .collect()
 }
 
 /// What the project's terminals, tasks and agents listen on, or everything
@@ -382,15 +404,7 @@ pub async fn project_ports(
         let found = look(&core);
         Ok(match project {
             Some(project) => for_project(&core, found, Path::new(&project)),
-            None => found
-                .into_iter()
-                .map(|listening| ProjectPort {
-                    url: format!("http://localhost:{}/", listening.port),
-                    checkout: core.ports().blocks.holding(listening.port),
-                    listening,
-                    preview: false,
-                })
-                .collect(),
+            None => for_every_project(&core, found),
         })
     })
     .await

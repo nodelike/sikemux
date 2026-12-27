@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "prfSlot": {
+    "userId": "user_vector_01",
+    "slotId": "11111111-2222-4333-8444-555555555555",
+    "slotType": "prf",
+    "arkHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "arkFingerprint": "9772daa5ef5174ba6dff670f775d380939ce6fce906c58f883bdbeaa4c5061e9",
+    "prfOutputHex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    "saltHex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "nonceHex": "a1a2a3a4a5a6a7a8a9aaabac",
+    "aad": "sikemux-cloud-state|keybag-slot|v1|user_vector_01|11111111-2222-4333-8444-555555555555|prf",
+    "expectedKekHex": "e9b79446322838671304fdf1a681ecde891a935b7a8386f1a834a4665a8a4e96",
+    "expectedWrappedArk": "AaGio6SlpqeoqaqrrDvt9DcEWSyGGCpPwgbL11v0PsZs2fOjNRxXOhHisphgO9VphSKo9kAVaqH2TYv-Nw"
+  },
+  "objectDekEnvelope": {
+    "objectId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "scopeId": "org:org_vector_01",
+    "epoch": 3,
+    "scopeEpochKeyHex": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+    "objectDekHex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+    "nonceHex": "b1b2b3b4b5b6b7b8b9babbbc",
+    "aad": "sikemux-cloud-state|object-dek|v1|org:org_vector_01|3|aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "expectedWrappedDek": "AbGys7S1tre4ubq7vCtX2Xp6V2KGANaDKmSpHIrZuIFju9H7HKlXrssadCDX6ogEq5oe2kCyxgqGFWxSMg"
+  },
+  "assetSeal": {
+    "objectId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "scopeId": "org:org_vector_01",
+    "epoch": 3,
+    "chunkPlainBytes": 32,
+    "objectDekHex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+    "plaintextUtf8": "Cloud-Canonical State Wave 1B deterministic AssetSeal test payload across multiple chunks.",
+    "expectedCiphertextBase64Url": "7sUytLyKJK48Ye0ehl93ySBOOAhu2ScedNS9JFfP7M1J3tEEU5l5D3EczYyOrKhB8YnWGwGkDbESjGTV0xNh1x4kqOajdXRhx_WsZLhWu2eEOWqLpgxKrbRt75RrJoUp4j9ToLgUMYi3pglj-u2DaWK1cp_e7TJ1oFWth2T91-TYgMtjPuhXZGGB",
+    "expectedContentHmac": "a8df54daaabd0ffdd76c07c9ecaa3aebb54ca397ec4855ce4c880193c10c5be9"
+  }
+}

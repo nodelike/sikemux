@@ -28,13 +28,21 @@ use crate::workbench::Workbench;
 
 const PROC_ROW: &str = "home-proc-row";
 
-pub(super) fn project_asks(bench: &Workbench, folder: &str) -> (Vec<PersonCall>, Vec<PersonCall>) {
+pub(super) fn project_asks(
+    bench: &Workbench,
+    folder: &str,
+    cx: &App,
+) -> (Vec<PersonCall>, Vec<PersonCall>) {
     let place = bench.place();
+    let cards = bench.calls.read(cx);
     let mut active = Vec::new();
     let mut snoozed = Vec::new();
     if let Some(view) = bench.view_at(&place) {
         for call in &view.calls {
-            if call.state == CallState::Open && call.project == folder {
+            if call.state == CallState::Open
+                && call.project == folder
+                && !cards.is_answered_optimistically(&call.id)
+            {
                 if call.snoozed() {
                     snoozed.push(call.clone());
                 } else {
@@ -86,11 +94,11 @@ pub(super) fn own_tasks(bench: &Workbench, folder: &str) -> Vec<TaskView> {
         .unwrap_or_default()
 }
 
-pub(super) fn filter_count(bench: &Workbench, folder: &str, query: &str) -> usize {
+pub(super) fn filter_count(bench: &Workbench, folder: &str, query: &str, cx: &App) -> usize {
     if query.is_empty() {
         return 0;
     }
-    let (active, snoozed) = project_asks(bench, folder);
+    let (active, snoozed) = project_asks(bench, folder, cx);
     let ask_hits = filter_asks(&active, query).len() + filter_asks(&snoozed, query).len();
     let agent_hits = project_agents(bench, folder, query).map_or(0, |agents| agents.open.len());
     let task_hits = own_tasks(bench, folder)
@@ -119,7 +127,7 @@ pub(super) fn page(
     cx: &mut Context<Workbench>,
 ) -> Vec<AnyElement> {
     let t = Tokens::get(cx).clone();
-    let (all_active, all_snoozed) = project_asks(bench, folder);
+    let (all_active, all_snoozed) = project_asks(bench, folder, cx);
     let active_asks = filter_asks(&all_active, query);
     let snoozed_asks = filter_asks(&all_snoozed, query);
     let agents = project_agents(bench, folder, query);
@@ -147,6 +155,15 @@ pub(super) fn page(
                 .child(hero_text)
                 .into_any_element(),
         );
+        let project = bench.project_at(folder);
+        sections.extend(
+            project.and_then(|project| crate::org_projects::access_line(bench, project, this, cx)),
+        );
+        sections
+            .extend(project.and_then(|project| crate::run_place::kept_line(bench, project, cx)));
+        sections.extend(
+            project.and_then(|project| crate::org_sharing::strip(bench, project, this, cx)),
+        );
         let open_agents = agents.as_ref().map_or(&[][..], |agents| &agents.open);
         sections.push(stat_strip(
             open_agents,
@@ -156,6 +173,11 @@ pub(super) fn page(
             this,
             cx,
         ));
+        sections.extend(
+            project.and_then(|project| {
+                crate::merge_projects::duplicate_line(bench, project, this, cx)
+            }),
+        );
     }
 
     let show_asks = query.is_empty() || !active_asks.is_empty() || !snoozed_asks.is_empty();
@@ -290,7 +312,12 @@ pub(super) fn page(
         );
     }
 
-    let show_procs = query.is_empty() || !tasks.is_empty();
+    let starts_here = bench.runs_processes();
+    // What still runs stays listed, so it can be stopped.
+    let tasks: Vec<_> = (tasks.iter())
+        .filter(|task| starts_here || run_of(&bench.feeds.in_front().runs, folder, task).is_some())
+        .collect();
+    let show_procs = !tasks.is_empty() || (query.is_empty() && starts_here);
     if show_procs {
         let config_path = settings.config.as_ref().and_then(|cfg| match &cfg.load {
             ConfigLoad::Valid { path, .. } | ConfigLoad::Invalid { path, .. } => {
@@ -324,7 +351,7 @@ pub(super) fn page(
         });
 
         let runs = bench.feeds.in_front().runs.clone();
-        let add_row = query.is_empty().then(|| {
+        let add_row = (query.is_empty() && starts_here).then(|| {
             let this = this.clone();
             BaseButton::new("home-procs-add")
                 .w_full()
@@ -360,12 +387,9 @@ pub(super) fn page(
                         .mx(px(-10.))
                         .flex()
                         .flex_col()
-                        .children(
-                            tasks
-                                .iter()
-                                .enumerate()
-                                .map(|(ix, task)| proc_row(ix, task, &runs, folder, this, cx)),
-                        )
+                        .children(tasks.iter().enumerate().map(|(ix, task)| {
+                            proc_row(ix, task, &runs, folder, starts_here, this, cx)
+                        }))
                         .children(add_row),
                 )
                 .into_any_element(),
@@ -601,20 +625,26 @@ fn stat_strip(
         .into_any_element()
 }
 
+/// The run of `task` going on now.
+fn run_of<'a>(runs: &'a [RunView], folder: &str, task: &TaskView) -> Option<&'a RunView> {
+    runs.iter().find(|listed| {
+        listed.run.project == folder
+            && listed.run.task_id == task.id
+            && matches!(listed.run.status, RunStatus::Running | RunStatus::Starting)
+    })
+}
+
 fn proc_row(
     ix: usize,
     task: &TaskView,
     runs: &[RunView],
     folder: &str,
+    starts_here: bool,
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let active_run = runs.iter().find(|r| {
-        r.run.project == folder
-            && r.run.task_id == task.id
-            && matches!(r.run.status, RunStatus::Running | RunStatus::Starting)
-    });
+    let active_run = run_of(runs, folder, task);
     let starting = active_run.is_some_and(|r| r.run.status == RunStatus::Starting);
     let live = active_run.is_some_and(|r| r.run.status == RunStatus::Running) || task.running;
     let preview_url = active_run.and_then(|r| r.run.preview_url.clone());
@@ -647,7 +677,7 @@ fn proc_row(
             .on_click(move |_, _, cx| cx.open_url(&url))
             .into_any_element()
         });
-        let restart_btn = {
+        let restart_btn = starts_here.then(|| {
             let (this, folder, task_id) = (this.clone(), folder.to_owned(), task.id.clone());
             IconButton::new(
                 SharedString::from(format!("home-proc-restart-{ix}")),
@@ -660,7 +690,7 @@ fn proc_row(
                 this.update(cx, |bench, cx| bench.start_task_in(folder, &task_id, cx));
             })
             .into_any_element()
-        };
+        });
         let stop_btn = execution_id.map(|exec| {
             let this = this.clone();
             IconButton::new(
@@ -705,7 +735,7 @@ fn proc_row(
                     .opacity(0.)
                     .group_hover(PROC_ROW, |s| s.opacity(1.))
                     .children(open_btn)
-                    .child(restart_btn)
+                    .children(restart_btn)
                     .children(stop_btn),
             )
             .into_any_element()

@@ -1,0 +1,32 @@
+# Getting an org project's code in the smallest window.
+stage 860 540
+window 860 540
+prefer themeId aura-noir
+prefer starAsked true
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+org-catalog org-projects.json
+settle 6
+key cmd-o
+settle 2
+type "Mobile app"
+settle 1
+key enter
+settle 3
+key cmd-alt-6
+settle 3
+click 253,66
+settle 1
+key escape
+click 830,67
+settle 2
+click 492,68
+settle 3
+click "Get the code…"
+settle 3
+snap org-projects-get-code-narrow
+prefer themeId aura-day
+settle 1
+snap org-projects-get-code-narrow-light
+prefer themeId aura-noir
+settle 1

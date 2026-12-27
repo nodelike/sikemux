@@ -12,6 +12,12 @@ struct ArtifactScreen: View {
     }
 }
 
+/// What asking the host about an artifact on screen came back with.
+private enum ArtifactReading: Sendable {
+    case current(ArtifactItem)
+    case changed(ArtifactDocument)
+}
+
 private struct ArtifactViewer: View {
     @Environment(\.palette) private var palette
     let core: String
@@ -21,6 +27,7 @@ private struct ArtifactViewer: View {
     @State private var activeId: String
     @State private var html: String?
     @State private var lazyAssets = false
+    @State private var shownAt = 0
     @State private var item: ArtifactItem?
     @State private var desk: String?
     @State private var fetching = false
@@ -81,6 +88,7 @@ private struct ArtifactViewer: View {
                         core: core,
                         pageId: activeId,
                         html: html,
+                        shownAt: shownAt,
                         lazyAssets: lazyAssets,
                         onFinish: { webFinished = true },
                         onFail: { message in
@@ -171,13 +179,9 @@ private struct ArtifactViewer: View {
                 if let cached {
                     html = cached.html
                     lazyAssets = cached.lazyAssets == true
+                    shownAt = cached.page?.shownAt ?? 0
                     if item == nil, let page = cached.page { item = page }
                     if desk == nil, let cachedDesk = cached.desk { desk = cachedDesk }
-                    let expected = currentItem?.versions
-                    if expected == nil || cached.versions == nil || cached.versions == expected {
-                        fetching = false
-                        return
-                    }
                 }
             }
             await fetch(silent: html != nil)
@@ -237,9 +241,15 @@ private struct ArtifactViewer: View {
         if !silent { fetching = true }
         loadProblem = nil
         do {
-            let outcome: Result<ArtifactDocument, Error>? = await raceTimeout(for: .seconds(25)) {
+            let kept = html == nil ? nil : store.cachedHtml(targetId)
+            let outcome: Result<ArtifactReading, Error>? = await raceTimeout(for: .seconds(25)) {
                 do {
-                    return .success(try await ArtifactAPI.read(connection, id: targetId))
+                    if let kept, let latest = try await ArtifactAPI.latest(connection, id: targetId),
+                        kept.isCurrent(latest)
+                    {
+                        return .success(.current(latest))
+                    }
+                    return .success(.changed(try await ArtifactAPI.read(connection, id: targetId)))
                 } catch {
                     return .failure(error)
                 }
@@ -250,7 +260,16 @@ private struct ArtifactViewer: View {
                 if html == nil { loadProblem = String(localized: "Timed out loading artifact.") }
                 return
             }
-            let document = try outcome.get()
+            let document: ArtifactDocument
+            switch try outcome.get() {
+            case .current(let latest):
+                item = latest
+                store.record(latest)
+                fetching = false
+                return
+            case .changed(let read):
+                document = read
+            }
             desk = document.desk?.isEmpty == false ? document.desk : nil
             if let page = document.page {
                 item = page
@@ -261,14 +280,14 @@ private struct ArtifactViewer: View {
                 id: targetId,
                 doc: CachedArtifactHtml(
                     html: document.html,
-                    versions: document.page?.versions ?? currentItem?.versions,
                     page: document.page,
                     lazyAssets: isLazy,
                     desk: desk
                 ))
-            if html != document.html || lazyAssets != isLazy {
-                if !webFinished { webFinished = false }
+            let readAt = document.page?.shownAt ?? 0
+            if html != document.html || lazyAssets != isLazy || shownAt != readAt {
                 lazyAssets = isLazy
+                shownAt = readAt
                 html = document.html
             } else {
                 webFinished = true
@@ -307,6 +326,7 @@ private struct ArtifactViewer: View {
         guard !targetId.isEmpty, targetId != activeId else { return }
         html = nil
         lazyAssets = false
+        shownAt = 0
         webFinished = false
         loadProblem = nil
         desk = nil

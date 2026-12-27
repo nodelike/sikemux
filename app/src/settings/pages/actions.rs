@@ -19,7 +19,7 @@ use crate::settings::index::{row, section, Entry};
 use crate::settings::rows;
 use crate::settings::Settings;
 use crate::theme::{
-    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS, TEXT_2XS_H, TEXT_XS,
+    self, Tokens, SPACE_1, SPACE_1H, SPACE_3, SPACE_4, TEXT_2XS, TEXT_2XS_H, TEXT_XS,
 };
 use crate::ui::{self, dialog, MenuRow};
 use crate::workbench::Workbench;
@@ -242,23 +242,6 @@ pub(super) fn tile(icon: Icon, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// A quiet word about a row, in a pill.
-fn tag(text: &'static str, cx: &App) -> AnyElement {
-    let t = Tokens::get(cx);
-    div()
-        .flex_none()
-        .px(SPACE_1H)
-        .py(px(1.))
-        .rounded(theme::radius_1())
-        .border(theme::border())
-        .border_color(t.border)
-        .bg(t.surface_raised)
-        .text_size(theme::ui_text(TEXT_2XS))
-        .text_color(t.text_secondary)
-        .child(text)
-        .into_any_element()
-}
-
 fn new_command(id: &'static str, this: &Entity<Workbench>) -> ui::Button {
     let this = this.clone();
     ui::Button::new(id, t!("New command"), ui::Variant::Outline)
@@ -323,7 +306,7 @@ fn command_row(command: &CustomCommand, this: &Entity<Workbench>, cx: &App) -> A
         .flex()
         .items_center()
         .gap(SPACE_1H)
-        .child(tag(opens_in(command.placement), cx))
+        .child(ui::Tag::new(opens_in(command.placement)))
         .child(menu);
     rows::row_parts(
         Some(tile(Icon::Terminal, cx)),
@@ -336,30 +319,12 @@ fn command_row(command: &CustomCommand, this: &Entity<Workbench>, cx: &App) -> A
 }
 
 /// What Your commands shows before there is one.
-fn no_commands(this: &Entity<Workbench>, cx: &App) -> AnyElement {
-    let t = Tokens::get(cx);
-    div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(SPACE_2)
-        .px(SPACE_4)
-        .pt(px(26.))
-        .pb(px(28.))
-        .child(tile(Icon::Terminal, cx))
-        .child(
-            div()
-                .text_size(theme::ui_text(TEXT_XS))
-                .text_color(t.text_secondary)
-                .child(t!(
-                    "A command of yours sits beside the built-in ones in the command deck."
-                )),
-        )
-        .child(
-            div()
-                .pt(SPACE_1H)
-                .child(new_command("command-new-first", this)),
-        )
+fn no_commands(this: &Entity<Workbench>) -> AnyElement {
+    ui::EmptyState::new(Icon::Terminal, t!("No commands yet"))
+        .why(t!(
+            "A command of yours sits beside the built-in ones in the command deck."
+        ))
+        .action(new_command("command-new-first", this))
         .into_any_element()
 }
 
@@ -380,7 +345,7 @@ pub(super) fn yours(
         })
         .collect();
     let body = match (commands.is_empty(), shown.is_empty(), query.is_empty()) {
-        (true, _, true) => no_commands(this, cx),
+        (true, _, true) => no_commands(this),
         (_, true, _) => return None,
         _ => div()
             .children(shown.iter().map(|command| command_row(command, this, cx)))

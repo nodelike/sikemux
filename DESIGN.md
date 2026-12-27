@@ -2,7 +2,7 @@
 
 Premium and dense, in the spirit of shadcn. Every value lives in the app's
 `app/src/theme.rs`, most of them in its `Tokens`; the share page carries the same values as the
-CSS variables named below. This covers Sikemux's own UI, not pages or mockups
+CSS variables named below, and the web console its own ramp of them. This covers Sikemux's own UI, not pages or mockups
 made for other apps.
 
 ## Settled
@@ -16,20 +16,91 @@ made for other apps.
   hover is `--surface-hover`. Never a coloured stripe down the left edge.
 - Agent and provider marks keep their brand colour everywhere, whatever the
   agent's state.
-- Group labels are spaced capitals with a hairline after them (PROJECTS, LIMITS).
+- Group labels are spaced capitals with a hairline after them (PROJECTS).
 - The project tree stays a tree: spine, tick, bare icons, and the current page
   in the accent, not filled pills.
 - Picker rows stay one line.
+- A tag is one shape, `ui::Tag`: 20 tall, `radius_1`, its state's ink over a wash of the same
+  ink, neutral when it names a kind and mono when it names a branch or scope. Nothing clickable
+  wears it; those are chips.
+- A page or list with nothing in it shows `ui::EmptyState`: a small framed icon, what is so, one
+  line on why, and the one thing to do. A search with no match and a loading line stay one line.
+- An ask's options are bordered boxes that show their whole reason under the label. The chosen one
+  takes an accent edge and wash, the asker's own wears the `Pick` tag, and Space opens only what
+  the options do not say.
+- One dimmer, `theme::scrim()`, lies over the window. A dialog opened over another takes its
+  place, and closing it brings the first one back; the window never darkens twice.
+- There are no tabs over the workbench. The top bar is 36 tall: the window buttons, back and
+  forward, open space that drags the window, and the status chips. The rail says what is open.
+- A tab is live in one window at a time. The others show a quiet card in its place: a window icon,
+  "Open in another window", the tab's name, then Bring here and Focus window. A chat or project
+  live in another window wears a small grey window icon on its rail row.
+- A window opened on one project or workspace names it in a small chip after back and forward,
+  whose ✕ shows everything again. With one plain window none of this is drawn.
+- A chat's header is 44 tall: its title and `@handle`, then Share, `⋯` and Desk, the same
+  in a split. The title opens the recent chats and leads with the project only when both
+  rails are shut; it gives way first, then the handle, never the buttons. Everything about the
+  chat that is not Share or Desk sits in `⋯`, Switch to TUI first.
+- `@Chief`'s header reads its S, "Chief of staff", `@Chief`, then the mark and name of what it is
+  the chief of, marked as the rail marks it: the org's logo or letter, the green folder, or the
+  workspace's icon. Short of room the role goes first and whole. With both rails shut the name
+  leads and is not said twice.
+- An agent's row on the phones and an open ask everywhere name the project the same way, its mark
+  first. The phones' `@Chief` row is that header on one line: the project gives way, the role never.
+- A near-white logo with no ground of its own stands on a dark tile on Light, wherever it shows.
+- Leaving and ending are two words. `⌘W` closes an idle chat straight away, and leaves a
+  working, split, or `@Chief` chat so it keeps running, never asking. End stops an agent, and
+  asks only mid-turn. Both say so in a toast with Undo.
+- `⌃Tab` lists the recent chats while Ctrl is held. Held for 180 ms, `⌘` swaps the handles of
+  the rail's first nine chats for `⌘1` to `⌘9` at the row's right edge; at rest no row
+  shows a number.
+- A chat dragged from the rail over the stage shows one accent-tinted zone that says what letting
+  go does: open on the left or right, open here, or swap in here. Over the composer it goes in
+  the draft instead. Two chats is the most a split takes, so Desk in a split takes the place of the
+  other chat, with Undo.
+- A project's row shows three agents' faces at most, then `+N`. An agent's row says one thing about
+  how it stands: on a live call, making sound, its turn's mark, asleep until a time, or what it
+  runs in the background, the first that holds. Its hover card says the rest, such as how long it
+  has waited.
 - The left rail is Thoughts, then PROJECTS. Hosts live only in the top bar's Devices gauge: a dot
   under strain, no count, faded with one healthy device. Its popover is a glance card,
   one-line device rows and Open Devices, never load tables.
-- A phone signed in to more than one org groups the rail's projects under quiet org headings:
-  the org's logo and name, no hairline, and rows keep their plain folder. A server that can't
-  be reached stays in the list with a hollow ring, one line on what brings it back and its last
-  sync dimmed, never an alarm colour. One org shows no headings.
+- A phone's drawer lists every project once, in the Mac rail's own order and never grouped by
+  org: an org's project wears the org's logo or letter where a personal one has its folder. Rows
+  are 38 points and tree rows 34, touching, so the whole width takes a tap. When a project's
+  server can't be reached the row stays with a hollow ring and a dimmed name, and one line under
+  the list says what brings it back, never an alarm colour. A project the org has put away or
+  stopped sharing keeps its place and its org, with its mark faded, and the row says "View
+  only", "Archived" or "Not shared any more" once in tertiary ink.
+- The terminal app's rail follows a project's name with its org's first letter on a chip, faint
+  once access is over, then how many repositories it has when there are several and there is
+  room. The name comes first, and a project no org holds has no chip.
+- Plan limits live behind the bar-graph icon at the right end of the right rail's footer, never as
+  a rail section. The icon wears the page icons' ink and never shows a level or a colour of its
+  own. Its popover lists one row per account: the agent, a masked email, then Session and Week as
+  a percent over the time to its refill, with no meters or bars. A model's own limit shows there
+  only as a red dot before the week from 90%. Header, rows and footer share one margin on both
+  sides. Accounts without limits wait behind a plain "N more accounts".
+- Pressing a row turns the popover to that account, with "All accounts" as the way back: its
+  plan and whether new chats start there, every limit with the hour it refills, then on a sunken
+  ground at the foot the resets it holds. Timed windows refill; a reset refills one now. A used
+  reset holds for five seconds beside its Undo before it is sent, even with the popover closed.
 - Terminals live on the right rail's Terminals page, its icon dotted red when something
-  failed: New terminal, Connect…, then PROCESSES (failed first) and SHELLS as one-line rows.
-  A machine reached over SSH is a terminal with its address, never a host.
+  failed: New terminal, Connect…, then PROCESSES (failed first), SHELLS and IN CHATS as one-line
+  rows. IN CHATS is there only while a chat's Desk holds a terminal: the command it runs (else its
+  shell), its port, its host when that is another one, and the chat's `@Name`. A running row offers
+  Stop and an idle one ×, never both. The Desk tab reads the same command and port.
+  A machine reached over SSH is a terminal with its address, never a host. Connect… lists the
+  SSH config's hosts, then "On your tailnet" while Tailscale runs: a dot, Online or Offline, and
+  Install Sikemux here behind the row's ⋯.
+- A shared process keeps its one line. The Tailscale mark and port stand in for its port when
+  only the tailnet can open it; an amber `Public` pill does when the internet can. Its links live
+  in a card beside the rail: private first with a QR code, then the public one, which asks in
+  amber before it opens. What stops a link is said in that card with the one thing that fixes it.
+- Amber on a link means the internet can open it, and nothing else. While any is open the top bar
+  wears an amber `Public` chip, whose popover ends it in one click.
+- ⌘T opens a terminal on the Desk of the chat in front, else in the project; New terminal always
+  means the project, so it drops its ⌘T hint while a chat is in front.
 - A terminal pane is the terminal alone. Two quiet things may float on it: Ask on a failed
   line, and `reading ×` while an agent may read it.
 - A command an agent suggests for a terminal is a card with one button: Run here, Paste over
@@ -44,28 +115,106 @@ made for other apps.
   when focused, no box or fill.
 - A Library card's picture shows the artifact's whole width from its top, in the
   theme worn, and follows the card's rounded corners inside its border.
+- An artifact's bar is its title and version, then Send pins, Share, Snip and `⋯`, led by Back to
+  Ask when a call brought it up. Star, Export, width, the default browser and clearing the pins
+  sit in `⋯`.
+- A Desk page shows one notice under its bar: the page's own dialog or sign-in, then a handover,
+  then an older version, then who sent it. The rest wait behind a dim "1 more notice".
 - A starred artifact has a filled amber star everywhere; one that isn't has the outline.
+- The Swarm opens on its map, a graph that lays itself out: a round node for each agent, its mark
+  inside a ring in the colour of its state, and `@Name` over its chat's title under it. Titles go
+  only when the map is too far out to read, and lines break off round words. It opens already
+  settled, moves only for a change or a drag, and draws nothing at rest. Pointing at a node keeps
+  it and what it is tied to and dims the rest. A click opens the chat, a right click its card.
+  What waits in line and the last Sync result sit in a strip above it.
 - Freeze all, the one control that stops everyone's work, is pressed and held; it
   fills while it is held.
 - Settings pages are one sheet, not stacked cards: each section is a spaced-capital
   label over a hairline, then hairline rows.
+- Each kind of setting has one home. Settings is you and this host, including
+  Notifications & limits (quiet hours, question batches, what agents may send). Project
+  Home is one project: its rules, memory, decisions and project settings; a host-wide
+  setting shows there only as one row with Open in Settings. Devices is the only list of
+  hosts and phones; Account says how many and offers Manage in Devices.
 - Several Sikemux servers draw as one. The rail and pickers never name a server; an org whose
   server can't be reached wears the muted ring and says why on hover, and what is already
   on this host stays usable.
 - Adding a server is one centred card that asks one thing at a time, starting with the work
   email. A Microsoft sign-in wears its own mark: a white button on dark, an outlined one on light.
-- Work's list is one unbroken feed: what needs the person first, then the rest newest first.
-  No headers, dividers or Show more: the filter chips and each row's state say the rest.
-  Snoozed calls show only under the Needs you chip.
+- Work's list is one unbroken feed: it runs by state, what needs the person first and Done last,
+  then newest first. No headers, dividers or Show more: the filter chips and each row's state
+  say the rest. The Needs you chip always shows, even at 0; snoozed calls show only under it.
+- Work that is done is one quiet, muted line that names no holder. Red is for Blocked alone;
+  a wait on CI, a check or other Work is Waiting, in secondary ink.
 - Work's search sits at the right of the header row, above its hairline, opposite the page's
   name. It gives way before the name does, and in the tightest pane rests as its glyph. The
   filter strip under it holds chips alone, which wrap in a split pane so none is ever cut off.
   A search works inside the picked chip and starts the list from its top, every chip stays put
   and counts matches, and snoozed or dropped Work that matches shows as a row, so a search
   never denies Work that is there.
+- A Work's page keeps the chat's own composer at its foot in every state, a chat open beside
+  it or not, and names who gets the words beside `+` and in the empty draft: `Answer @Nami` on
+  an open ask, else `Note to` its holder, whoever finished it, or @Chief when nobody has it.
+  Work a teammate has, and dropped Work, show none.
 - Work's STATE column is one plain label. Standing work that is watching or paused stays
   quiet (secondary and tertiary ink, no accent); its Triggers, Playbook and Runs show only
   when they hold something, so finite work wears none of that chrome.
+- A project is a name and a place to work; repositories are something it may have. With none,
+  nothing about git shows: no Changes row in the tree, no worktree switch, and Changes itself is
+  one calm line with a way to attach one, never a warning. With one, git reads as it always has.
+  With several, Changes is one scroll of them: a 40px row names each repository with its branch,
+  commits to move and its own Pull, Push and pull request, over its files. Those with changes come
+  first, a clean one is its row alone, files start shut so a large diff never buries the next
+  repository, and the names stay pinned while their files pass. Rows come from what the project
+  already knows; a repository is read only once it is in view. The bar pulls, pushes and fetches them all at once; one that is
+  refused says why under its own name, with **Pull and retry**, and the others still finish.
+- Files shows a project's only folder as a flat tree, under one line with its branch and how
+  much changed. Several repositories and folders are bold rows of one tree, the main one open,
+  each with its branch and a dot when it changed; hover opens a terminal there. The rail drops
+  Changes while no repository is here. Files stays while the project has files here or a
+  repository elsewhere to get, which its empty page offers with **Get the code…**.
+- Repositories this host has no copy of fold to one muted **Not on this host (N)** line under
+  Files and Changes, each offering **Clone** and **Link folder…** on hover.
+- Finder and `+` rows name the repository only when there are several to tell apart. A few
+  artifacts join the files of such a project; one with no folder searches its Library alone.
+- Home's branch chip counts instead with several repositories: `3/13 repos · 2 changed`.
+- New project asks for a name and offers no repository, a new one or existing ones, on one
+  small sheet. Settings keeps a project's repositories as rows under General. Main is a star,
+  as in Changes; detaching leaves the folder alone, so it asks nothing and offers Undo.
+- An org's projects sit in the one PROJECTS list with the person's own; a small quiet org mark is
+  the only difference. Only a project in the org's catalog wears it: any other keeps the green
+  folder, even in an org's workspace or with its board shared, and its tooltip says which. Code that isn't on this host is a muted line with **Get the code…**,
+  never an error, and a project with none of it here opens like any other.
+- Get the code… is one small sheet: the main repository is ticked, the rest are offered, and two
+  quiet rows under them link a folder already here or find code already on this host.
+- The first run asks one thing: sign in to your team, or start locally on this host, as two equal
+  tiles. A team's projects follow its sign-in, so nobody who joins one is asked for a folder.
+- What the org allows is one 40px line atop the project: read only, put away, no longer shared, or
+  kept on the org's own host. It is said once, in secondary ink, and nothing is taken off this
+  host for it. Work kept on the org's host hides what only runs here, such as New terminal.
+- A project without files is not a broken one: it opens on "No chats yet" with one New chat button,
+  and leaves out terminals, processes and file buttons rather than showing them empty.
+- A project whose code sits under an org's repositories but isn't in its catalog says so on that
+  same 40px line, `Local · not in <Org>`, neutral and never a warning, with **Publish** or
+  **Ask to add** as a filled button and a quiet way to put it away for good. Nothing in it waits
+  on the org.
+- What a project may do with an org is one short list, the same in the rail's menu, the project's
+  settings and Settings → Team; with several orgs each gets its own submenu. A way out names what
+  is kept: **Keep as my own**. Once asked, every one of them says **Cancel request** instead.
+- A project its org put away or stopped sharing leaves by **Close project**, the one way out any
+  project has, and asks first.
+- The org's other projects are never rows in the rail. They are in one sheet, **Browse <Org>
+  projects**: rows at least 48px high of name and one faint line, with at most two
+  buttons, and the last row in view cut in half when the list goes on.
+- What people ask of an org is the second tab of that sheet, **Requests**: what waits first, then
+  what was answered with its outcome as a tag. The same request in Asks is one card with
+  **Reject**, **Change & Approve…** and **Approve**, in that order, and leaves for everyone once
+  one person answers. Both name a request by what it is for, such as `Create Gift cards`.
+- Renaming a project changes its name, for everyone when an org holds it, and sits in its menu
+  and Settings. Renaming the folder is the pencil beside the path in Settings, nowhere else.
+- When repositories of a project are also projects in the rail, one 35px line under the tiles
+  says how many and offers to merge them; pointing at it lights their rows, and × keeps them
+  apart for good. Merging counts what comes along first, and its toast offers Undo.
 - Thoughts is a capture transcript, never an inbox: under each thought sits one quiet receipt
   line (`→`, the agent's mark, `@Chief · Project`, or `Saved`) that opens where it went. No
   standing buttons, filter chips or counts; what else can be done shows on hover. Every menu
@@ -73,11 +222,13 @@ made for other apps.
   `SEND NOTE TO`), never a bare list of projects. The page stands in the chat's column under
   the chat's own composer, takes files dropped anywhere on it, and shows sent ones as a chat does.
 - Chat transcript text is reading text at full ink; don't mute it.
+- On phones the transcript fades out over 20 under the header and above the composer, and only on
+  a side with more to scroll to.
 - An agent's work in a chat has three levels and never a fourth: one line, the flat trace it
   opens onto in place, and one opened output under a call. Nothing opens itself, and once a
   turn settles the reader's own press decides. Chat detail (`Quiet` default, `Compact`,
-  `Full`) sets how much stays in view: `Quiet` tucks thinking and routine tool calls behind
-  the line and always shows replies, questions, artifacts, failures, running subagents,
+  `Full`) sets how much stays in view: `Quiet` tucks thinking and every tool call, failed ones
+  too, behind the line and always shows replies, questions, artifacts, running subagents,
   changed files, account/compaction dividers and answered asks; `Compact` and `Full` drop
   the line and draw the same flat rows in place, a thought held to two lines in `Compact`
   and whole in `Full`.
@@ -85,12 +236,16 @@ made for other apps.
   line, then the person's answer beside a green check, with pictures sent along at their own
   shape. It opens in place onto the whole question as plain text. Nothing hangs outside the
   surface, nothing is boxed inside it, and the answer is said once.
+- `Open ask`, with the bell, opens an ask beside its chat from anywhere: the island, the bell,
+  a chat, Work or a Mac notification. An artifact's own `Open` opens the artifact. On the Asks
+  page, `Open chat` shows only when the asker's chat is not already beside it.
 - The fold line is one line live and settled, so nothing moves when a turn settles: a 17
   slot (the bare 3x3 living matrix while the turn works, the agent's mark once settled),
   then 12.5 medium words in quiet ink and a chevron right after them, over a 1px hairline
   the width of the column. Live, it says what the agent is doing and how long the turn has
   run (`Running pnpm test · 41s`, else `Working for 41s`), with one line of the latest
-  thought under the hairline until the reply starts, and `Waiting for you · 41s of work`
+  thought under the hairline until the reply starts (its newest finished sentence, the next
+  one rising in over it, each held long enough to read), and `Waiting for you · 41s of work`
   beside the mark when a question holds it. Settled, it says what the core counted in
   `fold.did`: the first two kinds as phrases, then the rest as a count (`Worked for 54s ·
   edited 2 files, ran 1 command, 3 more`), or `7 tool calls` when no kind has a name;
@@ -128,14 +283,40 @@ made for other apps.
 - A file path in a reply is one chip that wraps whole: its icon, the folder dimmed where the
   column has room (Mac), then the file name, in mono 12 on the raised surface with a strong
   border. A tap opens the file or shows the full path.
-- Voice lives in the surfaces already there, never in a box of its own inside one. Dictation
-  writes into the composer's text area (heard words in tertiary ink until kept) and the
-  composer's one row becomes discard, the level strip, the timer, keep and send, the strip in
-  `--text-secondary` and as wide as the room between; its hints sit outside the box. A live
-  call is one small floating card around an orb of fine luminous grains on Chladni lines, with
-  no disc or hard edge behind it; minimized, it is a one-line bar under the pane's header. The
-  orb and the level bars are one shader each on Mac and one canvas each on phones, and stop when
-  out of sight.
+- Voice lives in the surfaces already there, never in a box of its own inside one. Every
+  composer has the mic but Send to Teammate's one-line note; none changes size as it starts to
+  listen. Dictation writes into the composer's text area (heard words in tertiary ink until
+  kept) and the composer's one row becomes discard, the level strip, the timer, keep and send,
+  the strip in `--text-secondary` and as wide as the room between; its hints sit outside the
+  box, and only around a composer that has its context line under it. A live call is one small
+  floating card around an orb of fine luminous grains on Chladni lines, with no disc or hard
+  edge behind it; minimized, it is a one-line bar under the pane's header. The orb and the
+  level bars are one shader each on Mac and one canvas each on phones, and stop when out of
+  sight.
+- Quick dictation on iPhone is one short sheet over whatever is open, in the colours of the
+  host it speaks to: `Dictate to` and a project pill, the heard words at 17, the level strip,
+  one quiet line saying where the audio stands, then Discard beside a filled Stop & Review.
+  The pill opens its projects in place of the words and listening goes on. While the sheet
+  holds speech only its own buttons close it, and its words land in the composer unsent.
+  It closes any sheet already open, and the app lock covers it. Opening the chat can be
+  cancelled; the words stay in the sheet.
+- Outside the app, dictation is one filled microphone: a widget, a control, and a 28 circle at
+  the end of the Live Activity's header, never a row of its own.
+- Quick dictation on Android is one sheet over whatever is on screen: what it is doing and the
+  timer, the level strip, the heard words in tertiary ink, the project it goes to as one pill,
+  then Discard and `Stop & review`. While the phone or the app is locked it shows only the
+  state, timer and strip, never a project, host or word. It never sends: the words land in the
+  chat's composer. A host that says no never costs the recording: the sheet keeps it and offers
+  another try or another project. When HyperOS blocks the lock screen tile, one dismissible
+  banner above home says so and leads to Voice settings.
+- The composer's box has a neutral edge: `--border` at rest, `--border-strong` while it is
+  written or spoken in, never the accent, YOLO included. Its one `+` opens a menu of what can go
+  with the message, files or a folder and the Stash, and wears the count of new Stash items.
+- The line under the composer is words, not chips: one size, one grey, set apart by space, with
+  no pill, fill or hairline, each brightening on hover. On the left the host, only when more than
+  one is linked, then the project until the first message, then the branch; on the right who
+  asked, what is scheduled and the account. A new chat's host, project and account are one step
+  brighter. When both sides don't fit, the right one takes a second row; nothing is dropped.
 - The composer's primary control (Send, Stop, Speak) is `--text-primary` with dark ink, never
   the accent; `--live` marks only a call that is on.
 - On a phone's sign-in screens, Continue on an address the person types is filled with the
@@ -144,6 +325,34 @@ made for other apps.
 - Colours come from the tokens, so every theme looks right.
 - UI icons are Lucide's, copied into `shared/ui/Icons.tsx` on its 24 grid at
   stroke 2 with round ends; a glyph Lucide lacks is drawn the same way.
+
+## Web console
+
+app.sikemux.com's account and org pages are the same design in a browser: `server/app/src/kit`
+holds the tokens (`theme.css`) and every shared part (`kit.css`, `index.ts`). A page is made of
+those parts and has no colours or sizes of its own.
+
+- **Frame.** A 56px strip of workspaces on `--surface-strip` (the mark, you, a hairline, your orgs,
+  add), a 232px sidebar on `--surface-side`, then one 1040px column centred on `--surface`, so a
+  title keeps its left edge from page to page. On account, settings, policy and billing pages
+  the cards stop at 820px, from that same edge. The sidebar folds to icons, on its own from 701 to
+  900px. At 700px and under the strip lies along the top with add always in view, and pages move to
+  a bar along the bottom, the rest behind More. What waits for the person is counted in the accent
+  beside the page's name, and is a dot where there's no room for the name.
+- **Ground.** Flat surfaces and hairlines, sign-in included. No canvas, grain or picture.
+- **Tables** are cards that open on their column headers. Search, filters and counts sit above the
+  card, never in it. A narrow table folds columns into the line under the name rather than scroll.
+- **One solid button** a page or dialog, in the text's colour. Cancel is a quiet button. A
+  destructive step asks in a dialog; what can't be done yet is dimmed, with the reason beside it.
+- **Loading** draws the page's own title, search and headers at once, and `--bone` shapes at the
+  height of what they stand for. A circle stands only for a person.
+- **Dialogs**, menus and drawers sit on `--surface-overlay`; a dialog has the 14px radius and
+  opens over `--veil`. A radio is a fixed 18px circle, whatever text is beside it.
+- **Light and dark** are one ramp under the same names. In light, cards are white with
+  `--shadow-card`, and `--accent` deepens to `#7450c7` to stay readable. Account's Appearance picks
+  Dark, Light or System for that browser, set before the first paint. Shared chats and pages stay
+  dark.
+- An email address is masked wherever it isn't being typed.
 
 ## Tokens
 
@@ -171,9 +380,9 @@ the palette the core resolves from it (`theme::apply`), and every token above de
 - **Window transparency & pane backdrops.** Below full opacity (`window_opacity < 1.0`)
   every surface follows the shared four-tier opacity ladder in `app/src/see_through.rs` (applied to
   `Tokens` by `app/src/theme.rs`): window ground at `t`, every primary pane (`ui::panel`,
-  `ui::pane_frame` / `app/assets/shaders/pane_fill.wgsl`, `desk::frame`, Settings, Playbook) and inactive tab
-  at one unified step deeper (`t^3`) with zero double-stacking (`rows::card_fill` clears),
-  lifted/inset in-pane surfaces (composer, bubbles, active tab, cards, inputs, wells) one
+  `ui::pane_frame` / `app/assets/shaders/pane_fill.wgsl`, `desk::frame`, Settings, Playbook) and inactive desk
+  page at one unified step deeper (`t^3`) with zero double-stacking (`rows::card_fill` clears),
+  lifted/inset in-pane surfaces (composer, bubbles, active page, cards, inputs, wells) one
   step denser (`t^1.5`), and floating overlays (`--surface-overlay`, tooltips, toasts,
   sticky headers) kept dense (`0.90 + 0.10 * t`, with backdrop blur on small floating
   popovers) for legibility. All tiers converge to

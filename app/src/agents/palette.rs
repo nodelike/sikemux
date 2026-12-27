@@ -74,10 +74,13 @@ impl Workbench {
                         }
                         _ => PermissionMode::WorkspaceWrite,
                     };
-                    bench.target().open_new_chat(
+                    bench.open_chat_where_it_runs(
+                        bench.place(),
                         launcher.to_owned(),
-                        project.clone(),
+                        &project,
                         Some(launch_mode),
+                        (None, None),
+                        cx,
                     );
                 } else if let Some(launcher) = key.strip_prefix(SIGN_IN) {
                     sign_in(bench, launcher, window, cx);

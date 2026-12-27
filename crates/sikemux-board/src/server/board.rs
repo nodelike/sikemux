@@ -71,6 +71,7 @@ pub mod grader;
 pub mod hand_off;
 mod handlers;
 mod key;
+pub mod merge;
 mod migrate;
 mod mutations;
 pub mod own_writes;
@@ -90,6 +91,34 @@ pub use ask_links::{
     card_exists, link_ask, on_ask_answered, on_ask_snooze_changed, on_ask_withdrawn,
     working_card_id,
 };
+
+/// Records a bounded `WorkingStateStore` auto-watermark for a settled worker group barrier.
+#[allow(clippy::too_many_arguments)]
+pub fn record_barrier_watermark(
+    core: &Core,
+    project: &str,
+    work_id: u64,
+    group_id: &str,
+    outcome: &str,
+    settled_count: usize,
+    total_count: usize,
+    summary: Option<&str>,
+) -> bool {
+    let key = core.boards().state.locked().key(project);
+    core.boards()
+        .working_state
+        .record_barrier_watermark(
+            &key,
+            work_id,
+            group_id,
+            outcome,
+            settled_count,
+            total_count,
+            summary,
+            epoch_ms(),
+        )
+        .is_ok()
+}
 pub use handlers::*;
 pub use mutations::{
     add_card, add_for_trigger, change_card, check_passed, ci_card, claim_card, committed,
@@ -100,8 +129,8 @@ pub use runs::on_agent_turn_ended;
 pub use views::{
     agent_card, asked_for_name, attach_recording, card_line, cards_done_since, goal_of,
     goals_to_name, open_person_requests, ticket_of_agent, titles, told_to_teammate, unnamed_goals,
-    wants_name, Adding, AddingExt, BoardTicketParamsExt, Changes, Dropping, GoalRef,
-    OpenPersonRequest, Summary,
+    wants_name, working_state_snapshot, Adding, AddingExt, BoardTicketParamsExt, Changes, Dropping,
+    GoalRef, OpenPersonRequest, Summary,
 };
 
 use mutations::*;
@@ -346,6 +375,34 @@ impl Board {
         (self.cards.iter())
             .filter(|card| card.owner_id() == Some(agent) && card.status != CardStatus::Done)
             .max_by_key(|card| card.work_rank())
+    }
+
+    /// The sole active in-progress card held by `agent` on this board, if any.
+    pub fn unique_active_card(&self, agent: &str) -> Option<&Card> {
+        let mut active = self.cards.iter().filter(|card| {
+            card.listed()
+                && card.dropped.is_none()
+                && card.status == CardStatus::Progress
+                && (card.owner_id() == Some(agent)
+                    || card
+                        .asked
+                        .as_ref()
+                        .is_some_and(|asked| asked.owners.iter().any(|h| h.agent == agent)))
+        });
+        match (active.next(), active.next()) {
+            (Some(card), None) => Some(card),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_other_progress_card_owned_by(&self, exclude_id: u64, agent: &str) -> bool {
+        self.cards.iter().any(|card| {
+            card.id != exclude_id
+                && card.listed()
+                && card.dropped.is_none()
+                && card.status == CardStatus::Progress
+                && card.owner_id() == Some(agent)
+        })
     }
 
     /// Finds the best Finite Work card matching any key in `keys` (open/active first, then
@@ -958,5 +1015,6 @@ impl super::part::Part for Boards {
     fn flush(&self) {
         self.writer.flush();
         self.chat_goals.flush();
+        self.working_state.flush();
     }
 }

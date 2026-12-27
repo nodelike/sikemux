@@ -76,7 +76,9 @@ impl Workbench {
             let _ = self.bring_latest(None, cx);
             return;
         };
-        let target = self.target();
+        let Some((target, project)) = self.work_target(self.place(), &project, cx) else {
+            return;
+        };
         let opening =
             target.request_typed::<call::OpenChief>(sikemux_calls::chief::OpenChiefParams {
                 project: project.clone(),
@@ -138,7 +140,7 @@ impl Workbench {
     }
 
     /// The front agent, while its desk is open on its pages.
-    pub(super) fn front_pages(&self, cx: &App) -> Option<String> {
+    pub(crate) fn front_pages(&self, cx: &App) -> Option<String> {
         let (tab, _, agent) = self.front_agent()?;
         self.desk_of(&tab, &agent)?;
         (self.stored_desk_kind(&agent, cx) == DeskKind::Pages).then_some(agent)
@@ -333,13 +335,18 @@ impl Workbench {
     /// Closes what the desk holding the keys shows, its page or its simulator, and says whether
     /// it had one to close; elsewhere, ⌘W closes the tab as it would anywhere else.
     pub fn close_shown_page(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        let file_desk = self.front_agent().and_then(|(tab, _, agent)| {
+        let item_desk = self.front_agent().and_then(|(tab, _, agent)| {
             let desk = self.desk_of(&tab, &agent)?;
-            let keys_in_file = matches!(self.desks.read(cx).front.get(&agent),
-                Some(DeskItem::File(path)) if self.editors.read(cx).has_keys(path, window, cx));
-            (keys_in_file || self.panes.focused.as_deref() == Some(desk.as_str())).then_some(agent)
+            let keys_in_item = match self.desks.read(cx).front.get(&agent) {
+                Some(DeskItem::File(path)) => self.editors.read(cx).has_keys(path, window, cx),
+                Some(DeskItem::Terminal { place, session, .. }) => {
+                    crate::terminal::focused(self) == Some(self.terminals.key(place, *session))
+                }
+                _ => false,
+            };
+            (keys_in_item || self.panes.focused.as_deref() == Some(desk.as_str())).then_some(agent)
         });
-        if let Some(agent) = file_desk {
+        if let Some(agent) = item_desk {
             if let Some(item) = self.desks.read(cx).front.get(&agent).cloned() {
                 self.close_desk_item(&agent, item, cx);
                 return true;
@@ -466,7 +473,7 @@ impl Workbench {
     }
 
     /// A desk opened on an agent with no pages starts on a blank one, ready for an address.
-    pub(super) fn open_first_page(&self, agent: &str, cx: &App) {
+    pub(super) fn open_first_page(&mut self, agent: &str, cx: &mut Context<Self>) {
         let Some(engine) = self.desks.read(cx).engine.clone() else {
             return;
         };
@@ -478,6 +485,12 @@ impl Workbench {
             .is_some_and(|strip| !strip.tabs.is_empty())
         {
             return;
+        }
+        if self.desk_kind(agent, cx) == DeskKind::Pages {
+            self.desks.update(cx, |desks, cx| {
+                desks.address_wanted = Some(agent.to_owned());
+                cx.notify();
+            });
         }
         let agent = agent.to_owned();
         let profile = self.default_tab_profile_for_agent(&agent);

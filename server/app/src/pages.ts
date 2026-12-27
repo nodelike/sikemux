@@ -9,15 +9,6 @@ const named = <Props>(pages: Promise<ComponentType<Props>>) =>
 export const AuditLogPage = lazy(() =>
   named(org().then((all) => all.AuditLogPage)),
 );
-export const DetailsPage = lazy(() =>
-  named(org().then((all) => all.DetailsPage)),
-);
-export const DomainsPage = lazy(() =>
-  named(org().then((all) => all.DomainsPage)),
-);
-export const GroupsPage = lazy(() =>
-  named(org().then((all) => all.GroupsPage)),
-);
 export const OrgBillingPage = lazy(() =>
   named(org().then((all) => all.OrgBillingPage)),
 );
@@ -27,7 +18,9 @@ export const PeoplePage = lazy(() =>
 export const PolicyPage = lazy(() =>
   named(org().then((all) => all.PolicyPage)),
 );
-export const ReposPage = lazy(() => named(org().then((all) => all.ReposPage)));
+export const SettingsPage = lazy(() =>
+  named(org().then((all) => all.SettingsPage)),
+);
 export const BillingPage = lazy(() =>
   named(moneyed().then((all) => all.BillingPage)),
 );

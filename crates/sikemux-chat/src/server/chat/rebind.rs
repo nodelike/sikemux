@@ -242,7 +242,11 @@ pub fn account_notice(from: Option<&str>, to: &ChatAccount, reason: &str) -> Val
 }
 
 pub fn error_message(message: impl std::fmt::Display) -> Value {
-    json!({ "message": message.to_string() })
+    let text = message.to_string();
+    if crate::acp::failure::sounds_offline(&text) {
+        return crate::acp::failure::Failure::lost_connection(text).payload(None);
+    }
+    json!({ "message": text })
 }
 
 #[cfg(test)]

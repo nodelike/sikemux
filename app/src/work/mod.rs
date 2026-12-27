@@ -1,5 +1,5 @@
-//! The desk's Work page: one feed of every Work, what needs the person first and the rest newest
-//! first, and a tab-free one-column memo for any one Work.
+//! The desk's Work page: one feed of every Work, what needs the person first and finished Work
+//! last, and a tab-free one-column memo for any one Work.
 
 mod list;
 mod memo;
@@ -19,16 +19,18 @@ use gpui_kit::{
 };
 use sikemux_calls::board::BoardUpdateParams;
 use sikemux_calls::call;
+use sikemux_calls::params::AskParams;
 use sikemux_calls::work::{
-    WorkCheckExternalParams, WorkPromoteRunParams, WorkRunNowParams, WorkRunsParams,
-    WorkSetLifecycleParams, WorkSetPausedParams,
+    WorkCheckExternalParams, WorkDetailParams, WorkPromoteRunParams, WorkRunNowParams,
+    WorkRunsParams, WorkSetLifecycleParams, WorkSetPausedParams,
 };
 use sikemux_view::calls::AnswerCallParams;
+use sikemux_view::now::AskSaid;
 use sikemux_view::work::{WorkLifecycle, WorkRun};
 
 use crate::calls::reply;
 use crate::workbench::Workbench;
-use model::{Lifecycle, Sources, WorkBoard, WorkItem, WorkState};
+use model::{Holder, Lifecycle, Sources, WorkBoard, WorkItem, WorkState};
 
 /// Activity lines shown before the earlier ones fold away.
 const EVENTS: usize = 5;
@@ -61,6 +63,15 @@ impl Room {
     }
 }
 
+/// Where the one button on a Work's memo leads.
+enum Source {
+    /// The ask waiting on the person, by call id.
+    Ask(String),
+    /// The chat of the agent that has it.
+    Chat(String),
+    Link(String),
+}
+
 pub(crate) fn install(cx: &mut App) {
     search::install(cx);
 }
@@ -88,6 +99,11 @@ pub struct Page {
     /// Each standing Work's recent runs, with the last run they were read after.
     runs: HashMap<String, (Option<u64>, Vec<WorkRun>)>,
     reading_runs: HashSet<String>,
+    /// What was asked for in each Work read so far, with when the Work last moved before that.
+    requests: HashMap<String, (u64, Rc<[AskSaid]>)>,
+    reading_requests: HashSet<String>,
+    /// The memo's request shows whole, with everything said under it.
+    request_open: bool,
     /// Where Activity sits among the memo's blocks, for the hand-off count to jump to.
     activity_at: usize,
     /// Last measured pane width in logical pixels, for responsive narrow/wide layout.
@@ -98,6 +114,8 @@ pub struct Page {
     /// What the list shows was just narrowed or widened, so it starts from its top again.
     to_top: bool,
     memo_scroll: ScrollHandle,
+    /// The words of the ask on the open memo.
+    ask: crate::calls::AskProse,
     focus: FocusHandle,
     _cards: Subscription,
 }
@@ -130,12 +148,16 @@ impl Page {
                 rules_open: false,
                 runs: HashMap::new(),
                 reading_runs: HashSet::new(),
+                requests: HashMap::new(),
+                reading_requests: HashSet::new(),
+                request_open: false,
                 activity_at: 0,
                 pane_width: Rc::new(Cell::new(0.)),
                 lines: Vec::new(),
                 list: ListState::new(0, ListAlignment::Top, gpui_kit::px(800.)),
                 to_top: false,
                 memo_scroll: ScrollHandle::new(),
+                ask: crate::calls::AskProse::new(cx),
                 focus: cx.focus_handle(),
                 _cards: cx.observe(&cards, |_, _, cx| cx.notify()),
             }
@@ -300,6 +322,60 @@ impl Page {
         (self.runs.get(&item.key)).map_or_else(Vec::new, |(_, runs)| runs.clone())
     }
 
+    /// What was asked for in `item`, first message first, reading it again once the Work moves;
+    /// none until the core has answered.
+    fn request_of(&mut self, item: &WorkItem, cx: &mut Context<Self>) -> Option<Rc<[AskSaid]>> {
+        let id = item.task?;
+        let since = item.since;
+        let held = self.requests.get(&item.key);
+        if held.is_none_or(|(read_at, _)| *read_at != since)
+            && self.reading_requests.insert(item.key.clone())
+        {
+            let (key, this, agent) = (
+                item.key.clone(),
+                cx.entity().downgrade(),
+                self.agent.clone(),
+            );
+            let asked_by_person = item.requester == Holder::You;
+            self.with_bench(cx, |bench, cx| {
+                let Some(project) = crate::calls::project_of(bench, &agent) else {
+                    return;
+                };
+                let at = bench.target();
+                cx.spawn(async move |_, cx| {
+                    let said = match asked_by_person {
+                        true => (at.request_typed::<call::AskSaid>(AskParams { project, id }))
+                            .await
+                            .unwrap_or_default(),
+                        false => (at.request_typed::<call::WorkDetail>(WorkDetailParams {
+                            project,
+                            work_id: id,
+                            run_limit: Some(1),
+                        }))
+                        .await
+                        .ok()
+                        .and_then(|detail| detail.item.details)
+                        .map(|text| AskSaid {
+                            at: since,
+                            text,
+                            images: Vec::new(),
+                            call: None,
+                        })
+                        .into_iter()
+                        .collect(),
+                    };
+                    let _ = this.update(cx, |page, cx| {
+                        page.reading_requests.remove(&key);
+                        page.requests.insert(key, (since, said.into()));
+                        cx.notify();
+                    });
+                })
+                .detach();
+            });
+        }
+        (self.requests.get(&item.key)).map(|(_, said)| said.clone())
+    }
+
     fn room(&self) -> Room {
         Room::of(self.pane_width.get())
     }
@@ -312,8 +388,39 @@ impl Page {
         (self.bench.upgrade()).and_then(|bench| bench.read(cx).picture())
     }
 
+    /// Everyone the memo can draw by their own face.
+    fn faces(&self, cx: &App) -> parts::Faces {
+        let Some(bench) = self.bench.upgrade() else {
+            return parts::Faces::default();
+        };
+        let bench = bench.read(cx);
+        parts::Faces {
+            me: bench.picture(),
+            agents: (bench.agent_by_id(&self.agent))
+                .map(|row| bench.agents_at(&row.place, &row.project))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Whether the agent that has `item` is in the middle of a turn.
+    fn is_live(&self, item: &WorkItem, cx: &App) -> bool {
+        (self.bench.upgrade().zip(item.agent.as_deref()))
+            .and_then(|(bench, agent)| bench.read(cx).agent_by_id(agent))
+            .is_some_and(|agent| agent.busy && agent.reachable)
+    }
+
     fn show(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let finished = (self.board(cx).find(&key))
+            .filter(|item| item.state == WorkState::Done && item.dropped.is_none())
+            .and_then(|item| item.task);
+        if let Some(id) = finished {
+            let agent = self.agent.clone();
+            self.with_bench(cx, |bench, _| {
+                crate::task_list::seen_finished(bench, &agent, id)
+            });
+        }
         self.open = Some(key);
+        self.request_open = false;
         self.activity_handoffs = false;
         self.activity_all = false;
         self.files_all = false;
@@ -373,9 +480,11 @@ impl Page {
         };
         let (id, option, label) = (id.clone(), option.to_owned(), choice.label.clone());
         let _ = self.bench.update(cx, |bench, cx| {
-            let work = (bench.call_at(&id)).is_some_and(|(_, call)| call.work.is_some());
-            if work {
-                return bench.take_work_call(&id, Some(&option), window, cx);
+            let request = bench
+                .call_at(&id)
+                .is_some_and(|(_, call)| call.settles_on_a_pick());
+            if request {
+                return bench.take_request_call(&id, Some(&option), window, cx);
             }
             let params = AnswerCallParams {
                 id,
@@ -481,38 +590,27 @@ impl Page {
         });
     }
 
-    /// Opens where a Work is done: a call on the Calls page, a local task on its sheet or chat,
-    /// or a safe external link (such as a teammate's open PR URL). Never opens a local board task
-    /// for a remote teammate item.
-    fn open_source(&self, item: &WorkItem, cx: &mut App) {
-        let is_teammate = item.key.starts_with("teammate:");
-        let (agent, call, task, external_url) = (
-            self.agent.clone(),
-            item.call.clone(),
-            (!is_teammate).then_some(item.task).flatten(),
-            item.external_url.clone(),
-        );
-        self.with_bench(cx, |bench, cx| {
-            if let Some(id) = call {
-                return bench.open_in_asks(&id, &agent, cx);
-            }
-            if let Some(id) = task {
-                let row = (crate::task_list::of_desk(bench, &agent)).and_then(|list| {
-                    (list.rows.iter())
-                        .find(|row| row.of == sikemux_view::task_list::TaskOf::Task { id })
-                        .cloned()
-                });
-                if let Some(row) = row {
-                    crate::task_list::open(bench, &agent, &row, cx);
-                }
-                return;
-            }
-            if let Some(url) = external_url
-                .as_deref()
+    /// The one place `item` opens at, or none when there is nowhere to go. The chat this page
+    /// already sits beside is nowhere new.
+    fn source_of(&self, item: &WorkItem) -> Option<Source> {
+        if let Some(call) = &item.call {
+            return Some(Source::Ask(call.clone()));
+        }
+        let chat = (item.agent.clone())
+            .filter(|agent| item.task.is_some() && *agent != self.agent)
+            .map(Source::Chat);
+        chat.or_else(|| {
+            (item.external_url.clone())
                 .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
-            {
-                cx.open_url(url);
-            }
+                .map(Source::Link)
+        })
+    }
+
+    fn open_source(&self, source: &Source, cx: &mut App) {
+        self.with_bench(cx, |bench, cx| match source {
+            Source::Ask(id) => bench.open_ask(id, cx),
+            Source::Chat(agent) => bench.open_agent(agent, cx),
+            Source::Link(url) => cx.open_url(url),
         });
     }
 
@@ -524,15 +622,35 @@ impl Page {
         });
     }
 
-    /// The composer that steers `item`, named for what it writes about.
-    fn steer_owner(&self, item: &WorkItem) -> Option<String> {
-        if let Some(id) = &item.call {
-            return Some(reply::owner(id));
+    /// The composer that writes about `item`, and what its empty draft says: its open ask's,
+    /// else one to whoever holds or finished it, else one to the chief. None while a teammate
+    /// has it, so words meant for them never land in an agent's chat.
+    fn writes_to(&self, bench: &Workbench, item: &WorkItem) -> Option<(String, String)> {
+        if item.with_teammate() {
+            return None;
         }
-        let task = item.task?;
-        (item.agent.as_deref())
-            .filter(|_| item.state != WorkState::WithOthers && item.dropped.is_none())
-            .map(|agent| reply::work_owner(task, agent))
+        if let Some(id) = &item.call {
+            let (_, call) = bench.call_at(id)?;
+            let hint = match call.is_work_request() || call.is_org_project_request() {
+                true => crate::calls::reply_hint(call, &[]).into(),
+                false => t!("Answer @{name}…", name = call.asker.name),
+            };
+            return Some((reply::owner(id), hint));
+        }
+        let task = item.task.filter(|_| item.dropped.is_none())?;
+        let held = (item.agent.as_deref()).and_then(|agent| bench.agent_by_id(agent));
+        let unheld = held.is_none() && item.state != WorkState::Done;
+        let to = held.or_else(|| {
+            let project = bench.agent_by_id(&self.agent)?.project;
+            let project = bench.projects().iter().find(|it| it.id == project)?;
+            bench.agent_by_id(crate::agents::chief_id(project)?)
+        })?;
+        let name = to.name.unwrap_or_default();
+        let hint = match unheld {
+            true => t!("Ask @{name} to take this work", name = name),
+            false => t!("Message @{name} about this work", name = name),
+        };
+        Some((reply::work_owner(task, &to.id), hint))
     }
 }
 
@@ -732,13 +850,16 @@ pub(crate) fn board_of(bench: &Workbench, agent: &str, cx: &App) -> WorkBoard {
     let calls = (bench.view_at(&bench.place()))
         .map(|view| {
             (view.calls.iter())
-                .filter(|call| call.project == folder && !cards.is_pending(&call.id))
+                .filter(|call| {
+                    call.project == folder && !cards.is_answered_optimistically(&call.id)
+                })
                 .collect()
         })
         .unwrap_or_default();
     model::project(Sources {
         tasks: crate::task_list::of_desk(bench, agent),
         calls,
+        pages: &bench.pages,
         today: start_of_today(),
     })
 }

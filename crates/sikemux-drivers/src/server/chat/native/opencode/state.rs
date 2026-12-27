@@ -392,7 +392,7 @@ impl Session {
                 effects
             }
             "session.compaction.failed" => {
-                let said = text(&data["error"], "message");
+                let said = error_message(&data["error"]);
                 let said = format!("Compaction failed: {said}");
                 self.compaction_ended("failed", Some(&said))
             }
@@ -600,10 +600,7 @@ impl Session {
     /// What went wrong, unless the turn was stopped or the provider would not answer it.
     fn failure(&self) -> Option<Failure> {
         let error = self.error.as_ref()?;
-        let message = error["message"]
-            .as_str()
-            .filter(|said| !said.is_empty())
-            .unwrap_or("OpenCode's turn failed");
+        let message = error_message(error);
         match text(error, "type") {
             "aborted" | "provider.content-filter" | "" => None,
             "provider.auth" => Some(Failure::sign_in(message)),
@@ -684,9 +681,136 @@ fn chunk(data: &Value, thinking: bool, said: &str) -> Value {
     })
 }
 
+fn error_body_detail(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+        let candidates = [
+            parsed.pointer("/error/message"),
+            parsed.pointer("/error/detail"),
+            parsed.get("error"),
+            parsed.get("detail"),
+            parsed.get("message"),
+        ];
+        for candidate in candidates.into_iter().flatten() {
+            if let Some(detail) = candidate.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(detail.to_owned());
+            }
+        }
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<!doctype") || lower.starts_with("<html") {
+        return None;
+    }
+    Some(trimmed.chars().take(400).collect())
+}
+
+fn error_message(error: &Value) -> String {
+    let base = error["message"]
+        .as_str()
+        .map(str::trim)
+        .filter(|said| !said.is_empty())
+        .unwrap_or("OpenCode's turn failed");
+    let detail = error
+        .pointer("/response/body")
+        .and_then(Value::as_str)
+        .and_then(error_body_detail)
+        .filter(|detail| !base.contains(detail.as_str()));
+    let status = error["status"].as_u64();
+    let has_status = |text: &str| status.is_some_and(|code| text.contains(&code.to_string()));
+    match (status, detail) {
+        (Some(code), Some(detail)) if !has_status(base) && !has_status(&detail) => {
+            if base == "OpenCode's turn failed" {
+                format!("HTTP {code}: {detail}")
+            } else {
+                format!("HTTP {code} {base}: {detail}")
+            }
+        }
+        (_, Some(detail)) => {
+            if base == "OpenCode's turn failed" {
+                detail
+            } else {
+                format!("{base}: {detail}")
+            }
+        }
+        (Some(code), None) if !has_status(base) => format!("HTTP {code}: {base}"),
+        _ => base.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_surfaces_http_status_and_provider_response_body() {
+        let mut session = Session::new("ses-1".to_owned(), PathBuf::from("/tmp"));
+        assert!(session.send(1).is_empty());
+        let _ = session.handle(&json!({
+            "type": "session.execution.started",
+            "data": { "sessionID": "ses-1" },
+        }));
+        let effects = session.handle(&json!({
+            "type": "session.execution.failed",
+            "data": {
+                "sessionID": "ses-1",
+                "error": {
+                    "type": "provider.server",
+                    "status": 507,
+                    "message": "Insufficient Storage",
+                    "response": {
+                        "body": "{\"detail\":\"Model 'Huihui-Qwen4-35B-A3B-abliterated-oQ3e-mtp' (17.66GB) does not fit under the dynamic memory ceiling (15.97GB)\"}"
+                    }
+                }
+            },
+        }));
+        let failure = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::End(1, TurnEnd::Failed { failure, .. }) => Some(failure),
+                _ => None,
+            })
+            .expect("turn failure");
+        assert_eq!(failure.kind, crate::acp::failure::FailureKind::Other);
+        assert!(failure.title.contains("507"), "{}", failure.title);
+        assert!(
+            failure.title.contains("dynamic memory ceiling (15.97GB)"),
+            "{}",
+            failure.title
+        );
+    }
+
+    #[test]
+    fn failure_keeps_plain_auth_error_unchanged() {
+        let mut session = Session::new("ses-1".to_owned(), PathBuf::from("/tmp"));
+        assert!(session.send(1).is_empty());
+        let _ = session.handle(&json!({
+            "type": "session.execution.started",
+            "data": { "sessionID": "ses-1" },
+        }));
+        let effects = session.handle(&json!({
+            "type": "session.execution.failed",
+            "data": {
+                "sessionID": "ses-1",
+                "error": {
+                    "type": "provider.auth",
+                    "message": "OAuth access token has been revoked."
+                }
+            },
+        }));
+        let failure = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::End(1, TurnEnd::Failed { failure, .. }) => Some(failure),
+                _ => None,
+            })
+            .expect("turn failure");
+        assert_eq!(failure.kind, crate::acp::failure::FailureKind::SignIn);
+        assert_eq!(failure.title, "OAuth access token has been revoked.");
+    }
 
     #[test]
     fn quiet_compaction_holds_compaction_over_until_execution_ends() {

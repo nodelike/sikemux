@@ -9,10 +9,15 @@ use std::env;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use sikemux_client::client::CoreClient;
+use sikemux_core::server::host_mode::ShedEnrollmentConfig;
+use sikemux_core::server::org_catalog::shed_auth::{
+    load_ed25519_keypair_from_file, parse_ed25519_keypair, parse_shed_ticket_json,
+    sign_shed_request_with_keypair, Ed25519KeyPair, ShedAuthHeaders,
+};
 use sikemux_core::server::org_catalog::{
     format_credential_output, parse_credential_input, parse_proxy_url_target,
 };
@@ -63,7 +68,7 @@ pub fn run_if_git_credential_helper() -> Option<i32> {
     Some(match git_credential(&args) {
         Ok(code) => code,
         Err(message) => {
-            eprintln!("git-credential-sikemux: {message}");
+            sikemux_hostkit::errln!("git-credential-sikemux: {message}");
             1
         }
     })
@@ -239,6 +244,85 @@ fn run_get(parsed: ParsedArgs) -> Result<i32, String> {
     Ok(0)
 }
 
+fn default_shed_data_dir() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("SIKEMUX_SHED_DATA_DIR") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    if let Some(base) = sikemux_process::paths::data_dir() {
+        return Some(base.join("sikemux-shed"));
+    }
+    sikemux_process::paths::home().map(|home| home.join(".sikemux-shed"))
+}
+
+fn is_shed_caller(delivery_path: &str) -> bool {
+    delivery_path == "shed"
+        || non_empty_env("SIKEMUX_SHED_ID").is_some()
+        || non_empty_env("SIKEMUX_SHED_TICKET").is_some()
+        || non_empty_env("SIKEMUX_SHED_PRIVATE_KEY").is_some()
+        || non_empty_env("SIKEMUX_SHED_KEY_FILE").is_some()
+}
+
+struct PreparedShedRequest {
+    endpoint: String,
+    body_bytes: Vec<u8>,
+    headers: ShedAuthHeaders,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_shed_git_token_request(
+    api_url: &str,
+    shed_id: &str,
+    private_key: &Ed25519KeyPair,
+    shed_ticket: Value,
+    org_id: &str,
+    project_id: &str,
+    repo_alias: Option<&str>,
+    repo_id: Option<&str>,
+    device_id: Option<&str>,
+    timestamp_secs: u64,
+) -> Result<PreparedShedRequest, String> {
+    if !shed_ticket.is_object() {
+        return Err("shedTicket must be a JSON object".to_owned());
+    }
+    let base = api_url.trim().trim_end_matches('/');
+    let endpoint = format!("{base}/ee/v1/orgs/{org_id}/projects/{project_id}/git-token");
+    let parsed_url = url::Url::parse(&endpoint)
+        .map_err(|error| format!("invalid git token API URL {endpoint:?}: {error}"))?;
+
+    let mut body = serde_json::Map::new();
+    body.insert("deliveryPath".into(), json!("shed"));
+    body.insert("shedTicket".into(), shed_ticket);
+    if let Some(alias) = repo_alias {
+        body.insert("repoAlias".into(), json!(alias));
+    }
+    if let Some(id) = repo_id {
+        body.insert("repoId".into(), json!(id));
+    }
+    if let Some(device) = device_id {
+        body.insert("deviceId".into(), json!(device));
+        body.insert("hostKey".into(), json!(device));
+    }
+
+    let body_bytes = serde_json::to_vec(&Value::Object(body))
+        .map_err(|error| format!("failed to encode git token request body: {error}"))?;
+    let headers = sign_shed_request_with_keypair(
+        shed_id,
+        private_key,
+        "POST",
+        parsed_url.path(),
+        timestamp_secs,
+        &body_bytes,
+    )?;
+
+    Ok(PreparedShedRequest {
+        endpoint,
+        body_bytes,
+        headers,
+    })
+}
+
 async fn fetch_git_token(
     parsed: &ParsedArgs,
     org_id: &str,
@@ -248,15 +332,19 @@ async fn fetch_git_token(
     delivery_path: &str,
     device_id: Option<&str>,
 ) -> Result<Value, String> {
-    let direct_token =
-        non_empty_env("SIKEMUX_AUTH_TOKEN").or_else(|| non_empty_env("SIKEMUX_SHED_TICKET"));
+    if is_shed_caller(delivery_path) {
+        return fetch_via_shed_http(parsed, org_id, project_id, repo_alias, repo_id, device_id)
+            .await;
+    }
+
+    let direct_token = non_empty_env("SIKEMUX_AUTH_TOKEN");
     let direct_api = parsed
         .api_url
         .clone()
         .or_else(|| non_empty_env("SIKEMUX_API_URL"));
 
     if let (Some(bearer), Some(api_url)) = (direct_token, direct_api) {
-        return fetch_via_http(
+        return fetch_via_bearer_http(
             &api_url,
             &bearer,
             org_id,
@@ -301,8 +389,91 @@ async fn fetch_git_token(
         .map_err(|error| error.to_string())
 }
 
+async fn fetch_via_shed_http(
+    parsed: &ParsedArgs,
+    org_id: &str,
+    project_id: &str,
+    repo_alias: Option<&str>,
+    repo_id: Option<&str>,
+    device_id: Option<&str>,
+) -> Result<Value, String> {
+    let shed_dir = default_shed_data_dir();
+    let enrolled = shed_dir.as_deref().and_then(ShedEnrollmentConfig::load);
+
+    let api_url = parsed
+        .api_url
+        .clone()
+        .or_else(|| non_empty_env("SIKEMUX_API_URL"))
+        .or_else(|| enrolled.as_ref().and_then(|cfg| cfg.api_url.clone()))
+        .ok_or_else(|| {
+            "missing API URL for Org Shed git-credential; set SIKEMUX_API_URL, --api-url, or enroll the Shed with --api-url".to_owned()
+        })?;
+    let shed_id = non_empty_env("SIKEMUX_SHED_ID")
+        .or_else(|| enrolled.as_ref().map(|cfg| cfg.shed_id.clone()))
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            "missing Org Shed id; set SIKEMUX_SHED_ID or enroll the Shed first".to_owned()
+        })?;
+    let ticket_raw = non_empty_env("SIKEMUX_SHED_TICKET").ok_or_else(|| {
+        "missing SIKEMUX_SHED_TICKET JSON object required for Org Shed git-token minting".to_owned()
+    })?;
+    let shed_ticket = parse_shed_ticket_json(&ticket_raw)?;
+
+    let keypair = if let Some(raw_key) = non_empty_env("SIKEMUX_SHED_PRIVATE_KEY") {
+        parse_ed25519_keypair(&raw_key)?
+    } else if let Some(key_file) = non_empty_env("SIKEMUX_SHED_KEY_FILE") {
+        load_ed25519_keypair_from_file(Path::new(&key_file))?
+    } else if let Some(default_key) = shed_dir.as_ref().map(|dir| dir.join("shed.key")) {
+        load_ed25519_keypair_from_file(&default_key).map_err(|error| {
+            format!(
+                "missing Org Shed Ed25519 signing key (set SIKEMUX_SHED_PRIVATE_KEY or SIKEMUX_SHED_KEY_FILE): {error}"
+            )
+        })?
+    } else {
+        return Err(
+            "missing Org Shed Ed25519 signing key; set SIKEMUX_SHED_PRIVATE_KEY or SIKEMUX_SHED_KEY_FILE".to_owned(),
+        );
+    };
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("system clock error: {error}"))?
+        .as_secs();
+
+    let prepared = build_shed_git_token_request(
+        &api_url,
+        &shed_id,
+        &keypair,
+        shed_ticket,
+        org_id,
+        project_id,
+        repo_alias,
+        repo_id,
+        device_id,
+        now_secs,
+    )?;
+
+    let client = reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .map_err(|error| format!("failed to create HTTP client: {error}"))?;
+
+    let response = client
+        .post(&prepared.endpoint)
+        .header("content-type", "application/json")
+        .header("x-sikemux-principal", &prepared.headers.principal)
+        .header("x-sikemux-timestamp", &prepared.headers.timestamp)
+        .header("x-sikemux-signature", &prepared.headers.signature)
+        .body(prepared.body_bytes)
+        .send()
+        .await
+        .map_err(|error| format!("git token broker request failed: {error}"))?;
+
+    parse_broker_response(response).await
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn fetch_via_http(
+async fn fetch_via_bearer_http(
     api_url: &str,
     bearer: &str,
     org_id: &str,
@@ -333,19 +504,18 @@ async fn fetch_via_http(
         .build()
         .map_err(|error| format!("failed to create HTTP client: {error}"))?;
 
-    let mut request = client
+    let response = client
         .post(&endpoint)
         .bearer_auth(bearer)
-        .json(&Value::Object(body));
-
-    if let Some(shed_id) = non_empty_env("SIKEMUX_SHED_ID") {
-        request = request.header("x-sikemux-principal", format!("shed:{shed_id}"));
-    }
-
-    let response = request
+        .json(&Value::Object(body))
         .send()
         .await
         .map_err(|error| format!("git token broker request failed: {error}"))?;
+
+    parse_broker_response(response).await
+}
+
+async fn parse_broker_response(response: reqwest::Response) -> Result<Value, String> {
     let status = response.status();
     if !status.is_success() {
         let code = status.as_u16();
@@ -446,6 +616,66 @@ mod tests {
         assert_eq!(
             resolve_target(&parsed, stdin),
             Ok(("org-9".into(), "proj-8".into(), None, Some("repo-7".into())))
+        );
+    }
+
+    #[test]
+    fn shed_git_token_request_uses_ed25519_headers_and_json_ticket_object() {
+        use sikemux_core::server::org_catalog::shed_auth::{
+            canonical_shed_request_message, public_key_bytes, verify_shed_signature,
+        };
+
+        let seed_hex = "42".repeat(32);
+        let keypair = parse_ed25519_keypair(&seed_hex).expect("ed25519 keypair");
+        let pubkey = public_key_bytes(&keypair);
+        let ticket = parse_shed_ticket_json(
+            r#"{"v":1,"ticketId":"tkt-1","shedId":"shed-eu-1","orgId":"org-1","projectId":"proj-2","signature":"sig"}"#,
+        )
+        .expect("ticket json");
+
+        let prepared = build_shed_git_token_request(
+            "https://ee.acme.internal/",
+            "shed-eu-1",
+            &keypair,
+            ticket.clone(),
+            "org-1",
+            "proj-2",
+            Some("terraform"),
+            Some("repo-tf"),
+            Some("dev-1"),
+            1_760_000_123,
+        )
+        .expect("build shed git token request");
+
+        assert_eq!(
+            prepared.endpoint,
+            "https://ee.acme.internal/ee/v1/orgs/org-1/projects/proj-2/git-token"
+        );
+        assert_eq!(prepared.headers.principal, "shed:shed-eu-1");
+        assert_eq!(prepared.headers.timestamp, "1760000123");
+
+        let canonical = canonical_shed_request_message(
+            "POST",
+            "/ee/v1/orgs/org-1/projects/proj-2/git-token",
+            1_760_000_123,
+            &prepared.body_bytes,
+        );
+        assert!(verify_shed_signature(
+            &pubkey,
+            &canonical,
+            &prepared.headers.signature
+        ));
+
+        let parsed_body: Value =
+            serde_json::from_slice(&prepared.body_bytes).expect("body is valid json");
+        assert_eq!(
+            parsed_body.get("deliveryPath").and_then(Value::as_str),
+            Some("shed")
+        );
+        assert_eq!(parsed_body.get("shedTicket"), Some(&ticket));
+        assert_eq!(
+            parsed_body.get("repoAlias").and_then(Value::as_str),
+            Some("terraform")
         );
     }
 }

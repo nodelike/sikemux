@@ -11,6 +11,7 @@ use crate::server::serving::ServeCore;
 use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -350,10 +351,30 @@ impl DeviceViewCore for Core {
                 .map(|launcher| (launcher.id.as_str(), launcher.provider.as_str()));
             workspace::launcher_for(ids, accounts.as_ref(), kind)
         });
+        let standalone_by_path: HashMap<PathBuf, sikemux_view::workspace::DuplicateProjectHint> =
+            workspace
+                .projects
+                .iter()
+                .filter(|project| {
+                    !project.space_home && !self.workspaces().is_managed_project(&project.path)
+                })
+                .map(|project| {
+                    let canonical = self.workspaces().canonical_path(&project.path);
+                    (
+                        canonical,
+                        sikemux_view::workspace::DuplicateProjectHint {
+                            project_id: project.id.clone(),
+                            project_name: project.name.clone(),
+                            path: project.path.clone(),
+                        },
+                    )
+                })
+                .collect();
         for project in &mut workspace.projects {
             let folder = project.path.to_string_lossy();
-            project.worktree_default =
-                preferences.agent_worktree_defaults.get(&*folder) == Some(&true);
+            project.worktree_default = preferences.agent_worktree_defaults.get(&*folder)
+                == Some(&true)
+                || self.workspaces().project_has_shared_repo(&project.id);
             let fresh = !workspace
                 .agents
                 .iter()
@@ -361,7 +382,28 @@ impl DeviceViewCore for Core {
             if fresh && preferred.is_some() {
                 project.launcher.clone_from(&preferred);
             }
-            (project.code_host, project.git) = self.git().shown(&folder);
+            for repo in &mut project.repos {
+                if let Some(repo_path) = repo.path.as_deref() {
+                    let repo_folder = repo_path.to_string_lossy();
+                    (repo.code_host, repo.git) = self.git().shown(&repo_folder);
+                    let canonical = self.workspaces().canonical_path(repo_path);
+                    repo.existing_project = standalone_by_path
+                        .get(&canonical)
+                        .filter(|hint| hint.project_id != project.id)
+                        .cloned();
+                } else {
+                    repo.code_host = None;
+                    repo.git = None;
+                    repo.existing_project = None;
+                }
+            }
+            let (code_host, git) = project
+                .primary_local_repo()
+                .map_or((None, None), |(primary, _)| {
+                    (primary.code_host.clone(), primary.git.clone())
+                });
+            project.code_host = code_host;
+            project.git = git;
             project.cloning = self.clones().of(&project.id);
         }
         (self.workspaces().reaches).follow(&mut workspace.projects);
@@ -459,6 +501,7 @@ impl DeviceViewCore for Core {
             swarm_safety: Some(super::swarm_safety::summary(self)),
             shed: self.host_mode().shed_meta(),
             voice_call: self.voice().active_call(),
+            org_creation: self.org_catalog_sync().creates_in(),
             thoughts_need_you: self.intake().receipts.needs_you_count(),
         };
         (view, moving)
@@ -752,6 +795,14 @@ fn stand_projects(
         });
         project.calls = open.clone().count() as u32;
         project.shared = super::shares::shared_org(core, &path);
+        if let Some(link) = project.org_project.as_mut() {
+            if let Some(org) = super::shares::known_org(core, &link.org_id) {
+                super::shares::name_link(link, &org);
+            }
+            project.org_affinity = None;
+        } else {
+            project.org_affinity = super::org_catalog::sync::compute_org_affinity(core, project);
+        }
         project.execution_lease = project
             .identity
             .as_deref()
@@ -796,12 +847,12 @@ pub(crate) fn title_chief_recents(core: &Core, chats: &mut [sikemux_view::device
         .map(|ran| format!("{}:{}", ran.provider, ran.session_id))
         .collect();
     for chat in chats {
-        let is_chief = chat
+        chat.chief = chat
             .agent_id
             .as_deref()
             .is_some_and(|id| chiefs.contains(id))
             || sessions.contains(&chat.id);
-        if is_chief {
+        if chat.chief {
             chat.title = sikemux_view::chat::CHIEF_ROLE.to_owned();
         }
     }

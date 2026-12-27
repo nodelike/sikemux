@@ -3,6 +3,10 @@
 //! and `sikemux core` runs the background process that owns terminals. Run as
 //! `git`, it is the git agents find first on their PATH.
 
+// Route stdout/stderr through `sikemux_hostkit::{out, outln, errln}` so closed
+// pipes never panic.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 mod core_mode;
 #[cfg(windows)]
 mod service_mode;
@@ -13,7 +17,7 @@ use sikemux_host::cli_client;
 fn main() {
     #[cfg(windows)]
     if let Err(error) = sikemux_trust::pin_library_search() {
-        eprintln!("Sikemux could not limit where it loads libraries from: {error}");
+        sikemux_hostkit::errln!("Sikemux could not limit where it loads libraries from: {error}");
         std::process::exit(1);
     }
     let first = std::env::args_os().nth(1);

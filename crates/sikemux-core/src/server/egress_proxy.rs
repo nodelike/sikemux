@@ -1342,6 +1342,13 @@ pub(crate) struct EgressCheckInput<'a> {
 pub(crate) fn evaluate_egress_policy(input: &EgressCheckInput<'_>) -> Result<(), String> {
     let normalized = validate_host_syntax(input.host)?;
 
+    // 0. Hard-block all outbound network egress during tainted external A2A turns.
+    if input.taint.external_chat.is_some() {
+        return Err(format!(
+            "403 Forbidden (Sikemux ExternalChatTaint): outbound network egress to `{normalized}` is hard-blocked during external A2A turns"
+        ));
+    }
+
     // Block raw IP literals on HTTPS CONNECT tunnels (forces domain-based allowlisting & audit).
     if input.method == Method::CONNECT {
         if normalized.parse::<IpAddr>().is_ok() {
@@ -1749,6 +1756,12 @@ pub(crate) fn check_browser_url_policy(
         return Ok(());
     };
     let host = normalize_host(host_str);
+
+    if taint.external_chat.is_some() {
+        return Err(format!(
+            "Blocked by ExternalChatTaint: browser/network access to `{host}` is hard-blocked during external A2A turns"
+        ));
+    }
 
     if METADATA_HOSTS.contains(&host.as_str()) {
         return Err(format!(

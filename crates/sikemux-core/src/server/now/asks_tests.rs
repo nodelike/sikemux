@@ -343,6 +343,7 @@ async fn non_dev_asked_work_completes_without_commit_and_clears_needs_you() {
         work: None,
         task_id: Some(msa_id),
         work_id: Some(format!("#{msa_id}")),
+        org_project_request: None,
     };
     let view = work_stream(
         &core,

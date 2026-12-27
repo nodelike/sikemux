@@ -8,6 +8,7 @@
 //! picture, and the core's remote access which account owns the host. A host
 //! with no browser signs in by a code approved elsewhere, and keeps no record.
 
+pub mod a2a;
 mod allowance;
 pub mod api;
 mod code;
@@ -26,10 +27,11 @@ use crate::server::workspace_state::WorkspaceParts;
 pub use allowance::{refresh as refresh_allowance, refresh_on as refresh_allowance_on};
 pub use code::{sign_in_by_code, sign_in_by_code_on};
 pub use orgs::{
-    autonomy_policy, autonomy_policy_verified, canonical_policy_payload, policy as org_policy,
-    refresh as refresh_orgs, refresh_on as refresh_orgs_on, verify_policy_record,
-    OrgAutonomyPolicyRecord, OrgPolicy, PolicySigningKeys, PolicyVerification,
-    DEFAULT_OFFLINE_GRACE_SECS,
+    autonomy_policy, autonomy_policy_verified, canonical_policy_payload,
+    fetch_logos_on as fetch_org_logos_on, policy as org_policy, policy_cached as org_policy_cached,
+    read_on as read_orgs_on, refresh as refresh_orgs, refresh_on as refresh_orgs_on,
+    verify_policy_record, OrgAutonomyPolicyRecord, OrgPolicy, PolicySigningKeys,
+    PolicyVerification, DEFAULT_OFFLINE_GRACE_SECS,
 };
 pub use server_config::load_and_apply as load_server_config;
 pub use sikemux_calls::account::AccountPictureParams;
@@ -116,6 +118,8 @@ pub struct Account {
     orgs_policy_reachable: AtomicBool,
     /// True when the persisted `orgs-policy.json` file was unreadable or corrupt on disk.
     orgs_policy_corrupt: AtomicBool,
+    /// Cached org collaboration policies indexed by org ID (`None` until first load).
+    org_policies: Mutex<Option<HashMap<String, OrgPolicy>>>,
     /// Cached org autonomy policies indexed by org ID (`None` until first load).
     autonomy_policies: Mutex<Option<HashMap<String, OrgAutonomyPolicyRecord>>>,
     /// Highest verified `policy_version` observed per org to prevent rollback attacks.
@@ -137,6 +141,7 @@ impl Default for Account {
             orgs_heard: AtomicBool::new(false),
             orgs_policy_reachable: AtomicBool::new(true),
             orgs_policy_corrupt: AtomicBool::new(false),
+            org_policies: Mutex::new(None),
             autonomy_policies: Mutex::new(None),
             max_policy_versions: Mutex::new(HashMap::new()),
             policy_signing_keys: Mutex::new(None),
@@ -187,6 +192,17 @@ impl Account {
 
     pub fn set_orgs_policy_corrupt(&self, corrupt: bool) {
         self.orgs_policy_corrupt.store(corrupt, Ordering::Release);
+    }
+
+    pub fn set_org_policies(&self, policies: HashMap<String, OrgPolicy>) {
+        *self.org_policies.locked() = Some(policies);
+    }
+
+    pub(crate) fn cached_org_policy(&self, org_id: &str) -> Option<OrgPolicy> {
+        let guard = self.org_policies.locked();
+        guard
+            .as_ref()
+            .map(|map| map.get(org_id).copied().unwrap_or_default())
     }
 
     pub fn set_autonomy_policies(&self, policies: HashMap<String, OrgAutonomyPolicyRecord>) {

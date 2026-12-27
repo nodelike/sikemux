@@ -8,6 +8,9 @@ struct SikemuxApp: App {
     init() {
         Hub.shared.deviceResolver = ServerRegistry.shared
         CrashReports.shared.start()
+        DictateOpening.open = { core, project in
+            Router.shared.openDictate(core: core, project: project, source: "app_intent")
+        }
     }
 
     var body: some Scene {
@@ -80,6 +83,12 @@ struct RootView: View {
             VoiceSettingsSheet()
         }
         .asksAboutInvites(when: settled && (!signedIn || lock.opened))
+        .notificationsOffer()
+        .quickDictation(
+            signedIn: signedIn, ready: signedIn && lock.opened && lock.phase == .open && hub.loaded, settled: settled
+        )
+        .accessibilityHidden(covered)
+        .overlay { if covered { LockCover() } }
         .showsToasts()
         .alert("New device on your account", isPresented: newDeviceShown, presenting: session.newDevice) { device in
             Button("Keep", role: .cancel) {}
@@ -102,6 +111,7 @@ struct RootView: View {
             if account.state != .loading { lock.follow(signedIn: account.isSignedIn || signedIn) }
         }
         .onChange(of: scene) { _, phase in
+            VoiceStore.shared.setAppActive(phase == .active)
             if phase == .active {
                 registry.foregroundAll()
             } else if phase == .background {
@@ -121,7 +131,6 @@ struct RootView: View {
                 if let url = Showcase.opening { Router.shared.open(url) }
             #endif
         }
-        .notificationsOffer()
         .task(id: signedIn) {
             guard signedIn else { return }
             ShareExtension.signIn()
@@ -132,6 +141,9 @@ struct RootView: View {
     }
 
     private var signedIn: Bool { account.isSignedIn || registry.hasSignedInServer }
+
+    /// The lock hides the app, its sheets too; before the first unlock `screens` asks by itself.
+    private var covered: Bool { signedIn && lock.opened && lock.phase != .open }
 
     private var settled: Bool { account.state != .loading || registry.hasSignedInServer }
 
@@ -162,7 +174,6 @@ struct RootView: View {
                             .navigationDestination(for: Route.self) { ScreenFor(route: $0) }
                     }
                 }
-                LockCover()
             }
         }
     }

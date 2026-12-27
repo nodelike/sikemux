@@ -29,7 +29,10 @@ struct DeliverableThumb: View {
     @State private var image: UIImage?
 
     private var loadKey: String {
-        "\(core ?? "")|\(item.pageId ?? "")|\(item.path ?? "")|\(item.kind.rawValue)"
+        let shownAt = core.flatMap { core in
+            item.pageId.flatMap { HostArtifacts.of(core).item($0)?.shownAt }
+        }
+        return "\(core ?? "")|\(item.pageId ?? "")|\(shownAt ?? 0)|\(item.path ?? "")|\(item.kind.rawValue)"
     }
 
     var body: some View {

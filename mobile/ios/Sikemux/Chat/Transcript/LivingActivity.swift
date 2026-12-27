@@ -98,7 +98,7 @@ struct LiveLine: Equatable {
     var doing: Doing?
     /// When the turn began.
     var since: Date
-    /// The start of its newest thought, until its reply begins.
+    /// The newest sentence it thought, until its reply begins.
     var peek: String?
 }
 
@@ -138,10 +138,7 @@ struct LiveTurnLine: View {
                 }
             }
             if !open, let peek = live.peek {
-                Text(peek)
-                    .font(Theme.ui(12))
-                    .foregroundStyle(palette.tertiary)
-                    .lineLimit(1)
+                ThoughtPeek(peek: peek)
                     .padding(.leading, TraceColumns.inset)
                     .padding(.bottom, 8)
             }
@@ -163,6 +160,48 @@ struct LiveTurnLine: View {
                     text: spent.map { String(localized: "Working for \($0)") } ?? String(localized: "Working"),
                     font: Theme.ui(12.5, .medium).monospacedDigit(), color: quiet)
             }
+        }
+    }
+}
+
+/// The latest thought in one line. The next sentence rises in over the last, which stays long enough to read.
+private struct ThoughtPeek: View {
+    @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var still
+    private static let read = 0.9
+    let peek: String
+    @State private var shown: String?
+    @State private var step = 0
+    @State private var since = Date.now
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            Text(shown ?? peek)
+                .font(Theme.ui(12))
+                .foregroundStyle(palette.tertiary)
+                .lineLimit(1)
+                .id(step)
+                .transition(
+                    .asymmetric(
+                        insertion: .offset(y: 10).combined(with: .opacity),
+                        removal: .offset(y: -10).combined(with: .opacity)))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .clipped()
+        .task(id: peek) { await advance() }
+    }
+
+    private func advance() async {
+        guard let shown, !ChatDetailFolding.sameSentence(shown, peek) else {
+            self.shown = peek
+            return
+        }
+        try? await Task.sleep(for: .seconds(max(0, Self.read + since.timeIntervalSinceNow)))
+        guard !Task.isCancelled else { return }
+        since = .now
+        withAnimation(still ? nil : .easeOut(duration: 0.22)) {
+            self.shown = peek
+            step += 1
         }
     }
 }

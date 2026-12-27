@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use iroh::{EndpointAddr, PublicKey, SecretKey};
+use sikemux_client::accounts::config::{ServerId, CLOUD_SERVER_ID};
 use sikemux_client::client::{ClientError, CoreClient, EventSink, Reply};
 use sikemux_client::join::{JoinHello, JoinReply};
 use sikemux_wire::accounts::protocol::{JoinTicket, Relay};
@@ -239,35 +240,85 @@ impl DeviceIdentity {
     }
 }
 
+fn parse_server_id(raw: &str) -> Result<ServerId, MobileError> {
+    ServerId::parse_id(raw).ok_or_else(|| invalid(format!("invalid server id: {raw}")))
+}
+
+#[cfg_attr(
+    not(any(target_os = "android", target_os = "ios", test)),
+    allow(dead_code)
+)]
+fn direct_cache_file_name(server_id: &ServerId) -> String {
+    if server_id.is_cloud() {
+        "sikemux-direct-hosts.json".to_owned()
+    } else {
+        format!("sikemux-direct-hosts-{}.json", server_id.as_str())
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn direct_cache_path(server_id: &ServerId) -> Option<PathBuf> {
+    let file_name = direct_cache_file_name(server_id);
+    #[cfg(target_os = "android")]
+    {
+        android::cache_dir().map(|dir| dir.join(file_name))
+    }
+    #[cfg(target_os = "ios")]
+    {
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Library/Caches").join(file_name))
+    }
+}
+
+/// Clears remembered direct host addresses for a removed server profile.
+#[uniffi::export]
+pub fn clear_server_direct_cache(server_id: String) {
+    let Some(server_id) = ServerId::parse_id(&server_id) else {
+        return;
+    };
+    sikemux_client::device::clear_direct_cache_for(&server_id);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if let Some(path) = direct_cache_path(&server_id) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 #[uniffi::export]
 impl Device {
-    /// Comes online as `identity`, reaching hosts through `relays`, best
-    /// first.
+    /// Comes online as `identity` on Sikemux Cloud, reaching hosts through
+    /// `relays`, best first.
     #[uniffi::constructor]
     pub async fn create(
         identity: Arc<DeviceIdentity>,
         relays: Vec<RelaySetting>,
     ) -> Result<Arc<Self>, MobileError> {
+        Self::create_for_server(CLOUD_SERVER_ID.to_owned(), identity, relays).await
+    }
+
+    /// Comes online as `identity` bound strictly to `server_id`'s relays and
+    /// direct-host cache. Self-hosted servers refuse to bind with empty relays
+    /// so no traffic falls back to Sikemux Cloud.
+    #[uniffi::constructor]
+    pub async fn create_for_server(
+        server_id: String,
+        identity: Arc<DeviceIdentity>,
+        relays: Vec<RelaySetting>,
+    ) -> Result<Arc<Self>, MobileError> {
+        let server_id = parse_server_id(&server_id)?;
         #[cfg(target_os = "android")]
         {
             android::ensure_context().map_err(|message| MobileError::Connection { message })?;
-            if let Some(dir) = android::cache_dir() {
-                sikemux_client::device::set_direct_cache_path(
-                    dir.join("sikemux-direct-hosts.json"),
-                );
-            }
         }
-        #[cfg(target_os = "ios")]
-        if let Some(home) = std::env::var_os("HOME") {
-            sikemux_client::device::set_direct_cache_path(
-                PathBuf::from(home).join("Library/Caches/sikemux-direct-hosts.json"),
-            );
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if let Some(path) = direct_cache_path(&server_id) {
+            sikemux_client::device::set_direct_cache_path_for(&server_id, path);
         }
         let key = identity.key.clone();
-        let relays = sikemux_client::device::usable(relays_from(relays));
-        let online =
-            on_runtime(async move { sikemux_client::device::Device::bind(key, relays).await })
-                .await??;
+        let relays = sikemux_client::device::usable_for_server(&server_id, relays_from(relays));
+        let online = on_runtime(async move {
+            sikemux_client::device::Device::bind_for_server(server_id, key, relays).await
+        })
+        .await??;
         Ok(Arc::new(Self {
             online: Arc::new(online),
         }))

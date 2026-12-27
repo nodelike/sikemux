@@ -24,6 +24,10 @@ export default defineConfig(
     extends: [reactHooks.configs.flat["recommended-latest"]],
   },
   {
+    files: ["app/public/**"],
+    languageOptions: { globals: { ...globals.browser } },
+  },
+  {
     // The chat view came from the desktop app, whose checks never ran the React Compiler's rules.
     files: ["app/src/chat/**"],
     rules: {

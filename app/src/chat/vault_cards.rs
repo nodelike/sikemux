@@ -663,7 +663,7 @@ fn render_request_card(
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let color = vault_ui::category_color(req.category, &t);
+    let color = t.text_secondary;
     let who = vault_ui::format_actor(&req.agent_name);
     let req_id = req.id.clone();
 
@@ -1147,7 +1147,7 @@ fn render_approval_card(
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let color = vault_ui::category_color(app.category, &t);
+    let color = t.text_secondary;
     let who = vault_ui::format_actor(&app.agent_name);
     let app_id = app.id.clone();
     let domain = if app.domain.is_empty() {

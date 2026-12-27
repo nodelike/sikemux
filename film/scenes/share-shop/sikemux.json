@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "tasks": [
+    { "id": "web", "label": "pnpm dev", "command": "PORT=3000 node scripts/serve.mjs", "port": 3000 },
+    { "id": "admin", "label": "pnpm admin", "command": "PORT=5173 HOSTS=local node scripts/serve.mjs", "port": 5173 },
+    { "id": "worker", "label": "pnpm worker", "command": "sh scripts/worker.sh" }
+  ]
+}

@@ -206,6 +206,11 @@ pub(crate) async fn sign_in_finish(
 ) -> CoreResult<ServerAccountView> {
     let server = resolve_server(core, &params.server_id)?;
     let _account = account::sign_in_finished_on(&server).await?;
+    // Whoever waited for this asks for the organizations' projects next.
+    if let Some(orgs) = account::read_orgs_on(core, &server).await {
+        let (core, server) = (core.clone(), server.clone());
+        tokio::spawn(async move { account::fetch_org_logos_on(&core, &server, orgs).await });
+    }
     hooks::connect_on(core, server.clone());
     core.changed(What::Read(Topic::Account));
     Ok(server.to_view())
@@ -230,6 +235,7 @@ pub(crate) async fn sign_out(
     share::stop_all_on(core, &server);
     account::sign_out_on(core, &server, peer).await?;
     core.vault().orgs().clear_server(&server.server_id);
+    super::memory::mirror::wipe_server(core, server.server_id.as_str());
     core.changed(What::Read(Topic::Account));
     Ok(())
 }
@@ -254,6 +260,7 @@ pub(crate) async fn remove(
 
     remote::teardown_server(core, &server).await;
     core.vault().orgs().clear_server(&server_id);
+    super::memory::mirror::wipe_server(core, server_id.as_str());
 
     if let Some(root_dir) = &server.root_dir {
         let _ = tokio::fs::remove_dir_all(root_dir).await;
@@ -424,18 +431,45 @@ mod tests {
         )
         .unwrap();
 
-        // Bind a board-shared project via canonical path, look up via symlink path.
-        let _shared_info =
+        use crate::server::workspace_state::WorkspaceParts;
+        // Bind an active org-catalog project via canonical path, look up via symlink path.
+        let shared_info =
             workspace::add_project(&core, AddProjectParams::at(ee_shared_proj.clone()))
                 .await
                 .unwrap();
-        crate::server::board::person_share(
-            &core,
-            ee_shared_proj.to_string_lossy().into_owned(),
-            Some(ee_org),
-        )
-        .await
-        .unwrap();
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == shared_info.id) {
+                    p.identity = Some(sikemux_view::workspace::org_project_identity(
+                        &ee_org,
+                        "op-shared",
+                    ));
+                    p.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
+                        org_id: ee_org.clone(),
+                        org_name: None,
+                        org_logo: None,
+                        org_project_id: "op-shared".into(),
+                        slug: "shared".into(),
+                        role: sikemux_calls::org_catalog::ProjectRole::Contributor,
+                        can_write: true,
+                        can_manage: false,
+                        can_approve_production: false,
+                        git_permission: sikemux_calls::org_catalog::GitPermission::Write,
+                        org_sync_state: sikemux_view::org_catalog::OrgSyncState::Active,
+                        execution_policy: None,
+                        access_source: Some(
+                            sikemux_calls::org_catalog::ProjectAccessSource::Direct,
+                        ),
+                        via_break_glass: false,
+                        vault_epoch: Some(1),
+                        last_synced_at: Some(1),
+                        paused: false,
+                        discoverable: false,
+                    });
+                }
+                Ok(())
+            })
+            .unwrap();
 
         for path in [
             ee_space_proj.as_path(),

@@ -9,12 +9,44 @@
     },
     {
         "id": "palette.files",
-        "label": "Open file or request palette",
-        "detail": "Files in projects, or what the plugin in front offers",
+        "label": "Open file",
+        "detail": "Files in the current project",
         "category": "Workspace",
         "mac": "Meta+KeyP",
         "other": "Ctrl+KeyP",
         "otherInTerminal": "Ctrl+Alt+KeyP"
+    },
+    {
+        "id": "window.new",
+        "label": "New window",
+        "detail": "Open another window over the same projects and agents",
+        "category": "Workspace",
+        "mac": "Meta+Alt+KeyN",
+        "other": "Ctrl+Alt+Shift+KeyN"
+    },
+    {
+        "id": "window.close",
+        "label": "Close window",
+        "detail": "Close this window; its agents and tabs keep running",
+        "category": "Workspace",
+        "mac": "Meta+Alt+KeyW",
+        "other": "Ctrl+Alt+Shift+KeyW"
+    },
+    {
+        "id": "window.openSpace",
+        "label": "Open workspace in new window…",
+        "detail": "A window that keeps to one workspace",
+        "category": "Workspace",
+        "mac": null,
+        "other": null
+    },
+    {
+        "id": "window.openProject",
+        "label": "Open project in new window…",
+        "detail": "A window that keeps to one project",
+        "category": "Workspace",
+        "mac": null,
+        "other": null
     },
     {
         "id": "settings.toggle",
@@ -44,8 +76,8 @@
     },
     {
         "id": "session.open",
-        "label": "Open project, host or plugin",
-        "detail": "Pick from projects, SSH hosts and plugins in one list",
+        "label": "Open project or host",
+        "detail": "Pick from projects and SSH hosts in one list",
         "category": "Workspace",
         "mac": "Meta+Shift+KeyO",
         "other": "Ctrl+Alt+KeyO"
@@ -68,8 +100,8 @@
     },
     {
         "id": "session.close",
-        "label": "Close session",
-        "detail": "Close the project, host or terminal session in front, asking first if agents would stop",
+        "label": "Close project",
+        "detail": "Close the project, host or terminal in front, asking first if agents would stop",
         "category": "Workspace",
         "mac": "Meta+Shift+KeyW",
         "other": "Ctrl+Shift+KeyQ"
@@ -108,8 +140,8 @@
     },
     {
         "id": "agent.new",
-        "label": "New agent",
-        "detail": "Start the agent you launched last in this project, ready to type to",
+        "label": "New chat",
+        "detail": "Start a new chat with the current agent, ready to type to",
         "category": "Agents",
         "mac": "Meta+KeyN",
         "other": "Ctrl+KeyN",
@@ -168,7 +200,7 @@
     {
         "id": "terminal.new",
         "label": "New terminal",
-        "detail": "A terminal tab in this project, another login on this host, or a new terminal under Terminals",
+        "detail": "A terminal on the Desk of the chat in front, else a tab in this project, another login on this host, or a new terminal under Terminals",
         "category": "Panes",
         "mac": "Meta+KeyT",
         "other": "Ctrl+KeyT",
@@ -176,8 +208,8 @@
     },
     {
         "id": "session.command",
-        "label": "Focus Terminals",
-        "detail": "Jump to the terminal under Terminals",
+        "label": "Focus standalone terminals",
+        "detail": "Switch to the standalone terminals strip",
         "category": "Panes",
         "mac": "Meta+Ctrl+KeyT",
         "other": "Ctrl+Alt+Digit1"
@@ -281,8 +313,8 @@
     },
     {
         "id": "pane.close",
-        "label": "Close",
-        "detail": "Close the page, file, pane or tab in front, asking first if an agent is mid-turn",
+        "label": "Close or leave",
+        "detail": "Close an idle chat, page, file or terminal, or leave a working, split or @Chief chat",
         "category": "Panes",
         "mac": "Meta+KeyW",
         "other": "Ctrl+KeyW",
@@ -291,7 +323,7 @@
     {
         "id": "window.nextArea",
         "label": "Next area",
-        "detail": "Move the keys to the next area: the side rail, the view in front, the tab rail",
+        "detail": "Move the keys to the next area: the left rail, the view in front, the right rail",
         "category": "Navigation",
         "mac": "F6",
         "other": "F6"
@@ -306,112 +338,112 @@
     },
     {
         "id": "window.previous",
-        "label": "Previous tab",
-        "detail": "Move one tab left along the strip",
+        "label": "Previous page or tab",
+        "detail": "The desk's previous page when the desk is in front, else the project's previous tab",
         "category": "Navigation",
         "mac": "Meta+Shift+BracketLeft",
         "other": "Ctrl+PageUp"
     },
     {
         "id": "window.next",
-        "label": "Next tab",
-        "detail": "Move one tab right along the strip",
+        "label": "Next page or tab",
+        "detail": "The desk's next page when the desk is in front, else the project's next tab",
         "category": "Navigation",
         "mac": "Meta+Shift+BracketRight",
         "other": "Ctrl+PageDown"
     },
     {
         "id": "tab.previous",
-        "label": "Previous of the same kind",
-        "detail": "The previous desk page, agent, file or terminal, whichever is in front",
+        "label": "Previous recent chat",
+        "detail": "Step back up the list of recent chats and tabs while Ctrl is held",
         "category": "Navigation",
         "mac": "Ctrl+Shift+Tab",
         "other": "Ctrl+Shift+Tab"
     },
     {
         "id": "tab.next",
-        "label": "Next of the same kind",
-        "detail": "The next desk page, agent, file or terminal, whichever is in front",
+        "label": "Next recent chat",
+        "detail": "List recent chats and tabs, and step down them while Ctrl is held",
         "category": "Navigation",
         "mac": "Ctrl+Tab",
         "other": "Ctrl+Tab"
     },
     {
         "id": "tab.goto1",
-        "label": "Tab 1",
-        "detail": "Jump to tab 1 in the strip",
+        "label": "Chat 1 in the rail",
+        "detail": "Open the first chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit1",
         "other": "Ctrl+Digit1"
     },
     {
         "id": "tab.goto2",
-        "label": "Tab 2",
-        "detail": "Jump to tab 2 in the strip",
+        "label": "Chat 2 in the rail",
+        "detail": "Open the second chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit2",
         "other": "Ctrl+Digit2"
     },
     {
         "id": "tab.goto3",
-        "label": "Tab 3",
-        "detail": "Jump to tab 3 in the strip",
+        "label": "Chat 3 in the rail",
+        "detail": "Open the third chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit3",
         "other": "Ctrl+Digit3"
     },
     {
         "id": "tab.goto4",
-        "label": "Tab 4",
-        "detail": "Jump to tab 4 in the strip",
+        "label": "Chat 4 in the rail",
+        "detail": "Open the fourth chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit4",
         "other": "Ctrl+Digit4"
     },
     {
         "id": "tab.goto5",
-        "label": "Tab 5",
-        "detail": "Jump to tab 5 in the strip",
+        "label": "Chat 5 in the rail",
+        "detail": "Open the fifth chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit5",
         "other": "Ctrl+Digit5"
     },
     {
         "id": "tab.goto6",
-        "label": "Tab 6",
-        "detail": "Jump to tab 6 in the strip",
+        "label": "Chat 6 in the rail",
+        "detail": "Open the sixth chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit6",
         "other": "Ctrl+Digit6"
     },
     {
         "id": "tab.goto7",
-        "label": "Tab 7",
-        "detail": "Jump to tab 7 in the strip",
+        "label": "Chat 7 in the rail",
+        "detail": "Open the seventh chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit7",
         "other": "Ctrl+Digit7"
     },
     {
         "id": "tab.goto8",
-        "label": "Tab 8",
-        "detail": "Jump to tab 8 in the strip",
+        "label": "Chat 8 in the rail",
+        "detail": "Open the eighth chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit8",
         "other": "Ctrl+Digit8"
     },
     {
         "id": "tab.goto9",
-        "label": "Last tab",
-        "detail": "Jump to the last tab in the strip",
+        "label": "Chat 9 in the rail",
+        "detail": "Open the ninth chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit9",
         "other": "Ctrl+Digit9"
     },
     {
         "id": "space.goto1",
-        "label": "Workspace 1",
-        "detail": "Show workspace 1 in the side rail",
+        "label": "All workspaces",
+        "detail": "Show every project across all workspaces in the left rail",
         "category": "Navigation",
         "mac": "Ctrl+Digit1",
         "other": "Ctrl+Shift+Digit1"
@@ -419,7 +451,7 @@
     {
         "id": "space.goto2",
         "label": "Workspace 2",
-        "detail": "Show workspace 2 in the side rail",
+        "detail": "Show workspace 2 in the left rail",
         "category": "Navigation",
         "mac": "Ctrl+Digit2",
         "other": "Ctrl+Shift+Digit2"
@@ -427,7 +459,7 @@
     {
         "id": "space.goto3",
         "label": "Workspace 3",
-        "detail": "Show workspace 3 in the side rail",
+        "detail": "Show workspace 3 in the left rail",
         "category": "Navigation",
         "mac": "Ctrl+Digit3",
         "other": "Ctrl+Shift+Digit3"
@@ -435,7 +467,7 @@
     {
         "id": "space.goto4",
         "label": "Workspace 4",
-        "detail": "Show workspace 4 in the side rail",
+        "detail": "Show workspace 4 in the left rail",
         "category": "Navigation",
         "mac": "Ctrl+Digit4",
         "other": "Ctrl+Shift+Digit4"
@@ -443,7 +475,7 @@
     {
         "id": "space.goto5",
         "label": "Workspace 5",
-        "detail": "Show workspace 5 in the side rail",
+        "detail": "Show workspace 5 in the left rail",
         "category": "Navigation",
         "mac": "Ctrl+Digit5",
         "other": "Ctrl+Shift+Digit5"
@@ -451,7 +483,7 @@
     {
         "id": "space.goto6",
         "label": "Workspace 6",
-        "detail": "Show workspace 6 in the side rail",
+        "detail": "Show workspace 6 in the left rail",
         "category": "Navigation",
         "mac": "Ctrl+Digit6",
         "other": "Ctrl+Shift+Digit6"
@@ -459,7 +491,7 @@
     {
         "id": "space.goto7",
         "label": "Workspace 7",
-        "detail": "Show workspace 7 in the side rail",
+        "detail": "Show workspace 7 in the left rail",
         "category": "Navigation",
         "mac": "Ctrl+Digit7",
         "other": "Ctrl+Shift+Digit7"
@@ -467,7 +499,7 @@
     {
         "id": "space.goto8",
         "label": "Workspace 8",
-        "detail": "Show workspace 8 in the side rail",
+        "detail": "Show workspace 8 in the left rail",
         "category": "Navigation",
         "mac": "Ctrl+Digit8",
         "other": "Ctrl+Shift+Digit8"
@@ -475,15 +507,15 @@
     {
         "id": "space.goto9",
         "label": "Workspace 9",
-        "detail": "Show workspace 9 in the side rail",
+        "detail": "Show workspace 9 in the left rail",
         "category": "Navigation",
         "mac": "Ctrl+Digit9",
         "other": "Ctrl+Shift+Digit9"
     },
     {
         "id": "session.lastUsed",
-        "label": "Switch to last-used session",
-        "detail": "Toggle back to the session you used immediately before this one",
+        "label": "Switch to last-used project",
+        "detail": "Toggle back to the project you used immediately before this one",
         "category": "Navigation",
         "mac": "Meta+Alt+KeyU",
         "other": "Ctrl+Alt+KeyU"
@@ -508,24 +540,24 @@
     },
     {
         "id": "session.next",
-        "label": "Next session",
-        "detail": "Cycle forward through sessions; hold Control to keep choosing",
+        "label": "Next project",
+        "detail": "Cycle forward through projects; hold Control to keep choosing",
         "category": "Navigation",
         "mac": "Ctrl+Backquote",
         "other": "Ctrl+Backquote"
     },
     {
         "id": "session.previous",
-        "label": "Previous session",
-        "detail": "Cycle backward through sessions",
+        "label": "Previous project",
+        "detail": "Cycle backward through projects",
         "category": "Navigation",
         "mac": "Ctrl+Shift+Backquote",
         "other": "Ctrl+Shift+Backquote"
     },
     {
         "id": "session.nextGroup",
-        "label": "Next session group",
-        "detail": "Cycle through project, SSH, cloud and command groups",
+        "label": "Switch between projects and terminals",
+        "detail": "Switch between the project list and standalone terminals",
         "category": "Navigation",
         "mac": "Ctrl+Alt+Backquote",
         "other": "Ctrl+Alt+Backquote"
@@ -533,7 +565,7 @@
     {
         "id": "window.files",
         "label": "Focus files",
-        "detail": "Jump to the files window",
+        "detail": "Jump to the files view",
         "category": "Navigation",
         "mac": "Meta+KeyE",
         "other": "Ctrl+KeyE",
@@ -541,16 +573,16 @@
     },
     {
         "id": "window.terminal",
-        "label": "Focus terminal",
-        "detail": "Jump to the terminal window",
+        "label": "Focus project terminal",
+        "detail": "Bring the project's terminal forward, or open one",
         "category": "Navigation",
         "mac": "Meta+Alt+Digit2",
         "other": "Ctrl+Alt+Digit2"
     },
     {
         "id": "window.git",
-        "label": "Focus Git",
-        "detail": "Jump to the Git window",
+        "label": "Show Changes",
+        "detail": "Jump to the Changes view",
         "category": "Navigation",
         "mac": "Meta+Alt+Digit3",
         "other": "Ctrl+Alt+Digit3"
@@ -565,8 +597,8 @@
     },
     {
         "id": "window.playbook",
-        "label": "Playbook",
-        "detail": "Open the project's Playbook: its rules, landing and what runs with nobody asking",
+        "label": "Home",
+        "detail": "Open the project's Home: its rules, landing and what runs with nobody asking",
         "category": "Navigation",
         "mac": "Meta+Alt+Digit6",
         "other": "Ctrl+Alt+Digit6"
@@ -582,15 +614,15 @@
     {
         "id": "window.mods",
         "label": "Mods",
-        "detail": "Open the mods that show in the project on the tab rail, to open one or ask an agent for a new one",
+        "detail": "Open the mods that show in the project on the right rail, to open one or ask an agent for a new one",
         "category": "Navigation",
         "mac": "Meta+Alt+Digit9",
         "other": "Ctrl+Alt+Digit9"
     },
     {
         "id": "window.tasks",
-        "label": "Tasks",
-        "detail": "Open the project's tasks on the nearest agent's desk: what waits on you, what finished and what is moving",
+        "label": "Work",
+        "detail": "Open the project's Work on the nearest agent's desk: what waits on you, what finished and what is moving",
         "category": "Navigation",
         "mac": "Meta+Alt+Digit7",
         "other": "Ctrl+Alt+Digit7"

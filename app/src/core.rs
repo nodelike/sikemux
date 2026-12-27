@@ -12,8 +12,8 @@ pub use sikemux_hostkit::login_item::IDENTIFIER;
 pub use target::{typed_call, CallError, Method, Part, Streaming, Target};
 pub(crate) use types::paths_affect_folder;
 pub use types::{
-    Ask, ChatAsk, ChatNews, Detection, Link, NewChat, RemoteAsk, RestartPhase, Screenful,
-    TerminalAsk, Update, Watch,
+    Ask, Asks, ChatAsk, ChatAttached, ChatNews, Detection, Link, NewChat, RemoteAsk, RestartPhase,
+    Screenful, Seat, TerminalAsk, Update, Watch,
 };
 
 use std::collections::HashMap;
@@ -40,7 +40,6 @@ use self::hosts::{
 };
 use self::streams::Streams;
 use crate::hosts::Place;
-use crate::reads::Read;
 use crate::retry::Backoff;
 
 /// Restricts agent CLI discovery to PATH when running against an isolated core socket.
@@ -64,7 +63,10 @@ pub fn start(home: Home) -> Link {
         .name("core".into())
         .spawn(move || {
             crate::thread_priority::interactive();
-            let runtime = tokio::runtime::Builder::new_current_thread()
+            let workers =
+                std::thread::available_parallelism().map_or(2, |count| count.get().clamp(2, 4));
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
                 .enable_all()
                 .on_thread_start(crate::thread_priority::interactive)
                 .build()
@@ -72,7 +74,10 @@ pub fn start(home: Home) -> Link {
             runtime.block_on(run(home, updates_tx, asks_rx));
         })
         .expect("core thread");
-    Link { updates, asks }
+    Link {
+        updates,
+        asks: asks.into(),
+    }
 }
 
 const SHUT_DOWN_ANSWER: Duration = Duration::from_secs(20);
@@ -270,7 +275,10 @@ async fn run(
                                 }
                             }
                             Some(ClientEvent::Event(Event::Notice { title, body, agent_id, goal })) => {
-                                let _ = updates.send(Update::Notice { title, body, agent: agent_id, goal });
+                                let _ = updates.send(Update::Notice { title, body, agent: agent_id, goal, ask: None });
+                            }
+                            Some(ClientEvent::Event(Event::AskNotice { title, body, agent_id, call_id })) => {
+                                let _ = updates.send(Update::Notice { title, body, agent: agent_id, goal: None, ask: Some(call_id) });
                             }
                             Some(ClientEvent::Event(Event::FocusAgent { agent_id })) => {
                                 let _ = updates.send(Update::FocusAgent(agent_id));
@@ -280,7 +288,7 @@ async fn run(
                             }
                             Some(ClientEvent::Event(Event::Network { change })) => {
                                 if change != NetworkChange::Offline {
-                                    let again: Vec<Read> = failed.locked().drain().collect();
+                                    let again: Vec<Seat> = failed.locked().drain().collect();
                                     for (&key, watch) in watches.here.iter().filter(|(key, _)| again.contains(key)) {
                                         read(&client, key, watch, (&current, &failed), &updates);
                                     }
@@ -304,7 +312,7 @@ async fn run(
                                     remote_on = Some(status.enabled);
                                     start_at_login(&home, remote_on);
                                 }
-                                let _ = updates.send(Update::Remote(Box::new(status)));
+                                let _ = updates.send(Update::Remote(status));
                             }
                             Some(ClientEvent::Event(Event::Chat { agent_id, seq, changes })) => {
                                 let changes = crate::chat::changes::read(changes);
@@ -331,7 +339,7 @@ async fn run(
                                 } else if topic == Topic::HandingOver {
                                     handing_over.expect_for(HANDOVER_WINDOW);
                                 }
-                                for (&key, watch) in watches.here.iter().filter(|(&key, watch)| watch.moved_by(key, topic, project.as_deref(), paths.as_deref())) {
+                                for (&key, watch) in watches.here.iter().filter(|(&key, watch)| watch.moved_by(key.read, topic, project.as_deref(), paths.as_deref())) {
                                     read(&client, key, watch, (&current, &failed), &updates);
                                 }
                                 let _ = updates.send(Update::Changed { place: Place::This, topic, project, paths });
@@ -374,12 +382,12 @@ async fn run(
                                 let _ = updates.send(Update::HostReach(host, true));
                             }
                             Some(Happened::Lost(host)) => {
+                                let _ = updates.send(Update::HostReach(host.clone(), false));
                                 for &key in watches.hosts.get(&host).into_iter().flat_map(HashMap::keys) {
-                                    let _ = updates.send(Update::Refused(Place::Account(host.clone()), key, format!("{host} is out of reach")));
+                                    let _ = updates.send(key.hand(Update::Refused(Place::Account(host.clone()), key.read, format!("{host} is out of reach"))));
                                 }
                                 host_streams.remove(&host);
                                 waiting_terminals.remove(&host);
-                                let _ = updates.send(Update::HostReach(host, false));
                             }
                             Some(Happened::Event(host, event)) => match *event {
                                 ClientEvent::Grid { stream, frame } => {
@@ -406,7 +414,7 @@ async fn run(
                                         .get(&host)
                                         .into_iter()
                                         .flatten()
-                                        .filter(|(&key, watch)| watch.moved_by(key, topic, project.as_deref(), paths.as_deref()));
+                                        .filter(|(&key, watch)| watch.moved_by(key.read, topic, project.as_deref(), paths.as_deref()));
                                     for (&key, watch) in changed {
                                         read_on(&linked, &host, key, watch, &current, &updates);
                                     }
@@ -429,6 +437,7 @@ async fn run(
                                 read(&client, key, watch, (&current, &failed), &updates);
                             }
                             Some(Ask::Unwatch(key)) => watches.remove(None, key),
+                            Some(Ask::WindowClosed(window)) => watches.close_window(window),
                             Some(Ask::RegisterWindow) => {
                                 let client = client.clone();
                                 tokio::spawn(async move {
@@ -445,13 +454,13 @@ async fn run(
                             }
                             Some(Ask::AnswerWindow(call_id, answer)) => client.answer_window(call_id, answer),
                             Some(Ask::WindowOpenClosed(call_id)) => client.window_open_closed(call_id),
-                            Some(Ask::Answer { read, params }) => {
+                            Some(Ask::Answer { seat, params }) => {
                                 let (client, updates) = (client.clone(), updates.clone());
                                 tokio::spawn(async move {
-                                    let _ = updates.send(match client.call(read.method(), params).await {
-                                        Ok(value) => Update::Read(Place::This, read, value),
-                                        Err(error) => Update::Refused(Place::This, read, error.to_string()),
-                                    });
+                                    let _ = updates.send(seat.hand(match client.call(seat.read.method(), params).await {
+                                        Ok(value) => Update::Read(Place::This, seat.read, value),
+                                        Err(error) => Update::Refused(Place::This, seat.read, error.to_string()),
+                                    }));
                                 });
                             }
                             Some(Ask::On(host, ask)) => match *ask {
@@ -478,15 +487,15 @@ async fn run(
                                         }
                                     });
                                 }
-                                Ask::Answer { read, params } => {
+                                Ask::Answer { seat, params } => {
                                     let (linked, updates) = (linked.clone(), updates.clone());
                                     tokio::spawn(async move {
-                                        let answer = call_linked(&linked, &host, read.method(), params).await;
+                                        let answer = call_linked(&linked, &host, seat.read.method(), params).await;
                                         let place = Place::Account(host);
-                                        let _ = updates.send(match answer {
-                                            Ok(value) => Update::Read(place, read, value),
-                                            Err(error) => Update::Refused(place, read, error.into()),
-                                        });
+                                        let _ = updates.send(seat.hand(match answer {
+                                            Ok(value) => Update::Read(place, seat.read, value),
+                                            Err(error) => Update::Refused(place, seat.read, error.into()),
+                                        }));
                                     });
                                 }
                                 Ask::Request(method, reply) => {
@@ -647,7 +656,9 @@ async fn run(
                                         Ok(status) => {
                                             let _ = updates.send(Update::Remote(Box::new(status)));
                                         }
-                                        Err(error) => eprintln!("sikemux: the core refused a remote access change: {error}"),
+                                        Err(error) => {
+                                            let _ = updates.send(Update::RemoteError(error.to_string()));
+                                        }
                                     }
                                 });
                             }
@@ -812,6 +823,7 @@ async fn wait_to_start_every(
                     watches.set(None, key, watch);
                 }
                 Some(Ask::Unwatch(key)) => watches.remove(None, key),
+                            Some(Ask::WindowClosed(window)) => watches.close_window(window),
                 Some(Ask::Chat(ask)) => {
                     refuse_chat_ask(ask, "Sikemux core is not running".to_owned(), updates);
                 }

@@ -43,6 +43,13 @@ pub(crate) fn name_of(session: &SessionInfo) -> String {
         .unwrap_or_else(|| t!("Terminal").to_owned())
 }
 
+/// What a terminal on a chat's desk is called: the command it runs now, else its shell.
+pub(crate) fn desk_name_of(session: &SessionInfo) -> String {
+    (session.command.clone())
+        .or_else(|| session.shell.clone())
+        .unwrap_or_else(|| name_of(session))
+}
+
 /// Whether the process a terminal ran ended badly, and not because it was stopped.
 pub(crate) fn process_failed(session: &SessionInfo) -> bool {
     let exit = session.exit.as_ref();
@@ -350,7 +357,7 @@ pub(super) fn quote(
 ) {
     let chat_place = match &to {
         Recipient::Agent(agent) => bench.chat_target(agent).place().clone(),
-        Recipient::NewChat { .. } => bench.place(),
+        Recipient::NewChat { place, .. } => place.clone(),
     };
     // An agent names a terminal by its number, which means another one on another host.
     let known = (chat_place == bench.terminals.place(id)).then_some(id.session);
@@ -394,15 +401,24 @@ pub(super) fn quote(
 }
 
 impl Workbench {
-    /// Brings the terminal out on `agent`'s desk, beside its chat. A desk shows only this host's.
+    /// Brings the terminal out on `agent`'s desk, beside its chat, when both live on the same host.
     pub(crate) fn show_beside(&mut self, agent: &str, id: TermKey, cx: &mut Context<Self>) {
-        let here = |place: &Place| *place == Place::This;
-        if !here(&self.terminals.place(id)) || !here(self.chat_target(agent).place()) {
+        let place = self.terminals.place(id);
+        if place != *self.chat_target(agent).place() {
             return;
         }
         let title = session_info(self, id).map_or_else(|| t!("Terminal").to_owned(), name_of);
         let session = id.session;
-        self.put_on_desk(agent, DeskItem::Terminal { session, title }, true, cx);
+        self.put_on_desk(
+            agent,
+            DeskItem::Terminal {
+                place,
+                session,
+                title,
+            },
+            true,
+            cx,
+        );
     }
 
     /// The terminals open here whose readers, end or connection `view` changes.

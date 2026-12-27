@@ -1,0 +1,6 @@
+<resources>
+  <color name="sikemux_mic_ground">#F2060607</color>
+  <color name="sikemux_mic_edge">#1FFFFFFF</color>
+  <color name="sikemux_mic_ink">#E7E5EF</color>
+  <color name="sikemux_mic_secondary">#B3B2BA</color>
+</resources>

@@ -18,7 +18,7 @@ expression: text
                             │   Teardown       terminal.rs   A guard restores the screen on exit and on panic          │ A …/sikemux-tui/src/ui/transcript.rs
  ▾ PROJECTS ────────────────│                                                                                          │
                             │   ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄   │
- ● sikemux               !1 │     rust                                                                                 │ …/src/server/local_peer.rs ───────────
+ ● sikemux  N  2 repos   !1 │     rust                                                                                 │ …/src/server/local_peer.rs ───────────
  │                          │     fn tui_identity(pid: u32) -> LocalIdentity {                                         │  ··· 184 unchanged lines ···
  ├ ◎ Agents               3 │         let from_agent = callers::agent_of(pid).is_some();                               │ 185       if matches_app_path {
  │                          │         LocalIdentity { peer: if from_agent { Peer::Local } else { Peer::App },          │ 186           return LocalIdentity {
@@ -28,7 +28,7 @@ expression: text
                             │                                                                                          │ 190       }
  ● sikemux-front          1 │   │ Clippy next, then the snapshot pass at four terminal sizes.                          │ 191 -     // TUI fell through to…
                             │                                                                                          │ 191 +     if matches_tui {
- ◦ benchnode                │   ● 2 tool calls ›                                                                       │ 192 +         return tui_identity(pid…
+ ◦ benchnode  N             │   ● 2 tool calls ›                                                                       │ 192 +         return tui_identity(pid…
                             │                                                                                          │ 193 +     }
                             │   ◆ Run cargo clippy -p sikemux-tui --all-targets                                        │ 194       LocalIdentity {
                             │                                                                                         ┃│

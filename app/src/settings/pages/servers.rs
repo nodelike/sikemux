@@ -18,7 +18,7 @@ use crate::settings::index::Page::Servers;
 use crate::settings::index::{section, Entry};
 use crate::settings::rows;
 use crate::theme::{
-    self, Tokens, SPACE_1H, SPACE_2, SPACE_2H, SPACE_4, TEXT_2XS, TEXT_2XS_H, TEXT_SM, TEXT_XS,
+    self, Tokens, SPACE_1H, SPACE_2, SPACE_2H, SPACE_4, TEXT_2XS_H, TEXT_SM, TEXT_XS,
 };
 use crate::toast;
 use crate::ui::{self, MenuRow};
@@ -129,20 +129,6 @@ fn tile(server: &ServerAccountView, cx: &App) -> AnyElement {
         .bg(t.surface_raised)
         .border(theme::border())
         .border_color(t.border)
-        .into_any_element()
-}
-
-fn default_badge(cx: &App) -> AnyElement {
-    let t = Tokens::get(cx);
-    div()
-        .flex_none()
-        .px(SPACE_1H)
-        .rounded(theme::radius_1())
-        .border(theme::border())
-        .border_color(t.border)
-        .text_size(theme::ui_text(TEXT_2XS))
-        .text_color(t.text_tertiary)
-        .child(t!("Default"))
         .into_any_element()
 }
 
@@ -391,7 +377,7 @@ fn server_row(
         .font_weight(FontWeight::MEDIUM)
         .child(div().truncate().child(server.server_name.clone()))
         .when(several && server.primary, |name| {
-            name.child(default_badge(cx))
+            name.child(ui::Tag::new(t!("Default")))
         });
     let about = div()
         .flex()
@@ -483,14 +469,10 @@ pub fn render(
                 .on_click(move |_, window, cx| {
                     this.update(cx, |bench, cx| bench.add_server(window, cx))
                 });
-            rows::row_with(
-                Some(ui::mark_box(TILE, ui::icon(Icon::Server, 16.)).into_any_element()),
-                t!("No servers yet"),
-                Some(t!("Your work email finds your company's server.").into()),
-                sign_in,
-                cx,
-            )
-            .into_any_element()
+            ui::EmptyState::new(Icon::Server, t!("No servers yet"))
+                .why(t!("Your work email finds your company's server."))
+                .action(sign_in)
+                .into_any_element()
         }
         servers => div()
             .flex()

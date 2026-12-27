@@ -90,6 +90,7 @@ pub async fn register(core: &Core, registration: &ShareRegistration) -> CoreResu
         project: registration.project.clone(),
         host: registration.host.clone(),
         repo: registration.repo.clone(),
+        project_id: registration.project_id.clone(),
     };
     let mut tries = 0;
     loop {

@@ -20,6 +20,7 @@ internal class HubPlatformBridge(
     private val clockMs: () -> Long,
     private val hostsProvider: () -> Collection<HostLive>,
     private val canRefreshEndpoint: (Set<String>) -> Boolean,
+    private val onPhoneOfflineChanged: (Boolean) -> Unit = {},
 ) : Closeable {
     var away: Boolean = false
         private set
@@ -29,6 +30,7 @@ internal class HubPlatformBridge(
     private var leftAtMs: Long = 0L
     private var leavingJob: Job? = null
     private var networkJob: Job? = null
+    private var networkStateJob: Job? = null
     private var lifecycleBound: Boolean = false
 
     private val lifecycleObserver =
@@ -45,6 +47,11 @@ internal class HubPlatformBridge(
         }
         if (networkMonitor != null && networkJob == null) {
             networkMonitor.start()
+            onPhoneOfflineChanged(!networkMonitor.state.value.connected)
+            networkStateJob =
+                scope.launch(mainDispatcher) {
+                    networkMonitor.state.collect { state -> onPhoneOfflineChanged(!state.connected) }
+                }
             networkJob =
                 scope.launch(mainDispatcher) {
                     networkMonitor.changes.collect { change ->
@@ -108,6 +115,8 @@ internal class HubPlatformBridge(
     }
 
     override fun close() {
+        networkStateJob?.cancel()
+        networkStateJob = null
         networkJob?.cancel()
         networkJob = null
         networkMonitor?.close()

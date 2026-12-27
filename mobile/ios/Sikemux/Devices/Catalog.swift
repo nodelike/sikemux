@@ -50,12 +50,6 @@ enum Catalog {
     static func readsUsage(_ type: String) -> Bool {
         entry(type)?.usage == true
     }
-
-    /// The core switches a running chat between safe and YOLO for every agent whose CLI on it can start without
-    /// asking.
-    static func canSwitchMode(_ type: String, core: String) -> Bool {
-        Hub.shared.live(core).agent(type)?.bypass == true
-    }
 }
 
 /// The mark of the company that made a model, in the colour of the agent it makes, else the mark of the agent it

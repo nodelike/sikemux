@@ -124,6 +124,9 @@ pub(crate) async fn seat_project(core: &Arc<Core>, project: &ProjectInfo) -> Cor
 }
 
 async fn seat(core: &Arc<Core>, project: &ProjectInfo) -> CoreResult<String> {
+    if let Some(why) = crate::server::yolo_policy::kept_elsewhere(core, &project.path) {
+        return Err(why.into());
+    }
     match &project.chief {
         Some(chief) if core.workspaces().agent(chief).is_some() => Ok(chief.clone()),
         Some(chief) if core.names().ran_session(chief).is_some() => {

@@ -7,10 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sikemux_view::chat::{
     ChatPart, ChatRole, LetterKind, NoticeSeverity, RowMeta, SubagentState, ToolAction, ToolCall,
-    ToolFamily, ToolIntent, ToolRow, WakeCause, WakeCauseKind, WakeEntry, WorkDid, WorkFold,
-    WorkKind, WorkStretch, WorkWake,
+    ToolFamily, ToolIntent, ToolRow, ToolStatus, WakeCause, WakeCauseKind, WakeEntry, WorkDid,
+    WorkFold, WorkKind, WorkStretch, WorkWake,
 };
 
+use super::stream::row_has_visible_text;
 use super::team::first_words;
 use super::{Fold, Row};
 
@@ -52,11 +53,11 @@ fn is_reply_or_sent(part: &ChatPart) -> bool {
     is_reply(part) || is_sent(part)
 }
 
-/// A page the agent showed, an MCP app a call opened, a GIF it sent, a failed tool call,
-/// an account/session divider, a warning/error/closed-card notice, where a goal began or ended,
-/// a rule kept from the person's words, a decision or its Overrule, a week's count, a sign-in
-/// card, a subagent still at work and the line of background tasks that ended stay in view when
-/// the turn around them folds.
+/// A page the agent showed, an MCP app a call opened, a GIF it sent, an account/session divider,
+/// a warning/error/closed-card notice, where a goal began or ended, a rule kept from the person's
+/// words, a decision or its Overrule, a week's count, a sign-in card, a subagent still at work
+/// and the line of background tasks that ended stay in view when the turn around them folds. A
+/// call that failed folds with the rest.
 fn outlives(part: &ChatPart) -> bool {
     match part {
         ChatPart::Tool {
@@ -64,15 +65,8 @@ fn outlives(part: &ChatPart) -> bool {
             deliverables,
             app,
             gif,
-            failure,
             ..
-        } => {
-            page.is_some()
-                || deliverables.is_some()
-                || app.is_some()
-                || gif.is_some()
-                || failure.is_some()
-        }
+        } => page.is_some() || deliverables.is_some() || app.is_some() || gif.is_some(),
         ChatPart::Subagent { subagent, .. } => subagent.state == SubagentState::Running,
         ChatPart::Tasks { .. }
         | ChatPart::Account { .. }
@@ -204,6 +198,131 @@ impl<'a> Did<'a> {
     }
 }
 
+/// Whether a routine (non-GIF) tool call inside `row` is still running.
+pub(crate) fn row_has_running_tool(row: &Row) -> bool {
+    row.msg.parts.iter().any(|part| {
+        matches!(
+            part,
+            ChatPart::Tool { tool, gif: None, .. }
+                if tool.status.is_none_or(ToolStatus::running)
+        )
+    })
+}
+
+fn seg_has_running_tool(rows: &[Row], start: usize, end: usize) -> bool {
+    rows.iter()
+        .take(end + 1)
+        .skip(start)
+        .any(row_has_running_tool)
+}
+
+fn row_has_work(row: &Row) -> bool {
+    row.msg
+        .parts
+        .iter()
+        .any(|part| !is_reply(part) && !outlives(part))
+}
+
+/// Splits `start..=end` chronologically right after each stretch of visible text,
+/// absorbing immediately following reply-only rows into the same segment.
+fn split_at_text(rows: &[Row], start: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut seg_start = start;
+    let mut i = start;
+    while i <= end {
+        if rows.get(i).is_some_and(row_has_visible_text) {
+            let mut seg_end = i;
+            while seg_end < end
+                && rows
+                    .get(seg_end + 1)
+                    .is_some_and(|next| row_has_visible_text(next) && !row_has_work(next))
+            {
+                seg_end += 1;
+            }
+            out.push((seg_start, seg_end));
+            seg_start = seg_end + 1;
+            i = seg_start;
+        } else {
+            i += 1;
+        }
+    }
+    if seg_start <= end {
+        out.push((seg_start, end));
+    }
+    out
+}
+
+fn earliest_tool_start(rows: &[Row], start: usize, end: usize) -> Option<u64> {
+    rows.iter()
+        .take(end + 1)
+        .skip(start)
+        .flat_map(|row| &row.msg.parts)
+        .filter_map(|part| match part {
+            ChatPart::Tool {
+                started_at,
+                gif: None,
+                ..
+            } => *started_at,
+            _ => None,
+        })
+        .min()
+}
+
+fn latest_tool_end(rows: &[Row], start: usize, end: usize) -> Option<u64> {
+    rows.iter()
+        .take(end + 1)
+        .skip(start)
+        .flat_map(|row| &row.msg.parts)
+        .filter_map(|part| match part {
+            ChatPart::Tool {
+                ended_at,
+                gif: None,
+                ..
+            } => *ended_at,
+            _ => None,
+        })
+        .max()
+}
+
+/// How long a split or live work segment `start..=end` inside a run starting at `run_start` took.
+fn segment_span(rows: &[Row], start: usize, end: usize, run_start: usize) -> Option<u64> {
+    let began = if start == run_start {
+        let before = (start.checked_sub(1))
+            .and_then(|at| rows.get(at))
+            .map(|row| &row.msg);
+        before
+            .filter(|message| message.role == ChatRole::User)
+            .and_then(|message| message.sent_at)
+            .or_else(|| {
+                (rows.get(start))
+                    .and_then(|row| row.msg.opens_turn.as_ref())
+                    .and_then(|opens| opens.at)
+            })
+            .or_else(|| rows.get(start).and_then(|row| row.msg.sent_at))
+            .or_else(|| earliest_tool_start(rows, start, end))
+    } else {
+        rows.get(start)
+            .and_then(|row| row.msg.sent_at)
+            .or_else(|| earliest_tool_start(rows, start, end))
+            .or_else(|| {
+                start
+                    .checked_sub(1)
+                    .and_then(|prev| rows.get(prev)?.msg.ended_at)
+            })
+    }?;
+    let ended = rows
+        .get(end)?
+        .msg
+        .ended_at
+        .or_else(|| rows.get(end + 1).and_then(|next| next.msg.sent_at))
+        .or_else(|| {
+            rows.get(end + 1)
+                .and_then(|_| earliest_tool_start(rows, end + 1, end + 1))
+        })
+        .or_else(|| latest_tool_end(rows, start, end))?;
+    (ended > began).then(|| ended - began)
+}
+
 /// How long the run `start..=end` took. A prompted turn starts with its
 /// prompt; one the agent began by itself starts when the core said it did. A run another
 /// message cut off ended when that message came.
@@ -262,23 +381,24 @@ fn run_over(rows: &[Row], start: usize, end: usize) -> bool {
             .any(|row| row.finished || row.stopped)
 }
 
-/// A finished turn folds behind the writing it closed with, or the messages it sent when it
-/// closed with none, and a stopped one behind a line that says so. One that failed before
-/// closing with any stays open for as long as nothing follows it.
-fn work_fold(rows: &[Row], start: usize, end: usize) -> Option<TurnFold> {
+/// Builds a `WorkFold` over `start..=end` given an explicit `reply` boundary.
+#[allow(clippy::too_many_arguments)]
+fn work_fold_range(
+    rows: &[Row],
+    start: usize,
+    end: usize,
+    run_start: usize,
+    reply: (usize, usize),
+    sent_shown: bool,
+    use_segment_span: bool,
+) -> Option<TurnFold> {
     let parts = turn_parts(rows, start, end);
-    let wrote = closes_with_writing(&parts);
-    if !wrote && !run_over(rows, start, end) {
-        return None;
-    }
-    let is_reply: fn(&ChatPart) -> bool = if wrote { is_reply } else { is_reply_or_sent };
-    let from = reply_from(&parts, is_reply);
     let (first, last) = (rows.get(start)?, rows.get(end)?);
-    let reply = (parts.get(from)).map_or((end + 1, 0), |(row, at, _)| (*row, *at));
     let (mut calls, mut worked, mut acted) = (0, false, false);
     let mut did = Did::default();
-    for (index, (_, _, part)) in parts.iter().enumerate() {
-        if (index >= from && is_reply(part)) || (!wrote && is_sent(part)) || outlives(part) {
+    for (row_idx, part_idx, part) in &parts {
+        let in_reply = (*row_idx, *part_idx) >= reply && is_reply(part);
+        if in_reply || (sent_shown && is_sent(part)) || outlives(part) {
             continue;
         }
         if let ChatPart::Tool {
@@ -291,6 +411,11 @@ fn work_fold(rows: &[Row], start: usize, end: usize) -> Option<TurnFold> {
         worked |= !is_reply(part);
         acted |= !is_reply(part) && !matches!(part, ChatPart::Thought { .. });
     }
+    let took = if use_segment_span {
+        segment_span(rows, start, end, run_start)
+    } else {
+        turn_span(rows, start, end)
+    };
     worked.then(|| TurnFold {
         fold: WorkFold {
             id: first.msg.id.clone(),
@@ -298,15 +423,71 @@ fn work_fold(rows: &[Row], start: usize, end: usize) -> Option<TurnFold> {
             from: 0,
             shown: Vec::new(),
             calls,
-            took: turn_span(rows, start, end),
+            took,
             thought: !acted,
             did: did.said(),
             stopped: (rows.iter().take(end + 1).skip(start)).any(|row| row.stopped),
             stretch: None,
         },
         reply,
-        sent_shown: !wrote,
+        sent_shown,
     })
+}
+
+/// Folds a single settled post-reply segment `start..=end` independently below the prior text.
+fn work_fold_segment(rows: &[Row], start: usize, end: usize, run_start: usize) -> Option<TurnFold> {
+    let parts = turn_parts(rows, start, end);
+    let wrote = closes_with_writing(&parts);
+    let is_reply_fn: fn(&ChatPart) -> bool = if wrote { is_reply } else { is_reply_or_sent };
+    let from = reply_from(&parts, is_reply_fn);
+    let reply = parts
+        .get(from)
+        .map_or((end + 1, 0), |(row, at, _)| (*row, *at));
+    work_fold_range(rows, start, end, run_start, reply, !wrote, true)
+}
+
+/// Folds completed pre-text work in a live segment `start..=end` right above its visible text.
+fn work_fold_live_segment(
+    rows: &[Row],
+    start: usize,
+    end: usize,
+    run_start: usize,
+) -> Option<TurnFold> {
+    let parts = turn_parts(rows, start, end);
+    let mut from = parts.iter().position(
+        |(_, _, part)| matches!(part, ChatPart::Text { text, .. } if !super::says_nothing(text)),
+    )?;
+    while let Some(prev) = from.checked_sub(1).and_then(|idx| parts.get(idx)) {
+        if !is_reply(prev.2) {
+            break;
+        }
+        from -= 1;
+    }
+    let &(reply_row, reply_part, _) = parts.get(from)?;
+    work_fold_range(
+        rows,
+        start,
+        end,
+        run_start,
+        (reply_row, reply_part),
+        false,
+        true,
+    )
+}
+
+/// A finished turn folds behind the writing it closed with, or the messages it sent when it
+/// closed with none, and a stopped one behind a line that says so. One that failed before
+/// closing with any stays open for as long as nothing follows it.
+fn work_fold(rows: &[Row], start: usize, end: usize) -> Option<TurnFold> {
+    let parts = turn_parts(rows, start, end);
+    let wrote = closes_with_writing(&parts);
+    if !wrote && !run_over(rows, start, end) {
+        return None;
+    }
+    let is_reply: fn(&ChatPart) -> bool = if wrote { is_reply } else { is_reply_or_sent };
+    let from = reply_from(&parts, is_reply);
+    let reply = (parts.get(from)).map_or((end + 1, 0), |(row, at, _)| (*row, *at));
+    work_fold_range(rows, start, end, start, reply, !wrote, false)
 }
 
 fn row_shown(
@@ -557,8 +738,9 @@ struct CandidateWake {
     prompt_end: usize,
     asst_start: usize,
     asst_end: usize,
+    full_asst_end: usize,
     turn: Option<TurnFold>,
-    meta: RowMeta,
+    meta: Option<RowMeta>,
     reply: (usize, usize),
     sent_shown: bool,
     has_shown: bool,
@@ -576,30 +758,52 @@ fn inspect_wake(
     rows: &[Row],
     prompt_start: usize,
     asst_start: usize,
-    asst_end: usize,
+    full_asst_end: usize,
 ) -> Option<CandidateWake> {
-    let parts = turn_parts(rows, asst_start, asst_end);
-    let wrote = closes_with_writing(&parts);
-    if !wrote && !run_over(rows, asst_start, asst_end) {
+    let full_parts = turn_parts(rows, asst_start, full_asst_end);
+    let wrote = closes_with_writing(&full_parts);
+    if !wrote && !run_over(rows, asst_start, full_asst_end) {
         return None;
     }
     let is_reply_fn: fn(&ChatPart) -> bool = if wrote { is_reply } else { is_reply_or_sent };
-    let from = reply_from(&parts, is_reply_fn);
-    let reply = parts
+    let from = reply_from(&full_parts, is_reply_fn);
+    let reply = full_parts
         .get(from)
-        .map_or((asst_end + 1, 0), |(row, at, _)| (*row, *at));
+        .map_or((full_asst_end + 1, 0), |(row, at, _)| (*row, *at));
+    let tail_segments = if reply.0 <= full_asst_end {
+        split_at_text(rows, reply.0, full_asst_end)
+    } else {
+        Vec::new()
+    };
+    let asst_end = match tail_segments.first() {
+        Some(&(_, first_end)) if tail_segments.len() > 1 => first_end,
+        _ => full_asst_end,
+    };
+    let split = asst_end < full_asst_end;
+    let parts = if split {
+        turn_parts(rows, asst_start, asst_end)
+    } else {
+        full_parts
+    };
     let sent_shown = !wrote;
-    let has_shown = parts.iter().enumerate().any(|(idx, (_, _, part))| {
-        outlives(part) || (idx >= from && is_reply(part)) || (sent_shown && is_sent(part))
+    let has_shown = parts.iter().any(|(row_idx, part_idx, part)| {
+        outlives(part)
+            || ((*row_idx, *part_idx) >= reply && is_reply(part))
+            || (sent_shown && is_sent(part))
     });
     let replied = wrote || (sent_shown && parts.iter().any(|(_, _, part)| is_sent(part)));
-    let turn = work_fold(rows, asst_start, asst_end);
+    let turn = work_fold_range(
+        rows, asst_start, asst_end, asst_start, reply, sent_shown, split,
+    );
     let calls = turn.as_ref().map_or(0, |turn| turn.fold.calls);
     let did = (turn.as_ref()).map_or_else(Vec::new, |turn| turn.fold.did.clone());
-    let took = turn
-        .as_ref()
-        .and_then(|turn| turn.fold.took)
-        .or_else(|| turn_span(rows, asst_start, asst_end));
+    let took = turn.as_ref().and_then(|turn| turn.fold.took).or_else(|| {
+        if split {
+            segment_span(rows, asst_start, asst_end, asst_start)
+        } else {
+            turn_span(rows, asst_start, asst_end)
+        }
+    });
     let at = rows
         .iter()
         .take(asst_start)
@@ -618,12 +822,13 @@ fn inspect_wake(
         .or_else(|| rows.get(asst_end).and_then(|row| row.msg.ended_at));
     let (causes, has_trigger) = wake_causes(rows, prompt_start, asst_start);
     let entries = wake_entries(rows, asst_start, asst_end, reply, wrote);
-    let meta = answer_meta(rows, asst_start, asst_end);
+    let meta = (!split).then(|| answer_meta(rows, asst_start, full_asst_end));
     Some(CandidateWake {
         prompt_start,
         prompt_end: asst_start,
         asst_start,
         asst_end,
+        full_asst_end,
         turn,
         meta,
         reply,
@@ -683,6 +888,111 @@ fn settle_single_run(
     }
 }
 
+/// Settles a live (still-running) assistant run chronologically: any pre-text
+/// completed work folds above its visible text, while trailing work after text
+/// (or a segment with a still-running tool) stays unfolded as live work below it.
+fn settle_live_run(
+    rows: &mut [Row],
+    start: usize,
+    end: usize,
+    running_v: Option<u64>,
+    touched: &mut Vec<usize>,
+) {
+    for (seg_start, seg_end) in split_at_text(rows, start, end) {
+        let settled = rows.get(seg_end).is_some_and(row_has_visible_text)
+            && !seg_has_running_tool(rows, seg_start, seg_end);
+        let turn = settled
+            .then(|| work_fold_live_segment(rows, seg_start, seg_end, start))
+            .flatten();
+        settle_single_run(
+            rows,
+            seg_start,
+            seg_end,
+            turn.as_ref(),
+            None,
+            running_v,
+            touched,
+        );
+    }
+}
+
+/// Settles post-reply segments of a settled run independently so later work folds
+/// below earlier text rather than being hoisted above it.
+fn settle_settled_segments(
+    rows: &mut [Row],
+    segments: &[(usize, usize)],
+    run_start: usize,
+    meta: Option<RowMeta>,
+    running_v: Option<u64>,
+    touched: &mut Vec<usize>,
+) {
+    let last_idx = segments.len().saturating_sub(1);
+    for (idx, &(seg_start, seg_end)) in segments.iter().enumerate() {
+        let seg_meta = (idx == last_idx).then(|| meta.clone()).flatten();
+        let seg_turn = work_fold_segment(rows, seg_start, seg_end, run_start);
+        settle_single_run(
+            rows,
+            seg_start,
+            seg_end,
+            seg_turn.as_ref(),
+            seg_meta,
+            running_v,
+            touched,
+        );
+    }
+}
+
+fn settle_settled_run(
+    rows: &mut [Row],
+    start: usize,
+    end: usize,
+    running_v: Option<u64>,
+    touched: &mut Vec<usize>,
+) {
+    let meta = answer_meta(rows, start, end);
+    let parts = turn_parts(rows, start, end);
+    let wrote = closes_with_writing(&parts);
+    if !wrote && !run_over(rows, start, end) {
+        settle_single_run(rows, start, end, None, Some(meta), running_v, touched);
+        return;
+    }
+    let is_reply_fn: fn(&ChatPart) -> bool = if wrote { is_reply } else { is_reply_or_sent };
+    let from = reply_from(&parts, is_reply_fn);
+    let reply = parts
+        .get(from)
+        .map_or((end + 1, 0), |(row, at, _)| (*row, *at));
+    let tail_segments = if reply.0 <= end {
+        split_at_text(rows, reply.0, end)
+    } else {
+        Vec::new()
+    };
+    let Some((&(_, first_end), rest)) = tail_segments.split_first().filter(|(_, r)| !r.is_empty())
+    else {
+        let turn = work_fold(rows, start, end);
+        settle_single_run(
+            rows,
+            start,
+            end,
+            turn.as_ref(),
+            Some(meta),
+            running_v,
+            touched,
+        );
+        return;
+    };
+    let first_turn = work_fold_range(rows, start, first_end, start, reply, !wrote, true);
+    settle_single_run(
+        rows,
+        start,
+        first_end,
+        first_turn.as_ref(),
+        None,
+        running_v,
+        touched,
+    );
+    settle_settled_segments(rows, rest, start, Some(meta), running_v, touched);
+}
+
 fn clear_folds(rows: &mut [Row], start: usize, end: usize, touched: &mut Vec<usize>) {
     for (index, row) in rows.iter_mut().enumerate().take(end).skip(start) {
         if set_fold(row, None) {
@@ -704,12 +1014,10 @@ fn flush_stretch(
     if !should_stretch(&wakes) {
         for wake in wakes {
             clear_folds(rows, wake.prompt_start, wake.prompt_end, touched);
-            settle_single_run(
+            settle_settled_run(
                 rows,
                 wake.asst_start,
-                wake.asst_end,
-                wake.turn.as_ref(),
-                Some(wake.meta),
+                wake.full_asst_end,
                 running_v,
                 touched,
             );
@@ -837,11 +1145,21 @@ fn flush_stretch(
                 stretch: (index == first_asst).then(|| Box::new(stretch.clone())),
             };
             let mut changed = set_fold(row, Some(fold));
-            changed |= set_meta(row, (index == wake.asst_end).then(|| wake.meta.clone()));
+            changed |= set_meta(
+                row,
+                (index == wake.asst_end)
+                    .then(|| wake.meta.clone())
+                    .flatten(),
+            );
             if changed {
                 row.v = row.v.max(read_from);
                 touched.push(index);
             }
+        }
+        if wake.asst_end < wake.full_asst_end {
+            let tail = split_at_text(rows, wake.asst_end + 1, wake.full_asst_end);
+            let meta = answer_meta(rows, wake.asst_start, wake.full_asst_end);
+            settle_settled_segments(rows, &tail, wake.asst_start, Some(meta), running_v, touched);
         }
     }
 }
@@ -964,16 +1282,11 @@ fn settle_slice(
                 }
                 flush_stretch(rows, &mut open, running_v, &mut touched);
                 clear_folds(rows, prompt_start, prompt_end, &mut touched);
-                let meta = (!live).then(|| answer_meta(rows, prompt_end, asst_end));
-                settle_single_run(
-                    rows,
-                    prompt_end,
-                    asst_end,
-                    None,
-                    meta,
-                    running_v,
-                    &mut touched,
-                );
+                if live {
+                    settle_live_run(rows, prompt_end, asst_end, running_v, &mut touched);
+                } else {
+                    settle_settled_run(rows, prompt_end, asst_end, running_v, &mut touched);
+                }
                 at = asst_end + 1;
             } else {
                 flush_stretch(rows, &mut open, running_v, &mut touched);
@@ -1015,17 +1328,11 @@ fn settle_slice(
             }
         }
         flush_stretch(rows, &mut open, running_v, &mut touched);
-        let turn = (!live).then(|| work_fold(rows, at, asst_end)).flatten();
-        let meta = (!live).then(|| answer_meta(rows, at, asst_end));
-        settle_single_run(
-            rows,
-            at,
-            asst_end,
-            turn.as_ref(),
-            meta,
-            running_v,
-            &mut touched,
-        );
+        if live {
+            settle_live_run(rows, at, asst_end, running_v, &mut touched);
+        } else {
+            settle_settled_run(rows, at, asst_end, running_v, &mut touched);
+        }
         at = asst_end + 1;
     }
     flush_stretch(rows, &mut open, running_v, &mut touched);
@@ -1056,7 +1363,7 @@ fn answer_meta(rows: &[Row], start: usize, end: usize) -> RowMeta {
     }
 }
 
-fn opens_run(rows: &[Row], at: usize) -> bool {
+pub(crate) fn opens_run(rows: &[Row], at: usize) -> bool {
     let Some(row) = rows.get(at) else {
         return false;
     };

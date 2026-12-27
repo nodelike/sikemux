@@ -1,0 +1,28 @@
+# The line under a chat already started on another host, which it names.
+stage 1440 900
+window 1440 900
+replies chat-headings.json
+prefer themeId aura-noir
+prefer paneBackdrop theme
+prefer starAsked true
+prefer keptRunningNoticeShown true
+host temple
+project storefront shop
+account "edon Studio" 46 2
+project-on temple blog https://github.com/edon/blog
+chat-on temple "Local models on the laptops"
+chat Wren
+title "Refund wording"
+settle 6
+click "All projects"
+settle 6
+click "Local models on the laptops"
+settle 6
+type "Plan the local model work for the spare laptops."
+key enter
+move 720,300 1
+settle 12
+snap composer-remote-dark
+prefer themeId aura-day
+settle 3
+snap composer-remote-light

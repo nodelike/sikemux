@@ -66,6 +66,11 @@ pub(crate) fn open(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) {
+    let start = if start.title.is_empty() && start.body.is_empty() && start.agent.is_none() {
+        bench.bug_report_draft.take().unwrap_or(start)
+    } else {
+        start
+    };
     let form = Form::new(
         &start.title,
         &start.body,
@@ -137,6 +142,7 @@ fn submit(bench: &mut Workbench, cx: &mut Context<Workbench>) {
             reporting.form.busy = false;
             match answer {
                 Ok(filed) => {
+                    bench.bug_report_draft = None;
                     reporting.filed = Some(Filed {
                         number: filed.issue_number,
                         url: filed.issue_url.into(),
@@ -160,7 +166,21 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
         let this = this.clone();
         Rc::new(move |_, cx| {
             this.update(cx, |bench, cx| {
-                bench.overlays.reporting_bug = None;
+                if let Some(reporting) = bench.overlays.reporting_bug.take() {
+                    if reporting.filed.is_some() {
+                        bench.bug_report_draft = None;
+                    } else {
+                        let (title, body, area) = reporting.form.draft_fields(cx);
+                        bench.bug_report_draft = (!title.trim().is_empty()
+                            || !body.trim().is_empty())
+                        .then_some(Start {
+                            title,
+                            body,
+                            area,
+                            agent: reporting.agent,
+                        });
+                    }
+                }
                 cx.notify();
             })
         })
@@ -176,7 +196,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
         redraw,
     );
     let head = dialog::head(Some(Icon::Bug.into()), t!("Report a bug").into(), cx)
-        .child(bug_ui::public_pill(cx))
+        .child(bug_ui::public_tag(cx))
         .child(div().flex_1())
         .children((reporting.diagnostics.as_ref()).map(|found| {
             bug_ui::scrub_pill(&at, found.redactions_count, &found.redaction_categories, cx)

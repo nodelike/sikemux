@@ -199,7 +199,45 @@ pub fn generate_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxEr
         }
     }
 
-    // 3. Explicit secret & credential read denies.
+    // 3. Mirror / isolated parent read-isolation (deny parent read+write, then allow only
+    //    explicitly permitted child scopes in `extra_readable_roots`).
+    if policy.mode != SandboxMode::Off {
+        let mut isolated_parents = Vec::new();
+        for parent in &policy.isolated_readable_parents {
+            push_unique_path_variants(&mut isolated_parents, parent)?;
+        }
+        for root in &policy.extra_readable_roots {
+            for ancestor in root.ancestors().skip(1) {
+                let is_mirror_parent = ancestor
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name == "mirrors.noindex" || name == "mirrors");
+                if is_mirror_parent {
+                    push_unique_path_variants(&mut isolated_parents, ancestor)?;
+                }
+            }
+        }
+        for parent in &isolated_parents {
+            lines.push(format!(
+                "(deny file-read* (subpath \"{parent}\") (literal \"{parent}\"))"
+            ));
+            lines.push(format!(
+                "(deny file-write* (subpath \"{parent}\") (literal \"{parent}\"))"
+            ));
+        }
+        if !isolated_parents.is_empty() || !policy.extra_readable_roots.is_empty() {
+            let mut readable_scopes = Vec::new();
+            for root in &policy.extra_readable_roots {
+                push_unique_path_variants(&mut readable_scopes, root)?;
+            }
+            for scope in readable_scopes {
+                lines.push(format!("(allow file-read* (subpath \"{scope}\"))"));
+            }
+        }
+    }
+
+    // 4. Final secret & credential read denies (emitted LAST so Seatbelt last-match-wins
+    //    guarantees ~/.ssh, data_dir, Vault, etc. always override earlier allows).
     if policy.mode != SandboxMode::Off {
         let mut denied_reads = Vec::new();
         for path in &policy.deny_read_paths {
@@ -234,11 +272,9 @@ pub fn generate_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxEr
             ports.sort_unstable();
             ports.dedup();
             for port in ports {
+                // Seatbelt only accepts `*` or `localhost` as host; `localhost` matches both 127.0.0.1 and ::1.
                 lines.push(format!(
                     "(allow network-outbound (remote tcp \"localhost:{port}\"))"
-                ));
-                lines.push(format!(
-                    "(allow network-outbound (remote tcp \"127.0.0.1:{port}\"))"
                 ));
             }
             // Block direct DNS exfiltration even on loopback.

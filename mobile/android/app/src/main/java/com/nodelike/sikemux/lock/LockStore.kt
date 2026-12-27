@@ -94,6 +94,12 @@ class LockStore(
         _state.value = LockState(phase = LockPhase.Open, on = false, opened = true)
     }
 
+    /** Whether the app would ask to be unlocked if it opened this moment. */
+    fun isLockedNow(): Boolean {
+        val away = leftAtMs?.let { clockMs() - it } ?: 0L
+        return _state.value.on && (locked || (signedIn == true && away >= gracePeriodMs))
+    }
+
     suspend fun whenOpen() {
         if (_state.value.isOpen) return
         _state.first { it.isOpen }

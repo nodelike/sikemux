@@ -4,9 +4,9 @@ import { describe, expect, it } from "vitest";
 
 import { schema, validator } from "../src/index.ts";
 
-/** Fixtures of the types sikemux-wire holds, and of those sikemux-core holds. */
-const folders = ["../fixtures", "../fixtures-core"].map((folder) =>
-  join(import.meta.dirname, folder),
+/** Fixtures of the types sikemux-wire holds, those sikemux-core holds, and server-only protocol types. */
+const folders = ["../fixtures", "../fixtures-core", "../fixtures-server"].map(
+  (folder) => join(import.meta.dirname, folder),
 );
 const names = Object.keys(schema.$defs) as (keyof typeof schema.$defs)[];
 const { validate } = validator();

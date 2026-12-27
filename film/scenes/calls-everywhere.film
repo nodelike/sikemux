@@ -15,7 +15,7 @@ settle 8
 front Wren
 settle 2
 snap calls-everywhere-bar
-click "Calls"
+click "Asks"
 move 700,820 0.3
 settle 2
 zoom 500,30,530,640

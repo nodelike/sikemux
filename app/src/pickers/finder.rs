@@ -2,9 +2,11 @@
 
 use crate::ui::Clicks;
 use sikemux_calls::call;
-use sikemux_calls::project_files::ProjectFiles as ScannedFiles;
-use sikemux_calls::project_files::ProjectFilesParams;
+use sikemux_calls::project_files::{
+    ProjectFileRoot, ProjectFiles as ScannedFiles, ProjectFilesParams,
+};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -18,6 +20,7 @@ use gpui_kit::{
 
 use crate::core::Target;
 use crate::icons::Icon;
+use crate::pages::find::{self, FoundPage, Searches};
 use crate::theme::{self, Tokens, SPACE_2, SPACE_2H, SPACE_3, TEXT_2XS, TEXT_MD, TEXT_SM};
 use crate::ui;
 use crate::ui::list_picker::{self, Choose, Close, Next, Previous};
@@ -35,6 +38,8 @@ pub struct ProjectFiles {
     pub project: Option<String>,
     scan: Option<u64>,
     pub files: Arc<Vec<String>>,
+    pub roots: Arc<Vec<ProjectFileRoot>>,
+    pub root_indices: Arc<Vec<u16>>,
     /// The project the answer on its way was asked for.
     asked: Option<String>,
 }
@@ -73,44 +78,135 @@ impl ProjectFiles {
             return false;
         }
         self.scan = Some(answer.scan_id);
+        if !answer.roots.is_empty() || answer.files.is_some() {
+            self.roots = Arc::new(answer.roots);
+        }
         if let Some(files) = answer.files {
+            let indices = answer
+                .root_indices
+                .filter(|indices| indices.len() == files.len())
+                .unwrap_or_else(|| vec![0u16; files.len()]);
             self.files = Arc::new(files);
+            self.root_indices = Arc::new(indices);
         } else if let (Some(added), Some(removed)) = (answer.added, answer.removed) {
-            self.files = Arc::new(merged(&self.files, &added, &removed));
+            let added_indices = answer
+                .added_root_indices
+                .filter(|indices| indices.len() == added.len())
+                .unwrap_or_else(|| vec![0u16; added.len()]);
+            let (files, indices) = merged_indexed(
+                &self.files,
+                &self.root_indices,
+                &added,
+                &added_indices,
+                &removed,
+            );
+            self.files = Arc::new(files);
+            self.root_indices = Arc::new(indices);
         } else {
             return false;
         }
         true
     }
+
+    /// The folder `entry` is in and its path there, in a project of several.
+    pub fn root_of<'a>(&'a self, entry: &'a str) -> Option<(&'a ProjectFileRoot, &'a str)> {
+        if self.roots.len() < 2 {
+            return None;
+        }
+        self.roots.iter().find_map(|root| {
+            let rest = entry.strip_prefix(root.prefix.as_deref()?)?;
+            let inside = match rest {
+                "" => rest,
+                rest => rest.strip_prefix('/')?,
+            };
+            Some((root, inside))
+        })
+    }
+
+    /// Where `entry`, a file or a folder, is on disk, once the core has named the project's folders.
+    pub fn path_in_root(&self, entry: &str) -> Option<PathBuf> {
+        if let [only] = self.roots.as_slice() {
+            return Some(only.resolve(entry));
+        }
+        let (root, inside) = self.root_of(entry)?;
+        Some(match inside {
+            "" => PathBuf::from(&root.path),
+            inside => Path::new(&root.path).join(inside),
+        })
+    }
+
+    /// Resolves `entry` at `root_index` to its absolute path on disk, falling back to
+    /// `project_path.join(entry)` for single-root or legacy responses.
+    pub fn resolve_path(
+        &self,
+        project_path: &Path,
+        entry: &str,
+        root_index: Option<u16>,
+    ) -> PathBuf {
+        if let Some(root) = root_index.and_then(|idx| self.roots.get(idx as usize)) {
+            return root.resolve(entry);
+        }
+        project_path.join(entry)
+    }
 }
 
-/// `files` without `removed` and with `added`, all three sorted.
-fn merged(files: &[String], added: &[String], removed: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(files.len() + added.len());
-    let (mut removed, mut added) = (removed.iter().peekable(), added.iter().peekable());
-    for file in files {
+/// `files` without `removed` and with `added`, all three sorted, keeping parallel `root_indices`.
+fn merged_indexed(
+    files: &[String],
+    root_indices: &[u16],
+    added: &[String],
+    added_indices: &[u16],
+    removed: &[String],
+) -> (Vec<String>, Vec<u16>) {
+    let mut out_files = Vec::with_capacity(files.len() + added.len());
+    let mut out_indices = Vec::with_capacity(files.len() + added.len());
+    let mut removed = removed.iter().peekable();
+    let mut added = added.iter().zip(added_indices.iter().copied()).peekable();
+    for (pos, file) in files.iter().enumerate() {
+        let idx = root_indices.get(pos).copied().unwrap_or(0);
         while removed.next_if(|path| *path < file).is_some() {}
         if removed.next_if(|path| *path == file).is_some() {
             continue;
         }
-        while let Some(path) = added.next_if(|path| *path < file) {
-            out.push(path.clone());
+        while let Some((path, add_idx)) = added.next_if(|(path, _)| *path < file) {
+            if out_files.last() != Some(path) {
+                out_files.push(path.clone());
+                out_indices.push(add_idx);
+            }
         }
-        out.push(file.clone());
+        if out_files.last() != Some(file) {
+            out_files.push(file.clone());
+            out_indices.push(idx);
+        }
     }
-    out.extend(added.cloned());
-    out.dedup();
-    out
+    for (path, add_idx) in added {
+        if out_files.last() != Some(path) {
+            out_files.push(path.clone());
+            out_indices.push(add_idx);
+        }
+    }
+    (out_files, out_indices)
 }
 
-/// The open finder: what the person typed, and the files it ranks first.
+#[derive(Clone, Copy)]
+enum Found {
+    /// A place in the project's files.
+    File(usize),
+    /// A place in the Library's artifacts.
+    Page(usize),
+}
+
+/// The open finder: what the person typed, and the files and artifacts it ranks first.
 pub struct Finder {
     pub input: Entity<InputState>,
     query: String,
-    /// Places in the project's files, best first.
-    shown: Vec<usize>,
+    /// What it lists, best first.
+    shown: Vec<Found>,
     /// The list the places point into.
     ranked: Arc<Vec<String>>,
+    /// Parallel root indices matching `ranked`.
+    ranked_roots: Arc<Vec<u16>>,
+    ranked_pages: Arc<Vec<FoundPage>>,
     selected: usize,
     scroll: UniformListScrollHandle,
     ranking: Option<Task<()>>,
@@ -124,8 +220,17 @@ pub struct Finder {
 }
 
 impl Finder {
-    pub fn open(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("search files…")));
+    pub(crate) fn open(
+        searches: Searches,
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+    ) -> Self {
+        let hint = match searches {
+            Searches::Files => t!("search files…"),
+            Searches::FilesAndLibrary => t!("search files and the Library…"),
+            Searches::Library => t!("search the Library…"),
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
         let typing = cx.subscribe(&input, |bench, input, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 let query = input.read(cx).value().to_string();
@@ -142,6 +247,8 @@ impl Finder {
             query: String::new(),
             shown: Vec::new(),
             ranked: Arc::default(),
+            ranked_roots: Arc::default(),
+            ranked_pages: Arc::default(),
             selected: 0,
             scroll: UniformListScrollHandle::new(),
             ranking: None,
@@ -165,11 +272,19 @@ impl Finder {
         }
     }
 
-    fn chosen(&self, place: usize) -> Option<&str> {
-        self.shown
-            .get(place)
-            .and_then(|&file| self.ranked.get(file))
-            .map(String::as_str)
+    fn file(&self, place: usize) -> Option<(&str, Option<u16>)> {
+        let Some(&Found::File(index)) = self.shown.get(place) else {
+            return None;
+        };
+        let file = self.ranked.get(index)?.as_str();
+        Some((file, self.ranked_roots.get(index).copied()))
+    }
+
+    fn page(&self, place: usize) -> Option<&FoundPage> {
+        match self.shown.get(place)? {
+            Found::Page(index) => self.ranked_pages.get(*index),
+            Found::File(_) => None,
+        }
     }
 }
 
@@ -185,12 +300,24 @@ impl Workbench {
             return self.close_finder(window, cx);
         }
         self.close_palette(window, cx);
-        self.overlays.finder = Some(Finder::open(window, cx));
-        let project = self
-            .project()
-            .map(|project| project.path.to_string_lossy().into_owned());
-        self.project_files.read(project.as_deref(), &self.target());
+        let searches = self.searches();
+        self.overlays.finder = Some(Finder::open(searches, window, cx));
+        self.read_searched(&self.target(), cx);
         self.rank(cx);
+    }
+
+    /// Reads what a search of the project in front covers from `core`.
+    pub(crate) fn read_searched(&mut self, core: &Target, cx: &mut Context<Self>) {
+        let searches = self.searches();
+        if searches != Searches::Library {
+            let project = self
+                .project()
+                .map(|project| project.path.to_string_lossy().into_owned());
+            self.project_files.read(project.as_deref(), core);
+        }
+        if searches != Searches::Files {
+            self.refresh_front_pages(cx);
+        }
     }
 
     /// Opens the finder to put the file chosen on `agent`'s desk.
@@ -211,6 +338,13 @@ impl Workbench {
     /// the last ranking until the new one is in.
     pub fn rank(&mut self, cx: &mut Context<Self>) {
         let files = self.project_files.files.clone();
+        let root_indices = self.project_files.root_indices.clone();
+        let searches = self.searches();
+        let pages = match searches {
+            Searches::Files => None,
+            _ => self.found_pages(),
+        }
+        .unwrap_or_default();
         let Some(finder) = self.overlays.finder.as_mut() else {
             return;
         };
@@ -219,8 +353,17 @@ impl Workbench {
         let stop = Arc::new(AtomicBool::new(false));
         finder.stop_ranking = stop.clone();
         let ranking = cx.background_spawn({
-            let files = files.clone();
-            async move { crate::fuzzy::rank_paths_until(&query, &files, SHOWN, &stop) }
+            let (files, pages) = (files.clone(), pages.clone());
+            async move {
+                let found = find::rank_pages(&query, &pages, searches, SHOWN);
+                let found = found.into_iter().map(Found::Page).collect();
+                if searches == Searches::Library {
+                    return Some(found);
+                }
+                let files = crate::fuzzy::rank_paths_until(&query, &files, SHOWN, &stop)?;
+                let files = files.into_iter().map(Found::File).collect();
+                Some(find::among(files, found, SHOWN))
+            }
         });
         finder.ranking = Some(cx.spawn(async move |this, cx| {
             let Some(shown) = ranking.await else {
@@ -230,6 +373,8 @@ impl Workbench {
                 if let Some(finder) = bench.overlays.finder.as_mut() {
                     finder.shown = shown;
                     finder.ranked = files;
+                    finder.ranked_roots = root_indices;
+                    finder.ranked_pages = pages;
                     finder.select(0);
                     bench.parts.redraw(&bench.parts.finder, cx);
                 }
@@ -256,8 +401,22 @@ impl Workbench {
         let (Some(finder), Some(project)) = (self.overlays.finder.as_ref(), self.project()) else {
             return;
         };
-        if let Some(path) = finder.chosen(place) {
-            let path = project.path.join(path);
+        if let Some(page) = finder.page(place) {
+            let (id, desk) = (page.id.clone(), finder.desk.clone());
+            self.close_finder(window, cx);
+            let agent = desk.or_else(|| Some(self.nearest_agent(cx)?.2));
+            return match agent {
+                Some(agent) => self.open_page(&id, Some(&agent), self.target(), cx),
+                None => {
+                    self.show_library(cx);
+                    self.read_in_library(&id, window, cx);
+                }
+            };
+        }
+        if let Some((entry, root_index)) = finder.file(place) {
+            let path = self
+                .project_files
+                .resolve_path(&project.path, entry, root_index);
             match finder.desk.clone() {
                 Some(agent) => self.open_file_on_desk(&agent, path, None, None, cx),
                 None => self.open_file(&path, cx),
@@ -277,12 +436,21 @@ pub fn overlay(
     let project = bench.project().is_some();
     let empty = if !project {
         Some(t!("open a project to search files"))
-    } else if finder.shown.is_empty() && bench.project_files.files.is_empty() {
-        Some(t!("indexing…"))
-    } else if finder.shown.is_empty() {
-        Some(t!("no matches"))
-    } else {
+    } else if !finder.shown.is_empty() {
         None
+    } else if bench.searches() == Searches::Library {
+        Some(match bench.found_pages() {
+            Some(pages) if pages.is_empty() => t!("nothing in the Library yet"),
+            Some(_) => t!("no matches"),
+            None if bench.reads_library() => t!("opening the Library…"),
+            None => t!("the Library didn't open"),
+        })
+    } else if !bench.project_files.listed() {
+        Some(t!("indexing…"))
+    } else if bench.project_files.files.is_empty() {
+        Some(t!("no files yet"))
+    } else {
+        Some(t!("no matches"))
     };
     let count = finder.shown.len();
     let close = cx.listener(|bench: &mut Workbench, _, window, cx| bench.close_finder(window, cx));
@@ -295,7 +463,7 @@ pub fn overlay(
             .justify_center()
             .items_start()
             .pt(window.viewport_size().height * list_picker::BACKDROP_TOP)
-            .bg(list_picker::backdrop_color(&t))
+            .bg(theme::scrim())
             .occlude()
             .on_mouse_down(MouseButton::Left, close)
             .child(
@@ -394,8 +562,36 @@ fn row(bench: &Workbench, place: usize, cx: &mut Context<Workbench>) -> AnyEleme
     let Some(finder) = bench.overlays.finder.as_ref() else {
         return div().into_any_element();
     };
-    let path = finder.chosen(place).unwrap_or_default();
-    let (dir, name) = path.rsplit_once('/').unwrap_or((".", path));
+    let page = finder.page(place);
+    let entry = finder.file(place).map_or("", |(entry, _)| entry);
+    let root = bench.project_files.root_of(entry);
+    let path = root.map_or(entry, |(_, inside)| inside);
+    let (dir, name) = match page {
+        Some(page) => ("", page.title.as_str()),
+        None => path
+            .rsplit_once('/')
+            .unwrap_or((if root.is_some() { "" } else { "." }, path)),
+    };
+    let mark = match page {
+        Some(page) => Some(
+            ui::icon(page.icon, 14.)
+                .text_color(t.text_tertiary)
+                .into_any_element(),
+        ),
+        None => crate::file_icons::icon(name, cx)
+            .map(|icon| gpui_kit::img(icon).size(px(14.)).into_any_element()),
+    };
+    let home = match (page, root) {
+        (Some(_), _) => Some((Icon::Library, t!("Library").to_owned())),
+        (None, Some((root, _))) => Some((
+            match root.kind.as_deref() {
+                Some("repo") => Icon::Git,
+                _ => Icon::Folder,
+            },
+            root.name.clone(),
+        )),
+        (None, None) => None,
+    };
     let selected = place == finder.selected;
     let query = finder.query.as_str();
     let found_in_name = !crate::fuzzy::matched(query, name).is_empty();
@@ -433,9 +629,7 @@ fn row(bench: &Workbench, place: usize, cx: &mut Context<Workbench>) -> AnyEleme
                 .flex_none()
                 .flex()
                 .justify_center()
-                .children(
-                    crate::file_icons::icon(name, cx).map(|icon| gpui_kit::img(icon).size(px(14.))),
-                ),
+                .children(mark),
         )
         .child(
             div()
@@ -456,5 +650,17 @@ fn row(bench: &Workbench, place: usize, cx: &mut Context<Workbench>) -> AnyEleme
                     cx,
                 )),
         )
+        .children(home.map(|(glyph, home)| {
+            div()
+                .flex_none()
+                .max_w(px(160.))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_size(crate::theme::ui_text(TEXT_2XS))
+                .text_color(t.text_tertiary)
+                .child(ui::icon(glyph, 11.))
+                .child(div().min_w_0().truncate().child(home))
+        }))
         .into_any_element()
 }

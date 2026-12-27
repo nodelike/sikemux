@@ -19,6 +19,9 @@ use objc2_web_kit::{
 use super::{view_key, World};
 
 const HANDLER: &str = "sikemuxAnswer";
+const READY_HANDLER: &str = "sikemuxReady";
+const READY_SCRIPT: &str = "(() => { const h = window.webkit && window.webkit.messageHandlers && \
+     window.webkit.messageHandlers.sikemuxReady; if (h) h.postMessage(1); })();";
 
 /// A function posting `[id, value as JSON]` to the answer handler, or `[id]` when the
 /// value has no JSON form. WebKit drops a message holding anything else without a word.
@@ -34,6 +37,7 @@ const PAGE_POSTER: &str = "__sikemuxAnswer";
 
 thread_local! {
     static ANSWERS: RefCell<Option<Retained<Answers>>> = const { RefCell::new(None) };
+    static READY: RefCell<Option<Retained<DocumentReady>>> = const { RefCell::new(None) };
     static WAITING: RefCell<HashMap<String, Waiting>> = RefCell::new(HashMap::new());
     /// WebKit tears a named world down once nothing holds it, and the element
     /// numbers the agent was given go with it.
@@ -102,6 +106,48 @@ fn answers(mtm: MainThreadMarker) -> Retained<Answers> {
     })
 }
 
+define_class!(
+    // SAFETY: a plain NSObject subclass that adds no dealloc and is only used on the
+    // main thread.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct DocumentReady;
+
+    // SAFETY: every NSObject subclass already conforms to NSObjectProtocol.
+    unsafe impl NSObjectProtocol for DocumentReady {}
+
+    // SAFETY: the method has the signature WebKit declares, and WebKit calls it on the
+    // main thread when the main frame finishes parsing its document.
+    unsafe impl WKScriptMessageHandler for DocumentReady {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn received(&self, _controller: &WKUserContentController, message: &WKScriptMessage) {
+            // SAFETY: main thread, and WebKit keeps `message` alive for the call.
+            let Some(webview) = (unsafe { message.webView() }) else {
+                return;
+            };
+            if let Some(events) = super::events_for_view(&webview) {
+                events.document(crate::DocumentEvent::Ready);
+            }
+        }
+    }
+);
+
+impl DocumentReady {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let ready = mtm.alloc::<DocumentReady>().set_ivars(());
+        // SAFETY: NSObject's `init` takes nothing and returns the object it was sent to.
+        unsafe { msg_send![super(ready), init] }
+    }
+}
+
+fn ready_handler(mtm: MainThreadMarker) -> Retained<DocumentReady> {
+    READY.with(|slot| {
+        slot.borrow_mut()
+            .get_or_insert_with(|| DocumentReady::new(mtm))
+            .clone()
+    })
+}
+
 fn helper_world(mtm: MainThreadMarker) -> Retained<WKContentWorld> {
     HELPER_WORLD.with(|slot| {
         slot.borrow_mut()
@@ -136,14 +182,24 @@ pub(super) fn listen(configuration: &WKWebViewConfiguration, mtm: MainThreadMark
             true,
         );
         controller.addUserScript(&script);
+        let helper_world = helper_world(mtm);
         let helper = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
             WKUserScript::alloc(mtm),
             &NSString::from_str(crate::PAGE_SCRIPT),
             WKUserScriptInjectionTime::AtDocumentStart,
             true,
-            &helper_world(mtm),
+            &helper_world,
         );
         controller.addUserScript(&helper);
+        let ready_script =
+            WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                WKUserScript::alloc(mtm),
+                &NSString::from_str(READY_SCRIPT),
+                WKUserScriptInjectionTime::AtDocumentEnd,
+                true,
+                &helper_world,
+            );
+        controller.addUserScript(&ready_script);
         let answers = answers(mtm);
         for world in [World::Page, World::Helper] {
             controller.addScriptMessageHandler_contentWorld_name(
@@ -152,6 +208,12 @@ pub(super) fn listen(configuration: &WKWebViewConfiguration, mtm: MainThreadMark
                 &NSString::from_str(HANDLER),
             );
         }
+        let ready = ready_handler(mtm);
+        controller.addScriptMessageHandler_contentWorld_name(
+            ProtocolObject::from_ref(&*ready),
+            &helper_world,
+            &NSString::from_str(READY_HANDLER),
+        );
     }
 }
 

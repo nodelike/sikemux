@@ -69,7 +69,7 @@ pub fn serve() -> i32 {
         (_, Err(message)) => UpdateStep::Failed { message },
     };
     if let UpdateStep::Failed { message } = &last {
-        eprintln!("sikemux update: {message}");
+        sikemux_hostkit::errln!("sikemux update: {message}");
     }
     send(&last);
     i32::from(matches!(last, UpdateStep::Failed { .. }))
@@ -655,13 +655,13 @@ fn settle(request: HostRequest, person: u32) -> UpdateStep {
             Ok(())
         });
     if let Err(error) = restored {
-        eprintln!("sikemux update: could not put the previous version back: {error}");
+        sikemux_hostkit::errln!("sikemux update: could not put the previous version back: {error}");
         return UpdateStep::Failed {
             message: format!("could not put the previous version back: {error}"),
         };
     }
     let reason = "the new core stopped before it was ready";
-    eprintln!("sikemux update: put {} back: {reason}", outcome.from);
+    sikemux_hostkit::errln!("sikemux update: put {} back: {reason}", outcome.from);
     outcome.state = UpdateOutcomeState::RolledBack;
     outcome.reason = Some(reason.into());
     write_outcome(&outcome);
@@ -702,7 +702,7 @@ fn keep_out_of_reach(previous: &Path) {
     let kept = std::os::unix::fs::chown(previous, Some(0), Some(0))
         .and_then(|()| fs::set_permissions(previous, fs::Permissions::from_mode(0o700)));
     if let Err(error) = kept {
-        eprintln!(
+        sikemux_hostkit::errln!(
             "sikemux update: the kept core could not be made root's alone, so it goes: {error}"
         );
         let _ = fs::remove_file(previous);
@@ -723,7 +723,9 @@ fn write_outcome(outcome: &UpdateOutcome) {
     if let Ok(bytes) = serde_json::to_vec(outcome) {
         let path = Path::new(host_update::OUTCOME_FILE);
         if let Err(error) = sikemux_process::files::write_atomic(path, &bytes, false) {
-            eprintln!("sikemux update: could not record how the update ended: {error}");
+            sikemux_hostkit::errln!(
+                "sikemux update: could not record how the update ended: {error}"
+            );
         }
     }
 }

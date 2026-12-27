@@ -1,0 +1,48 @@
+# The same line, sheet and Team page in a small window.
+stage 960 720
+window 960 720
+prefer themeId aura-noir
+prefer starAsked true
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+chat Senku
+title "Invoice pay button"
+project returns-portal line-shop https://github.com/acme/returns-portal.git
+settle 4
+org-catalog org-projects.json vendor-reviews=viewer
+settle 6
+click "returns-portal"
+settle 3
+click 92,305
+settle 4
+click 930,67
+settle 2
+snap org-narrow-strip
+prefer themeId aura-day
+settle 1
+snap org-narrow-strip-light
+prefer themeId aura-noir
+settle 1
+rclick 90,176
+settle 1
+move "Acme"
+settle 2
+move 340,418
+click "Browse Acme projects"
+settle 4
+snap org-narrow-directory
+prefer themeId aura-day
+settle 1
+snap org-narrow-directory-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+settings Team
+settle 4
+snap org-narrow-team
+prefer themeId aura-day
+settle 1
+snap org-narrow-team-light
+prefer themeId aura-noir
+settle 1

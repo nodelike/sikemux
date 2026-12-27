@@ -126,7 +126,7 @@ fn within(rows: &mut Vec<ChatMessage>, budget: usize, newest: bool) -> bool {
 
 /// The head's fields a client drops when they are absent, so a catch-up
 /// names each one.
-const OPTIONAL_HEAD: [&str; 21] = [
+const OPTIONAL_HEAD: [&str; 22] = [
     "sessionId",
     "changingMode",
     "turnOpening",
@@ -145,6 +145,7 @@ const OPTIONAL_HEAD: [&str; 21] = [
     "sessionMode",
     "activeTool",
     "activity",
+    "liveWork",
     "ended",
     "draft",
     "goal",
@@ -228,9 +229,12 @@ fn row_bytes(row: &Row) -> usize {
 }
 
 /// Only the text being written keeps its tree between flushes: the last non-notice
-/// part of the last open assistant row, while it is text or thought.
-fn open_part(transcript: &Transcript, position: usize) -> Option<usize> {
-    if position + 1 != transcript.rows.len() {
+/// part of the last open assistant row (including while out-of-band rows sit after
+/// it mid-turn), while it is text or thought.
+fn open_part(transcript: &Transcript, position: usize, running: bool) -> Option<usize> {
+    let is_last = position + 1 == transcript.rows.len();
+    let trailing_mid_turn = running && transcript.trailing_open_assistant() == Some(position);
+    if !is_last && !trailing_mid_turn {
         return None;
     }
     let row = transcript.rows.get(position)?;
@@ -345,6 +349,7 @@ fn head_field(head: &ChatHead, name: &str) -> Value {
         ended,
         active_tool,
         activity,
+        live_work,
         turn,
         chief,
         chief_hears,
@@ -392,6 +397,7 @@ fn head_field(head: &ChatHead, name: &str) -> Value {
         "ended" => serde_json::to_value(ended),
         "activeTool" => serde_json::to_value(active_tool),
         "activity" => serde_json::to_value(activity),
+        "liveWork" => serde_json::to_value(live_work),
         "turn" => serde_json::to_value(turn),
         "chief" => serde_json::to_value(chief),
         "chiefHears" => serde_json::to_value(chief_hears),
@@ -438,9 +444,10 @@ fn row_changes(
     transcript: &mut Transcript,
     position: usize,
     within: &Option<String>,
+    running: bool,
     out: &mut Vec<ChatChange>,
 ) {
-    let open = open_part(transcript, position);
+    let open = open_part(transcript, position, running);
     let Some(row) = transcript.rows.get_mut(position) else {
         return;
     };
@@ -532,13 +539,14 @@ fn row_changes(
 fn flush_transcript(
     transcript: &mut Transcript,
     within: &Option<String>,
+    running: bool,
     out: &mut Vec<ChatChange>,
 ) {
     let mut first = transcript.rows.len().saturating_sub(2);
     for id in std::mem::take(&mut transcript.touched) {
         if let Some(position) = transcript.position(&id) {
             first = first.min(position);
-            row_changes(transcript, position, within, out);
+            row_changes(transcript, position, within, running, out);
             if let Some(row) = transcript.rows.get_mut(position) {
                 let bytes = row_bytes(row);
                 transcript.bytes = transcript.bytes + bytes - row.bytes;
@@ -546,8 +554,28 @@ fn flush_transcript(
             }
         }
     }
-    let last = transcript.rows.len().checked_sub(1);
-    let open = last.and_then(|last| open_part(transcript, last).map(|part| (last, part)));
+    if !transcript.rows.is_empty() {
+        while first > 0
+            && transcript
+                .rows
+                .get(first - 1)
+                .is_some_and(crate::state::is_out_of_band_row)
+        {
+            first -= 1;
+        }
+        if first > 0
+            && transcript
+                .rows
+                .get(first)
+                .is_some_and(crate::state::is_out_of_band_row)
+        {
+            first -= 1;
+        }
+    }
+    let open = transcript
+        .trailing_open_assistant()
+        .filter(|&pos| pos + 1 == transcript.rows.len() || running)
+        .and_then(|pos| open_part(transcript, pos, running).map(|part| (pos, part)));
     for (position, row) in transcript.rows.iter_mut().enumerate().skip(first) {
         let ended = row.msg.ended_at.is_some();
         for (at, (side, part)) in row.sides.iter_mut().zip(&row.msg.parts).enumerate() {
@@ -578,6 +606,7 @@ impl Fold {
         self.settle_runs();
         self.settle_active_tool();
         self.settle_activity();
+        self.settle_live_work();
         let mut out = Vec::new();
         if let Some(from) = self.dropped.take() {
             out.push(ChatChange::Drop { from });
@@ -592,7 +621,8 @@ impl Fold {
                 follows: None,
             });
         }
-        flush_transcript(&mut self.main, &None, &mut out);
+        let running = self.head.running;
+        flush_transcript(&mut self.main, &None, running, &mut out);
         let mut sessions: Vec<String> = self
             .subs
             .iter()
@@ -602,7 +632,7 @@ impl Fold {
         sessions.sort();
         for session in sessions {
             if let Some(sub) = self.subs.get_mut(&session) {
-                flush_transcript(sub, &Some(session.clone()), &mut out);
+                flush_transcript(sub, &Some(session.clone()), running, &mut out);
             }
         }
         self.trim();
@@ -698,6 +728,109 @@ impl Fold {
         if self.head.activity != activity {
             self.head.activity = activity;
             self.set_head("activity");
+        }
+    }
+
+    /// The trailing work segment of a turn still running, after any visible text the turn
+    /// already showed. `None` when no post-text work has started yet (so clients render bare
+    /// `Thinking` below the text via `head.activity`).
+    fn live_work(&self) -> Option<sikemux_view::chat::ChatLiveWork> {
+        if !self.head.running {
+            return None;
+        }
+        let rows = &self.main.rows;
+        let mut from = rows.len();
+        while let Some(row) = from.checked_sub(1).and_then(|at| rows.get(at)) {
+            if row.msg.role != ChatRole::Assistant
+                || row.msg.fold.is_some()
+                || row.msg.team.is_some()
+                || (super::stream::row_has_visible_text(row)
+                    && !super::turns::row_has_running_tool(row))
+            {
+                break;
+            }
+            from -= 1;
+            if row.msg.opens_turn.is_some() {
+                break;
+            }
+        }
+        if from >= rows.len() {
+            return None;
+        }
+        let live = rows.get(from..)?;
+        let mut has_work = false;
+        let mut calls = 0u64;
+        for row in live {
+            for part in &row.msg.parts {
+                match part {
+                    ChatPart::Thought { .. } => has_work = true,
+                    ChatPart::Tool {
+                        tool,
+                        page: None,
+                        deliverables: None,
+                        app: None,
+                        gif: None,
+                        ..
+                    } => {
+                        has_work = true;
+                        calls += tool.row.calls();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !has_work {
+            return None;
+        }
+        let first = live.first()?;
+        let last = live.last()?;
+        let mut began = first.msg.sent_at.or_else(|| {
+            live.iter()
+                .flat_map(|row| &row.msg.parts)
+                .filter_map(|part| match part {
+                    ChatPart::Tool {
+                        started_at,
+                        gif: None,
+                        ..
+                    } => *started_at,
+                    _ => None,
+                })
+                .min()
+        });
+        if began.is_none() && super::turns::opens_run(rows, from) {
+            began = first
+                .msg
+                .opens_turn
+                .as_ref()
+                .and_then(|opens| opens.at)
+                .or_else(|| {
+                    from.checked_sub(1)
+                        .and_then(|prev| rows.get(prev))
+                        .filter(|row| row.msg.role == ChatRole::User)
+                        .and_then(|row| row.msg.sent_at)
+                });
+        }
+        let rev_parts = live.iter().rev().flat_map(|row| row.msg.parts.iter().rev());
+        let writes = matches!(rev_parts.clone().next(), Some(ChatPart::Text { .. }));
+        let thoughts = rev_parts.enumerate().filter_map(|(at, part)| match part {
+            ChatPart::Thought { text, .. } => Some((text.as_str(), at > 0)),
+            _ => None,
+        });
+        let peek = (!writes).then(|| live_thought_peek(thoughts)).flatten();
+        Some(sikemux_view::chat::ChatLiveWork {
+            from: first.msg.id.clone(),
+            last: last.msg.id.clone(),
+            began,
+            peek,
+            calls,
+        })
+    }
+
+    fn settle_live_work(&mut self) {
+        let live_work = self.live_work();
+        if self.head.live_work != live_work {
+            self.head.live_work = live_work;
+            self.set_head("liveWork");
         }
     }
 
@@ -907,6 +1040,7 @@ impl Fold {
         let mut head = self.head.clone();
         head.activity = self.activity();
         head.active_tool = self.active_tool();
+        head.live_work = self.live_work();
         ChatView {
             head,
             subagents: self.subagent_rows(&rows),
@@ -946,6 +1080,7 @@ impl Fold {
         let mut head = self.head.clone();
         head.activity = self.activity();
         head.active_tool = self.active_tool();
+        head.live_work = self.live_work();
         let mut set = serde_json::to_value(&head).unwrap_or_default();
         if let Some(fields) = set.as_object_mut() {
             for name in OPTIONAL_HEAD {
@@ -1133,6 +1268,7 @@ impl Fold {
             }
         }
         self.head.active_tool = self.active_tool();
+        self.head.live_work = self.live_work();
     }
 }
 
@@ -1202,6 +1338,65 @@ fn starts_turn(rows: &[Row], at: usize) -> bool {
             && before.is_none_or(|before| before.msg.role != ChatRole::User)
 }
 
+/// One-line preview of the newest finished sentence (or the sentence being written before any is
+/// finished) from `thoughts`, ordered newest first.
+fn live_thought_peek<'a>(thoughts: impl Iterator<Item = (&'a str, bool)>) -> Option<String> {
+    const TAIL_CHARS: usize = 1_200;
+    const LEAST_LETTERS: usize = 12;
+    const MAX_CHARS: usize = 88;
+    let clip = |line: String| -> String {
+        if line.chars().count() <= MAX_CHARS {
+            return line;
+        }
+        let head: String = line.chars().take(MAX_CHARS - 1).collect();
+        format!("{}…", head.trim_end())
+    };
+    let mut writing = None;
+    for (text, ended) in thoughts {
+        let tail = (text.char_indices().rev())
+            .nth(TAIL_CHARS - 1)
+            .and_then(|(at, _)| text.get(at..))
+            .unwrap_or(text);
+        let plain = (tail.replace("**", "").replace("__", "").replace('`', ""))
+            .replace('。', "。 ")
+            .replace('！', "！ ")
+            .replace('？', "？ ");
+        let (mut done, mut sentence) = (None, String::new());
+        let mut finish = |sentence: &mut String| {
+            let letters = sentence.chars().filter(|char| char.is_alphanumeric());
+            if letters.count() >= LEAST_LETTERS {
+                done = Some(std::mem::take(sentence));
+            }
+        };
+        let mut lines = plain.lines().peekable();
+        while let Some(line) = lines.next() {
+            let line = line.trim_start_matches(['#', '-', '*', '>', ' ', '\t']);
+            for word in line.split_whitespace() {
+                let closed = sentence.trim_end_matches(['"', '\'', '”', '’', ')', ']']);
+                if closed.ends_with(['.', '!', '?', '。', '！', '？'])
+                    && !word.starts_with(char::is_lowercase)
+                {
+                    finish(&mut sentence);
+                }
+                if !sentence.is_empty() {
+                    sentence.push(' ');
+                }
+                sentence.push_str(word);
+            }
+            if lines.peek().is_some() || ended || plain.ends_with('\n') {
+                finish(&mut sentence);
+            }
+        }
+        if let Some(done) = done {
+            return Some(clip(done));
+        }
+        if writing.is_none() && !sentence.is_empty() {
+            writing = Some(sentence);
+        }
+    }
+    writing.map(clip)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1237,5 +1432,57 @@ mod tests {
             user_typed.blocks,
             json!([{"t": "p", "c": ["<img src=\"/tmp/a.png\" alt=\"a\">"]}])
         );
+    }
+
+    /// Every line the preview steps through as `text` streams in a letter at a time.
+    fn steps(earlier: Option<&str>, text: &str) -> Vec<String> {
+        let mut steps: Vec<String> = Vec::new();
+        let mut so_far = String::new();
+        for char in text.chars() {
+            so_far.push(char);
+            let thoughts = [(so_far.as_str(), false)].into_iter();
+            let Some(line) = live_thought_peek(thoughts.chain(earlier.map(|text| (text, true))))
+            else {
+                continue;
+            };
+            if (steps.last()).is_some_and(|last| line.starts_with(last.trim_end_matches('…'))) {
+                steps.pop();
+            }
+            steps.push(line);
+        }
+        steps
+    }
+
+    #[test]
+    fn the_preview_moves_on_with_each_finished_sentence() {
+        let text = "Hmm. The button is cut off. **Finding the width**\n\n\
+                    1. Look in `src/auth`, e.g. the form. Then fix it";
+        assert_eq!(
+            steps(None, text),
+            [
+                "Hmm. The button is cut off.",
+                "Finding the width",
+                "1. Look in src/auth, e.g. the form.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_thought_takes_over_once_it_has_a_whole_sentence() {
+        assert_eq!(
+            steps(
+                Some("An earlier thought ended here"),
+                "The next one is written. Now"
+            ),
+            ["An earlier thought ended here", "The next one is written."]
+        );
+    }
+
+    #[test]
+    fn a_long_sentence_is_cut_at_its_end() {
+        let long = format!("The opening line. {}", "Wide words ".repeat(20));
+        let line = live_thought_peek([(long.as_str(), true)].into_iter()).expect("a line");
+        assert!(line.starts_with("Wide words") && line.ends_with('…'));
+        assert!(line.chars().count() <= 88);
     }
 }

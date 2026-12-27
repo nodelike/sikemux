@@ -74,8 +74,10 @@ pub struct BoardAbove {
     pub ask_waits_on_person: fn(&Core, &str) -> bool,
     /// The boards changed, so open questions are looked at again.
     pub questions_boards_changed: fn(&Core),
-    /// The short name a goal was given, once it has one.
-    pub goal_title: fn(&Core, &str, u64) -> Option<String>,
+    /// The short name a goal was given for `source_title`, once it has one.
+    pub goal_title: fn(&Core, &str, u64, &str) -> Option<String>,
+    /// Drops any cached short name for `(project, card)` when its title changes.
+    pub goal_title_forget: fn(&Core, &str, u64),
     /// Asks for a short name for a new goal.
     pub goal_name_new: fn(&Arc<Core>, &str, u64, &str),
     /// When a repeating trigger is next due after `now`.
@@ -127,4 +129,18 @@ pub struct BoardAbove {
     /// Resolves the launcher, model and effort for an automatic board trigger card from the
     /// project's role routing, or none to fall back to the default usable launcher.
     pub resolve_auto_worker: ResolveAutoWorker,
+    /// Binds an agent to a root Work id (and optional spend cap) in `swarm_safety` without
+    /// calling back into `boards.state`.
+    pub swarm_bind_agent_work: fn(&Core, &str, &str, u64, Option<f64>),
+    /// Mirrors a Work's `GoalBudget.max_usd` cap into `swarm_safety`.
+    pub swarm_set_work_budget: fn(&Core, &str, u64, Option<f64>),
+    /// A Done Work card was reopened by the person (project, card_id, prev_owner_agent_id, group).
+    pub work_reopened: fn(&Core, &str, u64, Option<&str>, Option<&str>),
+    /// The person performed an inline action on Work `id`, clearing any Work->Chat bounce window.
+    pub work_inline_action: fn(&Core, u64),
+    /// A typed baton hop occurred on Work `id` (kind, is_agent, agent_id, to_group).
+    pub baton_hop: BatonHopCallback,
 }
+
+pub type BatonHopCallback =
+    fn(&Core, u64, sikemux_view::work::BatonHopKind, bool, Option<&str>, Option<&str>);

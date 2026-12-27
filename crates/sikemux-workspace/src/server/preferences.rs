@@ -37,6 +37,8 @@ pub struct Prefs {
     kept: Kept,
     /// The person's own themes as an older core kept them here, before themes were files.
     old_themes: Mutex<Vec<Value>>,
+    /// Whether `shareUsageData` was explicitly saved or changed on this install.
+    explicit_share_usage_data: Mutex<Option<bool>>,
 }
 
 impl Prefs {
@@ -46,6 +48,10 @@ impl Prefs {
         let starting = defaults(omarchy);
         let mut values = starting.clone();
         let mut saved: Value = kept.load();
+        let explicit_share_usage_data = saved
+            .as_object()
+            .and_then(|obj| obj.get("shareUsageData"))
+            .and_then(Value::as_bool);
         let old_themes = match saved.get_mut(OLD_THEMES).map(Value::take) {
             Some(Value::Array(themes)) => themes,
             _ => Vec::new(),
@@ -61,7 +67,13 @@ impl Prefs {
             starting,
             kept,
             old_themes: Mutex::new(old_themes),
+            explicit_share_usage_data: Mutex::new(explicit_share_usage_data),
         }
+    }
+
+    /// Explicit `shareUsageData` choice on disk or changed at runtime (`None` when never set).
+    pub fn explicit_share_usage_data(&self) -> Option<bool> {
+        *self.explicit_share_usage_data.locked()
     }
 
     /// Hands the themes an older core kept here to `moved`, once. When it moves them all, the
@@ -95,6 +107,9 @@ impl Prefs {
 
     /// Keeps the change. A running core goes through [`set`], for what follows from it.
     pub fn change(&self, change: PreferenceChange) {
+        if let PreferenceChange::ShareUsageData(value) = change {
+            *self.explicit_share_usage_data.locked() = Some(value);
+        }
         let mut values = self.values.locked();
         let mut preferences = read(&values);
         change.apply(&mut preferences);
@@ -445,4 +460,22 @@ pub fn set_worktree_default(core: &Core, params: WorktreeDefaultParams) -> CoreR
     };
     set(core, PreferenceChange::AgentWorktreeDefaults(defaults))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefs_defaults_chief_rotation_true_and_honors_explicit_false_in_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = Prefs::new(Some(dir.path()), false);
+        assert!(fresh.get().chief_rotation);
+        assert!(fresh.starting().chief_rotation);
+
+        std::fs::write(dir.path().join(FILE), r#"{"chiefRotation":false}"#).unwrap();
+        let opted_out = Prefs::new(Some(dir.path()), false);
+        assert!(!opted_out.get().chief_rotation);
+        assert!(opted_out.starting().chief_rotation);
+    }
 }

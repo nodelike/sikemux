@@ -1,0 +1,38 @@
+# A project the organization doesn't have beside one it does: its menu, the Team page, its own
+# settings, and the pickers that list both.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+chat Senku
+title "Invoice pay button"
+project returns-portal line-shop https://github.com/acme/returns-portal.git
+settle 4
+org-catalog org-projects.json vendor-reviews=viewer
+settle 6
+click "returns-portal"
+settle 3
+snap org-sharing-local
+prefer themeId aura-day
+settle 1
+snap org-sharing-local-light
+prefer themeId aura-noir
+settle 1
+key cmd-o
+settle 3
+snap org-sharing-picker
+prefer themeId aura-day
+settle 1
+snap org-sharing-picker-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+settings Team
+settle 4
+snap org-sharing-team
+prefer themeId aura-day
+settle 1
+snap org-sharing-team-light

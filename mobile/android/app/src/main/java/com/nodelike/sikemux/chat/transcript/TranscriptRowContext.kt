@@ -42,6 +42,7 @@ data class MessageRowCallbacks(
             onOpenUrl = onOpenUrl,
             onOpenAgent = onOpenAgent,
             onOpenHostImage = onOpenHostImage,
+            onOpenArtifact = onOpenArtifact,
             onOpenImage = onOpenImage,
             pictures = ctx.core?.let { core -> ctx.fileCache?.let { files -> MarkdownPictures(core, files) } },
         )

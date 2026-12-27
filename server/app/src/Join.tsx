@@ -9,14 +9,11 @@ import { problemText } from "./api.ts";
 import { Avatar } from "./Avatar.tsx";
 import { useClient } from "./client.ts";
 import { config } from "./config.ts";
-import { useCheer } from "./Field.tsx";
 import { Gate, GateActions, GateWho, Loading } from "./Frame.tsx";
-import { loadLogos, useOrgMark } from "./logos.ts";
-import { brandMark, iconMark } from "./marks.ts";
+import { loadLogos } from "./logos.ts";
 import { HOSTS, JOIN } from "./navigation.ts";
 import { ROLE_WORDS } from "./orgs.ts";
-import { orgScene } from "./scenes.ts";
-import { Btn, btnClass, Problem, Txt, useAction } from "./ui.tsx";
+import { Btn, btnClass, Problem, Txt, useAction } from "./kit/index.ts";
 
 type Follow = (to: string) => (event: MouseEvent<HTMLAnchorElement>) => void;
 
@@ -67,13 +64,11 @@ export function JoinPage({
   const { getToken, signOut } = useAppAuth();
   const { user } = useAppUser();
   const signIns = useSignInWays();
-  const cheer = useCheer();
   const [token, setToken] = useState(() => location.hash.slice(1));
   const { preview, markGone } = useInvitePreview(token);
   const action = useAction();
   const opening = useAction();
   const [joined, setJoined] = useState<Org>();
-  const joinedMark = useOrgMark(joined);
 
   useEffect(() => {
     if (location.hash) history.replaceState(null, "", location.pathname);
@@ -89,13 +84,11 @@ export function JoinPage({
       <Gate
         title={`You're in ${joined.name}`}
         lede={`You hold one of its seats as ${ROLE_WORDS[joined.role]}.`}
-        mark={joinedMark}
-        scene={orgScene(joined.id)}
-        tone="worked"
       >
         <Problem>{opening.problem}</Problem>
         <GateActions>
           <Btn
+            primary
             busy={opening.busy}
             onClick={() =>
               void opening.run(
@@ -123,15 +116,10 @@ export function JoinPage({
       <Gate
         title="This invite has ended"
         lede="It was already used, taken back, or is over 7 days old."
-        mark={iconMark("link")}
-        scene="sign"
-        tone="failed"
         say="Ask whoever sent it for a new one."
       >
         <GateActions>
-          <Btn quiet onClick={onHome}>
-            Go to your account
-          </Btn>
+          <Btn onClick={onHome}>Go to your account</Btn>
         </GateActions>
       </Gate>
     );
@@ -146,9 +134,6 @@ export function JoinPage({
     <Gate
       title={orgName ? `Join ${orgName}` : "Join an org"}
       lede="Someone there sent you this invite. You take one of its seats."
-      mark={brandMark}
-      scene={orgName ? "blue" : "sign"}
-      tone={action.problem ? "failed" : action.busy ? "waiting" : undefined}
       say="Your org sees your seat email, never your personal hosts or unrelated personal addresses. The invite works with any account."
     >
       <GateWho
@@ -167,6 +152,7 @@ export function JoinPage({
       <Problem>{action.problem}</Problem>
       <GateActions>
         <Btn
+          primary
           busy={action.busy}
           onClick={() =>
             void action.run(
@@ -175,7 +161,6 @@ export function JoinPage({
                   const org = await (
                     await client("join the org")
                   ).joinOrg({ token });
-                  cheer();
                   loadLogos([org], getToken);
                   setJoined(org);
                 } catch (error) {
@@ -196,13 +181,10 @@ export function JoinPage({
               ? `Join ${orgName}`
               : "Join the org"}
         </Btn>
-        <a
-          className={btnClass({ quiet: true })}
-          href={`sikemux://join#${token}`}
-        >
+        <a className={btnClass({})} href={`sikemux://join#${token}`}>
           Open in Sikemux
         </a>
-        <Btn quiet disabled={action.busy} onClick={onHome}>
+        <Btn disabled={action.busy} onClick={onHome}>
           Not now
         </Btn>
       </GateActions>
@@ -224,16 +206,13 @@ function PasteLink({
     <Gate
       title="Join an org"
       lede="Paste the invite you were sent. You can be in as many orgs as you're invited to."
-      mark={iconMark("link")}
-      scene="sign"
-      tone={problem ? "failed" : undefined}
       back={
-        <a className="txt gback" href={HOSTS} onClick={follow(HOSTS)}>
+        <a className="txt" href={HOSTS} onClick={follow(HOSTS)}>
           <IconArrowLeft size={14} />
           Back
         </a>
       }
-      say="If a link brought you here, it has no invite in it. Ask the org's owner or an admin for a new one."
+      say="Came from a link? This link doesn't include an invite. Ask the org's owner or an admin for a new one."
     >
       <form
         onSubmit={(event) => {
@@ -251,7 +230,7 @@ function PasteLink({
           <span className="gfi">
             <input
               aria-label="Invite link"
-              placeholder={`${location.host}${JOIN}#…`}
+              placeholder={`${window.location.origin}${JOIN}#…`}
               value={link}
               autoFocus
               autoComplete="off"
@@ -264,7 +243,7 @@ function PasteLink({
         </label>
         <Problem>{problem}</Problem>
         <GateActions>
-          <Btn type="submit" disabled={!link.trim()}>
+          <Btn primary type="submit" disabled={!link.trim()}>
             Continue
           </Btn>
         </GateActions>

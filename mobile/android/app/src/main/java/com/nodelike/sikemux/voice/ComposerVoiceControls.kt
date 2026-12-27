@@ -21,6 +21,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -35,9 +36,13 @@ import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
 
 @Composable
-fun ComposerVoiceBanner(modifier: Modifier = Modifier) {
+fun ComposerVoiceBanner(
+    target: DictationTarget,
+    modifier: Modifier = Modifier,
+) {
     val voice = LocalVoiceStore.current ?: return
     val notice = voice.shown().notice ?: return
+    if (notice.target?.sameComposer(target) == false) return
     val palette = SikemuxTheme.palette
     val shape = RoundedCornerShape(SikemuxRadius.control)
     Row(
@@ -71,35 +76,44 @@ fun ComposerVoiceBanner(modifier: Modifier = Modifier) {
     }
 }
 
+/** Starts dictation into one composer. Pressed while another composer listens, that one keeps its words first. */
 @Composable
-fun ComposerVoiceActions(
-    voice: VoiceStore,
-    core: String,
-    agentId: String,
-    agentLabel: String,
-    hostName: String,
+fun DictateButton(
+    target: DictationTarget,
     enabled: Boolean,
-    onDictationFinished: (text: String, sendImmediately: Boolean) -> Unit,
-    primary: @Composable (onTalk: (() -> Unit)?) -> Unit,
+    onFinished: (text: String, sendImmediately: Boolean) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
-    val palette = SikemuxTheme.palette
+    val voice = LocalVoiceStore.current ?: return
     val haptics = LocalHaptics.current
-    val state = voice.shown()
-    var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val withMic = rememberMicPermission()
+    IconActionButton(
+        onClick = {
+            haptics.select()
+            withMic { voice.startDictation(target, onFinished) }
+        },
+        contentDescription = "Dictate message",
+        enabled = enabled,
+        tint = SikemuxTheme.palette.inkDim,
+        modifier = modifier.size(width = 32.dp, height = 34.dp).alpha(if (enabled) 1f else 0.4f),
+    ) {
+        BrandMark(PhoneIcons.Mic, size = 17.dp)
+    }
+}
 
-    val micLauncher =
+/** Runs what it is given once the microphone is allowed, asking the person first when it is not yet. */
+@Composable
+fun rememberMicPermission(): (action: () -> Unit) -> Unit {
+    val context = LocalContext.current
+    val voice = LocalVoiceStore.current
+    var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val launcher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             val action = pendingAction
             pendingAction = null
-            if (granted) {
-                action?.invoke()
-            } else {
-                voice.clearNotice()
-            }
+            if (granted) action?.invoke() else voice?.clearNotice()
         }
-
-    fun withMicPermission(action: () -> Unit) {
+    return { action ->
         val granted =
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
@@ -107,33 +121,7 @@ fun ComposerVoiceActions(
             action()
         } else {
             pendingAction = action
-            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
-    }
-
-    IconActionButton(
-        onClick = {
-            haptics.select()
-            if (state.dictation.active) {
-                voice.stopDictation(sendImmediately = false)
-            } else {
-                withMicPermission {
-                    voice.startDictation(core = core, agentId = agentId, onFinished = onDictationFinished)
-                }
-            }
-        },
-        contentDescription = if (state.dictation.active) "Stop dictation" else "Dictate message",
-        enabled = enabled,
-        tint = if (state.dictation.active) palette.accent else palette.inkDim,
-        modifier = Modifier.size(width = 32.dp, height = 34.dp),
-    ) {
-        BrandMark(PhoneIcons.Mic, size = 17.dp)
-    }
-
-    primary {
-        haptics.askApprove()
-        withMicPermission {
-            voice.startCall(core = core, agentId = agentId, agentLabel = agentLabel, hostName = hostName)
+            launcher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
 }

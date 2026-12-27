@@ -1,26 +1,31 @@
-//! The tab rail's Terminals page: the project's processes, failures first, then its shells.
+//! The tab rail's Terminals page: the project's processes, failures first, then its shells, then
+//! the terminals on its chats' desks.
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, Context, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled,
+    div, px, AnyElement, App, Context, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
 use sikemux_calls::ports::PortOwner;
+use sikemux_calls::session::SessionParams;
 use sikemux_calls::tasks::RunView;
 use sikemux_view::layout::{At, OpenTab, PaneKind, Tab as LayoutTab};
 use sikemux_view::runs::RunStatus;
-use sikemux_wire::protocol::SessionInfo;
+use sikemux_wire::protocol::{SessionId, SessionInfo};
 use sikemux_wire::pty::shell_protocol::SshLink;
 
+use crate::agents::rows::AgentRow;
 use crate::agents::{
     elsewhere_chip, faded, new_row, other_host, page_body, page_header, rail_empty, scope_switch,
     EDGE_FADE,
 };
 use crate::core::Target;
+use crate::desk::DeskItem;
 use crate::hosts::Place;
 use crate::icons::Icon;
+use crate::process_share;
 use crate::reads::Read;
 use crate::theme::{Tokens, SPACE_1, SPACE_2, SPACE_2H, TEXT_2XS};
 use crate::ui::{self, IconButton, Row};
@@ -44,9 +49,14 @@ pub(crate) fn terminals_page(bench: &Workbench, cx: &mut Context<Workbench>) -> 
         .map(|listed| process_row(bench, listed, cx))
         .collect();
     let shells = shell_rows(bench, &strips, cx);
+    let in_chats: Vec<AnyElement> = (chat_terminals(bench).into_iter())
+        .map(|listed| chat_terminal_row(bench, listed, cx))
+        .collect();
     let only_shells = processes.is_empty();
-    let empty = (processes.is_empty() && shells.is_empty()).then(|| nothing(bench, &strips, cx));
-    let connects = !bench.reads.ssh_hosts.is_empty();
+    let only_chats = only_shells && shells.is_empty();
+    let empty = (only_chats && in_chats.is_empty()).then(|| nothing(bench, &strips, cx));
+    let connects = !bench.reads.ssh_hosts.is_empty() || !bench.reads.tailscale.peers.is_empty();
+    let terminals = starts_here(bench);
     page_body()
         .child(page_header(t!("Terminals"), bench, cx))
         .child(
@@ -54,23 +64,23 @@ pub(crate) fn terminals_page(bench: &Workbench, cx: &mut Context<Workbench>) -> 
                 .flex_none()
                 .pt(SPACE_1)
                 .px(SPACE_2H)
-                .child(
+                .children(terminals.then(|| {
                     new_row(
                         "new-terminal",
                         Icon::Plus,
                         t!("New terminal"),
-                        actions::NewTerminal::ID,
+                        opens_in_project(bench).then_some(actions::NewTerminal::ID),
                         cx,
                     )
                     .children(elsewhere_chip("new-terminal-copy", bench, cx))
-                    .on_click(cx.listener(|bench, _, _, cx| bench.new_terminal(cx))),
-                )
+                    .on_click(cx.listener(|bench, _, _, cx| bench.new_terminal(cx)))
+                }))
                 .when(connects, |tools| {
                     tools.child(
                         new_row(
                             "connect-ssh",
                             Icon::Server,
-                            t!("Connect…"),
+                            t!("New SSH terminal"),
                             actions::OpenHost::ID,
                             cx,
                         )
@@ -103,10 +113,27 @@ pub(crate) fn terminals_page(bench: &Workbench, cx: &mut Context<Workbench>) -> 
                             .when(only_shells, ui::Group::first)
                             .children(shells),
                     )
+                })
+                .when(!in_chats.is_empty(), |page| {
+                    page.child(
+                        ui::Group::new(t!("In chats"), "")
+                            .when(only_chats, ui::Group::first)
+                            .children(in_chats),
+                    )
                 }),
             cx,
         ))
         .into_any_element()
+}
+
+/// Whether the New terminal shortcut opens one in the project, not on the desk of a chat in front.
+fn opens_in_project(bench: &Workbench) -> bool {
+    bench.chat_for_new_terminal().is_none()
+}
+
+/// Whether a new terminal can open in the project in front, whose work may be kept elsewhere.
+fn starts_here(bench: &Workbench) -> bool {
+    !opens_in_project(bench) || bench.runs_processes()
 }
 
 fn nothing(bench: &Workbench, strips: &[Strip], cx: &App) -> AnyElement {
@@ -132,7 +159,8 @@ fn nothing(bench: &Workbench, strips: &[Strip], cx: &App) -> AnyElement {
     rail_empty(
         Icon::Terminal,
         title,
-        Some((actions::NewTerminal::ID, t!("to start one"))),
+        (opens_in_project(bench) && starts_here(bench))
+            .then_some((actions::NewTerminal::ID, t!("to start one"))),
         cx,
     )
     .into_any_element()
@@ -164,22 +192,20 @@ fn failed(listed: &RunView) -> bool {
     listed.run.status == RunStatus::Failed
 }
 
+/// Whether the Terminals page has anything open to list.
+pub(crate) fn any_listed(bench: &Workbench) -> bool {
+    let is_terminal = |tab: &LayoutTab| {
+        crate::tabs::first_view(&tab.pane).is_some_and(|(kind, _)| kind == PaneKind::Terminal)
+    };
+    bench.rails.all_projects
+        || (bench.strip()).is_some_and(|strip| bench.tabs(&strip).iter().any(is_terminal))
+        || !processes(bench).is_empty()
+        || !chat_terminals(bench).is_empty()
+}
+
 /// Whether a process the Terminals page lists has failed.
 pub(crate) fn any_failed(bench: &Workbench) -> bool {
     processes(bench).first().is_some_and(|first| failed(first))
-}
-
-/// The page a process serves, and its port.
-fn served(bench: &Workbench, session: Option<u64>) -> Option<(u16, String)> {
-    let session = session?;
-    (bench.feeds.in_front().ports.iter())
-        .find(|port| match &port.listening.owner {
-            PortOwner::Terminal { session_id, .. } | PortOwner::Task { session_id, .. } => {
-                *session_id == session
-            }
-            PortOwner::Agent { session_id, .. } => *session_id == Some(session),
-        })
-        .map(|port| (port.listening.port, port.url.clone()))
 }
 
 fn noted(text: impl Into<SharedString>, ink: Option<Hsla>, cx: &App) -> AnyElement {
@@ -197,7 +223,7 @@ fn process_row(bench: &Workbench, listed: &RunView, cx: &mut Context<Workbench>)
     let broke = failed(listed);
     let going = run.status.is_active();
     let label = run.label.clone().unwrap_or_else(|| run.task_id.clone());
-    let served = served(bench, run.pty_id);
+    let served = (run.pty_id).and_then(|session| bench.served_by(&bench.place(), session));
     let elsewhere = (bench.rails.all_projects)
         .then(|| {
             (bench.projects().iter())
@@ -214,6 +240,11 @@ fn process_row(bench: &Workbench, listed: &RunView, cx: &mut Context<Workbench>)
         (_, Some((port, _)), _) => Some((format!(":{port}"), None)),
         _ => None,
     };
+    let ready = !broke && run.status == RunStatus::Running;
+    let carded = process_share::card_open(bench, listed);
+    let shared = ready
+        .then(|| process_share::row_note(bench, listed, cx))
+        .flatten();
     let front = bench
         .tab()
         .and_then(|tab| crate::tabs::first_view(&tab.pane));
@@ -229,15 +260,23 @@ fn process_row(bench: &Workbench, listed: &RunView, cx: &mut Context<Workbench>)
         ui::icon(Icon::Terminal, 15.).text_color(if broke { t.danger } else { t.live }),
     )
     .chosen(chosen)
+    .held(carded)
     .when_some(elsewhere, |row, project| row.detail(project))
-    .tip(run.command.clone())
-    .children(reading_eye(bench, run.pty_id, cx))
-    .children(note.map(|(note, ink)| noted(note, ink, cx)))
+    .when(!carded, |row| row.tip(run.command.clone()))
+    .children(reading_eye(
+        run.pty_id.and_then(|id| session_in_front(bench, id)),
+        cx,
+    ))
+    .children(shared.or_else(|| note.map(|(note, ink)| noted(note, ink, cx))))
     .on_click(cx.listener({
         let (session, project, label) = (run.pty_id, run.project.clone(), label.clone());
-        move |bench, _, _, _| bench.open_process(session, &project, &label)
+        move |bench, _, _, cx| {
+            bench.close_share_card(cx);
+            bench.open_process(session, &project, &label)
+        }
     }));
     let mut buttons: Vec<AnyElement> = Vec::new();
+    let serves = served.is_some();
     if let Some((port, url)) = served.filter(|_| going && bench.place() == Place::This) {
         buttons.push(
             IconButton::new(
@@ -252,6 +291,9 @@ fn process_row(bench: &Workbench, listed: &RunView, cx: &mut Context<Workbench>)
             })
             .into_any_element(),
         );
+    }
+    if ready && serves {
+        buttons.extend(process_share::row_button(bench, listed, cx));
     }
     if going {
         let execution = run.execution_id.clone();
@@ -284,7 +326,8 @@ fn process_row(bench: &Workbench, listed: &RunView, cx: &mut Context<Workbench>)
             .into_any_element(),
         );
     }
-    ui::with_buttons(row, buttons)
+    let row = ui::with_buttons(row, buttons).into_any_element();
+    process_share::with_card(bench, listed, row, cx)
 }
 
 /// A row for each terminal tab of `strips` no process runs in, which brings it to the front.
@@ -367,7 +410,7 @@ fn shell_row(
         .mark(22., ui::icon(glyph, 15.).text_color(ink))
         .chosen(chosen)
         .when_some(project, |row, project| row.detail(project))
-        .children(reading_eye(bench, session.map(|session| session.id), cx))
+        .children(reading_eye(session, cx))
         .children(link.or(folder))
         .on_click(cx.listener(move |bench, _, _, _| bench.activate_tab(&shown, &id)));
     ui::with_menu(
@@ -376,6 +419,159 @@ fn shell_row(
         row,
         cx,
     )
+}
+
+/// A terminal on a chat's desk.
+struct ChatTerminal<'a> {
+    chat: AgentRow,
+    session: &'a SessionInfo,
+}
+
+/// The terminals on the desks of the chats of the project in front, or of every project, in the
+/// order the rail lists the chats, so a row stays put when its command ends.
+fn chat_terminals(bench: &Workbench) -> Vec<ChatTerminal<'_>> {
+    let projects = if bench.rails.all_projects {
+        bench.folded()
+    } else {
+        bench.folded_in_front().into_iter().collect()
+    };
+    let mut listed: Vec<ChatTerminal> = Vec::new();
+    for chat in (projects.iter()).flat_map(|project| bench.agents_of_folded(project)) {
+        let held = (bench.view_at(&chat.place))
+            .and_then(|view| view.layout.desk_terminals.get(&chat.id))
+            .into_iter()
+            .flatten();
+        listed.extend(
+            held.filter_map(|id| bench.session_at(&chat.place, *id))
+                .map(|session| ChatTerminal {
+                    chat: chat.clone(),
+                    session,
+                }),
+        );
+    }
+    listed
+}
+
+fn chat_terminal_row(
+    bench: &Workbench,
+    listed: ChatTerminal,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let ChatTerminal { chat, session } = listed;
+    let id = session.id;
+    let running = session.command.is_some();
+    let label = crate::terminal::desk_name_of(session);
+    let served = bench.served_by(&chat.place, id);
+    let host = match &chat.place {
+        Place::This => None,
+        Place::Account(key) => Some(bench.host_name(key)),
+    };
+    let handle = (bench.agent_handle(&chat.id)).map(|handle| format!("@{handle}"));
+    let whose = match &handle {
+        Some(handle) if *handle != chat.title => format!("{} {handle}", chat.title),
+        _ => chat.title.clone(),
+    };
+    let runs = match &host {
+        Some(host) => t!("{command} on {host}", command = label, host = host),
+        None => label.clone(),
+    };
+    let row = Row::new(
+        SharedString::from(format!("chat-terminal-{id}")),
+        label.clone(),
+    )
+    .mark(
+        22.,
+        ui::icon(Icon::Terminal, 15.).text_color(if running { t.live } else { t.text_tertiary }),
+    )
+    .chosen(bench.desk_shows_terminal(&chat.id, &chat.place, id, cx))
+    .tip(Some(format!("{whose}\n{runs}")))
+    .children(reading_eye(Some(session), cx))
+    .children(served.as_ref().map(|(port, _)| {
+        div()
+            .id("port")
+            .flex_none()
+            .overflow_hidden()
+            .group_hover(ui::MENU_ROW, |port| port.w_0().ml(-SPACE_2).opacity(0.))
+            .child(ui::mono(format!(":{port}"), TEXT_2XS, cx).whitespace_nowrap())
+    }))
+    .children(host.map(|host| host_tag(bench, &chat.place, host, cx)))
+    .children(handle.map(|handle| {
+        ui::text(handle, TEXT_2XS, FontWeight::MEDIUM)
+            .flex_none()
+            .whitespace_nowrap()
+            .text_color(t.text_tertiary)
+    }))
+    .on_click(cx.listener({
+        let (chat, place) = (chat.id.clone(), chat.place.clone());
+        move |bench, _, _, cx| bench.open_chat_terminal(&chat, place.clone(), id, cx)
+    }));
+    let mut buttons: Vec<AnyElement> = Vec::new();
+    if let Some((port, url)) = served.filter(|_| chat.place == Place::This) {
+        let chat = chat.id.clone();
+        buttons.push(
+            IconButton::new(
+                SharedString::from(format!("chat-terminal-page-{id}")),
+                Icon::Globe,
+                t!("Open localhost:{port}", port = port),
+            )
+            .small()
+            .on_click(cx.listener(move |bench, _, _, cx| {
+                cx.stop_propagation();
+                if !bench.open_on_desk(&chat, &url, cx) {
+                    cx.open_url(&url);
+                }
+            }))
+            .into_any_element(),
+        );
+    }
+    let place = chat.place.clone();
+    if running {
+        buttons.push(
+            IconButton::new(
+                SharedString::from(format!("chat-terminal-stop-{id}")),
+                Icon::Stop,
+                t!("Stop {label}", label = label),
+            )
+            .small()
+            .on_click(cx.listener(move |bench, _, _, cx| {
+                cx.stop_propagation();
+                Target::new(&bench.asks, place.clone())
+                    .call_typed::<call::StopCommand>(SessionParams { id });
+            }))
+            .into_any_element(),
+        );
+    } else {
+        let agent = chat.id.clone();
+        buttons.push(
+            IconButton::new(
+                SharedString::from(format!("chat-terminal-close-{id}")),
+                Icon::Close,
+                t!("Close terminal"),
+            )
+            .small()
+            .on_click(cx.listener(move |bench, _, _, cx| {
+                cx.stop_propagation();
+                let item = DeskItem::Terminal {
+                    place: place.clone(),
+                    session: id,
+                    title: label.clone(),
+                };
+                bench.close_desk_item(&agent, item, cx);
+                bench.parts.redraw_stage(cx);
+                bench.parts.redraw(&bench.parts.agents, cx);
+            }))
+            .into_any_element(),
+        );
+    }
+    ui::with_buttons(row, buttons)
+}
+
+/// The other host a chat's terminal runs on.
+fn host_tag(bench: &Workbench, place: &Place, name: SharedString, cx: &App) -> ui::Tag {
+    ui::Tag::new(name)
+        .icon(crate::hosts::host_icon(bench.host_kind_at(place)))
+        .ink(Tokens::get(cx).host)
 }
 
 /// A terminal the person can let an agent read.
@@ -427,9 +623,8 @@ pub(crate) fn readable(bench: &Workbench, agent: &str) -> Vec<Readable> {
 }
 
 /// The eye on a terminal an agent may read.
-fn reading_eye(bench: &Workbench, session: Option<u64>, cx: &App) -> Option<AnyElement> {
-    let session = session_in_front(bench, session?)?;
-    (!session.readers.is_empty()).then(|| {
+fn reading_eye(session: Option<&SessionInfo>, cx: &App) -> Option<AnyElement> {
+    (!session?.readers.is_empty()).then(|| {
         ui::icon(Icon::Eye, 12.)
             .flex_none()
             .text_color(Tokens::get(cx).accent)
@@ -441,6 +636,18 @@ impl Workbench {
     /// Reads the names in ~/.ssh/config, which say whether there is anything to connect to.
     pub(crate) fn read_ssh_hosts(&self) {
         Target::here(&self.asks).answer::<call::SshHosts>(Read::SshHosts, NoParams {});
+    }
+
+    /// The port the terminal `session` of the host at `place` listens on, and its page.
+    pub(crate) fn served_by(&self, place: &Place, session: SessionId) -> Option<(u16, String)> {
+        (self.feeds.at(place)?.ports.iter())
+            .find(|port| match &port.listening.owner {
+                PortOwner::Terminal { session_id, .. } | PortOwner::Task { session_id, .. } => {
+                    *session_id == session
+                }
+                PortOwner::Agent { session_id, .. } => *session_id == Some(session),
+            })
+            .map(|port| (port.listening.port, port.url.clone()))
     }
 
     /// Brings forward the terminal of a process of the project at `project`.

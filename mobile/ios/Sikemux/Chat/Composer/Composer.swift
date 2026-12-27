@@ -29,11 +29,8 @@ struct Composer: View {
 
     @State private var adding = false
     @State private var configuring = false
-    @State private var focused = false
     @State private var mentions: MentionSearch?
     @State private var prompt = PromptStash()
-    /// The send button was held to stash the prompt, so the lift that ends the hold sends nothing.
-    @State private var heldSend = false
     @State private var snoozeTick = 0
 
     /// How far up an empty composer is pulled before it opens the recent prompts.
@@ -139,38 +136,19 @@ struct Composer: View {
                 prompt.undo({ id in try await session.unstashPrompt(id) }, report: session.report)
             }
         }
-        let voice = VoiceStore.shared
-        let dictatingHere =
-            voice.dictation.isActive && (voice.dictation.agentId == session.agentId || voice.dictation.agentId == nil)
-        if case .error(let msg, let opens) = voice.dictation.phase, voice.dictation.agentId == session.agentId {
-            ComposerVoiceBanner(message: msg, opensSettings: opens, onDismiss: voice.dismissDictationError)
-        }
-        if permissionDock == nil && matches.isEmpty && stashQuery == nil && typed == nil { strip }
-        if dictatingHere, voice.config.polishEnabled {
-            DictationPromise(polishing: voice.dictation.phase == .polishing)
-        }
-        let yolo = session.permissionMode == .bypass ? palette.accent.opacity(YoloToggle.edge) : nil
-        let edge = dictatingHere ? palette.borderStrong : yolo
-        ComposerCard(focused: focused || dictatingHere, borderColor: edge) {
-            if !attachments.isEmpty || !chips.isEmpty {
-                ComposerAttachments(
-                    attachments: attachments, core: core, onRemove: session.removeAttachment, onRetry: send
-                ) {
-                    ForEach(chips, id: \.uri) { chip in
-                        StashChip(chip: chip) { session.draft.removeChip(chip.uri) }
-                    }
-                }
-            }
-            if dictatingHere {
-                ComposerDictationHost(session: session, onSend: send)
-            } else {
-                ComposerInput(
-                    text: Binding(get: { session.draftText }, set: { session.setDraft($0) }),
-                    tokens: draft.tokens, placeholder: placeholder, editable: !uploading, focus: focus,
-                    onFocus: { focused = $0 }, attachments: attachments, core: core
-                )
-                bar(rows: rows, sendable: sendable, uploading: uploading)
-            }
+        ComposerBox(
+            draft: draft, focus: focus, target: .chat(core: core, agentId: session.agentId),
+            placeholder: placeholder, onSend: send, onAdd: { adding = true }, editable: !uploading,
+            canAdd: !uploading, edge: PermissionChip.edge(session.permissionMode, palette), promises: true,
+            above: permissionDock == nil && matches.isEmpty && stashQuery == nil && typed == nil ? strip : nil
+        ) {
+            PermissionChip(
+                core: core, mode: session.permissionMode, provider: provider, locked: modeLocked,
+                onPick: session.setPermissionMode, work: rows.sessionMode,
+                onWork: { picker, value in session.setConfig(picker.id, value) })
+            modelChip(rows)
+        } primary: {
+            sendOrStop(sendable: sendable, uploading: uploading)
         }
         .simultaneousGesture(
             DragGesture(minimumDistance: Self.pullUp).onChanged { drag in
@@ -208,90 +186,42 @@ struct Composer: View {
         }
     }
 
-    private func bar(rows: ChatRows, sendable: Bool, uploading: Bool) -> some View {
+    private func modelChip(_ rows: ChatRows) -> some View {
         let model =
             Self.label(rows.model)
             ?? rows.modelsUnread.map {
                 $0.kind == .signIn ? String(localized: "Signed out") : String(localized: "No models")
             }
-        let effort = Self.label(rows.effort)
-        return HStack(spacing: 4) {
-            Button {
-                adding = true
-            } label: {
-                IconView(icon: Icons.plus, size: 17).foregroundStyle(palette.inkDim).frame(width: 32, height: 34)
-                    .contentShape(Circle())
+        return Capped(width: 260) {
+            ModelChip(provider: provider, model: model, effort: Self.label(rows.effort)) {
+                configuring = true
+                session.readModels()
             }
-            .buttonStyle(ActiveFill(radius: 17))
-            .disabled(uploading)
-            .opacity(uploading ? 0.4 : 1)
-            .accessibilityLabel("Add photos, files or stash")
-            .fixedSize()
-            YoloToggle(
-                core: core, mode: session.permissionMode, provider: provider,
-                locked: modeLocked, onToggle: session.setPermissionMode, work: rows.sessionMode,
-                onWork: { picker, value in session.setConfig(picker.id, value) }
-            )
-            .fixedSize()
-            Capped(width: 260) {
-                ModelChip(provider: provider, model: model, effort: effort) {
-                    configuring = true
-                    session.readModels()
-                }
-            }
-            Spacer(minLength: 4)
-            DictateButton {
-                VoiceStore.shared.startDictation(core: core, agentId: session.agentId, project: nil)
-            }
-            .disabled(uploading)
-            .opacity(uploading ? 0.4 : 1)
-            .fixedSize()
-            sendOrStop(sendable: sendable, uploading: uploading).fixedSize()
         }
-        .padding(.top, 4)
     }
 
     @ViewBuilder
     private func sendOrStop(sendable: Bool, uploading: Bool) -> some View {
-        let live = VoiceStore.shared.isLive(core: core, agentId: session.agentId)
-        if sendable || !running {
-            Button {
-                if heldSend {
-                    heldSend = false
-                    return
-                }
-                if sendable { send() } else { session.startCall() }
-            } label: {
-                SendCircle(busy: uploading, dim: false, calls: !sendable, live: live)
-            }
-            .buttonStyle(PressFade())
-            .disabled(uploading)
-            .simultaneousGesture(
-                LongPressGesture().onEnded { _ in
-                    guard sendable else { return }
-                    heldSend = true
-                    stashPrompt()
-                }
-            )
-            .accessibilityLabel(
-                uploading
-                    ? String(localized: "Sending files")
-                    : !sendable
-                        ? (live
-                            ? String(localized: "Return to live voice call")
-                            : String(localized: "Start live voice call"))
-                        : offline
-                            ? String(localized: "Send, waiting for \(hostName)")
-                            : running
-                                ? (steers
-                                    ? String(localized: "Send to steer this turn")
-                                    : String(localized: "Send after this turn"))
-                                : String(localized: "Send")
-            )
-            .accessibilityHint(sendable ? "Hold to stash this prompt" : "")
+        if sendable {
+            SendButton(
+                label: sendLabel(uploading: uploading), busy: uploading, enabled: !uploading, action: send,
+                onHold: { stashPrompt() })
+        } else if !running {
+            let live = VoiceStore.shared.isLive(core: core, agentId: session.agentId)
+            SendButton(
+                label: live
+                    ? String(localized: "Return to live voice call") : String(localized: "Start live voice call"),
+                calls: true, live: live, action: session.startCall)
         } else {
             StopButton(action: session.cancel)
         }
+    }
+
+    private func sendLabel(uploading: Bool) -> String {
+        if uploading { return String(localized: "Sending files") }
+        if offline { return String(localized: "Send, waiting for \(hostName)") }
+        guard running else { return String(localized: "Send") }
+        return steers ? String(localized: "Send to steer this turn") : String(localized: "Send after this turn")
     }
 
     private func commands(_ matches: [ChatCommandInfo]) -> some View {

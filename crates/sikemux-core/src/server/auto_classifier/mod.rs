@@ -161,13 +161,13 @@ impl AutoClassifier {
                 {
                     self.breaker.reset(&candidate.agent_id);
                     (
-                            ClassifierTier::CircuitBreaker,
-                            ClassifierDecision::Escalate,
-                            "circuit_breaker".to_owned(),
-                            format!(
-                                "3 consecutive blocked actions ({category}); pausing and escalating to human."
-                            ),
-                        )
+                        ClassifierTier::CircuitBreaker,
+                        ClassifierDecision::Escalate,
+                        "circuit_breaker".to_owned(),
+                        format!(
+                            "3 consecutive blocked actions ({category}); pausing and escalating to human."
+                        ),
+                    )
                 } else {
                     (
                         ClassifierTier::Tier0Deterministic,
@@ -366,6 +366,39 @@ pub(crate) fn evaluate_driver_permission(
     handle.spawn(async move {
         let mode = chat.feed.permission_mode();
         if mode != PermissionMode::Auto {
+            if core.space().taint().external_chat(&agent_id).is_some() {
+                let policy = yolo_policy::resolve_for_agent(&core, &agent_id);
+                let taint = core.space().taint().state(&agent_id);
+                let auth_snapshot = capture_auth_snapshot(&core, &agent_id, mode, policy.as_ref());
+                let workspace_root = Some(chat.launch.cwd.clone());
+                let candidate = ActionCandidate::from_driver_permission(
+                    &agent_id,
+                    None,
+                    workspace_root.as_deref(),
+                    &request,
+                    &taint,
+                    auth_snapshot,
+                );
+                match evaluate_deterministic(&candidate, policy.as_ref(), workspace_root.as_deref())
+                {
+                    DeterministicOutcome::HardDeny { .. } => {
+                        let reject_id = permission::rejection(&request);
+                        respond(reject_id);
+                        return;
+                    }
+                    DeterministicOutcome::FastAllow { .. } if mode == PermissionMode::Bypass => {
+                        if let Some(option_id) = permission::approval(&request) {
+                            respond(Some(option_id));
+                            return;
+                        }
+                    }
+                    DeterministicOutcome::FastAllow { .. }
+                    | DeterministicOutcome::AlwaysHuman { .. }
+                    | DeterministicOutcome::EscalateToLlm { .. } => {}
+                }
+                hold_for_human(&chat, request, kept, respond);
+                return;
+            }
             if mode == PermissionMode::Bypass {
                 if let Some(option_id) = permission::approval(&request) {
                     respond(Some(option_id));
@@ -437,18 +470,26 @@ pub(crate) fn evaluate_driver_permission(
     });
 }
 
+/// What becomes of a harness call Auto Mode did not block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Gate {
+    Open,
+    /// The person decides on an approval card; holds why Auto Mode left it to them.
+    AskPerson(String),
+}
+
 /// Choke Point 2: Sikemux MCP / harness dispatch intercept when the calling agent is in
 /// `PermissionMode::Auto`. Preserves all existing taint, budget, and human-approval guards.
 pub(crate) async fn gate_harness_call(
     core: &Arc<Core>,
     request: &HarnessRequest,
-) -> Result<(), String> {
+) -> Result<Gate, String> {
     let Some(agent_id) = request.agent_id.as_deref() else {
-        return Ok(());
+        return Ok(Gate::Open);
     };
     let mode = active_permission_mode(core, agent_id);
     if mode != Some(PermissionMode::Auto) {
-        return Ok(());
+        return Ok(Gate::Open);
     }
 
     let read_only_plugin = if request.method == "plugins.call" {
@@ -481,7 +522,7 @@ pub(crate) async fn gate_harness_call(
         &taint,
         auth_snapshot,
     ) else {
-        return Ok(());
+        return Ok(Gate::Open);
     };
 
     let workspace_root = core
@@ -520,7 +561,7 @@ pub(crate) async fn gate_harness_call(
         .await;
 
     match result.decision {
-        ClassifierDecision::Allow => Ok(()),
+        ClassifierDecision::Allow => Ok(Gate::Open),
         ClassifierDecision::Block => Err(format!(
             "Auto Mode blocked `{}` ({}): {}",
             candidate.action, result.receipt.category, result.receipt.reason
@@ -529,10 +570,13 @@ pub(crate) async fn gate_harness_call(
             // Preserve downstream interactive human approval cards for tools that already open
             // a blocking person approval card (mail.send and gated plugin tools), unless the
             // 3-block circuit breaker tripped.
-            if result.receipt.tier != ClassifierTier::CircuitBreaker
-                && has_builtin_human_approval(core, request)
-            {
-                return Ok(());
+            if result.receipt.tier != ClassifierTier::CircuitBreaker {
+                if has_builtin_human_approval(core, request) {
+                    return Ok(Gate::Open);
+                }
+                if matches!(request.method.as_str(), "git.commit" | "agent.spawn") {
+                    return Ok(Gate::AskPerson(result.receipt.reason));
+                }
             }
             Err(format!(
                 "Auto Mode requires human approval for `{}` ({}): {}. Call `ask` to request confirmation from the person.",
@@ -543,7 +587,15 @@ pub(crate) async fn gate_harness_call(
 }
 
 fn has_builtin_human_approval(core: &Core, request: &HarnessRequest) -> bool {
-    if request.method == "mail.send" {
+    if request.method == "mail.send"
+        || request.method == "project.apply"
+        || request.method == "org.apply"
+        || (request.method == "org.project.access"
+            && matches!(
+                request.params.get("op").and_then(Value::as_str),
+                Some("apply")
+            ))
+    {
         return true;
     }
     if request.method == "plugins.call" {

@@ -472,7 +472,13 @@ fn check_stale_sync(core: &Core, project: &str, id: u64, verify: bool) -> Result
     core.memory().save(&mut state, &key);
     drop(state);
     if verify {
-        core.activity_log().core_used("check.override");
+        core.activity_log().record_check_override("human");
+        core.work_graph().record_check_override(
+            core,
+            None,
+            Some("human"),
+            Some("memory_anchor_verify"),
+        );
     }
     tell_clients(core, stale_moved);
     Ok(())

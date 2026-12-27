@@ -77,12 +77,12 @@ impl PluginHost {
             let manifest = match Manifest::from_json(plugin.manifest()) {
                 Ok(manifest) => manifest,
                 Err(error) => {
-                    eprintln!("a built-in plugin failed to load: {error}");
+                    sikemux_hostkit::errln!("a built-in plugin failed to load: {error}");
                     continue;
                 }
             };
             if loaded.contains_key(&manifest.id) {
-                eprintln!(
+                sikemux_hostkit::errln!(
                     "plugin {} is registered twice; keeping the first",
                     manifest.id
                 );
@@ -195,7 +195,7 @@ impl PluginHost {
                     sikemux_process::files::write_atomic(file, &bytes, false)
                 });
             if let Err(error) = written {
-                eprintln!("the switched-off plugins were not saved: {error}");
+                sikemux_hostkit::errln!("the switched-off plugins were not saved: {error}");
             }
         }
         self.keep_disabled(ids);

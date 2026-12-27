@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 use sikemux_view::layout::{Pane, PaneKind};
 
-use crate::core::{Ask, CallError, Target};
+use crate::core::{Asks, CallError, Target};
 use crate::diagram;
 use crate::hosts::Place;
 use crate::keyboard::TakesKeys;
@@ -1040,7 +1040,7 @@ fn notice_bar(
             "editor-reload",
             t!("Reload disk"),
             ui::Variant::Outline,
-            Rc::new(move |bench, window, cx| reload(bench, key.clone(), window, cx)),
+            Rc::new(move |bench, window, cx| reload_asking(bench, key.clone(), window, cx)),
         )
     };
     let answers = match &notice {
@@ -1356,7 +1356,7 @@ fn read(bench: &mut Workbench, key: FileKey, window: &mut Window, cx: &mut Conte
 fn reloaded(
     document: &mut Document,
     key: &FileKey,
-    asks: &tokio::sync::mpsc::UnboundedSender<Ask>,
+    asks: &Asks,
     bench: WeakEntity<Workbench>,
     window: &mut Window,
     cx: &mut App,
@@ -1367,6 +1367,32 @@ fn reloaded(
         preview::refind(document, cx);
     }
     lsp::changed(document, asks, cx);
+}
+
+/// Reloads the file from disk, asking first while the editor holds unsaved edits.
+fn reload_asking(
+    bench: &mut Workbench,
+    key: FileKey,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    let unsaved = (bench.editors.read(cx).open.get(&key)).is_some_and(|document| document.dirty);
+    if !unsaved {
+        return reload(bench, key, window, cx);
+    }
+    let name = key.path.file_name().unwrap_or_default().to_string_lossy();
+    bench.confirm(
+        t!("Discard your edits to {name}?", name = name),
+        t!("The version on disk replaces what you typed here. This cannot be undone."),
+        t!("Discard and reload"),
+        true,
+        move |bench, yes, window, cx| {
+            if yes {
+                reload(bench, key.clone(), window, cx);
+            }
+        },
+        cx,
+    );
 }
 
 /// Takes the file's text from disk whatever it was last read as, over any unsaved edits.
@@ -1494,12 +1520,11 @@ fn keep_preview(bench: &Workbench, path: &Path) {
 /// Every file a tab or desk shows, once for each view of it.
 fn shown(bench: &Workbench, cx: &App) -> Vec<FileKey> {
     let mut shown = Vec::new();
-    let views =
-        (bench.this_view().into_iter())
-            .map(|view| (Place::This, view))
-            .chain(bench.feeds.hosts().filter_map(|(host, feed)| {
-                Some((Place::Account(host.clone()), feed.view.as_ref()?))
-            }));
+    let views = (bench.this_view().into_iter())
+        .map(|view| (Place::This, view))
+        .chain(bench.feeds.hosts().filter_map(|(host, feed)| {
+            Some((Place::Account(host.clone()), feed.view.as_deref()?))
+        }));
     for (place, view) in views {
         let strips = view.layout.projects.values();
         for tab in strips.flat_map(|strip| &strip.tabs) {
@@ -1764,7 +1789,7 @@ fn show_rendered(
     document: &mut Document,
     key: &FileKey,
     text: &str,
-    asks: &tokio::sync::mpsc::UnboundedSender<Ask>,
+    asks: &Asks,
     bench: WeakEntity<Workbench>,
     window: &mut Window,
     cx: &mut App,

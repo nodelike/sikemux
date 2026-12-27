@@ -92,12 +92,24 @@ impl RowIndex {
     }
 }
 
+/// The rows the core says are the running turn's work.
+#[derive(Clone, PartialEq)]
+pub(super) struct LiveRows {
+    pub from: String,
+    /// Its last row, asked for only when the chat shows one ask alone, which may not be what runs.
+    pub last: Option<String>,
+    /// Whether the chat has rows above the ones held, where `from` may be.
+    pub more_above: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Reading {
     pub(super) opened: HashSet<String>,
     pub(super) folds: HashMap<String, bool>,
-    /// The first row of the work the running turn folds away in `Quiet`, when it has any.
+    /// The first row held of the work the running turn folds away in `Quiet`, when it has any.
     pub(super) live_work: Option<String>,
+    /// Which rows the core says that work is, for rows drawn before `live_work` catches up.
+    pub(super) live_rows: Option<LiveRows>,
     /// Whether the reader opened that work, which folds again once it is over or another
     /// message takes over from it.
     pub(super) live_open: bool,

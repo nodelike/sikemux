@@ -13,10 +13,10 @@ use gpui_kit::component::attachment::{
 use gpui_kit::component::{Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnimationExt, App, AppContext, Axis, ClipboardEntry, ClipboardItem, Context, Div,
-    ExternalPaths, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, PathPromptOptions, Pixels, SharedString, Styled, StyledImage, WeakEntity,
-    Window,
+    div, px, AnimationExt, AnyElement, App, AppContext, Axis, ClipboardEntry, ClipboardItem,
+    Context, Div, DragMoveEvent, ExternalPaths, FontStyle, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, PathPromptOptions, Pixels, SharedString, Styled,
+    StyledImage, WeakEntity, Window,
 };
 use gpui_transcript::FilePress;
 use sikemux_view::chat::{
@@ -442,17 +442,19 @@ impl Workbench {
             self.notify(crate::toast::info(note), cx);
             return None;
         };
-        let (launcher, project) = match choice.to {
+        let (place, launcher, project) = match choice.to {
             Recipient::Agent(agent) => {
                 self.attach_picture(&agent, made, window, cx);
                 return Some(choice.label);
             }
-            Recipient::NewChat { launcher, project } => (launcher, project),
+            Recipient::NewChat {
+                place,
+                launcher,
+                project,
+            } => (place, launcher, project),
         };
         self.chats.pictures_for_new_chat = Some(vec![made]);
-        let (started, agent) = oneshot::channel();
-        self.target()
-            .start_chat(launcher, project, None, Some(started));
+        let agent = self.start_chat_for(place, launcher, project, cx);
         cx.spawn_in(window, async move |bench, cx| {
             let agent = agent.await.ok();
             let _ = bench.update_in(cx, |bench, window, cx| {
@@ -665,11 +667,17 @@ impl Workbench {
         taken
     }
 
+    /// Whether the picker for `agent`'s next message offers folders: a chat on another host is
+    /// sent copies of files, and only some systems pick both at once.
+    pub fn adds_folders(&self, agent: &str, cx: &App) -> bool {
+        cx.can_select_mixed_files_and_dirs() && *self.chat_target(agent).place() == Place::This
+    }
+
     /// Opens the system's picker of files, for the next message of `agent`'s chat.
     pub fn add_files(&mut self, agent: &str, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
-            directories: false,
+            directories: self.adds_folders(agent, cx),
             multiple: true,
             prompt: None,
         });
@@ -707,25 +715,11 @@ pub fn on_paste(
 }
 
 /// Files dropped on a composer's pane, from Finder or from the file tree, go with its next
-/// message, and a chat dragged from the agent rail goes in it as context.
+/// message.
 pub fn takes_drops(pane: Div, agent: &str, this: WeakEntity<Workbench>) -> Div {
     let agent = agent.to_owned();
     let (from_tree, from_tree_agent) = (this.clone(), agent.clone());
-    let (from_rail, from_rail_agent) = (this.clone(), agent.clone());
-    let own = agent.clone();
-    pane.can_drop(move |value, _, _| {
-        value
-            .downcast_ref::<DraggedChat>()
-            .is_none_or(|chat| takes_chat(chat, &own))
-    })
-    .on_drop(move |dropped: &DraggedChat, window, cx| {
-        from_rail
-            .update(cx, |bench, cx| {
-                bench.mention_chat(&from_rail_agent, dropped, window, cx)
-            })
-            .ok();
-    })
-    .on_drop(move |dropped: &ExternalPaths, window, cx| {
+    pane.on_drop(move |dropped: &ExternalPaths, window, cx| {
         this.update(cx, |bench, cx| {
             bench.attach(&agent, dropped.paths().to_vec(), window, cx)
         })
@@ -740,6 +734,53 @@ pub fn takes_drops(pane: Div, agent: &str, this: WeakEntity<Workbench>) -> Div {
     })
 }
 
+/// `agent`'s composer, where a chat dragged from the agent rail goes in the draft as context
+/// instead of opening on the stage behind.
+pub fn takes_chats(
+    composer: AnyElement,
+    agent: &str,
+    bench: &Workbench,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let hint = crate::drag::dragged_chat(bench)
+        .filter(|chat| cx.has_active_drag() && takes_chat(chat, agent))
+        .map(|chat| {
+            let title = chat.label.clone();
+            let (words, under) = match &chat.agent {
+                Some((_, name)) => (t!("Add @{name} as context", name = name), Some(title)),
+                None => (t!("Add \"{title}\" as context", title = title), None),
+            };
+            hint(words.into(), under, cx)
+                .inset_0()
+                .drag_over::<DraggedChat>(|style, _, _, _| style.visible())
+        });
+    let (own, to) = (agent.to_owned(), agent.to_owned());
+    div()
+        .relative()
+        .flex_none()
+        .can_drop(move |value, _, _| {
+            value
+                .downcast_ref::<DraggedChat>()
+                .is_some_and(|chat| takes_chat(chat, &own))
+        })
+        .on_drag_move::<DraggedChat>(cx.listener({
+            let agent = agent.to_owned();
+            move |bench, event: &DragMoveEvent<DraggedChat>, _, cx| {
+                let over = event.bounds.contains(&event.event.position);
+                if over && takes_chat(event.drag(cx), &agent) {
+                    bench.aim_chat(None, cx);
+                }
+            }
+        }))
+        .on_drop(
+            cx.listener(move |bench, dropped: &DraggedChat, window, cx| {
+                bench.mention_chat(&to, dropped, window, cx)
+            }),
+        )
+        .child(composer)
+        .children(hint.map(gpui_kit::deferred))
+}
+
 /// Whether `agent`'s composer takes `chat` as context: any chat but its own that names an
 /// agent or a saved chat. A composer outside a chat takes none.
 fn takes_chat(chat: &DraggedChat, agent: &str) -> bool {
@@ -748,24 +789,15 @@ fn takes_chat(chat: &DraggedChat, agent: &str) -> bool {
         && chat.agent.as_ref().is_none_or(|(id, _)| id != agent)
 }
 
-/// What shows over a composer's pane while files or a chat are dragged over it, saying where
-/// they go: `words` for files, and whose chat goes in as context for a chat.
-pub fn drop_hint(words: &'static str, agent: &str, bench: &Workbench, cx: &App) -> Div {
+/// What shows over a composer's pane while files are dragged over it, saying where they go.
+pub fn drop_hint(words: &'static str, cx: &App) -> Div {
+    hint(words.into(), None, cx)
+        .drag_over::<ExternalPaths>(|style, _, _, _| style.visible())
+        .drag_over::<DraggedPath>(|style, _, _, _| style.visible())
+}
+
+fn hint(words: SharedString, under: Option<SharedString>, cx: &App) -> Div {
     let t = Tokens::get(cx).clone();
-    let dragged = crate::drag::dragged_chat(bench);
-    let takes = dragged.is_some_and(|chat| takes_chat(chat, agent));
-    let chat = dragged.filter(|_| takes).map(|chat| {
-        let named = chat.agent.as_ref().map(|(_, name)| format!("@{name}"));
-        let title = chat.label.clone();
-        match named {
-            Some(named) => (t!("Add {named} as context", named = named), Some(title)),
-            None => (t!("Add \"{title}\" as context", title = title), None),
-        }
-    });
-    let (words, under) = match chat {
-        Some((words, under)) => (SharedString::from(words), under),
-        None => (SharedString::from(words), None),
-    };
     div()
         .absolute()
         .inset(px(10.))
@@ -783,11 +815,6 @@ pub fn drop_hint(words: &'static str, agent: &str, bench: &Workbench, cx: &App) 
         .invisible()
         .flex_col()
         .gap(SPACE_1)
-        .drag_over::<ExternalPaths>(|style, _, _, _| style.visible())
-        .drag_over::<DraggedPath>(|style, _, _, _| style.visible())
-        .when(takes, |hint| {
-            hint.drag_over::<DraggedChat>(|style, _, _, _| style.visible())
-        })
         .child(ui::text(words, TEXT_SM, FontWeight::MEDIUM).text_color(t.text_primary))
         .children(under.map(|under| {
             ui::text(under, TEXT_XS, FontWeight::NORMAL)
@@ -1462,7 +1489,7 @@ fn open_why(bench: &mut Workbench, open: WhyOpen, cx: &mut Context<Workbench>) {
             crate::playbook::said::open_moment(bench, moment, cx);
         }
         WhyOpen::Commit { sha } => bench.open_commit(sha, cx),
-        WhyOpen::Rule { .. } => bench.open_rules(),
+        WhyOpen::Rule { .. } => bench.open_rules(cx),
         WhyOpen::Call { id } => {
             let desk = bench.call_at(&id).map(|(_, call)| call.desk().to_owned());
             if let Some(desk) = desk {
@@ -1638,7 +1665,7 @@ pub fn tiles(
     remove: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
     forget: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
     open: impl Fn(PathBuf, &mut Window, &mut App) + Clone + 'static,
-    asks: Option<&tokio::sync::mpsc::UnboundedSender<crate::core::Ask>>,
+    asks: Option<&crate::core::Asks>,
     cx: &App,
 ) -> Option<impl IntoElement> {
     if attachments.is_empty() && context.is_empty() {
@@ -1775,7 +1802,7 @@ pub(crate) fn context_chip(
     id: String,
     uri: &str,
     title: &str,
-    asks: Option<&tokio::sync::mpsc::UnboundedSender<crate::core::Ask>>,
+    asks: Option<&crate::core::Asks>,
     t: &Tokens,
 ) -> Attachment {
     let web = uri.starts_with("https://") || uri.starts_with("http://");
@@ -1827,7 +1854,7 @@ pub(crate) fn site_icon(
     uri: &str,
     web: bool,
     icon: Icon,
-    asks: Option<&tokio::sync::mpsc::UnboundedSender<crate::core::Ask>>,
+    asks: Option<&crate::core::Asks>,
     t: &Tokens,
 ) -> gpui_kit::AnyElement {
     let glyph = ui::icon(icon, 13.).text_color(t.text_tertiary);
@@ -2024,18 +2051,6 @@ fn file_icon(name: &str, t: &Tokens, cx: &App) -> gpui_kit::AnyElement {
                 .text_color(t.text_tertiary)
                 .into_any_element()
         })
-}
-
-/// A file as a small chip like a context item's: its kind's icon and its name.
-pub(crate) fn file_chip(id: String, path: &Path, t: &Tokens, cx: &App) -> Attachment {
-    let name = crate::ui::path::file_name(path);
-    let icon = file_icon(&name, t, cx);
-    Attachment::new()
-        .id(SharedString::from(id))
-        .with_size(gpui_kit::component::Size::Small)
-        .tooltip(path.to_string_lossy().into_owned())
-        .media(AttachmentMedia::new().child(icon))
-        .content(AttachmentContent::new().title(AttachmentTitle::new(name)))
 }
 
 /// A file sent with an answer, as a slim pill with its icon and name that opens it.

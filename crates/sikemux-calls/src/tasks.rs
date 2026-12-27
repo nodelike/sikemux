@@ -39,6 +39,8 @@ pub struct RunView {
     pub terminal_key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tests: Option<TestResults>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<sikemux_view::tailscale::ProcessShareSummary>,
 }
 
 #[derive(Deserialize, Serialize)]

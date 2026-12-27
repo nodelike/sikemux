@@ -1,0 +1,21 @@
+# Webhook cards whose name, summary, prompt and payload are all longer than the column.
+stage 1360 1500
+window 1360 1500
+replies webhook-card.json
+prefer themeId aura-noir
+project storefront shop
+chat Mira
+title "Sentry fixes"
+say webhook-card-long.txt
+settle 6
+say webhook-card-long-title.txt
+settle 6
+snap webhook-card-long
+click "Prompt"
+settle 2
+snap webhook-card-long-prompt
+click "Prompt"
+settle 2
+click "Payload · 486 B"
+settle 2
+snap webhook-card-long-payload

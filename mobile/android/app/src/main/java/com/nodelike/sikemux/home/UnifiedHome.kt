@@ -13,6 +13,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -212,12 +213,18 @@ private fun UnifiedAgentsPage(
     onOpenTerminal: (core: String, session: Long, title: String) -> Unit,
 ) {
     val haptics = LocalHaptics.current
+    val phoneOffline by hub.phoneOffline.collectAsState()
     when (reachState) {
         UnifiedReachState.AllOffline ->
             HomePromptState(
                 icon = PhoneIcons.Laptop,
-                title = "Can't reach your hosts",
-                body = "They may be asleep, offline, or have remote access turned off.",
+                title = if (phoneOffline) "This phone is offline" else "Can't reach your hosts",
+                body =
+                    if (phoneOffline) {
+                        "Connect to Wi-Fi or cellular to reach your hosts."
+                    } else {
+                        "They may be asleep, offline, or have remote access turned off."
+                    },
                 modifier = Modifier.fillMaxSize(),
             ) {
                 ActionButton(

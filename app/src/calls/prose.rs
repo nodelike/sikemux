@@ -9,7 +9,7 @@ use gpui_transcript::{Copy, DocSelect, LinkIcon, Markdown, OnLink, Pen, Style};
 use sikemux_view::calls::PersonCall;
 
 use super::{context_words, Through};
-use crate::theme::{self, Tokens, SPACE_1};
+use crate::theme::{self, Tokens, SPACE_1, SPACE_2};
 use crate::ui;
 
 pub(super) const CONTEXT: &str = "CallsProse";
@@ -127,6 +127,19 @@ impl ProseStyles {
             (15., 1.35, 6.),
             (12.5, 1.5, 8.),
             (12.5, 1.5, 8.),
+            window,
+            cx,
+        )
+    }
+
+    fn work(call: &PersonCall, through: Through, window: &mut Window, cx: &App) -> Self {
+        Self::build(
+            call,
+            through,
+            None,
+            (theme::TEXT_MD, 1.5, 6.),
+            (theme::TEXT_SM, 1.5, 8.),
+            (theme::TEXT_SM, 1.5, 8.),
             window,
             cx,
         )
@@ -381,6 +394,78 @@ impl<'a> Prose<'a> {
     }
 }
 
+/// An ask's own words as a Work shows them, kept between frames so they stay selected.
+pub(crate) struct AskProse {
+    rendered: Option<Rc<RenderedCall>>,
+    select: DocSelect,
+    focus: FocusHandle,
+}
+
+impl AskProse {
+    pub(crate) fn new(cx: &App) -> Self {
+        Self {
+            rendered: None,
+            select: DocSelect::default(),
+            focus: cx.focus_handle(),
+        }
+    }
+
+    /// The question of call `id` and why it came up, with what follows a drag across them in
+    /// `scroll`. A headline that only repeats `title`, shown above, is left out.
+    pub(crate) fn draw(
+        &mut self,
+        id: &str,
+        title: &str,
+        bench: &gpui_kit::WeakEntity<crate::workbench::Workbench>,
+        scroll: ScrollHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<(gpui_kit::Div, gpui_kit::Canvas<()>)> {
+        let (call, target, cards) = {
+            let bench = bench.upgrade()?;
+            let bench = bench.read(cx);
+            let (_, call) = bench.call_at(id)?;
+            (call.clone(), bench.target(), bench.calls.clone())
+        };
+        let through = Through {
+            target: &target,
+            cards: &cards,
+            bench,
+        };
+        let (rendered, changed) = RenderedCall::sync(&mut self.rendered, &call);
+        if changed {
+            self.select.clear();
+        }
+        let headed = rendered.body.is_none() || plain_line(&rendered.headline_src) != title.trim();
+        let mut styles = ProseStyles::work(&call, through, window, cx);
+        if !headed {
+            Rc::make_mut(&mut styles.body).ink = Tokens::get(cx).text_primary;
+        }
+        let prose = Prose::new(&rendered, styles, self.select.clone(), self.focus.clone());
+        let headline = headed.then(|| prose.headline_only("work", &call.id, window, cx));
+        let body = prose.body("work", &call.id, window, cx);
+        let context = rendered.context.as_ref().map(|context| {
+            block(prose.pen.markdown(
+                SharedString::from(format!("work-context-{}", call.id)),
+                context,
+                window,
+                cx,
+            ))
+        });
+        let words = div()
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(prose.copy_action())
+            .flex()
+            .flex_col()
+            .gap(SPACE_2)
+            .children(headline)
+            .children(body)
+            .children(context);
+        Some((prose.selectable(words), prose.drag_overlay(scroll)))
+    }
+}
+
 pub(super) fn block(drawn: AnyElement) -> gpui_kit::Div {
     div().min_w_0().child(drawn)
 }
@@ -505,12 +590,23 @@ pub(crate) fn plain_line(text: &str) -> String {
 }
 
 /// One-line plain preview of `call`'s question, stripping markdown when the core's headline is
-/// absent.
+/// absent. A request about an org's projects goes by its title, as its sender stands beside it.
 pub(crate) fn plain_headline(call: &PersonCall) -> String {
+    let titled = call.org_project_request.as_ref().and(call.title.as_ref());
+    if let Some(title) = titled {
+        return title.clone();
+    }
     if !call.headline.trim().is_empty() {
         return call.headline.clone();
     }
     plain_line(&call.question)
+}
+
+/// How long ago `call` was asked: for a request from the org's server, when its sender sent it.
+pub(crate) fn age(call: &PersonCall) -> String {
+    let sent = (call.org_project_request.as_ref())
+        .and_then(|request| ui::time::written_ms(request.created_at.as_deref()?));
+    ui::time::age(sent.unwrap_or(call.raised_at))
 }
 
 /// One-line plain name of `call`: its title when set, else its stripped headline.

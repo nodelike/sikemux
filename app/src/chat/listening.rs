@@ -90,51 +90,23 @@ pub(super) fn item(
         .offset(SPACE_2)
         .trigger_with(move |open, _, _| {
             let group = trigger_id.clone();
-            let hover_bg = t.surface_hover;
-            let chosen_bg = t.surface_chosen;
-            let text_primary = t.text_primary;
-            let scheduled_active_icon = match scheduled_icon {
-                Icon::Timer => t.warn,
-                _ => t.text_primary,
-            };
-            let watching_color = if open {
-                t.text_primary
-            } else {
-                t.text_secondary
-            };
-            let scheduled_color = if open {
-                t.text_primary
-            } else {
-                t.text_tertiary
-            };
-            let scheduled_icon_color = if open {
-                scheduled_active_icon
-            } else {
-                t.text_tertiary
-            };
+            let hover_ink = t.text_primary;
+            let ink = if open { hover_ink } else { t.text_tertiary };
 
             BaseButton::new(trigger_id.clone())
                 .accessibility_label(trigger_tip.clone())
                 .group(group.clone())
                 .flex_none()
                 .h(px(24.))
-                .px(px(7.))
                 .flex()
                 .items_center()
                 .gap(SPACE_2H)
-                .rounded(theme::radius_2())
                 .cursor_pointer()
-                .when(open, |trigger| trigger.bg(chosen_bg))
+                .text_color(ink)
                 .when(!open, |trigger| {
-                    let tip = trigger_tip.clone();
-                    trigger
-                        .hover(move |style| style.bg(hover_bg))
-                        .map(|trigger| {
-                            gpui_kit::StatefulInteractiveElement::tooltip(trigger, ui::tooltip(tip))
-                        })
+                    trigger.hover(move |style| style.text_color(hover_ink))
                 })
                 .when(waiting_count > 0, |trigger| {
-                    let group = group.clone();
                     trigger.child(
                         div()
                             .flex_none()
@@ -156,49 +128,34 @@ pub(super) fn item(
                                 ui::text(
                                     t!("{count} watching", count = waiting_count),
                                     TEXT_XS,
-                                    FontWeight::MEDIUM,
+                                    FontWeight::NORMAL,
                                 )
-                                .font_features(theme::tabular())
-                                .text_color(watching_color)
-                                .when(!open, |label| {
-                                    label.group_hover(group, move |style| {
-                                        style.text_color(text_primary)
-                                    })
-                                }),
+                                .font_features(theme::tabular()),
                             ),
                     )
                 })
                 .when(scheduled_total > 0, |trigger| {
-                    let icon_group = group.clone();
-                    let label_group = group.clone();
                     trigger.child(
                         div()
                             .flex_none()
                             .flex()
                             .items_center()
                             .gap(px(5.))
-                            .child(
-                                ui::icon(scheduled_icon, 11.5)
-                                    .text_color(scheduled_icon_color)
-                                    .when(!open, |icon| {
-                                        icon.group_hover(icon_group, move |style| {
-                                            style.text_color(scheduled_active_icon)
-                                        })
-                                    }),
-                            )
+                            .child(ui::icon(scheduled_icon, 11.5).text_color(ink).when(
+                                !open,
+                                |icon| {
+                                    icon.group_hover(group, move |style| {
+                                        style.text_color(hover_ink)
+                                    })
+                                },
+                            ))
                             .child(
                                 ui::text(
                                     t!("{count} scheduled", count = scheduled_total),
                                     TEXT_XS,
                                     FontWeight::NORMAL,
                                 )
-                                .font_features(theme::tabular())
-                                .text_color(scheduled_color)
-                                .when(!open, |label| {
-                                    label.group_hover(label_group, move |style| {
-                                        style.text_color(text_primary)
-                                    })
-                                }),
+                                .font_features(theme::tabular()),
                             ),
                     )
                 })

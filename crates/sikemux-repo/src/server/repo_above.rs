@@ -163,6 +163,8 @@ pub struct RepoAbove {
     /// The person triaged a teammate's work request (Research / Build / Discard), keyed `key`.
     pub teammate_work_request_answered:
         for<'a> fn(&'a Arc<Core>, &'a PersonCall, &'a str, Option<String>) -> Doing<'a, ()>,
+    /// The person approved or rejected an incoming org project request ask, keyed `key`.
+    pub org_project_request_call_answered: RequestAnswered,
     /// Flags narrowly anchored memory entries whose files changed in a landed diff.
     pub memory_land_diff: fn(&Core, &str, &[String], &str),
     /// Delivers a teammate's answer or Send-back action for a forwarded ask back to the sender's host.
@@ -177,4 +179,14 @@ pub struct RepoAbove {
     pub peer_cancel_forwarded_ask: fn(&Arc<Core>, String, String, String),
     /// Refreshes linked board card projections when an ask is snoozed, unsnoozed, or resurfaces.
     pub board_ask_snooze_changed: fn(&Core, &str, Option<u64>, &str),
+    /// Records a check or guard override in the Work Graph (work_id, harness, check_kind).
+    pub check_override: fn(&Core, Option<u64>, Option<&str>, Option<&str>),
+    /// Records a settled ask (answered or withdrawn) with dwell time and scrutiny metadata.
+    pub ask_settled: AskSettled,
 }
+
+pub type RequestAnswered =
+    for<'a> fn(&'a Arc<Core>, &'a PersonCall, &'a str, Option<String>) -> Doing<'a, CoreResult<()>>;
+
+pub type AskSettled =
+    fn(&Core, &str, Option<u64>, Option<&str>, u64, bool, Option<bool>, bool, Option<bool>, &str);

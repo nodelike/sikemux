@@ -1,0 +1,86 @@
+# Changes over a project's three repositories: folded, unfolded, and after pushing them all with
+# one refused; then a project with one repository. Dark, then light.
+stage 1440 900
+window 1440 900
+prefer paneImage null
+prefer themeId aura-noir
+project storefront line-shop
+patch repos/storefront-base.patch
+git add src
+git commit -q -m "Price the cart"
+git checkout -q -b fix/cart-rounding
+git commit -q --allow-empty -m "Note the rounding rule"
+git clone -q --bare . ../../remotes/storefront.git
+git remote add origin ../../remotes/storefront.git
+git fetch -q
+git branch -q -u origin/fix/cart-rounding
+git reset -q --hard HEAD~1
+git update-ref refs/remotes/origin/fix/cart-rounding HEAD
+git commit -q --allow-empty -m "Round each line"
+patch repos/storefront-changes.patch
+chat Flint
+title "Fix the rounding in cart totals"
+project warehouse line-shop
+patch repos/warehouse-base.patch
+git add src
+git commit -q -m "Reserve stock"
+git commit -q --allow-empty -m "Count returns"
+git clone -q --bare . ../../remotes/warehouse.git
+git remote add origin ../../remotes/warehouse.git
+git fetch -q
+git branch -q -u origin/main
+git reset -q --hard HEAD~1
+patch repos/warehouse-changes.patch
+core attachProjectRepo {"projectId":"storefront","path":"$project"}
+core removeProject {"path":"$project"}
+project payments line-shop
+git clone -q --bare . ../../remotes/payments.git
+git remote add origin ../../remotes/payments.git
+git fetch -q
+git branch -q -u origin/main
+git commit -q --allow-empty -m "Retry a refused charge"
+git commit -q --allow-empty -m "Log the provider's answer"
+core attachProjectRepo {"projectId":"storefront","path":"$project"}
+core removeProject {"path":"$project"}
+core activateProject {"project":"storefront"}
+settle 6
+click 100,255
+settle 3
+click 971,868
+move 700,800
+settle 4
+snap repos-sync-folded-dark
+core setPreference {"key":"themeId","value":"aura-day"}
+settle 2
+snap repos-sync-folded-light
+click 349,214
+click 349,181
+move 700,800
+settle 3
+snap repos-sync-unfolded-light
+core setPreference {"key":"themeId","value":"aura-noir"}
+settle 2
+snap repos-sync-unfolded-dark
+click 883,68
+settle 1
+click 883,68
+move 700,500
+settle 2
+scroll -260
+settle 2
+snap repos-sync-pinned-dark
+click 883,68
+move 700,500
+scroll 900
+click 1060,68
+move 700,800
+settle 3
+snap repos-sync-refused-dark
+core setPreference {"key":"themeId","value":"aura-day"}
+settle 2
+snap repos-sync-refused-light
+core setPreference {"key":"themeId","value":"aura-noir"}
+click 1028,147
+move 700,800
+settle 3
+snap repos-sync-retried-dark

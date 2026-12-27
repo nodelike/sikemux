@@ -1,0 +1,28 @@
+# An org project that has no code, whose work the org keeps on its own host.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+org-catalog org-projects.json brand-refresh=org-host
+settle 6
+click "Brand refresh"
+settle 3
+snap org-projects-no-code-agents
+key cmd-alt-6
+settle 3
+snap org-projects-no-code
+prefer themeId aura-day
+settle 1
+snap org-projects-no-code-light
+prefer themeId aura-noir
+settle 1
+click 692,69
+settle 3
+snap org-projects-no-code-settings
+prefer themeId aura-day
+settle 1
+snap org-projects-no-code-settings-light
+prefer themeId aura-noir
+settle 1

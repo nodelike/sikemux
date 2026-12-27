@@ -6,7 +6,7 @@
     ]
   },
   {
-    "when": "accepted teammate work request",
+    "when": "handed to @Chief by the person",
     "steps": [
       { "say": "On it. I'll go through both checkout directions against the brief, check them on a narrow phone, and come back with one to build and why." }
     ]

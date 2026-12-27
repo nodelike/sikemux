@@ -42,7 +42,11 @@ struct ChatBottom: View {
     }
 
     private func placeholder(_ rows: ChatRows) -> String {
-        if context.offline { return String(localized: "Reconnect to continue this conversation") }
+        if context.offline {
+            return Hub.shared.phoneOffline
+                ? String(localized: "Phone offline — message sends when back online")
+                : String(localized: "Host offline — message sends when back online")
+        }
         if rows.running {
             return context.steers
                 ? String(localized: "Send to steer this turn")

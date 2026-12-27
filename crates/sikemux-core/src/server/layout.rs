@@ -9,17 +9,18 @@ use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeCore;
 use crate::server::workspace::AddProjectParamsExt;
-use crate::server::workspace_state::WorkspaceParts;
+use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
 pub use sikemux_calls::layout::{
-    ActivateProjectParams, DeskModParams, HostParams, OpenPaths, PaneParams, PathOpened,
-    ResizeSplit, TabParams, TabsParams,
+    ActivateProjectParams, DeskModParams, DeskTerminalParams, HostParams, MovePane,
+    OpenDeskTerminalParams, OpenPaths, PaneParams, PathOpened, ResizeSplit, SeparatePane,
+    TabParams, TabsParams,
 };
 pub use sikemux_calls::layout::{Side, SplitPane};
 use sikemux_view::layout::At;
 use sikemux_view::layout::OpenTab;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -27,11 +28,12 @@ use serde_json::{json, Value};
 use sikemux_process::sync::Locked;
 
 use crate::cli::protocol::{CliOpenTarget, CliTargetKind};
-use sikemux_view::layout::{Layout, Pane, PaneKind, SplitDir, Tab};
+use sikemux_view::layout::{Layout, Pane, PaneKind, ProjectLayout, SplitDir, Tab};
 use sikemux_view::workspace::Workspace;
 use sikemux_wire::protocol::{SessionId, SessionInfo};
 
 use super::kept::Kept;
+use super::project_move::{Items, ProjectMove};
 use super::{Core, CoreError, CoreResult};
 
 const FILE: &str = "layout.json";
@@ -206,6 +208,45 @@ impl Layouts {
         }
         changed
     }
+
+    /// Moves a merging project's tabs to the end of the other's strip, and what clients have in
+    /// front with them.
+    pub(crate) fn move_project(&self, moving: &ProjectMove, items: &mut Items) {
+        let mut guard = self.layout.locked();
+        let layout = &mut *guard;
+        let (from, into) = (&moving.from.id, &moving.into.id);
+        let Some(strip) = layout.projects.get_mut(from) else {
+            return;
+        };
+        let took: Vec<Tab> = strip
+            .tabs
+            .extract_if(.., |tab| moving.takes(items, &moving.from.folder, &tab.id))
+            .collect();
+        if items.looking() {
+            return;
+        }
+        let front = strip.active.clone();
+        let front = front.filter(|front| took.iter().any(|tab| tab.id == *front));
+        if !moving.back {
+            layout.projects.remove(from);
+        } else if front.is_some() {
+            strip.active = strip.tabs.first().map(|tab| tab.id.clone());
+        }
+        let strip = layout.projects.entry(into.clone()).or_default();
+        strip.tabs.extend(took);
+        if front.is_some() || !moving.back {
+            if layout.active_project.as_ref() == Some(from) {
+                strip.active = front.or(strip.active.take());
+                layout.active_project = Some(into.clone());
+            }
+            for front in self.fronts.locked().values_mut() {
+                if front.active_project.as_ref() == Some(from) {
+                    front.active_project = Some(into.clone());
+                }
+            }
+        }
+        self.kept.save_soon(layout);
+    }
 }
 
 /// The layout last kept, carried over from how earlier cores wrote it.
@@ -358,7 +399,25 @@ pub(crate) fn view(
         front.lay_over(&mut layout);
     }
     let remote_workers = remote_worker_projects(core, workspace);
-    on_linked_host(core, fitted(layout, workspace, sessions, &remote_workers))
+    let desk_agents = desk_terminal_agents(core);
+    on_linked_host(
+        core,
+        fitted(layout, workspace, sessions, &remote_workers, &desk_agents),
+    )
+}
+
+fn desk_terminal_agents(core: &Core) -> HashSet<String> {
+    let mut open = core.open_agents();
+    for tree in core.hosts().team.trees() {
+        open.insert(tree.agent_id);
+    }
+    open
+}
+
+fn agent_on_host(core: &Core, agent_id: &str) -> bool {
+    core.workspaces().agent(agent_id).is_some()
+        || core.open_agents().contains(agent_id)
+        || core.hosts().team.tree(agent_id).is_some()
 }
 
 fn remote_worker_projects(core: &Core, workspace: &Workspace) -> HashMap<String, String> {
@@ -394,12 +453,14 @@ fn fitted(
     workspace: &Workspace,
     sessions: &[SessionInfo],
     remote_workers: &HashMap<String, String>,
+    desk_agents: &HashSet<String>,
 ) -> Layout {
     let agents: HashMap<&str, &str> = workspace
         .agents
         .iter()
         .map(|agent| (agent.id.as_str(), agent.project.as_str()))
         .collect();
+    let live_sessions: HashSet<SessionId> = sessions.iter().map(|session| session.id).collect();
     let terminals: HashSet<String> = sessions
         .iter()
         .map(|session| session.id.to_string())
@@ -423,6 +484,16 @@ fn fitted(
     layout.mods.retain(|agent, mods| {
         (agents.contains_key(agent.as_str()) || remote_workers.contains_key(agent.as_str()))
             && !mods.is_empty()
+    });
+    layout.desk_terminals.retain(|agent, ids| {
+        if !agents.contains_key(agent.as_str())
+            && !remote_workers.contains_key(agent.as_str())
+            && !desk_agents.contains(agent.as_str())
+        {
+            return false;
+        }
+        ids.retain(|id| live_sessions.contains(id));
+        !ids.is_empty()
     });
     layout
         .projects
@@ -692,24 +763,88 @@ fn targets_in(pane: &Pane, kind: PaneKind, found: &mut Vec<String>) {
 }
 
 fn terminal_shown(layout: &Layout, target: &str) -> bool {
-    layout
+    let in_tabs = layout
         .projects
         .values()
         .chain(std::iter::once(&layout.terminals))
         .flat_map(|strip| &strip.tabs)
-        .any(|tab| holds(&tab.pane, PaneKind::Terminal, target))
+        .any(|tab| holds(&tab.pane, PaneKind::Terminal, target));
+    if in_tabs {
+        return true;
+    }
+    target.parse::<SessionId>().ok().is_some_and(|id| {
+        layout
+            .desk_terminals
+            .values()
+            .any(|sessions| sessions.contains(&id))
+    })
 }
 
 /// Ends the shells of terminals whose last view closed. A process's output and an agent's
 /// terminal keep running without a view.
 fn stop_shells(core: &Arc<Core>, terminals: &[String]) {
-    for id in terminals.iter().filter_map(|target| target.parse().ok()) {
-        let plain = core
-            .session(id)
-            .is_some_and(|session| !session.is_task() && session.agent.is_none());
-        if plain {
-            super::spare::stop(core, id);
+    let ids: Vec<SessionId> = terminals
+        .iter()
+        .filter_map(|target| target.parse().ok())
+        .collect();
+    stop_plain_shells(core, &ids);
+}
+
+fn stop_plain_shells(core: &Core, ids: &[SessionId]) {
+    let targets: Vec<_> = ids
+        .iter()
+        .filter_map(|&id| {
+            let session = core.session(id)?;
+            (!session.is_task() && session.agent.is_none()).then_some(id)
+        })
+        .filter_map(|id| core.take_session_for_kill(id))
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    if let (Some(killing), Ok(runtime)) = (core.arc(), tokio::runtime::Handle::try_current()) {
+        runtime.spawn_blocking(move || {
+            for target in targets {
+                super::session::kill(&killing, &target);
+            }
+        });
+    } else {
+        for target in targets {
+            super::session::kill(core, &target);
         }
+    }
+}
+
+/// Drops desk state for closed agents and stops any plain desk shells not shown elsewhere.
+pub(crate) fn agents_gone(core: &Core, gone: &[&String]) {
+    if gone.is_empty() {
+        return;
+    }
+    let gone_set: HashSet<&str> = gone.iter().map(|id| id.as_str()).collect();
+    let (changed, orphaned) = {
+        let mut kept = core.layouts().layout.locked();
+        let mut changed = false;
+        let mut orphaned = Vec::new();
+        for id in &gone_set {
+            if kept.mods.remove(*id).is_some() {
+                changed = true;
+            }
+            if let Some(sessions) = kept.desk_terminals.remove(*id) {
+                changed = true;
+                orphaned.extend(sessions);
+            }
+        }
+        if changed {
+            orphaned.retain(|session| !terminal_shown(&kept, &session.to_string()));
+            core.layouts().kept.save_soon(&*kept);
+        }
+        (changed, orphaned)
+    };
+    if !orphaned.is_empty() {
+        stop_plain_shells(core, &orphaned);
+    }
+    if changed {
+        notify_changed(core);
     }
 }
 
@@ -803,9 +938,16 @@ fn edit_silent<T>(core: &Core, change: impl FnOnce(&mut Layout) -> CoreResult<T>
         let mut kept = core.layouts().layout.locked();
         let mut fronts = core.layouts().fronts.locked();
         let remote_workers = remote_worker_projects(core, &workspace);
+        let desk_agents = desk_terminal_agents(core);
         let shared = on_linked_host(
             core,
-            fitted(kept.clone(), &workspace, &sessions, &remote_workers),
+            fitted(
+                kept.clone(),
+                &workspace,
+                &sessions,
+                &remote_workers,
+                &desk_agents,
+            ),
         );
         let mut layout = shared.clone();
         if let Some(front) = device.as_ref().and_then(|device| fronts.get(device)) {
@@ -853,6 +995,39 @@ pub(crate) fn agent_in_front(core: &Core, id: &str, project: &str) -> bool {
 /// The project the person has in front, by id, as the layout last said.
 pub(crate) fn front_project(core: &Core) -> Option<String> {
     core.layouts().layout.locked().active_project.clone()
+}
+
+/// Leaf views `(kind, target)` inside `project_id`'s currently active tab.
+pub(crate) fn active_views_in_project(core: &Core, project_id: &str) -> Vec<(PaneKind, String)> {
+    fn collect_views(pane: &Pane, out: &mut Vec<(PaneKind, String)>) {
+        match pane {
+            Pane::View { kind, target, .. } => out.push((*kind, target.clone())),
+            Pane::Split { panes, .. } => {
+                for child in panes {
+                    collect_views(child, out);
+                }
+            }
+        }
+    }
+    let active_override = asker().and_then(|device| {
+        core.layouts()
+            .fronts
+            .locked()
+            .get(&device)
+            .and_then(|front| front.active.get(&format!("project:{project_id}")).cloned())
+            .flatten()
+    });
+    let layout = core.layouts().layout.locked();
+    let Some(strip) = layout.projects.get(project_id) else {
+        return Vec::new();
+    };
+    let active_tab_id = active_override.as_deref().or(strip.active.as_deref());
+    let Some(tab) = active_tab_id.and_then(|id| strip.tabs.iter().find(|tab| tab.id == id)) else {
+        return Vec::new();
+    };
+    let mut views = Vec::new();
+    collect_views(&tab.pane, &mut views);
+    views
 }
 
 fn strip<'a>(
@@ -937,6 +1112,58 @@ pub(crate) fn close_desk_mod(core: &Core, params: DeskModParams) -> CoreResult<(
         layout.mods.retain(|_, mods| !mods.is_empty());
         Ok(())
     })
+}
+
+/// Starts a shell in the agent's checkout/worktree folder and records it on the agent's desk
+/// so clients re-attach it across app restarts.
+pub(crate) async fn open_desk_terminal(
+    core: &Arc<Core>,
+    params: OpenDeskTerminalParams,
+) -> CoreResult<SessionId> {
+    if !agent_on_host(core, &params.agent) {
+        return Err("that agent is not on this host".into());
+    }
+    let id = super::spare::agent_desk_shell(core, &params.agent).await?;
+    let recorded = edit(core, |layout| {
+        let sessions = layout
+            .desk_terminals
+            .entry(params.agent.clone())
+            .or_default();
+        if !sessions.contains(&id) {
+            sessions.push(id);
+        }
+        Ok(())
+    });
+    if let Err(err) = recorded {
+        super::spare::stop(core, id);
+        return Err(err);
+    }
+    Ok(id)
+}
+
+/// Removes a terminal from an agent's desk and stops its plain shell if no other view shows it.
+pub(crate) fn close_desk_terminal(core: &Arc<Core>, params: DeskTerminalParams) -> CoreResult<()> {
+    let (changed, stop) = edit_silent(core, |layout| {
+        let mut removed = false;
+        if let Some(sessions) = layout.desk_terminals.get_mut(&params.agent) {
+            let before = sessions.len();
+            sessions.retain(|&id| id != params.session);
+            removed = sessions.len() != before;
+        }
+        layout
+            .desk_terminals
+            .retain(|_, sessions| !sessions.is_empty());
+        let stop = (removed && !terminal_shown(layout, &params.session.to_string()))
+            .then_some(params.session);
+        Ok((removed, stop))
+    })?;
+    if let Some(id) = stop {
+        stop_plain_shells(core, &[id]);
+    }
+    if changed {
+        notify_changed(core);
+    }
+    Ok(())
 }
 
 fn strip_at<'a>(
@@ -1384,17 +1611,25 @@ async fn open_path(
 
 async fn owning_project(core: &Arc<Core>, path: &Path, root: &str) -> CoreResult<String> {
     let projects = core.workspace_view().projects;
-    let paths: Vec<_> = projects
-        .iter()
-        .map(|project| project.path.clone())
-        .collect();
-    let owner = super::workspace::project_of(path, &paths);
     let canonical =
-        |path: &Path| sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
-    if let Some(project) = projects
+        |p: &Path| sikemux_process::files::real_path(p).unwrap_or_else(|_| p.to_owned());
+    let mut candidate_roots: Vec<(PathBuf, String)> = Vec::new();
+    for project in &projects {
+        candidate_roots.push((canonical(&project.path), project.id.clone()));
+        for (_, repo_path) in project.local_repos() {
+            candidate_roots.push((canonical(repo_path), project.id.clone()));
+        }
+    }
+    let paths: Vec<PathBuf> = candidate_roots.iter().map(|(p, _)| p.clone()).collect();
+    let owner = super::workspace::project_of(path, &paths);
+    if let Some((_, id)) = candidate_roots
         .iter()
-        .find(|project| canonical(&project.path).to_string_lossy() == owner)
+        .find(|(candidate, _)| candidate.to_string_lossy() == owner)
     {
+        return Ok(id.clone());
+    }
+    let home = PathBuf::from(core.workspaces().project_of(path));
+    if let Some(project) = projects.iter().find(|known| canonical(&known.path) == home) {
         return Ok(project.id.clone());
     }
     let params = super::workspace::AddProjectParams::at(root.into());
@@ -1402,11 +1637,28 @@ async fn owning_project(core: &Arc<Core>, path: &Path, root: &str) -> CoreResult
 }
 
 pub(crate) fn activate_project(core: &Core, params: ActivateProjectParams) -> CoreResult<()> {
-    edit(core, |layout| {
-        strip(layout, &params.project)?;
-        bring_forward(layout, &At::project(&params.project));
-        Ok(())
-    })
+    if !core.workspaces().has_project(&params.project) {
+        return Err("that project is not on this host".into());
+    }
+    let device = asker();
+    {
+        let mut kept = core.layouts().layout.locked();
+        let mut fronts = core.layouts().fronts.locked();
+        if let Some(device) = device {
+            let front = fronts.entry(device).or_insert_with(|| Front::of(&kept));
+            front.chosen_host = None;
+            front.terminals_in_front = false;
+            front.active_project = Some(params.project.clone());
+        } else {
+            kept.projects.entry(params.project.clone()).or_default();
+            bring_forward(&mut kept, &At::project(&params.project));
+            remember_front(&mut kept);
+            core.layouts().kept.save_soon(&*kept);
+        }
+    }
+    notify_changed(core);
+    super::git::prioritize_project(core, &params.project);
+    Ok(())
 }
 
 /// Puts a view beside one of a tab's views: a new view of `kind` showing
@@ -1447,13 +1699,7 @@ pub(crate) fn split_pane(core: &Core, params: SplitPane) -> CoreResult<String> {
         };
         let added = first_view_id(&new);
         let tab = tab_in(strip, &params.tab)?;
-        let (dir, after) = match params.side {
-            Side::Left => (SplitDir::Row, false),
-            Side::Right => (SplitDir::Row, true),
-            Side::Top => (SplitDir::Column, false),
-            Side::Bottom => (SplitDir::Column, true),
-            Side::Stack => (SplitDir::Stack, true),
-        };
+        let (dir, after) = placing(params.side);
         let mut new = Some(new);
         if !insert_beside(&mut tab.pane, &params.pane, dir, after, &mut new) {
             return Err("that view is not in the tab".into());
@@ -1544,37 +1790,126 @@ pub(crate) fn close_pane(core: &Arc<Core>, params: PaneParams) -> CoreResult<()>
 }
 
 /// Takes one view of a split tab out into a tab of its own, beside the tab it was in, and
-/// brings that one to the front. Answers the new tab's id.
-pub(crate) fn separate_pane(core: &Core, params: PaneParams) -> CoreResult<String> {
+/// brings that one to the front unless `keep_front`. An agent's desk shuts as it leaves.
+/// Answers the new tab's id.
+pub(crate) fn separate_pane(core: &Core, params: SeparatePane) -> CoreResult<String> {
     edit(core, |layout| {
         let strip = strip_at(layout, &params.at)?;
-        let at = strip
-            .tabs
-            .iter()
-            .position(|tab| tab.id == params.tab)
-            .ok_or("that tab is not open")?;
+        let at = place_of(strip, &params.tab)?;
         let tab = strip.tabs.get_mut(at).ok_or("that tab is not open")?;
         if matches!(tab.pane, Pane::View { .. }) {
             return Err("that tab shows only that view".into());
         }
-        let view = find_view(&tab.pane, &params.pane)
-            .cloned()
-            .ok_or("that view is not in the tab")?;
-        let keep = |pane: &Pane| !matches!(pane, Pane::View { id, .. } if id == &params.pane);
-        prune(&mut tab.pane, &keep);
-        let id = format!("tab-{}", uuid::Uuid::new_v4().simple());
-        strip.tabs.insert(
-            at + 1,
-            Tab {
-                id: id.clone(),
-                title: None,
-                pane: view,
-                preview: false,
-            },
-        );
-        strip.active = Some(id.clone());
+        let view = take_view(&mut tab.pane, &params.pane)?.0;
+        let id = add_tab(strip, at + 1, view);
+        if !params.keep_front {
+            strip.active = Some(id.clone());
+        }
         Ok(id)
     })
+}
+
+/// Moves a view from its tab into another of the strip, beside one of that tab's views or in
+/// exchange for it, and brings that tab to the front. Desks shut: a split of chats has none.
+pub(crate) fn move_pane(core: &Core, params: MovePane) -> CoreResult<()> {
+    edit(core, |layout| {
+        let strip = strip_at(layout, &params.at)?;
+        if params.tab == params.to_tab {
+            return Err("that view is in the tab already".into());
+        }
+        let from = place_of(strip, &params.tab)?;
+        let to = &mut tab_in(strip, &params.to_tab)?.pane;
+        prune(
+            to,
+            &|pane| !matches!(pane, Pane::View { id, kind: PaneKind::Desk, .. } if id != &params.to_pane),
+        );
+        if find_view(to, &params.to_pane).is_none() {
+            return Err("that view is not in the tab".into());
+        }
+        let source = strip.tabs.get_mut(from).ok_or("that tab is not open")?;
+        let (view, emptied) = take_view(&mut source.pane, &params.pane)?;
+        let to = &mut tab_in(strip, &params.to_tab)?.pane;
+        let back = match params.side {
+            Some(side) => {
+                let (dir, after) = placing(side);
+                insert_beside(to, &params.to_pane, dir, after, &mut Some(view));
+                None
+            }
+            None => {
+                let back = find_view(to, &params.to_pane).cloned();
+                replace_view(to, &params.to_pane, &mut Some(view));
+                back
+            }
+        };
+        match (emptied, back) {
+            (true, Some(back)) => {
+                if let Some(source) = strip.tabs.get_mut(from) {
+                    source.pane = back;
+                    source.title = None;
+                }
+            }
+            (true, None) => {
+                strip.tabs.remove(from);
+            }
+            (false, Some(back)) => {
+                add_tab(strip, from + 1, back);
+            }
+            (false, None) => {}
+        }
+        strip.active = Some(params.to_tab.clone());
+        Ok(())
+    })
+}
+
+fn place_of(strip: &ProjectLayout, tab: &str) -> CoreResult<usize> {
+    let at = strip.tabs.iter().position(|open| open.id == tab);
+    Ok(at.ok_or("that tab is not open")?)
+}
+
+fn add_tab(strip: &mut ProjectLayout, at: usize, pane: Pane) -> String {
+    let id = format!("tab-{}", uuid::Uuid::new_v4().simple());
+    let tab = Tab {
+        id: id.clone(),
+        title: None,
+        pane,
+        preview: false,
+    };
+    strip.tabs.insert(at, tab);
+    id
+}
+
+/// Takes a view out of a tab, and its desk with it when it is an agent's. Answers the view, and
+/// whether the tab has nothing left.
+fn take_view(pane: &mut Pane, view: &str) -> CoreResult<(Pane, bool)> {
+    let taken = find_view(pane, view)
+        .cloned()
+        .ok_or("that view is not in the tab")?;
+    let agent = match &taken {
+        Pane::View {
+            kind: PaneKind::Agent,
+            target,
+            ..
+        } => Some(target.as_str()),
+        _ => None,
+    };
+    let keep = |pane: &Pane| match pane {
+        Pane::View { id, kind, target } => {
+            id != view && !(*kind == PaneKind::Desk && Some(target.as_str()) == agent)
+        }
+        Pane::Split { .. } => true,
+    };
+    let left = keep(pane) && prune(pane, &keep);
+    Ok((taken, !left))
+}
+
+fn placing(side: Side) -> (SplitDir, bool) {
+    match side {
+        Side::Left => (SplitDir::Row, false),
+        Side::Right => (SplitDir::Row, true),
+        Side::Top => (SplitDir::Column, false),
+        Side::Bottom => (SplitDir::Column, true),
+        Side::Stack => (SplitDir::Stack, true),
+    }
 }
 
 pub(crate) fn resize_split(core: &Core, params: ResizeSplit) -> CoreResult<()> {

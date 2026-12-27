@@ -43,6 +43,6 @@ snap ask-artifact-draft
 click 1092,63
 settle 3
 snap ask-artifact-light-wide
-click 917,99
+click "Back to Ask"
 settle 3
 snap ask-artifact-back

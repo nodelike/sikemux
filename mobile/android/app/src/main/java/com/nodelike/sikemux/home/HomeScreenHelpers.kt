@@ -58,10 +58,9 @@ internal fun rememberHomeSidebarData(
     snoozeTick: Int = 0,
 ): ResolvedSidebarState {
     val projects =
-        remember(hostEntries, activeEntry, artifactRefs, snoozeTick) {
-            buildSidebarProjects(hostEntries, activeEntry, artifactRefs)
+        remember(hostEntries, activeEntry, servers, artifactRefs, snoozeTick) {
+            buildSidebarProjects(hostEntries, activeEntry, artifactRefs).markLastSynced(hostEntries, servers)
         }
-    val orgs = remember(projects, hostEntries, servers) { buildSidebarOrgs(projects, hostEntries, servers) }
     val selectedProjectKey =
         if (activeEntry != null) {
             activeEntry.device.project?.takeIf { id -> projects.any { it.key == id } }
@@ -97,7 +96,6 @@ internal fun rememberHomeSidebarData(
             allAsksCount,
             allArtifactsCount,
             projects,
-            orgs,
             selectedProjectKey,
             hosts,
             singleHost,
@@ -110,7 +108,6 @@ internal fun rememberHomeSidebarData(
                 allArtifactsCount = allArtifactsCount,
                 totalAsksCount = allAsksCount,
                 projects = projects,
-                orgs = orgs,
                 selectedProjectKey = selectedProjectKey,
                 hosts = hosts,
                 singleHost = singleHost,
@@ -353,11 +350,12 @@ internal fun buildHostEntries(
     devices: List<PairedDevice>,
     snapshots: Map<String, HostSnapshot>,
     accountHosts: List<AccountHostInfo>,
+    phoneOffline: Boolean = false,
 ): List<UnifiedHostEntry> {
     val accountByKey = accountHosts.associateBy { it.key }
     return devices.map { device ->
         val snapshot = snapshots[device.core] ?: HostSnapshot(core = device.core)
-        val status = summarizeHostStatus(snapshot, device)
+        val status = summarizeHostStatus(snapshot, device, phoneOffline = phoneOffline)
         val showOnline = status.online || (status.stale && snapshot.quietReconnect)
         val connecting = !showOnline && status.connecting && status.problem == null
         val accountHost = accountByKey[device.core]

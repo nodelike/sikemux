@@ -45,6 +45,7 @@ use super::kept::Kept;
 use super::messages;
 use super::notify::Signal;
 use super::person_calls;
+use super::project_move::{Items, ProjectMove};
 use super::wake::{sooner, Wake};
 use super::Core;
 
@@ -514,10 +515,22 @@ async fn lead_reads(core: &Arc<Core>, question: &Question, text: String, note: S
     {
         return;
     }
-    let mut state = core.harness().questions.state.locked();
-    if let Some(open) = state.open.iter_mut().find(|open| open.id == question.id) {
-        open.stage = Stage::Person { lead: None };
-        core.harness().questions.changed(&mut state);
+    let mut fell_back_to_person = false;
+    {
+        let mut state = core.harness().questions.state.locked();
+        if let Some(open) = state.open.iter_mut().find(|open| open.id == question.id) {
+            open.stage = Stage::Person { lead: None };
+            core.harness().questions.changed(&mut state);
+            fell_back_to_person = true;
+        }
+    }
+    if fell_back_to_person {
+        let summary = question
+            .header
+            .as_deref()
+            .unwrap_or(&question.text)
+            .to_owned();
+        messages::group::note_person_ask_and_flush(core, &question.agent_id, summary).await;
     }
 }
 
@@ -582,11 +595,25 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         None => (None, None),
     };
     let project_path = super::caller::project_of(core, request);
-    let subject_agent = about
-        .as_ref()
-        .map(|about| about.agent_id.as_str())
-        .unwrap_or(&agent_id);
-    let (task_id, work_id) = resolve_work_link(core, &project_path, subject_agent, params)?;
+    let held_work = held_question.as_deref().and_then(|id| {
+        core.harness()
+            .questions
+            .state
+            .locked()
+            .open
+            .iter()
+            .find(|open| open.id == id)
+            .map(|open| (open.task_id, open.work_id.clone()))
+    });
+    let (task_id, work_id) = resolve_work_link(
+        core,
+        &project_path,
+        &agent_id,
+        about_wanted.is_some(),
+        about.as_ref().map(|about| about.agent_id.as_str()),
+        held_work,
+        params,
+    )?;
     let inherited_tab_id = if tab_id_param.is_none() {
         held_question.as_deref().and_then(|id| {
             core.harness()
@@ -664,6 +691,23 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             return Err(error);
         }
     };
+    if let Some(call_tab) = &question.tab {
+        let harness = cli_of(core, &question.agent_id);
+        let work_id = question.task_id.or_else(|| {
+            question
+                .work_id
+                .as_deref()
+                .and_then(|raw| raw.trim_start_matches('#').parse::<u64>().ok())
+        });
+        core.work_graph().note_browser_takeover_started(
+            &call_tab.tab_id,
+            Some(&call_tab.url),
+            question.header.as_deref(),
+            &question.text,
+            work_id,
+            Some(&harness),
+        );
+    }
     if let Some(linked_task) = question.task_id {
         super::board::link_ask(core, &question.project, linked_task, &question.id);
     }
@@ -690,6 +734,12 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         .await
         {
             Ok(delivery) => {
+                let summary = question
+                    .header
+                    .as_deref()
+                    .unwrap_or(&question.text)
+                    .to_owned();
+                messages::group::note_person_ask_and_flush(core, &agent_id, summary).await;
                 let note = if delivery.queued {
                     format!(
                         "Queued for {}'s Story Deck (will deliver when their host connects or accepts trust). Their answer will arrive as a message here.",
@@ -728,12 +778,14 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     hold_for(core, &question, held_question.as_deref());
     hand_to_lead(core, &question).await;
     if let (Some(call_tab), Some(lead_id)) = (&question.tab, reachable_lead(core, &agent_id)) {
-        let title = question.header.as_deref().unwrap_or(&question.text);
-        let notice = format!(
-            "@{} raised a live browser takeover ask straight to the person ({title}: {}; tab {}, ask {}).",
-            question.name, call_tab.url, call_tab.tab_id, question.id
-        );
-        let _ = messages::from_sikemux(core, lead_id, notice).await;
+        if !messages::group::is_in_active_group(core, &agent_id) {
+            let title = question.header.as_deref().unwrap_or(&question.text);
+            let notice = format!(
+                "@{} raised a live browser takeover ask straight to the person ({title}: {}; tab {}, ask {}).",
+                question.name, call_tab.url, call_tab.tab_id, question.id
+            );
+            let _ = messages::from_sikemux(core, lead_id, notice).await;
+        }
     }
     let question = core
         .harness()
@@ -745,6 +797,14 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         .find(|open| open.id == question.id)
         .cloned()
         .unwrap_or(question);
+    if question.asks_person() {
+        let summary = question
+            .header
+            .as_deref()
+            .unwrap_or(&question.text)
+            .to_owned();
+        messages::group::note_person_ask_and_flush(core, &agent_id, summary).await;
+    }
     let mut answer = json!({
         "questionId": question.id,
         "askedOf": match &question.stage {
@@ -917,13 +977,19 @@ fn own_call(open: &[Question], agent_id: &str, wanted: &str) -> Result<usize, St
 
 /// Resolves optional Plane 2 -> Plane 1 linkage (`task` / `taskId` / `workId`) on `ask`.
 ///
-/// If an explicit board task number is supplied, verifies it exists on the project's board.
-/// If neither `task`/`taskId` nor `workId` is supplied, auto-links to `subject_agent`'s active
-/// open working card on `project`, if one exists.
+/// Priority:
+/// 1. Explicit `task` / `taskId` (verified on the board) or `workId`.
+/// 2. When `about` is specified, inherit the escalated worker question's task if present, else bind
+///    to the resolved subject agent's sole active in-progress task (never falling back to caller).
+/// 3. Otherwise, bind only when the caller is a non-chief with a single active in-progress task.
+/// 4. Otherwise leave unattached (`None`) rather than attaching to an unrelated task.
 fn resolve_work_link(
     core: &Core,
     project: &str,
-    subject_agent: &str,
+    caller_agent: &str,
+    about_wanted: bool,
+    about_agent: Option<&str>,
+    held_work: Option<(Option<u64>, Option<String>)>,
     params: &Value,
 ) -> Result<(Option<u64>, Option<String>), String> {
     let parse_task_number = |value: &Value, key: &str| -> Result<u64, String> {
@@ -957,6 +1023,7 @@ fn resolve_work_link(
     });
 
     let mut task_id = explicit_task.or(parsed_from_work);
+    let mut inherited_work = None;
     if let Some(id) = explicit_task {
         if !project.is_empty() && !super::board::card_exists(core, project, id) {
             return Err(format!("There is no task #{id} on this project's board"));
@@ -965,11 +1032,31 @@ fn resolve_work_link(
         if project.is_empty() || !super::board::card_exists(core, project, id) {
             task_id = None;
         }
-    } else if explicit_work.is_none() && !project.is_empty() {
-        task_id = super::board::working_card_id(core, project, subject_agent);
+    } else if explicit_work.is_none() {
+        if about_wanted {
+            if let Some((held_task, held_work_id)) = held_work {
+                if let Some(id) = held_task {
+                    if project.is_empty() || super::board::card_exists(core, project, id) {
+                        task_id = Some(id);
+                        inherited_work = held_work_id;
+                    }
+                } else if held_work_id.is_some() {
+                    inherited_work = held_work_id;
+                }
+            }
+            if task_id.is_none() && inherited_work.is_none() && !project.is_empty() {
+                if let Some(subject) = about_agent {
+                    task_id = super::board::working_card_id(core, project, subject);
+                }
+            }
+        } else if !project.is_empty() {
+            task_id = super::board::working_card_id(core, project, caller_agent);
+        }
     }
 
-    let work_id = explicit_work.or_else(|| task_id.map(|id| format!("#{id}")));
+    let work_id = explicit_work
+        .or(inherited_work)
+        .or_else(|| task_id.map(|id| format!("#{id}")));
     Ok((task_id, work_id))
 }
 
@@ -1152,6 +1239,7 @@ pub(crate) fn put_to_person(
     choices: Vec<QuestionChoice>,
     approval: Approval,
 ) -> Result<(), String> {
+    let summary = header.clone();
     open(
         core,
         agent_id,
@@ -1171,8 +1259,9 @@ pub(crate) fn put_to_person(
             task_id: None,
             work_id: None,
         }],
-    )
-    .map(drop)
+    )?;
+    messages::group::note_person_ask_and_notify(core, agent_id, summary);
+    Ok(())
 }
 
 /// Asks the person something a dialog in `agent_id`'s process is blocked on.
@@ -1208,8 +1297,9 @@ pub(crate) fn ask_for_dialog(
             task_id: None,
             work_id: None,
         }],
-    )
-    .map(drop)
+    )?;
+    messages::group::note_person_ask_and_notify(core, agent_id, header.to_owned());
+    Ok(())
 }
 
 /// Closes the question on `agent_id`'s dialog `only`, or on all its dialogs,
@@ -1307,57 +1397,180 @@ pub(crate) fn ask_from_cli(core: &Arc<Core>, agent_id: &str, input: &Value) -> S
     )
 }
 
+/// Local agents whose open browser tabs `caller` may attach to a takeover `ask`: `caller` itself
+/// plus any local worker started by `caller` directly or transitively.
+fn allowed_tab_owners(core: &Core, caller: &str) -> Vec<String> {
+    let mut allowed = vec![caller.to_owned()];
+    let mut seen = HashSet::from([caller.to_owned()]);
+    let workspace_leads = core.workspaces().agent_leads_including_closed();
+    let chat_leads: HashMap<String, String> = core
+        .chats()
+        .all()
+        .into_iter()
+        .filter_map(|chat| Some((chat.agent_id().to_owned(), chat.origin.started_by.clone()?)))
+        .collect();
+    let mut candidates = core.names().session_team(caller);
+    candidates.extend(workspace_leads.keys().cloned());
+    candidates.extend(chat_leads.keys().cloned());
+
+    for candidate in candidates {
+        if !seen.insert(candidate.clone()) || core.hosts().team.get(&candidate).is_some() {
+            continue;
+        }
+        let mut chain_seen = HashSet::from([candidate.clone()]);
+        let mut at = candidate.clone();
+        while let Some(parent) = core
+            .names()
+            .leads_of(&at)
+            .into_iter()
+            .next()
+            .or_else(|| workspace_leads.get(&at).cloned())
+            .or_else(|| chat_leads.get(&at).cloned())
+        {
+            if parent == caller {
+                allowed.push(candidate);
+                break;
+            }
+            if !chain_seen.insert(parent.clone()) {
+                break;
+            }
+            at = parent;
+        }
+    }
+    allowed
+}
+
 /// Resolves and pins `requested_tab_id` (or the calling agent's active open browser tab when
-/// omitted) in the host window's `BrowserManager`. Leads may pass a teammate's live `tabId`
-/// from the same project so the person takes over that worker's tab without reload.
+/// omitted) in the owning browser engine (local desktop window, local headless `sikemux-browserd`,
+/// or pinned remote Browser Mesh peer). Leads may pass a live `tabId` owned by a local worker
+/// they started (directly or transitively) so the person takes over that worker's tab without reload.
 async fn resolve_and_pin_tab(
     core: &Arc<Core>,
     agent_id: &str,
     requested_tab_id: Option<&str>,
 ) -> Result<Option<CallTab>, String> {
-    let mut allowed_agents = vec![agent_id.to_owned()];
-    if requested_tab_id.is_some() {
-        let project = core.workspaces().agent(agent_id).map(|a| a.project);
-        let roster = super::roster::listed(core);
-        for agent in roster {
-            if agent.reach != super::roster::Reach::Remote
-                && agent.agent_id != agent_id
-                && project.as_deref().is_some_and(|p| p == agent.project)
-            {
-                allowed_agents.push(agent.agent_id);
-            }
-        }
-    }
-    if core.window().is_open() {
-        let request = json!({
-            "id": format!("takeover-pin-{}", uuid::Uuid::new_v4().simple()),
-            "project": "/",
-            "agentId": agent_id,
-            "method": "browser.takeover.pin",
-            "params": {
-                "tabId": requested_tab_id,
-                "allowedAgents": allowed_agents,
-            },
+    use super::hosts::browser_mesh::{self, BrowserTarget};
+
+    let allowed_agents = if requested_tab_id.is_some() {
+        allowed_tab_owners(core, agent_id)
+    } else {
+        vec![agent_id.to_owned()]
+    };
+    let target = if core.window().is_open() {
+        Some(BrowserTarget::LocalWindow)
+    } else {
+        let pinned = core
+            .hosts()
+            .browser_routes
+            .pinned_for(Some(agent_id), requested_tab_id)
+            .or_else(|| {
+                requested_tab_id.and_then(|_| {
+                    allowed_agents.iter().find_map(|candidate| {
+                        core.hosts()
+                            .browser_routes
+                            .pinned_for(Some(candidate), requested_tab_id)
+                    })
+                })
+            })
+            .filter(|t| browser_mesh::is_target_live(core, t));
+        pinned.or_else(|| {
+            core.window()
+                .has_headless_browser()
+                .then_some(BrowserTarget::LocalHeadless)
+        })
+    };
+
+    if let Some(target) = target {
+        let req_id = format!("takeover-pin-{}", uuid::Uuid::new_v4().simple());
+        let params = json!({
+            "tabId": requested_tab_id,
+            "allowedAgents": allowed_agents,
         });
-        if let Ok(call) = core.window().call(
-            WindowCall::Harness { request },
-            "pin browser tab for takeover",
-            false,
-            Some(agent_id),
-        ) {
-            let id = call.id;
-            match tokio::time::timeout(TAKEOVER_WINDOW_WAIT, call.answer).await {
-                Ok(Ok(Ok(value))) => {
+        let outcome = match &target {
+            BrowserTarget::LocalWindow => {
+                let request = json!({
+                    "id": req_id,
+                    "project": "/",
+                    "agentId": agent_id,
+                    "method": "browser.takeover.pin",
+                    "params": params,
+                });
+                match core.window().call(
+                    WindowCall::Harness { request },
+                    "pin browser tab for takeover",
+                    false,
+                    Some(agent_id),
+                ) {
+                    Ok(call) => {
+                        let id = call.id;
+                        match tokio::time::timeout(TAKEOVER_WINDOW_WAIT, call.answer).await {
+                            Ok(Ok(res)) => Some(res),
+                            Ok(Err(_)) => None,
+                            Err(_) => {
+                                core.window().forget(id);
+                                None
+                            }
+                        }
+                    }
+                    Err(_) => None,
+                }
+            }
+            BrowserTarget::LocalHeadless => {
+                let request = json!({
+                    "id": req_id,
+                    "project": "/",
+                    "agentId": agent_id,
+                    "method": "browser.takeover.pin",
+                    "params": params,
+                });
+                Some(
+                    core.headless_browser()
+                        .call(
+                            core,
+                            WindowCall::Harness { request },
+                            "pin browser tab for takeover",
+                            TAKEOVER_WINDOW_WAIT,
+                            "timed out pinning headless browser tab for takeover".into(),
+                        )
+                        .await,
+                )
+            }
+            BrowserTarget::RemoteMesh {
+                host_id, host_name, ..
+            } => {
+                let harness_req = crate::cli::protocol::HarnessRequest {
+                    id: req_id,
+                    project: "/".to_owned(),
+                    agent_id: Some(agent_id.to_owned()),
+                    method: "browser.takeover.pin".to_owned(),
+                    params,
+                };
+                tokio::time::timeout(
+                    TAKEOVER_WINDOW_WAIT,
+                    browser_mesh::forward_browser_to(core, host_id, host_name, harness_req),
+                )
+                .await
+                .ok()
+            }
+        };
+        if let Some(res) = outcome {
+            match res {
+                Ok(value) => {
                     return match value.get("tab") {
                         Some(Value::Null) | None => Ok(None),
-                        Some(tab) => serde_json::from_value::<CallTab>(tab.clone())
-                            .map(Some)
-                            .map_err(|error| format!("invalid browser tab info: {error}")),
+                        Some(tab) => {
+                            let call_tab = serde_json::from_value::<CallTab>(tab.clone())
+                                .map_err(|error| format!("invalid browser tab info: {error}"))?;
+                            core.hosts().browser_routes.record_tab(
+                                &call_tab.tab_id,
+                                Some(&call_tab.agent_id),
+                                &target,
+                            );
+                            Ok(Some(call_tab))
+                        }
                     };
                 }
-                Ok(Ok(Err(error))) => return Err(error),
-                Ok(Err(_)) => {}
-                Err(_) => core.window().forget(id),
+                Err(error) => return Err(error),
             }
         }
     }
@@ -1388,41 +1601,108 @@ async fn resolve_and_pin_tab(
 /// Releases the takeover pin, unprojects the tab back to its owner, and lifts person locks so
 /// the agent can resume driving the tab immediately. Returns the tab's latest URL if still open.
 pub(super) async fn release_takeover_tab(core: &Arc<Core>, tab_id: &str) -> Option<String> {
-    if !core.window().is_open() {
-        return None;
-    }
-    let request = json!({
-        "id": format!("takeover-release-{}", uuid::Uuid::new_v4().simple()),
-        "project": "/",
-        "agentId": null,
-        "method": "browser.takeover.release",
-        "params": { "tabId": tab_id },
-    });
-    let Ok(call) = core.window().call(
-        WindowCall::Harness { request },
-        "release browser takeover tab",
-        false,
-        None,
-    ) else {
+    let latest_url = release_takeover_tab_inner(core, tab_id).await;
+    core.work_graph()
+        .finish_browser_takeover(core, tab_id, false, latest_url.as_deref());
+    latest_url
+}
+
+async fn release_takeover_tab_inner(core: &Arc<Core>, tab_id: &str) -> Option<String> {
+    use super::hosts::browser_mesh::{self, BrowserTarget};
+
+    let target = if core.window().is_open() {
+        BrowserTarget::LocalWindow
+    } else if let Some(pinned) = core
+        .hosts()
+        .browser_routes
+        .target_for_tab(tab_id)
+        .filter(|t| browser_mesh::is_target_live(core, t))
+    {
+        pinned
+    } else if core.window().has_headless_browser() {
+        BrowserTarget::LocalHeadless
+    } else {
         return None;
     };
-    let id = call.id;
-    match tokio::time::timeout(TAKEOVER_WINDOW_WAIT, call.answer).await {
-        Ok(Ok(Ok(value))) => value
-            .get("currentUrl")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        Ok(Ok(Err(_))) | Ok(Err(_)) => None,
-        Err(_) => {
-            core.window().forget(id);
-            None
+
+    let req_id = format!("takeover-release-{}", uuid::Uuid::new_v4().simple());
+    let params = json!({ "tabId": tab_id });
+    let value = match target {
+        BrowserTarget::LocalWindow => {
+            let request = json!({
+                "id": req_id,
+                "project": "/",
+                "agentId": null,
+                "method": "browser.takeover.release",
+                "params": params,
+            });
+            let Ok(call) = core.window().call(
+                WindowCall::Harness { request },
+                "release browser takeover tab",
+                false,
+                None,
+            ) else {
+                return None;
+            };
+            let id = call.id;
+            match tokio::time::timeout(TAKEOVER_WINDOW_WAIT, call.answer).await {
+                Ok(Ok(Ok(value))) => value,
+                Ok(Ok(Err(_))) | Ok(Err(_)) => return None,
+                Err(_) => {
+                    core.window().forget(id);
+                    return None;
+                }
+            }
         }
-    }
+        BrowserTarget::LocalHeadless => {
+            let request = json!({
+                "id": req_id,
+                "project": "/",
+                "agentId": null,
+                "method": "browser.takeover.release",
+                "params": params,
+            });
+            core.headless_browser()
+                .call(
+                    core,
+                    WindowCall::Harness { request },
+                    "release browser takeover tab",
+                    TAKEOVER_WINDOW_WAIT,
+                    "timed out releasing headless browser takeover tab".into(),
+                )
+                .await
+                .ok()?
+        }
+        BrowserTarget::RemoteMesh {
+            host_id, host_name, ..
+        } => {
+            let harness_req = crate::cli::protocol::HarnessRequest {
+                id: req_id,
+                project: "/".to_owned(),
+                agent_id: None,
+                method: "browser.takeover.release".to_owned(),
+                params,
+            };
+            tokio::time::timeout(
+                TAKEOVER_WINDOW_WAIT,
+                browser_mesh::forward_browser_to(core, &host_id, &host_name, harness_req),
+            )
+            .await
+            .ok()?
+            .ok()?
+        }
+    };
+    value
+        .get("currentUrl")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 /// The person manually closed a pinned takeover tab while its ask was still open: close the open
 /// ask(s) referencing it and immediately wake the owning agent with `tab_closed_by_person`.
 pub(crate) async fn takeover_tab_closed(core: &Arc<Core>, agent_id: String, tab_id: String) {
+    core.work_graph()
+        .finish_browser_takeover(core, &tab_id, true, None);
     let closed: Vec<Question> = {
         let questions = &core.harness().questions;
         let mut state = questions.state.locked();
@@ -1494,6 +1774,9 @@ pub(crate) async fn hand_browser_tab(
     let profile = browser_profile_label(core, params.profile_id.as_deref());
     let context = browser_tab_context(&params.url, &params.title, profile.as_deref());
 
+    let fallback_url = (!params.url.trim().is_empty()).then_some(params.url.trim());
+    core.work_graph()
+        .finish_browser_takeover(core, tab_id, false, fallback_url);
     let (takeover_ids, wakes_target) =
         matching_takeover_asks(core, agent_id, tab_id, from_agent_id);
     if !takeover_ids.is_empty() {

@@ -1,0 +1,31 @@
+# Dictating into the Thoughts composer: at rest, while the words are heard, and while they are
+# cleaned up. The box keeps its place throughout.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+project storefront line-shop
+core openChief {"project":"storefront"}
+settle 6
+click "Thoughts"
+settle 2
+click 760,790
+settle 1
+snap dictation-thoughts-idle-dark
+voice dictate "Keep the euro stores as they are and round the totals on the receipt only"
+hold 1
+snap dictation-thoughts-listening-dark
+voice cleaning
+hold 1
+snap dictation-thoughts-cleaning-dark
+voice off
+prefer themeId aura-day
+settle 3
+snap dictation-thoughts-idle-light
+voice dictate "Keep the euro stores as they are and round the totals on the receipt only"
+hold 1
+snap dictation-thoughts-listening-light
+voice off
+prefer themeId aura-noir
+settle 3

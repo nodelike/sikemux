@@ -1,0 +1,53 @@
+# The composer and the line under it with two hosts and two accounts: a chat here, one on
+# another host, and a new chat, each in Dark, then Light.
+stage 1440 900
+window 1440 900
+replies chat-headings.json
+prefer themeId aura-noir
+prefer paneBackdrop theme
+prefer starAsked true
+prefer keptRunningNoticeShown true
+host temple
+project storefront shop
+account "edon Studio" 46 2
+project-on temple blog https://github.com/edon/blog
+chat-on temple "Android host pill strip parity"
+chat Wren
+title "Plan the local model work"
+trigger "Check the nightly build" 3600
+core addTrigger "{\"prompt\":\"Read the failed checks\",\"when\":{\"kind\":\"every\",\"seconds\":7200},\"wakes\":{\"kind\":\"project\",\"project\":\"$project\"}}"
+say "Plan the local model work for the spare laptops."
+settle 6
+chat Mika
+title "Refund wording"
+settle 6
+front Wren
+settle 3
+snap composer-footer-here-dark
+move "2 scheduled" 1
+settle 2
+snap composer-footer-hover-dark
+move 720,400 1
+settle 1
+prefer themeId aura-day
+settle 3
+snap composer-footer-here-light
+move "2 scheduled" 1
+settle 2
+snap composer-footer-hover-light
+move 720,400 1
+settle 1
+front Mika
+settle 3
+snap composer-footer-new-light
+prefer themeId aura-noir
+settle 3
+snap composer-footer-new-dark
+click "All projects"
+settle 6
+click "Android host pill strip parity"
+settle 6
+snap composer-footer-remote-dark
+prefer themeId aura-day
+settle 3
+snap composer-footer-remote-light

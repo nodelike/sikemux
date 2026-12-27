@@ -12,13 +12,10 @@ import {
   IconServer,
 } from "@shared/ui/Icons";
 import { api, problemText, signedInToken } from "./api.ts";
-import { useCheer } from "./Field.tsx";
 import { Gate, GateActions, GateFacts } from "./Frame.tsx";
-import { iconMark } from "./marks.ts";
 import { HOSTS } from "./navigation.ts";
 import { useReverified } from "./Reverify.tsx";
-import { Btn, btnClass, Problem, Txt } from "./ui.tsx";
-import "./hosts.css";
+import { Btn, btnClass, Problem, Txt } from "./kit/index.ts";
 
 type Step =
   | { kind: "enter" }
@@ -47,7 +44,6 @@ function formatCode(raw: string): string {
  */
 export function HostApproval() {
   const { getToken } = useAppAuth();
-  const cheer = useCheer();
   const [typed, setTyped] = useState("");
   const [step, setStep] = useState<Step>({ kind: "enter" });
   const [busy, setBusy] = useState<"look" | "approve" | "refuse">();
@@ -97,12 +93,9 @@ export function HostApproval() {
             ? "Join it from Sikemux on your phone. The host still asks before it lets each phone in."
             : `${step.name} was not added. Its sign-in has stopped.`
         }
-        mark={iconMark(step.approved ? "check" : "cross")}
-        scene="sign"
-        tone={step.approved ? "worked" : "failed"}
       >
         <GateActions>
-          <a ref={doneLink} className={btnClass({ quiet: true })} href={HOSTS}>
+          <a ref={doneLink} className={btnClass({})} href={HOSTS}>
             See your hosts
           </a>
         </GateActions>
@@ -114,15 +107,11 @@ export function HostApproval() {
     const where = [host.requestedNear, host.requestedFrom]
       .filter(Boolean)
       .join(", ");
-    const alert = Boolean(problem || host.removedAt);
     return (
       <Gate
         key="check"
         title={`Add ${host.name} to your account?`}
         lede="Check that its screen shows this code."
-        mark={iconMark("laptop")}
-        scene={alert ? "sign" : "amber"}
-        tone={alert ? "failed" : undefined}
         back={
           <Txt
             disabled={busy !== undefined}
@@ -181,12 +170,12 @@ export function HostApproval() {
         <Problem>{problem}</Problem>
         <GateActions>
           <Btn
+            primary
             disabled={busy !== undefined}
             busy={busy === "approve"}
             onClick={() =>
               void run("approve", async () => {
                 await approve(code);
-                cheer();
                 setStep({ kind: "done", name: host.name, approved: true });
               })
             }
@@ -194,7 +183,6 @@ export function HostApproval() {
             Add host
           </Btn>
           <Btn
-            quiet
             disabled={busy !== undefined}
             busy={busy === "refuse"}
             onClick={() =>
@@ -228,24 +216,21 @@ export function HostApproval() {
   return (
     <Gate
       key="enter"
-      title="Add a host"
+      title="Approve a host"
       lede={
         <>
           Enter the code that <code>sikemux login</code> shows on the computer.
         </>
       }
-      mark={iconMark("laptop")}
-      scene={busy === "look" ? "amber" : "sign"}
-      tone={problem ? "failed" : undefined}
       back={
-        <a className="txt gback" href={HOSTS}>
+        <a className="txt" href={HOSTS}>
           <IconArrowLeft size={14} />
           Back
         </a>
       }
     >
       <form onSubmit={submit}>
-        <label className={`hcode host-code${problem ? " bad" : ""}`}>
+        <label className={`hcode${problem ? " bad" : ""}`}>
           <input
             ref={codeInput}
             value={typed}
@@ -253,7 +238,7 @@ export function HostApproval() {
               setTyped(event.target.value);
               setProblem(undefined);
             }}
-            placeholder="____-____"
+            placeholder="XXXX-XXXX"
             autoCapitalize="characters"
             autoComplete="off"
             spellCheck={false}
@@ -265,6 +250,7 @@ export function HostApproval() {
         <Problem>{problem}</Problem>
         <GateActions>
           <Btn
+            primary
             type="submit"
             disabled={!typed.trim() || busy !== undefined}
             busy={busy === "look"}

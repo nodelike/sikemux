@@ -54,6 +54,7 @@ import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
+import com.nodelike.sikemux.voice.DictationTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -175,6 +176,7 @@ fun ArtifactComposerBar(
 
     ArtifactComposerContent(
         core = item.core,
+        dictation = DictationTarget.artifact(item.core, item.key, target.agentId),
         target = target,
         isOpen = isOpen,
         draft = draft,
@@ -193,6 +195,7 @@ fun ArtifactComposerBar(
 @Composable
 private fun ArtifactComposerContent(
     core: String,
+    dictation: DictationTarget,
     target: ArtifactReplyTarget,
     isOpen: Boolean,
     draft: ComposerDraft,
@@ -221,6 +224,7 @@ private fun ArtifactComposerContent(
         DraftReplyComposer(
             draft = draft,
             focus = focus,
+            target = dictation,
             hint = target.hint,
             canSend = canSend,
             onSend = onSend,
@@ -228,7 +232,6 @@ private fun ArtifactComposerContent(
             problem = problem ?: if (!isOpen) NOT_CONNECTED else null,
             busy = sending,
             enabled = isOpen,
-            floating = false,
             topStrip = { ArtifactContextChip(hasLinkedCall = target.linkedCall != null, olderVersion = olderVersion) },
             modifier = Modifier.padding(horizontal = SikemuxSpace.s2h, vertical = SikemuxSpace.s2),
         )

@@ -391,7 +391,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             mid_turn_send: MidTurnSend::default(),
-            chief_rotation: false,
+            chief_rotation: true,
             ui_text_scale: UI_TEXT_SCALES[0],
             scrollbars: Scrollbars::default(),
             contrast: Contrast::default(),
@@ -495,6 +495,15 @@ impl ReactionGifs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chief_rotation_defaults_true_and_preserves_explicit_false() {
+        assert!(Preferences::default().chief_rotation);
+        let omitted: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(omitted.chief_rotation);
+        let opted_out: Preferences = serde_json::from_str(r#"{"chiefRotation":false}"#).unwrap();
+        assert!(!opted_out.chief_rotation);
+    }
 
     #[test]
     fn reaction_gifs_default_disables_org_and_keeps_personal() {

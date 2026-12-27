@@ -40,20 +40,27 @@ use std::collections::BTreeMap;
 use std::future::ready;
 
 // ---- claude — ~/.claude/projects/<cwd-dashed>/<uuid>.jsonl --------------
-const MAX_PROJECT_DIR_NAME: usize = 200;
+pub const MAX_PROJECT_DIR_NAME: usize = 200;
 
-/// Claude Code turns every character of the cwd that is not an ASCII letter or digit into
-/// `-`, counting UTF-16 units, and cuts names past 200 characters before adding a hash.
-pub fn claude_project_dir(root: &Path, cwd: &str) -> PathBuf {
-    let projects = root.join("projects");
-    let mut name = String::new();
-    for c in cwd.chars() {
+/// Claude Code turns every character that is not an ASCII letter or digit into `-`,
+/// counting UTF-16 units.
+pub fn claude_path_slug(path: &str) -> String {
+    let mut name = String::with_capacity(path.len());
+    for c in path.chars() {
         if c.is_ascii_alphanumeric() {
             name.push(c);
         } else {
             name.extend(std::iter::repeat_n('-', c.len_utf16()));
         }
     }
+    name
+}
+
+/// Claude Code turns every character of the cwd that is not an ASCII letter or digit into
+/// `-`, counting UTF-16 units, and cuts names past 200 characters before adding a hash.
+pub fn claude_project_dir(root: &Path, cwd: &str) -> PathBuf {
+    let projects = root.join("projects");
+    let name = claude_path_slug(cwd);
     if name.len() <= MAX_PROJECT_DIR_NAME {
         return projects.join(name);
     }

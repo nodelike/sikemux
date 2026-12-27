@@ -158,6 +158,12 @@ pub struct ListedPage {
     /// The stored asset kind (`markdown`, `html`, `artifact`, ...).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
+    /// True when any Living Topic Card this page was derived from has advanced or been retired.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_stale: bool,
+    /// Canonical provenance refs (`card:<id>@v<N>`, `src:<id>[@<anchor>]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived_from: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

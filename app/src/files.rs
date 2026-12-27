@@ -23,6 +23,7 @@ use gpui_kit::{
 use serde_json::json;
 use sikemux_view::git::GitStatus;
 use sikemux_view::layout::PaneKind;
+use sikemux_view::workspace::{LocalRoot, LocalRootKind};
 
 use crate::core::Target;
 use crate::hosts::Place;
@@ -53,19 +54,47 @@ pub struct Entry {
     pub ignored: bool,
 }
 
+mod roots;
+pub(crate) use roots::{elsewhere, Under};
+
 /// A row the tree draws: an entry at its depth under the project.
 pub struct Row {
     pub path: PathBuf,
     pub depth: usize,
     pub entry: Entry,
     pub open: bool,
+    /// One of the project's own folders, where it has several.
+    pub root: bool,
+}
+
+type Marks = HashMap<PathBuf, (Option<char>, Mark)>;
+
+/// How many recently visited projects keep their file tree warm across switches.
+const FILE_TREE_CACHE_LIMIT: usize = 16;
+
+struct SavedTree {
+    project: PathBuf,
+    roots: Vec<LocalRoot>,
+    place: Place,
+    listed: HashMap<PathBuf, Vec<Entry>>,
+    expanded: HashSet<PathBuf>,
+    selected_dir: Option<PathBuf>,
+    marks: HashMap<PathBuf, Marks>,
+    elsewhere_open: bool,
+    rows: Option<Rc<Vec<Row>>>,
+    keyed: Option<PathBuf>,
+    scroll: UniformListScrollHandle,
+    revealed: Option<PathBuf>,
 }
 
 /// The project's folders as far as the person opened them. The listings are what the core
 /// last answered for each; nothing here decides what a folder holds.
 #[derive(Default)]
 pub struct FileTree {
-    pub root: Option<PathBuf>,
+    project: Option<PathBuf>,
+    /// The project's folders on its host, its main one first. One alone is drawn as its entries,
+    /// several as a row each.
+    roots: Vec<LocalRoot>,
     place: Place,
     listed: HashMap<PathBuf, Vec<Entry>>,
     /// The pages of each listing on its way, shown only once the whole folder is in.
@@ -75,8 +104,13 @@ pub struct FileTree {
     again: HashSet<PathBuf>,
     pub expanded: HashSet<PathBuf>,
     pub selected_dir: Option<PathBuf>,
-    /// What git says of each changed file and the folders holding it, by absolute path.
-    pub marks: HashMap<PathBuf, (Option<char>, Mark)>,
+    /// What git says of each changed file and the folders holding it, by repository and then by
+    /// absolute path.
+    marks: HashMap<PathBuf, Marks>,
+    /// Open repositories whose marks are to be read again once the tree is drawn.
+    marks_behind: HashSet<PathBuf>,
+    /// Whether the repositories this host has no copy of are listed below the tree.
+    elsewhere_open: bool,
     /// The rows as last laid out, until a listing or an opened folder changes them.
     rows: RefCell<Option<Rc<Vec<Row>>>>,
     pub naming: Option<Naming>,
@@ -93,6 +127,8 @@ pub struct FileTree {
     /// Folders shown that changed since the tree was last drawn, listed again once it is, so
     /// a tree out of sight asks the core for nothing.
     behind: HashSet<PathBuf>,
+    /// Per-project file tree LRU (most recent last) for instant frame-1 project switching.
+    cache: Vec<SavedTree>,
 }
 
 actions!(
@@ -129,36 +165,165 @@ pub struct Naming {
 }
 
 impl FileTree {
-    /// Starts over on `root`, the project in front, unless it already shows it from that host.
-    pub fn show(&mut self, root: Option<PathBuf>, core: &Target) {
-        if root == self.root && core.place() == &self.place {
+    /// Shows the folders `roots` of `project`, the one in front: restoring its cached tree when
+    /// warm so frame 1 renders immediately while visible folders silently revalidate once drawn,
+    /// else starting fresh and listing only the main folder.
+    pub fn show(&mut self, project: Option<PathBuf>, roots: Vec<LocalRoot>, core: &Target) {
+        let same = project == self.project && core.place() == &self.place;
+        if same && roots == self.roots {
             return;
         }
-        *self = FileTree {
-            root: root.clone(),
-            place: core.place().clone(),
-            ..FileTree::default()
+        let mut restored = false;
+        if !same {
+            self.save_current();
+            let mut cache = std::mem::take(&mut self.cache);
+            let cached_pos = project.as_ref().and_then(|project_path| {
+                cache.iter().position(|saved| {
+                    &saved.project == project_path && &saved.place == core.place()
+                })
+            });
+            if let Some(pos) = cached_pos {
+                let saved = cache.remove(pos);
+                *self = FileTree {
+                    project: Some(saved.project),
+                    roots: saved.roots,
+                    place: saved.place,
+                    listed: saved.listed,
+                    expanded: saved.expanded,
+                    selected_dir: saved.selected_dir,
+                    marks: saved.marks,
+                    elsewhere_open: saved.elsewhere_open,
+                    rows: RefCell::new(saved.rows),
+                    keyed: saved.keyed,
+                    scroll: saved.scroll,
+                    revealed: saved.revealed,
+                    cache,
+                    ..FileTree::default()
+                };
+                restored = true;
+            } else {
+                *self = FileTree {
+                    project,
+                    place: core.place().clone(),
+                    cache,
+                    ..FileTree::default()
+                };
+            }
+        }
+        if restored && self.roots == roots {
+            let stale = self.stale(None, None);
+            self.behind.extend(stale);
+            let repos = (self.roots.iter())
+                .filter(|root| {
+                    root.kind == LocalRootKind::Repo && self.expanded.contains(&root.path)
+                })
+                .map(|root| root.path.clone());
+            self.marks_behind.extend(repos);
+            return;
+        }
+        let main_was =
+            (self.roots.len() > 1).then(|| self.roots.first().map(|root| root.path.clone()));
+        self.roots = roots;
+        self.rows.take();
+        self.revealed = None;
+        if restored {
+            let stale = self.stale(None, None);
+            self.behind.extend(stale);
+        }
+        let Some(main) = self.main_root().map(Path::to_owned) else {
+            return;
         };
-        if let Some(root) = root {
-            self.relist(vec![root], core);
+        if !self.flat() && main_was.flatten().as_ref() != Some(&main) {
+            self.expand(&main);
+        }
+        if !self.listed.contains_key(&main) {
+            self.relist(vec![main], core);
         }
     }
 
-    /// Follows the project's folder from `from` to `to`, keeping the folders the person opened,
-    /// and lists them again.
+    fn save_current(&mut self) {
+        let Some(project) = self.project.take() else {
+            return;
+        };
+        let place = std::mem::take(&mut self.place);
+        self.cache
+            .retain(|saved| saved.project != project || saved.place != place);
+        self.cache.push(SavedTree {
+            project,
+            roots: std::mem::take(&mut self.roots),
+            place,
+            listed: std::mem::take(&mut self.listed),
+            expanded: std::mem::take(&mut self.expanded),
+            selected_dir: self.selected_dir.take(),
+            marks: std::mem::take(&mut self.marks),
+            elsewhere_open: std::mem::take(&mut self.elsewhere_open),
+            rows: self.rows.take(),
+            keyed: self.keyed.take(),
+            scroll: std::mem::take(&mut self.scroll),
+            revealed: self.revealed.take(),
+        });
+        if self.cache.len() > FILE_TREE_CACHE_LIMIT {
+            let overflow = self.cache.len() - FILE_TREE_CACHE_LIMIT;
+            self.cache.drain(..overflow);
+        }
+    }
+
+    /// The folder new files go to when no other is chosen.
+    fn main_root(&self) -> Option<&Path> {
+        self.roots.first().map(|root| root.path.as_path())
+    }
+
+    /// Whether the project's one folder stands for the tree, with no row of its own.
+    fn flat(&self) -> bool {
+        self.roots.len() <= 1
+    }
+
+    /// The project's folder `path` is in, the innermost when one holds another.
+    pub(crate) fn root_of(&self, path: &Path) -> Option<&LocalRoot> {
+        (self.roots.iter())
+            .filter(|root| path.starts_with(&root.path))
+            .max_by_key(|root| root.path.components().count())
+    }
+
+    fn root_at(&self, path: &Path) -> Option<&LocalRoot> {
+        self.roots.iter().find(|root| root.path == path)
+    }
+
+    /// Opens `dir` in the tree, and has a repository's marks read; answers whether it was closed.
+    fn expand(&mut self, dir: &Path) -> bool {
+        if !self.expanded.insert(dir.to_owned()) {
+            return false;
+        }
+        self.rows.take();
+        if (self.root_at(dir)).is_some_and(|root| root.kind == LocalRootKind::Repo) {
+            self.marks_behind.insert(dir.to_owned());
+        }
+        true
+    }
+
+    /// Follows a folder of the project's from `from` to `to`, keeping the folders the person
+    /// opened, and lists them again.
     pub fn follow(&mut self, from: &Path, to: &Path, core: &Target) {
-        if self.root.as_deref() != Some(from) || core.place() != &self.place {
+        let held = self.project.as_deref() == Some(from) || self.root_at(from).is_some();
+        if !held || core.place() != &self.place {
             return;
         }
         let at = |path: PathBuf| rebase_path(&path, from, to).unwrap_or(path);
-        self.root = Some(to.to_owned());
+        self.project = self.project.take().map(at);
+        for root in &mut self.roots {
+            root.path = at(std::mem::take(&mut root.path));
+        }
         self.listed = (std::mem::take(&mut self.listed).into_iter())
             .map(|(dir, entries)| (at(dir), entries))
             .collect();
         self.marks = (std::mem::take(&mut self.marks).into_iter())
-            .map(|(path, mark)| (at(path), mark))
+            .map(|(repo, marks)| {
+                let marks = marks.into_iter().map(|(path, mark)| (at(path), mark));
+                (at(repo), marks.collect())
+            })
             .collect();
         self.expanded = self.expanded.drain().map(at).collect();
+        self.marks_behind = self.marks_behind.drain().map(at).collect();
         self.selected_dir = self.selected_dir.take().map(at);
         self.keyed = self.keyed.take().map(at);
         self.revealed = self.revealed.take().map(at);
@@ -174,7 +339,7 @@ impl FileTree {
         self.asked.clear();
         self.again.clear();
         self.incoming.clear();
-        let stale = self.stale(None);
+        let stale = self.stale(None, None);
         self.relist(stale, core);
     }
 
@@ -202,8 +367,10 @@ impl FileTree {
         list(core, &fresh, None);
     }
 
-    /// Takes in a `files.list` answer, asking for the next page of any folder it left short.
-    pub fn listed(&mut self, answer: Vec<FileListing>, core: &Target) {
+    /// Takes in a `files.list` answer, asking for the next page of any folder it left short;
+    /// answers whether any folder's entries changed.
+    pub fn listed(&mut self, answer: Vec<FileListing>, core: &Target) -> bool {
+        let mut changed = false;
         for folder in answer {
             let dir = PathBuf::from(folder.dir);
             if folder.error.is_some() {
@@ -231,62 +398,76 @@ impl FileTree {
             if self.listed.get(&dir) != Some(&whole) {
                 self.listed.insert(dir.clone(), whole);
                 self.rows.take();
+                changed = true;
             }
             self.asked.remove(&dir);
             if self.again.remove(&dir) {
                 self.relist(vec![dir], core);
             }
         }
+        changed
     }
 
-    /// Notes the folders shown that `paths` (relative to the project) could have changed, or
-    /// every shown folder when the core did not say what moved, to list again once the tree
-    /// is drawn; answers whether the tree has to be drawn for that.
-    pub fn changed(&mut self, paths: Option<&[String]>) -> bool {
-        let was_behind = !self.behind.is_empty();
-        let stale = self.stale(paths);
+    /// Notes the folders shown that `paths`, given from `base`, could have changed, or every one
+    /// shown in `base` when the core did not say what moved, to list again once the tree is
+    /// drawn; answers whether the tree has to be drawn for that. Without a base, any folder of
+    /// the project's could have changed.
+    pub fn changed(&mut self, base: Option<&Path>, paths: Option<&[String]>) -> bool {
+        let was_behind = self.is_behind();
+        let stale = self.stale(base, paths);
         self.behind.extend(stale);
-        !was_behind && !self.behind.is_empty()
+        let repos = (self.roots.iter())
+            .filter(|root| root.kind == LocalRootKind::Repo && self.expanded.contains(&root.path))
+            .filter(|root| base.is_none_or(|base| root.path.starts_with(base)))
+            .map(|root| root.path.clone());
+        self.marks_behind.extend(repos);
+        !was_behind && self.is_behind()
     }
 
-    fn stale(&self, paths: Option<&[String]>) -> Vec<PathBuf> {
-        let Some(root) = self.root.clone() else {
-            return Vec::new();
+    fn is_behind(&self) -> bool {
+        !self.behind.is_empty() || !self.marks_behind.is_empty()
+    }
+
+    fn stale(&self, base: Option<&Path>, paths: Option<&[String]>) -> Vec<PathBuf> {
+        let shown = (self.main_root().filter(|_| self.flat()).into_iter())
+            .chain(self.expanded.iter().map(PathBuf::as_path))
+            .filter(|dir| base.is_none_or(|base| dir.starts_with(base)));
+        let told = paths
+            .filter(|paths| !paths.is_empty() && !paths.iter().any(|path| path == ".git"))
+            .zip(base);
+        let Some((paths, base)) = told else {
+            return shown.map(Path::to_owned).collect();
         };
-        let shown: Vec<PathBuf> = std::iter::once(root.clone())
-            .chain(self.expanded.iter().cloned())
-            .collect();
-        match paths.filter(|paths| !paths.is_empty() && !paths.iter().any(|path| path == ".git")) {
-            None => shown,
-            Some(paths) => {
-                let moved: Vec<PathBuf> = paths.iter().map(|path| root.join(path)).collect();
-                shown
-                    .into_iter()
-                    .filter(|dir| {
-                        moved.iter().any(|path| {
-                            path.parent() == Some(dir.as_path())
-                                || dir.starts_with(path)
-                                || (path.file_name().is_some_and(|name| name == ".gitignore")
-                                    && path.parent().is_some_and(|folder| dir.starts_with(folder)))
-                        })
-                    })
-                    .collect()
-            }
-        }
+        let moved: Vec<PathBuf> = paths.iter().map(|path| base.join(path)).collect();
+        shown
+            .filter(|dir| {
+                moved.iter().any(|path| {
+                    path.parent() == Some(*dir)
+                        || dir.starts_with(path)
+                        || (path.file_name().is_some_and(|name| name == ".gitignore")
+                            && path.parent().is_some_and(|folder| dir.starts_with(folder)))
+                })
+            })
+            .map(Path::to_owned)
+            .collect()
     }
 
+    /// Opens or closes `dir`. What it last held shows at once, and it is listed again, as changes
+    /// in a closed folder are not followed.
     pub fn toggle(&mut self, dir: &Path, core: &Target) {
         self.selected_dir = Some(dir.to_owned());
-        self.rows.take();
-        if !self.expanded.remove(dir) {
-            self.expanded.insert(dir.to_owned());
-            if !self.listed.contains_key(dir) {
-                self.relist(vec![dir.to_owned()], core);
-            }
+        if self.expand(dir) {
+            self.relist(vec![dir.to_owned()], core);
+        } else {
+            self.expanded.remove(dir);
+            self.rows.take();
         }
     }
 
     pub fn is_dir(&self, path: &Path) -> bool {
+        if self.root_at(path).is_some() {
+            return true;
+        }
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return false;
         };
@@ -313,23 +494,22 @@ impl FileTree {
         self.revealed = file;
     }
 
-    /// Opens the folders down to `dir`, from the project's folder, listing any not yet listed.
+    /// Opens the folders down to `dir`, from the project's folder it is in, listing any not yet
+    /// listed.
     pub fn open_down_to(&mut self, dir: &Path, core: &Target) {
-        let Some(root) = self.root.clone() else {
+        let Some(root) = self.root_of(dir).map(|root| root.path.clone()) else {
             return;
         };
-        let Ok(rest) = dir.strip_prefix(&root) else {
-            return;
-        };
-        let mut folder = root;
+        let mut folders: Vec<&Path> = (dir.ancestors())
+            .take_while(|folder| folder.starts_with(&root))
+            .filter(|folder| !self.flat() || *folder != root)
+            .collect();
+        folders.reverse();
         let mut unlisted = Vec::new();
-        for part in rest.components() {
-            folder.push(part);
-            if self.expanded.insert(folder.clone()) {
-                self.rows.take();
-            }
-            if !self.listed.contains_key(&folder) {
-                unlisted.push(folder.clone());
+        for folder in folders {
+            self.expand(folder);
+            if !self.listed.contains_key(folder) {
+                unlisted.push(folder.to_owned());
             }
         }
         if !unlisted.is_empty() {
@@ -369,7 +549,7 @@ impl FileTree {
 
     /// Git's letter for the changed file at `path`, drawn in its mark's colour.
     pub fn letter(&self, path: &Path, cx: &App) -> Option<gpui_kit::Div> {
-        let (Some(letter), mark) = *self.marks.get(path)? else {
+        let (Some(letter), mark) = self.mark_of(path)? else {
             return None;
         };
         Some(
@@ -379,21 +559,48 @@ impl FileTree {
         )
     }
 
-    /// Takes in what git says of the project's files.
-    pub fn mark(&mut self, status: &GitStatus) {
-        if let Some(root) = &self.root {
-            self.marks = git_marks(root, status);
-        }
+    fn mark_of(&self, path: &Path) -> Option<(Option<char>, Mark)> {
+        (self.marks.values()).find_map(|marks| marks.get(path).copied())
     }
 
-    /// The rows to draw: the project's entries, and those of every open folder under its own.
+    /// Takes in what git says of the files of the repository at `repo`; answers whether its marks
+    /// changed.
+    pub fn mark(&mut self, repo: &Path, status: &GitStatus) -> bool {
+        let next = git_marks(repo, status);
+        if self.marks.get(repo) == Some(&next) {
+            return false;
+        }
+        self.marks.insert(repo.to_owned(), next);
+        true
+    }
+
+    /// The rows to draw: the project's entries, under a row for each of its folders where it has
+    /// several, and those of every open folder under its own.
     pub fn rows(&self) -> Rc<Vec<Row>> {
         self.rows
             .borrow_mut()
             .get_or_insert_with(|| {
                 let mut rows = Vec::new();
-                if let Some(root) = &self.root {
-                    self.walk(root, 0, &mut rows);
+                for root in &self.roots {
+                    if self.flat() {
+                        self.walk(&root.path, 0, &mut rows);
+                        continue;
+                    }
+                    let open = self.expanded.contains(&root.path);
+                    rows.push(Row {
+                        path: root.path.clone(),
+                        depth: 0,
+                        entry: Entry {
+                            name: root.name.clone(),
+                            dir: true,
+                            ignored: false,
+                        },
+                        open,
+                        root: true,
+                    });
+                    if open {
+                        self.walk(&root.path, 1, &mut rows);
+                    }
                 }
                 Rc::new(rows)
             })
@@ -403,12 +610,16 @@ impl FileTree {
     fn walk(&self, dir: &Path, depth: usize, rows: &mut Vec<Row>) {
         for entry in self.listed.get(dir).into_iter().flatten() {
             let path = dir.join(&entry.name);
+            if entry.dir && self.root_at(&path).is_some() {
+                continue;
+            }
             let open = entry.dir && self.expanded.contains(&path);
             rows.push(Row {
                 path: path.clone(),
                 depth,
                 entry: entry.clone(),
                 open,
+                root: false,
             });
             if open {
                 self.walk(&path, depth + 1, rows);
@@ -457,8 +668,8 @@ impl Mark {
 
 /// Every changed file's letter and mark, and every folder holding changes with the most
 /// telling mark below it, by absolute path.
-fn git_marks(root: &Path, status: &GitStatus) -> HashMap<PathBuf, (Option<char>, Mark)> {
-    let mut marks: HashMap<PathBuf, (Option<char>, Mark)> = HashMap::new();
+fn git_marks(root: &Path, status: &GitStatus) -> Marks {
+    let mut marks = Marks::new();
     for file in &status.files {
         let path = file.path.as_str();
         let sides = [file.index, file.worktree];
@@ -503,170 +714,91 @@ fn list_from(core: &Target, dir: &Path, from: usize) {
     list(core, &[dir.to_owned()], Some(from));
 }
 
-/// The tab rail's Files page: the project's name and what can be made in it, then its tree.
-pub fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
-    if !bench.files.behind.is_empty() {
+/// The tab rail's Files page: the project's name and what can be made in it, its tree, and the
+/// repositories it lists that this host has no copy of.
+pub fn page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
+    if bench.files.is_behind() {
         let bench = cx.entity();
-        cx.defer(move |cx| {
-            bench.update(cx, |bench, _| {
-                let core = bench.target();
-                bench.files.catch_up(&core);
-            })
-        });
+        cx.defer(move |cx| bench.update(cx, |bench, cx| bench.catch_up_files(cx)));
     }
-    let t = Tokens::get(cx).clone();
-    let name = bench
-        .files
-        .root
-        .as_ref()
-        .and_then(|root| root.file_name())
-        .map_or_else(
-            || t!("files").to_owned(),
-            |name| name.to_string_lossy().into_owned(),
-        );
     let rows = bench.files.rows();
     let count =
         rows.len() + usize::from(matches!(bench.files.naming_at(&rows), Some((_, _, false))));
-    let action = |id: &'static str, glyph: Icon, label: &'static str| {
-        IconButton::new(id, glyph, label).small()
-    };
-    div()
+    let empty = roots::empty(bench, count, cx);
+    let page = div()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
-        .child(
-            div()
-                .flex_none()
-                .min_h(px(34.))
-                .pt(SPACE_1H)
-                .pr(SPACE_1H)
-                .pb(SPACE_1H)
-                .pl(SPACE_2H)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(SPACE_2)
-                .child(
-                    ui::text(name.to_uppercase(), TEXT_3XS, FontWeight::SEMIBOLD)
-                        .letter_spacing(0.08)
-                        .text_color(t.text_tertiary),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(SPACE_0)
-                        .opacity(0.6)
-                        .child(
-                            action("files-find", Icon::Search, t!("Find a file")).on_click(
-                                |_, window, cx| {
-                                    crate::keymap::dispatch(
-                                        crate::workbench::actions::OpenFile::ID,
-                                        window,
-                                        cx,
-                                    )
-                                },
-                            ),
-                        )
-                        .child(
-                            action("files-new", Icon::FilePlus, t!("New file")).on_click(
-                                cx.listener(|bench, _, window, cx| {
-                                    bench.name_new_entry(false, window, cx)
-                                }),
-                            ),
-                        )
-                        .child(
-                            action("files-new-folder", Icon::FolderPlus, t!("New folder"))
-                                .on_click(cx.listener(|bench, _, window, cx| {
-                                    bench.name_new_entry(true, window, cx)
-                                })),
-                        )
-                        .child(
-                            action("files-collapse", Icon::CollapseAll, t!("Collapse folders"))
-                                .on_click(cx.listener(|bench, _, _, cx| {
-                                    bench.files.collapse_all();
-                                    bench.parts.redraw(&bench.parts.agents, cx);
-                                })),
-                        ),
-                ),
+        .child(roots::header(bench, cx))
+        .children(open_files(bench, cx));
+    if bench.files.roots.is_empty() {
+        return page.children(empty).into_any_element();
+    }
+    let rows = uniform_list(
+        "file-rows",
+        count,
+        cx.processor(|bench: &mut Workbench, range: Range<usize>, window, cx| {
+            let front = bench.front_file().or_else(|| bench.desk_file(cx));
+            let rows = bench.files.rows();
+            let naming = bench.files.naming_at(&rows);
+            range
+                .filter_map(|index| {
+                    let row = match naming {
+                        Some((at, depth, _)) if index == at => {
+                            let naming = bench.files.naming.as_ref()?;
+                            return Some(naming_row(naming, depth, cx));
+                        }
+                        Some((at, _, false)) if index > at => rows.get(index - 1)?,
+                        _ => rows.get(index)?,
+                    };
+                    Some(row_view(row, bench, front.as_deref(), window, cx))
+                })
+                .collect::<Vec<_>>()
+        }),
+    )
+    .track_scroll(&bench.files.scroll)
+    .flex_1()
+    .min_h_0()
+    .px(SPACE_1H)
+    .pb(SPACE_1)
+    .into_any_element();
+    macro_rules! key {
+        ($action:ident) => {
+            cx.listener(|bench, _: &$action, window, cx| on_key(bench, Key::$action, window, cx))
+        };
+    }
+    let tree = div()
+        .id("file-tree")
+        .key_context(CONTEXT)
+        .track_focus(&bench.files_focus)
+        .on_action(key!(Previous))
+        .on_action(key!(Next))
+        .on_action(key!(First))
+        .on_action(key!(Last))
+        .on_action(key!(Expand))
+        .on_action(key!(Collapse))
+        .on_action(key!(Activate))
+        .on_action(key!(Rename))
+        .on_action(key!(ShowMenu))
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col();
+    let this = cx.weak_entity();
+    let tree = match bench.files.main_root().filter(|_| bench.files.flat()) {
+        Some(root) => crate::drag::takes_drops(tree, root.to_owned(), this.clone()),
+        None => tree,
+    };
+    let tree = tree
+        .capture_any_mouse_down(
+            cx.listener(|bench, _: &MouseDownEvent, _, _| bench.files.menu_row = None),
         )
-        .children(open_files(bench, cx))
-        .child({
-            let rows = uniform_list(
-                "file-rows",
-                count,
-                cx.processor(|bench: &mut Workbench, range: Range<usize>, window, cx| {
-                    let front = bench.front_file().or_else(|| bench.desk_file(cx));
-                    let rows = bench.files.rows();
-                    let naming = bench.files.naming_at(&rows);
-                    range
-                        .filter_map(|index| {
-                            let row = match naming {
-                                Some((at, depth, _)) if index == at => {
-                                    let naming = bench.files.naming.as_ref()?;
-                                    return Some(naming_row(naming, depth, cx));
-                                }
-                                Some((at, _, false)) if index > at => rows.get(index - 1)?,
-                                _ => rows.get(index)?,
-                            };
-                            Some(row_view(row, bench, front.as_deref(), window, cx))
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .track_scroll(&bench.files.scroll)
-            .flex_1()
-            .min_h_0()
-            .px(SPACE_1H)
-            .pb(SPACE_1);
-            macro_rules! key {
-                ($action:ident) => {
-                    cx.listener(|bench, _: &$action, window, cx| {
-                        on_key(bench, Key::$action, window, cx)
-                    })
-                };
-            }
-            let tree = div()
-                .id("file-tree")
-                .key_context(CONTEXT)
-                .track_focus(&bench.files_focus)
-                .on_action(key!(Previous))
-                .on_action(key!(Next))
-                .on_action(key!(First))
-                .on_action(key!(Last))
-                .on_action(key!(Expand))
-                .on_action(key!(Collapse))
-                .on_action(key!(Activate))
-                .on_action(key!(Rename))
-                .on_action(key!(ShowMenu))
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col();
-            match bench.files.root.clone() {
-                Some(root) => {
-                    let (this, here) = (cx.weak_entity(), matches!(bench.files.place, Place::This));
-                    crate::drag::takes_drops(tree, root.clone(), this.clone())
-                        .capture_any_mouse_down(cx.listener(|bench, _: &MouseDownEvent, _, _| {
-                            bench.files.menu_row = None
-                        }))
-                        .context_menu(ui::menu(move |popup, _, cx| {
-                            let row = this
-                                .upgrade()
-                                .and_then(|bench| bench.read(cx).files.menu_row.clone());
-                            match row {
-                                Some((path, dir)) => {
-                                    row_menu(popup, &this, &path, dir, Some(&root), here, cx)
-                                }
-                                None => row_menu(popup, &this, &root, true, Some(&root), here, cx),
-                            }
-                        }))
-                        .child(rows)
-                        .into_any_element()
-                }
-                None => tree.child(rows).into_any_element(),
-            }
-        })
+        .context_menu(ui::menu(move |popup, _, cx| roots::menu(popup, &this, cx)))
+        .child(empty.unwrap_or(rows));
+    page.child(tree)
+        .children(elsewhere(bench, Under::Files, cx))
+        .into_any_element()
 }
 
 /// A file's icon by its name, in the box rows line marks up in.
@@ -696,17 +828,14 @@ fn open_files(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyEleme
     }
     let t = Tokens::get(cx).clone();
     let front = bench.front_file();
-    let root = bench.files.root.clone();
     let rows = open.into_iter().map(|(tab, path, menu)| {
         let active = front.as_deref() == Some(path.as_path());
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let folder = path
-            .parent()
-            .zip(root.as_deref())
-            .and_then(|(dir, root)| dir.strip_prefix(root).ok())
+        let folder = (bench.files.root_of(&path))
+            .and_then(|root| path.parent()?.strip_prefix(&root.path).ok())
             .map(|dir| dir.display().to_string())
             .filter(|dir| !dir.is_empty());
         let strip = strip.clone();
@@ -773,15 +902,15 @@ fn row_view(
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let tree = &bench.files;
-    let marks = &tree.marks;
     let t = Tokens::get(cx).clone();
-    let mark = marks.get(&row.path).copied();
+    let mark = tree.mark_of(&row.path);
     let colour = |mark: Mark| mark.colour(&t);
     let active = !row.entry.dir && front == Some(row.path.as_path());
     let ink = match mark {
         _ if active => t.text_primary,
         Some((_, mark)) => colour(mark),
         None if row.entry.ignored => t.text_disabled,
+        None if row.root => t.text_primary,
         None => t.text_secondary,
     };
     let pad = 4. + row.depth as f32 * 13.;
@@ -806,6 +935,7 @@ fn row_view(
         file_glyph(&row.entry.name, cx)
     };
     let tail = match mark {
+        _ if row.root => roots::tail(bench, &row.path, cx),
         Some((Some(_), _)) if !row.entry.dir => tree
             .letter(&row.path, cx)
             .map(|letter| letter.ml_auto().pl(SPACE_2).into_any_element()),
@@ -820,6 +950,7 @@ fn row_view(
     };
     let drawn = BaseButton::new(SharedString::from(format!("file-{}", row.path.display())))
         .accessibility_label(SharedString::from(row.entry.name.clone()))
+        .when(row.root, |row| row.group(roots::ROW))
         .w_full()
         .h(px(crate::theme::dense(ROW_HEIGHT)))
         .pl(px(if row.entry.dir { pad } else { pad + 13. }))
@@ -830,7 +961,11 @@ fn row_view(
         .gap(px(5.))
         .rounded(theme::radius_2())
         .text_size(crate::theme::ui_text(TEXT_XS))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(if row.root {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
         .text_color(ink)
         .when(active, |row| row.bg(t.surface_chosen))
         .when(!active, |row| {
@@ -872,7 +1007,11 @@ fn row_view(
         )
         .child(drawn)
         .into_any_element();
-    crate::drag::tree_row(drawn, &row.path, row.entry.dir, &cx.entity(), cx)
+    if row.root {
+        crate::drag::root_row(drawn, &row.path, &cx.entity(), cx)
+    } else {
+        crate::drag::tree_row(drawn, &row.path, row.entry.dir, &cx.entity(), cx)
+    }
 }
 
 const ROW_HEIGHT: f32 = 23.;
@@ -941,6 +1080,7 @@ fn on_key(bench: &mut Workbench, key: Key, window: &mut Window, cx: &mut Context
             click_row(bench, &row.path.clone(), 1, cx);
             Some(at)
         }
+        Key::Rename if row.root => None,
         Key::Rename => {
             bench.rename_entry(&row.path.clone(), row.entry.dir, window, cx);
             None
@@ -1034,7 +1174,7 @@ impl Workbench {
     /// Asks in the tree for the name of a new file, or folder, in the folder chosen there,
     /// else the file in front's, else the project's.
     pub fn name_new_entry(&mut self, dir: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.files.root.clone() else {
+        let Some(main) = self.files.main_root().map(Path::to_owned) else {
             return;
         };
         let parent = self
@@ -1045,11 +1185,9 @@ impl Workbench {
                 self.front_file()
                     .and_then(|file| file.parent().map(Path::to_path_buf))
             })
-            .filter(|parent| parent.starts_with(&root))
-            .unwrap_or(root.clone());
-        if parent != root && !self.files.expanded.contains(&parent) {
-            self.files.toggle(&parent, &self.target());
-        }
+            .filter(|parent| self.files.root_of(parent).is_some())
+            .unwrap_or(main);
+        self.files.open_down_to(&parent, &self.target());
         self.ask_name(parent, dir, None, window, cx);
     }
 
@@ -1344,101 +1482,4 @@ impl Workbench {
         })
         .detach();
     }
-}
-
-/// The menu of a row of the tree, or of the tree itself when `path` is the project's folder.
-fn row_menu(
-    popup: PopupMenu,
-    bench: &WeakEntity<Workbench>,
-    path: &Path,
-    dir: bool,
-    root: Option<&Path>,
-    here: bool,
-    cx: &gpui_kit::App,
-) -> PopupMenu {
-    let whole = root == Some(path);
-    let on = |work: fn(&mut Workbench, &Path, bool, &mut Window, &mut Context<Workbench>)| {
-        let (bench, path) = (bench.clone(), path.to_owned());
-        move |_: &ClickEvent, window: &mut Window, cx: &mut gpui_kit::App| {
-            let _ = bench.update(cx, |bench, cx| work(bench, &path, dir, window, cx));
-        }
-    };
-    let mut popup = if dir {
-        popup
-            .item(
-                PopupMenuItem::new(t!("New File"))
-                    .icon(Icon::FilePlus)
-                    .on_click(on(|bench, path, _, window, cx| {
-                        bench.files.selected_dir = Some(path.to_owned());
-                        bench.name_new_entry(false, window, cx);
-                    })),
-            )
-            .item(
-                PopupMenuItem::new(t!("New Folder"))
-                    .icon(Icon::FolderPlus)
-                    .on_click(on(|bench, path, _, window, cx| {
-                        bench.files.selected_dir = Some(path.to_owned());
-                        bench.name_new_entry(true, window, cx);
-                    })),
-            )
-    } else {
-        popup.item(
-            PopupMenuItem::new(t!("Open"))
-                .icon(Icon::File)
-                .on_click(on(|bench, path, _, _, cx| bench.open_file(path, cx))),
-        )
-    };
-    if !whole {
-        popup = popup
-            .separator()
-            .item(
-                PopupMenuItem::new(t!("Rename…"))
-                    .icon(Icon::Pencil)
-                    .on_click(on(|bench, path, dir, window, cx| {
-                        bench.rename_entry(path, dir, window, cx)
-                    })),
-            )
-            .item(
-                ui::MenuRow::new(t!("Delete"))
-                    .icon(Icon::Trash)
-                    .danger(true)
-                    .item(cx)
-                    .on_click(on(|bench, path, _, _, cx| {
-                        bench.delete_entry(path.to_owned(), cx)
-                    })),
-            );
-    }
-    popup = popup.separator();
-    if here {
-        let revealed = path.to_owned();
-        popup = popup.item(
-            PopupMenuItem::new(crate::i18n::tr(ui::REVEAL))
-                .icon(Icon::Folder)
-                .on_click(move |_, _, cx| cx.reveal_path(&revealed)),
-        );
-    }
-    let relative = root
-        .and_then(|root| path.strip_prefix(root).ok())
-        .map(|relative| relative.to_string_lossy().into_owned());
-    let mut copies = vec![(
-        t!("Copy Path"),
-        path.to_string_lossy().into_owned(),
-        t!("Copied path"),
-    )];
-    if let Some(relative) = relative.filter(|_| !whole) {
-        copies.push((
-            t!("Copy Relative Path"),
-            relative,
-            t!("Copied relative path"),
-        ));
-    }
-    for (label, copied, said) in copies {
-        popup = popup.item(PopupMenuItem::new(label).icon(Icon::Copy).on_click(
-            move |_, window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                window.push_notification(toast::success(said), cx);
-            },
-        ));
-    }
-    popup
 }

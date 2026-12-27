@@ -7,7 +7,7 @@ use sikemux_view::model_providers::LocalRunnerMeta;
 use sikemux_view::model_providers::ProviderOrg;
 use std::collections::BTreeMap;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Choices {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,

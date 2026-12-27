@@ -373,6 +373,8 @@ fn calibration_daily_migration_upserts_and_computes_all_seven_kpis() {
         tool_retries_after_error: 2,
         guard_blocks: 5,
         guard_false_blocks: 1,
+        chief_wakes: 6,
+        workers_done: 4,
         ..CalibrationDelta::default()
     };
     // Turn 1 (>10K, 0 cache_read): excluded from cache_eligible_turns.
@@ -409,6 +411,8 @@ fn calibration_daily_migration_upserts_and_computes_all_seven_kpis() {
     assert_eq!(row.fresh_input_tokens, 123_000);
     assert_eq!(row.cache_read_tokens, 42_000);
     assert_eq!(row.output_tokens, 2_700);
+    assert_eq!(row.chief_wakes, 6);
+    assert_eq!(row.workers_done, 4);
 
     let kpis = row.kpis();
     assert!((kpis.ask_interruption_rate.unwrap() - 1.0).abs() < 1e-9);
@@ -419,6 +423,9 @@ fn calibration_daily_migration_upserts_and_computes_all_seven_kpis() {
     assert!((kpis.rework_rate.unwrap() - 0.50).abs() < 1e-9);
     assert!((kpis.cache_cliff_rate.unwrap() - 0.50).abs() < 1e-9);
     assert!((kpis.guard_false_block_rate.unwrap() - 0.20).abs() < 1e-9);
+    assert!((kpis.chief_wakes_per_worker_done.unwrap() - 1.5).abs() < 1e-9);
+    let expected_cache_hit = 42_000.0 / (123_000.0 + 42_000.0);
+    assert!((kpis.cache_hit_ratio.unwrap() - expected_cache_hit).abs() < 1e-9);
     let expected_effective = (123_000.0 + 0.1 * 42_000.0 + 5.0 * 2_700.0) / 4.0;
     assert!((kpis.effective_tokens_per_work.unwrap() - expected_effective).abs() < 1e-6);
 
@@ -426,6 +433,8 @@ fn calibration_daily_migration_upserts_and_computes_all_seven_kpis() {
     assert_eq!(empty_kpis.ask_interruption_rate, None);
     assert_eq!(empty_kpis.cache_cliff_rate, None);
     assert_eq!(empty_kpis.guard_false_block_rate, None);
+    assert_eq!(empty_kpis.chief_wakes_per_worker_done, None);
+    assert_eq!(empty_kpis.cache_hit_ratio, None);
 
     let mut tracker = calibration::ToolCallTracker::default();
     assert!(!tracker.observe("agent-1", "git.commit", false));
@@ -447,4 +456,278 @@ fn calibration_daily_migration_upserts_and_computes_all_seven_kpis() {
     let reported = log.reported_days(day, day + 1);
     assert_eq!(reported.len(), 1);
     assert_eq!(reported[0].calibration.get("antigravity"), Some(row));
+}
+
+#[test]
+fn rotation_triggers_record_and_roll_up_distinctly_from_vendor_compactions() {
+    use sikemux_view::chat::RotationReason;
+
+    assert_eq!(
+        context::rotation_trigger(RotationReason::Away),
+        context::TRIGGER_ROTATION_EXPIRED
+    );
+    assert_eq!(
+        context::rotation_trigger(RotationReason::Full),
+        context::TRIGGER_ROTATION_FULL
+    );
+    assert_eq!(
+        context::rotation_trigger(RotationReason::Model),
+        context::TRIGGER_ROTATION_MODEL
+    );
+    assert_eq!(
+        context::rotation_trigger(RotationReason::Account),
+        context::TRIGGER_ROTATION_ACCOUNT
+    );
+    assert_eq!(
+        context::rotation_trigger(RotationReason::Unknown),
+        context::TRIGGER_ROTATION_OTHER
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = ActivityLog::new(Some(dir.path()));
+    let day = 20_400i64;
+    let at = (day * DAY_MS) as u64 + 60_000;
+
+    let entry = |offset_ms: u64, trigger: &str, before: u64, after: u64| Compaction {
+        at_ms: at + offset_ms,
+        trigger: trigger.to_owned(),
+        before,
+        after,
+        ms: 120,
+        cost: None,
+    };
+
+    log.record_session_used(
+        "chief-1",
+        "/repo/a",
+        &[],
+        &[
+            entry(1, "auto", 120_000, 30_000),
+            entry(2, "manual", 100_000, 20_000),
+            entry(3, "idle", 90_000, 15_000),
+            entry(4, context::TRIGGER_ROTATION_EXPIRED, 65_000, 5_000),
+            entry(5, context::TRIGGER_ROTATION_EXPIRED, 70_000, 5_000),
+            entry(6, context::TRIGGER_ROTATION_FULL, 88_000, 6_000),
+            entry(7, context::TRIGGER_ROTATION_MODEL, 50_000, 4_000),
+            entry(8, context::TRIGGER_ROTATION_ACCOUNT, 45_000, 4_000),
+            entry(9, context::TRIGGER_ROTATION_OTHER, 40_000, 4_000),
+        ],
+        false,
+    );
+
+    let raw_triggers: Vec<String> = log
+        .with_database(|db| {
+            let mut stmt = db.prepare("SELECT trigger FROM compactions ORDER BY at_ms")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect()
+        })
+        .unwrap();
+    assert_eq!(
+        raw_triggers,
+        vec![
+            "auto",
+            "manual",
+            "idle",
+            "rotation_expired",
+            "rotation_expired",
+            "rotation_full",
+            "rotation_model",
+            "rotation_account",
+            "rotation_other",
+        ]
+    );
+
+    let days = log.reported_days(day, day + 1);
+    assert_eq!(days.len(), 1);
+    assert_eq!(
+        days[0].model_use,
+        context::ReportedModelUse {
+            calls: 0,
+            cold_rewrites: 0,
+            compacted_by_agent: 1,
+            compacted_by_person: 1,
+            compacted_idle: 1,
+            rotated_expired: 2,
+            rotated_full: 1,
+            rotated_other: 3,
+        }
+    );
+
+    let tokens: (i64, i64) = log
+        .with_database(|db| {
+            db.query_row(
+                "SELECT compacted_tokens, rotated_tokens FROM session_days WHERE day = ?1 AND chat = 'chief-1'",
+                params![day],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        tokens,
+        (
+            (120_000 - 30_000) + (100_000 - 20_000) + (90_000 - 15_000),
+            (65_000 - 5_000)
+                + (70_000 - 5_000)
+                + (88_000 - 6_000)
+                + (50_000 - 4_000)
+                + (45_000 - 4_000)
+                + (40_000 - 4_000),
+        )
+    );
+}
+
+#[test]
+fn rotation_migration_upgrades_v10_session_days_without_breaking_existing_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join(DATABASE);
+    let db = open(&db_path).unwrap();
+    let day = 20_401i64;
+    db.execute_batch(&format!(
+        "DROP TABLE session_days;
+         CREATE TABLE session_days (
+             day INTEGER NOT NULL,
+             chat TEXT NOT NULL,
+             project TEXT NOT NULL,
+             calls INTEGER NOT NULL,
+             context_median INTEGER NOT NULL,
+             context_p90 INTEGER NOT NULL,
+             context_max INTEGER NOT NULL,
+             cold_rewrites INTEGER NOT NULL,
+             cold_tokens INTEGER NOT NULL,
+             compacted_by_agent INTEGER NOT NULL,
+             compacted_by_person INTEGER NOT NULL,
+             compacted_idle INTEGER NOT NULL,
+             compacted_tokens INTEGER NOT NULL,
+             PRIMARY KEY (day, chat)
+         );
+         INSERT INTO session_days
+             (day, chat, project, calls, context_median, context_p90, context_max,
+              cold_rewrites, cold_tokens, compacted_by_agent, compacted_by_person,
+              compacted_idle, compacted_tokens)
+         VALUES ({day}, 'chief-legacy', '/repo/legacy', 12, 50000, 80000, 95000, 1, 50000, 2, 1, 0, 140000);
+         PRAGMA user_version = 10;"
+    ))
+    .unwrap();
+    drop(db);
+
+    let log = ActivityLog::new(Some(dir.path()));
+    let at = (day * DAY_MS) as u64 + 10_000;
+    log.record_session_used(
+        "chief-legacy",
+        "/repo/legacy",
+        &[],
+        &[Compaction {
+            at_ms: at,
+            trigger: context::TRIGGER_ROTATION_FULL.to_owned(),
+            before: 86_000,
+            after: 5_000,
+            ms: 80,
+            cost: None,
+        }],
+        false,
+    );
+
+    let days = log.reported_days(day, day + 1);
+    assert_eq!(days.len(), 1);
+    assert_eq!(
+        days[0].model_use,
+        context::ReportedModelUse {
+            calls: 12,
+            cold_rewrites: 1,
+            compacted_by_agent: 2,
+            compacted_by_person: 1,
+            compacted_idle: 0,
+            rotated_expired: 0,
+            rotated_full: 1,
+            rotated_other: 0,
+        }
+    );
+}
+
+#[test]
+fn calibration_v12_migration_upgrades_v11_table_and_is_idempotent_on_rewind() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join(DATABASE);
+    let db = open(&db_path).unwrap();
+    let day = 20_510i64;
+    db.execute_batch(&format!(
+        "DROP TABLE harness_calibration_daily;
+         CREATE TABLE harness_calibration_daily (
+             day INTEGER NOT NULL,
+             harness TEXT NOT NULL,
+             asks_opened INTEGER NOT NULL DEFAULT 0,
+             asks_withdrawn INTEGER NOT NULL DEFAULT 0,
+             asks_taste_answered INTEGER NOT NULL DEFAULT 0,
+             asks_taste_picked_first INTEGER NOT NULL DEFAULT 0,
+             completed_works INTEGER NOT NULL DEFAULT 0,
+             work_reopened INTEGER NOT NULL DEFAULT 0,
+             grader_revisions INTEGER NOT NULL DEFAULT 0,
+             tool_calls INTEGER NOT NULL DEFAULT 0,
+             tool_failures INTEGER NOT NULL DEFAULT 0,
+             tool_retries_after_error INTEGER NOT NULL DEFAULT 0,
+             fresh_input_tokens INTEGER NOT NULL DEFAULT 0,
+             cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+             output_tokens INTEGER NOT NULL DEFAULT 0,
+             cache_eligible_turns INTEGER NOT NULL DEFAULT 0,
+             cache_cliff_turns INTEGER NOT NULL DEFAULT 0,
+             cold_rewrites INTEGER NOT NULL DEFAULT 0,
+             guard_blocks INTEGER NOT NULL DEFAULT 0,
+             guard_false_blocks INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (day, harness)
+         );
+         INSERT INTO harness_calibration_daily
+             (day, harness, fresh_input_tokens, cache_read_tokens, completed_works)
+         VALUES ({day}, 'claude', 20000, 80000, 3);
+         PRAGMA user_version = 11;"
+    ))
+    .unwrap();
+    drop(db);
+
+    // Reopen triggers v12 migration without losing legacy rows.
+    let db = open(&db_path).unwrap();
+    calibration::upsert(
+        &db,
+        day,
+        "claude",
+        &CalibrationDelta {
+            chief_wakes: 5,
+            workers_done: 2,
+            ..CalibrationDelta::default()
+        },
+    )
+    .unwrap();
+
+    // Rewinding user_version and reopening must be idempotent (PRAGMA table_info guard).
+    db.execute_batch("PRAGMA user_version = 6;").unwrap();
+    drop(db);
+
+    let log = ActivityLog::new(Some(dir.path()));
+    let days = log.reported_days(day, day + 1);
+    assert_eq!(days.len(), 1);
+    let row = days[0]
+        .calibration
+        .get("claude")
+        .expect("upgraded claude calibration row");
+    assert_eq!(row.completed_works, 3);
+    assert_eq!(row.fresh_input_tokens, 20_000);
+    assert_eq!(row.cache_read_tokens, 80_000);
+    assert_eq!(row.chief_wakes, 5);
+    assert_eq!(row.workers_done, 2);
+    let kpis = row.kpis();
+    assert!((kpis.chief_wakes_per_worker_done.unwrap() - 2.5).abs() < 1e-9);
+    assert!((kpis.cache_hit_ratio.unwrap() - 0.8).abs() < 1e-9);
+
+    // Merging calibration rows sums chief_wakes & workers_done and recomputes ratios.
+    let mut merged = row.clone();
+    merged.merge(&ReportedCalibration {
+        fresh_input_tokens: 10_000,
+        cache_read_tokens: 90_000,
+        chief_wakes: 1,
+        workers_done: 2,
+        ..ReportedCalibration::default()
+    });
+    assert_eq!(merged.chief_wakes, 6);
+    assert_eq!(merged.workers_done, 4);
+    assert!((merged.kpis().chief_wakes_per_worker_done.unwrap() - 1.5).abs() < 1e-9);
+    assert!((merged.kpis().cache_hit_ratio.unwrap() - 0.85).abs() < 1e-9);
 }

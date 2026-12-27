@@ -36,16 +36,25 @@ mod brief;
 mod check;
 mod db;
 pub mod dream;
+
+#[cfg(test)]
+pub(crate) fn test_connection() -> rusqlite::Connection {
+    db::test_connection()
+}
 mod hygiene;
 pub(crate) mod index;
+pub(crate) mod merging;
+pub(crate) mod mirror;
 pub(crate) mod moving;
 mod now_check;
 mod offer_match;
 mod org;
+mod org_cloud_state;
 mod personal_sync;
 mod promote;
 mod record;
 mod removed;
+pub(crate) mod research;
 pub(crate) mod sources;
 pub(crate) mod spec;
 mod waiting;
@@ -60,15 +69,23 @@ pub(crate) use brief::{
 };
 pub(crate) use check::settle;
 pub(crate) use now_check::{set_aside, why as set_aside_why, SetAside};
+pub(crate) use org::purge_cached_plaintext as purge_org_project_plaintext;
+#[cfg(test)]
+pub(crate) use org::{has_org_store_for_test, seed_org_store_for_test};
+pub(crate) use org_cloud_state::evict_org_project_scope_keys;
 pub(crate) use personal_sync::{sync_personal, COLLECTION as PERSONAL_SYNC_COLLECTION};
 pub(crate) use promote::promote_all;
 pub(crate) use record::{
-    free_elsewhere, free_here, is_copy, kept_here, merge_in, mirror, moving_to,
+    free_elsewhere, free_here, is_copy, kept_here, merge_in, mirror as mirror_host, moving_to,
     personal as writes_personal, record, record_at, written_at_home,
     APP_WRITES as APP_RECORD_WRITES,
 };
 pub(crate) use removed::{
     chat_ready, feed_moved, show_on as rules_missing, take_note as take_removed_note,
+};
+pub(crate) use research::{
+    search_topic_cards_for_project, tool_ingest as tool_research_ingest,
+    tool_read_source as tool_research_read_source, tool_save as tool_research_save,
 };
 pub(crate) use sources::{
     delete_source, get_source, ingest_source, list_sources, read_source_window,
@@ -699,6 +716,8 @@ pub(crate) struct Memory {
     rev: AtomicU64,
     /// Recent compact change log used to emit cache-safe `memory-delta` updates mid-session.
     changes: Mutex<VecDeque<MemoryChange>>,
+    /// Cached per-server Cloud State `ScopeKeyManager` sessions for org-project E2EE memory.
+    org_scopes: tokio::sync::Mutex<org_cloud_state::OrgScopeManagerMap>,
 }
 
 impl Memory {
@@ -728,6 +747,7 @@ impl Memory {
             answers: Mutex::default(),
             rev: AtomicU64::new(1),
             changes: Mutex::default(),
+            org_scopes: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -737,6 +757,10 @@ impl Memory {
 
     pub(crate) fn db(&self) -> &Mutex<db::Db> {
         &self.db
+    }
+
+    pub(crate) fn project_store_key(&self, project: &str) -> String {
+        self.state.locked().key_of(project)
     }
 
     pub(crate) fn record_change(&self, project: Option<String>, line: String) -> u64 {
@@ -878,11 +902,43 @@ pub(crate) fn rekey(core: &Core, renamed: &[(String, String)]) {
     state.space_orgs = space_orgs;
     state.space_overlaps = space_overlaps;
     state.space_homes = space_homes;
+    let active_keys: HashSet<&str> = keys.values().map(String::as_str).collect();
+    let prev_renames: Vec<(String, String)> = keys
+        .iter()
+        .filter_map(|(folder, new_key)| {
+            state
+                .keys
+                .get(folder)
+                .filter(|old_key| *old_key != new_key && !active_keys.contains(old_key.as_str()))
+                .map(|old_key| (old_key.clone(), new_key.clone()))
+        })
+        .collect();
+    // Self-heal any orphaned project store left behind by a prior identity transition (such as
+    // `publish_org` / org-catalog linking before rekey) whose `was` set still records this folder.
+    let orphan_renames: Vec<(String, String)> = keys
+        .iter()
+        .flat_map(|(folder, new_key)| {
+            state
+                .held
+                .iter()
+                .filter(|(old_key, held)| {
+                    held.store == Store::Project
+                        && *old_key != new_key
+                        && !active_keys.contains(old_key.as_str())
+                        && (held.was.contains(folder) || held.was.contains(new_key))
+                })
+                .map(|(old_key, _)| (old_key.clone(), new_key.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut seen_renames: HashSet<(String, String)> = HashSet::new();
     let renames: Vec<(String, String)> = (keys.iter())
         .filter(|(folder, key)| folder != key)
         .map(|(folder, key)| (folder.clone(), key.clone()))
+        .chain(prev_renames)
+        .chain(orphan_renames)
         .chain(renamed.iter().cloned())
-        .filter(|(old, new)| old != new)
+        .filter(|pair| pair.0 != pair.1 && seen_renames.insert(pair.clone()))
         .collect();
     state.keys = keys;
     for (old, new) in &renames {
@@ -935,9 +991,18 @@ pub(crate) fn rekey(core: &Core, renamed: &[(String, String)]) {
 
 impl crate::server::part::Part for Memory {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
+        let mirror_core = core.clone();
+        let mirror_startup = tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                mirror::reap_tombstones();
+                mirror::sync_all_scopes_for_core(&mirror_core);
+            })
+            .await;
+        });
         vec![
             crate::server::part::on_wake(core, |core| &core.memory().wake, woke),
             tokio::spawn(org::serve(core.clone())),
+            mirror_startup,
         ]
     }
 }
@@ -1190,6 +1255,25 @@ fn tell_clients(core: &Core, stale_moved: bool) {
     if stale_moved {
         core.changed(What::View);
     }
+}
+
+/// Counts active (non-superseded) project-scoped rules and knowledge entries for `project`.
+pub(crate) fn project_entry_counts(core: &Core, project: &str) -> (usize, usize) {
+    let state = core.memory().state.locked();
+    let Some(held) = state.own(project) else {
+        return (0, 0);
+    };
+    let rules = held
+        .rules
+        .iter()
+        .filter(|rule| rule.superseded_by.is_none())
+        .count();
+    let knowledge = held
+        .knowledge
+        .iter()
+        .filter(|known| known.superseded_by.is_none())
+        .count();
+    (rules, knowledge)
 }
 
 /// What applies to `project`, with sensitive entries left out unless Sikemux's

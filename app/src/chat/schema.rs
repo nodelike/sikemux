@@ -17,10 +17,8 @@ use gpui_kit::{
 use gpui_transcript::{Fence, Fences};
 use sikemux_view::chat::TERMINAL_FENCE;
 
-use tokio::sync::mpsc::UnboundedSender;
-
 use super::{math, mermaid, terminal_card};
-use crate::core::Ask;
+use crate::core::Asks;
 use crate::diagram::{Diagram, Kept, KeptKey};
 use crate::theme::{self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2H, SPACE_3H};
 use crate::workbench::Workbench;
@@ -30,7 +28,7 @@ use crate::workbench::Workbench;
 pub(super) fn fences(
     bench: WeakEntity<Workbench>,
     agent: String,
-    asks: UnboundedSender<Ask>,
+    asks: Asks,
     running: Rc<Cell<bool>>,
     scale: Rc<Cell<f32>>,
 ) -> Fences {
@@ -73,7 +71,7 @@ fn block(
     fence: Fence,
     bench: &WeakEntity<Workbench>,
     agent: &str,
-    asks: &UnboundedSender<Ask>,
+    asks: &Asks,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {

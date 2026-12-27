@@ -702,3 +702,128 @@ fn recent_build_checkout_is_spared_under_low_space_and_symlinks_never_delete_mai
     assert!(main.join("node_modules/pkg/index.js").is_file());
     assert!(main.join("mobile/ios/build/derived/App").is_file());
 }
+
+#[tokio::test]
+async fn closed_project_worktrees_sweep_clean_landed_only_and_protect_dirty_or_live() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(parent.path()).unwrap();
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let open_main = root.join("open-repo");
+    std::fs::create_dir(&open_main).unwrap();
+    std::fs::write(open_main.join("README.md"), "open\n").unwrap();
+    git(&open_main, &["init", "-q", "-b", "main"]);
+    git(&open_main, &["add", "."]);
+    committed(&open_main);
+
+    let closed_main = root.join("closed-repo");
+    std::fs::create_dir(&closed_main).unwrap();
+    std::fs::write(closed_main.join(".gitignore"), "target/\n").unwrap();
+    std::fs::write(closed_main.join("README.md"), "base\n").unwrap();
+    git(&closed_main, &["init", "-q", "-b", "main"]);
+    git(&closed_main, &["add", "."]);
+    committed(&closed_main);
+
+    // Record the closed repo in the host-local registry without opening it in workspaces().
+    sikemux_repo::server::worktree::registry::record(Some(&data_dir), &closed_main);
+
+    // 1. Clean, landed, Sikemux-made worktree (untouched > 1h) -> must be swept as Landed.
+    let (_, clean_tree) = cut(&closed_main, "feat/clean-closed", "HEAD").unwrap();
+    std::fs::create_dir_all(clean_tree.join("target/debug")).unwrap();
+    std::fs::write(clean_tree.join("target/.rustc_info.json"), "{}").unwrap();
+    age_tree_and_outputs(&clean_tree, Duration::from_secs(2 * 60 * 60));
+
+    // 2. Dirty Sikemux-made worktree (uncommitted file, aged 5 days) -> must stay untouched.
+    let (_, dirty_tree) = cut(&closed_main, "feat/dirty-closed", "HEAD").unwrap();
+    std::fs::write(dirty_tree.join("wip.txt"), "uncommitted\n").unwrap();
+    age_tree_and_outputs(&dirty_tree, Duration::from_secs(5 * 24 * 60 * 60));
+
+    // 3. Unmerged Sikemux-made worktree (extra commit, aged 5 days) -> must stay untouched.
+    let (_, unmerged_tree) = cut(&closed_main, "feat/unmerged-closed", "HEAD").unwrap();
+    std::fs::write(unmerged_tree.join("extra.txt"), "not on main\n").unwrap();
+    git(&unmerged_tree, &["add", "extra.txt"]);
+    committed(&unmerged_tree);
+    age_tree_and_outputs(&unmerged_tree, Duration::from_secs(5 * 24 * 60 * 60));
+
+    // 4. Hand-created (non-Sikemux) clean worktree -> must stay untouched.
+    let manual_tree = root.join("closed-repo.worktrees/manual-clean");
+    git(
+        &closed_main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "manual/clean",
+            manual_tree.to_str().unwrap(),
+        ],
+    );
+    age_tree_and_outputs(&manual_tree, Duration::from_secs(5 * 24 * 60 * 60));
+
+    // 5. Clean Sikemux-made worktree held by a live Cargo lock -> must stay untouched.
+    let (_, locked_tree) = cut(&closed_main, "feat/locked-closed", "HEAD").unwrap();
+    std::fs::create_dir_all(locked_tree.join("target/debug")).unwrap();
+    std::fs::write(locked_tree.join("target/.rustc_info.json"), "{}").unwrap();
+    age_tree_and_outputs(&locked_tree, Duration::from_secs(2 * 60 * 60));
+    let cargo_lock = std::fs::File::create(locked_tree.join("target/debug/.cargo-lock")).unwrap();
+    cargo_lock.lock().unwrap();
+
+    // 6. Clean Sikemux-made worktree owned by a live (sleeping) agent -> must stay untouched.
+    let (live_branch, live_tree) = cut(&closed_main, "feat/live-closed", "HEAD").unwrap();
+    std::fs::create_dir_all(live_tree.join("target/debug")).unwrap();
+    std::fs::write(live_tree.join("target/.rustc_info.json"), "{}").unwrap();
+    age_tree_and_outputs(&live_tree, Duration::from_secs(5 * 24 * 60 * 60));
+
+    let core = Core::new(BuildIdentity::default(), Some(&data_dir)).unwrap();
+    let open_project = add_project(&core, AddProjectParams::at(open_main.clone()))
+        .await
+        .unwrap();
+    assert!(!core.workspaces().project_paths().contains(&closed_main));
+
+    let draft: serde_json::Map<String, Value> = serde_json::from_value(json!({
+        "id": "agent-live-closed",
+        "provider": "claude",
+        "project": open_project.id,
+        "cwd": live_tree,
+        "title": "agent-live-closed",
+        "permissionMode": "auto",
+    }))
+    .unwrap();
+    core.workspaces().put_agent_draft(draft).unwrap();
+    core.workspaces()
+        .edit_agent("agent-live-closed", |agent| {
+            agent.asleep = true;
+            agent.worktree = Some(AgentWorktree {
+                repo: closed_main.clone(),
+                path: live_tree.clone(),
+                branch: live_branch,
+                base: Some("main".to_owned()),
+                start_sha: String::new(),
+                name: "agent-live-closed".to_owned(),
+                first_port: None,
+            });
+        })
+        .unwrap();
+
+    let found = left(&core);
+    let paths: Vec<_> = found.iter().map(|(_, tree, _)| tree.clone()).collect();
+    assert_eq!(paths, vec![clean_tree.clone()]);
+    assert!(matches!(
+        found.first(),
+        Some((_, _, sikemux_repo::server::worktree::removal::Work::Landed))
+    ));
+
+    // Idle build-output sweep reclaims closed clean_tree's target, spares live_tree and locked_tree.
+    reclaim_idle_outputs(&core);
+    assert!(!clean_tree.join("target").exists());
+    assert!(
+        live_tree.join("target").exists(),
+        "live agent worktree in closed project must keep its target/"
+    );
+    assert!(
+        locked_tree.join("target").exists(),
+        "cargo-locked worktree in closed project must keep its target/"
+    );
+    drop(cargo_lock);
+}

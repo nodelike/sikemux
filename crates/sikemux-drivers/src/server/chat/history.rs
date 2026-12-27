@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use sikemux_fold::{ChatEvent, ChatEventKind};
+use sikemux_fold::{ChatEvent, ChatEventKind, UpdateKind};
 use sikemux_process::files::{create_private, private_folder, private_options};
 
 /// Past this the oldest half of the file goes, so a chat that never ends
@@ -41,7 +41,180 @@ struct Line<E> {
     entry_hash: Option<String>,
 }
 
-/// Summary returned by [`verify_chain`] over a chat history log.
+/// One event yielded by [`History::recover_replay`]: either fully parsed, a pre-tail
+/// non-standing content/tool event skipped without constructing a `serde_json::Value` DOM, or
+/// a reset signal if mid-file truncation forces a full re-scan.
+pub enum RecoveredStep {
+    Event(Recovered),
+    Skipped { index: u64, seq: u64 },
+    Reset,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LineMetaOnly<'a> {
+    index: u64,
+    starts_turn: bool,
+    point: bool,
+    #[serde(default, borrow)]
+    entry_hash: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreTailLine<'a> {
+    index: u64,
+    #[serde(default)]
+    seq: u64,
+    starts_turn: bool,
+    point: bool,
+    event: PreTailEvent,
+    #[serde(default, borrow)]
+    entry_hash: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct PreTailEvent {
+    kind: ChatEventKind,
+    #[serde(default)]
+    payload: PayloadUpdateKind,
+}
+
+/// Extracts `payload.update.sessionUpdate` in one streaming pass without allocating a DOM
+/// or failing when `payload` is a non-object JSON value on other event kinds.
+#[derive(Default)]
+struct PayloadUpdateKind(Option<UpdateKind>);
+
+impl<'de> Deserialize<'de> for PayloadUpdateKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PayloadVisitor;
+        impl<'de> serde::de::Visitor<'de> for PayloadVisitor {
+            type Value = PayloadUpdateKind;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON payload")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut found = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "update" {
+                        found = map.next_value::<UpdateFieldKind>()?.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(PayloadUpdateKind(found))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PayloadUpdateKind(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(PayloadUpdateKind(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(PayloadUpdateKind(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PayloadUpdateKind(None))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(PayloadUpdateKind(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(PayloadUpdateKind(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(PayloadUpdateKind(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(PayloadUpdateKind(None))
+            }
+        }
+        deserializer.deserialize_any(PayloadVisitor)
+    }
+}
+
+struct UpdateFieldKind(Option<UpdateKind>);
+
+impl<'de> Deserialize<'de> for UpdateFieldKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UpdateVisitor;
+        impl<'de> serde::de::Visitor<'de> for UpdateVisitor {
+            type Value = UpdateFieldKind;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("update object or any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut found = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key == "sessionUpdate" {
+                        if let Some(name) = map.next_value::<Option<Cow<'de, str>>>()? {
+                            found = UpdateKind::parse(&name);
+                        }
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(UpdateFieldKind(found))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(UpdateFieldKind(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(UpdateFieldKind(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(UpdateFieldKind(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(UpdateFieldKind(None))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(UpdateFieldKind(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UpdateFieldKind(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UpdateFieldKind(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(UpdateFieldKind(None))
+            }
+        }
+        deserializer.deserialize_any(UpdateVisitor)
+    }
+}
+
+/// Returns true only for pre-tail session updates that never affect standing state, subagent
+/// tracking, background task tracking, turn state, or `last_from_user`.
+fn can_skip_pre_tail_event(event: &PreTailEvent) -> bool {
+    if event.kind != ChatEventKind::SessionUpdate {
+        return false;
+    }
+    matches!(
+        event.payload.0,
+        Some(
+            UpdateKind::AgentMessageChunk
+                | UpdateKind::AgentThoughtChunk
+                | UpdateKind::ToolCall
+                | UpdateKind::ToolCallUpdate
+        )
+    )
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainReport {
     pub legacy_lines: u64,
@@ -557,6 +730,24 @@ impl History {
         max_bytes: u64,
         mut each: impl FnMut(Recovered),
     ) -> Self {
+        Self::recover_replay(dir, name, max_bytes, u64::MAX, |step| {
+            if let RecoveredStep::Event(recovered) = step {
+                each(recovered);
+            }
+        })
+    }
+
+    /// Like [`Self::recover`], but on large plain `.jsonl` files avoids building full
+    /// `serde_json::Value` DOMs for pre-tail message/tool chunks that will be trimmed from the
+    /// in-memory replay buffer anyway. If a mid-file truncation invalidates the tail margin,
+    /// [`RecoveredStep::Reset`] is emitted before re-scanning completely.
+    pub fn recover_replay(
+        dir: &Path,
+        name: &str,
+        max_bytes: u64,
+        tail_bytes: u64,
+        mut each: impl FnMut(RecoveredStep),
+    ) -> Self {
         let path = plain_path(dir, name);
         let zst = compressed_path(dir, name);
         let plain_len = fs::metadata(&path).ok().map(|meta| meta.len());
@@ -566,6 +757,12 @@ impl History {
         }
         match OpenOptions::new().read(true).write(true).open(&path) {
             Ok(mut file) => {
+                let file_len = plain_len.unwrap_or(0);
+                let tail_start = if tail_bytes == u64::MAX {
+                    0
+                } else {
+                    file_len.saturating_sub(tail_bytes.saturating_add(256 * 1024))
+                };
                 let mut history = Self {
                     path,
                     backing: Backing::None,
@@ -578,7 +775,24 @@ impl History {
                     outlives_chat: false,
                     last_hash: None,
                 };
-                history.scan_lines(BufReader::new(&file), &mut each);
+                let highest_skipped_end =
+                    history.scan_lines_with_tail(BufReader::new(&file), tail_start, &mut each);
+                // If a mid-file corrupt/truncated line stopped the scan early such that a skipped
+                // line would actually survive in the final `tail_bytes` window, fall back to a
+                // full parse of the valid prefix.
+                if let Some(skipped_end) = highest_skipped_end {
+                    if history.bytes.saturating_sub(skipped_end) < tail_bytes {
+                        each(RecoveredStep::Reset);
+                        history.bytes = 0;
+                        history.first = 0;
+                        history.next = 0;
+                        history.points.clear();
+                        history.last_hash = None;
+                        if file.seek(SeekFrom::Start(0)).is_ok() {
+                            history.scan_lines_with_tail(BufReader::new(&file), 0, &mut each);
+                        }
+                    }
+                }
                 let cut = file
                     .set_len(history.bytes)
                     .and_then(|()| file.seek(SeekFrom::Start(history.bytes)).map(drop));
@@ -614,7 +828,7 @@ impl History {
                     outlives_chat: false,
                     last_hash: None,
                 };
-                history.scan_lines(BufReader::new(decoder), &mut each);
+                history.scan_lines_with_tail(BufReader::new(decoder), 0, &mut each);
                 history
             }
             Err(error) => {
@@ -627,7 +841,94 @@ impl History {
         }
     }
 
-    fn scan_lines(&mut self, mut reader: impl BufRead, each: &mut impl FnMut(Recovered)) {
+    fn scan_lines_with_tail(
+        &mut self,
+        mut reader: impl BufRead,
+        tail_start: u64,
+        each: &mut impl FnMut(RecoveredStep),
+    ) -> Option<u64> {
+        let mut line = Vec::new();
+        let mut highest_skipped_end: Option<u64> = None;
+        loop {
+            line.clear();
+            let read = match reader.read_until(b'\n', &mut line) {
+                Ok(read) if line.last() == Some(&b'\n') => read,
+                _ => break,
+            };
+            let offset = self.bytes;
+            let end_offset = offset.saturating_add(read as u64);
+            if end_offset <= tail_start {
+                let Ok(meta) = serde_json::from_slice::<PreTailLine<'_>>(&line) else {
+                    break;
+                };
+                let step = if can_skip_pre_tail_event(&meta.event) {
+                    highest_skipped_end = Some(end_offset);
+                    RecoveredStep::Skipped {
+                        index: meta.index,
+                        seq: meta.seq,
+                    }
+                } else {
+                    let Ok(kept) = serde_json::from_slice::<Line<ChatEvent>>(&line) else {
+                        break;
+                    };
+                    RecoveredStep::Event(Recovered {
+                        index: kept.index,
+                        seq: kept.seq,
+                        starts_turn: kept.starts_turn,
+                        point: kept.point,
+                        bytes: read,
+                        event: kept.event,
+                    })
+                };
+                if offset == 0 {
+                    self.first = meta.index;
+                }
+                if meta.point || offset == 0 {
+                    self.points.push(Point {
+                        index: meta.index,
+                        offset,
+                        starts_turn: meta.starts_turn || offset == 0,
+                    });
+                }
+                self.bytes = end_offset;
+                self.next = meta.index + 1;
+                if let Some(hash) = meta.entry_hash {
+                    self.last_hash = Some(hash.into_owned());
+                }
+                each(step);
+            } else {
+                let Ok(kept) = serde_json::from_slice::<Line<ChatEvent>>(&line) else {
+                    break;
+                };
+                if offset == 0 {
+                    self.first = kept.index;
+                }
+                if kept.point || offset == 0 {
+                    self.points.push(Point {
+                        index: kept.index,
+                        offset,
+                        starts_turn: kept.starts_turn || offset == 0,
+                    });
+                }
+                self.bytes = end_offset;
+                self.next = kept.index + 1;
+                if kept.entry_hash.is_some() {
+                    self.last_hash = kept.entry_hash;
+                }
+                each(RecoveredStep::Event(Recovered {
+                    index: kept.index,
+                    seq: kept.seq,
+                    starts_turn: kept.starts_turn,
+                    point: kept.point,
+                    bytes: read,
+                    event: kept.event,
+                }));
+            }
+        }
+        highest_skipped_end
+    }
+
+    fn scan_lines_meta(&mut self, mut reader: impl BufRead) {
         let mut line = Vec::new();
         loop {
             line.clear();
@@ -635,33 +936,25 @@ impl History {
                 Ok(read) if line.last() == Some(&b'\n') => read,
                 _ => break,
             };
-            let Ok(kept) = serde_json::from_slice::<Line<ChatEvent>>(&line) else {
+            let Ok(meta) = serde_json::from_slice::<LineMetaOnly<'_>>(&line) else {
                 break;
             };
             let offset = self.bytes;
             if offset == 0 {
-                self.first = kept.index;
+                self.first = meta.index;
             }
-            if kept.point || offset == 0 {
+            if meta.point || offset == 0 {
                 self.points.push(Point {
-                    index: kept.index,
+                    index: meta.index,
                     offset,
-                    starts_turn: kept.starts_turn || offset == 0,
+                    starts_turn: meta.starts_turn || offset == 0,
                 });
             }
             self.bytes += read as u64;
-            self.next = kept.index + 1;
-            if kept.entry_hash.is_some() {
-                self.last_hash = kept.entry_hash;
+            self.next = meta.index + 1;
+            if let Some(hash) = meta.entry_hash {
+                self.last_hash = Some(hash.into_owned());
             }
-            each(Recovered {
-                index: kept.index,
-                seq: kept.seq,
-                starts_turn: kept.starts_turn,
-                point: kept.point,
-                bytes: read,
-                event: kept.event,
-            });
         }
     }
 
@@ -840,7 +1133,7 @@ impl History {
                     outlives_chat: false,
                     last_hash: None,
                 };
-                history.scan_lines(BufReader::new(&file), &mut |_| {});
+                history.scan_lines_meta(BufReader::new(&file));
                 let cut = file
                     .set_len(history.bytes)
                     .and_then(|()| file.seek(SeekFrom::Start(history.bytes)).map(drop));

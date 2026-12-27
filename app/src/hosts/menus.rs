@@ -97,7 +97,7 @@ pub(super) fn account_host_menu(
 ) -> Option<impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static> {
     let key = host.id.clone()?;
     let name = host.name.clone();
-    let view = bench.feeds.host(&key).and_then(|feed| feed.view.as_ref());
+    let view = bench.feeds.host(&key).and_then(|feed| feed.view.as_deref());
     let has_project = view.is_some_and(|view| !view.workspace.projects.is_empty());
     let updates = view
         .and_then(crate::hosts::host_updates)

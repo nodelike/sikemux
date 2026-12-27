@@ -146,7 +146,7 @@ impl InlineDictation {
                     .py(INSET)
                     .px(px(10.))
                     .text_size(text_size)
-                    .line_height(gpui_kit::relative(1.75))
+                    .line_height(line)
                     .text_color(t.text_primary)
                     .child(text)
                     .child(caret),
@@ -154,8 +154,9 @@ impl InlineDictation {
     }
 
     /// The one row of controls, where the composer's bar is: discard, the strip of bars for
-    /// what the mic takes in, how long it has listened, keep to edit, and send.
-    pub fn controls(self, key: impl Into<ElementId>, cx: &App) -> Div {
+    /// what the mic takes in, how long it has listened, keep to edit, and send. As `tall` as
+    /// that bar's buttons, so the box keeps its height.
+    pub fn controls(self, key: impl Into<ElementId>, tall: Pixels, cx: &App) -> Div {
         let t = Tokens::get(cx).clone();
         let Acts {
             on_discard,
@@ -176,11 +177,10 @@ impl InlineDictation {
             .items_center()
             .gap(SPACE_1H)
             .child(
-                // As tall as the composer bar's own quiet buttons, so the box keeps its height.
                 IconButton::new("dictation-discard", Icon::Close, t!("Discard"))
                     .glyph(16.)
                     .width(31.)
-                    .height(31.)
+                    .height(tall.into())
                     .on_click(move |_, window, cx| on_discard(window, cx)),
             )
             .child(clock::Slot::new(key, listening))

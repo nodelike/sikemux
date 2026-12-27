@@ -96,10 +96,21 @@ pub(super) struct Director {
     pub(super) signed_in: Option<sikemux_view::device::AccountInfo>,
     /// How updating stands, as Settings → About shows it, kept over whatever the core says.
     pub(super) update: Option<sikemux_view::updates::UpdateStatus>,
+    /// The least version the accounts server is said to take, kept over whatever the core says.
+    pub(super) least: Option<String>,
     /// Calls the scene put to the person that no agent asked, kept in this host's view over
     /// whatever the core says.
     pub(super) calls: Vec<sikemux_view::calls::PersonCall>,
     pub(super) servers: Vec<sikemux_view::device::ServerAccountView>,
+    /// The pictures of the scene's orgs, by the name each org's logo goes by.
+    pub(super) logos: Vec<(String, Vec<u8>)>,
+    /// The projects a scene shares with one of its orgs, each by its id and the org's.
+    pub(super) shares: Vec<(String, String)>,
+    /// The projects a scene has in one of its orgs' catalogs, each by its id and the org's.
+    pub(super) published: Vec<(String, String)>,
+    /// The accounts and plan limits a scene shows over whatever the core says.
+    #[cfg(feature = "drive")]
+    pub(super) limits: Option<sikemux_gpui::drive::StagedAccounts>,
     /// The folders a step's files are looked for in: the scene's own, then the shared one.
     pub(super) scenes: (PathBuf, Option<PathBuf>),
     pub(super) compositor: Compositor,
@@ -244,7 +255,7 @@ impl Director {
                         account.orgs.clone_from(&core.orgs);
                     }
                     if view.account.as_deref() != Some(&account) {
-                        view.account = Some(Box::new(account));
+                        std::sync::Arc::make_mut(view).account = Some(Box::new(account));
                         bench.redraw_all(cx);
                     }
                 }
@@ -267,6 +278,38 @@ impl Director {
         });
     }
 
+    /// Shows this build as one the accounts server no longer takes.
+    fn seed_least(&mut self) {
+        let (Some(minimum), Some(bench)) = (self.least.clone(), self.bench.clone()) else {
+            return;
+        };
+        let required = Some(sikemux_wire::protocol::UpdateRequired {
+            current: env!("CARGO_PKG_VERSION").into(),
+            minimum,
+        });
+        self.cx.update(|cx| {
+            bench.update(cx, |bench, cx| {
+                let stale = (bench.remote.as_mut()).filter(|told| told.update_required != required);
+                if let Some(told) = stale {
+                    told.update_required = required;
+                    bench.redraw_all(cx);
+                }
+            })
+        });
+    }
+
+    #[cfg(feature = "drive")]
+    fn seed_limits(&mut self) {
+        let (Some(bench), Some(staged)) = (&self.bench, &self.limits) else {
+            return;
+        };
+        self.cx.update(|cx| {
+            bench.update(cx, |bench, cx| {
+                sikemux_gpui::drive::stage_accounts(bench, staged, cx)
+            })
+        });
+    }
+
     /// Shows the scene's servers over the core's, which knows none but the film's own, with
     /// their orgs on the person's account and on the projects of a space linked to one.
     fn seed_servers(&mut self) {
@@ -274,29 +317,76 @@ impl Director {
             return;
         };
         let servers = &self.servers;
+        let shares = &self.shares;
+        let published = &self.published;
+        #[cfg(feature = "drive")]
+        let logos = &self.logos;
         self.cx.update(|cx| {
             bench.update(cx, |bench, cx| {
+                let on_account =
+                    |org: &sikemux_view::device::ServerOrgView| sikemux_view::device::AccountOrg {
+                        id: org.id.clone(),
+                        name: org.name.clone(),
+                        role: org.role,
+                        active: org.active,
+                        preview: org.preview,
+                        hidden: org.hidden,
+                        logo: org.logo.clone(),
+                    };
+                // Held before the servers show, so the window never asks the core for them.
+                #[cfg(feature = "drive")]
+                {
+                    let all: Vec<_> = (servers.iter().flat_map(|server| &server.orgs))
+                        .map(on_account)
+                        .collect();
+                    let held = cx.default_global::<sikemux_gpui::drive::OrgLogos>();
+                    held.follow(&all);
+                    let mut staged = false;
+                    for (logo, png) in logos {
+                        staged |= held.stage(logo, png);
+                    }
+                    if staged {
+                        bench.redraw_all(cx);
+                    }
+                }
                 bench.take_servers(servers.clone(), cx);
                 let Some(view) = bench.feeds.this.view.as_mut() else {
                     return;
                 };
+                let view = std::sync::Arc::make_mut(view);
                 let orgs = || servers.iter().flat_map(|server| &server.orgs);
                 let mut moved = false;
                 if let Some(account) = view.account.as_deref_mut() {
                     let theirs = (servers.iter().filter(|server| server.primary))
                         .flat_map(|server| &server.orgs)
-                        .map(|org| sikemux_view::device::AccountOrg {
-                            id: org.id.clone(),
-                            name: org.name.clone(),
-                            role: org.role,
-                            active: org.active,
-                            preview: org.preview,
-                            hidden: org.hidden,
-                            logo: org.logo.clone(),
-                        })
+                        .map(on_account)
                         .collect();
                     moved = account.orgs != theirs;
                     account.orgs = theirs;
+                }
+                for (id, org) in published {
+                    let project = (view.workspace.projects.iter_mut())
+                        .find(|project| project.id == *id && project.org_project.is_none());
+                    if let Some(project) = project {
+                        project.org_project = serde_json::from_value(serde_json::json!({
+                            "orgId": org, "orgProjectId": id, "slug": id,
+                            "role": "contributor", "canWrite": true,
+                        }))
+                        .ok();
+                        moved = true;
+                    }
+                }
+                for (id, org) in shares {
+                    let project = (view.workspace.projects.iter_mut())
+                        .find(|project| project.id == *id && project.shared.is_none());
+                    if let Some(project) = project {
+                        project.shared = Some(sikemux_view::teammates::SharedOrg {
+                            org: org.clone(),
+                            name: String::new(),
+                            logo: None,
+                            paused: false,
+                        });
+                    }
                 }
                 for shared in (view.workspace.projects.iter_mut())
                     .filter_map(|project| project.shared.as_mut())
@@ -326,7 +416,7 @@ impl Director {
                 let Some(view) = bench.feeds.this.view.as_mut() else {
                     return;
                 };
-                let mut moved = false;
+                let mut new_calls = Vec::new();
                 for call in &calls {
                     if view.calls.iter().any(|shown| shown.id == call.id) {
                         continue;
@@ -343,10 +433,10 @@ impl Director {
                     {
                         call.project = project.path.to_string_lossy().into_owned();
                     }
-                    view.calls.push(call);
-                    moved = true;
+                    new_calls.push(call);
                 }
-                if moved {
+                if !new_calls.is_empty() {
+                    std::sync::Arc::make_mut(view).calls.extend(new_calls);
                     cx.notify();
                 }
             })
@@ -509,8 +599,11 @@ impl Director {
             self.write_clock();
             self.sign_in();
             self.seed_update();
+            self.seed_least();
             self.seed_calls();
             self.seed_servers();
+            #[cfg(feature = "drive")]
+            self.seed_limits();
             self.apply()?;
             self.cx.advance_clock(step);
             self.pump()?;
@@ -520,6 +613,8 @@ impl Director {
                 })
                 .map_err(|error| anyhow!("{error}"))?;
             self.pump()?;
+            // Again, since what the core says in between puts its own back.
+            self.seed_servers();
             self.cx
                 .update_window(self.window, |_, window, cx| window.draw(cx).clear(cx))
                 .map_err(|error| anyhow!("{error}"))?;
@@ -939,6 +1034,7 @@ impl Director {
         match step.verb.as_str() {
             "stage" | "window" | "replies" | "team" | "origin" | "signed-in" | "claude-version" => {
             }
+            "tailnet" => crate::tailnet::turn(step)?,
             "settle" => self.settle(seconds(0).unwrap_or(3.))?,
             "hold" => {
                 let started = Instant::now();
@@ -946,6 +1042,18 @@ impl Director {
                     self.pump()?;
                     std::thread::sleep(Duration::from_millis(20));
                 }
+            }
+            "use-window" => {
+                let at: usize = step.text(0)?.parse()?;
+                let windows = self.cx.update(|cx| cx.windows());
+                self.window = *(windows.get(at.wrapping_sub(1))).with_context(|| {
+                    format!("line {}: {} windows are open", step.line, windows.len())
+                })?;
+                self.bench = self.cx.update_window(self.window, |root, window, cx| {
+                    window.activate_window();
+                    let root = root.downcast::<gpui_kit::base::Root>().ok()?;
+                    root.read(cx).view().clone().downcast().ok()
+                })?;
             }
             "record" => self.recording = true,
             "wait" => self.wait(seconds(0).unwrap_or(1.))?,
@@ -1041,6 +1149,24 @@ impl Director {
                     .map_err(|error| anyhow!("{error}"))??;
                 self.wait(0.2)?;
             }
+            "modifiers" => {
+                let mut modifiers = Modifiers::none();
+                for held in step.text(0)?.split('-') {
+                    match held {
+                        "cmd" => modifiers.platform = true,
+                        "ctrl" => modifiers.control = true,
+                        "none" => {}
+                        _ => bail!("line {}: modifiers cmd, ctrl or none", step.line),
+                    }
+                }
+                self.dispatch(PlatformInput::ModifiersChanged(
+                    gpui::ModifiersChangedEvent {
+                        modifiers,
+                        capslock: gpui::Capslock::default(),
+                    },
+                ))?;
+                self.wait(0.3)?;
+            }
             "zoom" => {
                 if step.text(0)? == "out" {
                     let full = View {
@@ -1129,6 +1255,7 @@ impl Director {
                     ..Default::default()
                 });
             }
+            "retired" => self.least = Some(step.text(0)?.to_owned()),
             "settings" => {
                 let name = step.text(0)?;
                 let page = sikemux_gpui::settings::Page::named(name)
@@ -1184,8 +1311,34 @@ impl Director {
                 }
                 self.calls = calls;
             }
+            "shared" => {
+                let share = (step.text(0)?.to_owned(), step.text(1)?.to_owned());
+                self.shares.push(share);
+            }
+            "published" => {
+                let link = (step.text(0)?.to_owned(), step.text(1)?.to_owned());
+                self.published.push(link);
+            }
             "servers" => {
-                self.servers = serde_json::from_slice(&read_beside(&self.scenes, step, 0)?)?
+                self.servers = serde_json::from_slice(&read_beside(&self.scenes, step, 0)?)?;
+                let (scenes, shared) = &self.scenes;
+                self.logos = (self.servers.iter())
+                    .flat_map(|server| &server.orgs)
+                    .filter_map(|org| org.logo.clone())
+                    .map(|logo| {
+                        let path = resolve_scene_path(scenes, shared.as_deref(), &logo);
+                        let png = std::fs::read(&path)
+                            .with_context(|| format!("line {}: {}", step.line, path.display()))?;
+                        Ok((logo, png))
+                    })
+                    .collect::<anyhow::Result<_>>()?;
+            }
+            #[cfg(feature = "drive")]
+            "limits" => {
+                let read = serde_json::from_slice(&read_beside(&self.scenes, step, 0)?)?;
+                let staged =
+                    crate::limits::staged(&read).with_context(|| format!("line {}", step.line))?;
+                self.limits = Some(staged);
             }
             #[cfg(feature = "drive")]
             "server-card" => {
@@ -1219,9 +1372,9 @@ impl Director {
                     .collect();
                 let bench = self.bench.clone().ok_or_else(|| anyhow!("no workbench"))?;
                 self.cx
-                    .update_window(self.window, |_, _, cx| {
+                    .update_window(self.window, |_, window, cx| {
                         bench.update(cx, |bench, cx| {
-                            sikemux_gpui::drive::stage_voice(bench, &words, cx)
+                            sikemux_gpui::drive::stage_voice(bench, &words, window, cx)
                         })
                     })
                     .map_err(|error| anyhow!("{error}"))?

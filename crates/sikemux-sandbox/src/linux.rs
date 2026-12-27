@@ -5,6 +5,10 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 
 use crate::{
     CommandSpec, NetworkPolicy, SandboxBackend, SandboxBackendKind, SandboxCapability,
@@ -25,18 +29,28 @@ impl SandboxBackend for LinuxSandboxBackend {
         #[cfg(target_os = "linux")]
         {
             let bwrap = find_bwrap_binary();
-            let userns_ok = userns_allowed();
+            let userns = bwrap.as_deref().map(check_bwrap_userns);
             let landlock_abi = probe_landlock_abi();
             let seccomp_supported = probe_seccomp_supported();
-            let available = bwrap.is_some() && userns_ok;
-            let detail = match (&bwrap, userns_ok) {
-                (Some(path), true) => format!(
+            let available = bwrap.is_some() && matches!(userns, Some(UsernsCheck::Allowed));
+            let detail = match (&bwrap, userns) {
+                (Some(path), Some(UsernsCheck::Allowed)) => format!(
                     "Linux bwrap available at {} (landlock_abi={:?}, seccomp={seccomp_supported})",
                     path.display(),
                     landlock_abi
                 ),
-                (Some(path), false) => format!(
+                (Some(path), Some(UsernsCheck::RestrictedByAppArmor)) => format!(
+                    "bwrap found at {} but blocked by AppArmor (kernel.apparmor_restrict_unprivileged_userns=1, landlock_abi={:?})",
+                    path.display(),
+                    landlock_abi
+                ),
+                (Some(path), Some(UsernsCheck::DisabledBySysctl)) => format!(
                     "bwrap found at {} but unprivileged user namespaces are disabled (landlock_abi={:?})",
+                    path.display(),
+                    landlock_abi
+                ),
+                (Some(path), _) => format!(
+                    "bwrap found at {} but user namespace probe failed (landlock_abi={:?})",
                     path.display(),
                     landlock_abi
                 ),
@@ -308,13 +322,112 @@ fn find_bwrap_binary() -> Option<PathBuf> {
     None
 }
 
-#[cfg(target_os = "linux")]
-fn userns_allowed() -> bool {
-    match std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone") {
-        Ok(value) => value.trim() != "0",
-        // File absent on upstream kernels where unprivileged userns is enabled by default.
-        Err(_) => true,
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UsernsSysctls {
+    pub unprivileged_userns_clone: Option<bool>,
+    pub max_user_namespaces: Option<u64>,
+    pub apparmor_restrict_unprivileged_userns: Option<bool>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UsernsCheck {
+    Allowed,
+    DisabledBySysctl,
+    RestrictedByAppArmor,
+    ProbeFailed,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn read_userns_sysctls_from(proc_sys_root: &Path) -> UsernsSysctls {
+    let unprivileged_userns_clone =
+        std::fs::read_to_string(proc_sys_root.join("kernel/unprivileged_userns_clone"))
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| v != "0");
+    let max_user_namespaces =
+        std::fs::read_to_string(proc_sys_root.join("user/max_user_namespaces"))
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+    let apparmor_restrict_unprivileged_userns =
+        std::fs::read_to_string(proc_sys_root.join("kernel/apparmor_restrict_unprivileged_userns"))
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| v != "0");
+
+    UsernsSysctls {
+        unprivileged_userns_clone,
+        max_user_namespaces,
+        apparmor_restrict_unprivileged_userns,
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn evaluate_userns_access(
+    sysctls: UsernsSysctls,
+    probe: impl FnOnce() -> bool,
+) -> UsernsCheck {
+    if sysctls.unprivileged_userns_clone == Some(false) || sysctls.max_user_namespaces == Some(0) {
+        return UsernsCheck::DisabledBySysctl;
+    }
+
+    if probe() {
+        UsernsCheck::Allowed
+    } else if sysctls.apparmor_restrict_unprivileged_userns == Some(true) {
+        UsernsCheck::RestrictedByAppArmor
+    } else {
+        UsernsCheck::ProbeFailed
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_bwrap_userns(bwrap: &Path) -> bool {
+    let true_bin = ["/usr/bin/true", "/bin/true"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .unwrap_or("true");
+    // `bwrap` is already resolved to an absolute path and `sikemux-sandbox` is a leaf crate.
+    #[allow(clippy::disallowed_methods)]
+    Command::new(bwrap)
+        .args([
+            "--die-with-parent",
+            "--unshare-pid",
+            "--new-session",
+            "--ro-bind-try",
+            "/usr",
+            "/usr",
+            "--ro-bind-try",
+            "/bin",
+            "/bin",
+            "--ro-bind-try",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--",
+            true_bin,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(target_os = "linux")]
+fn check_bwrap_userns(bwrap: &Path) -> UsernsCheck {
+    // Cache once per process so repeated probe()/wrap() calls incur zero subprocess overhead.
+    static CACHED: OnceLock<UsernsCheck> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let sysctls = read_userns_sysctls_from(Path::new("/proc/sys"));
+        evaluate_userns_access(sysctls, || probe_bwrap_userns(bwrap))
+    })
 }
 
 /// Probes the running Linux kernel's Landlock ABI version via raw syscall (zero extra crates).

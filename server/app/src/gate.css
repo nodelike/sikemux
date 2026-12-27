@@ -1,12 +1,10 @@
 .gt {
-  position: relative;
-  z-index: 1;
-  min-height: 100dvh;
   display: grid;
   grid-template-rows: 64px 1fr 64px;
+  min-height: 100dvh;
   max-width: 1200px;
   margin: 0 auto;
-  padding: 0 56px;
+  padding: 0 32px;
 }
 
 .gtop {
@@ -14,49 +12,61 @@
   align-items: center;
 }
 
-.gback,
 .gtop .txt {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  color: var(--two);
+  color: var(--text-secondary);
 }
 
-.gback:hover,
 .gtop .txt:hover {
-  color: var(--lit);
+  color: var(--text-primary);
 }
 
 .gin {
-  display: grid;
-  grid-template-columns: minmax(0, 440px) minmax(0, 1fr);
-  gap: 72px;
-  align-items: center;
+  align-self: center;
+  justify-self: center;
+  width: 100%;
+  max-width: 400px;
+  padding: 24px 0 48px;
 }
 
-.gtx {
-  min-width: 0;
+.gmark {
+  display: block;
+  width: 36px;
+  height: 36px;
+  margin-bottom: 22px;
 }
 
-.gtx h1 {
-  font-size: 40px;
-  letter-spacing: -0.03em;
-  line-height: 1.08;
+.gin.waiting .gmark {
+  animation: breathe 1.6s ease-in-out infinite;
+}
+
+@keyframes breathe {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.gin h1 {
+  font-size: 24px;
+  line-height: 31px;
+  letter-spacing: -0.015em;
   font-weight: 600;
   text-wrap: balance;
 }
 
 .gl {
-  margin: 14px 0 0;
-  font-size: 15.5px;
-  line-height: 1.55;
-  color: var(--two);
+  margin: 8px 0 0;
+  font-size: 14px;
+  line-height: 21px;
+  color: var(--text-secondary);
   text-wrap: pretty;
 }
 
 .gl b,
 .gl .lit {
-  color: var(--ink);
+  color: var(--text-primary);
   font-weight: 500;
 }
 
@@ -64,16 +74,16 @@
 .gs code,
 .gf code {
   font: 500 0.9em var(--mono);
-  color: var(--ink);
+  color: var(--text-primary);
 }
 
 .gl a,
 .gs a,
 .gfacts a,
 .gt .facts a {
-  color: var(--acc-ink);
+  color: var(--accent-ink);
   text-decoration: underline;
-  text-decoration-color: var(--line2);
+  text-decoration-color: var(--border-strong);
   text-underline-offset: 3px;
 }
 
@@ -82,7 +92,6 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
-  max-width: 400px;
 }
 
 .gb:empty {
@@ -99,8 +108,7 @@
   margin: 20px 0 0;
   font-size: 12.5px;
   line-height: 1.5;
-  color: var(--meta);
-  max-width: 400px;
+  color: var(--text-tertiary);
 }
 
 .gs .txt.bad {
@@ -108,26 +116,18 @@
   font-size: 12.5px;
 }
 
-.gin .markbox {
-  position: relative;
-  width: min(420px, 100%);
-  aspect-ratio: 1;
-  justify-self: end;
-}
-
 .gfoot {
   display: flex;
   align-items: center;
   gap: 22px;
   font-size: 12px;
-  color: var(--meta);
+  color: var(--text-tertiary);
 }
 
-.gfoot img {
-  height: 18px;
-  width: auto;
-  display: block;
+.gfoot b {
   margin-right: auto;
+  color: var(--text-secondary);
+  font-weight: 600;
 }
 
 .gfoot .gap {
@@ -135,11 +135,11 @@
 }
 
 .gfoot a {
-  color: var(--meta);
+  color: var(--text-tertiary);
 }
 
 .gfoot a:hover {
-  color: var(--lit);
+  color: var(--text-primary);
 }
 
 .ways {
@@ -149,10 +149,10 @@
 }
 
 .gb .btn {
-  height: 42px;
-  padding: 0 18px;
-  font-size: 14px;
-  border-radius: 9px;
+  height: 40px;
+  padding: 0 16px;
+  font-size: 13.5px;
+  border-radius: 8px;
   gap: 9px;
 }
 
@@ -179,7 +179,7 @@
   align-items: center;
   gap: 14px;
   font-size: 12px;
-  color: var(--meta);
+  color: var(--text-tertiary);
 }
 
 .orl::before,
@@ -187,7 +187,7 @@
   content: "";
   flex: 1;
   height: 1px;
-  background: var(--line2);
+  background: var(--border-strong);
 }
 
 .gf {
@@ -199,25 +199,25 @@
 .gf > span:first-child:not(.gfi) {
   font-size: 12.5px;
   font-weight: 500;
-  color: var(--ink);
+  color: var(--text-primary);
 }
 
 .gfi {
   display: flex;
   align-items: center;
-  height: 42px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--well) 85%, transparent);
-  box-shadow: inset 0 0 0 1px var(--line2);
+  height: 40px;
+  border-radius: 8px;
+  background: var(--surface-well);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
   padding: 0 4px 0 14px;
 }
 
 .gfi:focus-within {
-  box-shadow: inset 0 0 0 1px var(--acc);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .gf.bad .gfi {
-  box-shadow: inset 0 0 0 1px var(--bad);
+  box-shadow: inset 0 0 0 1px var(--danger);
 }
 
 .gfi input {
@@ -226,13 +226,13 @@
   background: none;
   border: 0;
   outline: 0;
-  color: var(--ink);
+  color: var(--text-primary);
   font: inherit;
   font-size: 14.5px;
 }
 
 .gfi input::placeholder {
-  color: var(--meta);
+  color: var(--text-tertiary);
 }
 
 .gfi button {
@@ -240,13 +240,13 @@
   place-items: center;
   width: 34px;
   height: 34px;
-  color: var(--meta);
+  color: var(--text-tertiary);
   border-radius: 6px;
   flex: none;
 }
 
 .gfi button:hover {
-  color: var(--lit);
+  color: var(--text-primary);
 }
 
 .tiles {
@@ -262,27 +262,27 @@
   place-items: center;
   height: 58px;
   border-radius: 10px;
-  background: color-mix(in srgb, var(--well) 85%, transparent);
-  box-shadow: inset 0 0 0 1px var(--line2);
+  background: var(--surface-well);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
   font-size: 24px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  color: var(--lit);
+  color: var(--text-primary);
 }
 
 .tiles .cur {
-  box-shadow: inset 0 0 0 1.5px var(--acc);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
 }
 
 .tiles:has(input:focus-visible) .cur {
   box-shadow:
-    inset 0 0 0 1.5px var(--acc),
-    0 0 0 3px var(--acc-ring);
+    inset 0 0 0 1.5px var(--accent),
+    0 0 0 3px var(--accent-soft);
 }
 
 .tiles.bad span {
-  box-shadow: inset 0 0 0 1px var(--bad);
-  color: var(--bad-ink);
+  box-shadow: inset 0 0 0 1px var(--danger);
+  color: var(--danger);
 }
 
 .tiles.off span {
@@ -297,7 +297,7 @@
   font-size: 16px;
 }
 
-.dlg .tiles span {
+.modal .tiles span {
   height: 46px;
   font-size: 19px;
 }
@@ -307,7 +307,7 @@
   list-style: none;
   margin: 0;
   padding: 0;
-  border-top: 1px solid var(--line2);
+  border-top: 1px solid var(--border-strong);
 }
 
 .gfacts li,
@@ -316,13 +316,13 @@
   gap: 13px;
   align-items: flex-start;
   padding: 11px 0;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--border-faint);
   font-size: 13.5px;
 }
 
 .gfacts svg,
 .gt .facts svg {
-  color: var(--two);
+  color: var(--text-secondary);
   margin-top: 2px;
   flex: none;
 }
@@ -331,12 +331,12 @@
 .gt .facts b {
   font-weight: 500;
   display: block;
-  color: var(--ink);
+  color: var(--text-primary);
 }
 
 .gfacts small,
 .gt .facts small {
-  color: var(--two);
+  color: var(--text-secondary);
   font-size: 12.5px;
   display: block;
 }
@@ -357,11 +357,11 @@
   display: block;
   font-weight: 600;
   font-size: 14.5px;
-  color: var(--ink);
+  color: var(--text-primary);
 }
 
 .gwho small {
-  color: var(--two);
+  color: var(--text-secondary);
   font-size: 12.5px;
   line-height: 1.4;
   display: block;
@@ -373,11 +373,11 @@
   align-items: flex-start;
   font-size: 13px;
   line-height: 1.45;
-  color: var(--ink);
+  color: var(--text-primary);
 }
 
 .gnote svg {
-  color: var(--acc);
+  color: var(--accent);
   margin-top: 2px;
   flex: none;
 }
@@ -393,12 +393,12 @@
   align-items: center;
   font-size: 15px;
   font-weight: 500;
-  color: var(--ink);
+  color: var(--text-primary);
   overflow-wrap: anywhere;
 }
 
 .gaddr svg {
-  color: var(--two);
+  color: var(--text-secondary);
   flex: none;
 }
 
@@ -407,8 +407,8 @@
   align-items: center;
   gap: 12px;
   padding: 12px 0;
-  border-top: 1px solid var(--line2);
-  border-bottom: 1px solid var(--line);
+  border-top: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-faint);
 }
 
 .twos-side {
@@ -428,14 +428,14 @@
 .twos b {
   font-weight: 600;
   font-size: 13.5px;
-  color: var(--ink);
+  color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .twos small {
-  color: var(--two);
+  color: var(--text-secondary);
   font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
@@ -444,7 +444,7 @@
 
 .twos-arrow {
   flex: none;
-  color: var(--acc);
+  color: var(--accent);
   transform: rotate(180deg);
 }
 
@@ -454,81 +454,43 @@
   border: 0;
   outline: 0;
   border-radius: 12px;
-  background: color-mix(in srgb, var(--well) 85%, transparent);
-  box-shadow: inset 0 0 0 1px var(--line2);
-  color: var(--ink);
+  background: var(--surface-well);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+  color: var(--text-primary);
   font: 600 28px var(--mono);
   letter-spacing: 0.06em;
   text-align: center;
 }
 
 .hcode input:focus {
-  box-shadow: inset 0 0 0 1.5px var(--acc);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
 }
 
 .hcode.bad input {
-  box-shadow: inset 0 0 0 1px var(--bad);
+  box-shadow: inset 0 0 0 1px var(--danger);
 }
 
 .hcode input::placeholder {
-  color: var(--seat);
+  color: var(--text-disabled);
 }
 
 .hbig {
   font: 600 46px / 1 var(--mono);
   letter-spacing: 0.03em;
-  color: var(--bright, var(--lit));
+  color: var(--text-primary);
   padding: 2px 0 8px;
   white-space: nowrap;
 }
 
 @media (max-width: 760px) {
   .gt {
-    padding: 0 24px;
+    padding: 0 20px;
     grid-template-rows: 56px 1fr 60px;
   }
 
-  .gin {
-    grid-template-columns: 1fr;
-    gap: 26px;
-    align-content: center;
-    justify-items: start;
-  }
-
-  .gin .markbox {
-    order: -1;
-    width: 132px;
-    justify-self: start;
-  }
-
-  .gtx {
-    width: 100%;
-  }
-
-  .gtx h1 {
-    font-size: 31px;
-  }
-
-  .gl {
-    font-size: 15px;
-  }
-
-  .gb,
-  .gs {
-    max-width: none;
-  }
-
-  .gb {
-    margin-top: 24px;
-  }
-
-  .gb .btn {
-    height: 48px;
-    font-size: 15px;
-  }
-
+  .gb .btn,
   .gfi {
-    height: 48px;
+    height: 46px;
   }
 
   .gfi input {
@@ -540,11 +502,6 @@
     align-items: stretch;
   }
 
-  .gdo .btn {
-    width: 100%;
-    justify-content: center;
-  }
-
   .gdo .txt {
     align-self: center;
     height: 40px;
@@ -552,9 +509,5 @@
 
   .hbig {
     font-size: 36px;
-  }
-
-  .tiles {
-    max-width: none;
   }
 }

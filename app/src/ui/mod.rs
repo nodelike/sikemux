@@ -23,6 +23,7 @@ pub mod clock;
 mod controls;
 pub(crate) mod dialog;
 mod dock;
+mod empty_state;
 mod file_card;
 pub mod find_bar;
 mod find_field;
@@ -37,6 +38,7 @@ pub mod numbers;
 mod pane;
 pub mod path;
 mod pinned_foot;
+mod qr;
 mod select;
 pub mod selectable;
 pub mod shimmer;
@@ -44,15 +46,17 @@ pub mod sign_in;
 pub(crate) mod slice_state;
 pub(crate) mod state_mark;
 mod stepper;
+mod tag;
 pub mod time;
 pub mod welcome_dots;
 pub mod yolo;
 
 pub use controls::{
-    corner_dot, count_badge, Button, Field, IconButton, Segmented, Toggle, Variant,
+    corner_dot, count_badge, Button, Field, IconButton, Segmented, Toggle, Variant, LABEL_LINE,
 };
 pub use dialog::{Cheatsheet, Choice, Choices, Confirm, Prompt, Section};
 pub use dock::{shell as dock_shell, DockMenu, DockRow, DockScope};
+pub use empty_state::EmptyState;
 pub use file_card::{file_head, Opens};
 pub use find_bar::FindBar;
 pub use find_field::FindField;
@@ -64,17 +68,20 @@ pub use gpui_clicks::Clicks;
 pub(crate) use lists::relist;
 pub use lists::{
     close_button, gives_way, hover_actions, tab_height, with_buttons, with_menu, Group, Row, Tab,
-    ROW,
+    MENU_ROW, ROW,
 };
 pub use model_name::model_name;
 pub use pane::{floating_panel, notice_bar, pane, pane_frame, pane_title, PaneHeader, AGENT_INSET};
 pub(crate) use pinned_foot::pinned_foot;
+pub use qr::qr_picture;
 pub use select::{select, select_across, Pick};
-pub use state_mark::{speaker_mark, status_mark, turn_mark, turn_time, twinkle};
+pub use state_mark::{speaker_mark, status_mark, turn_mark, twinkle};
 pub use stepper::stepper;
+pub use tag::Tag;
 
 use std::f32::consts::TAU;
 
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     canvas, div, img, point, px, svg, AnyElement, App, Context, Div, ElementId, FontWeight,
     HighlightStyle, Hsla, ImageSource, Img, InteractiveElement, IntoElement, ObjectFit,
@@ -301,17 +308,19 @@ pub fn initials(name: &str, key: &str, size: f32, cx: &App) -> Div {
 }
 
 /// A person's initials on a quiet tint of their own hue, as [`org_mark`] draws an org's letter.
-pub fn quiet_initials(name: &str, key: &str, size: f32) -> Div {
+pub fn quiet_initials(name: &str, key: &str, size: f32, cx: &App) -> Div {
     let hue = hue_of(if key.is_empty() { name } else { key });
+    let lightness = if Tokens::get(cx).dark { 0.68 } else { 0.34 };
     initials_disc(name, size)
         .rounded_full()
         .bg(gpui_kit::hsla(hue, 0.5, 0.5, 0.2))
-        .text_color(gpui_kit::hsla(hue, 0.6, 0.68, 1.))
+        .text_color(gpui_kit::hsla(hue, 0.6, lightness, 1.))
 }
 
-fn initials_disc(name: &str, size: f32) -> Div {
+/// The first letters of the first and last words of a name, or the first two of its only one.
+pub(crate) fn letters_of(name: &str) -> String {
     let parts: Vec<&str> = name.split_whitespace().collect();
-    let initials: String = match parts.as_slice() {
+    match parts.as_slice() {
         [] => "?".into(),
         [only] => only.chars().take(2).collect::<String>().to_uppercase(),
         [first, .., last] => first
@@ -320,7 +329,10 @@ fn initials_disc(name: &str, size: f32) -> Div {
             .chain(last.chars().take(1))
             .collect::<String>()
             .to_uppercase(),
-    };
+    }
+}
+
+fn initials_disc(name: &str, size: f32) -> Div {
     div()
         .size(px(size))
         .flex_none()
@@ -329,7 +341,7 @@ fn initials_disc(name: &str, size: f32) -> Div {
         .justify_center()
         .text_size(px(size * 0.47))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(initials)
+        .child(letters_of(name))
 }
 
 /// A hue of its own for `key`, as a fraction of the colour wheel.
@@ -341,24 +353,28 @@ pub(crate) fn hue_of(key: &str) -> f32 {
 }
 
 /// An org's logo in a rounded square, or its first letter tinted by its id when it has none.
+/// A pale logo stands on a dark tile while the theme is light, where it would not show.
 pub fn org_mark(name: &str, id: &str, size: f32, cx: &App) -> Div {
     if let Some(logo) = cx
         .try_global::<crate::picture::OrgLogos>()
-        .and_then(|logos| logos.image(id))
+        .and_then(|logos| logos.logo(id))
     {
+        let swallowed = logo.pale && !Tokens::get(cx).dark;
         return div()
             .size(px(size))
             .flex_none()
             .rounded(theme::radius_2())
             .overflow_hidden()
+            .when(swallowed, |tile| tile.bg(theme::pale_logo_tile()))
             .child(
-                img(crate::picture::sharp_cover(logo, size))
+                img(crate::picture::sharp_cover(logo.image, size))
                     .size_full()
                     .rounded(theme::radius_2())
                     .object_fit(ObjectFit::Cover),
             );
     }
     let hue = hue_of(id);
+    let lightness = if Tokens::get(cx).dark { 0.68 } else { 0.34 };
     let letter: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
     div()
         .size(px(size))
@@ -368,7 +384,7 @@ pub fn org_mark(name: &str, id: &str, size: f32, cx: &App) -> Div {
         .justify_center()
         .rounded(theme::radius_2())
         .bg(gpui_kit::hsla(hue, 0.5, 0.5, 0.2))
-        .text_color(gpui_kit::hsla(hue, 0.6, 0.68, 1.))
+        .text_color(gpui_kit::hsla(hue, 0.6, lightness, 1.))
         .text_size(px(size * 0.5))
         .font_weight(FontWeight::SEMIBOLD)
         .child(letter)
@@ -586,40 +602,6 @@ pub fn dot(tone: Tone, cx: &App) -> Div {
         }
         Tone::Failed => dot.bg(t.danger),
     }
-}
-
-pub fn proof_badge(badge: &sikemux_view::proof::ProofBadge, cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    let (glyph, icon_color, text_color) = match badge.state {
-        sikemux_view::proof::ProofState::Verified => (Icon::ShieldCheck, t.live, t.text_secondary),
-        sikemux_view::proof::ProofState::Failed => (Icon::AlertCircle, t.danger, t.danger),
-        sikemux_view::proof::ProofState::Unverified | sikemux_view::proof::ProofState::Unknown => {
-            (Icon::Warning, t.warn, t.warn)
-        }
-    };
-    let text = match (badge.state, badge.passed) {
-        (sikemux_view::proof::ProofState::Verified, count) if count > 1 => {
-            format!("{} ({count})", badge.label)
-        }
-        _ => badge.label.clone(),
-    };
-    div()
-        .flex_none()
-        .h(px(19.))
-        .px(px(6.))
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .rounded(theme::radius_2())
-        .bg(t.surface_raised)
-        .border(theme::border())
-        .border_color(t.border)
-        .text_size(theme::ui_text(theme::TEXT_2XS_H))
-        .font_features(theme::tabular())
-        .text_color(text_color)
-        .whitespace_nowrap()
-        .child(icon(glyph, 11.).text_color(icon_color))
-        .child(text)
 }
 
 /// The spinner a row of running work ends on.

@@ -485,11 +485,21 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
             trigger.id
         ),
     };
-    if let Err(error) = messages::from_trigger(
+    let coalesce = (matches!(trigger.when, TriggerWhen::Every { .. })
+        && firing.request.is_none()
+        && trigger.check.is_none()
+        && trigger.watch.is_none()
+        && trigger.mail.is_none()
+        && trigger.ci.is_none()
+        && trigger.park.is_none()
+        && trigger.rundeck.is_none())
+    .then(|| format!("trigger:{}", trigger.id));
+    if let Err(error) = messages::from_trigger_coalescing(
         &core,
         trigger.agent_id.clone(),
         text,
         note.trim().to_owned(),
+        coalesce,
     )
     .await
     {
@@ -660,24 +670,34 @@ pub(crate) fn record(core: &Core, identity: &str) -> Option<Value> {
                     || (!trigger.is_project_scoped()
                         && chief.is_some_and(|id| trigger.agent_id == id)))
         })
-        .map(|trigger| ReplicatedTrigger {
-            for_board: trigger.board.is_some(),
-            work_id: trigger.work_id,
-            binding: Some(trigger.binding()),
-            title: trigger.title.clone(),
-            prompt: trigger.prompt.clone(),
-            when: trigger.when.clone(),
-            next_at: trigger.next_at,
-            hook_id: trigger.hook_id.clone(),
-            ci: trigger.ci.clone(),
-            rundeck: trigger.rundeck.clone(),
-            check: trigger.check.clone(),
-            watch: trigger.watch.clone(),
-            mail: trigger.mail.clone(),
-            webhook_filter: trigger.webhook_filter.clone(),
-            stopped: trigger.stopped,
-            set: trigger.set.clone(),
-            from_github: trigger.from_github,
+        .map(|trigger| {
+            let ci = trigger.ci.clone().map(|mut watch| {
+                watch.dir = super::repo_path::encode_for_core(core, &watch.dir);
+                watch
+            });
+            let check = trigger.check.clone().map(|mut check| {
+                check.dir = super::repo_path::encode_for_core(core, &check.dir);
+                check
+            });
+            ReplicatedTrigger {
+                for_board: trigger.board.is_some(),
+                work_id: trigger.work_id,
+                binding: Some(trigger.binding()),
+                title: trigger.title.clone(),
+                prompt: trigger.prompt.clone(),
+                when: trigger.when.clone(),
+                next_at: trigger.next_at,
+                hook_id: trigger.hook_id.clone(),
+                ci,
+                rundeck: trigger.rundeck.clone(),
+                check,
+                watch: trigger.watch.clone(),
+                mail: trigger.mail.clone(),
+                webhook_filter: trigger.webhook_filter.clone(),
+                stopped: trigger.stopped,
+                set: trigger.set.clone(),
+                from_github: trigger.from_github,
+            }
         })
         .collect();
     serde_json::to_value(list).ok()
@@ -703,21 +723,26 @@ pub(crate) fn mirror(core: &Core, identity: &str, value: Value) -> Result<(), St
 
 /// Promotes dormant mirrored triggers into active triggers when this host takes over as home.
 pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief_id: &str) {
-    let taken = {
+    let list = {
         let mut mirrored = core.triggers().mirrored.locked();
-        let list = mirrored.remove(identity);
-        let save = list
-            .as_ref()
-            .and_then(|_| core.triggers().mirrored_kept.prepare(&*mirrored));
-        (list, save)
-    };
-    if let Some(save) = taken.1 {
-        save.write_blocking();
-    }
-    let Some(list) = taken.0.filter(|list| !list.is_empty()) else {
-        return;
+        match mirrored.get(identity) {
+            Some(list) if !list.is_empty() => list.clone(),
+            Some(_) => {
+                let save = mirrored
+                    .remove(identity)
+                    .and_then(|_| core.triggers().mirrored_kept.prepare(&*mirrored));
+                drop(mirrored);
+                if let Some(save) = save {
+                    save.write_blocking();
+                }
+                return;
+            }
+            None => return,
+        }
     };
     let now = epoch_ms();
+    // Insert active triggers before removing from `mirrored` so concurrent webhook deliveries
+    // never see a gap where the hook looks orphaned.
     core.triggers().change(|state| {
         for item in list {
             let duplicate = state.triggers.iter().any(|existing| {
@@ -765,9 +790,21 @@ pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief
                 held: Vec::new(),
                 dropped: 0,
                 from_github: item.from_github,
+                timezone: None,
+                cloud_id: None,
+                scope_id: None,
             });
         }
     });
+    let save = {
+        let mut mirrored = core.triggers().mirrored.locked();
+        mirrored
+            .remove(identity)
+            .and_then(|_| core.triggers().mirrored_kept.prepare(&*mirrored))
+    };
+    if let Some(save) = save {
+        save.write_blocking();
+    }
     core.triggers().wake.now();
     super::super::board::triggers_changed(core, project_folder);
     core.changed(What::Read(super::super::changed::Topic::Playbook));
@@ -780,27 +817,27 @@ pub(crate) fn stood_down(
     project_folder: &str,
     chief_id: &str,
 ) {
-    let removed: Vec<Trigger> = core.triggers().change(|state| {
-        let mut demoted = Vec::new();
-        let mut kept = Vec::with_capacity(state.triggers.len());
-        for trigger in state.triggers.drain(..) {
-            let matches = trigger.is_replicable()
-                && (trigger.project_folder() == Some(project_folder)
-                    || (!trigger.is_project_scoped() && trigger.agent_id == chief_id));
-            if matches {
-                demoted.push(trigger);
-            } else {
-                kept.push(trigger);
-            }
-        }
-        state.triggers = kept;
-        demoted
-    });
-    if removed.is_empty() {
+    let demoted: Vec<Trigger> = {
+        let state = core.triggers().state.locked();
+        state
+            .triggers
+            .iter()
+            .filter(|trigger| {
+                trigger.is_replicable()
+                    && (trigger.project_folder() == Some(project_folder)
+                        || (!trigger.is_project_scoped() && trigger.agent_id == chief_id))
+            })
+            .cloned()
+            .collect()
+    };
+    if demoted.is_empty() {
         return;
     }
+    let demoted_ids: Vec<u64> = demoted.iter().map(|trigger| trigger.id).collect();
+    // Record in `mirrored` before removing from active triggers so concurrent webhook deliveries
+    // never treat a handed-over hook as orphaned and delete it remotely.
     if let Some(identity) = identity {
-        let list: Vec<ReplicatedTrigger> = removed
+        let list: Vec<ReplicatedTrigger> = demoted
             .into_iter()
             .map(|trigger| {
                 let binding = Some(trigger.binding());
@@ -834,6 +871,11 @@ pub(crate) fn stood_down(
             save.write_blocking();
         }
     }
+    core.triggers().change(|state| {
+        state
+            .triggers
+            .retain(|trigger| !demoted_ids.contains(&trigger.id));
+    });
     super::super::board::triggers_changed(core, project_folder);
     core.changed(What::Read(super::super::changed::Topic::Playbook));
 }
@@ -870,6 +912,9 @@ mod tests {
             held: Vec::new(),
             dropped: 0,
             from_github: false,
+            timezone: None,
+            cloud_id: None,
+            scope_id: None,
         }
     }
 

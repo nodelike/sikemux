@@ -8,7 +8,8 @@ use super::changes;
 
 pub struct ChatRow {
     pub(super) message: ChatMessage,
-    pub(super) docs: Vec<Doc>,
+    /// Built lazily on first render/measurement so attaching long chats never blocks the UI thread.
+    docs: std::cell::OnceCell<Vec<Doc>>,
     pub(super) restored: Vec<Doc>,
     pub(super) left_out_shown: std::cell::Cell<bool>,
     pub(super) leaving: Vec<String>,
@@ -91,6 +92,13 @@ pub(super) fn text_of(part: &ChatPart) -> Option<(&str, Option<&PartTree>)> {
     }
 }
 
+fn has_doc(part: &ChatPart) -> bool {
+    matches!(
+        part,
+        ChatPart::Tool { sent: Some(_), .. } | ChatPart::Text { .. } | ChatPart::Thought { .. }
+    )
+}
+
 fn doc_of(part: &ChatPart) -> Option<Doc> {
     if let ChatPart::Tool {
         sent: Some(sent), ..
@@ -111,19 +119,17 @@ impl ChatRow {
     }
 
     pub(super) fn new(message: ChatMessage) -> ChatRow {
-        let mut row = ChatRow {
+        ChatRow {
             message,
-            docs: Vec::new(),
+            docs: std::cell::OnceCell::new(),
             restored: Vec::new(),
             left_out_shown: std::cell::Cell::new(false),
             leaving: Vec::new(),
             folds: None,
-        };
-        row.read_docs();
-        row
+        }
     }
 
-    fn read_docs(&mut self) {
+    fn build_docs(&self) -> Vec<Doc> {
         let parts = self.message.parts.iter().filter_map(doc_of);
         let letters = self
             .message
@@ -154,18 +160,23 @@ impl ChatRow {
                     Some(request.body_tree.as_ref()?),
                 ))
             });
-        self.docs =
-            parts
-                .chain(letters.map(|(ix, letter)| {
+        parts
+            .chain(
+                letters.map(|(ix, letter)| {
                     Doc::new(&letter_doc(ix), &letter.text, letter.tree.as_ref())
-                }))
-                .chain(questions)
-                .chain(bodies)
-                .collect();
+                }),
+            )
+            .chain(questions)
+            .chain(bodies)
+            .collect()
+    }
+
+    fn docs_slice(&self) -> &[Doc] {
+        self.docs.get_or_init(|| self.build_docs()).as_slice()
     }
 
     pub(super) fn doc(&self, part: &str) -> Option<&Doc> {
-        self.docs.iter().find(|doc| doc.part == part)
+        self.docs_slice().iter().find(|doc| doc.part == part)
     }
 
     pub(super) fn shown_doc(&self, part: &str) -> Option<&Doc> {
@@ -187,10 +198,12 @@ impl ChatRow {
     }
 
     pub(super) fn put_part(&mut self, mut part: ChatPart) {
-        if let Some(doc) = doc_of(&part) {
-            match self.docs.iter_mut().find(|held| held.part == doc.part) {
-                Some(held) => *held = doc,
-                None => self.docs.push(doc),
+        if let Some(docs) = self.docs.get_mut() {
+            if let Some(doc) = doc_of(&part) {
+                match docs.iter_mut().find(|held| held.part == doc.part) {
+                    Some(held) => *held = doc,
+                    None => docs.push(doc),
+                }
             }
         }
         self.sent_folds();
@@ -213,13 +226,27 @@ impl ChatRow {
     }
 
     pub(super) fn write(&mut self, part: &str, more: &str, md: Option<&Value>) {
+        let has_target = self.message.parts.iter().any(|held| {
+            held.id() == part && matches!(held, ChatPart::Text { .. } | ChatPart::Thought { .. })
+        });
+        if !has_target {
+            return;
+        }
+        // Build initial markdown from arrival state before applying the first incremental patch.
+        if self.docs.get().is_none() {
+            let _ = self.docs_slice();
+        }
         let Some(ChatPart::Text { text, .. } | ChatPart::Thought { text, .. }) =
             self.message.parts.iter_mut().find(|held| held.id() == part)
         else {
             return;
         };
         text.push_str(more);
-        if let Some(doc) = self.docs.iter_mut().find(|doc| doc.part == part) {
+        if let Some(doc) = self
+            .docs
+            .get_mut()
+            .and_then(|docs| docs.iter_mut().find(|doc| doc.part == part))
+        {
             doc.units += more.encode_utf16().count();
             if let Some(md) = md {
                 doc.markdown.write(md, doc.units);
@@ -308,7 +335,7 @@ impl ChatRow {
         self.keep_folds();
         // Part trees only reflect arrival state; incremental patches live in docs, so rebuild only when parts change.
         if docs {
-            self.read_docs();
+            self.docs = std::cell::OnceCell::new();
         }
         if docs || self.message.left_out != had_left_out {
             self.restored.clear();
@@ -320,10 +347,7 @@ impl ChatRow {
             true => self.message.parts.as_slice(),
             false => &[],
         };
-        parts
-            .iter()
-            .map(ChatPart::id)
-            .filter(|part| self.doc(part).is_some())
+        parts.iter().filter(|part| has_doc(part)).map(ChatPart::id)
     }
 }
 
@@ -356,7 +380,7 @@ impl Row for ChatRow {
                 .message
                 .parts
                 .iter()
-                .filter(|part| self.doc(part.id()).is_some())
+                .filter(|part| has_doc(part))
                 .nth(doc)
                 .is_some_and(|part| matches!(part, ChatPart::Text { .. }))
     }
@@ -388,7 +412,7 @@ impl Row for ChatRow {
                 _ => false,
             }
         });
-        self.read_docs();
+        self.docs = std::cell::OnceCell::new();
     }
 }
 
