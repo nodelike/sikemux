@@ -34,7 +34,9 @@ unreachable = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [profile.dev]
-debug = "line-tables-only"
+# Match CI and scripts/bin/cargo so human and agent builds share cache keys;
+# override with CARGO_PROFILE_DEV_DEBUG=line-tables-only when debugging.
+debug = false
 
 # `make dev` runs an unoptimized build, and the crates that read git objects,
 # diff them and parse terminal output are all third party. Leaving them at the
