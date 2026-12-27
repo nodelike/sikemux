@@ -21,7 +21,8 @@
 //!   project NAME FOLDER [REMOTE] copies FOLDER, beside the scene, into a new git project
 //!   org-catalog FILE [SLUG=CHANGE]... has the team's org list the projects in FILE, beside the
 //!                               scene, and the core sync with it. A CHANGE is archived, gone
-//!                               or viewer; ORG=asks has the person ask to add a project
+//!                               or viewer; ORG=asks has the person ask to add a project and
+//!                               ORG=decides has them answer the requests FILE lists
 //!   signed-in                   signs the film's core in to a local accounts API, as the
 //!                               person and host the world's sikemuxAccount names; a
 //!                               scene with a host step and none of these signs in first

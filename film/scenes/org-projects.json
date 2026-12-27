@@ -243,5 +243,113 @@
         "canManage": false
       }
     ]
-  }
+  },
+  "requests": [
+    {
+      "id": "request_0",
+      "orgId": "org_acme",
+      "kind": "access_project",
+      "status": "pending",
+      "requestedByUserId": "user_edon",
+      "requestedByMemberId": "mem_edon",
+      "createdAt": "2026-12-26T09:15:00.000Z",
+      "canDecide": false,
+      "targetProjectId": "proj_data-platform"
+    },
+    {
+      "id": "request_gift",
+      "orgId": "org_acme",
+      "kind": "create_project",
+      "status": "pending",
+      "requestedByUserId": "user_maya",
+      "requestedByMemberId": "mem_maya",
+      "createdAt": "2026-12-27T08:20:00.000Z",
+      "canDecide": true,
+      "proposedSlug": "gift-cards",
+      "proposedName": "Gift cards",
+      "proposedDescription": "Buying, sending and redeeming gift cards",
+      "proposedDefaultAccess": "all_members",
+      "proposedDiscoverable": true,
+      "proposedRepos": [
+        {
+          "alias": "gift-cards",
+          "provider": "github",
+          "remoteUrl": "https://github.com/acme/gift-cards.git",
+          "repoSlug": "acme/gift-cards",
+          "defaultBranch": "main"
+        },
+        {
+          "alias": "gift-cards-api",
+          "provider": "github",
+          "remoteUrl": "https://github.com/acme/gift-cards-api.git",
+          "repoSlug": "acme/gift-cards-api",
+          "defaultBranch": "main"
+        }
+      ],
+      "reason": "Finance wants gift cards live before the spring sale, and the code has no home yet."
+    },
+    {
+      "id": "request_labels",
+      "orgId": "org_acme",
+      "kind": "attach_repo",
+      "status": "pending",
+      "requestedByUserId": "user_arjun",
+      "requestedByMemberId": "mem_arjun",
+      "createdAt": "2026-12-26T15:05:00.000Z",
+      "canDecide": true,
+      "targetProjectId": "proj_returns",
+      "proposedRepos": [
+        {
+          "alias": "label-printer",
+          "provider": "github",
+          "remoteUrl": "https://github.com/acme/label-printer.git",
+          "repoSlug": "acme/label-printer",
+          "defaultBranch": "main"
+        }
+      ],
+      "reason": "The return labels moved to a repository of their own."
+    },
+    {
+      "id": "request_openings",
+      "orgId": "org_acme",
+      "kind": "access_project",
+      "status": "pending",
+      "requestedByUserId": "user_priya",
+      "requestedByMemberId": "mem_priya",
+      "createdAt": "2026-12-26T10:40:00.000Z",
+      "canDecide": true,
+      "targetProjectId": "proj_store-openings",
+      "requestedRole": "contributor",
+      "reason": "I am planning the Leeds opening."
+    },
+    {
+      "id": "request_mobile",
+      "orgId": "org_acme",
+      "kind": "access_project",
+      "status": "approved",
+      "requestedByUserId": "user_theo",
+      "requestedByMemberId": "mem_theo",
+      "createdAt": "2026-12-22T09:30:00.000Z",
+      "canDecide": false,
+      "targetProjectId": "proj_mobile-app",
+      "requestedRole": "contributor",
+      "decidedAt": "2026-12-22T11:00:00.000Z",
+      "decidedByUserId": "user_edon"
+    },
+    {
+      "id": "request_blog",
+      "orgId": "org_acme",
+      "kind": "create_project",
+      "status": "rejected",
+      "requestedByUserId": "user_priya",
+      "requestedByMemberId": "mem_priya",
+      "createdAt": "2026-12-18T14:00:00.000Z",
+      "canDecide": false,
+      "proposedSlug": "company-blog",
+      "proposedName": "Company blog",
+      "decidedAt": "2026-12-19T09:10:00.000Z",
+      "decidedByUserId": "user_edon",
+      "decisionNote": "Use Brand refresh for this, it covers the blog."
+    }
+  ]
 }
