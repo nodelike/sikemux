@@ -26,6 +26,14 @@ pub trait Host: Send + Sync + 'static {
     fn dropped_files(&self, _agent_id: &str, _paths: Vec<PathBuf>) {}
     /// Words picked on the artifact in a tab, for the composer under it.
     fn quoted(&self, _agent_id: &str, _tab_id: &str, _words: String) {}
+    /// A tab's pending "Save login to Vault" offer appeared, updated, or was cleared.
+    fn login_offer_changed(
+        &self,
+        _agent_id: &str,
+        _tab_id: &str,
+        _offer: Option<crate::LoginOfferMeta>,
+    ) {
+    }
 }
 
 /// Why a browser call failed, in the same kinds the app reports.

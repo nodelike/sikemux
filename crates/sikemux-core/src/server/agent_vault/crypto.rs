@@ -225,65 +225,7 @@ fn strip_www(host: &str) -> &str {
 pub(crate) fn registrable_domain(raw: &str) -> Option<String> {
     let normalized = normalize_domain(raw);
     let host = normalized.strip_prefix("*.").unwrap_or(&normalized);
-    if host.is_empty() {
-        return None;
-    }
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return Some(host.to_owned());
-    }
-    let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
-    let Some([penultimate, last]) = labels.last_chunk::<2>() else {
-        return Some(labels.join("."));
-    };
-    let tail2 = format!("{penultimate}.{last}");
-    if labels.len() == 2 {
-        return Some(tail2);
-    }
-    const THREE_LABEL_SUFFIXES: &[&str] = &[
-        "co.uk",
-        "org.uk",
-        "ac.uk",
-        "gov.uk",
-        "com.au",
-        "net.au",
-        "org.au",
-        "co.in",
-        "net.in",
-        "org.in",
-        "com.br",
-        "co.jp",
-        "ne.jp",
-        "or.jp",
-        "com.sg",
-        "com.hk",
-        "com.tw",
-        "co.kr",
-        "co.nz",
-        "co.za",
-        "com.mx",
-        "com.ar",
-        "com.tr",
-        "com.cn",
-        "github.io",
-        "gitlab.io",
-        "vercel.app",
-        "netlify.app",
-        "pages.dev",
-        "workers.dev",
-        "fly.dev",
-        "onrender.com",
-        "herokuapp.com",
-        "appspot.com",
-        "firebaseapp.com",
-        "web.app",
-        "azurewebsites.net",
-        "cloudfront.net",
-    ];
-    if THREE_LABEL_SUFFIXES.contains(&tail2.as_str()) {
-        labels.last_chunk::<3>().map(|chunk| chunk.join("."))
-    } else {
-        Some(tail2)
-    }
+    super::psl::registrable_domain(host)
 }
 
 pub(crate) fn domain_matches(pattern: &str, domain: &str) -> bool {
@@ -365,9 +307,17 @@ pub(crate) fn mask_value(kind: VaultFieldKind, sensitive: bool, value: &str) -> 
 
 pub(crate) fn redaction_tokens(value: &str, kind: VaultFieldKind) -> Vec<String> {
     let mut tokens = Vec::new();
+    let push_with_variants = |raw: &str, out: &mut Vec<String>| {
+        if raw.chars().count() < 3 {
+            return;
+        }
+        out.push(raw.to_owned());
+        extend_encoded_variants(raw, out);
+    };
+    push_with_variants(value, &mut tokens);
     let trimmed = value.trim();
-    if trimmed.chars().count() >= 3 {
-        tokens.push(trimmed.to_owned());
+    if trimmed != value {
+        push_with_variants(trimmed, &mut tokens);
     }
     if matches!(
         kind,
@@ -384,14 +334,138 @@ pub(crate) fn redaction_tokens(value: &str, kind: VaultFieldKind) -> Vec<String>
                 .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
                 .collect::<Vec<_>>()
                 .join(" ");
-            if !tokens.contains(&spaced) {
-                tokens.push(spaced);
-            }
+            push_with_variants(&spaced, &mut tokens);
         }
     }
     tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     tokens.dedup();
     tokens
+}
+
+pub(crate) fn extend_encoded_variants(raw: &str, out: &mut Vec<String>) {
+    if raw.chars().count() < 3 {
+        return;
+    }
+    let mut push = |candidate: String| {
+        if candidate != raw && candidate.chars().count() >= 3 {
+            out.push(candidate);
+        }
+    };
+
+    // Percent-encoded (JS encodeURIComponent, space -> %20)
+    let uri_upper = percent_encode(raw, false, false, true);
+    let uri_lower = percent_encode(raw, false, false, false);
+    push(uri_upper.clone());
+    push(uri_lower);
+
+    // application/x-www-form-urlencoded (URLSearchParams, space -> +, strict unreserved set)
+    let form_upper = percent_encode(raw, true, true, true);
+    let form_lower = percent_encode(raw, true, true, false);
+    push(form_upper);
+    push(form_lower);
+
+    // encodeURIComponent with '+' for space
+    if raw.contains(' ') {
+        let plus_upper = percent_encode(raw, true, false, true);
+        let plus_lower = percent_encode(raw, true, false, false);
+        push(plus_upper);
+        push(plus_lower);
+    }
+
+    // RFC 3986 strict percent-encoding with %20
+    let rfc_upper = percent_encode(raw, false, true, true);
+    let rfc_lower = percent_encode(raw, false, true, false);
+    push(rfc_upper);
+    push(rfc_lower);
+
+    // JSON-escaped string body (inner contents of serde_json string)
+    if let Ok(json_quoted) = serde_json::to_string(raw) {
+        if let Some(inner) = json_quoted
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+        {
+            push(inner.to_owned());
+            // HTML-safe JSON escaping used by Go / Rails / Next.js (\u0026, \u003c, \u003e)
+            if inner.contains(['&', '<', '>']) {
+                let html_json_lower = inner
+                    .replace('&', "\\u0026")
+                    .replace('<', "\\u003c")
+                    .replace('>', "\\u003e");
+                let html_json_upper = inner
+                    .replace('&', "\\u0026")
+                    .replace('<', "\\u003C")
+                    .replace('>', "\\u003E");
+                push(html_json_lower);
+                push(html_json_upper);
+            }
+        }
+    }
+
+    // HTML entity escaping
+    if raw.contains(['&', '<', '>', '"', '\'']) {
+        let html_named = raw
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&#39;");
+        push(html_named);
+        if raw.contains('\'') {
+            let html_hex = raw
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&#x27;");
+            push(html_hex);
+        }
+    }
+}
+
+fn percent_encode(input: &str, space_as_plus: bool, strict_form: bool, uppercase: bool) -> String {
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    let hex = if uppercase { UPPER } else { LOWER };
+    let mut out = String::with_capacity(input.len() + 16);
+    for &byte in input.as_bytes() {
+        if space_as_plus && byte == b' ' {
+            out.push('+');
+            continue;
+        }
+        let unreserved = if strict_form {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'*')
+        } else {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+                )
+        };
+        if unreserved {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            let hi = usize::from(byte >> 4);
+            let lo = usize::from(byte & 0x0f);
+            if let (Some(&h), Some(&l)) = (hex.get(hi), hex.get(lo)) {
+                out.push(char::from(h));
+                out.push(char::from(l));
+            }
+        }
+    }
+    out
+}
+
+/// Constant-time equality for comparing local passwords without timing side channels.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub(crate) fn generate_totp(raw_secret: &str, epoch_secs: u64) -> Result<String, String> {

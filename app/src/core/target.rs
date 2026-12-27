@@ -497,4 +497,34 @@ impl Target {
     {
         self.request_typed::<call::TailscaleAcknowledgeCertLog>(sikemux_calls::params::NoParams {})
     }
+
+    #[allow(dead_code)]
+    pub fn vault_login_match(
+        &self,
+        params: sikemux_calls::vault::VaultLoginMatchParams,
+    ) -> impl Future<Output = Result<sikemux_calls::vault::VaultLoginMatchResult, String>> + use<>
+    {
+        self.request_typed::<call::VaultLoginMatch>(params)
+    }
+
+    #[allow(dead_code)]
+    pub fn vault_login_update(
+        &self,
+        params: sikemux_calls::vault::VaultLoginUpdateParams,
+    ) -> impl Future<Output = Result<sikemux_calls::vault::VaultEntrySummary, String>> + use<> {
+        self.request_typed::<call::VaultLoginUpdate>(params)
+    }
+
+    #[allow(dead_code)]
+    pub fn vault_never_list(&self) -> impl Future<Output = Result<Vec<String>, String>> + use<> {
+        self.request_typed::<call::VaultNeverList>(sikemux_calls::params::NoParams {})
+    }
+
+    #[allow(dead_code)]
+    pub fn vault_never_set(
+        &self,
+        params: sikemux_calls::vault::VaultNeverSetParams,
+    ) -> impl Future<Output = Result<Vec<String>, String>> + use<> {
+        self.request_typed::<call::VaultNeverSet>(params)
+    }
 }

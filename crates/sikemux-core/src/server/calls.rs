@@ -630,6 +630,10 @@ calls! { core, client, method, params;
     "vaultApprovalAnswer" = VaultApprovalAnswer: Owner, counted => super::agent_vault::answer_approval(&core, &client.peer, params).await?,
     "vaultResolveBrowser" = VaultResolveBrowser: NoDevice => super::agent_vault::resolve_for_browser(&core, params).await?,
     "vaultStageDocument" = VaultStageDocument: Owner => super::agent_vault::stage_document(&core, params).await?,
+    "vaultLoginMatch" = VaultLoginMatch: Owner => super::agent_vault::login_match(&core, params)?,
+    "vaultLoginUpdate" = VaultLoginUpdate: Owner => super::agent_vault::login_update(&core, params)?,
+    "vaultNeverList" = VaultNeverList: Owner => super::agent_vault::never_list(&core)?,
+    "vaultNeverSet" = VaultNeverSet: Owner => super::agent_vault::never_set(&core, params)?,
     "bugReportDiagnose" = BugReportDiagnose: Full, any_program => super::bug_reports::diagnose(&core, params.unwrap_or_default()),
     "bugReportsPending" = BugReportsPending: Full, any_program => super::bug_reports::list_pending(&core, params.unwrap_or_default()),
     "bugReportSubmit" = BugReportSubmit: Owner, counted => super::bug_reports::submit(&core, params).await?,
@@ -1600,6 +1604,52 @@ mod tests {
                 permit(&peer, owner_full, rule.needs).is_ok(),
                 "{method} must permit owner full devices"
             );
+        }
+    }
+
+    #[test]
+    fn vault_save_login_rpcs_are_strictly_owner_app_only_and_unlogged() {
+        let setup = crate::server::access::Setup {
+            signed_in: true,
+            paired: true,
+            app_signed: true,
+        };
+        let peer = Peer::Device {
+            id: "device-a".into(),
+        };
+        let non_owner_full = Some(Standing {
+            access: DeviceAccess::Full,
+            owners: false,
+            signs: true,
+        });
+        let owner_watch = Some(Standing {
+            access: DeviceAccess::Watch,
+            owners: true,
+            signs: true,
+        });
+        for method in [
+            "vaultLoginMatch",
+            "vaultLoginUpdate",
+            "vaultNeverList",
+            "vaultNeverSet",
+        ] {
+            let entry = row(method);
+            let rule = crate::server::access::Rule::new(entry.needs, entry.program, entry.signs);
+            assert!(
+                matches!(rule.needs, Needs::Owner),
+                "{method} must require Needs::Owner"
+            );
+            assert!(
+                rule.only_the_app(setup),
+                "{method} must remain app-only (never any_program / agent-callable)"
+            );
+            assert!(
+                matches!(entry.counted, Counted::No),
+                "{method} must not log password-bearing RPCs to activity log"
+            );
+            assert!(permit(&peer, None, rule.needs).is_err());
+            assert!(permit(&peer, non_owner_full, rule.needs).is_err());
+            assert!(permit(&peer, owner_watch, rule.needs).is_err());
         }
     }
 }
