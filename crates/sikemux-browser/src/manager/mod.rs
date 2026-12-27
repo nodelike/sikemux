@@ -247,8 +247,9 @@ pub(crate) struct TabFacts {
     pub(crate) load_seq: u64,
     pub(crate) next_staged_upload: u64,
     pub(crate) staged_uploads: Vec<RetainedStagedUpload>,
-    /// Sensitive strings blind-filled from Vault into this tab; scrubbed from all agent readbacks.
-    pub(crate) blind_secrets: Vec<String>,
+    /// Sensitive strings blind-filled from Vault or typed into password inputs in this tab;
+    /// scrubbed from all agent readbacks and zeroized on drop.
+    pub(crate) blind_secrets: Vec<zeroize::Zeroizing<String>>,
 }
 
 pub struct BrowserManager {
@@ -266,6 +267,7 @@ pub struct BrowserManager {
     pub(crate) icons: Mutex<favicon::IconCache>,
     pub(crate) history: history::History,
     pub(crate) tabs: Mutex<HashMap<String, TabFacts>>,
+    pub(crate) login: crate::login::LoginCaptureStore,
     pub(crate) local_files: local_files::LocalFiles,
     pub(crate) recordings: Mutex<HashMap<String, recording::Session>>,
     pub(crate) streams: crate::stream::StreamRegistry,
@@ -307,6 +309,7 @@ impl BrowserManager {
             icons: Mutex::default(),
             history: history::History::default(),
             tabs: Mutex::default(),
+            login: crate::login::LoginCaptureStore::default(),
             local_files: local_files::LocalFiles::default(),
             recordings: Mutex::default(),
             streams: crate::stream::StreamRegistry::default(),
@@ -355,17 +358,42 @@ impl BrowserManager {
         let mut tabs = self.tabs.locked();
         let secrets = &mut tabs.entry(tab_id.to_owned()).or_default().blind_secrets;
         for token in tokens {
-            let trimmed = token.trim();
-            if trimmed.chars().count() >= 3 && !secrets.iter().any(|existing| existing == trimmed) {
-                secrets.push(trimmed.to_owned());
+            for variant in crate::tools::expand_secret_variants(token) {
+                if !secrets.iter().any(|existing| existing.as_str() == variant) {
+                    secrets.push(zeroize::Zeroizing::new(variant));
+                }
             }
         }
-        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        secrets.sort_by(|a, b| {
+            b.len()
+                .cmp(&a.len())
+                .then_with(|| a.as_str().cmp(b.as_str()))
+        });
+    }
+
+    fn record_blind_secrets_zeroized(&self, tab_id: &str, tokens: &[zeroize::Zeroizing<String>]) {
+        if tokens.is_empty() {
+            return;
+        }
+        let mut tabs = self.tabs.locked();
+        let secrets = &mut tabs.entry(tab_id.to_owned()).or_default().blind_secrets;
+        for token in tokens {
+            for variant in crate::tools::expand_secret_variants(token.as_str()) {
+                if !secrets.iter().any(|existing| existing.as_str() == variant) {
+                    secrets.push(zeroize::Zeroizing::new(variant));
+                }
+            }
+        }
+        secrets.sort_by(|a, b| {
+            b.len()
+                .cmp(&a.len())
+                .then_with(|| a.as_str().cmp(b.as_str()))
+        });
     }
 
     pub(crate) fn blind_secrets_for(&self, agent_id: &str, tab_id: Option<&str>) -> Vec<String> {
         let mut out = Vec::new();
-        let tab_ids: Vec<String> = match tab_id {
+        let mut tab_ids: Vec<String> = match tab_id {
             Some(id) => vec![id.to_owned()],
             None => self
                 .agents
@@ -374,15 +402,185 @@ impl BrowserManager {
                 .map(|agent| agent.strip.pages.keys().cloned().collect())
                 .unwrap_or_default(),
         };
+        if tab_id.is_none() {
+            let projected = self
+                .tab_display_desk
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (projected_tab, desk) in projected.iter() {
+                if desk == agent_id && !tab_ids.iter().any(|id| id == projected_tab) {
+                    tab_ids.push(projected_tab.clone());
+                }
+            }
+        }
         let tabs = self.tabs.locked();
         for id in tab_ids {
             if let Some(facts) = tabs.get(&id) {
-                out.extend(facts.blind_secrets.iter().cloned());
+                out.extend(facts.blind_secrets.iter().map(|s| s.as_str().to_owned()));
             }
         }
         out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         out.dedup();
         out
+    }
+
+    /// Pending "Save login to Vault" offer metadata for `tab_id` (never includes the password).
+    pub fn pending_login_offer(&self, tab_id: &str) -> Option<crate::LoginOfferMeta> {
+        self.login.pending_offer(tab_id, std::time::Instant::now())
+    }
+
+    /// Host-only password reveal for the Save popover eye button or Save/Update RPC.
+    pub fn reveal_pending_login_password(
+        &self,
+        tab_id: &str,
+        offer_id: &str,
+    ) -> Option<zeroize::Zeroizing<String>> {
+        self.login
+            .reveal_password(tab_id, offer_id, std::time::Instant::now())
+    }
+
+    /// Immediately wipes any pending login offer for `tab_id` ("Not now" / "Never").
+    pub fn dismiss_pending_login_offer(&self, tab_id: &str, offer_id: Option<&str>) {
+        let actions = self.login.dismiss_offer(tab_id, offer_id);
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    /// Immediately wipes the pending login offer once Vault confirms Save/Update.
+    pub fn complete_pending_login_offer(&self, tab_id: &str, offer_id: &str) {
+        let actions = self.login.complete_offer(tab_id, offer_id);
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    /// True while the person is actively typing a password in `tab_id`.
+    pub fn is_signing_in(&self, tab_id: &str) -> bool {
+        self.login.is_signing_in(tab_id, std::time::Instant::now())
+    }
+
+    pub(crate) fn guard_signing_in(&self, tab_id: &str) -> Result<(), String> {
+        if self.is_signing_in(tab_id) {
+            return Err(
+                "the person is typing a password in this tab; wait until sign-in finishes or use another tab"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drop_login_capture_for_agent_action(&self, tab_id: &str) {
+        let actions = self
+            .login
+            .on_agent_action(tab_id, std::time::Instant::now());
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    pub(crate) fn handle_login_message(
+        &self,
+        owner_agent_id: &str,
+        tab_id: &str,
+        frame_url: String,
+        is_main_frame: bool,
+        is_private: bool,
+        payload_json: &str,
+    ) {
+        let Ok(payload) = serde_json::from_str::<crate::login::LoginScriptPayload>(payload_json)
+        else {
+            return;
+        };
+        let (page_url, page_title) = self
+            .page(owner_agent_id, tab_id)
+            .map(|page| (page.url, page.title))
+            .unwrap_or_default();
+        let ctx = crate::login::LoginFrameContext {
+            tab_id: tab_id.to_owned(),
+            owner_agent_id: owner_agent_id.to_owned(),
+            frame_url,
+            page_url,
+            page_title,
+            is_main_frame,
+            is_private,
+        };
+        let last_human_key = crate::person::last_typed_at(tab_id);
+        let actions =
+            self.login
+                .handle_message(&ctx, payload, last_human_key, std::time::Instant::now());
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    pub(crate) fn login_on_load(&self, tab_id: &str, started: bool, url: &str) {
+        let actions = self
+            .login
+            .on_page_load(tab_id, started, url, std::time::Instant::now());
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    pub(crate) fn login_on_moved(&self, tab_id: &str, url: &str) {
+        let actions = self.login.on_moved(tab_id, url, std::time::Instant::now());
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    pub(crate) fn login_on_response(&self, tab_id: &str, status: Option<u16>) {
+        let actions = self.login.on_http_response(tab_id, status);
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    pub(crate) fn login_on_crashed(&self, tab_id: &str) {
+        let actions = self.login.on_tab_closed_or_crashed(tab_id);
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    pub(crate) fn login_on_tab_closed(&self, tab_id: &str, desk_hint: Option<&str>) {
+        let actions = self.login.on_tab_closed_or_crashed(tab_id);
+        if let Some(offer) = actions.offer_changed {
+            if let Some(desk) = desk_hint {
+                self.host.login_offer_changed(desk, tab_id, offer);
+            }
+        }
+    }
+
+    fn apply_login_actions(&self, tab_id: &str, actions: crate::login::LoginActions) {
+        if !actions.blind_secrets.is_empty() {
+            self.record_blind_secrets_zeroized(tab_id, &actions.blind_secrets);
+        }
+        if let Some(settle_gen) = actions.schedule_spa_settle {
+            if let Some(manager) = self.this() {
+                let tab = tab_id.to_owned();
+                let weak = Arc::downgrade(&manager);
+                let _ = crate::try_spawn(async move {
+                    tokio::time::sleep(crate::login::SPA_SETTLE).await;
+                    let Some(manager) = weak.upgrade() else {
+                        return;
+                    };
+                    let next = manager.login.complete_spa_settle(
+                        &tab,
+                        settle_gen,
+                        std::time::Instant::now(),
+                    );
+                    manager.apply_login_actions(&tab, next);
+                });
+            }
+        }
+        if let Some(offer_id) = actions.schedule_offer_expiry {
+            if let Some(manager) = self.this() {
+                let tab = tab_id.to_owned();
+                let weak = Arc::downgrade(&manager);
+                let _ = crate::try_spawn(async move {
+                    tokio::time::sleep(crate::login::OFFER_TTL).await;
+                    let Some(manager) = weak.upgrade() else {
+                        return;
+                    };
+                    let next =
+                        manager
+                            .login
+                            .expire_offer(&tab, &offer_id, std::time::Instant::now());
+                    manager.apply_login_actions(&tab, next);
+                });
+            }
+        }
+        if let Some(offer) = actions.offer_changed {
+            if let Some(desk) = self.display_desk(tab_id).or_else(|| self.owner_of(tab_id)) {
+                self.host.login_offer_changed(&desk, tab_id, offer);
+            }
+        }
     }
 
     /// Tells the engine whether `window`'s frames are seen. A window that is covered,

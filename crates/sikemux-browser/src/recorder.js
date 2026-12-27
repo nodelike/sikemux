@@ -72,10 +72,51 @@
     error && error.name && error.message
       ? `${error.name}: ${error.message}`
       : String((error && error.message) || error);
+  const SENSITIVE_FIELD_RE =
+    /^(?:password|passwd|passphrase|current_?password|new_?password|confirm_?password|old_?password|user_?password|login_?password)$/i;
+  const scrubJsonValue = (val) => {
+    if (Array.isArray(val)) return val.map(scrubJsonValue);
+    if (val && typeof val === "object") {
+      const out = {};
+      for (const [k, v] of Object.entries(val)) {
+        out[k] = SENSITIVE_FIELD_RE.test(k) && typeof v === "string" && v.length > 0
+          ? "••••••••"
+          : scrubJsonValue(v);
+      }
+      return out;
+    }
+    return val;
+  };
+  const scrubRequestText = (raw) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return raw;
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        return JSON.stringify(scrubJsonValue(JSON.parse(trimmed)));
+      } catch {}
+    }
+    if (trimmed.includes("=")) {
+      try {
+        const params = new URLSearchParams(raw);
+        let changed = false;
+        for (const key of Array.from(params.keys())) {
+          if (SENSITIVE_FIELD_RE.test(key)) {
+            const vals = params.getAll(key);
+            if (vals.some((v) => v.length > 0)) {
+              params.set(key, "••••••••");
+              changed = true;
+            }
+          }
+        }
+        if (changed) return params.toString();
+      } catch {}
+    }
+    return raw;
+  };
   const describeRequest = (body) => {
     if (body == null) return null;
-    if (typeof body === "string") return clip(body);
-    if (body instanceof URLSearchParams) return clip(body.toString());
+    if (typeof body === "string") return clip(scrubRequestText(body));
+    if (body instanceof URLSearchParams) return clip(scrubRequestText(body.toString()));
     return `[${body.constructor ? body.constructor.name : typeof body}]`;
   };
 

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,14 +8,15 @@ use serde::{Deserialize, Serialize};
 use sikemux_calls::vault::{
     VaultAuditEntry, VaultAuditLogParams, VaultAuditStatus, VaultCategory, VaultDeliveryMode,
     VaultDocumentInput, VaultDocumentSummary, VaultEntryDetail, VaultEntrySummary, VaultFieldInput,
-    VaultFieldKind, VaultFieldRevealed, VaultFieldSummary, VaultListParams, VaultScope,
-    VaultSource, VaultUpsertParams,
+    VaultFieldKind, VaultFieldRevealed, VaultFieldSummary, VaultListParams, VaultLoginAction,
+    VaultLoginCandidate, VaultLoginMatchParams, VaultLoginMatchResult, VaultLoginUpdateParams,
+    VaultScope, VaultSource, VaultUpsertParams,
 };
 use sikemux_process::clock::epoch_ms;
 
 use super::crypto::{
-    candidate_domain_matches, mask_value, normalize_domain, open, parse_op_ref, seal,
-    sha256_prefix, valid_entry_id, Key,
+    candidate_domain_matches, constant_time_eq, mask_value, normalize_domain, open, parse_op_ref,
+    seal, sha256_prefix, valid_entry_id, Key,
 };
 
 const VAULT_DIR: &str = "agent-vault";
@@ -96,12 +97,16 @@ struct EntriesFile {
     /// Items deleted here, by their id on the account, with the revision this host last read.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     removed: BTreeMap<String, i64>,
+    /// Exact normalized site hosts the person chose "Never for this site" on.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    never_sites: BTreeSet<String>,
 }
 
 pub(crate) struct VaultStore {
     root: Option<PathBuf>,
     key: Option<Key>,
     pub(crate) entries: BTreeMap<String, StoredEntry>,
+    pub(crate) never_sites: BTreeSet<String>,
     ephemeral_entries: BTreeMap<String, (StoredEntry, u64)>,
     ephemeral_docs: BTreeMap<String, Vec<u8>>,
     in_memory_docs: BTreeMap<String, Vec<u8>>,
@@ -125,6 +130,7 @@ impl VaultStore {
             root: data_dir.map(|dir| dir.join(VAULT_DIR)),
             key,
             entries: BTreeMap::new(),
+            never_sites: BTreeSet::new(),
             ephemeral_entries: BTreeMap::new(),
             ephemeral_docs: BTreeMap::new(),
             in_memory_docs: BTreeMap::new(),
@@ -185,6 +191,7 @@ impl VaultStore {
             self.entries = parsed.entries;
             self.personal = parsed.personal;
             self.removed = parsed.removed;
+            self.never_sites = parsed.never_sites;
         }
         let audit_path = root.join(AUDIT_FILE);
         if audit_path.is_file() {
@@ -215,6 +222,7 @@ impl VaultStore {
             entries,
             personal: self.personal.clone(),
             removed: self.removed.clone(),
+            never_sites: self.never_sites.clone(),
         })
         .map_err(|error| format!("could not encode Agentic Vault: {error}"))?;
         let sealed = seal(&key, ENTRIES_AAD, &payload)?;
@@ -760,6 +768,251 @@ impl VaultStore {
         tokens.dedup();
         tokens
     }
+
+    pub(crate) fn never_list(&mut self) -> Result<Vec<String>, String> {
+        self.ensure_loaded()?;
+        Ok(self.never_sites.iter().cloned().collect())
+    }
+
+    pub(crate) fn never_set(&mut self, site: &str, never: bool) -> Result<Vec<String>, String> {
+        self.ensure_loaded()?;
+        let normalized = normalize_domain(site);
+        if normalized.is_empty() {
+            return Err("site is required".to_owned());
+        }
+        let changed = if never {
+            self.never_sites.insert(normalized)
+        } else {
+            self.never_sites.remove(&normalized)
+        };
+        if changed {
+            self.persist_entries()?;
+        }
+        Ok(self.never_sites.iter().cloned().collect())
+    }
+
+    pub(crate) fn login_match(
+        &mut self,
+        params: &VaultLoginMatchParams,
+        exclude_personal: bool,
+    ) -> Result<VaultLoginMatchResult, String> {
+        self.ensure_loaded()?;
+        let site = normalize_domain(&params.site);
+        if site.is_empty() {
+            return Err("site is required".to_owned());
+        }
+        let never = self.never_sites.contains(&site);
+        let target_user = params.username.trim();
+        let target_password = params.password.as_deref().filter(|p| !p.is_empty());
+
+        let mut matched: Vec<(&StoredEntry, VaultLoginCandidate)> = self
+            .entries
+            .values()
+            .filter(|entry| entry.category == VaultCategory::Secrets)
+            .filter(|entry| !(exclude_personal && matches!(entry.scope, VaultScope::Personal)))
+            .filter(|entry| {
+                !entry.domains.is_empty()
+                    && entry
+                        .domains
+                        .iter()
+                        .any(|pattern| candidate_domain_matches(pattern, &site))
+            })
+            .map(|entry| {
+                let user_field = entry_username_field(entry);
+                let pass_field = entry_password_field(entry);
+                let entry_user = user_field
+                    .and_then(|f| f.value.as_deref())
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty());
+                let username_hint = entry_user.map(|u| mask_value(VaultFieldKind::Email, true, u));
+                let username_matches = !target_user.is_empty()
+                    && entry_user.is_some_and(|u| u.eq_ignore_ascii_case(target_user));
+                let read_only = matches!(entry.source, VaultSource::OnePassword { .. })
+                    || pass_field.is_some_and(|f| f.op_ref.is_some() && f.value.is_none());
+                let password_differs = match (target_password, read_only) {
+                    (Some(given), false) => pass_field
+                        .and_then(|f| f.value.as_deref())
+                        .map(|saved| !constant_time_eq(saved.as_bytes(), given.as_bytes())),
+                    _ => None,
+                };
+                let candidate = VaultLoginCandidate {
+                    id: entry.id.clone(),
+                    title: entry.title.clone(),
+                    scope: entry.scope.clone(),
+                    source: entry.source.clone(),
+                    domains: entry.domains.clone(),
+                    username_hint,
+                    username_matches,
+                    read_only,
+                    password_differs,
+                };
+                (entry, candidate)
+            })
+            .collect();
+
+        matched.sort_by(|(a, ca), (b, cb)| {
+            cb.username_matches
+                .cmp(&ca.username_matches)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+
+        let candidates: Vec<VaultLoginCandidate> =
+            matched.into_iter().map(|(_, cand)| cand).collect();
+
+        let (action, update_entry_id, password_differs) = if never {
+            (VaultLoginAction::Never, None, false)
+        } else if target_password.is_none() {
+            if candidates.is_empty() {
+                (VaultLoginAction::SaveNew, None, false)
+            } else {
+                (VaultLoginAction::Linked, None, false)
+            }
+        } else if candidates
+            .iter()
+            .any(|c| c.username_matches && c.password_differs == Some(false))
+        {
+            (VaultLoginAction::Linked, None, false)
+        } else if let Some(writable) = candidates
+            .iter()
+            .find(|c| c.username_matches && !c.read_only && c.password_differs != Some(false))
+        {
+            (
+                VaultLoginAction::Update,
+                Some(writable.id.clone()),
+                writable.password_differs.unwrap_or(true),
+            )
+        } else if candidates.iter().any(|c| c.username_matches && c.read_only) {
+            (VaultLoginAction::Linked, None, false)
+        } else {
+            (VaultLoginAction::SaveNew, None, false)
+        };
+
+        Ok(VaultLoginMatchResult {
+            site,
+            never,
+            action,
+            update_entry_id,
+            password_differs,
+            matches: candidates,
+        })
+    }
+
+    pub(crate) fn login_update(
+        &mut self,
+        params: &VaultLoginUpdateParams,
+        actor: &str,
+    ) -> Result<VaultEntrySummary, String> {
+        self.ensure_loaded()?;
+        if params.password.is_empty() {
+            return Err("password is required".to_owned());
+        }
+        let id = params.id.trim();
+        let entry = self
+            .entries
+            .get_mut(id)
+            .ok_or_else(|| format!("vault entry '{id}' was not found"))?;
+        if entry.category != VaultCategory::Secrets {
+            return Err("only Secrets entries can be updated via login update".to_owned());
+        }
+        if matches!(entry.source, VaultSource::OnePassword { .. }) {
+            return Err(
+                "1Password entries are read-only and cannot be updated by Sikemux".to_owned(),
+            );
+        }
+        let field_key = if let Some(field) = entry_password_field_mut(entry) {
+            if field.op_ref.is_some() && field.value.is_none() {
+                return Err(
+                    "1Password-backed password fields cannot be updated by Sikemux".to_owned(),
+                );
+            }
+            field.value = Some(params.password.clone());
+            field.sensitive = true;
+            field.key.clone()
+        } else {
+            entry.fields.push(StoredField {
+                key: "password".to_owned(),
+                label: "Password".to_owned(),
+                kind: VaultFieldKind::Password,
+                sensitive: true,
+                value: Some(params.password.clone()),
+                op_ref: None,
+            });
+            "password".to_owned()
+        };
+        entry.updated_at = epoch_ms();
+        let summary = entry.summary();
+        let audit_title = entry.title.clone();
+        let audit_category = entry.category;
+        let audit_delivery = entry.delivery_mode;
+        let audit_domain = entry.domains.first().cloned();
+        let entry_id = entry.id.clone();
+        self.persist_entries()?;
+        self.record_audit_inner(
+            &entry_id,
+            &audit_title,
+            audit_category,
+            vec![field_key],
+            actor,
+            audit_domain,
+            "vault.login_update",
+            audit_delivery,
+            VaultAuditStatus::Updated,
+        );
+        Ok(summary)
+    }
+}
+
+fn entry_username_field(entry: &StoredEntry) -> Option<&StoredField> {
+    entry
+        .fields
+        .iter()
+        .find(|f| {
+            matches!(
+                f.key.to_ascii_lowercase().as_str(),
+                "username" | "user" | "login" | "email"
+            )
+        })
+        .or_else(|| {
+            entry
+                .fields
+                .iter()
+                .find(|f| f.kind == VaultFieldKind::Email)
+        })
+}
+
+fn entry_password_field(entry: &StoredEntry) -> Option<&StoredField> {
+    entry
+        .fields
+        .iter()
+        .find(|f| {
+            matches!(
+                f.key.to_ascii_lowercase().as_str(),
+                "password" | "pass" | "passcode" | "passphrase" | "pwd" | "secret"
+            )
+        })
+        .or_else(|| {
+            entry
+                .fields
+                .iter()
+                .find(|f| matches!(f.kind, VaultFieldKind::Password | VaultFieldKind::Secret))
+        })
+}
+
+fn entry_password_field_mut(entry: &mut StoredEntry) -> Option<&mut StoredField> {
+    if let Some(pos) = entry.fields.iter().position(|f| {
+        matches!(
+            f.key.to_ascii_lowercase().as_str(),
+            "password" | "pass" | "passcode" | "passphrase" | "pwd" | "secret"
+        )
+    }) {
+        return entry.fields.get_mut(pos);
+    }
+    let pos = entry
+        .fields
+        .iter()
+        .position(|f| matches!(f.kind, VaultFieldKind::Password | VaultFieldKind::Secret))?;
+    entry.fields.get_mut(pos)
 }
 
 impl StoredEntry {

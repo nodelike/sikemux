@@ -66,12 +66,140 @@ pub fn is_vault_ref(raw: &str) -> bool {
     raw.trim().starts_with("vault:")
 }
 
+/// Generates literal + URL/form/JSON/HTML-encoded variants for a sensitive secret so network
+/// request bodies, form payloads, and JSON strings never leak encoded copies.
+pub fn expand_secret_variants(secret: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut add_one = |raw: &str| {
+        if raw.chars().count() < 3 {
+            return;
+        }
+        out.push(raw.to_owned());
+        extend_encoded_variants(raw, &mut out);
+    };
+    add_one(secret);
+    let trimmed = secret.trim();
+    if trimmed != secret {
+        add_one(trimmed);
+    }
+    out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    out.dedup();
+    out
+}
+
+fn extend_encoded_variants(raw: &str, out: &mut Vec<String>) {
+    let mut push = |candidate: String| {
+        if candidate != raw && candidate.chars().count() >= 3 {
+            out.push(candidate);
+        }
+    };
+
+    push(percent_encode(raw, false, false, true));
+    push(percent_encode(raw, false, false, false));
+    push(percent_encode(raw, true, true, true));
+    push(percent_encode(raw, true, true, false));
+    if raw.contains(' ') {
+        push(percent_encode(raw, true, false, true));
+        push(percent_encode(raw, true, false, false));
+    }
+    push(percent_encode(raw, false, true, true));
+    push(percent_encode(raw, false, true, false));
+
+    if let Ok(json_quoted) = serde_json::to_string(raw) {
+        if let Some(inner) = json_quoted
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+        {
+            push(inner.to_owned());
+            if inner.contains(['&', '<', '>']) {
+                push(
+                    inner
+                        .replace('&', "\\u0026")
+                        .replace('<', "\\u003c")
+                        .replace('>', "\\u003e"),
+                );
+                push(
+                    inner
+                        .replace('&', "\\u0026")
+                        .replace('<', "\\u003C")
+                        .replace('>', "\\u003E"),
+                );
+            }
+        }
+    }
+
+    if raw.contains(['&', '<', '>', '"', '\'']) {
+        push(
+            raw.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&#39;"),
+        );
+        if raw.contains('\'') {
+            push(
+                raw.replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('"', "&quot;")
+                    .replace('\'', "&#x27;"),
+            );
+        }
+    }
+}
+
+fn percent_encode(input: &str, space_as_plus: bool, strict_form: bool, uppercase: bool) -> String {
+    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    const LOWER: &[u8; 16] = b"0123456789abcdef";
+    let hex = if uppercase { UPPER } else { LOWER };
+    let mut out = String::with_capacity(input.len() + 16);
+    for &byte in input.as_bytes() {
+        if space_as_plus && byte == b' ' {
+            out.push('+');
+            continue;
+        }
+        let unreserved = if strict_form {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'*')
+        } else {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+                )
+        };
+        if unreserved {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            let hi = usize::from(byte >> 4);
+            let lo = usize::from(byte & 0x0f);
+            if let (Some(&h), Some(&l)) = (hex.get(hi), hex.get(lo)) {
+                out.push(char::from(h));
+                out.push(char::from(l));
+            }
+        }
+    }
+    out
+}
+
 pub fn redact_text(text: &str, secrets: &[String]) -> String {
     if secrets.is_empty() || text.is_empty() {
         return text.to_owned();
     }
-    let mut out = text.to_owned();
+    let mut expanded = Vec::with_capacity(secrets.len() * 2);
     for secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        expanded.push(secret.clone());
+        if secret.chars().count() >= 3 {
+            extend_encoded_variants(secret, &mut expanded);
+        }
+    }
+    expanded.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    expanded.dedup();
+    let mut out = text.to_owned();
+    for secret in &expanded {
         if !secret.is_empty() && out.contains(secret.as_str()) {
             out = out.replace(secret.as_str(), "••••••••");
         }

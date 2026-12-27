@@ -67,8 +67,8 @@ use page_ops::*;
 pub(crate) use page_ops::{active, call, eval, screenshot, wait_page_helper};
 use preview_audit::*;
 pub use vault::{
-    is_vault_ref, redact_text, redact_value, AgentProfileInfo, ResolveProfile, ResolveVault,
-    ResolvedAgentProfile, VaultResolved,
+    expand_secret_variants, is_vault_ref, redact_text, redact_value, AgentProfileInfo,
+    ResolveProfile, ResolveVault, ResolvedAgentProfile, VaultResolved,
 };
 
 use crate::manager::{remove_staged_file, StagedFilesGuard};
@@ -571,7 +571,9 @@ async fn run(
                     .page(agent_id, &tab_id)
                     .map(|page| page.url)
                     .unwrap_or_default();
+                manager.guard_signing_in(&tab_id)?;
                 crate::person::leave_be(&tab_id)?;
+                manager.drop_login_capture_for_agent_action(&tab_id);
                 acting.mark_tab(Some(&tab_id));
                 if !crate::address::same_site(&current, &wanted) {
                     manager.hand_back(agent_id, &tab_id);
@@ -661,10 +663,12 @@ async fn run(
             }
             let part = text_part(params)?;
             if let Some(selector) = text("selector") {
-                let (_, view) = target_tab(manager, agent_id, req_tab)?;
+                let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+                manager.guard_signing_in(&tab_id)?;
                 return call(&view, "extract", &[json!(selector), part]).await;
             }
             let (tab_id, _) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
             let full_text = params.get("fullText").and_then(Value::as_bool) == Some(true);
             let mut result =
                 read_state(manager, agent_id, &tab_id, "full", full_text, part, true).await?;
@@ -677,11 +681,14 @@ async fn run(
         }
         "browser.find" => {
             let query = text("query").ok_or("query is required")?;
-            let (_, view) = target_tab(manager, agent_id, req_tab)?;
+            let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
             call(&view, "find", &[json!(query), json!(text("role"))]).await
         }
         "browser.click" => {
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
+            manager.drop_login_capture_for_agent_action(&tab_id);
             let (x, y, mut result) = target(&view, params, "index", "x", "y").await?;
             let may_navigate = result
                 .as_object_mut()
@@ -778,6 +785,8 @@ async fn run(
                 return Err(format!("pass between 1 and {MAX_UPLOAD_FILES} files"));
             }
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
+            manager.drop_login_capture_for_agent_action(&tab_id);
             let page_url = manager
                 .page(agent_id, &tab_id)
                 .map(|page| page.url)
@@ -907,6 +916,8 @@ async fn run(
         }
         "browser.drag" => {
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
+            manager.drop_login_capture_for_agent_action(&tab_id);
             let (from_x, from_y, from) =
                 target(&view, params, "fromIndex", "fromX", "fromY").await?;
             let (to_x, to_y, to) = target(&view, params, "toIndex", "toX", "toY").await?;
@@ -955,6 +966,8 @@ async fn run(
                 .unwrap_or(false);
             let replace = params.get("replace").and_then(Value::as_bool) == Some(true);
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
+            manager.drop_login_capture_for_agent_action(&tab_id);
             let (value, blind_ref, blind_masked, blind_sensitive) = if is_vault_ref(&raw_text) {
                 let resolver = vault.ok_or("Vault blind-fill is unavailable on this host")?;
                 let page_url = manager
@@ -1148,6 +1161,8 @@ async fn run(
         "browser.press" => {
             let key = text("key").ok_or("key is required")?;
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
+            manager.drop_login_capture_for_agent_action(&tab_id);
             let is_enter = plain_enter(&key);
             let before_seq = manager.nav_seq(&tab_id);
             native::key(&view, &key).await?;
@@ -1231,6 +1246,7 @@ async fn run(
                 }
                 return Err("no dialog is open in this tab".into());
             };
+            manager.drop_login_capture_for_agent_action(&tab_id);
             if let Some(auth) = dialog.auth {
                 let mut blind_refs: Vec<String> = Vec::new();
                 let creds = if !accept {
@@ -1404,6 +1420,7 @@ async fn run(
                 Some(_) => return Err("since must be \"navigation\"".into()),
             };
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
             let passed = |key: &str| params.get(key).cloned().unwrap_or(Value::Null);
             let mut result = read_records(
                 &view,
@@ -1440,6 +1457,8 @@ async fn run(
             let script = text("script").ok_or("script is required")?;
             let started = Instant::now();
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
+            manager.drop_login_capture_for_agent_action(&tab_id);
             manager
                 .wait_until_loaded(agent_id, &tab_id, LOAD_TIMEOUT)
                 .await;
@@ -1464,7 +1483,8 @@ async fn run(
             })
         }
         "browser.console" => {
-            let (_, view) = target_tab(manager, agent_id, req_tab)?;
+            let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
             read_records(
                 &view,
                 "console",
@@ -1501,6 +1521,7 @@ async fn run(
                 })
                 .transpose()?;
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
             if let Some(fixed) = held {
                 manager
                     .resize_viewport(agent_id, &tab_id, fixed)
@@ -1600,7 +1621,8 @@ async fn run(
             _ => crate::recording::start(manager, agent_id, req_tab, text("path")).await,
         },
         "browser.annotate" => {
-            let (_, view) = target_tab(manager, agent_id, req_tab)?;
+            let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
             let clear = params.get("clear").and_then(Value::as_bool) == Some(true);
             let placing = ["index", "x", "text"]
                 .iter()

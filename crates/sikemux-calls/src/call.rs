@@ -300,6 +300,10 @@ crate::calls! {
     "vaultApprovalAnswer" VaultApprovalAnswer (crate::vault::VaultApprovalAnswerParams) -> ();
     "vaultResolveBrowser" VaultResolveBrowser (crate::vault::VaultResolveBrowserParams) -> crate::vault::VaultResolvedBrowser;
     "vaultStageDocument" VaultStageDocument (crate::vault::VaultStageDocumentParams) -> crate::vault::VaultStagedDocument;
+    "vaultLoginMatch" VaultLoginMatch (crate::vault::VaultLoginMatchParams) -> crate::vault::VaultLoginMatchResult;
+    "vaultLoginUpdate" VaultLoginUpdate (crate::vault::VaultLoginUpdateParams) -> crate::vault::VaultEntrySummary;
+    "vaultNeverList" VaultNeverList (crate::params::NoParams) -> Vec<String>;
+    "vaultNeverSet" VaultNeverSet (crate::vault::VaultNeverSetParams) -> Vec<String>;
     "setPreference" SetPreference (sikemux_view::prefs::PreferenceChange) -> sikemux_view::prefs::Preferences;
     "newTerminal" NewTerminal (crate::spare::NewTerminal) -> String;
     "runCommand" RunCommand (crate::spare::RunCommandParams) -> sikemux_wire::protocol::SessionId;

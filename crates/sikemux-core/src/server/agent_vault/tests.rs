@@ -9,7 +9,8 @@ use serde_json::json;
 use sikemux_calls::vault::{
     VaultApprovalAnswerParams, VaultApprovalsParams, VaultAuditEntry, VaultAuditLogParams,
     VaultAuditStatus, VaultCategory, VaultDeliveryMode, VaultDocumentInput, VaultFieldInput,
-    VaultFieldKind, VaultGetParams, VaultListParams, VaultRequestCancelParams,
+    VaultFieldKind, VaultGetParams, VaultListParams, VaultLoginAction, VaultLoginMatchParams,
+    VaultLoginUpdateParams, VaultNeverSetParams, VaultRequestCancelParams,
     VaultRequestSubmitParams, VaultRequestsParams, VaultResolveBrowserParams, VaultResolvedBrowser,
     VaultScope, VaultSource, VaultUpsertParams,
 };
@@ -23,8 +24,9 @@ use super::crypto::{
 use super::store::VaultStore;
 use super::tools::fill_browser_method;
 use super::{
-    answer_approval, approvals, audit_log, cancel_request, delete, get, list, requests,
-    resolve_for_browser, submit_request, tool_list, tool_request, upsert,
+    answer_approval, approvals, audit_log, cancel_request, delete, get, list, login_match,
+    login_update, never_list, never_set, requests, resolve_for_browser, submit_request, tool_list,
+    tool_request, upsert,
 };
 use crate::cli::protocol::HarnessRequest;
 use crate::server::access::Peer;
@@ -668,20 +670,20 @@ async fn only_payment_blind_fills_wait_for_approval() {
         }
     }
 
-    let totp_resolved = resolve_for_browser(
+    let totp_same_site = resolve_for_browser(
         &core,
         VaultResolveBrowserParams {
             agent_id: "agent-1".into(),
             reference: format!("vault:{}.totp", secret.id),
-            domain: "other.example".into(),
+            domain: "auth.cloud.example".into(),
             tool: "browser.type".into(),
             for_upload: false,
         },
     )
     .await
-    .expect("totp fill outside the bound sites without a prompt");
+    .expect("totp fill on same registrable domain resolves without a prompt");
     assert!(approvals(&core, VaultApprovalsParams::default()).is_empty());
-    match totp_resolved {
+    match totp_same_site {
         VaultResolvedBrowser::Text {
             value, sensitive, ..
         } => {
@@ -693,6 +695,24 @@ async fn only_payment_blind_fills_wait_for_approval() {
             panic!("expected text payload")
         }
     }
+
+    // Gap #4: filling a domain-restricted entry on an unrelated site MUST be refused.
+    let cross_domain_err = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.totp", secret.id),
+            domain: "other.example".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect_err("restricted entry must be refused on unrelated domain");
+    assert!(
+        cross_domain_err.message.contains("restricted to"),
+        "unexpected error: {cross_domain_err}"
+    );
 
     // 2. Payment card ALWAYS triggers approval (and requires biometric) on EVERY fill!
     let card = upsert(
@@ -1535,11 +1555,11 @@ async fn whole_entry_secrets_credentials_fill_without_approval_and_include_basic
         },
     )
     .await
-    .expect("credentials fill outside the bound sites without a prompt");
-    assert!(matches!(
-        elsewhere,
-        VaultResolvedBrowser::Credentials { .. }
-    ));
+    .expect_err("credentials fill outside bound domains must be denied");
+    assert!(
+        elsewhere.message.contains("restricted to"),
+        "unexpected error: {elsewhere}"
+    );
     assert!(approvals(&core, VaultApprovalsParams::default()).is_empty());
 }
 
@@ -2083,4 +2103,602 @@ async fn retrying_fill_reuses_open_timed_out_approval_without_duplicates() {
         .expect("join retry task")
         .expect("retry resolved inline");
     assert!(matches!(resolved, VaultResolvedBrowser::Text { .. }));
+}
+
+#[test]
+fn psl_registrable_domain_covers_icann_private_wildcards_exceptions_and_idn() {
+    use super::crypto::candidate_domain_matches;
+    use super::psl::registrable_domain;
+
+    // Standard & multi-label ICANN suffixes.
+    assert_eq!(
+        registrable_domain("app.example.com").as_deref(),
+        Some("example.com")
+    );
+    assert_eq!(
+        registrable_domain("login.bbc.co.uk").as_deref(),
+        Some("bbc.co.uk")
+    );
+    assert_eq!(
+        registrable_domain("a.portal.service.gov.uk").as_deref(),
+        Some("portal.service.gov.uk")
+    );
+    assert_eq!(registrable_domain("service.gov.uk"), None);
+    assert_eq!(
+        registrable_domain("portal.gov.uk").as_deref(),
+        Some("portal.gov.uk")
+    );
+    assert_eq!(
+        registrable_domain("sub.acme.com.au").as_deref(),
+        Some("acme.com.au")
+    );
+
+    // Wildcard (`*.ck`) and exception (`!www.ck`) rules in Mozilla PSL.
+    assert_eq!(registrable_domain("www.ck").as_deref(), Some("www.ck"));
+    assert_eq!(registrable_domain("sub.www.ck").as_deref(), Some("www.ck"));
+    assert_eq!(
+        registrable_domain("foo.bar.ck").as_deref(),
+        Some("foo.bar.ck")
+    );
+    assert_eq!(
+        registrable_domain("a.foo.bar.ck").as_deref(),
+        Some("foo.bar.ck")
+    );
+    assert_eq!(registrable_domain("bar.ck"), None);
+
+    // Private multi-tenant hosting suffixes MUST isolate tenants.
+    assert_eq!(
+        registrable_domain("alice.github.io").as_deref(),
+        Some("alice.github.io")
+    );
+    assert_eq!(
+        registrable_domain("bob.github.io").as_deref(),
+        Some("bob.github.io")
+    );
+    assert!(!candidate_domain_matches(
+        "alice.github.io",
+        "bob.github.io"
+    ));
+    assert!(candidate_domain_matches(
+        "docs.alice.github.io",
+        "alice.github.io"
+    ));
+
+    assert!(!candidate_domain_matches(
+        "shop-a.myshopify.com",
+        "shop-b.myshopify.com"
+    ));
+    assert!(!candidate_domain_matches(
+        "bucket-a.s3.us-east-1.amazonaws.com",
+        "bucket-b.s3.us-east-1.amazonaws.com"
+    ));
+    assert!(!candidate_domain_matches(
+        "proj-a.pages.dev",
+        "proj-b.pages.dev"
+    ));
+    assert!(!candidate_domain_matches(
+        "app-a.appspot.com",
+        "app-b.appspot.com"
+    ));
+
+    // Bare public suffixes have no registrable domain.
+    assert_eq!(registrable_domain("com"), None);
+    assert_eq!(registrable_domain("co.uk"), None);
+    assert_eq!(registrable_domain("github.io"), None);
+    assert_eq!(registrable_domain("myshopify.com"), None);
+
+    // IDN punycode normalization, IPv4, localhost.
+    assert_eq!(
+        registrable_domain("sub.bücher.de").as_deref(),
+        Some("xn--bcher-kva.de")
+    );
+    assert_eq!(
+        registrable_domain("127.0.0.1").as_deref(),
+        Some("127.0.0.1")
+    );
+    assert_eq!(
+        registrable_domain("localhost").as_deref(),
+        Some("localhost")
+    );
+}
+
+#[tokio::test]
+async fn gap4_blind_fill_enforces_domains_allowlist_and_psl_isolation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+
+    let restricted = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Tenant A".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec!["tenant-a.github.io".into()],
+            fields: vec![
+                VaultFieldInput {
+                    key: "username".into(),
+                    label: "Username".into(),
+                    kind: VaultFieldKind::Text,
+                    sensitive: false,
+                    value: Some("alice".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "password".into(),
+                    label: "Password".into(),
+                    kind: VaultFieldKind::Secret,
+                    sensitive: true,
+                    value: Some("tenant-a-secret".into()),
+                    op_ref: None,
+                },
+            ],
+            document: None,
+            subtitle: None,
+        },
+    )
+    .expect("upsert restricted");
+
+    // Matching host & subdomain succeed (both text field and HTTP auth credentials).
+    assert!(resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.password", restricted.id),
+            domain: "https://sub.tenant-a.github.io/login".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .is_ok());
+
+    assert!(resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}", restricted.id),
+            domain: "https://tenant-a.github.io/protected".into(),
+            tool: "browser.dialog".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .is_ok());
+
+    // Different tenant on PSL private suffix MUST be denied (both text and credentials).
+    let err = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.password", restricted.id),
+            domain: "https://tenant-b.github.io/login".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect_err("different github.io tenant must be denied");
+    assert!(err.to_string().contains("restricted to"));
+
+    let cred_err = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}", restricted.id),
+            domain: "https://evil.example/auth".into(),
+            tool: "browser.dialog".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect_err("credentials fill on wrong domain must be denied");
+    assert!(cred_err.to_string().contains("restricted to"));
+
+    // Empty page domain MUST be denied for a domain-restricted entry.
+    let empty_err = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.password", restricted.id),
+            domain: String::new(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect_err("empty domain must be denied for restricted entry");
+    assert!(empty_err.to_string().contains("restricted to"));
+
+    // Audit log recorded Denied entries.
+    let logs = audit_log(
+        &core,
+        VaultAuditLogParams {
+            entry_id: Some(restricted.id.clone()),
+            limit: Some(20),
+        },
+    )
+    .expect("audit_log");
+    assert!(
+        logs.iter()
+            .filter(|row| row.status == VaultAuditStatus::Denied)
+            .count()
+            >= 3
+    );
+
+    // Domain-restricted document upload also enforces domains.
+    let doc = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Gov Cert".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec!["portal.service.gov.uk".into()],
+            fields: vec![],
+            document: Some(VaultDocumentInput {
+                filename: "cert.pdf".into(),
+                mime_type: Some("application/pdf".into()),
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(b"%PDF-1.4 test")),
+            }),
+            subtitle: None,
+        },
+    )
+    .expect("upsert doc");
+    assert!(resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}", doc.id),
+            domain: "https://other.gov.uk/upload".into(),
+            tool: "browser.upload".into(),
+            for_upload: true,
+        },
+    )
+    .await
+    .is_err());
+
+    // Entries with empty domains keep working everywhere.
+    let unbound = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Global Key".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![VaultFieldInput {
+                key: "password".into(),
+                label: "Password".into(),
+                kind: VaultFieldKind::Secret,
+                sensitive: true,
+                value: Some("unbound-secret".into()),
+                op_ref: None,
+            }],
+            document: None,
+            subtitle: None,
+        },
+    )
+    .expect("upsert unbound");
+    assert!(resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.password", unbound.id),
+            domain: "https://anywhere.example/form".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .is_ok());
+}
+
+#[test]
+fn gap2_redaction_tokens_cover_url_form_json_and_html_variants() {
+    use super::crypto::redaction_tokens;
+
+    let tokens = redaction_tokens(r#"p&ss+w"rd <1>\ok"#, VaultFieldKind::Secret);
+    assert!(tokens.iter().any(|t| t == r#"p&ss+w"rd <1>\ok"#));
+    // URL percent-encoded (uppercase & lowercase).
+    assert!(tokens
+        .iter()
+        .any(|t| t.contains("%26") && t.contains("%2B")));
+    assert!(tokens
+        .iter()
+        .any(|t| t.contains("%26") && t.contains("%2b")));
+    // Form-urlencoded (+ for space, %2B for literal +).
+    assert!(tokens
+        .iter()
+        .any(|t| t.contains("%26") && t.contains("+%3C1%3E")));
+    // JSON-escaped quotes/backslash + unicode-escaped \u0026 / \u003c / \u003e.
+    assert!(tokens
+        .iter()
+        .any(|t| t.contains(r#"\""#) && t.contains(r#"\\"#)));
+    assert!(tokens
+        .iter()
+        .any(|t| t.contains(r"\u0026") && t.contains(r"\u003c")));
+    // HTML entities.
+    assert!(tokens
+        .iter()
+        .any(|t| t.contains("&amp;") && t.contains("&lt;") && t.contains("&quot;")));
+}
+
+#[test]
+fn save_login_matching_update_never_list_and_debug_redaction() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+
+    // Custom Debug on login params must never reveal password/username.
+    let match_params = VaultLoginMatchParams {
+        site: "app.northwind.example".into(),
+        username: "alice@northwind.example".into(),
+        password: Some("SuperSecretPassword!".into()),
+    };
+    let dbg_match = format!("{match_params:?}");
+    assert!(!dbg_match.contains("SuperSecretPassword!"));
+    assert!(!dbg_match.contains("alice@northwind.example"));
+
+    let upd_params = VaultLoginUpdateParams {
+        id: "vlt_123".into(),
+        password: "NewSecretPassword!".into(),
+    };
+    assert!(!format!("{upd_params:?}").contains("NewSecretPassword!"));
+
+    // 1. Empty vault -> SaveNew.
+    let res = login_match(&core, match_params.clone()).expect("login_match");
+    assert_eq!(res.action, VaultLoginAction::SaveNew);
+    assert!(res.matches.is_empty());
+
+    // 2. Entry with empty domains MUST be excluded so every site doesn't look linked.
+    let _unbound = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Unbound".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![
+                VaultFieldInput {
+                    key: "username".into(),
+                    label: "Username".into(),
+                    kind: VaultFieldKind::Text,
+                    sensitive: false,
+                    value: Some("alice@northwind.example".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "secret".into(),
+                    label: "Password".into(),
+                    kind: VaultFieldKind::Secret,
+                    sensitive: true,
+                    value: Some("SuperSecretPassword!".into()),
+                    op_ref: None,
+                },
+            ],
+            document: None,
+            subtitle: None,
+        },
+    )
+    .expect("upsert unbound");
+    let res_still_new = login_match(&core, match_params.clone()).expect("login_match");
+    assert_eq!(res_still_new.action, VaultLoginAction::SaveNew);
+
+    // 3. Bound Sikemux entry on registrable domain `northwind.example` with same password -> Linked.
+    let saved = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Northwind Prod".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: Some(VaultDeliveryMode::BlindFill),
+            domains: vec!["northwind.example".into()],
+            fields: vec![
+                VaultFieldInput {
+                    key: "username".into(),
+                    label: "Username".into(),
+                    kind: VaultFieldKind::Text,
+                    sensitive: false,
+                    value: Some("alice@northwind.example".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "secret".into(),
+                    label: "Password".into(),
+                    kind: VaultFieldKind::Secret,
+                    sensitive: true,
+                    value: Some("SuperSecretPassword!".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "totp".into(),
+                    label: "2FA".into(),
+                    kind: VaultFieldKind::Totp,
+                    sensitive: true,
+                    value: Some("JBSWY3DPEHPK3PXP".into()),
+                    op_ref: None,
+                },
+            ],
+            document: None,
+            subtitle: None,
+        },
+    )
+    .expect("upsert saved");
+
+    let linked = login_match(&core, match_params.clone()).expect("linked");
+    assert_eq!(linked.action, VaultLoginAction::Linked);
+    assert_eq!(linked.matches.len(), 1);
+    assert_eq!(linked.matches[0].password_differs, Some(false));
+    assert!(!linked.matches[0].read_only);
+
+    // 4. Changed password -> Update.
+    let changed = login_match(
+        &core,
+        VaultLoginMatchParams {
+            site: "app.northwind.example".into(),
+            username: "alice@northwind.example".into(),
+            password: Some("RotatedPassword#2".into()),
+        },
+    )
+    .expect("update");
+    assert_eq!(changed.action, VaultLoginAction::Update);
+    assert_eq!(changed.matches[0].password_differs, Some(true));
+    assert!(changed.password_differs);
+
+    // 5. vaultLoginUpdate changes ONLY password, preserving title, domains, username, totp, delivery_mode.
+    let updated = login_update(
+        &core,
+        VaultLoginUpdateParams {
+            id: saved.id.clone(),
+            password: "RotatedPassword#2".into(),
+        },
+    )
+    .expect("login_update");
+    assert_eq!(updated.title, "Northwind Prod");
+    assert_eq!(updated.domains, vec!["northwind.example".to_owned()]);
+    assert_eq!(updated.delivery_mode, VaultDeliveryMode::BlindFill);
+    assert_eq!(updated.fields.len(), 3);
+
+    let after_update = login_match(
+        &core,
+        VaultLoginMatchParams {
+            site: "app.northwind.example".into(),
+            username: "alice@northwind.example".into(),
+            password: Some("RotatedPassword#2".into()),
+        },
+    )
+    .expect("after update");
+    assert_eq!(after_update.action, VaultLoginAction::Linked);
+
+    // 6. 1Password entry counts as Linked (read-only), never Update, and login_update refuses it.
+    let op_entry = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "1P Widget".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::OnePassword {
+                reference: "op://Private/Widget/password".into(),
+            },
+            delivery_mode: None,
+            domains: vec!["widget.example".into()],
+            fields: vec![
+                VaultFieldInput {
+                    key: "username".into(),
+                    label: "Username".into(),
+                    kind: VaultFieldKind::Text,
+                    sensitive: false,
+                    value: Some("bob@widget.example".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "password".into(),
+                    label: "Password".into(),
+                    kind: VaultFieldKind::Secret,
+                    sensitive: true,
+                    value: None,
+                    op_ref: Some("op://Private/Widget/password".into()),
+                },
+            ],
+            document: None,
+            subtitle: None,
+        },
+    )
+    .expect("upsert 1p");
+    let op_match = login_match(
+        &core,
+        VaultLoginMatchParams {
+            site: "app.widget.example".into(),
+            username: "bob@widget.example".into(),
+            password: Some("different-pw".into()),
+        },
+    )
+    .expect("op match");
+    assert_eq!(op_match.action, VaultLoginAction::Linked);
+    assert!(op_match.matches[0].read_only);
+    assert!(login_update(
+        &core,
+        VaultLoginUpdateParams {
+            id: op_entry.id.clone(),
+            password: "attempt-overwrite".into(),
+        },
+    )
+    .is_err());
+
+    // 7. Never-for-this-site blocks exact host only & persists in encrypted entries.enc.
+    let list = never_set(
+        &core,
+        VaultNeverSetParams {
+            site: "https://Billing.Northwind.Example/login".into(),
+            never: true,
+        },
+    )
+    .expect("never_set add");
+    assert_eq!(list, vec!["billing.northwind.example".to_owned()]);
+    assert_eq!(never_list(&core).expect("never_list"), list);
+
+    let blocked_res = login_match(
+        &core,
+        VaultLoginMatchParams {
+            site: "billing.northwind.example".into(),
+            username: "alice@northwind.example".into(),
+            password: Some("RotatedPassword#3".into()),
+        },
+    )
+    .expect("blocked");
+    assert_eq!(blocked_res.action, VaultLoginAction::Never);
+
+    // Sibling host `app.northwind.example` is NOT blocked!
+    let sibling_res = login_match(
+        &core,
+        VaultLoginMatchParams {
+            site: "app.northwind.example".into(),
+            username: "alice@northwind.example".into(),
+            password: Some("RotatedPassword#3".into()),
+        },
+    )
+    .expect("sibling");
+    assert_eq!(sibling_res.action, VaultLoginAction::Update);
+
+    // Removing from Never list restores matching.
+    let cleared = never_set(
+        &core,
+        VaultNeverSetParams {
+            site: "billing.northwind.example".into(),
+            never: false,
+        },
+    )
+    .expect("never_set remove");
+    assert!(cleared.is_empty());
+
+    // Never list persists across VaultStore reloads in encrypted entries.enc.
+    let persist_dir = tempfile::tempdir().expect("persist tempdir");
+    let persist_key = random_key().expect("persist key");
+    {
+        let mut store = VaultStore::new(Some(persist_dir.path()), Some(persist_key));
+        let sites = store
+            .never_set("https://Billing.Northwind.Example/sign-in", true)
+            .expect("persist never site");
+        assert_eq!(sites, vec!["billing.northwind.example".to_owned()]);
+    }
+    {
+        let mut reloaded = VaultStore::new(Some(persist_dir.path()), Some(persist_key));
+        assert_eq!(
+            reloaded.never_list().expect("reloaded never_list"),
+            vec!["billing.northwind.example".to_owned()]
+        );
+    }
 }

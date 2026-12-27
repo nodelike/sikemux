@@ -29,6 +29,8 @@ pub(super) async fn select_option(
 ) -> Result<Value, String> {
     let req_tab = requested_tab(params);
     let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+    manager.guard_signing_in(&tab_id)?;
+    manager.drop_login_capture_for_agent_action(&tab_id);
     let raw_value = params
         .get("value")
         .or_else(|| params.get("option"))
@@ -127,6 +129,8 @@ pub(super) async fn download_asset(
 ) -> Result<Value, String> {
     let req_tab = requested_tab(params);
     let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+    manager.guard_signing_in(&tab_id)?;
+    manager.drop_login_capture_for_agent_action(&tab_id);
     let raw_url = params
         .get("url")
         .and_then(Value::as_str)
@@ -375,7 +379,9 @@ pub(super) async fn step(
     params: &Value,
 ) -> Result<Value, String> {
     let (tab_id, view) = target_tab(manager, agent_id, tab_id)?;
+    manager.guard_signing_in(&tab_id)?;
     crate::person::leave_be(&tab_id)?;
+    manager.drop_login_capture_for_agent_action(&tab_id);
     let mut acting = super::ActingGuard::new(manager, agent_id);
     acting.mark_tab(Some(&tab_id));
     let started = Instant::now();

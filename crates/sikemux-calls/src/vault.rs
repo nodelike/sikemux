@@ -624,3 +624,85 @@ pub enum VaultResolvedBrowser {
         delivery_mode: VaultDeliveryMode,
     },
 }
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultLoginMatchParams {
+    pub site: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for VaultLoginMatchParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultLoginMatchParams")
+            .field("site", &self.site)
+            .field("username", &"[REDACTED]")
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VaultLoginAction {
+    SaveNew,
+    Update,
+    Linked,
+    Never,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultLoginCandidate {
+    pub id: String,
+    pub title: String,
+    pub scope: VaultScope,
+    pub source: VaultSource,
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username_hint: Option<String>,
+    pub username_matches: bool,
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_differs: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultLoginMatchResult {
+    pub site: String,
+    pub never: bool,
+    pub action: VaultLoginAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_entry_id: Option<String>,
+    pub password_differs: bool,
+    #[serde(default)]
+    pub matches: Vec<VaultLoginCandidate>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultLoginUpdateParams {
+    pub id: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for VaultLoginUpdateParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultLoginUpdateParams")
+            .field("id", &self.id)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultNeverSetParams {
+    pub site: String,
+    pub never: bool,
+}

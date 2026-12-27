@@ -1351,3 +1351,358 @@ fn preview_content_audit_catches_wall_of_text_wide_tables_and_code_path_jargon()
         .iter()
         .any(|w| w["kind"] == "codePathJargon" && w["count"] == 4));
 }
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn gap2_redact_text_and_value_catch_encoded_password_variants_without_corrupting_normal_text() {
+    let secrets = vec![r#"p&ss+w"rd <1>\ok"#.to_owned()];
+    let mut payload = json!({
+        "calls": [
+            {
+                "method": "POST",
+                "url": "https://app.example/api/login",
+                "requestBody": "email=alice%40example.com&pw=p%26ss%2Bw%22rd+%3C1%3E%5Cok",
+            },
+            {
+                "method": "POST",
+                "url": "https://app.example/api/login-lower",
+                "requestBody": "pw=p%26ss%2bw%22rd%20%3c1%3e%5cok",
+            },
+            {
+                "method": "POST",
+                "url": "https://app.example/api/json",
+                "requestBody": r#"{"email":"alice@example.com","pw":"p&ss+w\"rd <1>\\ok"}"#,
+            },
+            {
+                "method": "POST",
+                "url": "https://app.example/api/json-unicode",
+                "requestBody": r#"{"pw":"p\u0026ss+w\"rd \u003c1\u003e\\ok"}"#,
+            },
+            {
+                "method": "GET",
+                "url": "https://app.example/echo",
+                "body": "<div>p&amp;ss+w&quot;rd &lt;1&gt;\\ok</div>",
+            },
+        ],
+        "normalText": "alice@example.com signed in with 200 OK & zero errors",
+    });
+
+    redact_value(&mut payload, &secrets);
+
+    let serialized = serde_json::to_string(&payload).unwrap();
+    for leaked in [
+        "p%26ss",
+        "p&amp;ss",
+        r"p\u0026ss",
+        r#"p&ss+w\"rd"#,
+        "w%22rd",
+        "%5Cok",
+        "%5cok",
+    ] {
+        assert!(
+            !serialized.contains(leaked),
+            "encoded secret fragment {leaked:?} leaked in {serialized}"
+        );
+    }
+    assert_eq!(
+        payload["normalText"].as_str(),
+        Some("alice@example.com signed in with 200 OK & zero errors")
+    );
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn gap3_page_js_masks_password_even_after_show_password_toggle_and_in_names() {
+    let rt = rquickjs::Runtime::new().unwrap();
+    let ctx = rquickjs::Context::full(&rt).unwrap();
+
+    let raw: String = ctx.with(|ctx| {
+        let harness = format!(
+            r##"(() => {{
+                const listeners = {{}};
+                const attrs = {{ type: "password", id: "pw", name: "password", placeholder: "Password" }};
+                const doc = {{
+                    title: "Sign in",
+                    readyState: "complete",
+                    defaultView: null,
+                    addEventListener: (ev, fn) => {{ (listeners[ev] = listeners[ev] || []).push(fn); }},
+                    querySelectorAll: () => [pw],
+                    querySelector: (sel) => (sel === "#pw" ? pw : null),
+                    elementFromPoint: () => pw,
+                    elementsFromPoint: () => [pw],
+                    createTreeWalker: (_root, what) => {{
+                        let sent = false;
+                        return {{ nextNode: () => (what === 4 || sent ? null : ((sent = true), pw)) }};
+                    }},
+                }};
+                const pw = {{
+                    tagName: "INPUT",
+                    nodeType: 1,
+                    type: "password",
+                    value: "MyTopS3cr3t!",
+                    disabled: false,
+                    readOnly: false,
+                    hidden: false,
+                    isConnected: true,
+                    labels: [],
+                    innerText: "",
+                    textContent: "",
+                    parentElement: null,
+                    children: [],
+                    ownerDocument: doc,
+                    getRootNode: () => doc,
+                    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+                    setAttribute: (k, v) => {{ attrs[k] = String(v); }},
+                    hasAttribute: (k) => k in attrs,
+                    matches: (sel) => sel.includes("input") || sel === "#pw",
+                    closest: () => null,
+                    querySelectorAll: () => [],
+                    getBoundingClientRect: () => ({{ left: 10, top: 10, right: 210, bottom: 40, width: 200, height: 30 }}),
+                }};
+                const docEl = {{
+                    tagName: "HTML",
+                    nodeType: 1,
+                    scrollWidth: 1000,
+                    scrollHeight: 800,
+                    clientWidth: 1000,
+                    clientHeight: 800,
+                    ownerDocument: doc,
+                    getRootNode: () => doc,
+                    contains: () => true,
+                    getBoundingClientRect: () => ({{ left: 0, top: 0, width: 1000, height: 800 }}),
+                }};
+                const body = {{
+                    tagName: "BODY",
+                    nodeType: 1,
+                    innerText: "Sign in",
+                    textContent: "Sign in",
+                    scrollWidth: 1000,
+                    scrollHeight: 800,
+                    children: [pw],
+                    ownerDocument: doc,
+                    getRootNode: () => doc,
+                    querySelectorAll: () => [pw],
+                    contains: () => true,
+                    getBoundingClientRect: () => ({{ left: 0, top: 0, width: 1000, height: 800 }}),
+                }};
+                doc.documentElement = docEl;
+                doc.body = body;
+                doc.activeElement = pw;
+                doc.defaultView = globalThis;
+                globalThis.window = globalThis;
+                globalThis.addEventListener = () => {{}};
+                globalThis.removeEventListener = () => {{}};
+                globalThis.innerWidth = 1000;
+                globalThis.innerHeight = 800;
+                globalThis.scrollX = 0;
+                globalThis.scrollY = 0;
+                globalThis.NodeFilter = {{ SHOW_ELEMENT: 1, SHOW_TEXT: 4 }};
+                globalThis.Node = {{ ELEMENT_NODE: 1, TEXT_NODE: 3 }};
+                globalThis.Element = function() {{}};
+                globalThis.HTMLElement = function() {{}};
+                globalThis.ShadowRoot = function() {{}};
+                globalThis.CSS = {{ escape: (s) => s }};
+                globalThis.getComputedStyle = () => ({{ display: "block", visibility: "visible", opacity: "1", pointerEvents: "auto" }});
+                globalThis.MutationObserver = class {{
+                    constructor(cb) {{ this.cb = cb; }}
+                    observe() {{}}
+                }};
+                globalThis.document = doc;
+                globalThis.location = {{ href: "https://app.example/login", origin: "https://app.example" }};
+
+                {PAGE_SCRIPT}
+
+                // Simulate human typing while type="password" so page.js latches it into blindElements.
+                for (const fn of listeners.input || []) {{
+                    fn({{ target: pw, composedPath: () => [pw] }});
+                }}
+
+                // Now simulate clicking the site's "Show password" toggle: type becomes "text"!
+                pw.type = "text";
+                pw.setAttribute("type", "text");
+
+                const st = window.__sikemux.state(true, null, false);
+                const ext = window.__sikemux.extract("#pw", null);
+                const found = window.__sikemux.find("MyTopS3cr3t!", null);
+                const val = window.__sikemux.valueOf({{ selector: "#pw" }});
+                return JSON.stringify({{ st, ext, found, val }});
+            }})()"##
+        );
+        ctx.eval::<String, _>(harness.as_str()).unwrap_or_else(|e| {
+            let caught = ctx.catch();
+            panic!("QuickJS error {e:?}: {:?}", caught);
+        })
+    });
+
+    assert!(
+        !raw.contains("MyTopS3cr3t!"),
+        "Gap #3 regression: toggled password field leaked in page.js snapshot: {raw}"
+    );
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["val"]["value"], json!("••••••••••••"));
+    assert_eq!(parsed["val"]["valueLength"], json!(12));
+    assert_eq!(parsed["found"]["matches"], json!(0));
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn gap1_recorder_js_scrubs_password_fields_in_fetch_and_xhr_request_bodies() {
+    let rt = rquickjs::Runtime::new().unwrap();
+    let ctx = rquickjs::Context::full(&rt).unwrap();
+
+    let raw: String = ctx.with(|ctx| {
+        let harness = format!(
+            r#"(() => {{
+                globalThis.window = globalThis;
+                globalThis.top = globalThis;
+                globalThis.console = {{ log() {{}}, info() {{}}, warn() {{}}, error() {{}}, debug() {{}} }};
+                globalThis.location = {{ href: "https://app.example/login", origin: "https://app.example" }};
+                globalThis.performance = {{ now: () => 10 }};
+                globalThis.addEventListener = () => {{}};
+                globalThis.URLSearchParams = class {{
+                    constructor(init) {{
+                        this._pairs = [];
+                        if (typeof init === "string") {{
+                            for (const part of init.split("&")) {{
+                                if (!part) continue;
+                                const i = part.indexOf("=");
+                                const k = decodeURIComponent(i >= 0 ? part.slice(0, i) : part);
+                                const v = decodeURIComponent(i >= 0 ? part.slice(i + 1) : "");
+                                this._pairs.push([k, v]);
+                            }}
+                        }}
+                    }}
+                    keys() {{ return this._pairs.map(([k]) => k); }}
+                    getAll(key) {{ return this._pairs.filter(([k]) => k === key).map(([, v]) => v); }}
+                    set(key, val) {{
+                        let replaced = false;
+                        this._pairs = this._pairs.filter(([k]) => {{
+                            if (k !== key) return true;
+                            if (!replaced) {{ replaced = true; return true; }}
+                            return false;
+                        }}).map(([k, v]) => (k === key ? [k, val] : [k, v]));
+                        if (!replaced) this._pairs.push([key, val]);
+                    }}
+                    toString() {{
+                        return this._pairs.map(([k, v]) => `${{encodeURIComponent(k)}}=${{encodeURIComponent(v)}}`).join("&");
+                    }}
+                }};
+                globalThis.fetch = () => Promise.resolve({{
+                    status: 200,
+                    statusText: "OK",
+                    headers: {{ get: () => "application/json" }},
+                    clone: () => ({{ text: () => Promise.resolve("{{\"ok\":true}}") }}),
+                }});
+                class MockXhr {{
+                    open() {{}}
+                    setRequestHeader() {{}}
+                    abort() {{}}
+                    addEventListener() {{}}
+                    send() {{}}
+                }}
+                globalThis.XMLHttpRequest = MockXhr;
+
+                {RECORDER_SCRIPT}
+
+                window.fetch("https://app.example/api/login", {{
+                    method: "POST",
+                    body: JSON.stringify({{ email: "alice@example.com", password: "PlainJsonSecret!" }}),
+                }});
+                const xhr = new XMLHttpRequest();
+                xhr.open("POST", "https://app.example/api/form");
+                xhr.send("username=alice&password=FormEncodedSecret%261");
+
+                const records = ({RECORDS_SCRIPT});
+                return JSON.stringify(records.network(10, null, null, null, null));
+            }})()"#,
+            RECORDER_SCRIPT = crate::RECORDER_SCRIPT,
+            RECORDS_SCRIPT = crate::RECORDS_SCRIPT,
+        );
+        ctx.eval::<String, _>(harness.as_str()).unwrap()
+    });
+
+    assert!(
+        !raw.contains("PlainJsonSecret!"),
+        "JSON password leaked in recorder.js: {raw}"
+    );
+    assert!(
+        !raw.contains("FormEncodedSecret"),
+        "form password leaked in recorder.js: {raw}"
+    );
+    assert!(raw.contains("alice@example.com"));
+    assert!(raw.contains("username=alice"));
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn gap1_browser_manager_records_typed_password_variants_and_guards_signing_in() {
+    use std::sync::Arc;
+
+    struct DummyHost;
+    impl crate::Host for DummyHost {
+        fn window(&self) -> Result<crate::ParentView, String> {
+            Err("no window".into())
+        }
+        fn state_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn cache_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn videos_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn tabs_changed(&self) {}
+        fn downloaded(&self, _download: &crate::BrowserDownload) {}
+        fn acting(&self, _agent_id: &str) {}
+        fn shortcut(&self, _shortcut: crate::BrowserShortcut) {}
+    }
+
+    let manager = BrowserManager::new(Arc::new(DummyHost));
+    let tab_id = "tab-gap1-test";
+    crate::person::note_typed_for_test(tab_id);
+
+    manager.handle_login_message(
+        "agent-1",
+        tab_id,
+        "https://app.example.com/login".into(),
+        true,
+        false,
+        &json!({
+            "kind": "typing",
+            "hasValue": true,
+            "password": "P@ss&word+1",
+            "username": "alice@example.com",
+            "title": "Sign in",
+        })
+        .to_string(),
+    );
+
+    assert!(manager.is_signing_in(tab_id));
+    assert!(manager.guard_signing_in(tab_id).is_err());
+
+    let secrets = manager.blind_secrets_for("agent-1", Some(tab_id));
+    assert!(secrets.iter().any(|s| s == "P@ss&word+1"));
+    assert!(secrets.iter().any(|s| s.contains("%26")));
+
+    let mut net_payload = json!({
+        "calls": [
+            { "requestBody": "pw=P%40ss%26word%2B1" },
+            { "requestBody": r#"{"pw":"P@ss\u0026word+1"}"# },
+        ]
+    });
+    redact_value(&mut net_payload, &secrets);
+    let dumped = serde_json::to_string(&net_payload).unwrap();
+    assert!(!dumped.contains("P%40ss"));
+    assert!(!dumped.contains(r"P@ss\u0026"));
+
+    // Agent action drops pending login capture, clears signing-in guard, and KEEPS redaction tokens.
+    manager.drop_login_capture_for_agent_action(tab_id);
+    assert!(!manager.is_signing_in(tab_id));
+    assert!(manager.pending_login_offer(tab_id).is_none());
+    assert!(!manager
+        .blind_secrets_for("agent-1", Some(tab_id))
+        .is_empty());
+
+    crate::person::release_person_lock(tab_id);
+}

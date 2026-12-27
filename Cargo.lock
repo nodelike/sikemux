@@ -10561,6 +10561,7 @@ dependencies = [
  "workspace-hack",
  "wry",
  "x11",
+ "zeroize",
 ]
 
 [[package]]
