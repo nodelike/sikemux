@@ -962,16 +962,36 @@ pub async fn refresh(core: &Core) {
     refresh_on(core, &core.servers().primary()).await;
 }
 
-/// Reads `server`'s orgs again, then wakes the org vaults sync.
+/// Reads `server`'s orgs again with their logos, then wakes the org vaults sync.
 pub async fn refresh_on(core: &Core, server: &ServerContext) {
+    if let Some(orgs) = read_on(core, server).await {
+        fetch_logos_on(core, server, orgs).await;
+    }
+}
+
+/// The orgs just read from a server, whose logos may still be missing here.
+pub struct FreshOrgs {
+    dir: PathBuf,
+    orgs: Vec<OrgMembership>,
+}
+
+/// Fetches the logos of `fresh` that this host lacks.
+pub async fn fetch_logos_on(core: &Core, server: &ServerContext, fresh: FreshOrgs) {
+    if sync_logos_on(server, &fresh.dir, &fresh.orgs).await {
+        super::show_on(core, server).await;
+    }
+}
+
+/// Reads `server`'s orgs again without waiting for their logos.
+pub async fn read_on(core: &Core, server: &ServerContext) -> Option<FreshOrgs> {
     let (Some(user_id), Some(dir)) = (server.remote.owner(), folder_for(core, server)) else {
         core.vault().orgs().wake();
-        return;
+        return None;
     };
     let Ok(answer) = host_send_any_on(server, Method::GET, PATH, None).await else {
         server.account.set_orgs_policy_reachable(false);
         core.vault().orgs().wake();
-        return;
+        return None;
     };
     let status = answer.status();
     let kept_at = dir.join(FILE);
@@ -990,17 +1010,17 @@ pub async fn refresh_on(core: &Core, server: &ServerContext) {
             let Ok(bytes) = answer.bytes().await else {
                 server.account.set_orgs_policy_reachable(false);
                 core.vault().orgs().wake();
-                return;
+                return None;
             };
             let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
                 server.account.set_orgs_policy_reachable(false);
                 core.vault().orgs().wake();
-                return;
+                return None;
             };
             let Ok(parsed) = serde_json::from_value::<OrgMemberships>(raw.clone()) else {
                 server.account.set_orgs_policy_reachable(false);
                 core.vault().orgs().wake();
-                return;
+                return None;
             };
             let policies = extract_autonomy_policies(&raw, Some(now_unix_secs()));
             let policy_map: HashMap<String, OrgAutonomyPolicyRecord> = policies
@@ -1050,16 +1070,13 @@ pub async fn refresh_on(core: &Core, server: &ServerContext) {
             }
             server.account.set_orgs_policy_reachable(false);
             core.vault().orgs().wake();
-            return;
+            return None;
         }
     };
     super::show_on(core, server).await;
-    if let Some(fresh) = fresh {
-        if sync_logos_on(server, &dir, &fresh.orgs).await {
-            super::show_on(core, server).await;
-        }
-    }
     core.vault().orgs().wake();
+    let orgs = fresh?.orgs;
+    Some(FreshOrgs { dir, orgs })
 }
 
 #[cfg(test)]

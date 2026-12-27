@@ -919,6 +919,7 @@ fn host_summaries_surface_auth_expired_instead_of_ok() {
 async fn custom_model_provider_auth_error_does_not_poison_host_cli_auth_expired() {
     use crate::server::activity::{Activity, ActivityCore};
     use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
     use crate::server::ServerCore;
 
     let dir = tempfile::tempdir().unwrap();

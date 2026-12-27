@@ -150,7 +150,9 @@ struct ShellTarget {
 /// The project in front, by id, with its resolved CWD and name.
 fn front_project(core: &Core) -> Option<ShellTarget> {
     let id = super::layout::front_project(core)?;
-    project_target(core, &id)
+    project_target(core, &id).filter(|target| {
+        super::yolo_policy::kept_elsewhere(core, Path::new(&target.project_path)).is_none()
+    })
 }
 
 /// Resolves a project's default new-terminal CWD deterministically:

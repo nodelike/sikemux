@@ -358,9 +358,7 @@ pub(super) async fn run(
                 let provider = launch.model_provider.as_deref();
                 let model = launch.model.as_deref();
                 let cli_refused =
-                    super::yolo_policy::check_cli_provider(&core, &launch.cwd, &launch.provider)
-                        .denied_reason()
-                        .map(str::to_owned);
+                    super::yolo_policy::refuses_agent(&core, &launch.cwd, &launch.provider);
                 let refused = cli_refused
                     .or_else(|| super::org_routes::refused(&core, &launch.cwd, provider, model));
                 let (clamped_mode, _) =

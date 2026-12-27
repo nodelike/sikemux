@@ -207,7 +207,10 @@ pub(crate) async fn sign_in_finish(
     let server = resolve_server(core, &params.server_id)?;
     let _account = account::sign_in_finished_on(&server).await?;
     // Whoever waited for this asks for the organizations' projects next.
-    account::refresh_orgs_on(core, &server).await;
+    if let Some(orgs) = account::read_orgs_on(core, &server).await {
+        let (core, server) = (core.clone(), server.clone());
+        tokio::spawn(async move { account::fetch_org_logos_on(&core, &server, orgs).await });
+    }
     hooks::connect_on(core, server.clone());
     core.changed(What::Read(Topic::Account));
     Ok(server.to_view())

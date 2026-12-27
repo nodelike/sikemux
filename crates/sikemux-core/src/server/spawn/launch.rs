@@ -245,11 +245,9 @@ pub(crate) struct ForHost {
 
 pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, String> {
     let _one_at_a_time = core.harness().spawning.one_at_a_time();
-    if let Some(reason) =
-        crate::server::yolo_policy::check_cli_provider(core, &plan.cwd, &plan.provider)
-            .denied_reason()
+    if let Some(reason) = crate::server::yolo_policy::refuses_agent(core, &plan.cwd, &plan.provider)
     {
-        return Err(reason.to_owned());
+        return Err(reason);
     }
     let lead = Lead {
         provider: String::new(),
@@ -463,10 +461,8 @@ pub(super) fn start(
         .or_else(|| helper.as_ref().map(|helper| helper.agent.clone()))
         .or_else(|| lead.cli().map(str::to_owned))
         .ok_or("cli must name the agent to start, such as claude or codex")?;
-    if let Some(reason) =
-        crate::server::yolo_policy::check_cli_provider(core, &cwd, &provider).denied_reason()
-    {
-        return Err(reason.to_owned());
+    if let Some(reason) = crate::server::yolo_policy::refuses_agent(core, &cwd, &provider) {
+        return Err(reason);
     }
     if let (Some(model), None) = (&model, &named_provider) {
         known_model(core, &provider, model)?;

@@ -318,8 +318,10 @@ pub(crate) enum CatalogFetch {
         catalog: OrgCatalogResponse,
         etag: Option<String>,
     },
-    /// The server answered that this organization has no catalog for this person.
-    Refused(CoreError),
+    /// The server answered that this organization keeps no catalog.
+    Missing(CoreError),
+    /// The server will not show this person the organization's catalog.
+    Forbidden(CoreError),
 }
 
 /// Fetches `GET /ee/v1/orgs/:orgId/catalog` with optional `If-None-Match`, honoring `304 Not Modified`.
@@ -368,9 +370,10 @@ pub(crate) async fn fetch_catalog_if_modified(
             format!("the accounts server answered {status}: {trimmed}")
         });
         return match status {
-            reqwest::StatusCode::PAYMENT_REQUIRED
-            | reqwest::StatusCode::FORBIDDEN
-            | reqwest::StatusCode::NOT_FOUND => Ok(CatalogFetch::Refused(error)),
+            reqwest::StatusCode::FORBIDDEN => Ok(CatalogFetch::Forbidden(error)),
+            reqwest::StatusCode::PAYMENT_REQUIRED | reqwest::StatusCode::NOT_FOUND => {
+                Ok(CatalogFetch::Missing(error))
+            }
             _ => Err(error),
         };
     }
@@ -1115,6 +1118,14 @@ pub async fn scan_and_link(
     }
     let expanded_root = sikemux_process::paths::expand_home(&raw_root);
     let max_depth = params.max_depth.unwrap_or(3).min(6) as usize;
+    let only = match params.project_id.as_deref() {
+        Some(id) => Some(
+            (core.workspaces().project_by_path_or_id(id))
+                .map(|project| project.id)
+                .ok_or_else(|| CoreError::from("that project is no longer on this host"))?,
+        ),
+        None => None,
+    };
     let org_filter = match params
         .org_id
         .as_deref()
@@ -1207,11 +1218,12 @@ pub async fn scan_and_link(
                 };
                 for (org_id, org_project_id, org_repo_id, repo_alias) in targets {
                     let Some(local_project) = projects.iter_mut().find(|p| {
-                        p.org_project.as_ref().is_some_and(|link| {
-                            link.is_active()
-                                && sync::org_ids_match(&link.org_id, org_id)
-                                && link.org_project_id == *org_project_id
-                        })
+                        only.as_ref().is_none_or(|only| *only == p.id)
+                            && p.org_project.as_ref().is_some_and(|link| {
+                                link.is_active()
+                                    && sync::org_ids_match(&link.org_id, org_id)
+                                    && link.org_project_id == *org_project_id
+                            })
                     }) else {
                         continue;
                     };
@@ -1307,77 +1319,92 @@ struct ScannedGitRepo {
     remotes: Vec<(String, String)>,
 }
 
+/// Folders one scan looks into before it stops, so choosing a home folder still ends quickly.
+const SCAN_FOLDER_LIMIT: usize = 20_000;
+
+/// Finds git checkouts under `root`, nearest first, without following links. A linked worktree
+/// counts as one, after the main checkouts, so it is linked only when nothing better matches.
 fn scan_git_repos_under(root: &Path, max_depth: usize) -> Vec<ScannedGitRepo> {
-    let mut visited = HashSet::new();
+    let home =
+        std::env::home_dir().map(|home| sikemux_process::files::real_path(&home).unwrap_or(home));
     let mut found = Vec::new();
-    scan_git_repos_rec(root, 0, max_depth, &mut visited, &mut found);
-    found.sort_by(|a, b| a.path.cmp(&b.path));
-    found
+    let mut waiting = std::collections::VecDeque::from([(root.to_path_buf(), 0)]);
+    let mut looked = 0;
+    while let Some((dir, depth)) = waiting.pop_front() {
+        looked += 1;
+        if looked > SCAN_FOLDER_LIMIT {
+            break;
+        }
+        if let Ok(git) = std::fs::symlink_metadata(dir.join(".git")) {
+            found.push((
+                git.is_file(),
+                ScannedGitRepo {
+                    remotes: collect_repo_normalized_remotes(&dir),
+                    path: dir,
+                },
+            ));
+            continue;
+        }
+        if depth >= max_depth {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let at_home = home.as_ref() == Some(&dir);
+        waiting.extend(
+            (entries.filter_map(Result::ok))
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .filter(|entry| {
+                    !should_skip_scan_dir(&entry.file_name().to_string_lossy(), at_home)
+                })
+                .map(|entry| (entry.path(), depth + 1)),
+        );
+    }
+    found.sort_by(|a, b| (a.0, &a.1.path).cmp(&(b.0, &b.1.path)));
+    found.into_iter().map(|(_, repo)| repo).collect()
 }
 
-fn should_skip_scan_dir(name: &str) -> bool {
+/// `at_home` also skips the home folders macOS asks the person about before an app may read them.
+fn should_skip_scan_dir(name: &str, at_home: bool) -> bool {
     name.starts_with('.')
         || matches!(
             name,
-            "node_modules" | "target" | "dist" | "build" | "vendor" | "Pods" | "__pycache__"
+            "Library"
+                | "node_modules"
+                | "target"
+                | "dist"
+                | "build"
+                | "vendor"
+                | "Pods"
+                | "__pycache__"
         )
         || name.ends_with(".worktrees")
+        || (at_home
+            && matches!(
+                name,
+                "Applications" | "Movies" | "Music" | "Pictures" | "Public"
+            ))
 }
 
-fn scan_git_repos_rec(
-    dir: &Path,
-    depth: usize,
-    max_depth: usize,
-    visited: &mut HashSet<PathBuf>,
-    out: &mut Vec<ScannedGitRepo>,
-) {
-    let canonical = sikemux_process::files::real_path(dir).unwrap_or_else(|_| dir.to_path_buf());
-    if !visited.insert(canonical.clone()) {
-        return;
+/// The folder holding a checkout's git config, which a linked worktree shares with its main one.
+fn git_config_dir(repo_path: &Path) -> Option<PathBuf> {
+    let git = repo_path.join(".git");
+    if git.is_dir() {
+        return Some(git);
     }
-
-    // Standalone git checkouts have a `.git` directory (skip linked worktrees/submodules where
-    // `.git` is a file so we bind primary working copies rather than ephemeral worktrees).
-    if canonical.join(".git").is_dir() {
-        let remotes = collect_repo_normalized_remotes(&canonical);
-        out.push(ScannedGitRepo {
-            path: canonical,
-            remotes,
-        });
-        return;
-    }
-
-    if depth >= max_depth {
-        return;
-    }
-
-    let Ok(entries) = std::fs::read_dir(&canonical) else {
-        return;
-    };
-    let mut subdirs: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let file_type = entry.file_type().ok()?;
-            if !file_type.is_dir() {
-                return None;
-            }
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if should_skip_scan_dir(&name_str) {
-                return None;
-            }
-            Some(entry.path())
-        })
-        .collect();
-    subdirs.sort();
-    for subdir in subdirs {
-        scan_git_repos_rec(&subdir, depth + 1, max_depth, visited, out);
+    let pointer = std::fs::read_to_string(&git).ok()?;
+    let own = repo_path.join(pointer.trim().strip_prefix("gitdir:")?.trim());
+    match std::fs::read_to_string(own.join("commondir")) {
+        Ok(common) => Some(own.join(common.trim())),
+        Err(_) => Some(own),
     }
 }
 
 fn collect_repo_normalized_remotes(repo_path: &Path) -> Vec<(String, String)> {
-    let config_path = repo_path.join(".git").join("config");
-    let Ok(contents) = std::fs::read_to_string(&config_path) else {
+    let Some(contents) =
+        git_config_dir(repo_path).and_then(|dir| std::fs::read_to_string(dir.join("config")).ok())
+    else {
         return Vec::new();
     };
     let mut section: Option<String> = None;
@@ -1435,7 +1462,8 @@ fn collect_repo_normalized_remotes(repo_path: &Path) -> Vec<(String, String)> {
         }
     }
 
-    if is_bare {
+    // A worktree of a bare repository still holds its code.
+    if is_bare && !repo_path.join(".git").is_file() {
         return Vec::new();
     }
 
