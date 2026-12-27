@@ -1,0 +1,12 @@
+{
+  "spaces": [
+    { "id": "home", "name": "Home", "icon": "home" },
+    {
+      "id": "northwind",
+      "name": "Northwind Labs",
+      "icon": "building",
+      "orgId": "org_northwind"
+    },
+    { "id": "acme", "name": "Acme", "icon": "building", "orgId": "org_acme" }
+  ]
+}

@@ -1,6 +1,6 @@
 # Work between two people on Acme with no repository shared: in Acme's own space, a teammate's
-# work request waits in Asks to be handed to the chief or declined, handing it over files a
-# task and wakes the chief, what teammates did with the person's own requests comes back as
+# work request waits in Asks to be handed to the chief or declined, handing it over
+# wakes the chief, what teammates did with the person's own requests comes back as
 # quiet notices, and the team's list shows live teammate presence.
 stage 1440 900
 window 1440 900
@@ -11,7 +11,8 @@ replies teammate-work-request.json
 team acme https://acme.invalid/storefront.git
 project storefront shop-site
 project notes line-shop https://github.com/ines/notes.git
-core openSpaceChief {"space":"space-org-org_acme"}
+core setSpaces teammate-work-spaces.json
+core openSpaceChief {"space":"acme"}
 settle 6
 work-status Maya accepted 14 "Compare rate limiters for the public API" "Starting with the token bucket write-up, back by Friday."
 work-status Theo declined - "Move the image pipeline to the new CDN" "Swamped until the launch. Priya knows that pipeline best."
@@ -21,7 +22,7 @@ settle 4
 key ctrl-4
 settle 3
 snap teammate-work-space
-click 1249,22
+click 1218,22
 settle 2
 snap teammate-work-bell
 key escape
@@ -69,7 +70,7 @@ settle 3
 snap teammate-work-settings
 key escape
 settle 1
-click 1310,872
+click 1274,872
 settle 2
 click 1223,188
 settle 4

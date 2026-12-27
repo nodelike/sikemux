@@ -8,20 +8,21 @@ prefer keptRunningNoticeShown true
 replies teammate-work-request.json
 team acme https://acme.invalid/storefront.git
 project storefront shop-site
-core openSpaceChief {"space":"space-org-org_acme"}
+core setSpaces teammate-work-spaces.json
+core openSpaceChief {"space":"acme"}
 settle 6
 work-request Arjun Juno "Pick a direction for the checkout redesign" "We have two directions for the new checkout and need one by Thursday.\n\n- **A** keeps the order summary beside the form.\n- **B** folds it into a drawer on phones.\n\nCan you check both against the brief and say which one we should build?" "src/checkout/summary.tsx,docs/checkout-brief.md"
 settle 4
 key ctrl-4
 settle 3
-click "1 ask"
+click "Pick a direction for the checkout redesign"
 settle 3
 snap teammate-intake-request
 click "Add a note for Arjun (optional)…"
 type "Full until the launch. Maya has the checkout brief."
 settle 1
 snap teammate-intake-note
-click "Decline"
+click 1000,722
 settle 2
 snap teammate-intake-declined
 core setTeammateAskTrust {"org":"org_acme","member":"mem_maya","allow":true,"name":"Maya","workIntake":"autoTriageChief"}
