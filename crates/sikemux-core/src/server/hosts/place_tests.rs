@@ -1,5 +1,6 @@
 use super::*;
 use crate::server::hosts::machine::{CliRoom, HostPressure};
+use crate::server::workspace_state::WorkspaceParts;
 
 fn link(id: &str, name: &str) -> StoredLink {
     StoredLink {
