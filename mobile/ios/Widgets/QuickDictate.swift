@@ -11,7 +11,7 @@ struct QuickDictateWidget: Widget {
                 .widgetURL(GlanceStore.link("dictate?source=widget"))
         }
         .configurationDisplayName("Dictate")
-        .description("Speak a draft for a project's Chief.")
+        .description("Speak a draft for a project's @Chief.")
         .supportedFamilies([.accessoryCircular, .accessoryInline, .systemSmall])
     }
 }
@@ -22,14 +22,14 @@ private struct QuickDictateView: View {
     var body: some View {
         switch family {
         case .accessoryInline:
-            Label("Dictate to Chief", systemImage: "mic.fill")
+            Label("Dictate to @Chief", systemImage: "mic.fill")
         case .accessoryCircular:
             ZStack {
                 AccessoryWidgetBackground()
                 Image(systemName: "mic.fill").font(.system(size: 24, weight: .medium)).widgetAccentable()
             }
             .accessibilityElement()
-            .accessibilityLabel("Dictate to Chief")
+            .accessibilityLabel("Dictate to @Chief")
         default:
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 6) {
@@ -64,7 +64,7 @@ struct QuickDictateControl: ControlWidget {
             }
         }
         .displayName("Dictate")
-        .description("Speak a draft for a project's Chief.")
+        .description("Speak a draft for a project's @Chief.")
     }
 }
 
@@ -84,7 +84,7 @@ struct DictateLink: View {
                     .contentShape(Rectangle())
                     .padding(-8)
             }
-            .accessibilityLabel("Dictate to Chief")
+            .accessibilityLabel("Dictate to @Chief")
         }
     }
 }

@@ -342,49 +342,6 @@ extension VoiceStore {
         handleUploadOutcome(outcome, payload: payload)
     }
 
-    private func handleUploadOutcome(_ outcome: RetainedUploadOutcome, payload: RetainedDictationPayload) {
-        switch outcome {
-        case .transcript(let text):
-            releaseHostWatch()
-            deliverTranscript(text, payload: payload)
-        case .empty:
-            releaseHostWatch()
-            failDictation(String(localized: "No speech detected."), in: payload.target)
-        case .retryable(let reason):
-            holdRetryable(payload, reason: reason)
-        case .failed(let message):
-            releaseHostWatch()
-            failDictation(message, in: payload.target)
-        case .cancelled:
-            break
-        }
-    }
-
-    private func deliverTranscript(_ text: String, payload: RetainedDictationPayload) {
-        retainedDictation = nil
-        dictation = VoiceDictationState()
-        if let draft = payload.draft {
-            draft.write(joinVoiceTranscript(before: draft.text, spoken: text))
-            payload.onDictated()
-            payload.then()
-        } else {
-            payload.onQuickTranscript?(text)
-            payload.then()
-        }
-        startNext()
-    }
-
-    private func holdRetryable(_ payload: RetainedDictationPayload, reason: String) {
-        retainedDictation = payload
-        releaseHostWatch()
-        let pending = PendingRetryDictation(
-            target: payload.target, bufferedBytes: payload.totalBytes,
-            bufferedDurationMs: payload.durationMs, reason: reason)
-        dictation = VoiceDictationState(
-            phase: .retryPending(pending), target: payload.target,
-            bufferedBytes: payload.totalBytes, bufferedDurationMs: payload.durationMs)
-    }
-
     private func cleanupDictationRuntime(clearRetained: Bool) {
         capture.cancel()
         dictationConnectTask?.cancel()
@@ -403,17 +360,17 @@ extension VoiceStore {
         releaseHostWatch()
     }
 
-    private func releaseHostWatch() {
+    func releaseHostWatch() {
         dictationHostWatch?.cancel()
         dictationHostWatch = nil
     }
 
-    private func failDictation(_ message: String, opensSettings: Bool = false, in target: DictationTarget?) {
+    func failDictation(_ message: String, opensSettings: Bool = false, in target: DictationTarget?) {
         dictation = VoiceDictationState(phase: .error(message, opensSettings: opensSettings), target: target)
         startNext()
     }
 
-    private func startNext() {
+    func startNext() {
         guard let next = nextDictation else { return }
         nextDictation = nil
         next()

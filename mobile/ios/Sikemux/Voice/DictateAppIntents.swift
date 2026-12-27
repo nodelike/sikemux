@@ -10,7 +10,7 @@ struct SikemuxAppShortcuts: AppShortcutsProvider {
                 "Dictate to Chief in \(.applicationName)",
                 "Voice note in \(.applicationName)",
             ],
-            shortTitle: "Dictate to Chief",
+            shortTitle: "Dictate to @Chief",
             systemImageName: "mic.fill"
         )
     }
