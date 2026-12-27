@@ -259,6 +259,12 @@ pub fn start(
     } = starting;
     (core.chat_above().launching_own_tools)(core, &mut launch_spec);
     rebind::name_accounts(core, &mut launch_spec);
+    for (key, value) in (core.chat_above().plugins_agent_environment)(core, &launch_spec.cwd) {
+        launch_spec.env.entry(key).or_insert(value);
+    }
+    for (key, value) in (core.chat_above().checkout_environment)(core, &launch_spec.cwd) {
+        launch_spec.env.entry(key).or_insert(value);
+    }
     validate(&launch_spec)?;
     let resume_id = launch_spec.resume_id.clone();
     let waking = core.workspaces().agent(&launch_spec.agent_id).is_some();

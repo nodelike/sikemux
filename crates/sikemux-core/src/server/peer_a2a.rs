@@ -2494,6 +2494,29 @@ pub(crate) async fn thread_reply(
     if swarm_safety::is_a2a_blocked(core) {
         return Err("host swarm is paused or at spend limit".into());
     }
+    match core
+        .harness()
+        .mailbox
+        .asks
+        .teammates
+        .a2a_trust(&record.scope_id, &record.peer_member)
+    {
+        A2ATrustPosture::Allowed { .. } => {}
+        A2ATrustPosture::Revoked => {
+            return Err("cannot reply to a revoked teammate's A2A thread".into());
+        }
+        A2ATrustPosture::Paused => {
+            return Err(
+                "cannot reply to a paused teammate's A2A thread; unpause the teammate first".into(),
+            );
+        }
+        A2ATrustPosture::Pending => {
+            return Err(
+                "cannot reply to an untrusted teammate's A2A thread; allow the teammate first"
+                    .into(),
+            );
+        }
+    }
     if yolo_policy::resolve_for_org(core, &record.org_id)
         .is_some_and(|policy| !policy.effective_a2a_enabled())
     {
@@ -4562,7 +4585,7 @@ mod tests {
         .await
         .is_err());
 
-        // Resume, then verify paused project, org policy disabled, and spend cap all block reply.
+        // Resume, then verify Pending/Paused/Revoked teammate trust postures are all blocked.
         let _ = control_thread(
             &core,
             A2AThreadControlParams {
@@ -4572,12 +4595,82 @@ mod tests {
         )
         .unwrap();
 
+        let pending_err = thread_reply(
+            &core,
+            A2AThreadReplyParams {
+                thread_id: thread_id.into(),
+                text: "Pending teammate reply".into(),
+            },
+        )
+        .await
+        .expect_err("Pending peer must be blocked from thread_reply");
+        assert!(
+            pending_err.contains("untrusted"),
+            "unexpected Pending error: {pending_err}"
+        );
+
+        core.harness().mailbox.asks.teammates.set_a2a_trust(
+            &org_id,
+            "member-vikas",
+            Some(&org_id),
+            Some("Vikas"),
+            A2ATrustPosture::Paused,
+            now,
+        );
+        let paused_peer_err = thread_reply(
+            &core,
+            A2AThreadReplyParams {
+                thread_id: thread_id.into(),
+                text: "Paused teammate reply".into(),
+            },
+        )
+        .await
+        .expect_err("Paused peer must be blocked from thread_reply");
+        assert!(
+            paused_peer_err.contains("paused teammate"),
+            "unexpected Paused peer error: {paused_peer_err}"
+        );
+
+        core.harness().mailbox.asks.teammates.set_a2a_trust(
+            &org_id,
+            "member-vikas",
+            Some(&org_id),
+            Some("Vikas"),
+            A2ATrustPosture::Revoked,
+            now + 1,
+        );
+        let revoked_err = thread_reply(
+            &core,
+            A2AThreadReplyParams {
+                thread_id: thread_id.into(),
+                text: "Revoked teammate reply".into(),
+            },
+        )
+        .await
+        .expect_err("Revoked peer must be blocked from thread_reply");
+        assert!(
+            revoked_err.contains("revoked"),
+            "unexpected Revoked error: {revoked_err}"
+        );
+
+        // Allow teammate, then verify paused project, org policy disabled, and spend cap all block reply.
+        core.harness().mailbox.asks.teammates.set_a2a_trust(
+            &org_id,
+            "member-vikas",
+            Some(&org_id),
+            Some("Vikas"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::DirectChief,
+            },
+            now + 2,
+        );
+
         core.harness()
             .mailbox
             .asks
             .teammates
             .set_project_paused(&folder, true);
-        assert!(thread_reply(
+        let paused_proj_err = thread_reply(
             &core,
             A2AThreadReplyParams {
                 thread_id: thread_id.into(),
@@ -4585,7 +4678,11 @@ mod tests {
             },
         )
         .await
-        .is_err());
+        .expect_err("Paused project must block thread_reply");
+        assert!(
+            paused_proj_err.contains("paused"),
+            "unexpected paused project error: {paused_proj_err}"
+        );
         core.harness()
             .mailbox
             .asks
@@ -4603,7 +4700,7 @@ mod tests {
             },
         );
         core.account().set_autonomy_policies(policies);
-        assert!(thread_reply(
+        let policy_err = thread_reply(
             &core,
             A2AThreadReplyParams {
                 thread_id: thread_id.into(),
@@ -4611,13 +4708,17 @@ mod tests {
             },
         )
         .await
-        .is_err());
+        .expect_err("Disabled org A2A policy must block thread_reply");
+        assert!(
+            policy_err.contains("organization policy"),
+            "unexpected org policy error: {policy_err}"
+        );
         core.account().set_autonomy_policies(HashMap::new());
 
         swarm_safety::set_a2a_spend_caps_for_test(&core, Some(0.10), Some(5.00));
         swarm_safety::bind_a2a_thread(&core, "a2a-cap-reply", thread_id);
         swarm_safety::record_estimated_cost(&core, "a2a-cap-reply", &folder, 0.25);
-        assert!(thread_reply(
+        let cap_err = thread_reply(
             &core,
             A2AThreadReplyParams {
                 thread_id: thread_id.into(),
@@ -4625,7 +4726,11 @@ mod tests {
             },
         )
         .await
-        .is_err());
+        .expect_err("Spend cap must block thread_reply");
+        assert!(
+            cap_err.contains("spend cap") || cap_err.contains("budget") || cap_err.contains("$"),
+            "unexpected spend cap error: {cap_err}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
