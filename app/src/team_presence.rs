@@ -22,7 +22,7 @@ use crate::workbench::{Strip, Workbench};
 
 const POPOVER_WIDTH: f32 = 292.;
 const PILE_FACE: f32 = 22.;
-const PILE_OVERLAP: f32 = 5.;
+const PILE_OVERLAP: f32 = 1.;
 const PILE_RING: f32 = 2.;
 const PILE_SHOWN: usize = 3;
 const ROW_FACE: f32 = 24.;
