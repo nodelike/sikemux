@@ -708,7 +708,7 @@ impl Fold {
     /// The trailing work segment of a turn still running, after any visible text the turn
     /// already showed. `None` when no post-text work has started yet (so clients render bare
     /// `Thinking` below the text via `head.activity`).
-    fn live_work(&self) -> Option<sikemux_view::chat::LiveWork> {
+    fn live_work(&self) -> Option<sikemux_view::chat::ChatLiveWork> {
         if !self.head.running || !self.head.permissions.is_empty() {
             return None;
         }
@@ -791,7 +791,7 @@ impl Fold {
             _ => None,
         });
         let peek = (!writes).then(|| live_thought_peek(thoughts)).flatten();
-        Some(sikemux_view::chat::LiveWork {
+        Some(sikemux_view::chat::ChatLiveWork {
             from: first.msg.id.clone(),
             last: last.msg.id.clone(),
             began,
