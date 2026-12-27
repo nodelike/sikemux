@@ -37,12 +37,12 @@ pub mod menu;
 pub(crate) mod numbers;
 pub mod palette;
 mod picker;
-mod recent_dock;
 mod recent_row;
 pub(crate) mod retitle;
 pub mod review;
 pub mod rows;
 pub(crate) mod searched;
+mod sections;
 pub mod settled;
 pub mod setup;
 pub(crate) mod tags;
@@ -52,7 +52,7 @@ pub(crate) mod tree;
 pub(crate) use agent_row::project_agents_list;
 pub(crate) use chrome::{faded, page_header, page_header_with, rail_empty, EDGE_FADE};
 pub(crate) use derive::{chief_id, project_agents, DerivedAgents, ProjectAgents};
-pub(crate) use recent_dock::RecentDock;
+pub(crate) use sections::Sections;
 
 use agent_row::{agent_row, team_rows, RowDraw, RowSurface};
 use chrome::{files_header, header, other_host, out_of_sight, pages, scope_switch};
@@ -60,6 +60,7 @@ use derive::{derive_agents, tree_key, Fold};
 use recent_row::{older_when_seen, other_hosts_line, recent_row};
 
 const PINNED: &str = "pinned";
+const OPEN: &str = "open";
 const BATONS: &str = "batons";
 /// Recent starts folded, so its key is kept once the person opens it.
 pub(crate) const RECENT: &str = "recent-open";
@@ -226,7 +227,10 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         .map(|recent| recent_row(bench, recent, cx))
         .collect();
     let recent_count = recent.len();
-    if bench.has_older() && !recent.is_empty() && !bench.rails.folded(RECENT) {
+    if bench.has_older()
+        && !recent.is_empty()
+        && (!bench.rails.folded(RECENT) || !bench.filter_text().is_empty())
+    {
         recent.push(older_when_seen(bench, cx));
     }
     if !tagged {
@@ -270,25 +274,45 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
             rail_empty(Icon::Agent, t!("No chats yet"), press, cx)
         }
     });
-    let recent = (!recent.is_empty()).then(|| {
-        let open = !bench.rails.folded(RECENT);
-        let chats = recent_count;
-        recent_dock::Recent {
-            heading: Group::new(t!("Recent"), "")
-                .folds(
-                    !open,
-                    cx.listener(|bench, _, _, cx| {
-                        bench.rails.recent_dock.aim(bench.rails.folded(RECENT));
-                        bench.fold_group(RECENT, cx)
-                    }),
-                )
-                .total(Some(
-                    (project.and_then(|project| bench.recent_total(project))).unwrap_or(chats),
-                )),
-            rows: recent,
-            open,
-        }
-    });
+    let mut all = Vec::new();
+    if !pinned.is_empty() {
+        all.push(section(
+            t!("Pinned"),
+            PINNED,
+            pinned.len(),
+            pinned,
+            bench,
+            cx,
+        ));
+    }
+    if !rows.is_empty() {
+        let total = rows.len();
+        let glide = bench.rails.glide.borrow();
+        let skip = usize::from(copy.is_some());
+        let open = div().on_children_prepainted(glide.keep_origin()).child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .gap(SPACE_0)
+                .children(copy)
+                .children(rows)
+                .on_children_prepainted(glide.keep_items(skip)),
+        );
+        all.push(section(
+            t!("Open"),
+            OPEN,
+            total,
+            vec![open.into_any_element()],
+            bench,
+            cx,
+        ));
+    }
+    if !recent.is_empty() {
+        let total = (project.and_then(|project| bench.recent_total(project)))
+            .map_or(recent_count, |total| total.max(recent_count));
+        all.push(section(t!("Recent"), RECENT, total, recent, bench, cx));
+    }
     page_body()
         .child(header(bench, cx))
         .children(tags::pill(bench, cx))
@@ -324,8 +348,8 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 )
                 .child(div().mt(SPACE_2).child(scope_switch(bench, cx))),
         )
-        .child(recent_dock::list(
-            bench.rails.recent_dock.clone(),
+        .child(sections::list(
+            bench.rails.sections.clone(),
             bench.rails.scroll.clone(),
             div()
                 .id("tab-rail-scroll")
@@ -336,41 +360,10 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 .px(SPACE_2H)
                 .pb(px(EDGE_FADE))
                 .overflow_y_scroll(),
+            empty,
+            all,
             div()
                 .flex_none()
-                .children(empty)
-                .when(!pinned.is_empty(), |scroll| {
-                    scroll
-                        .child(
-                            folding(Group::new(t!("Pinned"), ""), PINNED, bench, cx)
-                                .first()
-                                .children(pinned),
-                        )
-                        .when(!quiet, |scroll| {
-                            scroll.child(
-                                div()
-                                    .flex_none()
-                                    .h(px(1.))
-                                    .mx(SPACE_2)
-                                    .my(SPACE_2)
-                                    .bg(Tokens::get(cx).border),
-                            )
-                        })
-                })
-                .child({
-                    let glide = bench.rails.glide.borrow();
-                    let skip = usize::from(copy.is_some());
-                    div().on_children_prepainted(glide.keep_origin()).child(
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .gap(SPACE_0)
-                            .children(copy)
-                            .children(rows)
-                            .on_children_prepainted(glide.keep_items(skip)),
-                    )
-                })
                 .when(!snoozed.is_empty(), |scroll| {
                     scroll.child(
                         folding(Group::new(t!("Snoozed"), ""), SNOOZED, bench, cx)
@@ -382,13 +375,39 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                         folding(Group::new(t!("Batons"), ""), BATONS, bench, cx).children(batons),
                     )
                 }),
-            recent,
             [unseen.chip(true, cx), unseen.chip(false, cx)]
                 .into_iter()
                 .flatten()
                 .collect(),
         ))
         .into_any_element()
+}
+
+/// A section of the rail's list that docks at its foot when folded.
+fn section(
+    label: impl Into<gpui_kit::SharedString>,
+    key: &'static str,
+    total: usize,
+    rows: Vec<AnyElement>,
+    bench: &Workbench,
+    cx: &mut Context<Workbench>,
+) -> sections::Section {
+    let open = !bench.rails.folded(key) || !bench.filter_text().is_empty();
+    let heading = Group::new(label, "")
+        .folds(
+            !open,
+            cx.listener(move |bench, _, _, cx| {
+                bench.rails.sections.moving(key, bench.rails.folded(key));
+                bench.fold_group(key, cx)
+            }),
+        )
+        .total(Some(total));
+    sections::Section {
+        key,
+        heading,
+        rows,
+        open,
+    }
 }
 
 pub(crate) fn folding(

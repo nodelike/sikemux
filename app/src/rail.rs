@@ -122,7 +122,7 @@ impl Rails {
             folded_teams: HashSet::new(),
             folded_teams_rev: 0,
             folded_groups: Vec::new(),
-            recent_dock: Rc::default(),
+            sections: Rc::default(),
             seen: Default::default(),
             derived: Default::default(),
             numbers: Default::default(),
@@ -208,8 +208,8 @@ pub struct Rails {
     /// The rail groups folded away, by key, such as `pinned`; Recent starts folded, so its key
     /// says it was opened.
     pub(crate) folded_groups: Vec<String>,
-    /// Where Recent was last drawn at the foot of the tab rail, as it rises and falls.
-    pub(crate) recent_dock: Rc<crate::agents::RecentDock>,
+    /// Where the tab rail's sections were last drawn, as they move between its top and foot.
+    pub(crate) sections: Rc<crate::agents::Sections>,
     /// The agent rows the rail drew last, for telling the rows that have just arrived.
     pub(crate) seen: std::cell::RefCell<crate::agents::RailSeen>,
     pub(crate) derived: std::cell::RefCell<Option<crate::agents::DerivedAgents>>,

@@ -638,19 +638,7 @@ pub fn folded(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    fold_along(id.into(), shown, false, f32::INFINITY, body, window, cx)
-}
-
-/// `body` folded as `folded` does, but no taller than `most` until it is wholly open.
-pub fn folded_up_to(
-    id: impl Into<ElementId>,
-    shown: f32,
-    most: f32,
-    body: impl IntoElement,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    fold_along(id.into(), shown, false, most, body, window, cx)
+    fold_along(id.into(), shown, false, body, window, cx)
 }
 
 /// `body` folded as `folded` does, but drawn whole until its height is known, for what was
@@ -662,22 +650,21 @@ pub fn folding_away(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    fold_along(id.into(), shown, true, f32::INFINITY, body, window, cx)
+    fold_along(id.into(), shown, true, body, window, cx)
 }
 
 /// `body` in a slot `shown` of its own height, faded as much. Before its height is
-/// known it draws whole when `whole_first`, else shut; it opens no taller than `most`.
+/// known it draws whole when `whole_first`, else shut.
 fn fold_along(
     id: ElementId,
     shown: f32,
     whole_first: bool,
-    most: f32,
     body: impl IntoElement,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let measured = window
-        .use_keyed_state(id, cx, |_, _| Rc::new(Cell::new(0_f32)))
+        .use_keyed_state(id, cx, |_, _| Rc::new(Cell::new(0.)))
         .read(cx)
         .clone();
     let size = measured.get();
@@ -688,9 +675,7 @@ fn fold_along(
         .min_w_0()
         .w_full()
         .min_h_0()
-        .when(!open, |slot| {
-            slot.overflow_hidden().h(px(size.min(most) * shown))
-        });
+        .when(!open, |slot| slot.overflow_hidden().h(px(size * shown)));
     slot.child(div().flex_none().min_w_0().w_full().child(body))
         .on_children_prepainted(move |bounds, _, _| {
             if let Some(body) = bounds.first() {
@@ -774,15 +759,7 @@ pub fn arriving(
             None => body.into_any_element(),
         };
         let slot = ElementId::NamedChild(Arc::new(id), "slot".into());
-        fold_along(
-            slot,
-            share(arrival.grow),
-            false,
-            f32::INFINITY,
-            body,
-            window,
-            cx,
-        )
+        fold_along(slot, share(arrival.grow), false, body, window, cx)
     })
 }
 
@@ -809,10 +786,9 @@ pub fn departing(
             .opacity(1. - faded)
             .child(body);
         let left = 1. - through(departure.close);
-        let slot =
-            div()
-                .occlude()
-                .child(fold_along(id, left, true, f32::INFINITY, body, window, cx));
+        let slot = div()
+            .occlude()
+            .child(fold_along(id, left, true, body, window, cx));
         slot.into_any_element()
     })
 }
