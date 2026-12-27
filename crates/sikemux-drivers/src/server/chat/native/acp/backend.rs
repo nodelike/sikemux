@@ -880,6 +880,20 @@ impl Backend for Acp {
         self.kept.can_load
     }
 
+    async fn stop(self) {
+        let Self {
+            process,
+            driver,
+            reading,
+            launch: _,
+            kept: _,
+            mcp_ready_after: _,
+        } = self;
+        drop(reading);
+        drop(driver);
+        process.stop().await;
+    }
+
     async fn release(self) -> Result<(Value, Released), String> {
         let Self {
             process,

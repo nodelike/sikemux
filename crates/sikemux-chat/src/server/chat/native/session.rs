@@ -1027,6 +1027,7 @@ pub async fn run<B: Backend>(
         }
     };
     running.tell_reach();
+    running.backend.stop().await;
     Ok(end)
 }
 
@@ -1222,7 +1223,8 @@ impl<B: Backend> Running<'_, B> {
         let from = std::mem::replace(&mut self.state.session_id, opened.session_id);
         self.state.setup = opened.setup;
         self.state.capabilities = opened.capabilities;
-        self.backend = backend;
+        let old = std::mem::replace(&mut self.backend, backend);
+        old.stop().await;
         self.state.reloadable = self.backend.reloadable();
         self.chat.note_agent(self.backend.pid());
         // Until the fresh session has answered, a restart takes the old one up again.

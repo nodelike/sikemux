@@ -251,6 +251,44 @@ fn thread_gone(error: &str) -> bool {
         .any(|said| error.contains(said))
 }
 
+/// Whether Codex refused to resume a thread because another process still holds its writer lock.
+fn thread_active_writer(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.contains("already has an active writer") || error.contains("thread-store conflict")
+}
+
+/// Waits between `thread/resume` retries while a previous Codex process releases its writer lock.
+const RESUME_LOCK_DELAYS: &[std::time::Duration] = &[
+    std::time::Duration::from_millis(150),
+    std::time::Duration::from_millis(300),
+    std::time::Duration::from_millis(600),
+    std::time::Duration::from_millis(1000),
+    std::time::Duration::from_millis(1500),
+];
+
+async fn resume_thread(
+    rpc: &Rpc,
+    params: &Value,
+    delays: &[std::time::Duration],
+) -> Result<Value, String> {
+    let mut attempt = 0;
+    loop {
+        match rpc.request("thread/resume", params.clone()).await {
+            Ok(opened) => return Ok(opened),
+            Err(error) if thread_active_writer(&error) => {
+                let Some(&wait) = delays.get(attempt) else {
+                    return Err(error);
+                };
+                attempt += 1;
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 async fn turns_page(
     rpc: &Rpc,
     thread_id: &str,
@@ -747,7 +785,7 @@ impl Backend for Codex {
                         instructions.as_str().into(),
                     );
                 }
-                let resumed = rpc.request("thread/resume", params).await;
+                let resumed = resume_thread(&rpc, &params, RESUME_LOCK_DELAYS).await;
                 match resumed {
                     Err(error) if thread_gone(&error) => {
                         lost = true;
@@ -989,6 +1027,19 @@ impl Backend for Codex {
 
     fn pid(&self) -> u32 {
         self.process.pid()
+    }
+
+    async fn stop(self) {
+        let Self {
+            process,
+            driver,
+            reading,
+            kept: _,
+        } = self;
+        driver.session.locked().clear_reconnect();
+        drop(reading);
+        drop(driver);
+        process.stop().await;
     }
 
     async fn release(self) -> Result<(Value, Released), String> {
@@ -1255,5 +1306,87 @@ mod tests {
             .await
             .is_err());
         assert_eq!(port.ended.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resume_thread_retries_active_writer_conflict_until_lock_clears() {
+        let (writer, mut sent) = Writer::test_pipe();
+        let rpc = Rpc::new(writer, false);
+        let responder = rpc.clone();
+        let server = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let req = sent.recv().await.expect("thread/resume request");
+                assert_eq!(req["method"], "thread/resume");
+                let id = req["id"].clone();
+                if attempt < 2 {
+                    responder.read(json!({
+                        "id": id,
+                        "error": {
+                            "code": -32600,
+                            "message": "thread 01a2b48b-fb60-79f3-8aa0-98e5e04a29c5 already has an active writer"
+                        }
+                    }));
+                } else {
+                    responder.read(json!({
+                        "id": id,
+                        "result": { "thread": { "id": "01a2b48b-fb60-79f3-8aa0-98e5e04a29c5" } }
+                    }));
+                }
+            }
+        });
+
+        let delays = [
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(1),
+        ];
+        let opened = resume_thread(
+            &rpc,
+            &json!({ "threadId": "01a2b48b-fb60-79f3-8aa0-98e5e04a29c5" }),
+            &delays,
+        )
+        .await
+        .expect("should succeed once the previous writer exits");
+        assert_eq!(
+            opened["thread"]["id"],
+            "01a2b48b-fb60-79f3-8aa0-98e5e04a29c5"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_thread_does_not_retry_non_lock_errors_and_stops_after_budget() {
+        let (writer, mut sent) = Writer::test_pipe();
+        let rpc = Rpc::new(writer, false);
+        let responder = rpc.clone();
+        let server = tokio::spawn(async move {
+            let req = sent.recv().await.expect("first request");
+            responder.read(json!({
+                "id": req["id"],
+                "error": { "code": -32600, "message": "thread not found" }
+            }));
+            for _ in 0..2 {
+                let req = sent.recv().await.expect("conflict request");
+                responder.read(json!({
+                    "id": req["id"],
+                    "error": {
+                        "code": -32600,
+                        "message": "thread-store conflict: thread abc already has an active writer"
+                    }
+                }));
+            }
+        });
+
+        let delays = [std::time::Duration::from_millis(1)];
+        let err = resume_thread(&rpc, &json!({ "threadId": "missing" }), &delays)
+            .await
+            .expect_err("non-lock error should fail immediately");
+        assert!(err.contains("thread not found"));
+
+        let err = resume_thread(&rpc, &json!({ "threadId": "abc" }), &delays)
+            .await
+            .expect_err("persistent active writer should fail after budget");
+        assert!(err.contains("already has an active writer"));
+        server.await.unwrap();
     }
 }

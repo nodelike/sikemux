@@ -987,6 +987,18 @@ impl Backend for Pi {
         self.process.pid()
     }
 
+    async fn stop(self) {
+        let Self {
+            process,
+            driver,
+            reading,
+            kept: _,
+        } = self;
+        drop(reading);
+        drop(driver);
+        process.stop().await;
+    }
+
     async fn release(self) -> Result<(Value, Released), String> {
         let Self {
             process,
