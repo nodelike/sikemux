@@ -24,7 +24,9 @@ import { JoinPage } from "./Join.tsx";
 import { useLive } from "./live.ts";
 import {
   extraPages,
+  extraTopRoutes,
   heard,
+  personalNavItems,
   slots,
   useOrgAccess,
   type OrgPart,
@@ -153,6 +155,20 @@ export function Account({
     if (currentId) keepLastOrg(currentId);
   }, [currentId]);
 
+  const personal = { staff, team, billed: billingShown === true };
+  const extraRoute = extraTopRoutes.find((extra) => extra.match(path));
+  const extraAllowed = extraRoute
+    ? (extraRoute.when?.(personal) ?? true)
+    : false;
+  const extraWaiting = Boolean(extraRoute) && !extraAllowed && !settled;
+  const extraTitle =
+    extraRoute && extraAllowed
+      ? typeof extraRoute.title === "function"
+        ? extraRoute.title(path)
+        : extraRoute.title
+      : undefined;
+  const ExtraTop = extraRoute && extraAllowed ? extraRoute.Body : undefined;
+
   const shown: Record<string, boolean> = {
     [BILLING]: billingShown === true,
     [PRICING]: staff,
@@ -164,7 +180,7 @@ export function Account({
     path in TITLES && (shown[path] !== false || waiting) ? path : "/";
   const title = current
     ? `${pageName(current.page)} · ${current.org.name}`
-    : (TITLES[page] ?? "Account");
+    : (extraTitle ?? TITLES[page] ?? "Account");
   useEffect(() => {
     document.title = `${title} · Sikemux`;
   }, [title]);
@@ -250,6 +266,7 @@ export function Account({
       name: "Pricing",
       icon: <IconTag size={15} />,
     });
+  you.push(...personalNavItems(personal));
 
   const part = current && {
     org: current.org,
@@ -297,6 +314,17 @@ export function Account({
       ) : (
         <Opening page={route?.page ?? "people"} />
       )
+    ) : extraWaiting ? (
+      <Opening page="/" />
+    ) : ExtraTop ? (
+      <ExtraTop
+        path={path}
+        ready={ready}
+        staff={staff}
+        team={team}
+        follow={follow}
+        go={go}
+      />
     ) : waiting && page !== BILLING ? (
       <Opening page={page} />
     ) : page === START ? (
@@ -338,11 +366,13 @@ export function Account({
       path={
         current
           ? orgPath(current.org.id, current.page)
-          : named
+          : named || extraWaiting
             ? ""
-            : page === APPS
-              ? HOSTS
-              : page
+            : extraRoute && extraAllowed
+              ? (extraRoute.navPath?.(path) ?? path)
+              : page === APPS
+                ? HOSTS
+                : page
       }
       follow={follow}
       go={go}
@@ -356,7 +386,14 @@ export function Account({
       canStart={canStart}
       offered={offers.offers.length > 0}
     >
-      <Suspense fallback={<Opening page={current?.page ?? page} />}>
+      <Suspense
+        fallback={
+          <Opening
+            page={current?.page ?? (extraAllowed ? path : page)}
+            title={extraTitle}
+          />
+        }
+      >
         {body}
       </Suspense>
     </ConsoleShell>
@@ -371,10 +408,10 @@ function pageName(page: string): string {
 }
 
 /** A page whose code or org is still on its way. */
-function Opening({ page }: { page: string }) {
+function Opening({ page, title }: { page: string; title?: string }) {
   return (
     <Page
-      title={TITLES[page] ?? pageName(page)}
+      title={title ?? TITLES[page] ?? pageName(page)}
       narrow={["/", BILLING, START, "policy", "billing", "settings"].includes(
         page,
       )}

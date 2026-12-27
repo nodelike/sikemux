@@ -263,7 +263,6 @@ export async function mergeAccount(
 async function mergeUserRow(
   trx: Transaction<Tables>,
   source: {
-    staff: boolean;
     admitted_at: Date | null;
     new_kept_at: Date | null;
     stash_seen_at: Date | null;
@@ -271,7 +270,6 @@ async function mergeUserRow(
   },
   target: {
     id: string;
-    staff: boolean;
     admitted_at: Date | null;
     new_kept_at: Date | null;
     stash_seen_at: Date | null;
@@ -286,14 +284,13 @@ async function mergeUserRow(
       : (target.stash_seen_at ?? source.stash_seen_at);
 
   const patch: {
-    staff?: boolean;
     admitted_at?: Date;
     new_kept_at?: Date;
     stash_seen_at?: Date;
     frozen_at?: Date;
   } = {};
 
-  if (source.staff && !target.staff) patch.staff = true;
+  // Staff privilege is never copied across merged accounts.
   if (!target.admitted_at && source.admitted_at)
     patch.admitted_at = source.admitted_at;
   if (!target.new_kept_at && source.new_kept_at)
