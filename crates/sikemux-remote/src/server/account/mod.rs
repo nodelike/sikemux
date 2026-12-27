@@ -715,8 +715,28 @@ pub async fn start_seat_fold(core: &Core) -> CoreResult<SeatFoldLink> {
     })
 }
 
-pub async fn join_org(core: &Core, token: String) -> CoreResult<JoinedOrg> {
-    let server = core.servers().primary();
+fn resolve_join_server(
+    servers: &super::registry::ServerRegistry,
+    server_origin: Option<&str>,
+) -> CoreResult<Arc<ServerContext>> {
+    let Some(raw) = server_origin else {
+        return Ok(servers.primary());
+    };
+    let canonical = sikemux_client::accounts::config::canonical_origin(raw)
+        .map_err(|error| CoreError::from(format!("Invalid server URL: {error}")))?;
+    servers.for_origin(&canonical).ok_or_else(|| {
+        CoreError::from(format!(
+            "Server {canonical} is not connected on this host. Add and sign in to it first."
+        ))
+    })
+}
+
+pub async fn join_org(
+    core: &Core,
+    token: String,
+    server_origin: Option<String>,
+) -> CoreResult<JoinedOrg> {
+    let server = resolve_join_server(core.servers(), server_origin.as_deref())?;
     let body = serde_json::to_value(OrgJoin { token })?;
     let org: Org = as_host_on(core, &server, Method::POST, "/v1/orgs/join", Some(body)).await?;
     orgs::refresh_on(core, &server).await;
@@ -915,5 +935,72 @@ mod tests {
         assert!(released(None, true, "user_1"));
         assert!(released(Some("user_2"), true, "user_1"));
         assert!(!released(None, false, "user_1"));
+    }
+
+    #[test]
+    fn join_org_routes_self_hosted_origin_strictly_and_never_falls_back_to_primary() {
+        use super::super::registry::{ServerEntry, ServerRegistry};
+        use sikemux_accounts::auth_config::AuthConfig;
+        use sikemux_client::accounts::config::ServerId;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = ServerRegistry::new(Some(dir.path()), None);
+        let ee_api = "https://api.sikemux.swishx.com";
+        let ee_app = "https://app.sikemux.swishx.com";
+        let ee_id = ServerId::from_origin(ee_api).expect("ee server id");
+        let oidc_cfg: AuthConfig = serde_json::from_value(serde_json::json!({
+            "provider": "oidc",
+            "apiOrigin": ee_api,
+            "appOrigin": ee_app,
+            "serverName": "SwishX",
+            "oidc": {
+                "issuer": "https://login.microsoftonline.com/tenant/v2.0",
+                "authorizeUrl": "https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize",
+                "clientId": "swishx-client",
+                "scopes": ["openid", "profile", "email"],
+                "providerKind": "microsoft",
+                "label": "Microsoft"
+            }
+        }))
+        .expect("oidc auth config");
+        let ee_entry =
+            ServerEntry::from_origin(ee_api, None, Some(&oidc_cfg), false).expect("ee entry");
+        registry.add_or_update(ee_entry, false).expect("add ee");
+        assert!(registry.primary().server_id.is_cloud());
+
+        // None routes to primary (Cloud)
+        let default_ctx = resolve_join_server(&registry, None).expect("default routes to primary");
+        assert_eq!(default_ctx.server_id, ServerId::cloud());
+
+        // Explicit self-hosted API origin routes to EE, NOT Cloud primary
+        let ee_ctx = resolve_join_server(&registry, Some("HTTPS://API.SIKEMUX.SWISHX.COM:443/"))
+            .expect("routes to ee by api_origin");
+        assert_eq!(ee_ctx.server_id, ee_id);
+
+        // Explicit self-hosted app_origin also resolves strictly to EE
+        let ee_app_ctx =
+            resolve_join_server(&registry, Some(ee_app)).expect("routes to ee by app_origin");
+        assert_eq!(ee_app_ctx.server_id, ee_id);
+
+        // Unknown self-hosted origin errors and NEVER falls back to primary
+        let missing = resolve_join_server(&registry, Some("https://other.example.com"));
+        assert!(
+            missing.is_err(),
+            "unknown server must error, not route to primary"
+        );
+
+        // Invalid or empty origin errors and NEVER falls back to primary
+        for bad in [
+            "",
+            "http://api.sikemux.swishx.com",
+            "javascript:alert(1)",
+            "https://user:pass@api.sikemux.swishx.com",
+            "https://api.sikemux.swishx.com/v1/orgs/join",
+        ] {
+            assert!(
+                resolve_join_server(&registry, Some(bad)).is_err(),
+                "invalid origin {bad:?} must error"
+            );
+        }
     }
 }

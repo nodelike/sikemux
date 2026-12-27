@@ -91,6 +91,26 @@ impl Servers {
         (self.listed.iter()).find(|server| server.server_id == server_id)
     }
 
+    /// Strict match by canonical server `server_url` (`api_origin`) or `app_origin`.
+    pub fn by_origin(&self, origin: &str) -> Option<&ServerAccountView> {
+        let canonical = sikemux_accounts::canonical_origin(origin).ok()?;
+        (self.listed.iter())
+            .find(|server| {
+                sikemux_accounts::canonical_origin(&server.server_url)
+                    .ok()
+                    .as_deref()
+                    == Some(canonical.as_str())
+            })
+            .or_else(|| {
+                (self.listed.iter()).find(|server| {
+                    sikemux_accounts::canonical_origin(&server.app_origin)
+                        .ok()
+                        .as_deref()
+                        == Some(canonical.as_str())
+                })
+            })
+    }
+
     /// The server `org` lives on, by the org's own id across servers.
     pub fn of_org(&self, org: &str) -> Option<&ServerAccountView> {
         (self.listed.iter()).find(|server| server.orgs.iter().any(|held| held.id == org))
@@ -240,6 +260,8 @@ pub struct AddServer {
     /// What is being looked up, while the core looks.
     busy: Option<SharedString>,
     refused: Option<SharedString>,
+    /// Org invite token to complete on this server right after sign-in finishes.
+    pending_join: Option<String>,
 }
 
 impl AddServer {
@@ -251,7 +273,13 @@ impl AddServer {
             ask_certificate: false,
             busy: None,
             refused: None,
+            pending_join: None,
         }
+    }
+
+    fn with_pending_join(mut self, token: String) -> Self {
+        self.pending_join = Some(token);
+        self
     }
 
     fn typed(&self, field: fn(&Fields) -> &Entity<InputState>, cx: &App) -> String {
@@ -372,6 +400,28 @@ impl Workbench {
                     return bench.notify(toast::info(already_words(&found.server_name)), cx);
                 }
                 bench.overlays.adding_server = Some(AddServer::new(Step::Trust(found)));
+                cx.notify();
+            },
+            cx,
+        );
+    }
+
+    /// Discovers a self-hosted server from a `sikemux://join?server=<origin>#<token>` link,
+    /// completing the join immediately if already signed in or carrying the token through sign-in.
+    pub fn offer_server_for_join(&mut self, origin: String, token: String, cx: &mut Context<Self>) {
+        let asked = Target::here(&self.asks).servers_discover(ServersDiscoverParams {
+            url: Some(origin),
+            ..Default::default()
+        });
+        self.report(
+            asked,
+            t!("This server could not be reached"),
+            move |bench, found, cx| {
+                if bench.already_in(&found.server_id) {
+                    return bench.send_join_org(token, Some(found.api_origin), cx);
+                }
+                bench.overlays.adding_server =
+                    Some(AddServer::new(Step::Trust(found)).with_pending_join(token));
                 cx.notify();
             },
             cx,
@@ -501,6 +551,25 @@ impl Workbench {
 
     /// Signs in again to a server already listed.
     pub fn sign_in_to_server(&mut self, server_id: &str, cx: &mut Context<Self>) {
+        self.start_server_sign_in(server_id, None, cx);
+    }
+
+    /// Signs in to an already-listed server and completes an org invite once signed in.
+    pub fn sign_in_to_server_for_join(
+        &mut self,
+        server_id: &str,
+        token: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_server_sign_in(server_id, Some(token), cx);
+    }
+
+    fn start_server_sign_in(
+        &mut self,
+        server_id: &str,
+        pending_join: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(server) = self.servers.at(server_id) else {
             return;
         };
@@ -516,7 +585,9 @@ impl Workbench {
             server_id: Some(server.server_id.clone()),
             ..Default::default()
         };
-        self.overlays.adding_server = Some(AddServer::new(Step::Email));
+        let mut adding = AddServer::new(Step::Email);
+        adding.pending_join = pending_join;
+        self.overlays.adding_server = Some(adding);
         self.wait_for_server(waiting, params, None, cx);
     }
 
@@ -611,7 +682,10 @@ impl Workbench {
         new: bool,
         cx: &mut Context<Self>,
     ) {
-        let waited = self.adding_server_in(run).is_some();
+        let (waited, pending_join) = match self.adding_server_in(run) {
+            Some(adding) => (true, adding.pending_join.take()),
+            None => (false, None),
+        };
         if waited {
             self.overlays.adding_server = None;
         }
@@ -638,6 +712,9 @@ impl Workbench {
             crate::pairing::offer_account_phones(self, cx);
         }
         crate::screens::welcome::signed_in(self, waited, cx);
+        if let Some(token) = pending_join {
+            self.send_join_org(token, Some(server.server_url.clone()), cx);
+        }
         self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
         cx.notify();
     }
