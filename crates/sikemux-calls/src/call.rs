@@ -275,6 +275,9 @@ crate::calls! {
     "org_catalog.connect_project" OrgCatalogConnectProject (crate::org_catalog::OrgCatalogConnectProjectParams) -> crate::org_catalog::OrgCatalogConnectProjectResult;
     "org_catalog.keep_local" OrgCatalogKeepLocal (crate::org_catalog::OrgCatalogKeepLocalParams) -> sikemux_view::workspace::ProjectInfo;
     "org_catalog.scan_and_link" OrgCatalogScanAndLink (crate::org_catalog::OrgCatalogScanAndLinkParams) -> crate::org_catalog::OrgCatalogScanAndLinkResult;
+    "org_catalog.list_org_requests" OrgCatalogListOrgRequests (crate::org_catalog::OrgCatalogListOrgRequestsParams) -> crate::org_catalog::OrgCatalogListOrgRequestsResponse;
+    "org_catalog.approve_request" OrgCatalogApproveRequest (crate::org_catalog::OrgCatalogApproveRequestParams) -> crate::org_catalog::OrgCatalogApproveRequestResponse;
+    "org_catalog.reject_request" OrgCatalogRejectRequest (crate::org_catalog::OrgCatalogRejectRequestParams) -> crate::org_catalog::OrgCatalogRejectRequestResponse;
     "vaultRecoverySaved" VaultRecoverySaved (crate::params::NoParams) -> ();
     "vaultShowRecovery" VaultShowRecovery (crate::params::NoParams) -> ();
     "vaultList" VaultList (Option<crate::vault::VaultListParams>) -> Vec<crate::vault::VaultEntrySummary>;

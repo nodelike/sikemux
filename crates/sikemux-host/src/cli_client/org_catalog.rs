@@ -237,8 +237,114 @@ async fn run_async(sub: &str, args: &[String]) -> Result<i32, String> {
             print_json(&answer)?;
             Ok(0)
         }
+        "requests" => {
+            let org_id = require_flag(
+                args,
+                "--org",
+                "org-catalog requests requires --org <ORG_ID>",
+            )?;
+            let mut params = serde_json::Map::new();
+            params.insert("orgId".into(), json!(org_id));
+            if let Some(status) = flag_value(args, "--status") {
+                params.insert("status".into(), json!(status));
+            }
+            if let Some(kind) = flag_value(args, "--kind") {
+                params.insert("kind".into(), json!(kind));
+            }
+            if args.iter().any(|arg| arg == "--mine") {
+                params.insert("mine".into(), json!(true));
+            }
+            let answer = core
+                .call("org_catalog.list_org_requests", Value::Object(params))
+                .await
+                .map_err(|error| error.to_string())?;
+            print_json(&answer)?;
+            Ok(0)
+        }
+        "approve-request" => {
+            let org_id = require_flag(
+                args,
+                "--org",
+                "org-catalog approve-request requires --org <ORG_ID>",
+            )?;
+            let request_id = require_flag(
+                args,
+                "--request",
+                "org-catalog approve-request requires --request <REQUEST_ID>",
+            )?;
+            let mut params = serde_json::Map::new();
+            params.insert("orgId".into(), json!(org_id));
+            params.insert("requestId".into(), json!(request_id));
+            if let Some(kind) = flag_value(args, "--resolution-kind") {
+                params.insert("resolutionKind".into(), json!(kind));
+            }
+            if let Some(target) = flag_value(args, "--target-project") {
+                params.insert("targetProjectId".into(), json!(target));
+            }
+            if let Some(name) = flag_value(args, "--name") {
+                params.insert("name".into(), json!(name));
+            }
+            if let Some(slug) = flag_value(args, "--slug") {
+                params.insert("slug".into(), json!(slug));
+            }
+            if let Some(description) = flag_value(args, "--description") {
+                params.insert("description".into(), json!(description));
+            }
+            if let Some(default_access) = flag_value(args, "--default-access") {
+                params.insert("defaultAccess".into(), json!(default_access));
+            }
+            if args.iter().any(|arg| arg == "--discoverable") {
+                params.insert("discoverable".into(), json!(true));
+            } else if args.iter().any(|arg| arg == "--no-discoverable") {
+                params.insert("discoverable".into(), json!(false));
+            }
+            if let Some(repos_raw) = flag_value(args, "--repos-json") {
+                let repos: Value = serde_json::from_str(&repos_raw)
+                    .map_err(|error| format!("invalid --repos-json value: {error}"))?;
+                params.insert("repos".into(), repos);
+            }
+            if let Some(role) = flag_value(args, "--role") {
+                params.insert("roleOverride".into(), json!(role));
+            }
+            if args.iter().any(|arg| arg == "--add-repo-rules") {
+                params.insert("addRepoRules".into(), json!(true));
+            }
+            if let Some(note) = flag_value(args, "--note") {
+                params.insert("decisionNote".into(), json!(note));
+            }
+            let answer = core
+                .call("org_catalog.approve_request", Value::Object(params))
+                .await
+                .map_err(|error| error.to_string())?;
+            print_json(&answer)?;
+            Ok(0)
+        }
+        "reject-request" => {
+            let org_id = require_flag(
+                args,
+                "--org",
+                "org-catalog reject-request requires --org <ORG_ID>",
+            )?;
+            let request_id = require_flag(
+                args,
+                "--request",
+                "org-catalog reject-request requires --request <REQUEST_ID>",
+            )?;
+            let mut params = serde_json::Map::new();
+            params.insert("orgId".into(), json!(org_id));
+            params.insert("requestId".into(), json!(request_id));
+            if let Some(note) = flag_value(args, "--note") {
+                params.insert("decisionNote".into(), json!(note));
+            }
+            let answer = core
+                .call("org_catalog.reject_request", Value::Object(params))
+                .await
+                .map_err(|error| error.to_string())?;
+            print_json(&answer)?;
+            Ok(0)
+        }
         other => Err(format!(
-            "unknown org-catalog subcommand {other:?}; expected list, sync, clone, link-repo, scan-and-link, connect-project, keep-local, break-glass, or rbac-settings"
+            "unknown org-catalog subcommand {other:?}; expected list, sync, clone, link-repo, scan-and-link, connect-project, keep-local, break-glass, rbac-settings, requests, approve-request, or reject-request"
         )),
     }
 }

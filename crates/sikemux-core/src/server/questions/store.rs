@@ -193,6 +193,7 @@ impl Question {
             work: None,
             task_id: self.task_id,
             work_id: self.work_id.clone(),
+            org_project_request: None,
         }
     }
 

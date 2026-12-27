@@ -4,6 +4,7 @@
 //! Calls `nodelike/sikemux-ee` `/ee/v1/orgs/:orgId/...` routes as this host, keeps tokens
 //! redacted from logs/argv/URLs, and configures local checkouts with `sikemux git-credential`.
 
+pub mod requests;
 pub mod shed_auth;
 pub(crate) mod sync;
 
