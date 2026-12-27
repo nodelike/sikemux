@@ -1,13 +1,15 @@
 //! Quiet composer footer footprint for teammate asks answered from this chat's work.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use gpui_kit::base::{Button as BaseButton, Popover};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, Anchor, AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
+use gpui_transcript::{Markdown, OnLink, Pen, Style};
 use sikemux_calls::board::SetTeammateAskTrustParams;
 use sikemux_calls::call;
 use sikemux_view::task_list::TeammateAsk;
@@ -25,6 +27,9 @@ use crate::ui::Clicks;
 use crate::workbench::Workbench;
 
 const POPOVER_WIDTH: f32 = 340.;
+
+/// The rows opened in the popover, each with its question and answer ready to draw.
+type Opened = HashMap<(u64, String), Rc<(Markdown, Markdown)>>;
 
 fn first_name(name: &str) -> &str {
     name.split_whitespace()
@@ -46,17 +51,22 @@ pub(super) fn item(
     let agent_name = agent.name.clone();
     let latest_person = latest.by.clone();
     let latest_first = first_name(&latest.by.name).to_owned();
+    let people: HashSet<&str> = asked_by.iter().map(|ask| ask.by.member.as_str()).collect();
+    let others = match people.len() {
+        0 | 1 => String::new(),
+        count => format!(" +{}", count - 1),
+    };
     let latest_age = ui::time::age(latest.at);
     let latest_revoked = latest.revoked;
     let asks_tx = bench.asks.clone();
     let trigger_id = SharedString::from(format!("composer-asked-by-trigger-{}", agent.id));
     let popover_id = SharedString::from(format!("composer-asked-by-{}", agent.id));
     let label = if latest_revoked {
-        t!("{name} revoked", name = latest_first)
+        t!("{name} revoked", name = latest_first) + &others
     } else {
         t!(
             "Asked by {name} · {age}",
-            name = latest_first,
+            name = latest_first + &others,
             age = latest_age
         )
     };
@@ -95,7 +105,7 @@ pub(super) fn item(
             let opened = window.use_keyed_state(
                 SharedString::from(format!("asked-by-open-{agent_id}")),
                 cx,
-                |_, _| HashSet::<(u64, String)>::new(),
+                |_, _| Opened::new(),
             );
             let Some(bench_entity) = this.upgrade() else {
                 return div().into_any_element();
@@ -109,11 +119,13 @@ pub(super) fn item(
                 .map_or_else(Vec::new, |state| state.asked_by.clone());
             render_popover(
                 &items,
+                &agent_id,
                 agent_name.as_deref(),
                 &this,
                 &popover,
                 &opened,
                 close,
+                window,
                 cx,
             )
         });
@@ -121,23 +133,65 @@ pub(super) fn item(
     Some(div().flex_none().child(popover).into_any_element())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_popover(
     items: &[TeammateAsk],
+    agent_id: &str,
     agent_name: Option<&str>,
     bench: &WeakEntity<Workbench>,
     popover: &Entity<gpui_kit::component::popover::PopoverState>,
-    opened: &Entity<HashSet<(u64, String)>>,
+    opened: &Entity<Opened>,
     close: list_picker::Dismiss,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let asks_tx = bench.upgrade().map(|b| b.read(cx).asks.clone());
-    let open_keys = opened.read(cx).clone();
+    let open_rows = opened.read(cx).clone();
+    let on_link: OnLink = {
+        let (agent_id, bench, close) = (agent_id.to_owned(), bench.clone(), close.clone());
+        Rc::new(move |href, window, cx| {
+            close(window, cx);
+            super::link::open(href, &agent_id, &bench, window, cx);
+        })
+    };
+    let answer_style = Style {
+        line_height: 1.5,
+        gap: px(6.),
+        on_link: Some(on_link),
+        ..crate::reading::reading_style(TEXT_XS, cx)
+    };
+    let question_pen = Pen::new(Rc::new(Style {
+        ink: t.text_secondary,
+        ..answer_style.clone()
+    }));
+    let answer_pen = Pen::new(Rc::new(answer_style));
     let rows: Vec<AnyElement> = items
         .iter()
         .map(|ask| {
             let key = (ask.at, ask.by.member.clone());
-            let is_open = open_keys.contains(&key);
+            let words = open_rows.get(&key).cloned();
+            let is_open = words.is_some();
+            let sources = (ask.question.clone(), ask.answer.clone());
+            let row_id = format!("asked-by-row-{}-{}", ask.at, ask.by.member);
+            let said = match words {
+                Some(words) => {
+                    let question = SharedString::from(format!("{row_id}-question"));
+                    let answer = SharedString::from(format!("{row_id}-answer"));
+                    vec![
+                        question_pen.markdown(question, &words.0, window, cx),
+                        answer_pen.markdown(answer, &words.1, window, cx),
+                    ]
+                }
+                None => vec![div()
+                    .text_size(theme::ui_text(TEXT_XS))
+                    .text_color(t.text_secondary)
+                    .child(ask.headline.clone())
+                    .into_any_element()],
+            };
+            let said = said
+                .into_iter()
+                .map(|words| div().pl(px(20.)).min_w_0().child(words));
             let hover_bg = t.surface_hover;
             let opened = opened.clone();
             let popover = popover.clone();
@@ -146,10 +200,7 @@ fn render_popover(
                 .map(|tx| crate::task_list::face(&ask.by, 14., tx, cx));
             let who = format!("{} · @{}", first_name(&ask.by.name), ask.agent);
             div()
-                .id(SharedString::from(format!(
-                    "asked-by-row-{}-{}",
-                    ask.at, ask.by.member
-                )))
+                .id(SharedString::from(row_id))
                 .px(SPACE_2)
                 .py(px(6.))
                 .rounded(theme::radius_2())
@@ -160,9 +211,13 @@ fn render_popover(
                 .flex_col()
                 .gap(px(4.))
                 .clicks(move |_, _, cx| {
-                    opened.update(cx, |set, _| {
-                        if !set.remove(&key) {
-                            set.insert(key.clone());
+                    opened.update(cx, |rows, _| {
+                        if rows.remove(&key).is_none() {
+                            let words = (
+                                crate::reading::render(&sources.0),
+                                crate::reading::render(&sources.1),
+                            );
+                            rows.insert(key.clone(), Rc::new(words));
                         }
                     });
                     popover.update(cx, |_, cx| cx.notify());
@@ -192,27 +247,7 @@ fn render_popover(
                                 .child(ui::time::age(ask.at)),
                         ),
                 )
-                .child(
-                    div()
-                        .pl(px(20.))
-                        .text_size(theme::ui_text(TEXT_XS))
-                        .text_color(t.text_secondary)
-                        .child(if is_open {
-                            ask.question.clone()
-                        } else {
-                            ask.headline.clone()
-                        }),
-                )
-                .when(is_open, |row| {
-                    row.child(
-                        div()
-                            .pl(px(20.))
-                            .pt(px(2.))
-                            .text_size(theme::ui_text(TEXT_XS))
-                            .text_color(t.text_primary)
-                            .child(ask.answer.clone()),
-                    )
-                })
+                .children(said)
                 .into_any_element()
         })
         .collect();
