@@ -120,11 +120,11 @@ fn collect_page_blobs(core: &Core, page_ids: &[String]) -> Vec<ForwardedPageBlob
 
 /// Resolves the org space's managed home folder for `org`, creating it lazily if the org space exists.
 fn org_space_home_folder(core: &Core, org: &str) -> Option<String> {
-    let space = core
-        .workspaces()
-        .spaces()
-        .into_iter()
-        .find(|s| s.org_id.as_deref() == Some(org))?;
+    let space = core.workspaces().spaces().into_iter().find(|s| {
+        s.org_id
+            .as_deref()
+            .is_some_and(|id| shares::orgs_equal(core, id, org))
+    })?;
     if let Some(existing) = core
         .workspaces()
         .projects()
