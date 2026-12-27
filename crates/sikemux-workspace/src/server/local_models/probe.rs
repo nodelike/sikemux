@@ -235,16 +235,16 @@ impl AutoKind {
     }
 
     fn supports_responses(self) -> bool {
-        matches!(self, Self::Ollama | Self::LmStudio)
+        matches!(self, Self::Ollama | Self::LmStudio | Self::Omlx)
     }
 
     fn anthropic_url(self, origin: &str) -> Option<AnthropicApi> {
         match self {
-            Self::Ollama | Self::LmStudio => Some(AnthropicApi {
+            Self::Ollama | Self::LmStudio | Self::Omlx => Some(AnthropicApi {
                 url: origin.to_owned(),
                 auth: AnthropicAuth::Bearer,
             }),
-            Self::LlamaServer | Self::Omlx | Self::MlxLm | Self::Vllm => None,
+            Self::LlamaServer | Self::MlxLm | Self::Vllm => None,
         }
     }
 }
@@ -299,13 +299,13 @@ async fn identify_port(
                         .await;
                 return (AutoKind::LlamaServer, snap);
             }
+            if server.contains("omlx") || owners.iter().any(|owner| owner.contains("omlx")) {
+                return (AutoKind::Omlx, None);
+            }
             if owners.iter().any(|owner| owner.contains("vllm"))
                 || endpoint_returns_json(&format!("{origin}/version")).await
             {
                 return (AutoKind::Vllm, None);
-            }
-            if server.contains("omlx") || owners.iter().any(|owner| owner.contains("omlx")) {
-                return (AutoKind::Omlx, None);
             }
             if owners.iter().any(|owner| owner.contains("mlx")) {
                 return (AutoKind::MlxLm, None);
@@ -313,6 +313,25 @@ async fn identify_port(
             (AutoKind::Omlx, None)
         }
         _ => (AutoKind::Omlx, None),
+    }
+}
+
+fn auto_provider(kind: AutoKind, origin: &str) -> Provider {
+    Provider {
+        id: kind.id().to_owned(),
+        label: kind.label().to_owned(),
+        kind: Kind::Local,
+        sign_up_url: kind.sign_up_url().to_owned(),
+        key: None,
+        openai: format!("{origin}/v1"),
+        responses: kind.supports_responses(),
+        anthropic: kind.anthropic_url(origin),
+        gemini: None,
+        models_dev: None,
+        model: None,
+        agent_models: BTreeMap::new(),
+        custom: false,
+        org: None,
     }
 }
 
@@ -326,22 +345,7 @@ pub async fn probe_loopback_port(port: u16) -> Option<DiscoveredRunner> {
         return None;
     }
     let (kind, telemetry) = identify_port(port, &origin, &models_probe).await;
-    let provider = Provider {
-        id: kind.id().to_owned(),
-        label: kind.label().to_owned(),
-        kind: Kind::Local,
-        sign_up_url: kind.sign_up_url().to_owned(),
-        key: None,
-        openai,
-        responses: kind.supports_responses(),
-        anthropic: kind.anthropic_url(&origin),
-        gemini: None,
-        models_dev: None,
-        model: None,
-        agent_models: BTreeMap::new(),
-        custom: false,
-        org: None,
-    };
+    let provider = auto_provider(kind, &origin);
     let meta = LocalRunnerMeta {
         source: "auto".to_owned(),
         runner: Some(kind.id().to_owned()),
@@ -529,5 +533,132 @@ mod tests {
         assert!(is_loopback_host("[::1]"));
         assert!(!is_loopback_host("192.168.1.50"));
         assert!(!is_loopback_host("api.openai.com"));
+    }
+
+    #[test]
+    fn omlx_exposes_native_anthropic_and_responses_capabilities() {
+        assert!(AutoKind::Omlx.supports_responses());
+        let anthropic = AutoKind::Omlx
+            .anthropic_url("http://127.0.0.1:8000")
+            .expect("omlx anthropic url");
+        assert_eq!(anthropic.url, "http://127.0.0.1:8000");
+        assert!(matches!(anthropic.auth, AnthropicAuth::Bearer));
+        for other in [AutoKind::LlamaServer, AutoKind::MlxLm, AutoKind::Vllm] {
+            assert!(!other.supports_responses());
+            assert!(other.anthropic_url("http://127.0.0.1:8000").is_none());
+        }
+    }
+
+    #[test]
+    fn omlx_provider_routes_claude_and_codex_via_model_proxy() {
+        use std::collections::HashMap;
+
+        use crate::launch::providers::{
+            LocalDiscoveryUpdate, Providers, MODEL_PROXY_SLOT, MODEL_TOKEN_SLOT,
+        };
+
+        let model = "Huihui-Qwen4-35B-A3B-abliterated-oQ3e-mtp";
+        let expected_origin = "http://127.0.0.1:8000";
+        let provider = auto_provider(AutoKind::Omlx, expected_origin);
+
+        assert_eq!(provider.id, "omlx");
+        assert_eq!(provider.openai, format!("{expected_origin}/v1"));
+        assert!(provider.responses);
+        let anthropic = provider.anthropic.as_ref().expect("omlx anthropic api");
+        assert_eq!(anthropic.url, expected_origin);
+        assert!(matches!(anthropic.auth, AnthropicAuth::Bearer));
+        assert!(provider.routes("claude"));
+        assert!(provider.routes("codex"));
+        assert_eq!(provider.speaks(), vec!["chat", "responses", "anthropic"]);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Providers::new(dir.path());
+        store.apply_local_discovery(LocalDiscoveryUpdate {
+            providers: vec![Arc::new(provider)],
+            keys: HashMap::new(),
+            models: BTreeMap::from([("omlx".to_owned(), vec![model.to_owned()])]),
+            model_facts: BTreeMap::new(),
+        });
+
+        let claude = store
+            .wiring("claude", Some("omlx"), Some(model))
+            .expect("claude wiring for omlx");
+        assert_eq!(
+            claude.env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some(format!("{MODEL_PROXY_SLOT}/omlx/anthropic").as_str())
+        );
+        assert_eq!(
+            claude.env.get("ANTHROPIC_AUTH_TOKEN").map(String::as_str),
+            Some(MODEL_TOKEN_SLOT)
+        );
+        assert_eq!(
+            claude.env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("")
+        );
+        for tier in ["FABLE", "OPUS", "SONNET", "HAIKU"] {
+            assert_eq!(
+                claude
+                    .env
+                    .get(&format!("ANTHROPIC_DEFAULT_{tier}_MODEL"))
+                    .map(String::as_str),
+                Some(model)
+            );
+        }
+
+        let codex = store
+            .wiring("codex", Some("omlx"), Some(model))
+            .expect("codex wiring for omlx");
+        assert_eq!(
+            codex.env.get("SIKEMUX_MODEL_TOKEN").map(String::as_str),
+            Some(MODEL_TOKEN_SLOT)
+        );
+        assert!(codex.args.contains(&format!(
+            "model_providers.omlx.base_url=\"{MODEL_PROXY_SLOT}/omlx/openai\""
+        )));
+        assert!(codex
+            .args
+            .contains(&"model_providers.omlx.env_key=\"SIKEMUX_MODEL_TOKEN\"".to_owned()));
+        assert!(codex.args.contains(&"model_provider=\"omlx\"".to_owned()));
+        assert!(codex.args.contains(&format!("model=\"{model}\"")));
+    }
+
+    #[tokio::test]
+    async fn identify_port_8000_prefers_omlx_owner_over_vllm_version_probe() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"version":"0.1"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let probe = ModelsProbe {
+            status: reqwest::StatusCode::OK,
+            server_header: None,
+            models: vec!["qwen".to_owned()],
+            owned_by: vec!["omlx".to_owned()],
+        };
+        let (kind, _) = identify_port(8000, &format!("http://127.0.0.1:{port}"), &probe).await;
+        task.abort();
+        assert!(kind == AutoKind::Omlx);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 }
