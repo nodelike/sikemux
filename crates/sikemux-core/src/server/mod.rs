@@ -1379,6 +1379,18 @@ mod tests {
         )
         .await;
         assert_eq!(discovered.len(), 1, "duplicate port probed once");
+        assert_eq!(discovered[0].provider.id, "omlx");
+        assert!(discovered[0].provider.responses);
+        let anthropic = discovered[0]
+            .provider
+            .anthropic
+            .as_ref()
+            .expect("omlx anthropic api");
+        assert_eq!(anthropic.url, format!("http://127.0.0.1:{probe_port}"));
+        assert!(matches!(
+            anthropic.auth,
+            sikemux_view::model_providers::AnthropicAuth::Bearer
+        ));
         assert_eq!(discovered[0].models, vec!["qwen3-coder-30b".to_owned()]);
 
         let claimed = BTreeSet::from([
