@@ -982,18 +982,9 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
         .flex_wrap()
         .items_center()
         .gap_x(SPACE_4)
-        .child(
-            div()
-                .min_w_0()
-                .max_w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_x(SPACE_1H)
-                .child(places)
-                .children(strip.worktree)
-                .children(strip.pull),
-        )
+        .child(places)
+        .children(strip.worktree)
+        .children(strip.pull)
         .child(
             div()
                 .ml_auto()
