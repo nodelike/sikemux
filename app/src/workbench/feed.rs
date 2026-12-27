@@ -757,6 +757,12 @@ impl Workbench {
         }
     }
 
+    /// Brings `project` to the front without the chat an empty project opens on.
+    pub(crate) fn activate_without_chat(&mut self, project: &str, cx: &mut Context<Self>) {
+        self.watched.strip = Some((self.place(), Strip::Project(project.to_owned())));
+        self.activate_project(project, cx);
+    }
+
     /// Whether bringing `project` to the front opens a new chat in it by itself.
     pub(crate) fn opens_on_chat(&self, project: &str) -> bool {
         let strip = Strip::Project(project.to_owned());
