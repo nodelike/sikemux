@@ -1775,6 +1775,14 @@ pub async fn connect_project(
 
     super::git::follow_projects(core);
     super::memory::shares_changed(core);
+    super::triggers::cloud::enforce_org_project_revocation_epoch(
+        core,
+        &canonical_org,
+        Some(&params.org_id),
+        &cproj.id,
+        catalog.revocation_epoch,
+        cproj.vault_epoch,
+    );
     core.changed(What::View);
     drop(_run_guard);
 

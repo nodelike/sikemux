@@ -68,13 +68,19 @@ pub(crate) fn set_scope_subscriptions(core: &Core, scopes: Vec<String>) {
     *core.hooks().scope_ids.locked() = scopes;
 }
 
-#[allow(dead_code)]
 pub(crate) fn add_scope_subscription(core: &Core, scope_id: impl Into<String>) {
     let scope_id = scope_id.into();
     let mut scopes = core.hooks().scope_ids.locked();
     if !scopes.contains(&scope_id) {
         scopes.push(scope_id);
     }
+}
+
+pub(crate) fn remove_scope_subscription(core: &Core, scope_id: &str) {
+    core.hooks()
+        .scope_ids
+        .locked()
+        .retain(|existing| existing != scope_id);
 }
 
 #[allow(dead_code)]

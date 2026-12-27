@@ -22,6 +22,7 @@ import uniffi.sikemux_mobile.DeviceIdentity
 import uniffi.sikemux_mobile.DeviceInterface
 import uniffi.sikemux_mobile.MobileException
 import uniffi.sikemux_mobile.RelaySetting
+import uniffi.sikemux_mobile.clearServerDirectCache
 import uniffi.sikemux_mobile.newDeviceKey
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -39,7 +40,13 @@ class DeviceIdentityStore(
     },
     private val installationIdProvider: () -> String? = { null },
     private val createDevice: suspend (DeviceIdentity, List<RelaySetting>) -> DeviceInterface = { id, relays ->
-        Device.create(identity = id, relays = relays)
+        Device.createForServer(serverId = serverId.value, identity = id, relays = relays)
+    },
+    private val clearDirectCache: (ServerId) -> Unit = { id ->
+        runCatching {
+            ensureNativeCoreLoaded()
+            clearServerDirectCache(serverId = id.value)
+        }
     },
     private val generateKeyBytes: () -> ByteArray = {
         ensureNativeCoreLoaded()
@@ -187,6 +194,7 @@ class DeviceIdentityStore(
         withContext(ioDispatcher) {
             vault.delete(deviceKeyItem)
             vault.delete(replacedKeysItem)
+            clearDirectCache(serverId)
         }
         identityMutex.withLock { cachedIdentity = null }
         goOffline()?.join()

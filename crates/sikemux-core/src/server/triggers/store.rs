@@ -208,6 +208,7 @@ impl Triggers {
             ci_looking: Mutex::default(),
             ci_recently_fired: Mutex::default(),
             scope_keys: Mutex::default(),
+            scope_revocation_epochs: Mutex::default(),
         }
     }
 

@@ -16,13 +16,14 @@ use sikemux_accounts::triggers::{
     ScopeTriggerPatch, ScopeTriggerPut, TriggerKind, TriggerMisfirePolicy, TriggerScheduleSpec,
     TriggerTargetKind,
 };
+use sikemux_calls::org_catalog::OrgCatalogResponse;
 use sikemux_crypto::{open_bytes, seal_bytes};
 use sikemux_fold::trigger as fired;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_remote::server::cloud_state::{
-    unlock_from_local_keychain, CloudStateApi, HttpCloudStateClient, LocalCloudStateMeta,
-    ScopeKeyManager, SystemKeychainStore,
+    org_project_scope_id, org_scope_id, unlock_from_local_keychain, CloudStateApi,
+    HttpCloudStateClient, LocalCloudStateMeta, ScopeKeyManager, SystemKeychainStore,
 };
 use sikemux_view::calls::{CallAsker, CallOption};
 use sikemux_view::chat::{TriggerFired, TriggerWhen};
@@ -294,23 +295,279 @@ pub(crate) fn open_trigger_sync_state(
         .map_err(|err| format!("parse unsealed trigger sync state: {err}"))
 }
 
+fn parse_org_scope(scope_id: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(rest) = scope_id.strip_prefix("project:") {
+        let (org_id, project_id) = rest.rsplit_once(':')?;
+        if !org_id.is_empty() && !project_id.is_empty() {
+            return Some((org_id, Some(project_id)));
+        }
+        return None;
+    }
+    if let Some(org_id) = scope_id.strip_prefix("org:") {
+        if !org_id.is_empty() {
+            return Some((org_id, None));
+        }
+    }
+    None
+}
+
+fn u64_to_epoch(epoch: u64) -> i64 {
+    i64::try_from(epoch).unwrap_or(i64::MAX)
+}
+
+fn org_variants_for(core: &Core, org_id: &str) -> Vec<String> {
+    let mut variants = Vec::new();
+    let mut push = |value: String| {
+        if !value.is_empty() && !variants.iter().any(|existing| existing == &value) {
+            variants.push(value);
+        }
+    };
+    push(org_id.to_owned());
+    let canonical = crate::server::shares::canonical_org_id(core, org_id);
+    push(canonical);
+    if let Some((_, raw)) = core.servers().for_org_str(org_id) {
+        push(raw);
+    }
+    variants
+}
+
+/// Computes the highest active revocation epoch floor governing `scope_id`, combining
+/// explicit scope floors, parent org floors, cached org catalogs, and local org-project links.
+pub(crate) fn min_revocation_epoch_for_scope(core: &Core, scope_id: &str) -> Option<i64> {
+    let floors = core.triggers().scope_revocation_epochs.locked();
+    let mut min_epoch = floors.get(scope_id).copied();
+    let mut raise = |candidate: i64| {
+        if candidate > 0 {
+            min_epoch = Some(min_epoch.map_or(candidate, |prev| prev.max(candidate)));
+        }
+    };
+
+    if let Some((org_id, org_project_id)) = parse_org_scope(scope_id) {
+        for org_variant in org_variants_for(core, org_id) {
+            if let Some(&floor) = floors.get(&org_scope_id(&org_variant)) {
+                raise(floor);
+            }
+            if let Some(project_id) = org_project_id {
+                if let Some(&floor) = floors.get(&org_project_scope_id(&org_variant, project_id)) {
+                    raise(floor);
+                }
+            }
+        }
+        drop(floors);
+
+        if let Some(catalog) = core.org_catalog_sync().cached_catalog(org_id) {
+            if catalog.revocation_epoch > 0 {
+                raise(u64_to_epoch(catalog.revocation_epoch));
+            }
+            if let Some(project_id) = org_project_id {
+                if let Some(project) = catalog.projects.iter().find(|p| p.id == project_id) {
+                    if project.vault_epoch > 0 {
+                        raise(u64_to_epoch(project.vault_epoch));
+                    }
+                }
+            }
+        }
+        if let Some(project_id) = org_project_id {
+            for project in core.workspaces().projects() {
+                let Some(link) = project.org_project.as_ref() else {
+                    continue;
+                };
+                if link.org_project_id == project_id
+                    && crate::server::shares::orgs_equal(core, &link.org_id, org_id)
+                {
+                    if let Some(vault_epoch) = link.vault_epoch.filter(|&e| e > 0) {
+                        raise(u64_to_epoch(vault_epoch));
+                    }
+                }
+            }
+        }
+    }
+    min_epoch
+}
+
+/// True when `epoch` is strictly below the revocation epoch floor for `scope_id`.
+pub(crate) fn is_epoch_revoked(core: &Core, scope_id: &str, epoch: i64) -> bool {
+    min_revocation_epoch_for_scope(core, scope_id).is_some_and(|floor| epoch < floor)
+}
+
+fn is_scope_revoked_or_inactive(core: &Core, scope_id: &str) -> bool {
+    let Some((org_id, Some(org_project_id))) = parse_org_scope(scope_id) else {
+        return false;
+    };
+    core.workspaces().projects().into_iter().any(|project| {
+        project.org_project.as_ref().is_some_and(|link| {
+            link.org_project_id == org_project_id
+                && crate::server::shares::orgs_equal(core, &link.org_id, org_id)
+                && !link.is_active()
+        })
+    })
+}
+
+/// Monotonically advances the revocation epoch floor for `scope_id` and evicts stale keys.
+pub(crate) fn set_scope_revocation_epoch(core: &Core, scope_id: &str, min_epoch: i64) {
+    if min_epoch <= 0 {
+        return;
+    }
+    {
+        let mut floors = core.triggers().scope_revocation_epochs.locked();
+        let entry = floors.entry(scope_id.to_owned()).or_insert(min_epoch);
+        if min_epoch > *entry {
+            *entry = min_epoch;
+        }
+    }
+    let org_prefix = scope_id
+        .strip_prefix("org:")
+        .filter(|org| !org.is_empty())
+        .map(|org| format!("project:{org}:"));
+    core.triggers()
+        .scope_keys
+        .locked()
+        .retain(|(scope, epoch), _| {
+            let affected = scope == scope_id
+                || org_prefix
+                    .as_deref()
+                    .is_some_and(|prefix| scope.starts_with(prefix));
+            !affected || *epoch >= min_epoch
+        });
+}
+
+/// Applies org-level and per-project revocation epochs from an authoritative org catalog snapshot.
+pub(crate) fn enforce_org_catalog_revocation_epochs(
+    core: &Core,
+    canonical_org: &str,
+    raw_org: Option<&str>,
+    catalog: &OrgCatalogResponse,
+) {
+    let mut orgs = vec![canonical_org];
+    if let Some(raw) = raw_org.filter(|raw| !raw.is_empty() && *raw != canonical_org) {
+        orgs.push(raw);
+    }
+    let org_floor = u64_to_epoch(catalog.revocation_epoch);
+    for org in orgs {
+        if org_floor > 0 {
+            set_scope_revocation_epoch(core, &org_scope_id(org), org_floor);
+        }
+        for project in &catalog.projects {
+            let project_floor = org_floor.max(u64_to_epoch(project.vault_epoch));
+            if project_floor > 0 {
+                set_scope_revocation_epoch(
+                    core,
+                    &org_project_scope_id(org, &project.id),
+                    project_floor,
+                );
+            }
+        }
+    }
+}
+
+/// Applies revocation and vault epoch floors for a newly connected org project.
+pub(crate) fn enforce_org_project_revocation_epoch(
+    core: &Core,
+    canonical_org: &str,
+    raw_org: Option<&str>,
+    org_project_id: &str,
+    revocation_epoch: u64,
+    vault_epoch: u64,
+) {
+    let org_floor = u64_to_epoch(revocation_epoch);
+    let project_floor = org_floor.max(u64_to_epoch(vault_epoch));
+    let mut orgs = vec![canonical_org];
+    if let Some(raw) = raw_org.filter(|raw| !raw.is_empty() && *raw != canonical_org) {
+        orgs.push(raw);
+    }
+    for org in orgs {
+        if org_floor > 0 {
+            set_scope_revocation_epoch(core, &org_scope_id(org), org_floor);
+        }
+        if project_floor > 0 {
+            set_scope_revocation_epoch(
+                core,
+                &org_project_scope_id(org, org_project_id),
+                project_floor,
+            );
+        }
+    }
+}
+
+/// Evicts cached cloud trigger keys, raises revocation floors above any evicted epoch, and
+/// removes live hook subscriptions when an org project (or whole org) is revoked.
+pub(crate) fn revoke_org_project_trigger_keys(
+    core: &Core,
+    org_id: &str,
+    org_project_id: &str,
+    whole_org_revoked: bool,
+) {
+    let variants = org_variants_for(core, org_id);
+    let mut revoked_scopes: Vec<String> = variants
+        .iter()
+        .map(|org| org_project_scope_id(org, org_project_id))
+        .collect();
+    if whole_org_revoked {
+        for org in &variants {
+            revoked_scopes.push(org_scope_id(org));
+        }
+    }
+    let org_prefixes: Vec<String> = if whole_org_revoked {
+        variants
+            .iter()
+            .map(|org| format!("project:{org}:"))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut max_evicted: HashMap<String, i64> = HashMap::new();
+    core.triggers()
+        .scope_keys
+        .locked()
+        .retain(|(scope, epoch), _| {
+            let matches = revoked_scopes.iter().any(|target| target == scope)
+                || org_prefixes.iter().any(|prefix| scope.starts_with(prefix));
+            if matches {
+                max_evicted
+                    .entry(scope.clone())
+                    .and_modify(|prev| *prev = (*prev).max(*epoch))
+                    .or_insert(*epoch);
+                false
+            } else {
+                true
+            }
+        });
+
+    for scope in revoked_scopes.iter().chain(max_evicted.keys()) {
+        super::super::hooks::remove_scope_subscription(core, scope);
+    }
+    for (scope, evicted_epoch) in max_evicted {
+        set_scope_revocation_epoch(core, &scope, evicted_epoch.saturating_add(1));
+    }
+}
+
 /// Registers an active Scope Epoch Key on this host for sealing/unsealing Class B triggers.
-#[allow(dead_code)]
+/// Refuses keys whose epoch is below the scope's revocation epoch floor.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn register_scope_trigger_key(
     core: &Core,
     scope_id: impl Into<String>,
     epoch: i64,
     key: [u8; 32],
-) {
+) -> bool {
     let scope_id = scope_id.into();
+    if is_epoch_revoked(core, &scope_id, epoch) {
+        eprintln!("sikemux core: refused revoked scope trigger key ({scope_id}, epoch {epoch})");
+        return false;
+    }
     core.triggers()
         .scope_keys
         .locked()
         .insert((scope_id.clone(), epoch), key);
     super::super::hooks::add_scope_subscription(core, scope_id);
+    true
 }
 
 pub(crate) fn find_scope_trigger_key(core: &Core, scope_id: &str, epoch: i64) -> Option<[u8; 32]> {
+    if is_epoch_revoked(core, scope_id, epoch) {
+        return None;
+    }
     core.triggers()
         .scope_keys
         .locked()
@@ -319,9 +576,10 @@ pub(crate) fn find_scope_trigger_key(core: &Core, scope_id: &str, epoch: i64) ->
 }
 
 pub(crate) fn latest_scope_trigger_key(core: &Core, scope_id: &str) -> Option<(i64, [u8; 32])> {
+    let floor = min_revocation_epoch_for_scope(core, scope_id);
     let keys = core.triggers().scope_keys.locked();
     keys.iter()
-        .filter(|((scope, _), _)| scope == scope_id)
+        .filter(|((scope, epoch), _)| scope == scope_id && floor.is_none_or(|min| *epoch >= min))
         .max_by_key(|((_, epoch), _)| *epoch)
         .map(|((_, epoch), key)| (*epoch, *key))
 }
@@ -639,6 +897,15 @@ pub(crate) async fn handle_trigger_delivery(core: &Arc<Core>, delivery: TriggerD
     if super::super::swarm_safety::is_frozen(core) || core.host_mode().is_draining_or_standby() {
         return false;
     }
+    if is_epoch_revoked(core, &delivery.scope_id, delivery.epoch)
+        || is_scope_revoked_or_inactive(core, &delivery.scope_id)
+    {
+        eprintln!(
+            "sikemux core: dropped cloud trigger delivery {} for revoked scope {} (epoch {})",
+            delivery.id, delivery.scope_id, delivery.epoch
+        );
+        return true;
+    }
     let Some(key) = find_scope_trigger_key(core, &delivery.scope_id, delivery.epoch) else {
         eprintln!(
             "sikemux core: cloud trigger delivery {} deferred: scope key ({}, epoch {}) not loaded",
@@ -686,6 +953,9 @@ pub(crate) async fn handle_trigger_delivery(core: &Arc<Core>, delivery: TriggerD
             else {
                 return false;
             };
+            if target_project_revoked(core, &folder, &delivery) {
+                return true;
+            }
             if !record_cloud_dedupe(core, &delivery.scope_id, &delivery.idempotency_key, seen_at) {
                 return true;
             }
@@ -702,6 +972,9 @@ pub(crate) async fn handle_trigger_delivery(core: &Arc<Core>, delivery: TriggerD
             else {
                 return false;
             };
+            if target_project_revoked(core, &folder, &delivery) {
+                return true;
+            }
             if !record_cloud_dedupe(core, &delivery.scope_id, &delivery.idempotency_key, seen_at) {
                 return true;
             }
@@ -712,6 +985,13 @@ pub(crate) async fn handle_trigger_delivery(core: &Arc<Core>, delivery: TriggerD
             project_identity,
             project_folder,
         } => {
+            if let Some(folder) =
+                resolve_local_project(core, project_identity.as_deref(), project_folder.as_deref())
+            {
+                if target_project_revoked(core, &folder, &delivery) {
+                    return true;
+                }
+            }
             let Some(chief_id) =
                 resolve_local_chief(core, project_identity.as_deref(), project_folder.as_deref())
             else {
@@ -727,6 +1007,13 @@ pub(crate) async fn handle_trigger_delivery(core: &Arc<Core>, delivery: TriggerD
             project_identity,
             project_folder,
         } => {
+            if let Some(folder) =
+                resolve_local_project(core, project_identity.as_deref(), project_folder.as_deref())
+            {
+                if target_project_revoked(core, &folder, &delivery) {
+                    return true;
+                }
+            }
             let Some(agent_id) = resolve_local_role_agent(
                 core,
                 role_name,
@@ -747,6 +1034,23 @@ pub(crate) async fn handle_trigger_delivery(core: &Arc<Core>, delivery: TriggerD
             project_folder,
             pinned_host_key,
         } => {
+            if let Some(folder) =
+                resolve_local_project(core, project_identity.as_deref(), project_folder.as_deref())
+                    .or_else(|| {
+                        core.workspaces()
+                            .agents()
+                            .into_iter()
+                            .find(|agent| agent.id == *agent_id)
+                            .and_then(|agent| {
+                                core.workspaces().project_by_path_or_id(&agent.project)
+                            })
+                            .map(|project| project.path.to_string_lossy().into_owned())
+                    })
+            {
+                if target_project_revoked(core, &folder, &delivery) {
+                    return true;
+                }
+            }
             // 1. Target chat is already open on this host.
             if core.names().get(agent_id).is_some() && !core.workspaces().closed(agent_id) {
                 if !record_cloud_dedupe(
@@ -1045,5 +1349,34 @@ fn synthetic_trigger(delivery: &TriggerDelivery, spec: &SealedTriggerSpec) -> Tr
     }
 }
 
+fn target_project_revoked(core: &Core, folder: &str, delivery: &TriggerDelivery) -> bool {
+    let Some(link) = core
+        .workspaces()
+        .project_by_path_or_id(folder)
+        .and_then(|project| project.org_project)
+    else {
+        return false;
+    };
+    if !link.is_active() {
+        eprintln!(
+            "sikemux core: dropped cloud trigger delivery {} for inactive org project {}/{}",
+            delivery.id, link.org_id, link.org_project_id
+        );
+        return true;
+    }
+    let project_scope = org_project_scope_id(&link.org_id, &link.org_project_id);
+    if is_epoch_revoked(core, &project_scope, delivery.epoch) {
+        eprintln!(
+            "sikemux core: dropped cloud trigger delivery {} for org project {}/{} below revocation epoch (epoch {})",
+            delivery.id, link.org_id, link.org_project_id, delivery.epoch
+        );
+        return true;
+    }
+    false
+}
+
 /// Internal scope key map stored on `Triggers`.
 pub(super) type ScopeKeyMap = HashMap<(String, i64), [u8; 32]>;
+
+/// Monotonic per-scope minimum allowed revocation epoch stored on `Triggers`.
+pub(super) type RevocationEpochMap = HashMap<String, i64>;

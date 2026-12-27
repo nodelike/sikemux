@@ -285,14 +285,7 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         crate::server::yolo_policy::enforce_launch(core, &launch.cwd, launch.permission_mode);
     launch.permission_mode = clamped_mode;
     let project = core.workspaces().project_of(&launch.cwd);
-    if core
-        .workspaces()
-        .project_by_path_or_id(&project)
-        .and_then(|p| p.org_project)
-        .is_some_and(|link| link.is_viewer() || !link.is_active())
-    {
-        launch.permission_mode = PermissionMode::WorkspaceWrite;
-    }
+    clamp_org_project_permission(core, &project, &launch.cwd, &mut launch.permission_mode);
     let dynamic_tail = plan.dynamic_tail.or_else(|| {
         super::context::compute_spawn_context_sync(
             core,
@@ -495,16 +488,12 @@ pub(super) fn start(
     let (clamped_mode, _) =
         crate::server::yolo_policy::enforce_launch(core, &launch.cwd, launch.permission_mode);
     launch.permission_mode = clamped_mode;
-    if core
-        .workspaces()
-        .projects()
-        .into_iter()
-        .find(|project| project.id == target_project)
-        .and_then(|project| project.org_project)
-        .is_some_and(|link| link.is_viewer() || !link.is_active())
-    {
-        launch.permission_mode = PermissionMode::WorkspaceWrite;
-    }
+    clamp_org_project_permission(
+        core,
+        &target_project,
+        &launch.cwd,
+        &mut launch.permission_mode,
+    );
     if let Some(effort) = effort_param(params, &provider)? {
         launch.effort = Some(effort);
     } else if let Some(role_effort) = resolved_role
@@ -686,7 +675,7 @@ pub(crate) fn target_project_cwd(
         };
     }
     let own = core.workspaces().projects().into_iter().find(|project| {
-        project.path.to_string_lossy() == default_project
+        (project.id == default_project || project.path.to_string_lossy() == default_project)
             && (project.id == raw
                 || project.path == Path::new(raw)
                 || project.path == resolved_raw
@@ -700,6 +689,28 @@ pub(crate) fn target_project_cwd(
         None => {
             Err("Only a Space @Chief can pass project to spawn a worker in another project.".into())
         }
+    }
+}
+
+/// Clamps viewer or inactive org-project spawns to `WorkspaceWrite` whether looked up by path or id.
+pub(super) fn clamp_org_project_permission(
+    core: &Core,
+    project_key: &str,
+    cwd: &Path,
+    permission_mode: &mut PermissionMode,
+) {
+    let project = core
+        .workspaces()
+        .project_by_path_or_id(project_key)
+        .or_else(|| {
+            let from_cwd = core.workspaces().project_of(cwd);
+            core.workspaces().project_by_path_or_id(&from_cwd)
+        });
+    if project
+        .and_then(|p| p.org_project)
+        .is_some_and(|link| link.is_viewer() || !link.is_active())
+    {
+        *permission_mode = PermissionMode::WorkspaceWrite;
     }
 }
 
