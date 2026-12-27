@@ -344,16 +344,25 @@ pub(crate) fn own_tools(core: &Core, launch: &mut ChatLaunch) {
         .insert(vars::AGENT_ID.into(), launch.agent_id.clone());
     let temp = own_temp(core, &launch.agent_id);
     launch.env.extend(temp);
-    let mirror_dirs = super::memory::mirror::ensure_permitted_scope_dirs_for_project(
-        core,
-        &launch.cwd.to_string_lossy(),
-    );
-    sikemux_agents::launch::skills::apply_research_mirrors(
-        &launch.provider,
-        &mirror_dirs,
-        &mut launch.args,
-        &mut launch.env,
-    );
+    // Isolated external A2A sessions carry ExternalChatTaint from birth and must never mount
+    // personal research mirror directories.
+    if core
+        .space()
+        .taint()
+        .external_chat(&launch.agent_id)
+        .is_none()
+    {
+        let mirror_dirs = super::memory::mirror::ensure_permitted_scope_dirs_for_project(
+            core,
+            &launch.cwd.to_string_lossy(),
+        );
+        sikemux_agents::launch::skills::apply_research_mirrors(
+            &launch.provider,
+            &mirror_dirs,
+            &mut launch.args,
+            &mut launch.env,
+        );
+    }
     let Some(tools) = tools(core) else {
         return;
     };

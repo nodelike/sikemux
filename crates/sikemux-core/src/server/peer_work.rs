@@ -1,13 +1,14 @@
-//! Gated `PeerSay::WorkRequest` + `PeerSay::WorkStatus` with domain-agnostic Story Deck triage
-//! (`Hand to @Chief` / `Decline`), optional per-teammate `AutoTriageChief` intake, nonce-wrapped
-//! `read_untrusted` `@Chief` wakes, `request_id`-keyed cross-project status tracking, and
-//! rate-limited agent teammate tools.
+//! Gated typed `PeerAgentMessage` work requests & status updates (`kind: work_request |
+//! work_status`) with domain-agnostic Story Deck triage (`Hand to @Chief` / `Decline`), optional
+//! per-teammate `AutoTriageChief` intake, nonce-wrapped `read_untrusted` `@Chief` wakes,
+//! `request_id`-keyed cross-project status tracking, and rate-limited agent teammate tools.
 
 use std::sync::Arc;
 
 use serde_json::{json, Value};
 use sikemux_accounts::peer::{
-    ForwardedPageBlob, PeerHear, PeerSay, WorkRequestPayload, WorkRequestStatus, WorkStatusPayload,
+    AgentDeliveryStatus, ForwardedPageBlob, PeerAgentMessage, PeerAgentMessageKind, PeerHear,
+    PeerTicketV2, PeerWorkMeta, ProjectBinding, WorkRequestStatus,
 };
 use sikemux_calls::chief::{OpenChiefParams, OpenSpaceChiefParams};
 use sikemux_calls::send_teammate::{SendArtifactParams, SendDeliveryResult};
@@ -15,7 +16,6 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_view::calls::{CallPage, CallWork, PersonCall, WorkStage};
 use sikemux_view::teammates::{Teammate, WorkIntakeMode};
 
-use crate::accounts::protocol::PeerTicket;
 use crate::cli::protocol::HarnessRequest;
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::chief;
@@ -28,8 +28,9 @@ use crate::server::peer::{self, TeammateStatus};
 use crate::server::peer_a2a::SAME_ORG_WAKES_PER_HOUR;
 use crate::server::peer_send::{
     self, clean_note, first_name, is_pending_trust, project_key_and_name, receiver_project_folder,
-    require_connected_teammate, sender_teammate, try_deliver_to_member, ActiveWorkRequest,
-    OutboundWorkRequest, OutboxEntry, PendingWorkRequest, QueuedKind, SendOutcome,
+    require_connected_teammate, sender_teammate_v2, A2ADeliveryMethod, A2ATarget,
+    ActiveWorkRequest, OutboundWorkRequest, OutboxEntry, PendingWorkRequest, QueuedKind,
+    SendOutcome,
 };
 use crate::server::person_calls::{self, TeammateShare, TeammateWorkRequest};
 use crate::server::remote_state::RemoteParts;
@@ -191,16 +192,51 @@ async fn send_work_request_inner(
         Some((id, name)) => (Some(id), Some(name)),
         None => (None, None),
     };
-    let payload = WorkRequestPayload {
-        request_id: request_id.clone(),
-        sender_host,
-        project_key,
-        project_name,
-        title: title.clone(),
-        details,
-        from_agent: from_agent_name,
-        pages,
-        files,
+    let project_binding = if !project_key.is_empty() {
+        ProjectBinding::RepoHash(project_key.clone())
+    } else {
+        ProjectBinding::ProjectUid(shares::org_space_key(&params.org))
+    };
+    let body = if details.is_empty() {
+        title.clone()
+    } else {
+        format!("{title}\n\n{details}")
+    };
+    let message = PeerAgentMessage {
+        message_id: format!("work:{request_id}"),
+        thread_id: format!("work:{request_id}"),
+        kind: PeerAgentMessageKind::WorkRequest,
+        reply_to: None,
+        from_org: params.org.clone(),
+        from_org_slug: None,
+        from_member: String::new(),
+        from_member_name: core
+            .account()
+            .shown()
+            .and_then(|a| a.name)
+            .unwrap_or_default(),
+        from_agent: from_agent_name.clone().unwrap_or_default(),
+        from_agent_cli: None,
+        to_agent: None,
+        project: project_binding,
+        project_name: (!project_name.is_empty()).then_some(project_name),
+        body,
+        work: Some(PeerWorkMeta {
+            request_id: request_id.clone(),
+            title: title.clone(),
+            details,
+            project_key,
+            files,
+            pages,
+            status: None,
+            note: None,
+            sender_host: Some(sender_host),
+        }),
+        hop: 0,
+        turn: 1,
+        max_hops: None,
+        max_turns: None,
+        created_at_ms: now,
     };
 
     core.peer().outbox.note_outbound_work(OutboundWorkRequest {
@@ -208,59 +244,40 @@ async fn send_work_request_inner(
         org: params.org.clone(),
         member: params.member.clone(),
         title,
-        project: project_folder,
+        project: project_folder.clone(),
         from_agent: from_agent_id,
         created_at: now,
     });
 
-    let frame = PeerSay::WorkRequest {
-        id: 1,
-        request: Box::new(payload.clone()),
+    let target = A2ATarget {
+        org: params.org,
+        local_project_id: (!project_folder.is_empty()).then(|| {
+            core.workspaces()
+                .projects()
+                .into_iter()
+                .find(|p| p.path.to_string_lossy() == project_folder)
+                .map(|p| p.id)
+                .unwrap_or_default()
+        }),
+        member: params.member,
+        hosts,
+        server_id: None,
     };
-    match try_deliver_to_member(core, &params.org, &params.member, &hosts, &frame).await {
-        SendOutcome::Delivered => Ok(SendDeliveryResult {
+    let project_root = (!project_folder.is_empty()).then(|| std::path::Path::new(&project_folder));
+    match peer_send::send_a2a_message(core, &target, message, project_root, true).await {
+        Ok(res) if res.delivery == A2ADeliveryMethod::Direct => Ok(SendDeliveryResult {
             delivered: true,
             queued: false,
             teammate_name: teammate.name,
             item_id: Some(request_id),
         }),
-        SendOutcome::Unreachable => {
-            core.peer().outbox.enqueue(OutboxEntry {
-                id: format!("work:{request_id}"),
-                org: params.org,
-                member: params.member,
-                hosts,
-                created_at: now,
-                payload: QueuedKind::WorkRequest {
-                    request: Box::new(payload),
-                },
-            });
-            Ok(SendDeliveryResult {
-                delivered: false,
-                queued: true,
-                teammate_name: teammate.name,
-                item_id: Some(request_id),
-            })
-        }
-        SendOutcome::Refused(reason) if is_pending_trust(&reason) => {
-            core.peer().outbox.enqueue(OutboxEntry {
-                id: format!("work:{request_id}"),
-                org: params.org,
-                member: params.member,
-                hosts,
-                created_at: now,
-                payload: QueuedKind::WorkRequest {
-                    request: Box::new(payload),
-                },
-            });
-            Ok(SendDeliveryResult {
-                delivered: false,
-                queued: true,
-                teammate_name: teammate.name,
-                item_id: Some(request_id),
-            })
-        }
-        SendOutcome::Refused(reason) => Err(reason.into()),
+        Ok(_) => Ok(SendDeliveryResult {
+            delivered: false,
+            queued: true,
+            teammate_name: teammate.name,
+            item_id: Some(request_id),
+        }),
+        Err(reason) => Err(reason.into()),
     }
 }
 
@@ -275,57 +292,120 @@ pub(crate) struct WorkStatusOutbound {
     pub(crate) project_name: String,
 }
 
-/// Sends a compact `WorkStatus` ping back to the requester, falling back to the persistent outbox.
+#[allow(clippy::too_many_arguments)]
+fn build_work_status_message(
+    org: &str,
+    member_name: String,
+    sender_host: String,
+    request_id: &str,
+    title: String,
+    status: WorkRequestStatus,
+    note: Option<String>,
+    project_name: String,
+    now: u64,
+) -> PeerAgentMessage {
+    let stage = status_stage_tag(&status);
+    let headline = status_headline(&status);
+    let cleaned_note = clean_note(note);
+    let body = match &cleaned_note {
+        Some(n) => format!("{headline}: {title} — {n}"),
+        None => format!("{headline}: {title}"),
+    };
+    PeerAgentMessage {
+        message_id: format!("work-status:{request_id}:{stage}"),
+        thread_id: format!("work:{request_id}"),
+        kind: PeerAgentMessageKind::WorkStatus,
+        reply_to: None,
+        from_org: org.to_owned(),
+        from_org_slug: None,
+        from_member: String::new(),
+        from_member_name: member_name,
+        from_agent: String::new(),
+        from_agent_cli: None,
+        to_agent: None,
+        project: ProjectBinding::ProjectUid(shares::org_space_key(org)),
+        project_name: (!project_name.is_empty()).then_some(project_name),
+        body,
+        work: Some(PeerWorkMeta {
+            request_id: request_id.to_owned(),
+            title,
+            details: String::new(),
+            project_key: String::new(),
+            files: Vec::new(),
+            pages: Vec::new(),
+            status: Some(status),
+            note: cleaned_note,
+            sender_host: (!sender_host.is_empty()).then_some(sender_host),
+        }),
+        hop: 0,
+        turn: 1,
+        max_hops: None,
+        max_turns: None,
+        created_at_ms: now,
+    }
+}
+
+/// Sends a compact typed `PeerAgentMessage` (`kind: work_status`) back to the requester via
+/// direct `PEER_ALPN` -> E2EE 72h dead-drop -> in-memory outbox fallback.
 pub(crate) async fn send_work_status(
     core: &Arc<Core>,
     outbound: WorkStatusOutbound,
 ) -> SendOutcome {
     let sender_host = core.remote().core_id().unwrap_or_default();
-    let payload = WorkStatusPayload {
-        request_id: outbound.request_id.clone(),
-        sender_host: sender_host.clone(),
-        title: outbound.title,
-        status: outbound.status.clone(),
-        note: clean_note(outbound.note),
-        project_name: outbound.project_name,
-    };
-    let frame = PeerSay::WorkStatus {
-        id: 1,
-        status: Box::new(payload.clone()),
-    };
+    let now = epoch_ms();
+    let message = build_work_status_message(
+        &outbound.org,
+        core.account()
+            .shown()
+            .and_then(|a| a.name)
+            .unwrap_or_default(),
+        sender_host.clone(),
+        &outbound.request_id,
+        outbound.title,
+        outbound.status,
+        outbound.note,
+        outbound.project_name,
+        now,
+    );
     let fallback_hosts = if outbound.fallback_host.is_empty() {
         Vec::new()
     } else {
         vec![outbound.fallback_host]
     };
-    let outcome = if sender_host.is_empty() {
-        SendOutcome::Unreachable
-    } else {
-        try_deliver_to_member(
-            core,
-            &outbound.org,
-            &outbound.member,
-            &fallback_hosts,
-            &frame,
-        )
-        .await
-    };
-    if matches!(outcome, SendOutcome::Unreachable)
-        || matches!(&outcome, SendOutcome::Refused(r) if is_pending_trust(r))
-    {
-        let stage = status_stage_tag(&outbound.status);
+    if sender_host.is_empty() {
         core.peer().outbox.enqueue(OutboxEntry {
-            id: format!("work-status:{}:{stage}", outbound.request_id),
+            id: message.message_id.clone(),
             org: outbound.org,
             member: outbound.member,
             hosts: fallback_hosts,
-            created_at: epoch_ms(),
-            payload: QueuedKind::WorkStatus {
-                status: Box::new(payload),
+            created_at: now,
+            payload: QueuedKind::AgentMessage {
+                message: Box::new(message),
             },
         });
+        return SendOutcome::Unreachable;
     }
-    outcome
+    let target = A2ATarget {
+        org: outbound.org,
+        local_project_id: None,
+        member: outbound.member,
+        hosts: fallback_hosts,
+        server_id: None,
+    };
+    match peer_send::send_a2a_message(core, &target, message, None, true).await {
+        Ok(res) => match res.delivery {
+            A2ADeliveryMethod::Direct => SendOutcome::Delivered,
+            A2ADeliveryMethod::PendingTrust => SendOutcome::Refused(format!(
+                "Waiting for {}",
+                res.note
+                    .unwrap_or_else(|| "teammate A2A trust approval".into())
+            )),
+            A2ADeliveryMethod::DeadDrop
+            | A2ADeliveryMethod::QueuedPullOnly
+            | A2ADeliveryMethod::Outbox => SendOutcome::Unreachable,
+        },
+        Err(reason) => SendOutcome::Refused(reason),
+    }
 }
 
 fn status_stage_tag(status: &WorkRequestStatus) -> &'static str {
@@ -439,36 +519,77 @@ fn try_reserve_auto_triage_slot(
 
 // ---------- Server-side Peer Frame Handlers ----------
 
-pub(crate) async fn handle_work_request(
+fn work_ack(
+    id: u64,
+    message_id: String,
+    status: AgentDeliveryStatus,
+    reason: Option<String>,
+) -> PeerHear {
+    PeerHear::AgentMessageAck {
+        id,
+        message_id,
+        status,
+        reason,
+        retry_after_secs: None,
+    }
+}
+
+pub(crate) async fn handle_a2a_work_request(
     core: &Arc<Core>,
-    ticket: &PeerTicket,
+    ticket: &PeerTicketV2,
     from: &str,
     id: u64,
-    req: WorkRequestPayload,
+    msg: PeerAgentMessage,
 ) -> PeerHear {
-    if req.sender_host != from {
-        return PeerHear::Ack {
+    let message_id = msg.message_id.clone();
+    let Some(req) = msg.work else {
+        return work_ack(
             id,
-            ok: false,
-            reason: Some("sender host does not match peer ticket".into()),
-        };
+            message_id,
+            AgentDeliveryStatus::Rejected,
+            Some("work_request message is missing work metadata".into()),
+        );
+    };
+    if let Some(sender_host) = req.sender_host.as_deref().filter(|s| !s.is_empty()) {
+        if sender_host != from {
+            return work_ack(
+                id,
+                message_id,
+                AgentDeliveryStatus::Rejected,
+                Some("sender host does not match peer ticket".into()),
+            );
+        }
     }
+    let title_raw = if req.title.trim().is_empty() {
+        msg.body.lines().next().unwrap_or("").trim().to_owned()
+    } else {
+        req.title.trim().to_owned()
+    };
     if !crate::pages::is_page_id(&req.request_id)
-        || req.title.trim().is_empty()
-        || req.title.chars().count() > 200
+        || title_raw.is_empty()
+        || title_raw.chars().count() > 200
         || req.details.len() > MAX_DETAILS_BYTES * 2
         || req.pages.len() > MAX_WORK_PAGES
     {
-        return PeerHear::Ack {
+        return work_ack(
             id,
-            ok: false,
-            reason: Some("invalid work request payload".into()),
-        };
+            message_id,
+            AgentDeliveryStatus::Rejected,
+            Some("invalid work request payload".into()),
+        );
     }
 
-    let sender = sender_teammate(core, ticket);
-    let local_folder = receiver_project_folder(core, &ticket.org, &req.project_key)
-        .or_else(|| org_space_home_folder(core, &ticket.org));
+    let org = ticket.to_org.clone();
+    let sender = sender_teammate_v2(core, ticket);
+    let project_key = if !req.project_key.is_empty() {
+        req.project_key.clone()
+    } else if let ProjectBinding::RepoHash(hash) = &msg.project {
+        hash.clone()
+    } else {
+        String::new()
+    };
+    let local_folder = receiver_project_folder(core, &org, &project_key)
+        .or_else(|| org_space_home_folder(core, &org));
     let trust_project = local_folder.clone().unwrap_or_else(|| {
         core.workspaces()
             .projects()
@@ -476,25 +597,26 @@ pub(crate) async fn handle_work_request(
             .map(|p| p.path.to_string_lossy().into_owned())
             .unwrap_or_default()
     });
+    let from_agent = (!msg.from_agent.trim().is_empty()).then(|| msg.from_agent.clone());
     let asker = Asker {
-        org: ticket.org.clone(),
+        org: org.clone(),
         member: ticket.member.clone(),
         name: ticket.member_name.clone(),
         picture: sender.picture.clone(),
-        agent: req
-            .from_agent
+        agent: from_agent
             .clone()
             .unwrap_or_else(|| first_name(&ticket.member_name).to_owned()),
-        agent_cli: None,
+        agent_cli: msg.from_agent_cli.clone(),
     };
     if let Err(reason) =
-        teammate_asks::check_peer_send_trust(core, &asker, &trust_project, &req.title)
+        teammate_asks::check_peer_send_trust(core, &asker, &trust_project, &title_raw)
     {
-        return PeerHear::Ack {
-            id,
-            ok: false,
-            reason: Some(reason),
+        let status = if is_pending_trust(&reason) {
+            AgentDeliveryStatus::PendingTrust
+        } else {
+            AgentDeliveryStatus::Rejected
         };
+        return work_ack(id, message_id, status, Some(reason));
     }
 
     let target_project = local_folder.unwrap_or_else(|| trust_project.clone());
@@ -546,7 +668,7 @@ pub(crate) async fn handle_work_request(
         }
     }
 
-    let title = req.title.trim().to_owned();
+    let title = title_raw;
     let details = req.details.trim().to_owned();
     let files: Vec<String> = req
         .files
@@ -559,14 +681,14 @@ pub(crate) async fn handle_work_request(
     let now = epoch_ms();
     let pending = PendingWorkRequest {
         request_id: req.request_id.clone(),
-        org: ticket.org.clone(),
+        org: org.clone(),
         member: ticket.member.clone(),
         member_name: ticket.member_name.clone(),
         sender_host: from.to_owned(),
         title: title.clone(),
         details: details.clone(),
         target_project: target_project.clone(),
-        from_agent: req.from_agent.clone(),
+        from_agent: from_agent.clone(),
         page_ids: saved_page_ids.clone(),
         files: files.clone(),
         created_at: now,
@@ -575,7 +697,7 @@ pub(crate) async fn handle_work_request(
     let auto_folder = resolve_target_folder(core, &pending);
     if let Some(slot_key) = try_reserve_auto_triage_slot(
         core,
-        &ticket.org,
+        &org,
         &ticket.member,
         &req.request_id,
         &auto_folder,
@@ -608,22 +730,19 @@ pub(crate) async fn handle_work_request(
             )
             .await;
         });
-        return PeerHear::Ack {
-            id,
-            ok: true,
-            reason: None,
-        };
+        return work_ack(id, message_id, AgentDeliveryStatus::Delivered, None);
     }
 
     core.peer().outbox.note_pending_work(pending);
 
     let who = first_name(&sender.name);
-    let question = match &req.from_agent {
+    let question = match &from_agent {
         Some(agent) if !agent.trim().is_empty() => {
             format!("{who} (via {agent}) requested: {title}")
         }
         _ => format!("{who} requested: {title}"),
     };
+    let project_name = msg.project_name.unwrap_or_default();
     let call_id = person_calls::raise_teammate_work_request(
         core,
         TeammateWorkRequest {
@@ -633,8 +752,8 @@ pub(crate) async fn handle_work_request(
             question,
             details: (!details.is_empty()).then_some(details),
             from_person: sender,
-            from_note: (!req.project_name.is_empty()).then(|| format!("From {}", req.project_name)),
-            from_agent: req.from_agent.filter(|agent| !agent.trim().is_empty()),
+            from_note: (!project_name.is_empty()).then(|| format!("From {project_name}")),
+            from_agent,
             pages: call_pages,
             files,
         },
@@ -646,11 +765,7 @@ pub(crate) async fn handle_work_request(
         core.changed(What::Read(Topic::Pages));
     }
 
-    PeerHear::Ack {
-        id,
-        ok: true,
-        reason: None,
-    }
+    work_ack(id, message_id, AgentDeliveryStatus::Delivered, None)
 }
 
 /// Runs when the recipient triages a teammate work request in Story Deck (`Hand to @Chief` / `Decline`).
@@ -927,20 +1042,26 @@ pub(crate) fn on_task_done(core: &Core, project: &str, task_id: u64, result: Opt
             .await;
         });
     } else {
+        let now = epoch_ms();
         let status = WorkRequestStatus::Done {
             task_id: Some(done_task_id),
         };
-        let payload = WorkStatusPayload {
-            request_id: tracked.request_id.clone(),
-            sender_host: core.remote().core_id().unwrap_or_default(),
-            title: tracked.title,
-            status: status.clone(),
-            note: clean_note(note),
-            project_name: String::new(),
-        };
-        let stage = status_stage_tag(&status);
+        let message = build_work_status_message(
+            &tracked.org,
+            core.account()
+                .shown()
+                .and_then(|a| a.name)
+                .unwrap_or_default(),
+            core.remote().core_id().unwrap_or_default(),
+            &tracked.request_id,
+            tracked.title,
+            status,
+            note,
+            String::new(),
+            now,
+        );
         core.peer().outbox.enqueue(OutboxEntry {
-            id: format!("work-status:{}:{stage}", tracked.request_id),
+            id: message.message_id.clone(),
             org: tracked.org,
             member: tracked.member,
             hosts: if tracked.sender_host.is_empty() {
@@ -948,43 +1069,65 @@ pub(crate) fn on_task_done(core: &Core, project: &str, task_id: u64, result: Opt
             } else {
                 vec![tracked.sender_host]
             },
-            created_at: epoch_ms(),
-            payload: QueuedKind::WorkStatus {
-                status: Box::new(payload),
+            created_at: now,
+            payload: QueuedKind::AgentMessage {
+                message: Box::new(message),
             },
         });
     }
 }
 
-pub(crate) async fn handle_work_status(
+pub(crate) async fn handle_a2a_work_status(
     core: &Arc<Core>,
-    ticket: &PeerTicket,
+    ticket: &PeerTicketV2,
     from: &str,
     id: u64,
-    status: WorkStatusPayload,
+    msg: PeerAgentMessage,
 ) -> PeerHear {
-    if status.sender_host != from {
-        return PeerHear::Ack {
+    let message_id = msg.message_id.clone();
+    let Some(work) = msg.work else {
+        return work_ack(
             id,
-            ok: false,
-            reason: Some("sender host does not match peer ticket".into()),
-        };
+            message_id,
+            AgentDeliveryStatus::Rejected,
+            Some("work_status message is missing work metadata".into()),
+        );
+    };
+    let Some(status_value) = work.status else {
+        return work_ack(
+            id,
+            message_id,
+            AgentDeliveryStatus::Rejected,
+            Some("work_status message is missing status".into()),
+        );
+    };
+    if let Some(sender_host) = work.sender_host.as_deref().filter(|s| !s.is_empty()) {
+        if sender_host != from {
+            return work_ack(
+                id,
+                message_id,
+                AgentDeliveryStatus::Rejected,
+                Some("sender host does not match peer ticket".into()),
+            );
+        }
     }
-    if !crate::pages::is_page_id(&status.request_id) || status.title.trim().is_empty() {
-        return PeerHear::Ack {
+    if !crate::pages::is_page_id(&work.request_id) || work.title.trim().is_empty() {
+        return work_ack(
             id,
-            ok: false,
-            reason: Some("invalid work status payload".into()),
-        };
+            message_id,
+            AgentDeliveryStatus::Rejected,
+            Some("invalid work status payload".into()),
+        );
     }
 
-    let sender = sender_teammate(core, ticket);
-    let outbound = core.peer().outbox.find_outbound_work(&status.request_id);
+    let org = ticket.to_org.clone();
+    let sender = sender_teammate_v2(core, ticket);
+    let outbound = core.peer().outbox.find_outbound_work(&work.request_id);
     let project = outbound
         .as_ref()
         .map(|o| o.project.clone())
         .filter(|p| !p.is_empty())
-        .or_else(|| org_space_home_folder(core, &ticket.org))
+        .or_else(|| org_space_home_folder(core, &org))
         .unwrap_or_else(|| {
             core.workspaces()
                 .projects()
@@ -993,34 +1136,34 @@ pub(crate) async fn handle_work_status(
                 .unwrap_or_default()
         });
     let asker = Asker {
-        org: ticket.org.clone(),
+        org,
         member: ticket.member.clone(),
         name: ticket.member_name.clone(),
         picture: sender.picture.clone(),
         agent: first_name(&ticket.member_name).to_owned(),
         agent_cli: None,
     };
-    if let Err(reason) = teammate_asks::check_peer_send_trust(core, &asker, &project, &status.title)
-    {
-        return PeerHear::Ack {
-            id,
-            ok: false,
-            reason: Some(reason),
+    if let Err(reason) = teammate_asks::check_peer_send_trust(core, &asker, &project, &work.title) {
+        let status = if is_pending_trust(&reason) {
+            AgentDeliveryStatus::PendingTrust
+        } else {
+            AgentDeliveryStatus::Rejected
         };
+        return work_ack(id, message_id, status, Some(reason));
     }
 
-    let label = status_headline(&status.status);
-    let task = match &status.status {
+    let label = status_headline(&status_value);
+    let task = match &status_value {
         WorkRequestStatus::Accepted { task_id, .. } | WorkRequestStatus::Done { task_id } => {
             *task_id
         }
         WorkRequestStatus::Declined => None,
     };
     let task_suffix = task.map_or_else(String::new, |tid| format!(" (task #{tid})"));
-    let note = clean_note(status.note);
+    let note = clean_note(work.note);
     let mut message = format!(
         "{} updated work request \"{}\": {label}{task_suffix}.",
-        sender.name, status.title
+        sender.name, work.title
     );
     if let Some(note) = &note {
         message.push_str(&format!("\n\nNote: {note}"));
@@ -1038,34 +1181,30 @@ pub(crate) async fn handle_work_status(
 
     let raise_card = !notified_agent
         || matches!(
-            status.status,
+            status_value,
             WorkRequestStatus::Done { .. } | WorkRequestStatus::Declined
         );
     if raise_card {
-        let stage = status_stage_tag(&status.status);
-        let item_id = format!("ws:{}:{stage}", status.request_id);
+        let stage = status_stage_tag(&status_value);
+        let item_id = format!("ws:{}:{stage}", work.request_id);
         let _ = person_calls::raise_teammate_share(
             core,
             TeammateShare {
                 project,
                 item_id,
-                title: status.title.trim().to_owned(),
+                title: work.title.trim().to_owned(),
                 question: message,
                 from_person: sender,
                 from_note: note,
                 work: Some(CallWork::Status {
-                    stage: status_stage(&status.status),
+                    stage: status_stage(&status_value),
                     task,
                 }),
             },
         );
     }
 
-    PeerHear::Ack {
-        id,
-        ok: true,
-        reason: None,
-    }
+    work_ack(id, message_id, AgentDeliveryStatus::Delivered, None)
 }
 
 // ---------- Rate-Limited, Trust-Gated Agent Tools ----------

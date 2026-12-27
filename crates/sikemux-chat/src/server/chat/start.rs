@@ -346,6 +346,48 @@ pub fn start(
     Ok(chat)
 }
 
+/// Starts an isolated untracked chat session (such as an external per-thread A2A coordination
+/// session) without registering it in `workspaces` or loading personal memory / `@Chief` briefs.
+/// Callers must pass only project/org-safe seed context in `brief` and mark `ExternalChatTaint`
+/// on `launch_spec.agent_id` before invoking this function.
+pub fn start_untracked(
+    core: &Arc<Core>,
+    mut launch_spec: ChatLaunch,
+    origin: Origin,
+    brief: Option<String>,
+) -> CoreResult<Arc<Chat>> {
+    (core.chat_above().launching_own_tools)(core, &mut launch_spec);
+    rebind::name_accounts(core, &mut launch_spec);
+    for (key, value) in (core.chat_above().plugins_agent_environment)(core, &launch_spec.cwd) {
+        launch_spec.env.entry(key).or_insert(value);
+    }
+    for (key, value) in (core.chat_above().checkout_environment)(core, &launch_spec.cwd) {
+        launch_spec.env.entry(key).or_insert(value);
+    }
+    validate(&launch_spec)?;
+    let registry::Inserted {
+        chat,
+        queue,
+        replaced,
+    } = core.chats().insert(core, launch_spec, origin, None)?;
+    if let Some(seed) = brief.filter(|s| !s.trim().is_empty()) {
+        chat.set_brief(Some(seed));
+    }
+    for old in replaced {
+        old.reattach_subscribers();
+    }
+    bring_up(
+        core,
+        &chat,
+        queue,
+        Begin::Start {
+            rebind: None,
+            notice: None,
+        },
+    );
+    Ok(chat)
+}
+
 /// Answers once the chat's session is ready, or says why it never got there.
 pub async fn until_started(core: &Arc<Core>, chat: Arc<Chat>) -> CoreResult<ChatStart> {
     match tokio::time::timeout(START_TIMEOUT, chat.until_ready()).await {

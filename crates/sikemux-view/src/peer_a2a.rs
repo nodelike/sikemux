@@ -106,7 +106,11 @@ pub struct A2AThreadSummary {
     pub thread_id: String,
     pub org_id: String,
     pub peer_member: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_name: Option<String>,
     pub project_scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     pub bound_folder: String,
     pub turns_seen: u8,
     pub last_hop: u8,
@@ -117,4 +121,34 @@ pub struct A2AThreadSummary {
     pub queued_pull_count: usize,
     #[serde(default)]
     pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_agent_id: Option<String>,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub session_evicted: bool,
+    #[serde(default)]
+    pub spend_usd_cents: u64,
+}
+
+/// Native folded chat feed for an isolated per-thread A2A coordination session.
+/// Rows carry native `WorkFold` metadata ("Worked for ...") directly from `sikemux-fold`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2AThreadFeed {
+    pub thread: A2AThreadSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub tainted: bool,
+    #[serde(default)]
+    pub rows: Vec<crate::chat::ChatMessage>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub subagents: std::collections::BTreeMap<String, Vec<crate::chat::ChatMessage>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older_before: Option<u64>,
+    #[serde(default)]
+    pub spend_usd: f64,
 }

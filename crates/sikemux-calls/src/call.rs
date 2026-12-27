@@ -449,6 +449,9 @@ crate::calls! {
     "setTeammateAskTrust" SetTeammateAskTrust (crate::board::SetTeammateAskTrustParams) -> sikemux_view::teammates::TeamSharing;
     "a2aThreads" A2AThreads (crate::peer_a2a::A2AThreadsParams) -> Vec<sikemux_view::peer_a2a::A2AThreadSummary>;
     "a2aThreadControl" A2AThreadControl (crate::peer_a2a::A2AThreadControlParams) -> sikemux_view::peer_a2a::A2AThreadSummary;
+    "a2aThreadFeed" A2AThreadFeed (crate::peer_a2a::A2AThreadFeedParams) -> sikemux_view::peer_a2a::A2AThreadFeed;
+    "a2aThreadReply" A2AThreadReply (crate::peer_a2a::A2AThreadReplyParams) -> sikemux_view::peer_a2a::A2AThreadSummary;
+    "a2aThreadStop" A2AThreadStop (crate::peer_a2a::A2AThreadStopParams) -> sikemux_view::peer_a2a::A2AThreadSummary;
     "a2aTrustList" A2ATrustList (crate::peer_a2a::A2ATrustListParams) -> Vec<sikemux_view::peer_a2a::A2ATrustEntry>;
     "setTeammateA2ATrust" SetTeammateA2ATrust (crate::peer_a2a::SetTeammateA2ATrustParams) -> sikemux_view::peer_a2a::A2ATrustEntry;
     "boardUpdate" BoardUpdate (crate::board::BoardUpdateParams) -> crate::board::ProjectBoard;

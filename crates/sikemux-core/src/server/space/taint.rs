@@ -26,7 +26,8 @@ pub(crate) enum ExternalTaintScope {
 }
 
 /// Mechanical Internal-only sandbox state attached to any agent receiving an external same-org
-/// peer agent-to-agent message. Cleared only on explicit local human input or answer.
+/// peer agent-to-agent message. When `permanent` is true (all isolated per-thread A2A sessions),
+/// taint is locked from birth and can never be cleared by local prompts, answers, or turn resets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExternalChatTaint {
@@ -37,6 +38,8 @@ pub(crate) struct ExternalChatTaint {
     pub(crate) thread_id: String,
     pub(crate) peer_member: String,
     pub(crate) marked_at: u64,
+    #[serde(default)]
+    pub(crate) permanent: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,6 +299,9 @@ impl TaintRegistry {
         }
         let mut sessions = self.sessions.locked();
         if let Some(entry) = sessions.get_mut(agent_id) {
+            if entry.external_chat.as_ref().is_some_and(|t| t.permanent) {
+                return;
+            }
             entry.read_untrusted = false;
             entry.untrusted_sources.clear();
             entry.updated_at = epoch_ms();
@@ -309,12 +315,15 @@ impl TaintRegistry {
         }
         let mut sessions = self.sessions.locked();
         if let Some(entry) = sessions.get_mut(agent_id) {
-            entry.read_untrusted = false;
-            entry.untrusted_sources.clear();
+            let permanent_external = entry.external_chat.as_ref().is_some_and(|t| t.permanent);
             entry.read_private = false;
             entry.private_sources.clear();
             entry.read_personal_vault = false;
-            entry.external_chat = None;
+            if !permanent_external {
+                entry.read_untrusted = false;
+                entry.untrusted_sources.clear();
+                entry.external_chat = None;
+            }
             entry.updated_at = epoch_ms();
             self.bump_epoch();
         }
@@ -383,6 +392,9 @@ impl TaintRegistry {
         }
         let mut sessions = self.sessions.locked();
         if let Some(entry) = sessions.get_mut(agent_id) {
+            if entry.external_chat.as_ref().is_some_and(|t| t.permanent) {
+                return;
+            }
             if entry.external_chat.take().is_some() {
                 entry.updated_at = epoch_ms();
                 self.bump_epoch();
