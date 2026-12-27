@@ -974,8 +974,8 @@ impl World {
         if !held.starts_with("Waiting for") {
             bail!("the core refused what {name} sent: {held}");
         }
-        let (org, member) = teammates.member(name)?;
-        let let_in = json!({ "org": org, "member": member, "allow": true, "name": name });
+        let (_, member) = teammates.member(name)?;
+        let let_in = json!({ "member": member, "allow": true, "name": name });
         self.call("setTeammateAskTrust", let_in)?;
         send(teammates, &self.client)?
             .map_err(|held| anyhow!("the core refused what {name} sent: {held}"))
