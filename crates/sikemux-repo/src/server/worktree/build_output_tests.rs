@@ -338,3 +338,203 @@ fn worktree_registry_records_dedupes_and_prunes_missing_roots() {
         vec![repo_a]
     );
 }
+
+#[test]
+fn claude_tmp_teardown_sweeps_only_deleted_worktree_when_idle() {
+    let root = tempfile::tempdir().unwrap();
+    let root_real = sikemux_process::files::real_path(root.path()).unwrap();
+    let worktrees = root_real.join("sikemux.worktrees");
+    let live_tree = worktrees.join("feat_live.1");
+    let deleted_tree = worktrees.join("feat-deleted.2");
+    let busy_place_tree = worktrees.join("feat-busy-place");
+    let busy_fd_tree = worktrees.join("feat-busy-fd");
+    let symlink_tree = worktrees.join("feat-symlink");
+    let main_repo = root_real.join("sikemux");
+    let outside_target = root_real.join("outside-keep");
+    for dir in [&live_tree, &main_repo, &outside_target] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    assert_eq!(
+        claude_path_slug("/Users/nodelike/proj/pers/sikemux.worktrees/feat_live.1"),
+        "-Users-nodelike-proj-pers-sikemux-worktrees-feat-live-1"
+    );
+
+    let claude_root = root_real.join("claude-501");
+    std::fs::create_dir_all(&claude_root).unwrap();
+
+    let mk_scratch = |tree: &Path| {
+        let dir = claude_root.join(claude_slug_for_path(tree));
+        std::fs::create_dir_all(dir.join("tasks")).unwrap();
+        std::fs::write(dir.join("tasks/out.log"), "big output").unwrap();
+        dir
+    };
+
+    let tmp_live = mk_scratch(&live_tree);
+    let tmp_deleted = mk_scratch(&deleted_tree);
+    let tmp_busy_place = mk_scratch(&busy_place_tree);
+    let tmp_busy_fd = mk_scratch(&busy_fd_tree);
+    let tmp_main = mk_scratch(&main_repo);
+
+    #[cfg(unix)]
+    let tmp_symlink = {
+        let link = claude_root.join(claude_slug_for_path(&symlink_tree));
+        std::os::unix::fs::symlink(&outside_target, &link).unwrap();
+        link
+    };
+
+    let places = vec![Place {
+        pid: 99991,
+        kind: PlaceKind::WorkingDir,
+        path: busy_place_tree.clone(),
+    }];
+    let mut open_files = HashMap::new();
+    open_files.insert(99992, vec![tmp_busy_fd.join("tasks/out.log")]);
+
+    // Refuses while worktree still exists.
+    assert!(
+        sweep_claude_tmp_for_worktree_in(&claude_root, &live_tree, &places, &open_files).is_empty()
+    );
+    assert!(tmp_live.exists());
+
+    // Refuses non-worktree paths (main checkout), even if removed.
+    std::fs::remove_dir_all(&main_repo).unwrap();
+    assert!(
+        sweep_claude_tmp_for_worktree_in(&claude_root, &main_repo, &places, &open_files).is_empty()
+    );
+    assert!(tmp_main.exists());
+
+    // Refuses when a live process references the worktree path or holds an open handle in tmp.
+    assert!(
+        sweep_claude_tmp_for_worktree_in(&claude_root, &busy_place_tree, &places, &open_files)
+            .is_empty()
+    );
+    assert!(tmp_busy_place.exists());
+    assert!(
+        sweep_claude_tmp_for_worktree_in(&claude_root, &busy_fd_tree, &places, &open_files)
+            .is_empty()
+    );
+    assert!(tmp_busy_fd.exists());
+
+    // Never follows or removes symlinks inside claude-<uid>/.
+    #[cfg(unix)]
+    {
+        assert!(sweep_claude_tmp_for_worktree_in(
+            &claude_root,
+            &symlink_tree,
+            &places,
+            &open_files
+        )
+        .is_empty());
+        assert!(tmp_symlink.symlink_metadata().is_ok());
+        assert!(outside_target.exists());
+    }
+
+    // Removes exact scratchpad for a torn-down idle worktree, and tolerates missing dir cleanly.
+    let removed =
+        sweep_claude_tmp_for_worktree_in(&claude_root, &deleted_tree, &places, &open_files);
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].0, tmp_deleted);
+    assert!(!tmp_deleted.exists());
+    assert!(
+        sweep_claude_tmp_for_worktree_in(&claude_root, &deleted_tree, &places, &open_files)
+            .is_empty()
+    );
+}
+
+#[test]
+fn claude_tmp_orphan_sweep_spares_live_sibling_recent_and_busy_dirs() {
+    let root = tempfile::tempdir().unwrap();
+    let root_real = sikemux_process::files::real_path(root.path()).unwrap();
+    let worktrees = root_real.join("sikemux.worktrees");
+    let live_tree = worktrees.join("feat-live");
+    let orphan_old = worktrees.join("feat-orphan-old");
+    let orphan_recent = worktrees.join("feat-orphan-recent");
+    let orphan_busy_fd = worktrees.join("feat-orphan-busy");
+    let orphan_proc_cwd = worktrees.join("feat-orphan-cwd");
+    let sibling_collision = root_real.join("sikemux-worktrees-backup");
+    let unrelated = root_real.join("other-project");
+    for dir in [&live_tree, &sibling_collision, &unrelated] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let claude_root = root_real.join("claude-501");
+    std::fs::create_dir_all(&claude_root).unwrap();
+
+    let mk = |path: &Path| {
+        let dir = claude_root.join(claude_slug_for_path(path));
+        std::fs::create_dir_all(dir.join("tasks")).unwrap();
+        std::fs::write(dir.join("tasks/job.output"), "data").unwrap();
+        dir
+    };
+
+    let tmp_live = mk(&live_tree);
+    let tmp_live_sub = mk(&live_tree.join("server"));
+    let tmp_orphan_old = mk(&orphan_old);
+    let tmp_orphan_recent = mk(&orphan_recent);
+    let tmp_orphan_busy_fd = mk(&orphan_busy_fd);
+    let tmp_orphan_proc_cwd = mk(&orphan_proc_cwd);
+    let tmp_sibling = mk(&sibling_collision);
+    let tmp_unrelated = mk(&unrelated);
+
+    let old = Duration::from_secs(60 * 60);
+    for dir in [
+        &tmp_live,
+        &tmp_live_sub,
+        &tmp_orphan_old,
+        &tmp_orphan_busy_fd,
+        &tmp_orphan_proc_cwd,
+        &tmp_sibling,
+        &tmp_unrelated,
+    ] {
+        age_path(&dir.join("tasks/job.output"), old);
+        age_path(&dir.join("tasks"), old);
+        age_path(dir, old);
+    }
+
+    let places = vec![Place {
+        pid: 99993,
+        kind: PlaceKind::WorkingDir,
+        path: orphan_proc_cwd.clone(),
+    }];
+    let mut open_files = HashMap::new();
+    open_files.insert(99994, vec![tmp_orphan_busy_fd.join("tasks/job.output")]);
+
+    let removed = sweep_orphaned_claude_tmp_in(
+        &claude_root,
+        &[worktrees],
+        &[],
+        &places,
+        &open_files,
+        ORPHAN_GRACE,
+    );
+
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].0, tmp_orphan_old);
+    assert!(!tmp_orphan_old.exists());
+    assert!(tmp_live.exists(), "must spare active worktree");
+    assert!(
+        tmp_live_sub.exists(),
+        "must spare subdir inside active worktree"
+    );
+    assert!(
+        tmp_orphan_recent.exists(),
+        "must spare recently touched scratchpad"
+    );
+    assert!(
+        tmp_orphan_busy_fd.exists(),
+        "must spare scratchpad with open fd"
+    );
+    assert!(
+        tmp_orphan_proc_cwd.exists(),
+        "must spare scratchpad with process in deleted worktree"
+    );
+    assert!(
+        tmp_sibling.exists(),
+        "must spare sibling dir with colliding slug prefix"
+    );
+    assert!(
+        tmp_unrelated.exists(),
+        "must spare unrelated project scratchpad"
+    );
+}

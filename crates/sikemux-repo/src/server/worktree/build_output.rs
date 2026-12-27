@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use sikemux_agents::sessions::{claude_path_slug, MAX_PROJECT_DIR_NAME};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::machine::{self, Disk};
 use sikemux_process::procs::{self, Place, PlaceKind};
@@ -391,6 +392,7 @@ pub fn sweep_landed(core: &Core) {
         trim_checkouts(core);
         reclaim_orphan_worktrees(core);
         sweep_orphaned_derived_data(core);
+        sweep_orphaned_claude_tmp(core);
         reclaim_idle_outputs(core);
         let left = left(core);
         let Some(core) = core.arc() else {
@@ -688,6 +690,7 @@ fn pass_at_making_room(core: &Core) {
     };
     let mut removed_any = reclaim_orphan_worktrees(core);
     removed_any |= sweep_orphaned_derived_data(core);
+    removed_any |= sweep_orphaned_claude_tmp(core);
     removed_any |= trim_checkouts(core);
     if machine::disk(&home).is_some_and(|disk| disk.free() < free_enough(disk.total)) {
         removed_any |= reclaim_shots_targets(core, &home);
@@ -728,17 +731,18 @@ fn pass_at_making_room(core: &Core) {
     }
 }
 
-/// Deletes the build outputs a core that stopped mid-delete left set aside, at its start.
+/// Deletes the build outputs a core that stopped mid-delete left set aside, at its start,
+/// and sweeps orphaned Claude Code worktree scratchpads.
 pub fn remove_set_aside(core: &Core) {
-    sweep(core, Duration::ZERO);
+    sweep(core, Duration::ZERO, true);
 }
 
 /// Deletes set-aside build outputs whose delete failed, as something still wrote into them then.
 pub fn sweep_set_aside(core: &Core) {
-    sweep(core, SET_ASIDE_SWEPT_AFTER);
+    sweep(core, SET_ASIDE_SWEPT_AFTER, false);
 }
 
-fn sweep(core: &Core, older_than: Duration) {
+fn sweep(core: &Core, older_than: Duration, sweep_claude_tmp: bool) {
     let sweeping = &core.build_outputs().sweeping;
     if sweeping.swap(true, Ordering::AcqRel) {
         return;
@@ -783,6 +787,9 @@ fn sweep(core: &Core, older_than: Duration) {
                     delete(&entry.path());
                 }
             }
+        }
+        if sweep_claude_tmp {
+            sweep_orphaned_claude_tmp(core);
         }
     });
     if !started {
@@ -1505,6 +1512,421 @@ fn sweep_orphaned_derived_data(core: &Core) -> bool {
     true
 }
 
+#[cfg(unix)]
+fn claude_tmp_roots() -> Vec<PathBuf> {
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    let folder = format!("claude-{}", unsafe { libc::geteuid() });
+    let mut bases = vec![PathBuf::from("/tmp")];
+    if let Some(custom) = std::env::var_os("CLAUDE_CODE_TMPDIR").filter(|v| !v.is_empty()) {
+        bases.push(PathBuf::from(custom));
+    }
+    bases.push(std::env::temp_dir());
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    for base in bases {
+        let candidate = base.join(&folder);
+        if !is_real_dir(&candidate) {
+            continue;
+        }
+        let Ok(real) = sikemux_process::files::real_path(&candidate) else {
+            continue;
+        };
+        if seen.insert(real.clone()) {
+            roots.push(real);
+        }
+    }
+    roots
+}
+
+#[cfg(not(unix))]
+fn claude_tmp_roots() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+fn is_worktree_root(path: &Path) -> bool {
+    worktree_root_of(path).is_some_and(|root| root.components().eq(path.components()))
+}
+
+fn claude_slug_for_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let trimmed = text.trim_end_matches(['/', '\\']);
+    let raw = if trimmed.is_empty() {
+        text.as_ref()
+    } else {
+        trimmed
+    };
+    claude_path_slug(raw)
+}
+
+fn claude_slugs_for_path(path: &Path) -> Vec<String> {
+    let mut slugs = vec![claude_slug_for_path(path)];
+    if let Some(real) = resolve_path(path) {
+        let real_slug = claude_slug_for_path(&real);
+        if !slugs.contains(&real_slug) {
+            slugs.push(real_slug);
+        }
+    }
+    slugs
+}
+
+fn claude_slug_matches_entry(entry_name: &str, slug: &str) -> bool {
+    if entry_name.starts_with('.') || entry_name.contains('/') || entry_name.contains('\\') {
+        return false;
+    }
+    if slug.len() <= MAX_PROJECT_DIR_NAME {
+        entry_name == slug
+    } else {
+        let prefix = format!("{}-", slug.get(..MAX_PROJECT_DIR_NAME).unwrap_or(slug));
+        entry_name.starts_with(&prefix) && entry_name.len() > prefix.len()
+    }
+}
+
+fn claude_slug_protects_entry(entry_name: &str, keep_slug: &str) -> bool {
+    if keep_slug.len() <= MAX_PROJECT_DIR_NAME {
+        entry_name == keep_slug
+            || entry_name
+                .strip_prefix(keep_slug)
+                .is_some_and(|rest| rest.starts_with('-'))
+    } else {
+        let prefix = format!(
+            "{}-",
+            keep_slug.get(..MAX_PROJECT_DIR_NAME).unwrap_or(keep_slug)
+        );
+        entry_name.starts_with(&prefix)
+    }
+}
+
+fn open_files_for_places(places: &[Place]) -> HashMap<u32, Vec<PathBuf>> {
+    let mut pids = HashSet::new();
+    for place in places {
+        pids.insert(place.pid);
+    }
+    pids.into_iter()
+        .map(|pid| (pid, procs::open_files(pid)))
+        .filter(|(_, files)| !files.is_empty())
+        .collect()
+}
+
+fn path_in_use(
+    spellings: &[&Path],
+    places: &[Place],
+    open_files: &HashMap<u32, Vec<PathBuf>>,
+) -> bool {
+    if running_in(places, spellings).is_some() {
+        return true;
+    }
+    open_files
+        .values()
+        .any(|files| files.iter().any(|file| path_in_any(file, spellings)))
+}
+
+fn claude_tmp_last_touched(folder: &Path) -> Option<SystemTime> {
+    let modified = |path: &Path| {
+        path.symlink_metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+    };
+    let mut paths = vec![folder.to_path_buf(), folder.join("tasks")];
+    for dir in [folder.to_path_buf(), folder.join("tasks")] {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            paths.push(entry.path());
+        }
+    }
+    paths.into_iter().filter_map(|path| modified(&path)).max()
+}
+
+fn matching_claude_tmp_entries(claude_tmp_root: &Path, slugs: &[String]) -> Vec<PathBuf> {
+    if !is_real_dir(claude_tmp_root) {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    for entry in std::fs::read_dir(claude_tmp_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        // `DirEntry::file_type` does not follow symlinks, so symlinks are skipped here.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !slugs
+            .iter()
+            .any(|slug| claude_slug_matches_entry(name_str, slug))
+        {
+            continue;
+        }
+        let path = entry.path();
+        if path.parent() == Some(claude_tmp_root) {
+            matches.push(path);
+        }
+    }
+    matches
+}
+
+pub fn sweep_claude_tmp_for_worktree_in(
+    claude_tmp_root: &Path,
+    tree: &Path,
+    places: &[Place],
+    open_files: &HashMap<u32, Vec<PathBuf>>,
+) -> Vec<(PathBuf, u64)> {
+    if !is_worktree_root(tree) || tree.exists() {
+        return Vec::new();
+    }
+    let slugs = claude_slugs_for_path(tree);
+    let candidates = matching_claude_tmp_entries(claude_tmp_root, &slugs);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let real_tree = resolve_path(tree);
+    let free = || {
+        machine::disk(claude_tmp_root)
+            .as_ref()
+            .map_or(0, Disk::free)
+    };
+    let mut removed = Vec::new();
+    for candidate in candidates {
+        let Ok(real_candidate) = sikemux_process::files::real_path(&candidate) else {
+            continue;
+        };
+        let mut spellings: Vec<&Path> = vec![&candidate, &real_candidate, tree];
+        if let Some(real_tree) = real_tree.as_deref() {
+            spellings.push(real_tree);
+        }
+        if path_in_use(&spellings, places, open_files) {
+            continue;
+        }
+        let before = free();
+        delete(&candidate);
+        if !candidate.exists() {
+            removed.push((candidate, free().saturating_sub(before)));
+        }
+    }
+    removed
+}
+
+pub fn sweep_claude_tmp_for_worktree(tree: &Path) {
+    if !is_worktree_root(tree) || tree.exists() {
+        return;
+    }
+    let roots = claude_tmp_roots();
+    if roots.is_empty() {
+        return;
+    }
+    let slugs = claude_slugs_for_path(tree);
+    let matching_roots: Vec<PathBuf> = roots
+        .into_iter()
+        .filter(|root| !matching_claude_tmp_entries(root, &slugs).is_empty())
+        .collect();
+    if matching_roots.is_empty() {
+        return;
+    }
+    let Some(places) = procs::places() else {
+        return;
+    };
+    let open_files = open_files_for_places(&places);
+    let mut total_count = 0usize;
+    let mut total_freed = 0u64;
+    for root in matching_roots {
+        let removed = sweep_claude_tmp_for_worktree_in(&root, tree, &places, &open_files);
+        total_count += removed.len();
+        total_freed += removed.iter().map(|(_, bytes)| *bytes).sum::<u64>();
+    }
+    if total_count > 0 {
+        eprintln!(
+            "sikemux core: removed {total_count} Claude tmp scratchpad{} for {}, which freed {} MB",
+            if total_count == 1 { "" } else { "s" },
+            tree.display(),
+            total_freed / 1_000_000
+        );
+    }
+}
+
+pub fn sweep_orphaned_claude_tmp_in(
+    claude_tmp_root: &Path,
+    worktrees_folders: &[PathBuf],
+    skip: &[PathBuf],
+    places: &[Place],
+    open_files: &HashMap<u32, Vec<PathBuf>>,
+    older_than: Duration,
+) -> Vec<(PathBuf, u64)> {
+    if !is_real_dir(claude_tmp_root) {
+        return Vec::new();
+    }
+    let mut folder_prefixes: Vec<String> = Vec::new();
+    let mut keep_slugs: HashSet<String> = HashSet::new();
+
+    for folder in worktrees_folders {
+        let valid_name = folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".worktrees") && name.len() > ".worktrees".len());
+        if !valid_name || !folder.is_dir() {
+            continue;
+        }
+        let slugs = claude_slugs_for_path(folder);
+        let mut usable = false;
+        for slug in slugs {
+            // Skip containers whose own slug reaches the truncation limit so prefix matches stay unambiguous.
+            if slug.len() < MAX_PROJECT_DIR_NAME {
+                let prefix = format!("{slug}-");
+                if !folder_prefixes.contains(&prefix) {
+                    folder_prefixes.push(prefix);
+                }
+                usable = true;
+            }
+        }
+        if !usable {
+            continue;
+        }
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            for slug in claude_slugs_for_path(&entry.path()) {
+                keep_slugs.insert(slug);
+            }
+        }
+        // Protect sibling directories beside `<repo>.worktrees` (e.g. `<repo>-worktrees-*`) whose slugs share our prefix.
+        if let Some(parent) = folder.parent() {
+            let folder_real = resolve_path(folder);
+            for sibling in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+                let sib_path = sibling.path();
+                let is_self = sib_path == *folder
+                    || folder_real
+                        .as_deref()
+                        .is_some_and(|real| resolve_path(&sib_path).as_deref() == Some(real));
+                if is_self {
+                    continue;
+                }
+                for slug in claude_slugs_for_path(&sib_path) {
+                    keep_slugs.insert(slug);
+                }
+            }
+        }
+    }
+    if folder_prefixes.is_empty() {
+        return Vec::new();
+    }
+    for held in skip {
+        for slug in claude_slugs_for_path(held) {
+            keep_slugs.insert(slug);
+        }
+    }
+    for place in places {
+        if let Some(tree_root) = worktree_root_of(&place.path) {
+            for slug in claude_slugs_for_path(&tree_root) {
+                keep_slugs.insert(slug);
+            }
+        }
+    }
+
+    let free = || {
+        machine::disk(claude_tmp_root)
+            .as_ref()
+            .map_or(0, Disk::free)
+    };
+    let mut removed = Vec::new();
+    for entry in std::fs::read_dir(claude_tmp_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') || name_str.contains('/') || name_str.contains('\\') {
+            continue;
+        }
+        if !folder_prefixes
+            .iter()
+            .any(|prefix| name_str.starts_with(prefix) && name_str.len() > prefix.len())
+        {
+            continue;
+        }
+        if keep_slugs
+            .iter()
+            .any(|keep| claude_slug_protects_entry(name_str, keep))
+        {
+            continue;
+        }
+        let path = entry.path();
+        if path.parent() != Some(claude_tmp_root) {
+            continue;
+        }
+        if !older_than.is_zero()
+            && claude_tmp_last_touched(&path).is_some_and(|at| !ago(at, older_than))
+        {
+            continue;
+        }
+        let Ok(real) = sikemux_process::files::real_path(&path) else {
+            continue;
+        };
+        if path_in_use(&[&path, &real], places, open_files) {
+            continue;
+        }
+        let before = free();
+        delete(&path);
+        if !path.exists() {
+            removed.push((path, free().saturating_sub(before)));
+        }
+    }
+    removed
+}
+
+fn sweep_orphaned_claude_tmp(core: &Core) -> bool {
+    let roots = claude_tmp_roots();
+    if roots.is_empty() {
+        return false;
+    }
+    let folders = worktrees_folders(&known_projects(core));
+    if folders.is_empty() {
+        return false;
+    }
+    let Some(places) = procs::places() else {
+        return false;
+    };
+    let open_files = open_files_for_places(&places);
+    let mut skip = core.workspaces().project_paths();
+    skip.extend(live_agent_trees(core));
+    let mut removed_count = 0usize;
+    let mut freed = 0u64;
+    for root in roots {
+        let removed = sweep_orphaned_claude_tmp_in(
+            &root,
+            &folders,
+            &skip,
+            &places,
+            &open_files,
+            ORPHAN_GRACE,
+        );
+        removed_count += removed.len();
+        freed += removed.iter().map(|(_, bytes)| *bytes).sum::<u64>();
+    }
+    if removed_count == 0 {
+        return false;
+    }
+    eprintln!(
+        "sikemux core: removed {removed_count} orphaned Claude tmp scratchpad{}, which freed {} MB",
+        if removed_count == 1 { "" } else { "s" },
+        freed / 1_000_000
+    );
+    (core.repo_above().host_note)(
+        core,
+        HostEventKind::BuildOutputCleared {
+            worktree: "claude-tmp".to_owned(),
+            bytes: freed,
+            reason: ClearedFor::Closed,
+        },
+    );
+    core.changed(What::Read(Topic::HostStats));
+    true
+}
+
 fn is_partial_cargo_target(folder: &Path) -> bool {
     if folder.file_name().and_then(|name| name.to_str()) != Some("target") || !is_real_dir(folder) {
         return false;
@@ -1701,6 +2123,7 @@ fn reclaim_orphan_worktrees(core: &Core) -> bool {
         return false;
     }
     for (path, freed) in &removed {
+        sweep_claude_tmp_for_worktree(path);
         let worktree = path.file_name().map_or_else(
             || path.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
