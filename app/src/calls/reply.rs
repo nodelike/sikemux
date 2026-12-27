@@ -17,6 +17,7 @@ use sikemux_view::chat::{ARTIFACT_URI, CALL_URI};
 use sikemux_view::task_list::TaskOf;
 use sikemux_wire::protocol::{ChatContext, FOR_AGENT_URI};
 
+use super::page::{turns_down, ACCEPT};
 use super::short_option_label;
 use crate::chat::composer::Act;
 use crate::chat::ComposerView;
@@ -584,9 +585,9 @@ impl Workbench {
             (_, "approve") if call.is_org_project_request() => t!("Approved").to_owned(),
             (_, "reject") if call.is_org_project_request() => t!("Rejected").to_owned(),
             (false, _) => t!("Marked as seen").to_owned(),
-            (true, "research") => t!("Taken as research · @Chief has the task").to_owned(),
-            (true, "build") => t!("Taken as a build · @Chief has the task").to_owned(),
-            (true, _) => t!("Discarded · {who} will hear", who = who),
+            (true, ACCEPT) => t!("Handed to @Chief").to_owned(),
+            (true, id) if turns_down(id) => t!("Declined · {who} will hear", who = who),
+            (true, _) => t!("Chose {label}", label = short_option_label(picked)),
         };
         let (note, paths) = match self.chats.replies.get(&owner(id)) {
             Some(composing) => {

@@ -1,5 +1,5 @@
 # Work between two people on Acme with no repository shared: in Acme's own space, a teammate's
-# work request waits in Asks to be taken as research or a build or discarded, taking it files a
+# work request waits in Asks to be handed to the chief or declined, handing it over files a
 # task and wakes the chief, what teammates did with the person's own requests comes back as
 # quiet notices, and the team's list shows live teammate presence.
 stage 1440 900
@@ -36,7 +36,6 @@ key cmd-k
 settle 2
 snap teammate-work-request-wide
 click 714,625
-key 2
 settle 1
 click "Add a note for Arjun (optional)…"
 type "Both, with a narrow phone in hand. Back by Wednesday."
