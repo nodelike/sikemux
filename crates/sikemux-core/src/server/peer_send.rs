@@ -39,6 +39,7 @@ use crate::server::batons;
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::connection::blocking;
 use crate::server::harness::page_index;
+use crate::server::kept::Kept;
 use crate::server::parts::Parts;
 use crate::server::peer::{self, TeammateStatus};
 use crate::server::person_calls;
@@ -50,6 +51,7 @@ use crate::server::{Core, CoreError, CoreResult};
 use crate::sessions::asked::may_hold_secret;
 
 const LEGACY_OUTBOX_FILE: &str = "teammate-outbox.json";
+const OUTBOX_FILE: &str = "peer-outbox.json";
 const RECEIVED_IMAGES_DIR: &str = "received-images";
 const FORWARDED_PICTURES_DIR: &str = "forwarded-pictures";
 const SEND_TIMEOUT: Duration = Duration::from_secs(8);
@@ -200,6 +202,7 @@ struct RecentGiven {
 }
 
 pub(crate) struct Outbox {
+    file: Kept,
     stored: Mutex<StoredOutbox>,
     agent_rate: Mutex<AgentPeerRateLimiter>,
 }
@@ -209,13 +212,17 @@ impl Outbox {
         if let Some(dir) = data_dir {
             let _ = std::fs::remove_file(dir.join(LEGACY_OUTBOX_FILE));
         }
+        let file = Kept::new(data_dir, OUTBOX_FILE);
         Self {
-            stored: Mutex::new(StoredOutbox::default()),
+            stored: Mutex::new(file.load()),
+            file,
             agent_rate: Mutex::default(),
         }
     }
 
-    pub(crate) fn flush_file(&self) {}
+    pub(crate) fn flush_file(&self) {
+        self.file.flush();
+    }
 
     pub(crate) fn enqueue(&self, entry: OutboxEntry) {
         let mut stored = self.stored.locked();
@@ -225,13 +232,18 @@ impl Outbox {
             let extra = stored.entries.len() - MAX_OUTBOX_ITEMS;
             stored.entries.drain(..extra);
         }
+        self.file.save_soon(&*stored);
     }
 
     pub(crate) fn remove_by_id(&self, id: &str) -> bool {
         let mut stored = self.stored.locked();
         let before = stored.entries.len();
         stored.entries.retain(|entry| entry.id != id);
-        stored.entries.len() != before
+        let removed = stored.entries.len() != before;
+        if removed {
+            self.file.save_soon(&*stored);
+        }
+        removed
     }
 
     pub(crate) fn note_pending_work(&self, req: PendingWorkRequest) {
@@ -244,6 +256,7 @@ impl Outbox {
             let extra = stored.pending_work.len() - MAX_PENDING_WORK;
             stored.pending_work.drain(..extra);
         }
+        self.file.save_soon(&*stored);
     }
 
     pub(crate) fn take_pending_work(&self, request_id: &str) -> Option<PendingWorkRequest> {
@@ -252,7 +265,9 @@ impl Outbox {
             .pending_work
             .iter()
             .position(|req| req.request_id == request_id)?;
-        Some(stored.pending_work.remove(pos))
+        let req = stored.pending_work.remove(pos);
+        self.file.save_soon(&*stored);
+        Some(req)
     }
 
     pub(crate) fn note_active_work(&self, req: ActiveWorkRequest) {
@@ -265,6 +280,7 @@ impl Outbox {
             let extra = stored.active_work.len() - MAX_TRACKED_WORK;
             stored.active_work.drain(..extra);
         }
+        self.file.save_soon(&*stored);
     }
 
     pub(crate) fn find_active_work(&self, request_id: &str) -> Option<ActiveWorkRequest> {
@@ -289,7 +305,9 @@ impl Outbox {
             .find(|req| req.request_id == request_id)?;
         found.bound_project = Some(project.to_owned());
         found.bound_task_id = Some(task_id);
-        Some(found.clone())
+        let snapshot = found.clone();
+        self.file.save_soon(&*stored);
+        Some(snapshot)
     }
 
     pub(crate) fn record_active_work_status(
@@ -306,7 +324,9 @@ impl Outbox {
             return None;
         }
         found.last_status_sent = Some(stage.to_owned());
-        Some(found.clone())
+        let snapshot = found.clone();
+        self.file.save_soon(&*stored);
+        Some(snapshot)
     }
 
     pub(crate) fn mark_active_work_done_for_task(
@@ -321,7 +341,9 @@ impl Outbox {
                 && req.last_status_sent.as_deref() != Some("done")
         })?;
         found.last_status_sent = Some("done".to_owned());
-        Some(found.clone())
+        let snapshot = found.clone();
+        self.file.save_soon(&*stored);
+        Some(snapshot)
     }
 
     pub(crate) fn note_outbound_work(&self, req: OutboundWorkRequest) {
@@ -334,6 +356,7 @@ impl Outbox {
             let extra = stored.outbound_work.len() - MAX_OUTBOUND_WORK;
             stored.outbound_work.drain(..extra);
         }
+        self.file.save_soon(&*stored);
     }
 
     pub(crate) fn find_outbound_work(&self, request_id: &str) -> Option<OutboundWorkRequest> {
@@ -364,6 +387,7 @@ impl Outbox {
             hosts,
             at: now,
         });
+        self.file.save_soon(&*stored);
     }
 
     fn take_recent_given(&self, item_id: &str) -> Option<RecentGiven> {
@@ -372,7 +396,9 @@ impl Outbox {
             .recent_given
             .iter()
             .position(|entry| entry.item_id == item_id)?;
-        Some(stored.recent_given.remove(pos))
+        let item = stored.recent_given.remove(pos);
+        self.file.save_soon(&*stored);
+        Some(item)
     }
 
     pub(crate) fn queued_count(&self, org: &str, member: &str) -> usize {
@@ -734,6 +760,7 @@ pub(crate) async fn send_a2a_message(
                 };
                 match a2a::post_dead_drop_on(&server, &post_req).await {
                     Ok(DeadDropPostOutcome::Queued(_)) => {
+                        let _ = core.peer().outbox.remove_by_id(&message.message_id);
                         return Ok(A2ASendResult {
                             delivery: A2ADeliveryMethod::DeadDrop,
                             note: Some(

@@ -259,12 +259,6 @@ pub fn start(
     } = starting;
     (core.chat_above().launching_own_tools)(core, &mut launch_spec);
     rebind::name_accounts(core, &mut launch_spec);
-    for (key, value) in (core.chat_above().plugins_agent_environment)(core, &launch_spec.cwd) {
-        launch_spec.env.entry(key).or_insert(value);
-    }
-    for (key, value) in (core.chat_above().checkout_environment)(core, &launch_spec.cwd) {
-        launch_spec.env.entry(key).or_insert(value);
-    }
     validate(&launch_spec)?;
     let resume_id = launch_spec.resume_id.clone();
     let waking = core.workspaces().agent(&launch_spec.agent_id).is_some();
@@ -358,12 +352,6 @@ pub fn start_untracked(
 ) -> CoreResult<Arc<Chat>> {
     (core.chat_above().launching_own_tools)(core, &mut launch_spec);
     rebind::name_accounts(core, &mut launch_spec);
-    for (key, value) in (core.chat_above().plugins_agent_environment)(core, &launch_spec.cwd) {
-        launch_spec.env.entry(key).or_insert(value);
-    }
-    for (key, value) in (core.chat_above().checkout_environment)(core, &launch_spec.cwd) {
-        launch_spec.env.entry(key).or_insert(value);
-    }
     validate(&launch_spec)?;
     let registry::Inserted {
         chat,
@@ -410,6 +398,12 @@ pub async fn until_started(core: &Arc<Core>, chat: Arc<Chat>) -> CoreResult<Chat
 /// replay for a client to attach.
 pub fn resume(core: &Arc<Core>, record: ChatRecord) {
     let agent_id = record.launch.agent_id.clone();
+    if agent_id.starts_with("a2a-") {
+        eprintln!(
+            "sikemux core: skipped upgrade resume of isolated A2A session {agent_id} (rehydrates on demand with taint)"
+        );
+        return;
+    }
     if let Err(error) = validate(&record.launch) {
         eprintln!("sikemux core: chat {agent_id} was not resumed after the update: {error}");
         return;
@@ -690,6 +684,9 @@ pub fn adopt(
     pipes: [std::os::fd::OwnedFd; 3],
     subscribers: &[Arc<ClientConn>],
 ) -> Result<(), String> {
+    if live.launch.agent_id.starts_with("a2a-") {
+        return Err("isolated A2A sessions are never adopted across upgrade handover".to_owned());
+    }
     validate(&live.current).map_err(|error| error.to_string())?;
     // Known before the tool endpoint is taken up, so the agent's next call is not refused.
     sikemux_agents::callers::started(live.agent.pid, &live.launch.agent_id);

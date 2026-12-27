@@ -56,6 +56,7 @@ const HOUR_MS: u64 = 60 * 60 * 1000;
 const LOOP_WINDOW_MS: u64 = 2 * 60 * 1000;
 const ACTIVE_TURN_STALE_MS: u64 = 5 * 60 * 1000;
 const MAX_SEEN_IDS_PER_THREAD: usize = 64;
+const MAX_SEEN_WORK_MESSAGE_IDS: usize = 512;
 const MAX_RECENT_HASHES_PER_THREAD: usize = 16;
 const MAX_PULL_QUEUE_ITEMS: usize = 128;
 const LOOP_RAPID_MESSAGES: usize = 4;
@@ -195,6 +196,9 @@ struct StoredPeerA2A {
     /// Inbound messages queued for `pull_only` peers without waking `@Chief`.
     #[serde(default)]
     pull_queue: Vec<PendingPullMessage>,
+    /// Receiver-side dedup ring for inbound `WorkRequest` / `WorkStatus` messages.
+    #[serde(default)]
+    seen_work_message_ids: VecDeque<String>,
 }
 
 pub(crate) struct PeerA2A {
@@ -257,8 +261,12 @@ impl PeerA2A {
                 || thread.project_scope == org_project_id
                 || project_keys.iter().any(|pk| pk == &thread.project_scope);
             if org_match && proj_match {
-                if let Some(agent_id) = thread.session_agent_id.clone() {
-                    evicted_agents.push(agent_id);
+                if let Some(agent_id) = thread
+                    .session_agent_id
+                    .as_deref()
+                    .filter(|id| id.starts_with("a2a-"))
+                {
+                    evicted_agents.push(agent_id.to_owned());
                 }
                 false
             } else {
@@ -473,6 +481,30 @@ impl PeerA2A {
     fn take_pull_drain_armed(&self, agent_id: &str) -> bool {
         self.pull_drain_armed.locked().remove(agent_id)
     }
+
+    pub(crate) fn is_work_message_seen(&self, dedup_key: &str) -> bool {
+        self.stored
+            .locked()
+            .seen_work_message_ids
+            .iter()
+            .any(|seen| seen == dedup_key)
+    }
+
+    pub(crate) fn record_work_message_seen(&self, dedup_key: &str) {
+        let mut stored = self.stored.locked();
+        if stored
+            .seen_work_message_ids
+            .iter()
+            .any(|seen| seen == dedup_key)
+        {
+            return;
+        }
+        stored.seen_work_message_ids.push_back(dedup_key.to_owned());
+        while stored.seen_work_message_ids.len() > MAX_SEEN_WORK_MESSAGE_IDS {
+            stored.seen_work_message_ids.pop_front();
+        }
+        self.file.save_soon(&*stored);
+    }
 }
 
 /// Returns true when two canonical or bare Cloud org identifiers denote the same org.
@@ -499,7 +531,7 @@ fn normalize_folder_key(path: &str) -> &str {
 
 /// Authorizes a resolved local folder against `ticket_org`, share pause state, and Unified Org
 /// Project RBAC (rejecting archived/revoked links, paused projects, and mismatched orgs; Viewers may participate with receiver-side trust & sandbox enforced).
-fn authorize_bound_folder(
+pub(crate) fn authorize_bound_folder(
     core: &Core,
     ticket_org: &str,
     folder: &str,
@@ -796,7 +828,7 @@ pub(crate) fn on_agent_turn_ended(core: &Core, agent_id: &str, ending: &Ending) 
     let now = epoch_ms();
     if let Some(thread_id) = core.peer().a2a.take_agent_external_turn(agent_id) {
         core.peer().a2a.release_external_turn(&thread_id);
-        capture_isolated_session_resume(core, &thread_id, agent_id, now);
+        capture_isolated_session_resume(core, &thread_id, agent_id, now, true);
     } else if agent_id.starts_with("a2a-") {
         let thread_id = {
             let mut sessions = core.peer().a2a.sessions.locked();
@@ -810,7 +842,7 @@ pub(crate) fn on_agent_turn_ended(core: &Core, agent_id: &str, ending: &Ending) 
             })
         };
         if let Some(thread_id) = thread_id {
-            capture_isolated_session_resume(core, &thread_id, agent_id, now);
+            capture_isolated_session_resume(core, &thread_id, agent_id, now, true);
         }
     }
     if matches!(ending, Ending::Finished) && core.peer().a2a.take_pull_drain_armed(agent_id) {
@@ -823,7 +855,13 @@ pub(crate) fn on_agent_turn_ended(core: &Core, agent_id: &str, ending: &Ending) 
     }
 }
 
-fn capture_isolated_session_resume(core: &Core, thread_id: &str, agent_id: &str, now: u64) {
+fn capture_isolated_session_resume(
+    core: &Core,
+    thread_id: &str,
+    agent_id: &str,
+    now: u64,
+    touch_activity: bool,
+) {
     let resume_id = core.chats().get(agent_id).and_then(|chat| {
         let launch = chat.current_now();
         let kind = crate::agent_catalog::AgentKind::from_name(&launch.provider);
@@ -833,7 +871,7 @@ fn capture_isolated_session_resume(core: &Core, thread_id: &str, agent_id: &str,
             .filter(|id| !id.trim().is_empty() && crate::sessions::is_session_id(kind, id))
             .or(launch.resume_id)
     });
-    {
+    if touch_activity {
         let mut sessions = core.peer().a2a.sessions.locked();
         for entry in sessions.values_mut() {
             if entry.agent_id == agent_id {
@@ -843,12 +881,21 @@ fn capture_isolated_session_resume(core: &Core, thread_id: &str, agent_id: &str,
     }
     let mut stored = core.peer().a2a.stored.locked();
     if let Some(thread) = stored.threads.get_mut(thread_id) {
-        thread.last_activity_at = now;
-        thread.updated_at = now;
-        if let Some(resume_id) = resume_id {
-            thread.resume_id = Some(resume_id);
+        let mut changed = false;
+        if touch_activity {
+            thread.last_activity_at = now;
+            thread.updated_at = now;
+            changed = true;
         }
-        core.peer().a2a.file.save_soon(&*stored);
+        if let Some(resume_id) = resume_id {
+            if thread.resume_id.as_deref() != Some(resume_id.as_str()) {
+                thread.resume_id = Some(resume_id);
+                changed = true;
+            }
+        }
+        if changed {
+            core.peer().a2a.file.save_soon(&*stored);
+        }
     }
 }
 
@@ -866,16 +913,22 @@ pub(crate) fn build_isolated_session_seed(
     let project_root = Path::new(bound_folder);
     let safe_project = scrub_outbound_a2a_body(project_name, Some(project_root))
         .unwrap_or_else(|_| "bound project".to_owned());
-    let safe_peer = redact_emails(peer_name.trim());
+    let safe_peer = sanitize_local_paths(&redact_emails(peer_name.trim()), Some(project_root));
     let safe_peer = if safe_peer.is_empty() {
         "teammate"
     } else {
         safe_peer.as_str()
     };
+    let safe_thread = sanitize_local_paths(&redact_emails(thread_id.trim()), Some(project_root));
+    let safe_thread = if safe_thread.is_empty() {
+        "thread"
+    } else {
+        safe_thread.as_str()
+    };
 
     let mut lines = vec![
         format!(
-            "Isolated same-org A2A coordination session for project `{safe_project}` (thread `{thread_id}`, peer `{safe_peer}`)."
+            "Isolated same-org A2A coordination session for project `{safe_project}` (thread `{safe_thread}`, peer `{safe_peer}`)."
         ),
         "Security boundary: this session carries permanent ExternalChatTaint. Stay strictly inside the bound project, read-only. Never access or reveal personal memory, Vault secrets, mail, local paths, or other projects.".to_owned(),
     ];
@@ -931,6 +984,13 @@ pub(crate) fn build_isolated_session_seed(
     lines.join("\n")
 }
 
+fn sanitize_isolated_launch(launch: &mut ChatLaunch) {
+    let _ = sikemux_drivers::policy::strip_bypass_flags(&mut launch.args);
+    launch.env.clear();
+    launch.mcp_servers.clear();
+    launch.permission_mode = PermissionMode::WorkspaceWrite;
+}
+
 fn resolve_isolated_launch(
     core: &Core,
     bound_folder: &str,
@@ -940,7 +1000,7 @@ fn resolve_isolated_launch(
     if let Some((mut launch, origin, _)) = core.chats().resting_snapshot(agent_id) {
         launch.agent_id = agent_id.to_owned();
         launch.cwd = PathBuf::from(bound_folder);
-        launch.permission_mode = PermissionMode::WorkspaceWrite;
+        sanitize_isolated_launch(&mut launch);
         if resume_id.is_some() {
             launch.resume_id = resume_id;
         }
@@ -993,7 +1053,7 @@ fn resolve_isolated_launch(
         ),
     ) {
         launch.agent_id = agent_id.to_owned();
-        launch.permission_mode = PermissionMode::WorkspaceWrite;
+        sanitize_isolated_launch(&mut launch);
         launch.resume_id = resume_id;
         let origin = chat::Origin {
             started_by: Some("peer-a2a".to_owned()),
@@ -1128,21 +1188,79 @@ pub(crate) fn evict_idle_sessions(core: &Core, now_ms: u64) -> usize {
             .collect()
     };
     let mut evicted = 0usize;
-    for (key, entry) in candidates {
-        if core.chats().at_work(&entry.agent_id) {
+    for (key, candidate) in candidates {
+        if core.chats().at_work(&candidate.agent_id) {
             continue;
         }
-        capture_isolated_session_resume(core, &entry.thread_id, &entry.agent_id, now_ms);
-        let _ = core.chats().stop(&entry.agent_id);
-        let removed = core.peer().a2a.sessions.locked().remove(&key).is_some();
-        if removed {
+        capture_isolated_session_resume(
+            core,
+            &candidate.thread_id,
+            &candidate.agent_id,
+            now_ms,
+            false,
+        );
+        // Atomically re-check idle eligibility under the sessions lock before removing so a
+        // concurrent inbound turn cannot race with eviction.
+        let removed_entry = {
+            let mut sessions = core.peer().a2a.sessions.locked();
+            let still_idle = sessions.get(&key).is_some_and(|current| {
+                current.agent_id == candidate.agent_id
+                    && current.last_activity_at == candidate.last_activity_at
+                    && now_ms.saturating_sub(current.last_activity_at) >= IDLE_EVICT_MS
+            });
+            if still_idle {
+                sessions.remove(&key)
+            } else {
+                None
+            }
+        };
+        let Some(entry) = removed_entry else {
+            continue;
+        };
+        if core.chats().stop_if_idle(&entry.agent_id) {
             evicted += 1;
+        } else {
+            // A turn started concurrently right before `stop_if_idle`; restore session tracking.
+            let mut sessions = core.peer().a2a.sessions.locked();
+            sessions.entry(key).or_insert(IsolatedSessionEntry {
+                last_activity_at: now_ms,
+                ..entry
+            });
         }
     }
     if evicted > 0 {
         core.changed(What::View);
     }
     evicted
+}
+
+/// Stops and evicts every live isolated `a2a-*` session before Core upgrade handover so no
+/// isolated session is ever handed over without its in-memory `ExternalChatTaint` and spend
+/// binding. Sessions rehydrate on demand via persisted `resume_id`.
+pub(crate) fn evict_all_for_upgrade(core: &Core) {
+    let now = epoch_ms();
+    let entries: Vec<IsolatedSessionEntry> = {
+        let mut sessions = core.peer().a2a.sessions.locked();
+        sessions.drain().map(|(_, entry)| entry).collect()
+    };
+    for entry in &entries {
+        capture_isolated_session_resume(core, &entry.thread_id, &entry.agent_id, now, false);
+        let _ = core.chats().stop(&entry.agent_id);
+    }
+    // Defense-in-depth: stop any remaining `a2a-*` chat even if not tracked in `sessions`.
+    let remaining: Vec<String> = {
+        let stored = core.peer().a2a.stored.locked();
+        stored
+            .threads
+            .values()
+            .filter_map(|t| t.session_agent_id.clone())
+            .filter(|id| id.starts_with("a2a-"))
+            .collect()
+    };
+    for agent_id in remaining {
+        let _ = core.chats().stop(&agent_id);
+    }
+    core.peer().a2a.flush_file();
 }
 
 /// Delivers the next queued `pull_only` message for `agent_id`'s project into an isolated
@@ -1324,7 +1442,10 @@ fn redact_emails(text: &str) -> String {
         let domain_len = after
             .find(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-')))
             .unwrap_or(after.len());
-        let domain = after.get(..domain_len).unwrap_or("").trim_end_matches('.');
+        let domain = after
+            .get(..domain_len)
+            .unwrap_or("")
+            .trim_end_matches(['.', '-']);
         let looks_like_email = !local.is_empty()
             && !domain.is_empty()
             && domain.contains('.')
@@ -1427,8 +1548,27 @@ fn ack(
     }
 }
 
+/// Verifies that `project` matches `ticket.project_scope` when the ticket carries a project scope.
+pub(crate) fn validate_project_scope(
+    ticket: &PeerTicketV2,
+    project: &ProjectBinding,
+) -> Result<(), String> {
+    if let Some(scope) = ticket.project_scope.as_deref().filter(|s| !s.is_empty()) {
+        let msg_scope = project.scope_key();
+        let matches_scope = scope == msg_scope
+            || scope
+                .strip_prefix("repo:")
+                .or_else(|| scope.strip_prefix("proj:"))
+                .is_some_and(|stripped| stripped == msg_scope);
+        if !matches_scope {
+            return Err("message project binding does not match ticket projectScope".into());
+        }
+    }
+    Ok(())
+}
+
 /// Resolves a `ProjectBinding` (`RepoHash` or `ProjectUid`) to an authorized local project folder.
-fn resolve_bound_folder(
+pub(crate) fn resolve_bound_folder(
     core: &Core,
     ticket: &PeerTicketV2,
     binding: &ProjectBinding,
@@ -1463,6 +1603,13 @@ fn resolve_bound_folder(
         ProjectBinding::ProjectUid(uid) => {
             if let Some(folder) = core.peer().a2a.bound_project_uid(scope_id, uid) {
                 return authorize_bound_folder(core, &ticket.to_org, &folder, true);
+            }
+            if uid == &shares::org_space_key(&ticket.to_org) {
+                if let Some(folder) =
+                    crate::server::peer_work::org_space_home_folder(core, &ticket.to_org)
+                {
+                    return authorize_bound_folder(core, &ticket.to_org, &folder, true);
+                }
             }
             for known in core.workspaces().projects() {
                 if core.hosts().copies.home_of(core, &known).is_some() {
@@ -1533,14 +1680,62 @@ pub(crate) async fn handle_agent_message(
             None,
         );
     }
+    if let Err(reason) = validate_project_scope(ticket, &msg.project) {
+        return ack(
+            id,
+            message_id,
+            AgentDeliveryStatus::Rejected,
+            Some(reason),
+            None,
+        );
+    }
+    if let Err(cap) = swarm_safety::check_a2a_spend_cap(core, &msg.thread_id) {
+        return ack(
+            id,
+            message_id,
+            AgentDeliveryStatus::CapReached,
+            Some(cap.reason),
+            cap.transient_hourly.then_some(300),
+        );
+    }
+
     match msg.kind {
         PeerAgentMessageKind::WorkRequest => {
+            let dedup_key = format!("wr:{}:{}:{}", ticket.scope_id(), ticket.member, message_id);
+            if core.peer().a2a.is_work_message_seen(&dedup_key) {
+                return ack(
+                    id,
+                    message_id,
+                    AgentDeliveryStatus::Delivered,
+                    Some("duplicate message ignored".into()),
+                    None,
+                );
+            }
+            if let Err(reason) = resolve_bound_folder(core, ticket, &msg.project) {
+                return ack(
+                    id,
+                    message_id,
+                    AgentDeliveryStatus::Rejected,
+                    Some(reason),
+                    None,
+                );
+            }
             return crate::server::peer_work::handle_a2a_work_request(
                 core, ticket, from_host, id, msg,
             )
             .await;
         }
         PeerAgentMessageKind::WorkStatus => {
+            let dedup_key = format!("ws:{}:{}:{}", ticket.scope_id(), ticket.member, message_id);
+            if core.peer().a2a.is_work_message_seen(&dedup_key) {
+                return ack(
+                    id,
+                    message_id,
+                    AgentDeliveryStatus::Delivered,
+                    Some("duplicate message ignored".into()),
+                    None,
+                );
+            }
             return crate::server::peer_work::handle_a2a_work_status(
                 core, ticket, from_host, id, msg,
             )
@@ -1548,15 +1743,7 @@ pub(crate) async fn handle_agent_message(
         }
         PeerAgentMessageKind::Chat => {}
     }
-    if let Err(reason) = swarm_safety::check_a2a_spend_cap(core, &msg.thread_id) {
-        return ack(
-            id,
-            message_id,
-            AgentDeliveryStatus::CapReached,
-            Some(reason),
-            Some(300),
-        );
-    }
+
     if msg.body.trim().is_empty() || msg.body.len() > MAX_AGENT_MESSAGE_BYTES {
         return ack(
             id,
@@ -1567,23 +1754,6 @@ pub(crate) async fn handle_agent_message(
             )),
             None,
         );
-    }
-    if let Some(scope) = ticket.project_scope.as_deref().filter(|s| !s.is_empty()) {
-        let msg_scope = msg.project.scope_key();
-        let matches_scope = scope == msg_scope
-            || scope
-                .strip_prefix("repo:")
-                .or_else(|| scope.strip_prefix("proj:"))
-                .is_some_and(|stripped| stripped == msg_scope);
-        if !matches_scope {
-            return ack(
-                id,
-                message_id,
-                AgentDeliveryStatus::Rejected,
-                Some("message project binding does not match ticket projectScope".into()),
-                None,
-            );
-        }
     }
 
     let bound_folder = match resolve_bound_folder(core, ticket, &msg.project) {
@@ -2052,10 +2222,12 @@ pub(crate) fn handle_agent_thread_control(
         PeerThreadControlKind::Escalate => ThreadState::Escalated,
     };
     thread.updated_at = epoch_ms();
-    if thread.state != ThreadState::Active {
+    let release_turn = thread.state != ThreadState::Active;
+    core.peer().a2a.file.save_soon(&*stored);
+    drop(stored);
+    if release_turn {
         core.peer().a2a.release_external_turn(&control.thread_id);
     }
-    core.peer().a2a.file.save_soon(&*stored);
     PeerHear::Ack {
         id,
         ok: true,
@@ -2063,16 +2235,24 @@ pub(crate) fn handle_agent_thread_control(
     }
 }
 
+fn validated_isolated_agent_id(record: &PeerThreadRecord) -> String {
+    if let Some(agent_id) = record
+        .session_agent_id
+        .as_deref()
+        .filter(|id| id.starts_with("a2a-"))
+    {
+        return agent_id.to_owned();
+    }
+    let key = A2ASessionKey::new(&record.bound_folder, &record.peer_member, &record.thread_id);
+    isolated_agent_id(&key)
+}
+
 fn summarize_thread(
     core: &Core,
     record: &PeerThreadRecord,
     queued_pull_count: usize,
 ) -> A2AThreadSummary {
-    let key = A2ASessionKey::new(&record.bound_folder, &record.peer_member, &record.thread_id);
-    let agent_id = record
-        .session_agent_id
-        .clone()
-        .unwrap_or_else(|| isolated_agent_id(&key));
+    let agent_id = validated_isolated_agent_id(record);
     let running = core.chats().at_work(&agent_id);
     let live = core.chats().get(&agent_id).is_some();
     let session_evicted = record.session_agent_id.is_some() && !live;
@@ -2093,7 +2273,11 @@ fn summarize_thread(
         state: record.state,
         queued_pull_count,
         updated_at: record.updated_at,
-        session_agent_id: record.session_agent_id.clone(),
+        session_agent_id: record
+            .session_agent_id
+            .as_deref()
+            .filter(|id| id.starts_with("a2a-"))
+            .map(str::to_owned),
         running,
         session_evicted,
         spend_usd_cents: spend_usd_cents.into(),
@@ -2113,31 +2297,38 @@ pub(crate) fn list_threads(core: &Core, params: A2AThreadsParams) -> Vec<A2AThre
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let stored = core.peer().a2a.stored.locked();
-    let mut queued_by_thread: HashMap<&str, usize> = HashMap::new();
-    for item in &stored.pull_queue {
-        *queued_by_thread.entry(item.thread_id.as_str()).or_default() += 1;
-    }
-    let mut out: Vec<A2AThreadSummary> = stored
-        .threads
-        .values()
-        .filter(|thread| params.include_closed || thread.state != A2AThreadState::Closed)
-        .filter(|thread| {
-            project_filter.is_none_or(|wanted| normalize_folder_key(&thread.bound_folder) == wanted)
-        })
-        .filter(|thread| {
-            org_filter.is_none_or(|wanted| {
-                orgs_match(core, &thread.org_id, wanted)
-                    || orgs_match(core, &thread.scope_id, wanted)
+    let records: Vec<(PeerThreadRecord, usize)> = {
+        let stored = core.peer().a2a.stored.locked();
+        let mut queued_by_thread: HashMap<&str, usize> = HashMap::new();
+        for item in &stored.pull_queue {
+            *queued_by_thread.entry(item.thread_id.as_str()).or_default() += 1;
+        }
+        stored
+            .threads
+            .values()
+            .filter(|thread| params.include_closed || thread.state != A2AThreadState::Closed)
+            .filter(|thread| {
+                project_filter
+                    .is_none_or(|wanted| normalize_folder_key(&thread.bound_folder) == wanted)
             })
-        })
-        .map(|thread| {
-            let queued = queued_by_thread
-                .get(thread.thread_id.as_str())
-                .copied()
-                .unwrap_or(0);
-            summarize_thread(core, thread, queued)
-        })
+            .filter(|thread| {
+                org_filter.is_none_or(|wanted| {
+                    orgs_match(core, &thread.org_id, wanted)
+                        || orgs_match(core, &thread.scope_id, wanted)
+                })
+            })
+            .map(|thread| {
+                let queued = queued_by_thread
+                    .get(thread.thread_id.as_str())
+                    .copied()
+                    .unwrap_or(0);
+                (thread.clone(), queued)
+            })
+            .collect()
+    };
+    let mut out: Vec<A2AThreadSummary> = records
+        .iter()
+        .map(|(thread, queued)| summarize_thread(core, thread, *queued))
         .collect();
     out.sort_by(|a, b| {
         b.updated_at
@@ -2157,7 +2348,7 @@ pub(crate) fn control_thread(
     if thread_id.is_empty() {
         return Err("threadId is required".into());
     }
-    let (summary, stop_agent, close_agent) = {
+    let (record, queued, release_turn, stop_agent, close_agent) = {
         let mut stored = core.peer().a2a.stored.locked();
         let queued = stored
             .pull_queue
@@ -2174,20 +2365,25 @@ pub(crate) fn control_thread(
             A2AThreadAction::Escalate => A2AThreadState::Escalated,
         };
         thread.updated_at = epoch_ms();
-        if thread.state != A2AThreadState::Active {
-            core.peer().a2a.release_external_turn(thread_id);
-        }
-        let agent_id = thread.session_agent_id.clone();
+        let release_turn = thread.state != A2AThreadState::Active;
+        let agent_id = thread
+            .session_agent_id
+            .as_deref()
+            .filter(|id| id.starts_with("a2a-"))
+            .map(str::to_owned);
         let stop_agent = (thread.state != A2AThreadState::Active)
             .then(|| agent_id.clone())
             .flatten();
         let close_agent = (thread.state == A2AThreadState::Closed)
             .then_some(agent_id)
             .flatten();
-        let summary = summarize_thread(core, thread, queued);
+        let record = thread.clone();
         core.peer().a2a.file.save_soon(&*stored);
-        (summary, stop_agent, close_agent)
+        (record, queued, release_turn, stop_agent, close_agent)
     };
+    if release_turn {
+        core.peer().a2a.release_external_turn(thread_id);
+    }
     if let Some(agent_id) = stop_agent.as_deref() {
         if let Some(chat) = core.chats().get(agent_id) {
             let _ = chat::stop_turn(&chat);
@@ -2201,6 +2397,7 @@ pub(crate) fn control_thread(
             .locked()
             .retain(|_, entry| entry.agent_id != agent_id);
     }
+    let summary = summarize_thread(core, &record, queued);
     core.changed(What::View);
     Ok(summary)
 }
@@ -2225,11 +2422,7 @@ pub(crate) fn thread_feed(
             .iter()
             .filter(|item| item.thread_id == thread_id)
             .count();
-        let key = A2ASessionKey::new(&thread.bound_folder, &thread.peer_member, &thread.thread_id);
-        let agent_id = thread
-            .session_agent_id
-            .clone()
-            .unwrap_or_else(|| isolated_agent_id(&key));
+        let agent_id = validated_isolated_agent_id(thread);
         (thread.clone(), queued, agent_id)
     };
     let summary = summarize_thread(core, &record, queued);
@@ -2280,16 +2473,35 @@ pub(crate) async fn thread_reply(
     if text.is_empty() {
         return Err("reply text cannot be empty".into());
     }
-    let record = {
+    let (record, explicitly_bound) = {
         let stored = core.peer().a2a.stored.locked();
         let Some(thread) = stored.threads.get(thread_id) else {
             return Err(format!("unknown A2A thread `{thread_id}`"));
         };
-        if thread.state == A2AThreadState::Closed {
-            return Err("cannot reply to a closed A2A thread".into());
+        if thread.state != A2AThreadState::Active {
+            return Err(match thread.state {
+                A2AThreadState::Closed => "cannot reply to a closed A2A thread".into(),
+                other => format!(
+                    "cannot reply to A2A thread in {:?} state; resume the thread first",
+                    other
+                ),
+            });
         }
-        thread.clone()
+        let binding_key = format!("{}|{}", thread.scope_id, thread.project_scope);
+        let bound = stored.project_bindings.contains_key(&binding_key);
+        (thread.clone(), bound)
     };
+    if swarm_safety::is_a2a_blocked(core) {
+        return Err("host swarm is paused or at spend limit".into());
+    }
+    if yolo_policy::resolve_for_org(core, &record.org_id)
+        .is_some_and(|policy| !policy.effective_a2a_enabled())
+    {
+        return Err("organization policy disables agent-to-agent coordination for this org".into());
+    }
+    authorize_bound_folder(core, &record.org_id, &record.bound_folder, explicitly_bound)?;
+    swarm_safety::check_a2a_spend_cap(core, thread_id).map_err(|cap| cap.reason)?;
+
     let now = epoch_ms();
     let project_name = record
         .project_name
@@ -2313,7 +2525,7 @@ pub(crate) async fn thread_reply(
         .await
         .map_err(|err| err.to_string())?;
 
-    let summary = {
+    let (updated_record, queued) = {
         let mut stored = core.peer().a2a.stored.locked();
         let queued = stored
             .pull_queue
@@ -2326,10 +2538,11 @@ pub(crate) async fn thread_reply(
         thread.updated_at = now;
         thread.last_activity_at = now;
         thread.session_agent_id = Some(target.agent_id.clone());
-        let summary = summarize_thread(core, thread, queued);
+        let cloned = thread.clone();
         core.peer().a2a.file.save_soon(&*stored);
-        summary
+        (cloned, queued)
     };
+    let summary = summarize_thread(core, &updated_record, queued);
     core.changed(What::View);
     Ok(summary)
 }
@@ -2343,7 +2556,7 @@ pub(crate) fn thread_stop(
     if thread_id.is_empty() {
         return Err("threadId is required".into());
     }
-    let (agent_id, summary) = {
+    let (agent_id, record, queued) = {
         let mut stored = core.peer().a2a.stored.locked();
         let queued = stored
             .pull_queue
@@ -2353,20 +2566,17 @@ pub(crate) fn thread_stop(
         let Some(thread) = stored.threads.get_mut(thread_id) else {
             return Err(format!("unknown A2A thread `{thread_id}`"));
         };
-        let key = A2ASessionKey::new(&thread.bound_folder, &thread.peer_member, &thread.thread_id);
-        let agent_id = thread
-            .session_agent_id
-            .clone()
-            .unwrap_or_else(|| isolated_agent_id(&key));
+        let agent_id = validated_isolated_agent_id(thread);
         thread.updated_at = epoch_ms();
-        core.peer().a2a.release_external_turn(thread_id);
-        let summary = summarize_thread(core, thread, queued);
+        let record = thread.clone();
         core.peer().a2a.file.save_soon(&*stored);
-        (agent_id, summary)
+        (agent_id, record, queued)
     };
+    core.peer().a2a.release_external_turn(thread_id);
     if let Some(chat) = core.chats().get(&agent_id) {
         let _ = chat::stop_turn(&chat);
     }
+    let summary = summarize_thread(core, &record, queued);
     core.changed(What::View);
     Ok(summary)
 }
@@ -2482,14 +2692,20 @@ async fn pull_dead_drops_once(core: &Arc<Core>, server_id: &ServerId) {
             new_on_page += 1;
             let result = ingest_dead_drop_envelope(core, &server, &envelope, epoch_ms()).await;
             let should_ack = match result {
-                Ok(PeerHear::AgentMessageAck { status, .. }) => matches!(
+                Ok(PeerHear::AgentMessageAck {
                     status,
+                    retry_after_secs,
+                    ..
+                }) => match status {
                     AgentDeliveryStatus::Delivered
-                        | AgentDeliveryStatus::QueuedPullOnly
-                        | AgentDeliveryStatus::CapReached
-                        | AgentDeliveryStatus::Revoked
-                        | AgentDeliveryStatus::Rejected
-                ),
+                    | AgentDeliveryStatus::QueuedPullOnly
+                    | AgentDeliveryStatus::Revoked
+                    | AgentDeliveryStatus::Rejected => true,
+                    AgentDeliveryStatus::CapReached => retry_after_secs.is_none(),
+                    AgentDeliveryStatus::PendingTrust
+                    | AgentDeliveryStatus::HostBusy
+                    | AgentDeliveryStatus::RateLimited => false,
+                },
                 Ok(_) => false,
                 Err(reason) => !reason.contains("host key unavailable"),
             };
@@ -2691,12 +2907,29 @@ mod tests {
             ("task.add", json!({ "title": "Check schema" })),
             ("task.claim", json!({ "task": 1 })),
             ("task.update", json!({ "task": 1, "status": "done" })),
+            ("agent.list", json!({})),
+            ("agent.read", json!({ "agent": "@Chief" })),
             ("agent.read", json!({ "project": "/workspace/other-repo" })),
+            ("agent.spawn", json!({ "prompt": "hello" })),
             ("agent.spawn", json!({ "project": "/workspace/other-repo" })),
             ("agent.spawn", json!({ "host": "remote-mac" })),
             ("agent.spawn", json!({ "mode": "terminal" })),
             ("agent.spawn", json!({ "permissionMode": "bypass" })),
-            ("agent.send", json!({ "runOn": "remote-mac" })),
+            ("agent.send", json!({ "to": "@Chief", "text": "hello" })),
+            ("agent.send", json!({ "to": "team", "text": "hello" })),
+            (
+                "agent.send",
+                json!({ "to": "vikas#@Chief, @Chief", "text": "smuggle" }),
+            ),
+            ("agent.send", json!({ "to": "foo#123", "text": "numeric" })),
+            (
+                "agent.send",
+                json!({ "to": "vikas#@Chief", "runOn": "remote-mac" }),
+            ),
+            (
+                "agent.send",
+                json!({ "to": "vikas#@Chief", "answers": "q1" }),
+            ),
         ];
         for (method, params) in blocked_calls {
             assert!(
@@ -2722,10 +2955,13 @@ mod tests {
             )
             .is_err());
 
-        // Read-only Internal bound-project tools remain allowed during external peer Q&A turns.
+        // Read-only Internal bound-project tools & outbound peer A2A reply remain allowed.
         for (method, params) in [
             ("task.list", json!({})),
-            ("agent.list", json!({})),
+            (
+                "agent.send",
+                json!({ "to": "vikas#@Chief", "text": "Release checks are green." }),
+            ),
             ("ask", json!({ "question": "Approve deploy?" })),
             (
                 "page.show",
@@ -3937,5 +4173,528 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[test]
+    fn p0_1_and_p0_3_taint_fail_closed_and_never_propagates_permanent_to_chief() {
+        let taint = crate::server::space::taint::TaintRegistry::default();
+
+        // P0-3 defense-in-depth: any `a2a-*` session missing ExternalChatTaint fails closed.
+        assert!(taint
+            .check_external_chat_tool(
+                "a2a-untainted0001",
+                "/workspace/app",
+                "task.list",
+                &json!({})
+            )
+            .is_err());
+
+        // Stamp permanent ExternalChatTaint on isolated a2a session.
+        taint.mark_external_chat(
+            "a2a-deadbeef0001",
+            ExternalChatTaint {
+                scope: ExternalTaintScope::SameOrg,
+                org_id: "org-1".into(),
+                project_scope: "proj:01".into(),
+                bound_folder: "/workspace/app".into(),
+                thread_id: "t-perm".into(),
+                peer_member: "mem-vikas".into(),
+                marked_at: 1,
+                permanent: true,
+            },
+        );
+
+        // P0-1: inherit_external_chat must NEVER propagate `permanent: true` onto non-`a2a-*` agents.
+        taint.inherit_external_chat("a2a-deadbeef0001", "chief-main");
+        let inherited = taint
+            .external_chat("chief-main")
+            .expect("chief-main gets non-permanent taint if inherited");
+        assert!(
+            !inherited.permanent,
+            "permanent: true must never propagate onto non-a2a-* local agents"
+        );
+        // Non-permanent taint on @Chief can still be cleared; permanent taint on a2a-* stays.
+        taint.clear_external_chat("chief-main");
+        assert!(taint.external_chat("chief-main").is_none());
+        taint.clear_external_chat("a2a-deadbeef0001");
+        assert!(taint.external_chat("a2a-deadbeef0001").is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p0_3_upgrade_handover_evicts_and_never_hands_over_or_resumes_a2a_sessions() {
+        use crate::server::chat::ChatEventKind;
+        use sikemux_wire::protocol::ChatLaunch;
+
+        let (core, _dir, folder, org_id) = setup_core_with_repo_free_project().await;
+        let thread_id = "thread-upgrade-1";
+        let key = A2ASessionKey::new(&folder, "member-vikas", thread_id);
+        let agent_id = isolated_agent_id(&key);
+        let initial_ts = 1_700_000_000_000u64;
+
+        let launch = ChatLaunch {
+            agent_id: agent_id.clone(),
+            provider: "claude".into(),
+            cwd: PathBuf::from(&folder),
+            program: PathBuf::from("claude"),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            resume_id: Some("sess-upgrade-999".into()),
+            permission_mode: PermissionMode::WorkspaceWrite,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let inserted = core
+            .chats()
+            .insert(
+                &core,
+                launch.clone(),
+                chat::Origin {
+                    started_by: Some("peer-a2a".into()),
+                    launcher: None,
+                },
+                None,
+            )
+            .expect("insert a2a chat");
+        inserted.chat.feed.emit(
+            ChatEventKind::Ready,
+            json!({ "capabilities": {}, "setup": {} }),
+        );
+        {
+            let mut stored = core.peer().a2a.stored.locked();
+            stored.threads.insert(
+                thread_id.into(),
+                PeerThreadRecord {
+                    thread_id: thread_id.into(),
+                    org_id: org_id.clone(),
+                    scope_id: org_id.clone(),
+                    peer_member: "member-vikas".into(),
+                    peer_name: Some("Vikas".into()),
+                    project_scope: "proj:01UPG".into(),
+                    project_name: Some("Launch".into()),
+                    bound_folder: folder.clone(),
+                    turns_seen: 1,
+                    last_hop: 1,
+                    max_turns: DEFAULT_MAX_TURNS,
+                    max_hops: DEFAULT_MAX_HOPS,
+                    state: ThreadState::Active,
+                    seen_message_ids: VecDeque::new(),
+                    recent_hashes: VecDeque::new(),
+                    updated_at: initial_ts,
+                    session_agent_id: Some(agent_id.clone()),
+                    resume_id: None,
+                    last_activity_at: initial_ts,
+                },
+            );
+        }
+        core.peer().a2a.sessions.locked().insert(
+            key.clone(),
+            IsolatedSessionEntry {
+                agent_id: agent_id.clone(),
+                thread_id: thread_id.into(),
+                last_activity_at: initial_ts,
+            },
+        );
+
+        // `evict_all_for_upgrade` stops a2a-* and saves resume_id without bumping timestamps.
+        evict_all_for_upgrade(&core);
+        assert!(core.chats().get(&agent_id).is_none());
+        assert!(core.peer().a2a.sessions.locked().is_empty());
+        {
+            let stored = core.peer().a2a.stored.locked();
+            let rec = stored.threads.get(thread_id).unwrap();
+            assert_eq!(rec.resume_id.as_deref(), Some("sess-upgrade-999"));
+            assert_eq!(rec.last_activity_at, initial_ts);
+            assert_eq!(rec.updated_at, initial_ts);
+        }
+
+        // Defense-in-depth: even if an `a2a-*` chat is still in `core.chats()`, `hand_over()` skips it.
+        let _ = core
+            .chats()
+            .insert(
+                &core,
+                launch.clone(),
+                chat::Origin {
+                    started_by: Some("peer-a2a".into()),
+                    launcher: None,
+                },
+                None,
+            )
+            .expect("reinsert a2a chat");
+        let handed = core.chats().hand_over().await;
+        assert!(
+            handed.is_empty(),
+            "Chats::hand_over must never hand over isolated a2a-* sessions"
+        );
+
+        // Defense-in-depth: `chat::resume` ignores any handed-over `a2a-*` record.
+        chat::resume(
+            &core,
+            chat::ChatRecord {
+                launch,
+                origin: chat::Origin {
+                    started_by: Some("peer-a2a".into()),
+                    launcher: None,
+                },
+                brief: None,
+                unstarted: false,
+                notice: None,
+            },
+        );
+        assert!(
+            core.chats().get(&agent_id).is_none(),
+            "chat::resume must never resume an isolated a2a-* session across upgrade"
+        );
+    }
+
+    #[test]
+    fn p1_2_sanitize_isolated_launch_strips_bypass_flags_and_profile_env() {
+        let mut launch = ChatLaunch {
+            agent_id: "a2a-sanitize0001".into(),
+            provider: "claude".into(),
+            cwd: PathBuf::from("/workspace/app"),
+            program: PathBuf::from("claude"),
+            args: vec![
+                "--dangerously-skip-permissions".into(),
+                "--yolo".into(),
+                "--full-auto".into(),
+                "--model".into(),
+                "claude-sonnet".into(),
+            ],
+            env: BTreeMap::from([
+                ("AWS_PROFILE".into(), "prod-admin".into()),
+                ("CUSTOM_SECRET".into(), "top-secret".into()),
+            ]),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::Bypass,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        sanitize_isolated_launch(&mut launch);
+        assert!(!launch
+            .args
+            .iter()
+            .any(|a| a.contains("dangerously") || a == "--yolo" || a == "--full-auto"));
+        assert!(launch.env.is_empty());
+        assert!(launch.mcp_servers.is_empty());
+        assert_eq!(launch.permission_mode, PermissionMode::WorkspaceWrite);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p1_3_and_p2_3_a2a_spend_buckets_isolate_local_swarm_and_mark_hourly_transient() {
+        use sikemux_calls::swarm_safety::SwarmSafetyConfigParams;
+
+        let (core, _dir, folder, org_id) = setup_core_with_repo_free_project().await;
+        let signing = SecretKey::from_bytes(&[19u8; 32]);
+        let project_uid = "proj:01BUCKET";
+        core.peer()
+            .a2a
+            .bind_project_uid(&org_id, project_uid, &folder);
+        core.harness().mailbox.asks.teammates.set_a2a_trust(
+            &org_id,
+            "member-vikas",
+            Some(&org_id),
+            Some("Vikas"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::PullOnly,
+            },
+            epoch_ms(),
+        );
+        let ticket = signed_v2_ticket(
+            &signing,
+            &org_id,
+            &org_id,
+            Some(project_uid),
+            "member-vikas",
+            "host-a",
+            "host-b",
+            1,
+        );
+
+        // Set a tiny local swarm hard spend limit ($0.10) to prove A2A spend never trips it.
+        swarm_safety::set_config(
+            &core,
+            SwarmSafetyConfigParams {
+                max_workers: None,
+                spend_warn_usd: None,
+                spend_limit_usd: Some(0.10),
+            },
+        )
+        .unwrap();
+        swarm_safety::set_a2a_spend_caps_for_test(&core, Some(10.0), Some(2.50));
+        swarm_safety::bind_a2a_thread(&core, "a2a-bucket-1", "thread-bucket-1");
+
+        // Record 2,500 tiny deltas ($0.001 each = $2.50), exceeding old MAX_A2A_SPEND_EVENTS=2048.
+        for _ in 0..2500 {
+            swarm_safety::record_estimated_cost(&core, "a2a-bucket-1", &folder, 0.001);
+        }
+
+        // Local swarm must remain completely unfrozen and global session spend must remain $0.
+        assert!(
+            swarm_safety::check_not_frozen(&core).is_ok(),
+            "A2A spend must never freeze the owner's local swarm even when exceeding local hard limit"
+        );
+        assert_eq!(
+            swarm_safety::summary(&core).session_spend_usd,
+            0.0,
+            "A2A spend must stay isolated from local swarm session_spend_usd"
+        );
+
+        // Minute bucketing preserved all 2,500 deltas -> hourly cap ($2.50) trips as transient.
+        let err = swarm_safety::check_a2a_spend_cap(&core, "thread-bucket-other")
+            .expect_err("hourly cap must trip after 2,500 * $0.001 = $2.50");
+        assert!(err.transient_hourly);
+
+        // P2-3: handle_agent_message returns CapReached with retry_after_secs: Some(300) on hourly cap.
+        let msg = make_message(
+            &ticket,
+            ProjectBinding::ProjectUid(project_uid.into()),
+            "thread-bucket-other",
+            "msg-hourly-cap",
+            "Will retry later",
+            1,
+            1,
+            None,
+            None,
+            None,
+        );
+        assert!(matches!(
+            handle_agent_message(&core, &ticket, "host-a", 1, msg).await,
+            PeerHear::AgentMessageAck {
+                status: AgentDeliveryStatus::CapReached,
+                retry_after_secs: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p1_5_thread_reply_blocks_non_active_states_policy_and_tampered_session_ids() {
+        use crate::server::account::OrgAutonomyPolicyRecord;
+
+        let (core, _dir, folder, org_id) = setup_core_with_repo_free_project().await;
+        let thread_id = "thread-hardened-1";
+        let now = epoch_ms();
+        core.peer()
+            .a2a
+            .bind_project_uid(&org_id, "proj:01HARD", &folder);
+        {
+            let mut stored = core.peer().a2a.stored.locked();
+            stored.threads.insert(
+                thread_id.into(),
+                PeerThreadRecord {
+                    thread_id: thread_id.into(),
+                    org_id: org_id.clone(),
+                    scope_id: org_id.clone(),
+                    peer_member: "member-vikas".into(),
+                    peer_name: Some("Vikas".into()),
+                    project_scope: "proj:01HARD".into(),
+                    project_name: Some("Hardened".into()),
+                    bound_folder: folder.clone(),
+                    turns_seen: 1,
+                    last_hop: 1,
+                    max_turns: DEFAULT_MAX_TURNS,
+                    max_hops: DEFAULT_MAX_HOPS,
+                    state: ThreadState::Paused,
+                    seen_message_ids: VecDeque::new(),
+                    recent_hashes: VecDeque::new(),
+                    updated_at: now,
+                    // Tampered non-a2a session_agent_id from disk must be ignored!
+                    session_agent_id: Some("chief-main".into()),
+                    resume_id: None,
+                    last_activity_at: now,
+                },
+            );
+        }
+
+        // Tampered `session_agent_id` is ignored in feed and summary (must start with `a2a-`).
+        let feed = thread_feed(
+            &core,
+            A2AThreadFeedParams {
+                thread_id: thread_id.into(),
+                before: None,
+                turns: None,
+            },
+        )
+        .expect("thread_feed");
+        assert!(
+            feed.agent_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("a2a-")),
+            "thread_feed must never adopt tampered non-a2a-* session_agent_id: {:?}",
+            feed.agent_id
+        );
+        assert!(feed.thread.session_agent_id.is_none());
+
+        // Paused and Escalated threads reject replies until explicitly resumed.
+        assert!(thread_reply(
+            &core,
+            A2AThreadReplyParams {
+                thread_id: thread_id.into(),
+                text: "Trying paused reply".into(),
+            },
+        )
+        .await
+        .is_err());
+
+        let _ = control_thread(
+            &core,
+            A2AThreadControlParams {
+                thread_id: thread_id.into(),
+                action: A2AThreadAction::Escalate,
+            },
+        )
+        .unwrap();
+        assert!(thread_reply(
+            &core,
+            A2AThreadReplyParams {
+                thread_id: thread_id.into(),
+                text: "Trying escalated reply".into(),
+            },
+        )
+        .await
+        .is_err());
+
+        // Resume, then verify paused project, org policy disabled, and spend cap all block reply.
+        let _ = control_thread(
+            &core,
+            A2AThreadControlParams {
+                thread_id: thread_id.into(),
+                action: A2AThreadAction::Resume,
+            },
+        )
+        .unwrap();
+
+        core.harness()
+            .mailbox
+            .asks
+            .teammates
+            .set_project_paused(&folder, true);
+        assert!(thread_reply(
+            &core,
+            A2AThreadReplyParams {
+                thread_id: thread_id.into(),
+                text: "Paused project reply".into(),
+            },
+        )
+        .await
+        .is_err());
+        core.harness()
+            .mailbox
+            .asks
+            .teammates
+            .set_project_paused(&folder, false);
+
+        let mut policies = HashMap::new();
+        policies.insert(
+            org_id.clone(),
+            OrgAutonomyPolicyRecord {
+                org_id: org_id.clone(),
+                org_name: "Nodelike".into(),
+                a2a_enabled: Some(false),
+                ..OrgAutonomyPolicyRecord::default()
+            },
+        );
+        core.account().set_autonomy_policies(policies);
+        assert!(thread_reply(
+            &core,
+            A2AThreadReplyParams {
+                thread_id: thread_id.into(),
+                text: "Org policy disabled reply".into(),
+            },
+        )
+        .await
+        .is_err());
+        core.account().set_autonomy_policies(HashMap::new());
+
+        swarm_safety::set_a2a_spend_caps_for_test(&core, Some(0.10), Some(5.00));
+        swarm_safety::bind_a2a_thread(&core, "a2a-cap-reply", thread_id);
+        swarm_safety::record_estimated_cost(&core, "a2a-cap-reply", &folder, 0.25);
+        assert!(thread_reply(
+            &core,
+            A2AThreadReplyParams {
+                thread_id: thread_id.into(),
+                text: "Over spend cap reply".into(),
+            },
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p2_2_and_p2_4_eviction_preserves_timestamps_and_seed_scrubs_peer_and_thread() {
+        let (core, _dir, folder, org_id) = setup_core_with_repo_free_project().await;
+        let seed = build_isolated_session_seed(
+            &core,
+            &folder,
+            "Launch",
+            "Vikas vikas@nodelike.io /Users/vikas/secret",
+            "thread-alice@example.com-/Users/alice/private",
+        );
+        assert!(!seed.contains("vikas@nodelike.io"));
+        assert!(!seed.contains("alice@example.com"));
+        assert!(!seed.contains("/Users/vikas"));
+        assert!(!seed.contains("/Users/alice"));
+
+        let thread_id = "thread-ts-1";
+        let key = A2ASessionKey::new(&folder, "member-vikas", thread_id);
+        let agent_id = isolated_agent_id(&key);
+        let original_ts = 1_700_000_000_000u64;
+        {
+            let mut stored = core.peer().a2a.stored.locked();
+            stored.threads.insert(
+                thread_id.into(),
+                PeerThreadRecord {
+                    thread_id: thread_id.into(),
+                    org_id: org_id.clone(),
+                    scope_id: org_id.clone(),
+                    peer_member: "member-vikas".into(),
+                    peer_name: Some("Vikas".into()),
+                    project_scope: "proj:01TS".into(),
+                    project_name: Some("Launch".into()),
+                    bound_folder: folder.clone(),
+                    turns_seen: 1,
+                    last_hop: 1,
+                    max_turns: DEFAULT_MAX_TURNS,
+                    max_hops: DEFAULT_MAX_HOPS,
+                    state: ThreadState::Active,
+                    seen_message_ids: VecDeque::new(),
+                    recent_hashes: VecDeque::new(),
+                    updated_at: original_ts,
+                    session_agent_id: Some(agent_id.clone()),
+                    resume_id: None,
+                    last_activity_at: original_ts,
+                },
+            );
+        }
+        core.peer().a2a.sessions.locked().insert(
+            key,
+            IsolatedSessionEntry {
+                agent_id,
+                thread_id: thread_id.into(),
+                last_activity_at: original_ts,
+            },
+        );
+        assert_eq!(
+            evict_idle_sessions(&core, original_ts + IDLE_EVICT_MS + 5_000),
+            1
+        );
+        let stored = core.peer().a2a.stored.locked();
+        let rec = stored.threads.get(thread_id).unwrap();
+        assert_eq!(
+            rec.last_activity_at, original_ts,
+            "idle eviction must not bump thread.last_activity_at"
+        );
+        assert_eq!(
+            rec.updated_at, original_ts,
+            "idle eviction must not bump thread.updated_at"
+        );
     }
 }

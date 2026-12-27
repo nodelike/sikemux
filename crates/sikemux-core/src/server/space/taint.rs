@@ -381,7 +381,12 @@ impl TaintRegistry {
                 .get(from_agent)
                 .and_then(|state| state.external_chat.clone())
         };
-        if let Some(taint) = taint {
+        if let Some(mut taint) = taint {
+            // Permanent ExternalChatTaint belongs exclusively to isolated `a2a-*` sessions
+            // and must never propagate `permanent: true` onto local agents like `@Chief`.
+            if !to_agent.starts_with("a2a-") {
+                taint.permanent = false;
+            }
             self.mark_external_chat(to_agent, taint);
         }
     }
@@ -422,6 +427,11 @@ impl TaintRegistry {
         params: &serde_json::Value,
     ) -> Result<(), String> {
         let Some(taint) = self.external_chat(agent_id) else {
+            if agent_id.starts_with("a2a-") {
+                return Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: isolated A2A session `{agent_id}` is missing ExternalChatTaint (fail closed on `{method}`)."
+                ));
+            }
             return Ok(());
         };
         let bound = normalize_folder(&taint.bound_folder);
@@ -527,19 +537,13 @@ impl TaintRegistry {
             ));
         }
 
-        if method == "agent.list"
-            && params
-                .get("allProjects")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-        {
-            return Err(
-                "Blocked by external A2A ChatTaint sandbox: cross-project agent.list (`allProjects: true`) is hard-blocked."
-                    .into(),
-            );
+        if matches!(method, "agent.list" | "agent.read" | "agent.spawn") {
+            return Err(format!(
+                "Blocked by external A2A ChatTaint sandbox: `{method}` is hard-blocked during external peer turns."
+            ));
         }
 
-        if matches!(method, "agent.spawn" | "agent.read" | "agent.send") {
+        if method == "agent.send" {
             if let Some(target_project) = params
                 .get("project")
                 .and_then(serde_json::Value::as_str)
@@ -547,9 +551,10 @@ impl TaintRegistry {
                 .filter(|p| !p.is_empty())
             {
                 if !folder_within(target_project, bound) {
-                    return Err(format!(
-                        "Blocked by external A2A ChatTaint sandbox: `{method}` cannot target another project outside the bound project."
-                    ));
+                    return Err(
+                        "Blocked by external A2A ChatTaint sandbox: `agent.send` cannot target another project outside the bound project."
+                            .into(),
+                    );
                 }
             }
             if params
@@ -558,31 +563,30 @@ impl TaintRegistry {
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|h| !h.trim().is_empty())
             {
-                return Err(format!(
-                    "Blocked by external A2A ChatTaint sandbox: `{method}` cannot target remote hosts."
-                ));
+                return Err(
+                    "Blocked by external A2A ChatTaint sandbox: `agent.send` cannot target remote hosts."
+                        .into(),
+                );
             }
-            if method == "agent.spawn" {
-                if params
-                    .get("mode")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|m| m.eq_ignore_ascii_case("terminal"))
-                {
-                    return Err(
-                        "Blocked by external A2A ChatTaint sandbox: spawning unconstrained terminal agents is hard-blocked."
-                            .into(),
-                    );
-                }
-                if params
-                    .get("permissionMode")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|m| m.eq_ignore_ascii_case("bypass"))
-                {
-                    return Err(
-                        "Blocked by external A2A ChatTaint sandbox: bypass permission mode is hard-blocked."
-                            .into(),
-                    );
-                }
+            if params
+                .get("answers")
+                .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+            {
+                return Err(
+                    "Blocked by external A2A ChatTaint sandbox: `agent.send` cannot answer local agent questions."
+                        .into(),
+                );
+            }
+            let target = params
+                .get("to")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !is_outbound_peer_a2a_handle(target) {
+                return Err(
+                    "Blocked by external A2A ChatTaint sandbox: `agent.send` to local agents is hard-blocked; only outbound peer A2A replies (`<teammate>#@<agent>`) are allowed."
+                        .into(),
+                );
             }
         }
 
@@ -837,6 +841,27 @@ pub(crate) fn is_shell_network_egress(cmd: &str) -> bool {
         }
     }
     false
+}
+
+/// Returns true only for a single outbound same-org peer A2A target (`<teammate>#@<agent>` or
+/// `<teammate>#<agent>`), rejecting local agents, `team`, multi-recipient lists, and numeric refs.
+fn is_outbound_peer_a2a_handle(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.contains(',') {
+        return false;
+    }
+    let Some((person_raw, rest)) = trimmed.split_once('#') else {
+        return false;
+    };
+    let person_part = person_raw.trim().trim_start_matches('@').trim();
+    if person_part.is_empty() || person_part.contains('/') {
+        return false;
+    }
+    let rest = rest.trim();
+    if rest.starts_with('@') {
+        return true;
+    }
+    !rest.is_empty() && !rest.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn normalize_folder(path: &str) -> &str {

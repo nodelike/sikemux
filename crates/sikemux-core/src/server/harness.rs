@@ -1771,6 +1771,13 @@ pub(super) fn handing(
             }
         }
     }
+    if spawn {
+        if let Some(thread_id) = super::swarm_safety::a2a_thread_of_agent(core, from) {
+            for agent in &reached {
+                super::swarm_safety::bind_a2a_thread(core, agent, &thread_id);
+            }
+        }
+    }
     let mark = work.or_else(|| (spawn && core.names().for_person(from)).then_some(true));
     if let Some(mark) = mark {
         for agent in &reached {
