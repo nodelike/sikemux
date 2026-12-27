@@ -588,6 +588,7 @@ pub fn drafting(
             Rc::new(attach::on_paste(owner, cx)),
             attach::chip(cx.weak_entity(), attach::numbers(owner, cx.weak_entity())),
         )
+        .folders(bench.adds_folders(owner, cx))
         .lines(lines(owner))
         .dictation(composing.mic.clone())
         .inline_dictation(bench.voice.read(cx).inline_for(owner, acts))
@@ -1002,12 +1003,27 @@ pub(super) fn strip(
         .find(|project| project.id == saved.project);
     let folder = project.map_or(saved.cwd.as_path(), |project| project.path.as_path());
     let switch = bench.worktree_switch(&agent.id, cx);
-    let elsewhere = switch
-        .as_ref()
-        .is_some_and(|(switch, _)| !matches!(switch, Switch::Choosing { .. }));
-    let worktree = switch.map(|(switch, flip)| {
-        crate::worktrees::switch::toggle(format!("worktree-{}", agent.id), &switch, flip, cx)
-    });
+    let path: SharedString = {
+        let home = bench.home_at(bench.chat_target(&agent.id).place());
+        crate::ui::path::tilde(&folder.to_string_lossy(), home.as_deref()).into()
+    };
+    let branch = match &switch {
+        Some((switch @ Switch::In { branch, .. }, _)) => {
+            Some((branch.clone().into(), switch.about().into()))
+        }
+        None | Some((Switch::Choosing { .. }, _)) => {
+            project.and_then(|project| project.git.as_ref()).map(|git| {
+                let about = format!("{}\n{path}", git.branch);
+                (git.branch.clone().into(), about.into())
+            })
+        }
+        Some((Switch::Always | Switch::Preparing { .. }, _)) => None,
+    };
+    let worktree = switch
+        .filter(|(switch, _)| !matches!(switch, Switch::In { .. }))
+        .map(|(switch, flip)| {
+            crate::worktrees::switch::toggle(format!("worktree-{}", agent.id), &switch, flip, cx)
+        });
     let on = saved.profile_id.clone().or_else(|| {
         bench
             .accounts
@@ -1015,7 +1031,6 @@ pub(super) fn strip(
             .map(|profile| profile.id.clone())
     });
     let place = bench.chat_target(&agent.id).place().clone();
-    let home = bench.home_at(&place);
     let host = match &place {
         crate::hosts::Place::Account(host) => Some(bench.host_name(host)),
         crate::hosts::Place::This => None,
@@ -1079,24 +1094,23 @@ pub(super) fn strip(
                 .into()
             }),
         fresh,
+        names_host: any_other || host.is_some(),
         host,
         host_kind: bench.host_kind_at(&place),
         hosts,
-        project: match project
-            .filter(|project| project.space_home || project.kept_by_sikemux())
-        {
-            // A folder Sikemux made has no name worth reading, so it goes by its project's.
-            Some(made) => made.name.clone().into(),
-            None => folder
-                .file_name()
-                .map_or_else(|| folder.to_string_lossy(), |name| name.to_string_lossy())
-                .into_owned()
-                .into(),
-        },
-        path: crate::ui::path::tilde(&folder.to_string_lossy(), home.as_deref()).into(),
-        branch: project
-            .filter(|_| !elsewhere)
-            .and_then(|project| Some(project.git.as_ref()?.branch.clone().into())),
+        project: fresh.then(|| {
+            match project.filter(|project| project.space_home || project.kept_by_sikemux()) {
+                // A folder Sikemux made has no name worth reading, so it goes by its project's.
+                Some(made) => made.name.clone().into(),
+                None => folder
+                    .file_name()
+                    .map_or_else(|| folder.to_string_lossy(), |name| name.to_string_lossy())
+                    .into_owned()
+                    .into(),
+            }
+        }),
+        path,
+        branch,
         sync,
         moves: pickable.then(|| {
             let (agent, cwd, this) = (

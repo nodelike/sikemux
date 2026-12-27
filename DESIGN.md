@@ -303,6 +303,14 @@ made for other apps.
   chat's composer. A host that says no never costs the recording: the sheet keeps it and offers
   another try or another project. When HyperOS blocks the lock screen tile, one dismissible
   banner above home says so and leads to Voice settings.
+- The composer's box has a neutral edge: `--border` at rest, `--border-strong` while it is
+  written or spoken in, never the accent, YOLO included. Its one `+` opens a menu of what can go
+  with the message, files or a folder and the Stash, and wears the count of new Stash items.
+- The line under the composer is words, not chips: one size, one grey, set apart by space, with
+  no pill, fill or hairline, each brightening on hover. On the left the host, only when more than
+  one is linked, then the project until the first message, then the branch; on the right who
+  asked, what is scheduled and the account. A new chat's host, project and account are one step
+  brighter. When both sides don't fit, the right one takes a second row; nothing is dropped.
 - The composer's primary control (Send, Stop, Speak) is `--text-primary` with dark ink, never
   the accent; `--live` marks only a call that is on.
 - On a phone's sign-in screens, Continue on an address the person types is filled with the
