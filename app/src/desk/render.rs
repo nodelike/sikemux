@@ -24,6 +24,7 @@ use super::address;
 use super::artifact_bar;
 use super::dialog;
 use super::find;
+use super::login;
 use super::tabs::{
     frame, pill, pill_with_options, tab_menu, tab_pin_button, tab_row, tab_strip, ArtifactTabMenu,
     DeskTab,
@@ -1221,6 +1222,7 @@ fn pages_desk(
         })
         .children(foot)
         .children(find::bar(bench, agent, cx))
+        .children(shown_front.and_then(|tab| login::popover(bench, tab, cx)))
         .children(address::overlay(bench, agent, cx));
     div()
         .flex_1()
@@ -1629,6 +1631,7 @@ fn navigation(
                             .min_w_0()
                             .child(Input::new(&page.address).appearance(false)),
                     )
+                    .children(front.and_then(|tab| login::key(bench, tab, cx)))
             })
     }))
 }

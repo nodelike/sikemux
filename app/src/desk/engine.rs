@@ -117,6 +117,18 @@ impl Host for DeskHost {
         });
     }
 
+    fn login_offer_changed(
+        &self,
+        _agent_id: &str,
+        tab_id: &str,
+        offer: Option<sikemux_browser::LoginOfferMeta>,
+    ) {
+        let _ = self.heard.send(Heard::LoginOffer {
+            tab: tab_id.to_owned(),
+            offer,
+        });
+    }
+
     fn quoted(&self, agent_id: &str, tab_id: &str, words: String) {
         let _ = self.heard.send(Heard::Quoted {
             agent: agent_id.to_owned(),

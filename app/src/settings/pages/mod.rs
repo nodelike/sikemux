@@ -56,6 +56,8 @@ pub struct State {
     pub workspaces: workspaces::Fields,
     /// The vault tab a search found before the vault page was first made.
     pub vault_section: Option<&'static str>,
+    /// The saved login to open, and whose it is, before the vault page was first made.
+    pub vault_entry: Option<(String, sikemux_calls::vault::VaultScope)>,
     /// The command a search found, which the shortcuts page opens filtered to.
     pub shortcut: Option<&'static str>,
     /// The command line's install, once the page has asked, and none until the core says.

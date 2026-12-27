@@ -126,6 +126,8 @@ made for other apps.
   sit in `⋯`.
 - A Desk page shows one notice under its bar: the page's own dialog or sign-in, then a handover,
   then an older version, then who sent it. The rest wait behind a dim "1 more notice".
+- A key at the end of a Desk page's address offers to save the login just used there: lit while
+  it waits, quiet once Vault holds one for the site. Its card hangs from the page's top right.
 - A starred artifact has a filled amber star everywhere; one that isn't has the outline.
 - The Swarm opens on its map, a graph that lays itself out: a round node for each agent, its mark
   inside a ring in the colour of its state, and `@Name` over its chat's title under it. Titles go

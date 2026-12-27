@@ -92,6 +92,8 @@ pub(crate) struct ActingGuard<'a> {
     manager: &'a BrowserManager,
     agent_id: &'a str,
     marks: Vec<(String, u64)>,
+    /// The call only watches the page, so the person's own paste or AutoFill still counts as theirs.
+    watching: bool,
 }
 
 impl<'a> ActingGuard<'a> {
@@ -100,12 +102,21 @@ impl<'a> ActingGuard<'a> {
             manager,
             agent_id,
             marks: Vec::new(),
+            watching: false,
         }
     }
 
+    pub(crate) fn watching(mut self, watching: bool) -> Self {
+        self.watching = watching;
+        self
+    }
+
     pub(crate) fn mark_tab(&mut self, tab_id: Option<&str>) {
-        if let Some(mark) = self.manager.mark_acting_tab(self.agent_id, tab_id) {
-            self.marks.push(mark);
+        if let Some((tab, mark)) = self.manager.mark_acting_tab(self.agent_id, tab_id) {
+            if !self.watching {
+                self.manager.mark_agent_input(&tab, mark);
+            }
+            self.marks.push((tab, mark));
         }
     }
 }
@@ -117,6 +128,11 @@ impl Drop for ActingGuard<'_> {
             self.manager.release_acting(self.agent_id, marks);
         }
     }
+}
+
+/// A wait that runs no script of the agent's cannot touch the page's fields.
+pub(crate) fn only_watches(method: &str, params: &Value) -> bool {
+    method == "browser.wait" && params.get("script").is_none()
 }
 
 pub(crate) fn manages_own_acting(method: &str, params: &Value) -> bool {
@@ -148,7 +164,8 @@ pub fn execute_with_host(
     let has_target = manager.tab_view(agent_id, req_tab).is_ok();
     let acts_on_a_tab = brings_the_desk_out(&request.method, has_target);
     let bg = is_background_call(&request.method, &request.params, manager, agent_id);
-    let mut acting = ActingGuard::new(manager, agent_id);
+    let mut acting = ActingGuard::new(manager, agent_id)
+        .watching(only_watches(&request.method, &request.params));
     if acts_on_a_tab {
         if !bg {
             manager.announce_acting(agent_id);
@@ -556,7 +573,9 @@ async fn run(
                     }
                     target_id = Some(tab_id);
                     new_tab = false;
-                    note = Some("your tab on this site was used rather than opening another; close tabs you are done with");
+                    note = Some(
+                        "your tab on this site was used rather than opening another; close tabs you are done with",
+                    );
                 }
             }
             let mut acting = ActingGuard::new(manager, agent_id);
@@ -622,7 +641,9 @@ async fn run(
                     note = Some("the tab was already on this url, so it was reloaded");
                 } else {
                     if crate::address::same_document(&current, &wanted) {
-                        note = Some("only the #fragment changed, so the page moved within itself and did not load again; use browser_navigate with go reload to load it afresh");
+                        note = Some(
+                            "only the #fragment changed, so the page moved within itself and did not load again; use browser_navigate with go reload to load it afresh",
+                        );
                     }
                     manager
                         .navigate_tab(agent_id, &tab_id, &url)
@@ -679,9 +700,9 @@ async fn run(
                     &mut result,
                     "closedTab",
                     json!(format!(
-                    "you had {} tabs of your own, so the one unused longest, {closed}, was closed",
-                    crate::manager::AGENT_TAB_LIMIT
-                )),
+                        "you had {} tabs of your own, so the one unused longest, {closed}, was closed",
+                        crate::manager::AGENT_TAB_LIMIT
+                    )),
                 );
             }
             Ok(result)
@@ -938,7 +959,9 @@ async fn run(
                 put(
                     &mut result,
                     "note",
-                    json!("the file chooser ran inside a cross-origin frame, so main-frame DOM verification was skipped"),
+                    json!(
+                        "the file chooser ran inside a cross-origin frame, so main-frame DOM verification was skipped"
+                    ),
                 );
             }
             settle(manager, agent_id, &tab_id, &view).await;
@@ -1709,7 +1732,13 @@ async fn run(
                 }
                 manager.guard_signing_in(&tab_id)?;
                 let mut result = report(manager, agent_id, &tab_id, params, false).await?;
-                put(&mut result, "note", json!("a fixed wait; a condition such as text, selector, url, networkIdle, script or stable waits only as long as it takes"));
+                put(
+                    &mut result,
+                    "note",
+                    json!(
+                        "a fixed wait; a condition such as text, selector, url, networkIdle, script or stable waits only as long as it takes"
+                    ),
+                );
                 return Ok(result);
             };
             let asked = params
@@ -1751,7 +1780,7 @@ async fn run(
             }
             let fixed = match (text("preset").as_deref(), width, height) {
                 (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
-                    return Err("pass a preset, or width and height, not both".into())
+                    return Err("pass a preset, or width and height, not both".into());
                 }
                 (Some("fit"), None, None) => Some(None),
                 (Some(name), None, None) => Some(Some(
