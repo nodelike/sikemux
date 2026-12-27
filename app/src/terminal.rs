@@ -1153,7 +1153,7 @@ fn layout(
         top,
         tokens,
         focused: terminal.focus.is_focused(window),
-        in_front: window.is_window_active() && window.is_visible(),
+        in_front: crate::display_power::window_animating(window),
     };
     (
         Layout::new(&view, bounds.origin, &metrics, window),
@@ -2228,7 +2228,7 @@ pub fn keep_blinking(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     bench.terminals.blinking = Some(cx.spawn(async move |this, cx| loop {
         let in_front = window
             .update(cx, |_, window, _| {
-                window.is_window_active() && window.is_visible()
+                crate::display_power::window_animating(window)
             })
             .unwrap_or(false);
         let Ok(wait) = this.update(cx, |bench, cx| {

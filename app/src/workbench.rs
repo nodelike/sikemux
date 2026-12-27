@@ -286,6 +286,12 @@ impl Workbench {
             bench.battery.is_some_and(|battery| !battery.charging)
         });
         crate::ui::clock::follow(window, cx);
+        crate::display_power::follow(window, cx, |bench, _, cx| {
+            if crate::display_power::awake() {
+                crate::terminal::keep_blinking(bench, cx);
+                bench.parts.redraw_set(PartSet::BAR | PartSet::AGENTS, cx);
+            }
+        });
         #[cfg(target_os = "linux")]
         crate::xwayland_scale::follow(window, cx);
         cx.spawn_in(window, async move |this, cx| loop {
@@ -293,7 +299,7 @@ impl Workbench {
                 .timer(Self::until_next_minute())
                 .await;
             let ticked = this.update_in(cx, |bench, window, cx| {
-                if window.is_visible() {
+                if crate::display_power::window_visible(window) {
                     bench.parts.redraw_set(PartSet::BAR | PartSet::AGENTS, cx);
                 }
             });
@@ -305,7 +311,7 @@ impl Workbench {
         cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(LIMITS_EVERY).await;
             let read = this.update_in(cx, |bench, window, _| {
-                if window.is_visible() && bench.limits_shown() {
+                if crate::display_power::window_visible(window) && bench.limits_shown() {
                     bench.read_usage();
                 }
             });

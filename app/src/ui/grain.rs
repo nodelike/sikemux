@@ -45,8 +45,14 @@ const MARK_OPACITY: f32 = 0.9;
 /// At this spacing in device pixels a dot takes less of it, or the mark reads as solid.
 const MARK_FINE_PITCH: f32 = 4.;
 
+#[cfg(target_os = "linux")]
+const FRAMES_PER_SECOND: u64 = 15;
+#[cfg(not(target_os = "linux"))]
 const FRAMES_PER_SECOND: u64 = 30;
 /// Slower on battery, where every frame is paid for out of the charge.
+#[cfg(target_os = "linux")]
+const BATTERY_FRAMES_PER_SECOND: u64 = 10;
+#[cfg(not(target_os = "linux"))]
 const BATTERY_FRAMES_PER_SECOND: u64 = 20;
 const FIELD_SPEED: f32 = 0.5;
 /// How far the grid scrolls in a second at full drift, in points.
@@ -1281,6 +1287,7 @@ pub fn animate<V: 'static>(window: &mut Window, cx: &mut Context<V>, on_battery:
     };
     let on_activation = sync(ticking.clone());
     cx.observe_window_activation(window, move |bench, window, cx| {
+        crate::display_power::recheck();
         if window.is_window_active() {
             follow_reduced_motion(cx);
             breathe(cx);
@@ -1291,12 +1298,21 @@ pub fn animate<V: 'static>(window: &mut Window, cx: &mut Context<V>, on_battery:
     .detach();
     let on_visibility = sync(ticking.clone());
     cx.observe_window_visibility(window, move |bench, _, window, cx| {
+        crate::display_power::recheck();
         if window.is_visible() {
             super::welcome_dots::window_activated(cx);
         }
         on_visibility(bench, window, cx)
     })
     .detach();
+    let on_power = sync(ticking.clone());
+    crate::display_power::follow(window, cx, move |bench, window, cx| {
+        if crate::display_power::awake() {
+            breathe(cx);
+            super::welcome_dots::window_activated(cx);
+        }
+        on_power(bench, window, cx)
+    });
     cx.observe_global_in::<Grain>(window, sync(ticking.clone()))
         .detach();
     cx.observe_global_in::<Paces>(window, sync(ticking))
@@ -1304,8 +1320,7 @@ pub fn animate<V: 'static>(window: &mut Window, cx: &mut Context<V>, on_battery:
 }
 
 fn should_tick(window: &Window, cx: &App) -> bool {
-    window.is_window_active()
-        && window.is_visible()
+    crate::display_power::window_animating(window)
         && !cx.reduce_motion()
         && cx.try_global::<Grain>().is_some_and(|grain| {
             let paces = cx.try_global::<Paces>();
@@ -1321,7 +1336,10 @@ fn spawn_tick<V: 'static>(
     on_battery: fn(&V) -> bool,
 ) -> Task<()> {
     cx.spawn_in(window, async move |bench, cx| loop {
-        let Ok(wait) = bench.update_in(cx, |bench, window, cx| {
+        let Ok(Some(wait)) = bench.update_in(cx, |bench, window, cx| {
+            if !should_tick(window, cx) {
+                return None;
+            }
             let skies = cx
                 .try_global::<Grain>()
                 .is_some_and(|grain| grain.skies > 0);
@@ -1337,7 +1355,7 @@ fn spawn_tick<V: 'static>(
                 true => BATTERY_FRAMES_PER_SECOND,
                 false => FRAMES_PER_SECOND,
             };
-            Duration::from_millis(1000 / rate)
+            Some(Duration::from_millis(1000 / rate))
         }) else {
             break;
         };
