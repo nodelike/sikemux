@@ -508,12 +508,11 @@ pub struct OrgCatalogRequestParams {
     pub reason: Option<String>,
 }
 
-/// Params for `org_catalog.requests`: the person's own waiting requests for one local project.
+/// Params for `org_catalog.requests`: the local projects the person is waiting on an org to add.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrgCatalogRequestsParams {
     pub org_id: String,
-    pub project_id: String,
 }
 
 /// Params for `org_catalog.cancel_request`.
@@ -531,6 +530,8 @@ pub struct OrgProjectRequest {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_slug: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proposed_repos: Vec<OrgProposedRepo>,
 }

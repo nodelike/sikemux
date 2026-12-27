@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::workspace::Workspace;
@@ -45,6 +46,9 @@ pub struct DeviceView {
     pub voice_call: Option<crate::voice::VoiceCallSnapshot>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub thoughts_need_you: u32,
+    /// Whether the person may add projects to each org this host has read the catalog of.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub org_creation: BTreeMap<String, bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

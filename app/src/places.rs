@@ -9,6 +9,7 @@ use sikemux_view::workspace::ProjectInfo;
 
 use crate::core::Target;
 use crate::hosts::Place;
+use crate::org_projects::Access;
 use crate::tabs;
 use crate::workbench::{Strip, Workbench};
 use sikemux_calls::call;
@@ -71,12 +72,15 @@ impl Workbench {
         }
     }
 
-    /// Stops offering a project, asking first when agents are at work in it or files are unsaved.
+    /// Whether a project of `place` can go: a host always keeps one.
+    pub(crate) fn can_close_projects(&self, place: &Place) -> bool {
+        (self.view_at(place)).is_some_and(|view| view.workspace.projects.len() > 1)
+    }
+
+    /// Stops offering a project, asking first when agents are at work in it, files are unsaved or
+    /// its organization has put it away, since it can't be opened from there again.
     pub fn close_project(&mut self, place: Place, project: ProjectInfo, cx: &mut Context<Self>) {
-        if self
-            .view_at(&place)
-            .is_none_or(|view| view.workspace.projects.len() < 2)
-        {
+        if !self.can_close_projects(&place) {
             return;
         }
         let working = self
@@ -99,7 +103,8 @@ impl Workbench {
                 },
             )
         };
-        if working == 0 && unsaved == 0 {
+        let ended = Access::of(&project).ended();
+        if working == 0 && unsaved == 0 && !ended {
             return close(self);
         }
         let mut lost = Vec::new();
@@ -112,6 +117,9 @@ impl Workbench {
             0 => {}
             1 => lost.push(t!("1 unsaved file is lost.").to_owned()),
             count => lost.push(t!("{count} unsaved files are lost.", count = count)),
+        }
+        if ended {
+            lost.push(crate::org_projects::forgets(&project).to_owned());
         }
         self.confirm(
             t!("Close {name}?", name = project.name),

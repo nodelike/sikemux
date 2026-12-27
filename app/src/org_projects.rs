@@ -16,7 +16,6 @@ use sikemux_calls::org_catalog::{
     OrgCatalogCloneRepoParams, OrgCatalogConnectProjectParams, OrgCatalogKeepLocalParams,
     OrgCatalogLinkRepoParams,
 };
-use sikemux_calls::workspace::RemoveProjectParams;
 use sikemux_view::org_catalog::OrgSyncState;
 use sikemux_view::workspace::{AttachedRepo, ProjectInfo};
 
@@ -76,6 +75,14 @@ pub(crate) fn org_of<'a>(
     Some((&link.org_id, name))
 }
 
+/// What this computer loses when `project` leaves it.
+pub(crate) fn forgets(project: &ProjectInfo) -> &'static str {
+    match project.local_roots().is_empty() {
+        true => t!("Forgets its chats, memory and settings here."),
+        false => t!("Forgets its chats, memory and settings here. The folder stays."),
+    }
+}
+
 /// The word beside a project's name when the person can't do everything in it.
 pub(crate) fn access_tag(project: &ProjectInfo) -> Option<ui::Tag> {
     Access::of(project).word().map(ui::Tag::new)
@@ -110,22 +117,23 @@ pub(crate) fn access_line(
     };
     let actions = access.ended().then(|| {
         let place = bench.place();
-        let (keep, drop) = (this.clone(), this.clone());
-        let (kept, dropped) = (project.id.clone(), project.clone());
-        let (keep_at, drop_at) = (place.clone(), place);
+        let closes = bench.can_close_projects(&place);
+        let (keep, close) = (this.clone(), this.clone());
+        let (kept, closed) = (project.id.clone(), project.clone());
+        let (keep_at, close_at) = (place.clone(), place);
         div()
             .flex()
             .flex_none()
             .gap(SPACE_1)
-            .child(
-                Button::new("org-gone-remove", t!("Remove from rail"), Variant::Ghost)
+            .children(closes.then(|| {
+                Button::new("org-gone-close", t!("Close project"), Variant::Ghost)
                     .sized(24., 9., TEXT_XS)
                     .on_click(move |_, _, cx| {
-                        drop.update(cx, |bench, cx| {
-                            bench.remove_ended(drop_at.clone(), &dropped, cx)
+                        close.update(cx, |bench, cx| {
+                            bench.close_project(close_at.clone(), closed.clone(), cx)
                         });
-                    }),
-            )
+                    })
+            }))
             .child(
                 Button::new("org-gone-keep", t!("Keep as my own"), Variant::Outline)
                     .sized(24., 9., TEXT_XS)
@@ -294,29 +302,6 @@ impl Workbench {
             t!("The project was not kept"),
             |bench, kept: ProjectInfo, cx| {
                 let said = t!("{name} is your own project now.", name = kept.name);
-                bench.notify(toast::success(said), cx);
-            },
-            cx,
-        );
-    }
-
-    pub(crate) fn remove_ended(
-        &mut self,
-        place: Place,
-        project: &ProjectInfo,
-        cx: &mut Context<Self>,
-    ) {
-        let asked = Target::new(&self.asks, place).request_typed::<call::RemoveProject>(
-            RemoveProjectParams {
-                path: project.path.clone(),
-                project_id: Some(project.id.clone()),
-            },
-        );
-        self.report(
-            asked,
-            t!("The project was not removed"),
-            |bench, _, cx| {
-                let said = t!("Removed from the rail. Your folders are still on disk.");
                 bench.notify(toast::success(said), cx);
             },
             cx,

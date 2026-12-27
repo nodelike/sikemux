@@ -8,7 +8,7 @@ pub mod requests;
 pub mod shed_auth;
 pub(crate) mod sync;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -632,9 +632,15 @@ pub(crate) fn keep_personal(
         let project = (projects.iter_mut())
             .find(|project| project.id == params.project_id)
             .ok_or_else(|| CoreError::from("that project is not on this host"))?;
-        let mark = org_kept_away(&org_id);
-        if !project.kept_separate.contains(&mark) {
-            project.kept_separate.push(mark);
+        let mut marks = vec![org_kept_away(&org_id)];
+        let hinted = (project.org_match_hint)
+            .take_if(|hint| sync::org_ids_match(&hint.org_id, &org_id))
+            .map(|hint| org_project_identity(&org_id, &hint.org_project_id));
+        marks.extend(hinted);
+        for mark in marks {
+            if !project.kept_separate.contains(&mark) {
+                project.kept_separate.push(mark);
+            }
         }
         Ok(())
     })?;
@@ -709,22 +715,15 @@ pub(crate) async fn request(
     Ok(asked.request)
 }
 
-/// The person's waiting requests that name one of a local project's repositories.
+/// The local projects the person is waiting on an org to add, each with its request.
 pub(crate) async fn requests(
     core: &Arc<Core>,
     params: OrgCatalogRequestsParams,
-) -> CoreResult<Vec<OrgProjectRequest>> {
+) -> CoreResult<BTreeMap<String, String>> {
     #[derive(serde::Deserialize)]
     struct Asked {
         requests: Vec<OrgProjectRequest>,
     }
-    let project = (core.workspaces().project_info(&params.project_id))
-        .ok_or("that project is not on this host")?;
-    let mine: HashSet<String> = (super::project_mgmt::repos_for_server(&project).await)
-        .iter()
-        .filter_map(|repo| repo["remoteUrl"].as_str())
-        .map(normalized_remote)
-        .collect();
     let mut asked: Asked = as_host_for_org(
         core,
         &params.org_id,
@@ -733,11 +732,30 @@ pub(crate) async fn requests(
         None,
     )
     .await?;
-    asked.requests.retain(|request| {
-        (request.proposed_repos.iter())
-            .any(|repo| mine.contains(&normalized_remote(&repo.remote_url)))
-    });
-    Ok(asked.requests)
+    (asked.requests).retain(|request| request.target_project_id.is_none());
+    let mut waiting = BTreeMap::new();
+    if asked.requests.is_empty() {
+        return Ok(waiting);
+    }
+    for project in core.workspaces().projects() {
+        if project.org_project.is_some() || project.space_home {
+            continue;
+        }
+        let slug = super::project_mgmt::slugify_name(&project.name);
+        let remotes: HashSet<String> = (super::project_mgmt::repos_for_server(&project).await)
+            .iter()
+            .filter_map(|repo| repo["remoteUrl"].as_str())
+            .map(normalized_remote)
+            .collect();
+        let of_project = |request: &&OrgProjectRequest| match request.proposed_repos.as_slice() {
+            [] => remotes.is_empty() && request.proposed_slug.as_deref() == Some(slug.as_str()),
+            repos => (repos.iter()).any(|r| remotes.contains(&normalized_remote(&r.remote_url))),
+        };
+        if let Some(request) = asked.requests.iter().find(of_project) {
+            waiting.insert(project.id, request.id.clone());
+        }
+    }
+    Ok(waiting)
 }
 
 pub(crate) async fn cancel_request(

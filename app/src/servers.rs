@@ -124,6 +124,11 @@ pub(crate) fn org_name<'a>(bench: &'a Workbench, id: &str) -> Option<&'a str> {
         })
 }
 
+/// Whether the person is an owner or an admin of the org `id`.
+pub(crate) fn is_org_admin(bench: &Workbench, id: &str) -> bool {
+    (orgs(bench).iter()).any(|org| org.id == id && org.role.is_admin())
+}
+
 /// The orgs shown in the app: the default server's as its account tells them, then every other
 /// server's. Two orgs of one name also carry their server's name.
 pub fn orgs(bench: &Workbench) -> Vec<AccountOrg> {

@@ -696,6 +696,7 @@ mod tests {
             shed: None,
             voice_call: None,
             thoughts_need_you: 0,
+            org_creation: Default::default(),
         };
         updates
             .send(Update::View(Place::This, Box::new(view)))

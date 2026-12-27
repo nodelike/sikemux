@@ -126,7 +126,8 @@ impl Workbench {
         true
     }
 
-    fn redraw_names(&self, cx: &mut Context<Self>) {
+    /// Draws again where a project's name and menu are: the stage and the project rail.
+    pub(crate) fn redraw_names(&self, cx: &mut Context<Self>) {
         self.parts.redraw_stage(cx);
         self.parts.redraw(&self.parts.side, cx);
     }

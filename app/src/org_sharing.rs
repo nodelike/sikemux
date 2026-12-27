@@ -34,6 +34,9 @@ use crate::toast;
 use crate::ui::{self, dialog, Button, Segmented, Variant};
 use crate::workbench::Workbench;
 
+/// A local project an organization was asked to add: its host, its id and the organization's.
+pub(crate) type Waiting = (Place, String, String);
+
 type Work = Rc<dyn Fn(&mut Workbench, &mut Window, &mut Context<Workbench>)>;
 
 /// One thing a project's menus offer about an organization.
@@ -57,11 +60,10 @@ fn offer(
 }
 
 /// Whether the person's seat lets them add projects to `org` without asking.
-fn creates(project: &ProjectInfo, org: &AccountOrg) -> bool {
-    match &project.org_affinity {
-        Some(affinity) if affinity.org_id == org.id => affinity.can_create_projects,
-        _ => org.role.is_admin() || org.role == OrgRole::ProjectManager,
-    }
+fn creates(bench: &Workbench, place: &Place, org: &AccountOrg) -> bool {
+    (bench.view_at(place))
+        .and_then(|view| view.org_creation.get(&org.id).copied())
+        .unwrap_or_else(|| org.role.is_admin())
 }
 
 /// The organizations `project` could go to: only its workspace's own when that is an org's.
@@ -77,7 +79,12 @@ fn homes(bench: &Workbench, place: &Place, project: &ProjectInfo) -> Vec<Account
         .collect()
 }
 
-fn joining(place: &Place, project: &ProjectInfo, org: &AccountOrg) -> Vec<Offer> {
+fn joining(
+    bench: &Workbench,
+    place: &Place,
+    project: &ProjectInfo,
+    org: &AccountOrg,
+) -> Vec<Offer> {
     let at = || (place.clone(), project.id.clone(), org.clone());
     let hint = (project.org_match_hint.as_ref()).filter(|hint| hint.org_id == org.id);
     let mut offers = Vec::new();
@@ -89,17 +96,24 @@ fn joining(place: &Place, project: &ProjectInfo, org: &AccountOrg) -> Vec<Offer>
         }));
     } else {
         let (place, project_id, to) = at();
-        offers.push(if creates(project, org) {
-            let label = t!("Publish to {org}…", org = org.name);
-            offer(label, Icon::Upload, move |bench, window, cx| {
-                bench.ask_publish(place.clone(), &project_id, &to.id, &to.name, window, cx)
-            })
-        } else {
-            let label = t!("Ask to add to {org}", org = org.name);
-            offer(label, Icon::Upload, move |bench, _, cx| {
-                bench.request_publish(place.clone(), &project_id, &to.id, &to.name, cx)
-            })
-        });
+        let waiting = (place.clone(), project_id.clone(), to.id.clone());
+        offers.push(
+            if let Some(request) = bench.org_asks.get(&waiting).cloned() {
+                offer(t!("Cancel request"), Icon::Close, move |bench, _, cx| {
+                    bench.cancel_publish_request(waiting.clone(), &request, cx);
+                })
+            } else if creates(bench, &place, org) {
+                let label = t!("Publish to {org}…", org = org.name);
+                offer(label, Icon::Upload, move |bench, window, cx| {
+                    bench.ask_publish(place.clone(), &project_id, &to.id, &to.name, window, cx)
+                })
+            } else {
+                let label = t!("Ask to add to {org}", org = org.name);
+                offer(label, Icon::Upload, move |bench, _, cx| {
+                    bench.request_publish(place.clone(), &project_id, &to.id, &to.name, cx)
+                })
+            },
+        );
         let (place, project_id, to) = at();
         let label = t!("Link to a project in {org}…", org = org.name);
         offers.push(offer(label, Icon::Link, move |bench, window, cx| {
@@ -122,29 +136,30 @@ fn browse(place: &Place, org: &str, name: &str) -> Offer {
     )
 }
 
-fn joined(place: &Place, project: &ProjectInfo, link: &OrgProjectLink, org: &str) -> Vec<Offer> {
+fn joined(
+    bench: &Workbench,
+    place: &Place,
+    project: &ProjectInfo,
+    link: &OrgProjectLink,
+    org: &str,
+) -> Vec<Offer> {
     let at = || (place.clone(), project.clone(), org.to_owned());
     let access = Access::of(project);
     let mut offers = Vec::new();
     if access.ended() {
         let (place, project, _) = at();
-        offers.push(offer(t!("Keep as my own"), Icon::Folder, {
-            let place = place.clone();
-            let id = project.id.clone();
-            move |bench, _, cx| bench.keep_as_own(place.clone(), &id, false, cx)
-        }));
-        if access == Access::Archived && link.can_manage {
+        offers.push(offer(
+            t!("Keep as my own"),
+            Icon::Folder,
+            move |bench, _, cx| bench.keep_as_own(place.clone(), &project.id, false, cx),
+        ));
+        if access == Access::Archived && crate::servers::is_org_admin(bench, &link.org_id) {
             let (place, project, org) = at();
             let label = t!("Restore in {org}", org = org);
             offers.push(offer(label, Icon::Undo, move |bench, _, cx| {
                 bench.restore_in_org(place.clone(), &project, &org, cx)
             }));
         }
-        offers.push(offer(
-            t!("Remove from rail"),
-            Icon::Close,
-            move |bench, _, cx| bench.remove_ended(place.clone(), &project, cx),
-        ));
         return offers;
     }
     offers.push(browse(place, &link.org_id, org));
@@ -179,10 +194,10 @@ fn offers(bench: &Workbench, place: &Place, project: &ProjectInfo) -> Vec<(Strin
     if let Some(link) = &project.org_project {
         let org = crate::org_projects::org_of(bench, project)
             .map_or(t!("the organization"), |(_, name)| name);
-        return vec![(org.to_owned(), joined(place, project, link, org))];
+        return vec![(org.to_owned(), joined(bench, place, project, link, org))];
     }
     (homes(bench, place, project).iter())
-        .map(|org| (org.name.clone(), joining(place, project, org)))
+        .map(|org| (org.name.clone(), joining(bench, place, project, org)))
         .collect()
 }
 
@@ -287,11 +302,18 @@ pub(crate) fn strip(
         .to_owned();
     let waiting = bench
         .org_asks
-        .get(&(place.clone(), project.id.clone()))
+        .get(&(place.clone(), project.id.clone(), org_id.clone()))
         .cloned();
     let act = |id: &'static str, label: String, variant: Variant, work: Work| {
         let this = this.clone();
-        Button::new(id, label, variant)
+        let button = Button::new(id, label, variant);
+        let button = match variant {
+            Variant::Outline => {
+                button.solid(t.text_primary.opacity(0.09), t.text_primary.opacity(0.14))
+            }
+            _ => button,
+        };
+        button
             .sized(24., 9., TEXT_XS)
             .on_click(move |_, window, cx| this.update(cx, |bench, cx| work(bench, window, cx)))
     };
@@ -321,8 +343,9 @@ pub(crate) fn strip(
         )
     } else if let Some(request) = waiting {
         let (place, project, org, _) = at();
+        let waiting = (place, project, org);
         let work: Work = Rc::new(move |bench, _, cx| {
-            bench.cancel_publish_request(place.clone(), &project, &org, &request, cx)
+            bench.cancel_publish_request(waiting.clone(), &request, cx)
         });
         (
             t!("You asked to add it.").to_owned(),
@@ -410,45 +433,41 @@ pub(crate) fn strip(
 }
 
 impl Workbench {
-    /// Asks whether the project in front is already waiting for its organization to add it.
+    /// Asks which local projects the organizations the one in front could go to have yet to add.
     pub(crate) fn read_org_asks(&mut self, cx: &mut Context<Self>) {
-        let Some(project) = self
-            .project()
-            .filter(|project| project.org_project.is_none())
-        else {
-            return;
-        };
-        let Some(org) = (project.org_affinity.as_ref()).filter(|org| !org.can_create_projects)
-        else {
-            return;
-        };
-        let (org_id, project_id) = (org.org_id.clone(), project.id.clone());
         let place = self.place();
-        let asked = Target::new(&self.asks, place.clone())
-            .request_typed::<call::OrgCatalogRequests>(OrgCatalogRequestsParams {
-                org_id,
-                project_id: project_id.clone(),
-            });
-        cx.spawn(async move |bench, cx| {
-            // An unreachable server leaves what was last known; the next visit asks again.
-            let Ok(requests) = asked.await else {
-                return;
-            };
-            let _ = bench.update(cx, |bench, cx| {
-                let key = (place, project_id);
-                let adding = requests
-                    .into_iter()
-                    .find(|ask| ask.target_project_id.is_none());
-                let moved = match adding {
-                    Some(ask) => bench.org_asks.insert(key, ask.id.clone()) != Some(ask.id),
-                    None => bench.org_asks.remove(&key).is_some(),
+        let Some(project) =
+            (self.project()).filter(|project| project.org_project.is_none() && !project.space_home)
+        else {
+            return;
+        };
+        let mut orgs = homes(self, &place, project);
+        orgs.retain(|org| !creates(self, &place, org));
+        for org in orgs {
+            let place = place.clone();
+            let asked = Target::new(&self.asks, place.clone())
+                .request_typed::<call::OrgCatalogRequests>(OrgCatalogRequestsParams {
+                    org_id: org.id.clone(),
+                });
+            cx.spawn(async move |bench, cx| {
+                // An unreachable server leaves what was last known; the next visit asks again.
+                let Ok(waiting) = asked.await else {
+                    return;
                 };
-                if moved {
-                    bench.parts.redraw_stage(cx);
-                }
-            });
-        })
-        .detach();
+                let _ = bench.update(cx, |bench, cx| {
+                    let mut asks = bench.org_asks.clone();
+                    asks.retain(|(at, _, to), _| *at != place || *to != org.id);
+                    asks.extend(waiting.into_iter().map(|(project, request)| {
+                        ((place.clone(), project, org.id.clone()), request)
+                    }));
+                    if asks != bench.org_asks {
+                        bench.org_asks = asks;
+                        bench.redraw_names(cx);
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     /// Stops, or lets back in, what teammates' agents ask agents in `project`.
@@ -489,13 +508,14 @@ impl Workbench {
                 },
                 reason: None,
             });
-        let (key, org) = ((place, project.to_owned()), org.to_owned());
+        let key = (place, project.to_owned(), org_id.to_owned());
+        let org = org.to_owned();
         self.report(
             asked,
             t!("The request was not sent"),
             move |bench, request: OrgProjectRequest, cx| {
                 bench.org_asks.insert(key, request.id);
-                bench.parts.redraw_stage(cx);
+                bench.redraw_names(cx);
                 let said = t!("Asked {org} to add it.", org = org);
                 bench.notify(toast::success(said), cx);
             },
@@ -503,26 +523,18 @@ impl Workbench {
         );
     }
 
-    fn cancel_publish_request(
-        &mut self,
-        place: Place,
-        project: &str,
-        org_id: &str,
-        request: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let asked = Target::new(&self.asks, place.clone())
+    fn cancel_publish_request(&mut self, waiting: Waiting, request: &str, cx: &mut Context<Self>) {
+        let asked = Target::new(&self.asks, waiting.0.clone())
             .request_typed::<call::OrgCatalogCancelRequest>(OrgCatalogCancelRequestParams {
-                org_id: org_id.to_owned(),
+                org_id: waiting.2.clone(),
                 request_id: request.to_owned(),
             });
-        let key = (place, project.to_owned());
         self.report(
             asked,
             t!("The request was not cancelled"),
             move |bench, _, cx| {
-                bench.org_asks.remove(&key);
-                bench.parts.redraw_stage(cx);
+                bench.org_asks.remove(&waiting);
+                bench.redraw_names(cx);
                 bench.notify(toast::success(t!("Request cancelled.")), cx);
             },
             cx,

@@ -229,19 +229,13 @@ pub(super) fn remove_footer(
 ) -> Option<AnyElement> {
     let t = Tokens::get(cx).clone();
     let place = bench.place();
-    let can_remove = bench
-        .view_at(&place)
-        .is_some_and(|view| view.workspace.projects.len() >= 2);
-    if !can_remove || !match_row(query, "remove from sikemux forgets") {
+    if !bench.can_close_projects(&place) || !match_row(query, "remove from sikemux forgets") {
         return None;
     }
     let project = bench.project_at(folder)?;
     let name = project.name.clone();
     let path = project.path.clone();
-    let forgets = match crate::run_place::has_files(project) {
-        true => t!("Forgets its chats, memory and settings here. The folder stays."),
-        false => t!("Forgets its chats, memory and settings here."),
-    };
+    let forgets = crate::org_projects::forgets(project);
 
     let row = if settings.confirm_remove {
         let (this_no, folder_no) = (this.clone(), folder.to_owned());
