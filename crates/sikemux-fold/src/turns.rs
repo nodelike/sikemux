@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sikemux_view::chat::{
     ChatPart, ChatRole, LetterKind, NoticeSeverity, RowMeta, SubagentState, ToolAction, ToolCall,
-    ToolFamily, ToolIntent, ToolRow, ToolStatus, WakeCause, WakeCauseKind, WakeEntry, WorkDid,
-    WorkFold, WorkKind, WorkStretch, WorkWake,
+    ToolFamily, ToolIntent, ToolRow, WakeCause, WakeCauseKind, WakeEntry, WorkDid, WorkFold,
+    WorkKind, WorkStretch, WorkWake,
 };
 
 use super::stream::row_has_visible_text;
@@ -196,24 +196,6 @@ impl<'a> Did<'a> {
             .map(|(kind, count)| WorkDid { kind, count })
             .collect()
     }
-}
-
-/// Whether a routine (non-GIF) tool call inside `row` is still running.
-pub(crate) fn row_has_running_tool(row: &Row) -> bool {
-    row.msg.parts.iter().any(|part| {
-        matches!(
-            part,
-            ChatPart::Tool { tool, gif: None, .. }
-                if tool.status.is_none_or(ToolStatus::running)
-        )
-    })
-}
-
-fn seg_has_running_tool(rows: &[Row], start: usize, end: usize) -> bool {
-    rows.iter()
-        .take(end + 1)
-        .skip(start)
-        .any(row_has_running_tool)
 }
 
 fn row_has_work(row: &Row) -> bool {
@@ -889,8 +871,9 @@ fn settle_single_run(
 }
 
 /// Settles a live (still-running) assistant run chronologically: any pre-text
-/// completed work folds above its visible text, while trailing work after text
-/// (or a segment with a still-running tool) stays unfolded as live work below it.
+/// work segment (including one with a backgrounded tool still in progress) folds
+/// above its visible text, while trailing work after text stays unfolded as live
+/// work below it.
 fn settle_live_run(
     rows: &mut [Row],
     start: usize,
@@ -899,8 +882,7 @@ fn settle_live_run(
     touched: &mut Vec<usize>,
 ) {
     for (seg_start, seg_end) in split_at_text(rows, start, end) {
-        let settled = rows.get(seg_end).is_some_and(row_has_visible_text)
-            && !seg_has_running_tool(rows, seg_start, seg_end);
+        let settled = rows.get(seg_end).is_some_and(row_has_visible_text);
         let turn = settled
             .then(|| work_fold_live_segment(rows, seg_start, seg_end, start))
             .flatten();

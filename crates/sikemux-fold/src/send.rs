@@ -744,8 +744,7 @@ impl Fold {
             if row.msg.role != ChatRole::Assistant
                 || row.msg.fold.is_some()
                 || row.msg.team.is_some()
-                || (super::stream::row_has_visible_text(row)
-                    && !super::turns::row_has_running_tool(row))
+                || super::stream::row_has_visible_text(row)
             {
                 break;
             }

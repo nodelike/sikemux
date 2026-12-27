@@ -42,16 +42,10 @@ pub(super) fn live_from(rows: &[ChatRow], work: &LiveRows) -> Option<usize> {
 
 /// Whether the row is text the agent wrote, which running work never reaches back past.
 fn replies(message: &ChatMessage) -> bool {
-    let says =
-        |part: &ChatPart| matches!(part, ChatPart::Text { text, .. } if !text.trim().is_empty());
-    let runs = |part: &ChatPart| {
-        matches!(
-            part,
-            ChatPart::Tool { tool, gif: None, .. }
-                if tool.status.is_none_or(sikemux_view::chat::ToolStatus::running)
-        )
-    };
-    message.parts.iter().any(says) && !message.parts.iter().any(runs)
+    message
+        .parts
+        .iter()
+        .any(|part| matches!(part, ChatPart::Text { text, .. } if !text.trim().is_empty()))
 }
 
 /// Parts tucked while an agent is actively streaming in `Quiet` mode until the reader clicks the

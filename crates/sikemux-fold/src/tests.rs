@@ -7233,3 +7233,266 @@ fn mid_stream_out_of_band_events_without_message_id_keep_markdown_and_bullets_in
         "mid-stream trigger/notice must keep 'Checking `main` now.' intact while post-tool 'All clean.' stays below the tool"
     );
 }
+
+/// Task #4125: exact event sequence from @Sverkel's live Antigravity turn
+/// (`agent-fb7c2fa0248344a9978ad8b0ae22a81f`, events 622..646):
+/// when a pre-text segment contains a backgrounded tool still `in_progress`
+/// (e.g. `run_command` cargo test) and the agent emits progress prose — and even
+/// later completed tool+prose segments — before that tool finishes, the pre-text
+/// work must fold behind a `WorkFold` above its prose instead of leaking raw.
+#[test]
+fn live_pre_text_work_with_running_tool_folds_instead_of_leaking() {
+    let mut chat = Chat::new();
+    chat.at(1_798_414_250_000)
+        .prompt(json!({ "text": "Implement Task #4111", "paths": [] }))
+        .turn_started()
+        // Segment 1 (events 622..633): thought + rg + edit + cargo test (completes at 633)
+        .at(1_798_414_252_440)
+        .update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "step-278",
+            "content": { "type": "text", "text": "Fixing closure lifetime in sync.rs." }
+        }))
+        .at(1_798_414_253_022)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_rg",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress",
+            "title": "rg -n \"board::\" crates/sikemux-core/src/server/org_catalog/sync.rs"
+        }))
+        .at(1_798_414_253_039)
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_rg",
+            "status": "completed"
+        }))
+        .at(1_798_414_268_725)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_edit1",
+            "name": "edit_file",
+            "kind": "edit",
+            "status": "in_progress",
+            "title": "File crates/sikemux-core/src/server/org_catalog/sync.rs",
+            "rawInput": { "file_path": "/repo/crates/sikemux-core/src/server/org_catalog/sync.rs" }
+        }))
+        .at(1_798_414_268_743)
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_edit1",
+            "status": "completed"
+        }))
+        .at(1_798_414_273_215)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_test1",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress",
+            "title": "cargo test -p sikemux-core org_catalog::sync::tests",
+            "rawInput": { "command": "cargo test -p sikemux-core org_catalog::sync::tests" }
+        }))
+        .at(1_798_414_286_637)
+        .update(chunk(
+            "\n\nWaiting for `org_catalog::sync::tests`, `org_spaces`, `project_mgmt::tests`, `sikemux-mobile`, and phone compatibility checks to complete.",
+            "step-284",
+        ));
+    chat.flush();
+
+    // Even right at event 631 (while call_test1 is still in_progress), Segment 1 must already
+    // fold above "Waiting for..." rather than leaking unfolded with live_work == None.
+    {
+        let rows = chat.rows();
+        assert_eq!(rows.len(), 3);
+        let seg1_work = rows[1].fold.as_ref().expect(
+            "Segment 1 work must fold above 'Waiting for...' even while call_test1 is in_progress",
+        );
+        let seg1_text = rows[2]
+            .fold
+            .as_ref()
+            .expect("Segment 1 text row must carry Segment 1's fold");
+        assert_eq!(seg1_work.id, rows[1].id);
+        assert_eq!(seg1_text.id, rows[1].id);
+        assert_eq!(seg1_text.last, rows[2].id);
+        assert!(
+            seg1_work.shown.is_empty(),
+            "all pre-text tools must be tucked"
+        );
+        assert_eq!(seg1_text.shown, vec![0]);
+        assert_eq!(seg1_work.calls, 3);
+        assert_eq!(chat.head().live_work, None);
+    }
+
+    // Event 633: call_test1 completes.
+    // Events 635..639: edit sync.rs (completed) + backgrounded cargo test (STILL in_progress)
+    // followed by "Running..." prose.
+    // Events 642..644: manage_task (completed) followed by "Tests are actively running..." prose.
+    chat.at(1_798_414_471_646)
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_test1",
+            "status": "completed"
+        }))
+        .at(1_798_414_479_546)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_edit2",
+            "name": "edit_file",
+            "kind": "edit",
+            "status": "in_progress",
+            "title": "File crates/sikemux-core/src/server/org_catalog/sync.rs",
+            "rawInput": { "file_path": "/repo/crates/sikemux-core/src/server/org_catalog/sync.rs" }
+        }))
+        .at(1_798_414_479_564)
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_edit2",
+            "status": "completed"
+        }))
+        .at(1_798_414_483_521)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_test2",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress",
+            "title": "cargo test -p sikemux-core org_catalog::sync::tests",
+            "rawInput": { "command": "cargo test -p sikemux-core org_catalog::sync::tests" }
+        }))
+        .at(1_798_414_499_281)
+        .update(chunk(
+            "\n\nRunning `org_catalog::sync::tests`, `org_spaces`, `project_mgmt::tests`, `sikemux-mobile`, and phone compatibility checks.",
+            "step-290",
+        ))
+        .at(1_798_414_798_095)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_manage_task",
+            "name": "manage_task",
+            "kind": "other",
+            "status": "in_progress",
+            "title": "Run manage_task"
+        }))
+        .at(1_798_414_798_097)
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_manage_task",
+            "status": "completed"
+        }))
+        .at(1_798_414_803_682)
+        .update(chunk(
+            "\n\nTests are actively running and passing; waiting for the remaining checks in the chain to finish.",
+            "step-294",
+        ));
+    chat.flush();
+
+    // Exact live screenshot state (between events 644 and 646):
+    // rows: [0: User, 1: seg1 work, 2: "Waiting...", 3: seg2 work (edit + running test),
+    //        4: "Running...", 5: seg3 work (manage_task), 6: "Tests are actively running..."]
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 7);
+    assert!(chat.head().running);
+    assert_eq!(chat.head().live_work, None);
+
+    let seg1 = rows[1].fold.as_ref().expect("seg1 folded");
+    assert_eq!(seg1.id, rows[1].id);
+    assert_eq!(seg1.last, rows[2].id);
+    assert_eq!(seg1.calls, 3);
+    assert!(seg1.shown.is_empty());
+    assert_eq!(rows[2].fold.as_ref().unwrap().shown, vec![0]);
+
+    let seg2_work = rows[3]
+        .fold
+        .as_ref()
+        .expect("Segment 2 (edit sync.rs + in-progress cargo test) must fold behind Worked instead of leaking raw");
+    let seg2_text = rows[4]
+        .fold
+        .as_ref()
+        .expect("Segment 2 prose row must carry Segment 2's fold");
+    assert_eq!(seg2_work.id, rows[3].id);
+    assert_eq!(seg2_text.id, rows[3].id);
+    assert_eq!(seg2_text.last, rows[4].id);
+    assert_eq!(seg2_work.calls, 2);
+    assert!(
+        seg2_work.shown.is_empty(),
+        "both completed edit and still-running cargo test must be hidden while fold is shut"
+    );
+    assert_eq!(seg2_text.shown, vec![0]);
+
+    let seg3_work = rows[5].fold.as_ref().expect("seg3 folded");
+    let seg3_text = rows[6].fold.as_ref().expect("seg3 text carries fold");
+    assert_eq!(seg3_work.id, rows[5].id);
+    assert_eq!(seg3_text.id, rows[5].id);
+    assert_eq!(seg3_text.last, rows[6].id);
+    assert_eq!(seg3_work.calls, 1);
+    assert!(seg3_work.shown.is_empty());
+    assert_eq!(seg3_text.shown, vec![0]);
+
+    // Event 646: call_test2 finally completes, followed by a new trailing running tool (event 649).
+    // Segment 2 stays cleanly folded and the new post-text tool exposes live_work below Segment 3.
+    chat.at(1_798_414_982_021)
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_test2",
+            "status": "completed"
+        }))
+        .at(1_798_414_988_175)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_fmt",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress",
+            "title": "cargo fmt --check",
+            "rawInput": { "command": "cargo fmt --check" }
+        }));
+    chat.flush();
+
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 8);
+    assert_eq!(rows[3].fold.as_ref().unwrap().id, rows[3].id);
+    assert!(rows[3].fold.as_ref().unwrap().shown.is_empty());
+    assert!(rows[7].fold.is_none(), "trailing post-text tool stays live");
+    let live = chat
+        .head()
+        .live_work
+        .as_ref()
+        .expect("trailing post-text tool exposes live_work");
+    assert_eq!(live.from, rows[7].id);
+    assert_eq!(live.last, rows[7].id);
+    assert_eq!(live.calls, 1);
+
+    // Same-row (no messageId) variant: [Tool(in_progress), Text] on a single row also folds
+    // cleanly above its visible text without leaking or hoisting live_work above the text.
+    let mut single_row = Chat::new();
+    single_row
+        .at(10_000)
+        .prompt(json!({ "text": "run checks", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "bg-single",
+            "title": "cargo test",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "cargo test" }
+        }))
+        .at(12_000)
+        .update(say("agent_message_chunk", "Running checks in background."));
+    single_row.flush();
+
+    let rows = single_row.rows();
+    assert_eq!(rows.len(), 2);
+    let fold = rows[1]
+        .fold
+        .as_ref()
+        .expect("same-row running tool before text must fold above text");
+    assert_eq!(fold.id, rows[1].id);
+    assert_eq!(fold.calls, 1);
+    assert_eq!(fold.from, 1);
+    assert_eq!(fold.shown, vec![1]);
+    assert_eq!(single_row.head().live_work, None);
+}
