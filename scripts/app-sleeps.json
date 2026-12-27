@@ -21,6 +21,7 @@
   "app/src/desk/pins.rs": 1,
   "app/src/desk/width.rs": 1,
   "app/src/diagram/mod.rs": 2,
+  "app/src/display_power.rs": 1,
   "app/src/drive.rs": 7,
   "app/src/editor/blame.rs": 1,
   "app/src/editor/gutter.rs": 1,
