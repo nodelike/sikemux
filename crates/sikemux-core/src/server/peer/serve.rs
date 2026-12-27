@@ -26,7 +26,6 @@ use crate::server::Core;
 use crate::sessions::asked::may_hold_secret;
 
 use super::super::shares;
-use super::super::teammate_asks::{self, Asker};
 use super::read::frames;
 use super::{has_left, now, LINGER, MAX_ACTIVE_AGENTS, MAX_INTENT_PATHS, OPENING};
 
@@ -54,7 +53,10 @@ pub(crate) async fn serve(
             Err(refusal) => Some(refused(refusal.reason())),
         },
         Ok(PeerSay::TicketV2 { mut ticket }) => {
-            let min_epoch = core.peer().a2a.min_revocation_epoch(ticket.scope_id());
+            let min_epoch = core
+                .peer()
+                .a2a
+                .min_revocation_epoch_for_server(&server, ticket.scope_id());
             match server.remote.check_peer_v2(&ticket, &from, min_epoch, 0) {
                 Ok(()) => {
                     ticket.to_org = server.canonical_org_id(&ticket.to_org);
@@ -92,7 +94,6 @@ async fn answer(
     let mut changes = core.peer().changed.subscribe();
     let mut asked: Option<String> = None;
     let mut sent: Option<SharedBoard> = None;
-    let (answered, mut answers) = mpsc::channel::<PeerHear>(4);
     loop {
         if !shares::active(core, &ticket.org) {
             return Some(refused("the org's Team plan is unpaid"));
@@ -135,42 +136,12 @@ async fn answer(
                     asked = Some(project);
                     sent = None;
                 }
-                PeerSay::Ask {
-                    id,
-                    task,
-                    focus,
-                    question,
-                    agent,
-                    cli,
-                } => {
-                    let found = (asked.as_deref())
-                        .and_then(|project| shared_folder(core, &ticket.org, project));
-                    let Some((folder, child)) = found else {
-                        return Some(PeerHear::Gone);
+                PeerSay::Ask { id, .. } => {
+                    let frame = PeerHear::NotAnswered {
+                        id,
+                        reason: "passive read-only teammate asks have been retired; send an active A2A message instead".into(),
                     };
-                    if shares::paused(core, &folder) {
-                        return Some(refused("sharing is paused for this project"));
-                    }
-                    let asker = Asker {
-                        org: ticket.org.clone(),
-                        member: ticket.member.clone(),
-                        name: ticket.member_name.clone(),
-                        picture: None,
-                        agent,
-                        agent_cli: cli,
-                    };
-                    let (core, answered) = (core.clone(), answered.clone());
-                    tokio::spawn(async move {
-                        let frame = match teammate_asks::ask(
-                            &core, asker, folder, child, task, focus, question,
-                        )
-                        .await
-                        {
-                            Ok(said) => PeerHear::Answered { id, said },
-                            Err(reason) => PeerHear::NotAnswered { id, reason },
-                        };
-                        let _ = answered.send(frame).await;
-                    });
+                    join::send(writer, &frame).await.ok()?;
                 }
                 PeerSay::ForwardAsk { id, ask } => {
                     let frame =
@@ -243,9 +214,6 @@ async fn answer(
                     join::send(writer, &frame).await.ok()?;
                 }
             },
-            Some(frame) = answers.recv() => {
-                join::send(writer, &frame).await.ok()?;
-            }
             _ = changes.changed() => {}
             () = tokio::time::sleep(Duration::from_secs(left)) => {
                 return Some(refused("the ticket ran out"));
@@ -277,7 +245,10 @@ async fn answer_v2(
         if has_left(core, &ticket.to_org, &ticket.member) {
             return Some(refused("they are no longer in the org"));
         }
-        let min_epoch = core.peer().a2a.min_revocation_epoch(ticket.scope_id());
+        let min_epoch = core
+            .peer()
+            .a2a
+            .min_revocation_epoch_for_server(server, ticket.scope_id());
         if ticket.revocation_epoch < min_epoch {
             return Some(refused("the peer ticket has been revoked"));
         }
@@ -288,7 +259,10 @@ async fn answer_v2(
         tokio::select! {
             next = said.recv() => match next? {
                 PeerSay::TicketV2 { ticket: mut next } => {
-                    let next_epoch = core.peer().a2a.min_revocation_epoch(next.scope_id());
+                    let next_epoch = core
+                        .peer()
+                        .a2a
+                        .min_revocation_epoch_for_server(server, next.scope_id());
                     match server.remote.check_peer_v2(&next, from, next_epoch, 0) {
                         Ok(()) => {
                             next.to_org = server.canonical_org_id(&next.to_org);
@@ -391,15 +365,8 @@ fn shared_board_state(core: &Core, org: &str, member: &str, project: &str) -> Sh
         })
         .collect();
     let active = active_intents(core, &folder, child.as_ref(), &tasks);
-    let stopped = core.harness().mailbox.asks.teammates.stopped(&folder);
-    let trusted = !stopped.everyone
-        && !stopped.people.contains_key(member)
-        && core
-            .harness()
-            .mailbox
-            .asks
-            .teammates
-            .is_trusted(org, member);
+    let teammates = &core.harness().mailbox.asks.teammates;
+    let trusted = !teammates.is_project_paused(&folder) && teammates.is_trusted(org, member);
     let batons = if trusted {
         super::super::batons::shared_batons_for(core, &folder)
     } else {
@@ -413,18 +380,7 @@ fn shared_board_state(core: &Core, org: &str, member: &str, project: &str) -> Sh
     })
 }
 
-pub(crate) fn active_intents_for(
-    core: &Core,
-    folder: &str,
-    child: Option<&ChildRepo>,
-) -> Vec<SharedAgentIntent> {
-    let tasks: Vec<TaskRow> = (board::task_rows(core, folder).into_iter())
-        .filter_map(|row| crossing(core, row))
-        .collect();
-    active_intents(core, folder, child, &tasks)
-}
-
-pub(crate) fn child_folder(folder: &str, child: Option<&ChildRepo>) -> Option<String> {
+fn child_folder(folder: &str, child: Option<&ChildRepo>) -> Option<String> {
     let child = child?;
     Some(
         Path::new(folder)
@@ -522,7 +478,7 @@ fn active_intents(
     out
 }
 
-pub(crate) fn agent_edit_paths(core: &Core, folder: &str, agent_id: &str) -> Vec<String> {
+fn agent_edit_paths(core: &Core, folder: &str, agent_id: &str) -> Vec<String> {
     let Ok(filter) = serde_json::from_value(json!({ "project": folder, "agentId": agent_id }))
     else {
         return Vec::new();

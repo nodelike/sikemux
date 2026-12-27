@@ -358,8 +358,8 @@ async fn agent_read_resolves_teammate_first_name_at_prefix_case_and_ambiguity() 
         }
     }
 
-    // Calling agent_read with "@Alex" + question succeeds (returns offline summary when host
-    // is not connected rather than "No open agent is called Alex").
+    // Calling agent_read with "@Alex" + question routes onto active A2A instead of
+    // returning "No open agent is called Alex".
     let answer = crate::server::follow::read(
         &core,
         &req(
@@ -370,17 +370,22 @@ async fn agent_read_resolves_teammate_first_name_at_prefix_case_and_ambiguity() 
     )
     .await
     .unwrap();
-    assert_eq!(answer["teammate"], "Alex Rivera");
-    assert_eq!(answer["status"], "offline");
+    assert_eq!(answer["to"], "Alex#@Chief");
+    assert!(answer["delivery"].as_str().is_some(), "{answer}");
+    assert!(answer["threadId"].as_str().is_some(), "{answer}");
 
-    // Calling without question explains how to ask read-only.
+    // Calling without question explains how to coordinate via active A2A.
     let err = crate::server::follow::read(
         &core,
         &req(&folder, "agent.read", json!({ "agent": "@Alex" })),
     )
     .await
     .unwrap_err();
-    assert!(err.contains("agent_read(agent: \"Alex\""), "{err}");
+    assert!(
+        err.contains("agent_send(to: \"Alex#@Chief\"")
+            && err.contains("agent_read(agent: \"Alex#@Chief\""),
+        "{err}"
+    );
 
     // Adding a second Alex makes bare "Alex" report an ambiguity error listing both names.
     core.peer().keep_board_for_test(
@@ -798,14 +803,8 @@ fn attach_mock_session(
     project_key: &str,
     member: &str,
     connected: bool,
-    responder: impl Fn(Asking) + Send + 'static,
 ) {
-    let (asks, mut asked) = tokio::sync::mpsc::channel::<Asking>(4);
-    let task = tokio::spawn(async move {
-        while let Some(asking) = asked.recv().await {
-            responder(asking);
-        }
-    });
+    let task = tokio::spawn(std::future::pending::<()>());
     core.peer().reading.locked().insert(
         Reading {
             org: org.to_owned(),
@@ -816,7 +815,6 @@ fn attach_mock_session(
             task,
             member: member.to_owned(),
             connected: Arc::new(AtomicBool::new(connected)),
-            asks,
         },
     );
 }
@@ -904,7 +902,7 @@ async fn bare_teammate_ask_prefers_matching_workspace_project_over_earlier_unrel
 
     let host = "b9d7cda84ff7710e77b54e15cc286eb171b38a55a57850be2827fb690a89755f";
     for key in [&sales_key, &ai_key, &miq_key] {
-        attach_mock_session(&core, &org_id, host, key, "member-vikas", true, |_| {});
+        attach_mock_session(&core, &org_id, host, key, "member-vikas", true);
     }
 
     match resolve_teammate(&core, &folder, "Vikas") {
@@ -916,171 +914,6 @@ async fn bare_teammate_ask_prefers_matching_workspace_project_over_earlier_unrel
         }
         _ => panic!("expected marketingiq-web board target for bare Vikas"),
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn focused_teammate_ask_keeps_target_and_board_aligned_without_cross_project_fallback() {
-    let (core, _dir, folder, _pid, org_id, sales_key, _ai_key, miq_key) =
-        setup_fernhill_polyrepo_with_vikas("marketingiq").await;
-
-    let vikas = Teammate {
-        member: "member-vikas".into(),
-        name: "Vikas".into(),
-        picture: None,
-        you: false,
-    };
-    let now = epoch_ms();
-    core.peer().keep_board_for_test(
-        None,
-        org_id.clone(),
-        vikas.clone(),
-        sales_key.clone(),
-        now,
-        SharedBoard::default(),
-    );
-    core.peer().keep_board_for_test(
-        None,
-        org_id.clone(),
-        vikas,
-        miq_key.clone(),
-        now,
-        SharedBoard {
-            tasks: vec![],
-            decisions: vec![],
-            active: vec![SharedAgentIntent {
-                agent: "Shizuru".into(),
-                title: Some("Inference tuning".into()),
-                intent: Some("Inference tuning".into()),
-                paths: vec!["src/infer.py".into()],
-                repo: Some("ai-service".into()),
-            }],
-            batons: vec![],
-        },
-    );
-
-    // Part A: This org project is disconnected, while an unrelated project (sales_key) is
-    // connected. ask_board must NOT silently reroute to sales_key.
-    let host = "b9d7cda84ff7710e77b54e15cc286eb171b38a55a57850be2827fb690a89755f";
-    attach_mock_session(
-        &core,
-        &org_id,
-        host,
-        &sales_key,
-        "member-vikas",
-        true,
-        |asking| {
-            let _ = asking.answer.send(Ok(json!({
-                "status": "answered",
-                "repo": "sales-academy-web",
-                "facts": { "board": "Board (sales-academy-web)", "active": [] },
-                "note": "@Shizuru isn't active and askable on this project now."
-            })));
-        },
-    );
-
-    let offline = crate::server::follow::read(
-        &core,
-        &req(
-            &folder,
-            "agent.read",
-            json!({ "agent": "Vikas#Shizuru", "question": "What are you working on?" }),
-        ),
-    )
-    .await
-    .unwrap();
-    assert_eq!(offline["status"], "offline");
-    assert_eq!(offline["repo"], "ai-service");
-    assert_eq!(offline["teammateAsk"]["target"], "ai-service");
-    assert!(offline.get("facts").is_none());
-
-    // Part B: On the answering host, answer_board's facts_only response ("isn't active and
-    // askable...") must include `repo` matching `facts.board`, so teammateAsk.target never
-    // falls back to `shared_repos.first()` ("ai-service") while facts.board is sales-academy-web.
-    core.harness()
-        .mailbox
-        .asks
-        .teammates
-        .allow_for_test(&org_id, "member-kishore");
-    let asker = crate::server::teammate_asks::Asker {
-        org: org_id.clone(),
-        member: "member-kishore".into(),
-        name: "Kishore".into(),
-        picture: None,
-        agent: "Chief".into(),
-        agent_cli: Some("claude".into()),
-    };
-    let policy = crate::server::account::OrgPolicy {
-        admins_approve_rules: false,
-        asking: true,
-        daily_questions: 100,
-    };
-    let sales_child = ChildRepo {
-        name: "sales-academy-web".into(),
-        rel_path: "sales-academy-web".into(),
-        identity: "bitbucket.org/fernhill/sales-academy-web".into(),
-    };
-    let answered = crate::server::teammate_asks::answer_board_for_test(
-        &core,
-        &asker,
-        &policy,
-        &folder,
-        Some(&sales_child),
-        Some("Shizuru"),
-        "What is Shizuru doing?",
-    )
-    .unwrap();
-    assert_eq!(answered["facts"]["board"], "Board (sales-academy-web)");
-    assert_eq!(answered["repo"], "sales-academy-web");
-    assert!(answered["note"]
-        .as_str()
-        .unwrap()
-        .contains("@Shizuru isn't active and askable"));
-
-    // Verify ask_board preserves the matching target when wrapping that exact response even
-    // though shared_repos starts alphabetically with "ai-service".
-    let sales_target = super::directory::TeammateBoardTarget {
-        person: Teammate {
-            member: "member-vikas".into(),
-            name: "Vikas".into(),
-            picture: None,
-            you: false,
-        },
-        ask_target: "Vikas".into(),
-        project_key: sales_key.clone(),
-        repo: Some("sales-academy-web".into()),
-        focus: Some("Shizuru".into()),
-        heard: Some(now),
-        shared_repos: vec![
-            "ai-service".into(),
-            "marketingiq-web".into(),
-            "sales-academy-web".into(),
-        ],
-        active: vec![],
-    };
-    let answered_clone = answered.clone();
-    attach_mock_session(
-        &core,
-        &org_id,
-        host,
-        &sales_key,
-        "member-vikas",
-        true,
-        move |asking| {
-            let _ = asking.answer.send(Ok(answered_clone.clone()));
-        },
-    );
-    let wrapped = ask_board(
-        &core,
-        &folder,
-        &sales_target,
-        "What is Shizuru doing?".into(),
-        "Chief".into(),
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(wrapped["facts"]["board"], "Board (sales-academy-web)");
-    assert_eq!(wrapped["teammateAsk"]["target"], "sales-academy-web");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1155,19 +988,6 @@ async fn teammate_task_holder_stays_consistent_between_agent_list_and_agent_read
         .asks
         .teammates
         .allow_for_test(&org_id, "member-kishore");
-    let asker = crate::server::teammate_asks::Asker {
-        org: org_id.clone(),
-        member: "member-kishore".into(),
-        name: "Kishore".into(),
-        picture: None,
-        agent: "Chief".into(),
-        agent_cli: Some("claude".into()),
-    };
-    let policy = crate::server::account::OrgPolicy {
-        admins_approve_rules: false,
-        asking: true,
-        daily_questions: 100,
-    };
 
     // While @Shizuru is OPEN: SharedBoard (agent_list) and told_to_teammate (agent_read)
     // must BOTH report @Shizuru as holding both tasks.
@@ -1252,21 +1072,6 @@ async fn teammate_task_holder_stays_consistent_between_agent_list_and_agent_read
         let (facts, holder) = board::told_to_teammate(&core, &folder, task_id).unwrap();
         assert!(facts["owner"].is_null(), "task {task_id} closed facts");
         assert!(holder.is_none(), "task {task_id} closed holder");
-
-        let answered = crate::server::teammate_asks::answer(
-            &core,
-            &asker,
-            &policy,
-            &folder,
-            task_id,
-            "Who is working on this?",
-        )
-        .unwrap();
-        assert!(answered["facts"]["owner"].is_null());
-        assert!(answered["note"]
-            .as_str()
-            .unwrap()
-            .contains("Nobody holds this task now."));
     }
 }
 
@@ -1410,24 +1215,8 @@ async fn decision_1092_bare_teammate_prefers_workspace_match_even_when_unrelated
     );
 
     let host = "b9d7cda84ff7710e77b54e15cc286eb171b38a55a57850be2827fb690a89755f";
-    attach_mock_session(
-        &core,
-        &org_id,
-        host,
-        &sales_key,
-        "member-vikas",
-        true,
-        |_| {},
-    );
-    attach_mock_session(
-        &core,
-        &org_id,
-        host,
-        &miq_key,
-        "member-vikas",
-        false,
-        |_| {},
-    );
+    attach_mock_session(&core, &org_id, host, &sales_key, "member-vikas", true);
+    attach_mock_session(&core, &org_id, host, &miq_key, "member-vikas", false);
 
     let TeammateLookup::Board(target) = resolve_teammate(&core, &folder, "Vikas") else {
         panic!("expected workspace-matched marketingiq-web even while disconnected");
