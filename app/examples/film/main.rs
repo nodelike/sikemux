@@ -28,7 +28,13 @@
 //!                               scene with a host step and none of these signs in first
 //!   signed-out                  signs Antigravity out; its sign-in in a terminal asks for a
 //!                               code: 4821 signs it in, 0000 ends well but leaves it signed out
-//!   antigravity-account "NAME"  signs in one more Antigravity account called NAME
+//!   account "NAME" USED DAYS [EMAIL "ADVERTISED"]
+//!                               signs in one more Claude account called NAME with USED percent
+//!                               of its week gone, ending in DAYS, as EMAIL and going by ADVERTISED
+//!   antigravity-account "NAME" [EMAIL FILE]
+//!                               signs in one more Antigravity account called NAME, as EMAIL with
+//!                               the limits FILE gives as `agy -p /usage` prints them
+//!   antigravity-is EMAIL FILE   has the first Antigravity account be EMAIL, with FILE's limits
 //!   slow S                      has Antigravity take S seconds to start from here on
 //!   claude-version V            has the stand-in Claude say it is release V, as an old one
 //!   tailnet [signed-out|no-https|no-funnel|no-operator]
