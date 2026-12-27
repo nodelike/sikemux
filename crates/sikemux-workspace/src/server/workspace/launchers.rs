@@ -208,7 +208,8 @@ fn model_choice_count(options: &Value) -> usize {
 }
 
 /// Best non-empty `configOptions` cached for `launcher`'s agent kind, preferring fresh
-/// non-truncated catalogs over stale or degraded per-account snapshots.
+/// non-truncated catalogs over stale or degraded per-account snapshots while keeping each
+/// live account's own healthy catalog intact.
 fn offered<'a>(saved: &'a Saved, launcher: &str) -> Option<&'a Value> {
     let kind = LauncherId::parse(launcher).kind;
     let candidates: Vec<(&str, &Value)> = kind_entries(&saved.launcher_options, kind)
@@ -227,10 +228,12 @@ fn offered<'a>(saved: &'a Saved, launcher: &str) -> Option<&'a Value> {
         .into_iter()
         .max_by_key(|(id, _, count)| {
             let at = saved.launcher_options_at.get(*id).copied().unwrap_or(0);
+            let is_live = at > 0;
             let not_truncated = count.saturating_mul(2) >= max_count;
             (
                 not_truncated,
-                at > 0,
+                is_live,
+                is_live && *id == launcher,
                 at,
                 *count,
                 *id == launcher,
@@ -574,7 +577,7 @@ impl Workspaces {
     /// effort the session was `told` to run is not what one told nothing runs, so it is not
     /// kept as the current choice.
     pub fn note_config_options(&self, launcher: &str, options: &Value, told: &ModelPick) {
-        if says_nothing(options) || pickers::is_synthetic_model_only(options) {
+        if says_nothing(options) {
             return;
         }
         let mut options = options.clone();
@@ -595,11 +598,7 @@ impl Workspaces {
         }
         let new_count = model_choice_count(&options);
         let max_other_count = kind_entries(&published.saved.launcher_options, kind)
-            .filter(|(id, existing)| {
-                *id != launcher
-                    && !says_nothing(existing)
-                    && !pickers::is_synthetic_model_only(existing)
-            })
+            .filter(|(id, existing)| *id != launcher && !says_nothing(existing))
             .map(|(_, existing)| model_choice_count(existing))
             .max()
             .unwrap_or(0);
@@ -762,14 +761,12 @@ impl Workspaces {
         let Some(options) = published.saved.launcher_options.get(launcher) else {
             return false;
         };
-        if says_nothing(options) || pickers::is_synthetic_model_only(options) {
+        if says_nothing(options) {
             return false;
         }
         let kind = LauncherId::parse(launcher).kind;
         let max_count = kind_entries(&published.saved.launcher_options, kind)
-            .filter(|(_, existing)| {
-                !says_nothing(existing) && !pickers::is_synthetic_model_only(existing)
-            })
+            .filter(|(_, existing)| !says_nothing(existing))
             .map(|(_, existing)| model_choice_count(existing))
             .max()
             .unwrap_or(0);
