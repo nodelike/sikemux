@@ -94,6 +94,24 @@ fn simultaneous_cloud_clerk_and_self_hosted_oidc_planes_are_isolated() {
     );
     assert!(ee_keeper.load().unwrap().is_none());
 
+    // Secret-store-backed host keys also pass sikemux-keychain validation for self-hosted origins.
+    let ee_store_keeper = Keeper::for_server(&socket, &ee.server_id, true).unwrap();
+    ee_store_keeper
+        .save(&HostKey {
+            secret: ee_secret.clone(),
+            trusted: "ee-store-trusted".into(),
+            account: Some("user_ee123".into()),
+            retired: None,
+            written: None,
+        })
+        .unwrap();
+    assert_eq!(
+        ee_store_keeper.load().unwrap().unwrap().secret.public(),
+        ee_secret.public()
+    );
+    ee_store_keeper.remove().unwrap();
+    assert!(ee_store_keeper.load().unwrap().is_none());
+
     // Structural zero-egress RelayMap: Cloud falls back to relay.sikemux.com; self-hosted NEVER does.
     let cloud_relays = network::usable_relays_for_server(&cloud.server_id, Vec::new());
     assert!(

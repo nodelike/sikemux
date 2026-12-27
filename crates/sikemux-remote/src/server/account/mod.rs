@@ -1060,4 +1060,152 @@ mod tests {
             "explicit Cloud origin must error when Cloud is not connected"
         );
     }
+
+    #[tokio::test]
+    async fn self_hosted_origins_save_load_refresh_and_delete_keychain_credentials_alongside_cloud()
+    {
+        use super::super::registry::{ServerContext, ServerEntry};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cloud = ServerContext::cloud_default(Some(dir.path()));
+        let swishx_entry =
+            ServerEntry::from_origin("https://api.sikemux.swishx.com", None, None, false)
+                .expect("swishx entry");
+        let swishx = ServerContext::new(swishx_entry.clone(), Some(dir.path())).expect("swishx");
+        let custom_port_entry =
+            ServerEntry::from_origin("https://api.example.com:8443", None, None, false)
+                .expect("custom port entry");
+        let custom_port =
+            ServerContext::new(custom_port_entry.clone(), Some(dir.path())).expect("custom port");
+        let default_port_entry =
+            ServerEntry::from_origin("https://api.example.com", None, None, false)
+                .expect("default port entry");
+        let default_port =
+            ServerContext::new(default_port_entry, Some(dir.path())).expect("default port");
+
+        // Cloud preserves the exact legacy keychain account key so existing installs never re-auth.
+        let expected_cloud_account = if cfg!(debug_assertions) {
+            "dev"
+        } else {
+            "default"
+        };
+        assert_eq!(cloud.keychain_account(), expected_cloud_account);
+
+        // Self-hosted origins map deterministically and collision-free without disallowed chars.
+        assert_eq!(
+            swishx.keychain_account(),
+            format!("{expected_cloud_account}-{}", swishx.server_id)
+        );
+        assert_eq!(
+            custom_port.keychain_account(),
+            format!("{expected_cloud_account}-{}", custom_port.server_id)
+        );
+        assert_ne!(cloud.keychain_account(), swishx.keychain_account());
+        assert_ne!(swishx.keychain_account(), custom_port.keychain_account());
+        assert_ne!(
+            custom_port.keychain_account(),
+            default_port.keychain_account()
+        );
+        for acct in [
+            cloud.keychain_account(),
+            swishx.keychain_account(),
+            custom_port.keychain_account(),
+            default_port.keychain_account(),
+        ] {
+            assert!(
+                !acct.contains('/'),
+                "keychain account must not contain /: {acct}"
+            );
+        }
+
+        // Save credentials concurrently for Cloud, SwishX, and a non-default port server.
+        keep_saved_on(
+            &cloud,
+            Some(Saved {
+                user_id: "user_cloud123".into(),
+                email: Some("cloud@example.com".into()),
+            }),
+        )
+        .await
+        .expect("save cloud credential");
+        keep_saved_on(
+            &swishx,
+            Some(Saved {
+                user_id: "user_swishx123".into(),
+                email: None,
+            }),
+        )
+        .await
+        .expect("save swishx credential");
+        keep_saved_on(
+            &custom_port,
+            Some(Saved {
+                user_id: "user_port8443".into(),
+                email: Some("ops@example.com".into()),
+            }),
+        )
+        .await
+        .expect("save custom-port credential");
+
+        // Refresh/update SwishX saved metadata (as join_on does after fetch_profile_on).
+        keep_saved_on(
+            &swishx,
+            Some(Saved {
+                user_id: "user_swishx123".into(),
+                email: Some("member@swishx.com".into()),
+            }),
+        )
+        .await
+        .expect("refresh swishx credential");
+
+        // Fresh ServerContext instances (cold in-memory cache, simulating core restart) load each
+        // server's exact credential from sikemux-keychain without cross-server collision.
+        let cloud_reloaded = ServerContext::cloud_default(Some(dir.path()));
+        let swishx_reloaded =
+            ServerContext::new(swishx_entry.clone(), Some(dir.path())).expect("swishx reload");
+        let custom_port_reloaded =
+            ServerContext::new(custom_port_entry.clone(), Some(dir.path())).expect("port reload");
+
+        let loaded_cloud = saved_on(&cloud_reloaded).await.expect("cloud reloaded");
+        assert_eq!(loaded_cloud.user_id, "user_cloud123");
+        assert_eq!(loaded_cloud.email.as_deref(), Some("cloud@example.com"));
+
+        let loaded_swishx = saved_on(&swishx_reloaded).await.expect("swishx reloaded");
+        assert_eq!(loaded_swishx.user_id, "user_swishx123");
+        assert_eq!(loaded_swishx.email.as_deref(), Some("member@swishx.com"));
+
+        let loaded_port = saved_on(&custom_port_reloaded)
+            .await
+            .expect("custom port reloaded");
+        assert_eq!(loaded_port.user_id, "user_port8443");
+        assert_eq!(loaded_port.email.as_deref(), Some("ops@example.com"));
+
+        // Deleting SwishX removes only SwishX; Cloud and custom-port remain intact.
+        keep_saved_on(&swishx_reloaded, None)
+            .await
+            .expect("delete swishx credential");
+        let swishx_after_delete =
+            ServerContext::new(swishx_entry, Some(dir.path())).expect("swishx post-delete");
+        assert!(saved_on(&swishx_after_delete).await.is_none());
+
+        let cloud_still_there = ServerContext::cloud_default(Some(dir.path()));
+        assert_eq!(
+            saved_on(&cloud_still_there).await.map(|s| s.user_id),
+            Some("user_cloud123".into())
+        );
+        let port_still_there =
+            ServerContext::new(custom_port_entry, Some(dir.path())).expect("port post-delete");
+        assert_eq!(
+            saved_on(&port_still_there).await.map(|s| s.user_id),
+            Some("user_port8443".into())
+        );
+
+        // Clean up remaining test entries from the test keychain service.
+        keep_saved_on(&cloud_still_there, None)
+            .await
+            .expect("cleanup cloud");
+        keep_saved_on(&port_still_there, None)
+            .await
+            .expect("cleanup custom port");
+    }
 }
