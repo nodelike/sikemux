@@ -95,7 +95,7 @@ struct DeviceAgents: View {
         let id: String
         let lead: String?
         let project: String?
-        let projectName: String?
+        let place: ProjectPlace?
         let snoozed: Bool
         let away: Bool
         let chiefLed: Bool
@@ -126,8 +126,10 @@ struct DeviceAgents: View {
     private func items() -> (main: [Item], snoozed: [Item]) {
         let flat = provider != nil
         let chiefs = Set(view.inbox.agents.filter { $0.chief == true }.map(\.agentId))
-        let projectNames = Dictionary(
-            view.workspace.projects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        let places = view.places
+        let placeOf = { (id: String?, name: String?) in
+            id.flatMap { places[$0] } ?? name.map { ProjectPlace(name: $0, mark: .folder) }
+        }
         let leadOf = { (lead: String?) in flat ? nil : lead.flatMap { chiefs.contains($0) ? nil : $0 } }
         let chiefLed = { (lead: String?) in !flat && lead.map { chiefs.contains($0) } == true }
         let here = view.inbox.agents
@@ -135,8 +137,7 @@ struct DeviceAgents: View {
             .map {
                 Item(
                     id: $0.agentId, lead: leadOf($0.lead), project: $0.project,
-                    projectName: $0.project.flatMap { projectNames[$0] } ?? $0.projectName,
-                    snoozed: $0.snoozedUntil != nil,
+                    place: placeOf($0.project, $0.projectName), snoozed: $0.snoozedUntil != nil,
                     away: $0.snoozedUntil != nil || $0.settledAt != nil, chiefLed: chiefLed($0.lead), agent: $0)
             }
         let seen = Set(here.map(\.id))
@@ -145,8 +146,7 @@ struct DeviceAgents: View {
             .map {
                 Item(
                     id: $0.agentId, lead: leadOf($0.lead), project: $0.project,
-                    projectName: $0.project.flatMap { projectNames[$0] } ?? $0.projectName,
-                    snoozed: $0.snoozedUntil != nil,
+                    place: placeOf($0.project, $0.projectName), snoozed: $0.snoozedUntil != nil,
                     away: $0.snoozedUntil != nil || $0.settledAt != nil, chiefLed: chiefLed($0.lead), worker: $0)
             }
         var items = here + workers
@@ -262,7 +262,7 @@ struct DeviceAgents: View {
 
         var distinctProjects = Set(shown.map(\.id))
         for item in open {
-            if let key = item.project ?? item.projectName, !key.isEmpty {
+            if let key = item.project ?? item.place?.name, !key.isEmpty {
                 distinctProjects.insert(key)
             }
         }
@@ -292,7 +292,7 @@ struct DeviceAgents: View {
         let lead = name(placed.leadApart)
         let fold = folds && placed.below > 0 ? placed.below : nil
         let shutNeedsYou = fold != nil && !Folded.shared.isTeamOpen(item.id) && needingAbove.contains(item.id)
-        let projectTag: String? = showProject && placed.depth == 0 ? item.projectName : nil
+        let projectTag: ProjectPlace? = showProject && placed.depth == 0 ? item.place : nil
         let rowKey = "\(core):\(item.id)"
         let closeTarget: CloseAgentTarget? =
             if let worker = item.worker {
@@ -345,7 +345,7 @@ struct ChatRow: View {
     let now: Date
     let onHold: (() -> Void)?
     var lead: String?
-    var projectTag: String? = nil
+    var projectTag: ProjectPlace?
     /// How many hang below it, when it has a team to fold.
     var fold: Int?
     var teamNeedsYou = false
@@ -362,7 +362,7 @@ struct ChatRow: View {
         let away = shown.snoozedUntil != nil
         let dim = away || shown.settledAt != nil
         return Row(
-            title: shown.title, name: away ? nil : shown.name, lead: lead, inlinePlace: projectTag, dim: dim,
+            title: shown.title, name: away ? nil : shown.name, lead: lead, inlinePlace: projectTag?.rowTag, dim: dim,
             onPress: { Router.shared.push(.chat(core: core, agent: shown.agentId)) },
             onLongPress: onHold,
             mark: {
@@ -393,7 +393,7 @@ struct TerminalAgentRow: View {
     let now: Date
     let onHold: (() -> Void)?
     var lead: String?
-    var projectTag: String? = nil
+    var projectTag: ProjectPlace?
     var fold: Int?
     var teamNeedsYou = false
 
@@ -409,7 +409,7 @@ struct TerminalAgentRow: View {
         let away = shown.snoozedUntil != nil
         let dim = away || shown.settledAt != nil
         return Row(
-            title: shown.title, name: away ? nil : shown.name, lead: lead, inlinePlace: projectTag, dim: dim,
+            title: shown.title, name: away ? nil : shown.name, lead: lead, inlinePlace: projectTag?.rowTag, dim: dim,
             onPress: {
                 guard let session = shown.session else { return }
                 Router.shared.push(.terminal(core: core, session: UInt64(session), title: shown.title))
@@ -472,7 +472,7 @@ struct WorkerRow: View {
     let worker: RemoteAgent
     let now: Date
     var lead: String?
-    var projectTag: String? = nil
+    var projectTag: ProjectPlace?
     /// How many hang below it, when it has a team to fold.
     var fold: Int?
     var teamNeedsYou = false
@@ -502,7 +502,7 @@ struct WorkerRow: View {
     private func row<After: View>(paired: Bool, @ViewBuilder after: () -> After) -> some View {
         Row(
             title: worker.titled == true ? worker.title : nil, name: worker.name, lead: lead,
-            inlinePlace: projectTag,
+            inlinePlace: projectTag?.rowTag,
             onPress: {
                 if paired {
                     Router.shared.push(.chat(core: worker.hostId, agent: worker.agentId))

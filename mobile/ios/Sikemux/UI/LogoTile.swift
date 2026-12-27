@@ -6,7 +6,7 @@ import UIKit
 final class LogoPictures {
     static let shared = LogoPictures()
 
-    private(set) var pictures: [String: UIImage] = [:]
+    private(set) var pictures: [String: OrgLogo] = [:]
     @ObservationIgnored private var asked: Set<String> = []
 
     func want(_ address: String) {
@@ -15,7 +15,7 @@ final class LogoPictures {
         asked.insert(address)
         Task {
             let data = try? await URLSession.shared.data(from: url).0
-            let image = await Task.detached(priority: .utility) { data.flatMap(UIImage.init(data:)) }.value
+            let image = await Task.detached(priority: .utility) { data.flatMap(OrgLogo.init(data:)) }.value
             if let image { pictures[address] = image } else { asked.remove(address) }
         }
     }
@@ -28,19 +28,20 @@ struct LogoTile: View {
     /// An `https:` or `data:` address.
     var address: String?
     /// Already read, as org logos are.
-    var image: UIImage?
+    var logo: OrgLogo?
     /// Draws Sikemux's own mark instead.
     var isSikemux = false
     var size: CGFloat = 40
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let picture = isSikemux ? nil : logo ?? address.flatMap { LogoPictures.shared.pictures[$0] }
         ZStack {
-            shape.fill(palette.raised)
+            shape.fill(picture?.isPale == true && palette.isLight ? OrgLogo.paleTile : palette.raised)
             if isSikemux {
                 IconView(icon: Icons.logo, size: size * 0.86).foregroundStyle(palette.accent)
-            } else if let picture = image ?? address.flatMap({ LogoPictures.shared.pictures[$0] }) {
-                Image(uiImage: picture).resizable().scaledToFill()
+            } else if let picture {
+                Image(uiImage: picture.image).resizable().scaledToFill()
             } else {
                 Text(verbatim: name.first.map { String($0).uppercased() } ?? "")
                     .font(Theme.ui(size * 0.42, .semibold))

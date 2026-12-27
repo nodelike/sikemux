@@ -9,7 +9,7 @@ struct OrgTile: View {
     var body: some View {
         LogoTile(
             name: org.name, address: onlyOrg ? server?.iconUrl : nil,
-            image: org.logo.flatMap { OrgLogos.shared.logos[$0]?.image }, size: size
+            logo: org.logo.flatMap { OrgLogos.shared.logos[$0] }, size: size
         )
         .task(id: org.logo) {
             if let logo = org.logo, !logo.isEmpty { OrgLogos.shared.want(logo) }
