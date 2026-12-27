@@ -2638,7 +2638,7 @@ async fn publish_org_plan_and_payload_surface_discovered_child_repos_with_generi
         .find(|s| s.id == "space-work")
         .expect("space-work");
     let scoped = scoped_projects_from(&core, &space, &all_projects);
-    let scope = SpacePathScope::build(&core, &space, &all_projects, &scoped);
+    let scope = SpacePathScope::build(&core, &space, &all_projects, &scoped, &[]);
     let local = core
         .workspaces()
         .project_info("proj-studio")
@@ -3139,4 +3139,1363 @@ async fn space_chief_roster_and_spawn_resolve_by_org_slug_and_id_and_surface_org
     assert_eq!(proj_row["orgProject"]["orgProjectId"], "op-studio-99");
     assert_eq!(proj_row["orgProject"]["slug"], "studio-platform");
     assert_eq!(proj_row["orgProject"]["discoverable"], true);
+}
+
+fn insert_ready_test_chat(core: &Arc<Core>, agent_id: &str, cwd: &Path) {
+    use crate::server::chat;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+
+    let inserted = core
+        .chats()
+        .insert(
+            core,
+            ChatLaunch {
+                agent_id: agent_id.to_owned(),
+                provider: "claude".to_owned(),
+                cwd: cwd.to_path_buf(),
+                program: PathBuf::from("claude"),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                mcp_servers: Vec::new(),
+                resume_id: None,
+                permission_mode: PermissionMode::WorkspaceWrite,
+                model: None,
+                model_provider: None,
+                effort: None,
+                account: None,
+                fallbacks: Vec::new(),
+            },
+            chat::Origin::default(),
+            None,
+        )
+        .expect("insert test chat");
+    inserted.chat.mark_ready(ChatStart {
+        session_id: format!("sess-{agent_id}"),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+}
+
+async fn spawn_mock_ee_catalog_server(
+    org_id: &str,
+    initial_projects: Vec<OrgCatalogProject>,
+) -> (String, Arc<std::sync::Mutex<Vec<OrgCatalogProject>>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let projects = Arc::new(std::sync::Mutex::new(initial_projects));
+    let state = Arc::clone(&projects);
+    let org = org_id.to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ee server");
+    let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
+
+    tokio::spawn(async move {
+        let mut next_id: u64 = 1;
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_length = 0usize;
+            let mut if_none_match: Option<String> = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = v.trim();
+                    if key == "content-length" {
+                        content_length = val.parse().unwrap_or(0);
+                    } else if key == "if-none-match" {
+                        if_none_match = Some(val.to_owned());
+                    }
+                }
+            }
+            let mut body_bytes = vec![0u8; content_length];
+            if content_length > 0 {
+                let _ = reader.read_exact(&mut body_bytes).await;
+            }
+            let parts: Vec<&str> = request_line.split_whitespace().collect();
+            let method = parts.first().copied().unwrap_or("");
+            let path = parts.get(1).copied().unwrap_or("");
+
+            let catalog_path = format!("/ee/v1/orgs/{org}/catalog");
+            let projects_path = format!("/ee/v1/orgs/{org}/projects");
+            let current_etag = format!("W/\"etag-{next_id}\"");
+
+            let (status, resp_body) = if method == "GET" && path == catalog_path {
+                if if_none_match.as_deref() == Some(current_etag.as_str()) {
+                    ("304 Not Modified", String::new())
+                } else {
+                    let list = state.lock().expect("lock projects").clone();
+                    let payload = OrgCatalogResponse {
+                        org_id: org.clone(),
+                        org_role: OrgRole::Admin,
+                        project_creation: ProjectCreationPolicy::EveryMember,
+                        can_create_projects: true,
+                        revocation_epoch: 1,
+                        bitbucket_local_mode: BitbucketLocalMode::Proxy,
+                        org_vcs_boundaries: Vec::new(),
+                        projects: list,
+                    };
+                    (
+                        "200 OK",
+                        serde_json::to_string(&payload).expect("serialize catalog"),
+                    )
+                }
+            } else if method == "POST" && path == projects_path {
+                let req_json: Value = serde_json::from_slice(&body_bytes).unwrap_or_default();
+                let name = req_json["name"].as_str().unwrap_or("Unnamed").to_owned();
+                let slug = req_json["slug"]
+                    .as_str()
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| slugify_name(&name));
+                let new_id = format!("op-{next_id}");
+                next_id += 1;
+                let mut proj = sample_org_project(
+                    &org,
+                    &new_id,
+                    &name,
+                    ProjectRole::Lead,
+                    true,
+                    true,
+                    OrgProjectStatus::Active,
+                );
+                proj.slug = slug;
+                state.lock().expect("lock projects").push(proj.clone());
+                (
+                    "201 Created",
+                    serde_json::to_string(&proj).expect("serialize created org project"),
+                )
+            } else {
+                (
+                    "404 Not Found",
+                    json!({ "error": { "message": format!("unhandled {method} {path}") } })
+                        .to_string(),
+                )
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\netag: {current_etag}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = reader.into_inner().write_all(resp.as_bytes()).await;
+        }
+    });
+
+    (base_url, projects)
+}
+
+#[tokio::test]
+async fn org_space_chief_discovers_and_adopts_personal_projects_with_approval_and_strict_cross_org_isolation(
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core =
+        Core::new(Default::default(), Some(&dir.path().join("data"))).expect("core with data_dir");
+
+    setup_space_chief(&core, "space-personal", "Personal", None, "chief-personal");
+    setup_space_chief(
+        &core,
+        "space-nodelike",
+        "NODELIKE",
+        Some("org_nodelike"),
+        "chief-nodelike",
+    );
+    setup_space_chief(
+        &core,
+        "space-other",
+        "OtherOrg",
+        Some("org_other"),
+        "chief-other",
+    );
+    setup_space_chief(
+        &core,
+        "space-restricted",
+        "RestrictedOrg",
+        Some("org_restricted"),
+        "chief-restricted",
+    );
+
+    seed_org_catalog(&core, "org_nodelike", OrgRole::Admin, true, Vec::new());
+    seed_org_catalog(&core, "org_other", OrgRole::Admin, true, Vec::new());
+    seed_org_catalog(&core, "org_restricted", OrgRole::Member, false, Vec::new());
+
+    let p_sikemux = make_git_dir(dir.path(), "sikemux");
+    let p_gotrade = make_git_dir(dir.path(), "gotrade");
+    let p_other_linked = make_git_dir(dir.path(), "other-linked");
+    let p_other_legacy = make_git_dir(dir.path(), "other-legacy");
+    let p_other_space_only = make_git_dir(dir.path(), "other-space-only");
+    let p_extra_subrepo = make_git_dir(dir.path(), "sikemux-subrepo");
+    let p_merge_src = make_git_dir(dir.path(), "gotrade-extra");
+
+    let proj_sikemux = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: p_sikemux.clone(),
+            name: Some("Sikemux".into()),
+            id: Some("proj-personal-sikemux".into()),
+            space: Some("space-personal".into()),
+        },
+    )
+    .await
+    .expect("add personal sikemux");
+    let proj_gotrade = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: p_gotrade.clone(),
+            name: Some("GoTrade".into()),
+            id: Some("proj-unassigned-gotrade".into()),
+            space: None,
+        },
+    )
+    .await
+    .expect("add unassigned gotrade");
+    let proj_other_linked = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: p_other_linked.clone(),
+            name: Some("Other Linked".into()),
+            id: Some("proj-other-linked".into()),
+            space: Some("space-other".into()),
+        },
+    )
+    .await
+    .expect("add other linked");
+    let proj_other_legacy = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: p_other_legacy.clone(),
+            name: Some("Other Legacy".into()),
+            id: Some("proj-other-legacy".into()),
+            space: None,
+        },
+    )
+    .await
+    .expect("add other legacy");
+    let proj_other_space_only = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: p_other_space_only.clone(),
+            name: Some("Other Space Only".into()),
+            id: Some("proj-other-space-only".into()),
+            space: Some("space-other".into()),
+        },
+    )
+    .await
+    .expect("add other space only");
+
+    // Link proj_other_linked to org_other and mark proj_other_legacy as legacy-shared to org_other.
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            if let Some(p) = projects.iter_mut().find(|p| p.id == proj_other_linked.id) {
+                p.org_project = Some(OrgProjectLink {
+                    org_id: canonical_org_key("org_other"),
+                    org_name: Some("OtherOrg".into()),
+                    org_logo: None,
+                    org_project_id: "op-other-1".into(),
+                    slug: "other-linked".into(),
+                    role: ProjectRole::Lead,
+                    can_write: true,
+                    can_manage: true,
+                    can_approve_production: true,
+                    git_permission: GitPermission::Write,
+                    org_sync_state: sikemux_view::org_catalog::OrgSyncState::Active,
+                    execution_policy: None,
+                    access_source: Some(ProjectAccessSource::Direct),
+                    via_break_glass: false,
+                    vault_epoch: Some(1),
+                    last_synced_at: Some(epoch_ms()),
+                    paused: false,
+                    discoverable: false,
+                });
+            }
+            Ok(())
+        })
+        .expect("link other org project");
+    {
+        let mut boards = core.boards().state.locked();
+        let folder = proj_other_legacy.path.to_string_lossy().into_owned();
+        let board = boards.boards.entry(folder).or_default();
+        board.settings.shared_with = Some(canonical_org_key("org_other"));
+    }
+
+    // Seed live chats on both personal/unassigned projects to verify zero chat loss on adoption.
+    insert_ready_test_chat(&core, "chat-sikemux-1", &proj_sikemux.path);
+    insert_ready_test_chat(&core, "chat-gotrade-1", &proj_gotrade.path);
+
+    // 1. `project.list` for NODELIKE @Chief surfaces ONLY personal/unassigned local projects in
+    //    `adoptableLocal` (with `adoptableFromPersonal: true`) and ZERO other-org projects.
+    let list = tool_list(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.list",
+            json!({ "refreshCatalog": false }),
+        ),
+    )
+    .await
+    .expect("nodelike list");
+    assert_eq!(list["projects"].as_array().unwrap().len(), 0);
+    let adoptable = list["adoptableLocal"]
+        .as_array()
+        .expect("adoptableLocal array");
+    let adoptable_ids: BTreeSet<&str> = adoptable.iter().filter_map(|p| p["id"].as_str()).collect();
+    assert_eq!(
+        adoptable_ids,
+        BTreeSet::from(["proj-personal-sikemux", "proj-unassigned-gotrade"]),
+        "adoptableLocal leaked or missed projects: {adoptable:?}"
+    );
+    for row in adoptable {
+        assert_eq!(row["adoptableFromPersonal"], true);
+        assert_eq!(row["activity"]["activeAgents"], 1);
+    }
+
+    // Member without create/manage permission sees no adoptable personal projects.
+    let restricted_list = tool_list(
+        &core,
+        &make_request(
+            "chief-restricted",
+            "project.list",
+            json!({ "refreshCatalog": false }),
+        ),
+    )
+    .await
+    .expect("restricted list");
+    assert_eq!(
+        restricted_list["adoptableLocal"].as_array().unwrap().len(),
+        0
+    );
+
+    // 2. Cross-org projects stay strictly invisible & hard-refused; error messages distinguish
+    //    "another org's project" from "personal/unassigned local project".
+    for other_id in [
+        proj_other_linked.id.as_str(),
+        proj_other_legacy.id.as_str(),
+        proj_other_space_only.id.as_str(),
+    ] {
+        let plan = tool_plan(
+            &core,
+            &make_request(
+                "chief-nodelike",
+                "project.plan",
+                json!({
+                    "summary": "Attempt cross-org publish",
+                    "operations": [{ "op": "publish_org", "projectId": other_id }]
+                }),
+            ),
+        )
+        .await
+        .expect("cross-org publish plan");
+        assert_eq!(plan["valid"], false);
+        assert_eq!(plan["refusals"][0]["code"], "not_in_space");
+    }
+
+    let other_path_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.plan",
+            json!({
+                "summary": "Attempt cross-org create",
+                "operations": [{
+                    "op": "create",
+                    "scope": "local",
+                    "name": "Steal",
+                    "folder": proj_other_linked.path.to_string_lossy()
+                }]
+            }),
+        ),
+    )
+    .await
+    .expect("other org path plan");
+    assert_eq!(other_path_plan["valid"], false);
+    assert_eq!(other_path_plan["refusals"][0]["code"], "space_boundary");
+    let other_reason = other_path_plan["refusals"][0]["reason"].as_str().unwrap();
+    assert!(
+        other_reason.contains("another org's project"),
+        "expected cross-org distinction, got: {other_reason}"
+    );
+
+    let restricted_personal_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-restricted",
+            "project.plan",
+            json!({
+                "summary": "Member tries personal adoption",
+                "operations": [{
+                    "op": "attach_repo",
+                    "projectId": "proj-personal-sikemux",
+                    "repoPath": p_extra_subrepo.to_string_lossy()
+                }]
+            }),
+        ),
+    )
+    .await
+    .expect("restricted personal plan");
+    assert_eq!(restricted_personal_plan["valid"], false);
+    assert_eq!(
+        restricted_personal_plan["refusals"][0]["code"],
+        "space_boundary"
+    );
+    let restricted_reason = restricted_personal_plan["refusals"][0]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        restricted_reason.contains("personal/unassigned local project"),
+        "expected personal distinction, got: {restricted_reason}"
+    );
+
+    // 3. Single `attach_repo` adopting a personal project MUST force human approval (Tier 2),
+    //    name the exact local project in diff & warnings, update `space` in place without losing
+    //    chats, and undo cleanly.
+    let attach_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.plan",
+            json!({
+                "summary": "Adopt Sikemux and attach subrepo",
+                "operations": [{
+                    "op": "attach_repo",
+                    "projectId": "proj-personal-sikemux",
+                    "repoPath": p_extra_subrepo.to_string_lossy()
+                }]
+            }),
+        ),
+    )
+    .await
+    .expect("attach adopt plan");
+    assert_eq!(attach_plan["valid"], true, "attach_plan={attach_plan}");
+    assert_eq!(attach_plan["requiresApproval"], true);
+    assert_eq!(attach_plan["tier"], 2);
+    assert_eq!(attach_plan["approvalKind"], "personal_to_org_adoption");
+    let attach_diff = attach_plan["diff"][0].as_str().unwrap();
+    assert!(
+        attach_diff.contains("Sikemux") && attach_diff.contains("Adopt personal/unassigned"),
+        "expected exact adopted project name in diff, got: {attach_diff}"
+    );
+    assert!(
+        attach_plan["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|w| w.contains("Sikemux") && w.contains("existing chats")),
+        "expected adoption warning naming Sikemux, got: {:?}",
+        attach_plan["warnings"]
+    );
+
+    let pending = tool_apply(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.apply",
+            json!({ "planId": attach_plan["planId"] }),
+        ),
+    )
+    .await
+    .expect("attach apply approval gate");
+    assert!(pending.as_str().unwrap().contains("sent for approval"));
+    // Before human approval, Sikemux is still in Personal Space.
+    assert_eq!(
+        core.workspaces()
+            .project_info("proj-personal-sikemux")
+            .unwrap()
+            .space
+            .as_deref(),
+        Some("space-personal")
+    );
+
+    let approval = core
+        .harness()
+        .questions
+        .open_approvals_for_test()
+        .into_iter()
+        .next()
+        .expect("open approval card");
+    let settled = approvals::settle(&core, &approval, Some(0))
+        .await
+        .expect("approve attach adoption");
+    let settled_json: Value = serde_json::from_str(
+        settled
+            .split_once("Result:\n")
+            .map(|(_, b)| b)
+            .unwrap_or(&settled),
+    )
+    .expect("settled json");
+    assert_eq!(settled_json["ok"], true);
+
+    let adopted_sikemux = core
+        .workspaces()
+        .project_info("proj-personal-sikemux")
+        .expect("sikemux kept same id");
+    assert_eq!(adopted_sikemux.path, proj_sikemux.path);
+    assert_eq!(adopted_sikemux.space.as_deref(), Some("space-nodelike"));
+    assert_eq!(adopted_sikemux.repos.len(), 2);
+    assert!(
+        core.chats().get("chat-sikemux-1").is_some(),
+        "existing chat must survive personal->org adoption"
+    );
+
+    // Undo restores previous Personal Space and detaches the repo without dropping chats.
+    let undo_token = settled_json["batchUndoToken"]
+        .as_str()
+        .expect("batchUndoToken");
+    let undone = tool_undo(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.undo",
+            json!({ "batchUndoToken": undo_token }),
+        ),
+    )
+    .await
+    .expect("undo adopt attach");
+    assert_eq!(undone["ok"], true);
+    let restored_sikemux = core
+        .workspaces()
+        .project_info("proj-personal-sikemux")
+        .expect("sikemux still exists");
+    assert_eq!(restored_sikemux.space.as_deref(), Some("space-personal"));
+    assert_eq!(restored_sikemux.repos.len(), 1);
+    assert!(core.chats().get("chat-sikemux-1").is_some());
+
+    // 4. `merge` adopting an unassigned local project as target updates `space` in place,
+    //    preserves chats, forces approval, and undoes cleanly.
+    let merge_src = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: p_merge_src,
+            name: Some("GoTrade Extra".into()),
+            id: Some("proj-gotrade-extra".into()),
+            space: Some("space-personal".into()),
+        },
+    )
+    .await
+    .expect("add personal merge src");
+
+    let merge_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.plan",
+            json!({
+                "summary": "Adopt GoTrade via merge",
+                "operations": [{
+                    "op": "merge",
+                    "targetProjectId": "proj-unassigned-gotrade",
+                    "sourceProjectIds": [merge_src.id]
+                }]
+            }),
+        ),
+    )
+    .await
+    .expect("merge adopt plan");
+    assert_eq!(merge_plan["valid"], true, "merge_plan={merge_plan}");
+    assert_eq!(merge_plan["requiresApproval"], true);
+    assert!(merge_plan["diff"][0].as_str().unwrap().contains("GoTrade"));
+
+    let _ = tool_apply(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.apply",
+            json!({ "planId": merge_plan["planId"] }),
+        ),
+    )
+    .await
+    .expect("merge apply gate");
+    let merge_approval = core
+        .harness()
+        .questions
+        .open_approvals_for_test()
+        .into_iter()
+        .last()
+        .expect("merge approval");
+    let merge_settled = approvals::settle(&core, &merge_approval, Some(0))
+        .await
+        .expect("settle merge adoption");
+    let merge_json: Value = serde_json::from_str(
+        merge_settled
+            .split_once("Result:\n")
+            .map(|(_, b)| b)
+            .unwrap_or(&merge_settled),
+    )
+    .expect("merge settled json");
+    assert_eq!(merge_json["ok"], true);
+    let adopted_gotrade = core
+        .workspaces()
+        .project_info("proj-unassigned-gotrade")
+        .expect("gotrade exists");
+    assert_eq!(adopted_gotrade.space.as_deref(), Some("space-nodelike"));
+    assert!(core.chats().get("chat-gotrade-1").is_some());
+
+    let merge_undo_token = merge_json["batchUndoToken"]
+        .as_str()
+        .expect("merge batchUndoToken");
+    let merge_undone = tool_undo(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.undo",
+            json!({ "batchUndoToken": merge_undo_token }),
+        ),
+    )
+    .await
+    .expect("undo merge adoption");
+    assert_eq!(merge_undone["ok"], true);
+    assert_eq!(
+        core.workspaces()
+            .project_info("proj-unassigned-gotrade")
+            .unwrap()
+            .space,
+        None
+    );
+    assert!(core
+        .workspaces()
+        .project_info("proj-gotrade-extra")
+        .is_some());
+    assert!(core.chats().get("chat-gotrade-1").is_some());
+
+    // Merging a personal source into an org-space target also succeeds cleanly and forces approval.
+    let org_hub_dir = make_git_dir(dir.path(), "nodelike-hub");
+    let org_hub = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: org_hub_dir,
+            name: Some("NODELIKE Hub".into()),
+            id: Some("proj-nodelike-hub".into()),
+            space: Some("space-nodelike".into()),
+        },
+    )
+    .await
+    .expect("add org hub");
+    let merge_into_org_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.plan",
+            json!({
+                "summary": "Merge personal GoTrade Extra into NODELIKE Hub",
+                "operations": [{
+                    "op": "merge",
+                    "targetProjectId": org_hub.id,
+                    "sourceProjectIds": ["proj-gotrade-extra"]
+                }]
+            }),
+        ),
+    )
+    .await
+    .expect("merge personal into org plan");
+    assert_eq!(
+        merge_into_org_plan["valid"], true,
+        "merge_into_org_plan={merge_into_org_plan}"
+    );
+    assert_eq!(merge_into_org_plan["requiresApproval"], true);
+    assert!(merge_into_org_plan["diff"][0]
+        .as_str()
+        .unwrap()
+        .contains("GoTrade Extra"));
+}
+
+#[tokio::test]
+async fn org_space_chief_publish_org_and_create_org_connect_org_ref_end_to_end() {
+    use crate::server::remote_state::RemoteParts;
+    use sikemux_view::device::{AccountInfo, AccountOrg};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core =
+        Core::new(Default::default(), Some(&dir.path().join("data"))).expect("core with data_dir");
+
+    let (base_url, mock_projects) = spawn_mock_ee_catalog_server("org_nodelike", Vec::new()).await;
+    core.remote().stand_in(
+        iroh::SecretKey::generate(),
+        Some("member-kishore"),
+        Vec::new(),
+    );
+    core.remote().set_accounts_api(&base_url);
+    core.account().stand_in(AccountInfo {
+        name: Some("Kishore".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![AccountOrg {
+            id: "org_nodelike".into(),
+            name: "NODELIKE".into(),
+            role: OrgRole::Admin,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+    });
+
+    setup_space_chief(&core, "space-personal", "Personal", None, "chief-personal");
+    setup_space_chief(
+        &core,
+        "space-nodelike",
+        "NODELIKE",
+        Some("org_nodelike"),
+        "chief-nodelike",
+    );
+    seed_org_catalog(&core, "org_nodelike", OrgRole::Admin, true, Vec::new());
+
+    let p_sikemux = make_git_dir_with_remote(
+        dir.path(),
+        "sikemux",
+        Some("https://github.com/nodelike/sikemux.git"),
+    );
+    let p_anumana = make_git_dir_with_remote(
+        dir.path(),
+        "anumana",
+        Some("https://github.com/nodelike/anumana.git"),
+    );
+
+    let proj_sikemux = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: p_sikemux,
+            name: Some("Sikemux".into()),
+            id: Some("proj-personal-sikemux".into()),
+            space: Some("space-personal".into()),
+        },
+    )
+    .await
+    .expect("add sikemux");
+    let proj_anumana = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: p_anumana,
+            name: Some("Anumana".into()),
+            id: Some("proj-unassigned-anumana".into()),
+            space: None,
+        },
+    )
+    .await
+    .expect("add anumana");
+    insert_ready_test_chat(&core, "chat-sikemux-pub", &proj_sikemux.path);
+    insert_ready_test_chat(&core, "chat-anumana-conn", &proj_anumana.path);
+
+    // 1. Bug 1 end-to-end: `publish_org` adopts personal local project into NODELIKE in place,
+    //    forcing Tier 3 human approval and preserving id, path, and existing chats.
+    let pub_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.plan",
+            json!({
+                "summary": "Publish Sikemux to NODELIKE",
+                "operations": [{ "op": "publish_org", "projectId": "proj-personal-sikemux" }]
+            }),
+        ),
+    )
+    .await
+    .expect("publish plan");
+    assert_eq!(pub_plan["valid"], true, "pub_plan={pub_plan}");
+    assert_eq!(pub_plan["requiresApproval"], true);
+    assert_eq!(pub_plan["tier"], 3);
+    assert!(
+        pub_plan["diff"][0].as_str().unwrap().contains("Sikemux")
+            && pub_plan["diff"][0]
+                .as_str()
+                .unwrap()
+                .contains("Adopt personal/unassigned"),
+        "expected adoption diff naming Sikemux: {:?}",
+        pub_plan["diff"]
+    );
+
+    let _ = tool_apply(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.apply",
+            json!({ "planId": pub_plan["planId"] }),
+        ),
+    )
+    .await
+    .expect("publish approval gate");
+    let pub_approval = core
+        .harness()
+        .questions
+        .open_approvals_for_test()
+        .into_iter()
+        .next()
+        .expect("publish approval card");
+    let pub_settled = approvals::settle(&core, &pub_approval, Some(0))
+        .await
+        .expect("settle publish_org");
+    let pub_json: Value = serde_json::from_str(
+        pub_settled
+            .split_once("Result:\n")
+            .map(|(_, b)| b)
+            .unwrap_or(&pub_settled),
+    )
+    .expect("publish settled json");
+    assert_eq!(pub_json["ok"], true, "pub_json={pub_json}");
+
+    let published = core
+        .workspaces()
+        .project_info("proj-personal-sikemux")
+        .expect("sikemux kept id");
+    assert_eq!(published.path, proj_sikemux.path);
+    assert_eq!(published.space.as_deref(), Some("space-nodelike"));
+    assert_eq!(
+        published
+            .org_project
+            .as_ref()
+            .map(|l| l.org_project_id.as_str()),
+        Some("op-1")
+    );
+    assert!(core.chats().get("chat-sikemux-pub").is_some());
+
+    // Refresh catalog after Part 1 so `stateRevision` reflects the newly published org project ETag.
+    let _ = tool_list(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.list",
+            json!({ "refreshCatalog": true }),
+        ),
+    )
+    .await
+    .expect("refresh catalog before chain plan");
+
+    // 2. Bug 4 end-to-end: `create(scope: "org", ref: "org_anumana")` + `connect_org` chaining
+    //    via `$org_anumana` — even when submitted out-of-order (`connect_org` first)!
+    let chain_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.plan",
+            json!({
+                "summary": "Create Anumana org project and connect local checkout",
+                "operations": [
+                    {
+                        "op": "connect_org",
+                        "projectId": "proj-unassigned-anumana",
+                        "orgProjectId": "$org_anumana"
+                    },
+                    {
+                        "op": "create",
+                        "scope": "org",
+                        "ref": "org_anumana",
+                        "name": "Anumana"
+                    }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("chain plan");
+    assert_eq!(chain_plan["valid"], true, "chain_plan={chain_plan}");
+    assert_eq!(chain_plan["requiresApproval"], true);
+    assert_eq!(chain_plan["tier"], 3);
+    // Canonical ordering must run `create(org)` before `connect_org`.
+    assert_eq!(chain_plan["orderedOps"][0]["op"], "create");
+    assert_eq!(chain_plan["orderedOps"][0]["scope"], "org");
+    assert_eq!(chain_plan["orderedOps"][1]["op"], "connect_org");
+    let connect_diff = chain_plan["diff"][1].as_str().unwrap();
+    assert!(
+        connect_diff.contains("Anumana") && !connect_diff.contains("$org_anumana"),
+        "expected resolved org project name in diff, got: {connect_diff}"
+    );
+
+    let _ = tool_apply(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.apply",
+            json!({ "planId": chain_plan["planId"] }),
+        ),
+    )
+    .await
+    .expect("chain approval gate");
+    let chain_approval = core
+        .harness()
+        .questions
+        .open_approvals_for_test()
+        .into_iter()
+        .last()
+        .expect("chain approval card");
+    let chain_settled = approvals::settle(&core, &chain_approval, Some(0))
+        .await
+        .expect("settle create+connect_org");
+    let chain_json: Value = serde_json::from_str(
+        chain_settled
+            .split_once("Result:\n")
+            .map(|(_, b)| b)
+            .unwrap_or(&chain_settled),
+    )
+    .expect("chain settled json");
+    assert_eq!(chain_json["ok"], true, "chain_json={chain_json}");
+    assert_eq!(mock_projects.lock().unwrap().len(), 2);
+
+    let connected = core
+        .workspaces()
+        .project_info("proj-unassigned-anumana")
+        .expect("anumana kept id");
+    assert_eq!(connected.path, proj_anumana.path);
+    assert_eq!(connected.space.as_deref(), Some("space-nodelike"));
+    assert_eq!(
+        connected
+            .org_project
+            .as_ref()
+            .map(|l| l.org_project_id.as_str()),
+        Some("op-2")
+    );
+    assert!(core.chats().get("chat-anumana-conn").is_some());
+
+    // 3. Bug 4 negative checks: unknown `$ref` and wrong-scope local `$ref` in `orgProjectId`.
+    let bad_refs = tool_plan(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.plan",
+            json!({
+                "summary": "Invalid connect_org refs",
+                "operations": [
+                    { "op": "create", "scope": "local", "ref": "local_only", "name": "Local Only" },
+                    { "op": "connect_org", "projectId": "$local_only", "orgProjectId": "$missing_org" },
+                    { "op": "connect_org", "projectId": "$local_only", "orgProjectId": "$local_only" }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("bad refs plan");
+    assert_eq!(bad_refs["valid"], false);
+    let refusal_codes: Vec<&str> = bad_refs["refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["code"].as_str())
+        .collect();
+    assert!(
+        refusal_codes.contains(&"unknown_ref") && refusal_codes.contains(&"invalid_target"),
+        "expected unknown_ref and invalid_target, got: {refusal_codes:?}"
+    );
+}
+
+#[tokio::test]
+async fn create_local_on_existing_path_never_pushes_destructive_undo_and_plans_refuse_duplicates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core =
+        Core::new(Default::default(), Some(&dir.path().join("data"))).expect("core with data_dir");
+
+    setup_space_chief(&core, "space-personal", "Personal", None, "chief-personal");
+    setup_space_chief(
+        &core,
+        "space-nodelike",
+        "NODELIKE",
+        Some("org_nodelike"),
+        "chief-nodelike",
+    );
+    seed_org_catalog(&core, "org_nodelike", OrgRole::Admin, true, Vec::new());
+
+    let in_scope_dir = make_git_dir(dir.path(), "in-scope");
+    let personal_dir = make_git_dir(dir.path(), "personal-app");
+
+    let proj_in_scope = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: in_scope_dir,
+            name: Some("In Scope".into()),
+            id: Some("proj-in-scope".into()),
+            space: Some("space-nodelike".into()),
+        },
+    )
+    .await
+    .expect("add in-scope");
+    let proj_personal = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: personal_dir,
+            name: Some("Personal App".into()),
+            id: Some("proj-personal".into()),
+            space: Some("space-personal".into()),
+        },
+    )
+    .await
+    .expect("add personal");
+
+    // 1. Plan-time guard refuses existing in-scope and adoptable personal roots cleanly.
+    let dup_in_scope = tool_plan(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.plan",
+            json!({
+                "summary": "Duplicate local create",
+                "operations": [{
+                    "op": "create",
+                    "scope": "local",
+                    "name": "In Scope Dup",
+                    "folder": proj_in_scope.path.to_string_lossy()
+                }]
+            }),
+        ),
+    )
+    .await
+    .expect("dup in-scope plan");
+    assert_eq!(dup_in_scope["valid"], false);
+    assert_eq!(dup_in_scope["refusals"][0]["code"], "already_exists");
+
+    let dup_personal = tool_plan(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.plan",
+            json!({
+                "summary": "Duplicate create on adoptable personal path",
+                "operations": [{
+                    "op": "create",
+                    "scope": "local",
+                    "name": "Personal Dup",
+                    "folder": proj_personal.path.to_string_lossy()
+                }]
+            }),
+        ),
+    )
+    .await
+    .expect("dup personal plan");
+    assert_eq!(dup_personal["valid"], false);
+    assert_eq!(dup_personal["refusals"][0]["code"], "already_exists");
+    let dup_personal_reason = dup_personal["refusals"][0]["reason"].as_str().unwrap();
+    assert!(
+        dup_personal_reason.contains("proj-personal")
+            && dup_personal_reason.contains("publish_org"),
+        "expected adoption guidance naming proj-personal, got: {dup_personal_reason}"
+    );
+
+    // 2. Apply-time guard: even if `execute_plan` runs `create(local)` for a path that already
+    //    exists (e.g. race condition), it MUST NOT push `UndoEntry::CreateLocal`.
+    let space = core
+        .workspaces()
+        .spaces()
+        .into_iter()
+        .find(|s| s.id == "space-nodelike")
+        .expect("space-nodelike");
+    let create_existing_raw: RawOperation = serde_json::from_value(json!({
+        "op": "create",
+        "scope": "local",
+        "name": "Race Dup",
+        "folder": proj_in_scope.path.to_string_lossy()
+    }))
+    .expect("raw create");
+    let rename_raw: RawOperation = serde_json::from_value(json!({
+        "op": "rename",
+        "scope": "local",
+        "projectId": "proj-in-scope",
+        "name": "In Scope Renamed"
+    }))
+    .expect("raw rename");
+
+    // 2a. Standalone `create(local)` on existing path produces NO undo token at all.
+    let now = epoch_ms();
+    let solo_plan = StoredPlan {
+        plan_id: "plan-race-solo".into(),
+        caller_agent_id: "chief-nodelike".into(),
+        space_id: space.id.clone(),
+        state_revision: "rev-test".into(),
+        summary: "Race solo".into(),
+        tier: 1,
+        requires_approval: false,
+        ordered_ops: vec![PlannedOp {
+            index: 0,
+            phase: 10,
+            op: "create".into(),
+            scope: OpScope::Local,
+            description: "Create local".into(),
+            adopted_personal_names: Vec::new(),
+            warnings: Vec::new(),
+            raw: create_existing_raw.clone(),
+        }],
+        diff_lines: vec!["Create local".into()],
+        created_at: now,
+        expires_at: now + 60_000,
+    };
+    let solo_res = execute_plan(&core, &space, solo_plan)
+        .await
+        .expect("execute solo race");
+    assert_eq!(solo_res["ok"], true);
+    assert_eq!(solo_res["applied"][0]["result"]["created"], false);
+    assert_eq!(
+        solo_res["applied"][0]["result"]["projectId"],
+        "proj-in-scope"
+    );
+    assert!(
+        solo_res["batchUndoToken"].is_null(),
+        "must not emit undo token for pre-existing project: {solo_res}"
+    );
+    assert!(core.workspaces().project_info("proj-in-scope").is_some());
+
+    // 2b. Compound plan (`create(local)` on existing path + `rename`): undo reverts the rename
+    //     ONLY and NEVER removes the pre-existing project.
+    let compound_plan = StoredPlan {
+        plan_id: "plan-race-compound".into(),
+        caller_agent_id: "chief-nodelike".into(),
+        space_id: space.id.clone(),
+        state_revision: "rev-test".into(),
+        summary: "Race compound".into(),
+        tier: 2,
+        requires_approval: true,
+        ordered_ops: vec![
+            PlannedOp {
+                index: 0,
+                phase: 10,
+                op: "create".into(),
+                scope: OpScope::Local,
+                description: "Create local".into(),
+                adopted_personal_names: Vec::new(),
+                warnings: Vec::new(),
+                raw: create_existing_raw,
+            },
+            PlannedOp {
+                index: 1,
+                phase: 20,
+                op: "rename".into(),
+                scope: OpScope::Local,
+                description: "Rename local".into(),
+                adopted_personal_names: Vec::new(),
+                warnings: Vec::new(),
+                raw: rename_raw,
+            },
+        ],
+        diff_lines: vec!["Create local".into(), "Rename local".into()],
+        created_at: now,
+        expires_at: now + 60_000,
+    };
+    let compound_res = execute_plan(&core, &space, compound_plan)
+        .await
+        .expect("execute compound race");
+    assert_eq!(compound_res["ok"], true);
+    assert_eq!(
+        core.workspaces()
+            .project_info("proj-in-scope")
+            .unwrap()
+            .name,
+        "In Scope Renamed"
+    );
+
+    let undo_token = compound_res["batchUndoToken"]
+        .as_str()
+        .expect("rename undo token");
+    let undone = tool_undo(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.undo",
+            json!({ "batchUndoToken": undo_token }),
+        ),
+    )
+    .await
+    .expect("undo compound race");
+    assert_eq!(undone["ok"], true);
+    let surviving = core
+        .workspaces()
+        .project_info("proj-in-scope")
+        .expect("pre-existing project MUST NOT be removed by undo");
+    assert_eq!(surviving.name, "In Scope");
+}
+
+#[tokio::test]
+async fn refused_ref_producer_prunes_dependent_consumers_from_ordered_ops_and_diff() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core =
+        Core::new(Default::default(), Some(&dir.path().join("data"))).expect("core with data_dir");
+
+    setup_space_chief(
+        &core,
+        "space-nodelike",
+        "NODELIKE",
+        Some("org_nodelike"),
+        "chief-nodelike",
+    );
+    setup_space_chief(
+        &core,
+        "space-other",
+        "OtherOrg",
+        Some("org_other"),
+        "chief-other",
+    );
+    setup_space_chief(
+        &core,
+        "space-member",
+        "MemberOrg",
+        Some("org_member"),
+        "chief-member",
+    );
+    seed_org_catalog(&core, "org_nodelike", OrgRole::Admin, true, Vec::new());
+    seed_org_catalog(&core, "org_other", OrgRole::Admin, true, Vec::new());
+    seed_org_catalog(&core, "org_member", OrgRole::Member, false, Vec::new());
+
+    let other_dir = make_git_dir(dir.path(), "other-repo");
+    let member_dir = make_git_dir(dir.path(), "member-repo");
+
+    let proj_other = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: other_dir,
+            name: Some("Other Repo".into()),
+            id: Some("proj-other".into()),
+            space: Some("space-other".into()),
+        },
+    )
+    .await
+    .expect("add other");
+    let _proj_member = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: member_dir,
+            name: Some("Member Repo".into()),
+            id: Some("proj-member".into()),
+            space: Some("space-member".into()),
+        },
+    )
+    .await
+    .expect("add member");
+
+    // 1. In-order: refused `create(local)` prunes dependent `publish_org` from `orderedOps` & `diff`.
+    let in_order = tool_plan(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.plan",
+            json!({
+                "summary": "In-order refused producer",
+                "operations": [
+                    {
+                        "op": "create",
+                        "scope": "local",
+                        "ref": "local_other",
+                        "name": "Other",
+                        "folder": proj_other.path.to_string_lossy()
+                    },
+                    {
+                        "op": "publish_org",
+                        "projectId": "$local_other"
+                    }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("in-order plan");
+    assert_eq!(in_order["valid"], false);
+    assert_eq!(in_order["orderedOps"].as_array().unwrap().len(), 0);
+    assert_eq!(in_order["diff"].as_array().unwrap().len(), 0);
+    let in_order_refusals = in_order["refusals"].as_array().unwrap();
+    assert_eq!(in_order_refusals.len(), 2);
+    assert_eq!(in_order_refusals[0]["code"], "space_boundary");
+    assert_eq!(in_order_refusals[1]["code"], "ref_producer_refused");
+
+    // 2. Out-of-order: consumers listed BEFORE the refused producer are also pruned cleanly.
+    let out_of_order = tool_plan(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.plan",
+            json!({
+                "summary": "Out-of-order refused producer",
+                "operations": [
+                    { "op": "publish_org", "projectId": "$local_other" },
+                    { "op": "rename", "projectId": "$local_other", "name": "Renamed Other" },
+                    {
+                        "op": "create",
+                        "scope": "local",
+                        "ref": "local_other",
+                        "name": "Other",
+                        "folder": proj_other.path.to_string_lossy()
+                    }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("out-of-order plan");
+    assert_eq!(out_of_order["valid"], false);
+    assert_eq!(out_of_order["orderedOps"].as_array().unwrap().len(), 0);
+    assert_eq!(out_of_order["diff"].as_array().unwrap().len(), 0);
+    let pruned_count = out_of_order["refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["code"] == "ref_producer_refused")
+        .count();
+    assert_eq!(pruned_count, 2);
+
+    // 3. Mixed plan: valid unrelated op remains in `orderedOps`/`diff`, refused chain is omitted.
+    let mixed = tool_plan(
+        &core,
+        &make_request(
+            "chief-nodelike",
+            "project.plan",
+            json!({
+                "summary": "Mixed valid and refused",
+                "operations": [
+                    { "op": "create", "scope": "local", "ref": "ok_local", "name": "Clean App" },
+                    {
+                        "op": "create",
+                        "scope": "local",
+                        "ref": "bad_local",
+                        "name": "Other",
+                        "folder": proj_other.path.to_string_lossy()
+                    },
+                    { "op": "publish_org", "projectId": "$bad_local" }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("mixed plan");
+    assert_eq!(mixed["valid"], false);
+    assert_eq!(mixed["orderedOps"].as_array().unwrap().len(), 1);
+    assert_eq!(mixed["diff"].as_array().unwrap().len(), 1);
+    assert!(mixed["diff"][0].as_str().unwrap().contains("Clean App"));
+
+    // 4. Org producer refused by RBAC prunes dependent `connect_org` consumer too.
+    let rbac_refused = tool_plan(
+        &core,
+        &make_request(
+            "chief-member",
+            "project.plan",
+            json!({
+                "summary": "RBAC refused org producer",
+                "operations": [
+                    { "op": "create", "scope": "org", "ref": "org_x", "name": "Denied Org" },
+                    {
+                        "op": "connect_org",
+                        "projectId": "proj-member",
+                        "orgProjectId": "$org_x"
+                    }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("rbac refused plan");
+    assert_eq!(rbac_refused["valid"], false);
+    assert_eq!(rbac_refused["orderedOps"].as_array().unwrap().len(), 0);
+    assert_eq!(rbac_refused["diff"].as_array().unwrap().len(), 0);
+    let rbac_codes: Vec<&str> = rbac_refused["refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["code"].as_str())
+        .collect();
+    assert_eq!(rbac_codes, vec!["rbac_denied", "ref_producer_refused"]);
 }
