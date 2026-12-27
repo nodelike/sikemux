@@ -624,6 +624,13 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
         | "project.offered"
         | "project.list"
         | "project.plan"
+        | "org.offered"
+        | "org.roster"
+        | "org.groups"
+        | "org.members"
+        | "org.grants"
+        | "org.requests"
+        | "org.plan"
         | "plugins.tools"
         | "plugins.changed"
         | "tools.manifest"
@@ -648,6 +655,14 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
         "project" => !matches!(
             params.get("action").and_then(Value::as_str),
             Some("list" | "plan")
+        ),
+        "org" => !matches!(
+            params.get("action").and_then(Value::as_str),
+            Some("roster" | "groups" | "members" | "grants" | "requests" | "plan")
+        ),
+        "org.project.access" => !matches!(
+            params.get("op").and_then(Value::as_str),
+            Some("directory" | "grants" | "requests" | "sheds" | "plan")
         ),
         "agent" => !matches!(
             params.get("action").and_then(Value::as_str),

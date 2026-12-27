@@ -27,8 +27,9 @@ use sikemux_process::sync::Locked;
 use manifest::{Manifest, Tool};
 use sikemux_core::cli::manifest::GATEWAY_CALL;
 use sikemux_core::cli::protocol::{
-    ADVISOR_OFFERED_METHOD, DESKTOP_CANCEL_METHOD, PLUGINS_CHANGED_METHOD, PROJECT_OFFERED_METHOD,
-    SETUP_OFFER, SIM_CANCEL_METHOD, SIM_OFFERED_METHOD, TOOLS_MANIFEST_METHOD,
+    ADVISOR_OFFERED_METHOD, DESKTOP_CANCEL_METHOD, ORG_OFFERED_METHOD, PLUGINS_CHANGED_METHOD,
+    PROJECT_OFFERED_METHOD, SETUP_OFFER, SIM_CANCEL_METHOD, SIM_OFFERED_METHOD,
+    TOOLS_MANIFEST_METHOD,
 };
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
@@ -62,6 +63,7 @@ pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
     let simulator = (!omit_instructions).then(|| simulator_offered(&agent_id));
     let advisor = (!omit_instructions).then(|| advisor_offered(&agent_id));
     let space_chief = (!omit_instructions).then(|| space_chief_offered(&agent_id));
+    let org_offer = (!omit_instructions).then(|| org_offer_offered(&agent_id));
     let cwd = std::env::current_dir().ok();
     let resources = cwd
         .as_deref()
@@ -73,6 +75,7 @@ pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
             simulator,
             advisor,
             space_chief,
+            org_offer,
             resources,
             git,
             gateway,
@@ -120,6 +123,31 @@ fn advisor_offered_within(agent_id: &str, timeout: Duration) -> bool {
     .is_ok_and(|answer| answer.get("offered") == Some(&Value::Bool(true)))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OrgOffer {
+    org_space_chief: bool,
+    org_project_chief: bool,
+}
+
+fn org_offer_offered(agent_id: &str) -> OrgOffer {
+    org_offer_offered_within(agent_id, OFFER_TIMEOUT)
+}
+
+fn org_offer_offered_within(agent_id: &str, timeout: Duration) -> OrgOffer {
+    harness::call_within(
+        agent_id,
+        ORG_OFFERED_METHOD,
+        &json!({}),
+        timeout,
+        Duration::ZERO,
+    )
+    .map(|answer| OrgOffer {
+        org_space_chief: answer.get("orgSpaceChief") == Some(&Value::Bool(true)),
+        org_project_chief: answer.get("orgProjectChief") == Some(&Value::Bool(true)),
+    })
+    .unwrap_or_default()
+}
+
 fn space_chief_offered(agent_id: &str) -> bool {
     space_chief_offered_within(agent_id, OFFER_TIMEOUT)
 }
@@ -157,12 +185,14 @@ fn validate_agent_id(value: &str) -> Result<String, String> {
 fn watch_parent(agent_id: String) {
     // SAFETY: `getppid` takes nothing and cannot fail.
     let launcher = unsafe { libc::getppid() };
-    std::thread::spawn(move || loop {
-        std::thread::sleep(PARENT_CHECK_INTERVAL);
-        // SAFETY: `getppid` takes nothing and cannot fail.
-        if unsafe { libc::getppid() } != launcher {
-            bound::close_session(&agent_id);
-            std::process::exit(0);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(PARENT_CHECK_INTERVAL);
+            // SAFETY: `getppid` takes nothing and cannot fail.
+            if unsafe { libc::getppid() } != launcher {
+                bound::close_session(&agent_id);
+                std::process::exit(0);
+            }
         }
     });
 }
@@ -179,6 +209,7 @@ struct Offer {
     simulator: Mutex<Option<bool>>,
     advisor: Mutex<Option<bool>>,
     space_chief: Mutex<Option<bool>>,
+    org_offer: Mutex<Option<OrgOffer>>,
     /// The agent's project names things only one agent uses at a time.
     resources: bool,
     /// The agent's workspace is inside a Git repository.
@@ -200,25 +231,31 @@ struct Offer {
 }
 
 impl Offer {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         simulator: Option<bool>,
         advisor: Option<bool>,
         space_chief: Option<bool>,
+        org_offer: Option<OrgOffer>,
         resources: bool,
         git: bool,
         gateway: bool,
         omit_instructions: bool,
     ) -> Self {
+        let org = org_offer.unwrap_or_default();
         let built = Manifest::load()
             .with_resources(resources)
             .with_git(git)
             .with_advisor(advisor.unwrap_or(false))
             .with_space_chief(space_chief.unwrap_or(false))
+            .with_org_space_chief(org.org_space_chief)
+            .with_org_project_chief(org.org_project_chief)
             .offering(simulator.unwrap_or(false));
         Self {
             simulator: Mutex::new(simulator),
             advisor: Mutex::new(advisor),
             space_chief: Mutex::new(space_chief),
+            org_offer: Mutex::new(org_offer),
             resources,
             git,
             gateway,
@@ -237,11 +274,14 @@ impl Offer {
         let simulator = self.simulator.locked().unwrap_or(false);
         let advisor = self.advisor.locked().unwrap_or(false);
         let space_chief = self.space_chief.locked().unwrap_or(false);
+        let org = self.org_offer.locked().unwrap_or_default();
         let built = Manifest::load()
             .with_resources(self.resources)
             .with_git(self.git)
             .with_advisor(advisor)
             .with_space_chief(space_chief)
+            .with_org_space_chief(org.org_space_chief)
+            .with_org_project_chief(org.org_project_chief)
             .offering(simulator);
         *self.built.locked() = Arc::new(built);
         *self.served.locked() = None;
@@ -298,6 +338,23 @@ impl Offer {
         offered
     }
 
+    fn resolve_org_offer(&self, check: &dyn Fn() -> OrgOffer) -> OrgOffer {
+        if let Some(offered) = *self.org_offer.locked() {
+            return offered;
+        }
+        let offered = check();
+        let mut slot = self.org_offer.locked();
+        if let Some(existing) = *slot {
+            return existing;
+        }
+        *slot = Some(offered);
+        drop(slot);
+        if offered.org_space_chief || offered.org_project_chief {
+            self.rebuild_built();
+        }
+        offered
+    }
+
     #[cfg(test)]
     fn with(manifest: Manifest, plugins: Option<Vec<Tool>>) -> Self {
         Self::with_mode(manifest, plugins, false)
@@ -314,6 +371,7 @@ impl Offer {
             simulator: Mutex::new(Some(true)),
             advisor: Mutex::new(Some(false)),
             space_chief: Mutex::new(Some(false)),
+            org_offer: Mutex::new(Some(OrgOffer::default())),
             resources: false,
             git: true,
             gateway,
@@ -345,11 +403,14 @@ impl Offer {
         let simulator = self.simulator.locked().unwrap_or(false);
         let advisor = self.advisor.locked().unwrap_or(false);
         let space_chief = self.space_chief.locked().unwrap_or(false);
+        let org = self.org_offer.locked().unwrap_or_default();
         let served = Manifest::served(&answer)?
             .with_resources(self.resources)
             .with_git(self.git)
             .with_advisor(advisor)
-            .with_space_chief(space_chief);
+            .with_space_chief(space_chief)
+            .with_org_space_chief(org.org_space_chief)
+            .with_org_project_chief(org.org_project_chief);
         Some(served.offering(simulator))
     }
 
@@ -480,6 +541,8 @@ struct Relays {
     advisor_fast: Box<dyn Fn() -> bool + Send + Sync>,
     space_chief: Box<dyn Fn() -> bool + Send + Sync>,
     space_chief_fast: Box<dyn Fn() -> bool + Send + Sync>,
+    org_offer: Box<dyn Fn() -> OrgOffer + Send + Sync>,
+    org_offer_fast: Box<dyn Fn() -> OrgOffer + Send + Sync>,
 }
 
 impl Relays {
@@ -492,6 +555,8 @@ impl Relays {
         let advisor_fast_id = agent_id.clone();
         let space_chief_id = agent_id.clone();
         let space_chief_fast_id = agent_id.clone();
+        let org_offer_id = agent_id.clone();
+        let org_offer_fast_id = agent_id.clone();
         Self {
             patient: Box::new(move |method: &str, params: &Value| {
                 harness::call(&agent_id, method, params)
@@ -519,6 +584,10 @@ impl Relays {
             space_chief: Box::new(move || space_chief_offered(&space_chief_id)),
             space_chief_fast: Box::new(move || {
                 space_chief_offered_within(&space_chief_fast_id, FAST_LIST_TIMEOUT)
+            }),
+            org_offer: Box::new(move || org_offer_offered(&org_offer_id)),
+            org_offer_fast: Box::new(move || {
+                org_offer_offered_within(&org_offer_fast_id, FAST_LIST_TIMEOUT)
             }),
         }
     }
@@ -553,6 +622,7 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
                             offer.resolve_simulator(&*relays.simulator);
                             offer.resolve_advisor(&*relays.advisor);
                             offer.resolve_space_chief(&*relays.space_chief);
+                            offer.resolve_org_offer(&*relays.org_offer);
                             watch(&offer, &*relays.patient, &*relays.quick);
                         });
                     }
@@ -593,6 +663,7 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
                         offer.resolve_simulator(&*relays.simulator_fast);
                         offer.resolve_advisor(&*relays.advisor_fast);
                         offer.resolve_space_chief(&*relays.space_chief_fast);
+                        offer.resolve_org_offer(&*relays.org_offer_fast);
                         list(&offer, &*relays.list_quick)
                     } else {
                         list(&offer, &*relays.quick)
@@ -962,6 +1033,7 @@ fn call_by_deadline(
     std::thread::spawn(move || {
         offer.resolve_simulator(&*relays.simulator);
         offer.resolve_space_chief(&*relays.space_chief);
+        offer.resolve_org_offer(&*relays.org_offer);
         let _ = answer.send(call(
             &offer,
             &*relays.quick,

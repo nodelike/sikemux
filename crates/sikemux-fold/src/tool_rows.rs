@@ -1252,6 +1252,94 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "org_roster",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "briefcase",
+            target: &["org roster"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "org_groups",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "agents",
+            target: &["{groupId}", "org groups"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "org_members",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "user",
+            target: &["org members"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "org_grants",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "check",
+            target: &["{projectId}", "{groupId}", "{memberId}", "org grants"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "org_requests",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "board",
+            target: &["{status}", "org requests"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "org_plan",
+        Spec {
+            verb: "plan",
+            kind: "read",
+            icon: "briefcase",
+            target: &["{summary}", "org changes"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "org_apply",
+        Spec {
+            verb: "apply",
+            kind: "edit",
+            icon: "briefcase",
+            target: &["{planId}", "org plan"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "org_project_access",
+        Spec {
+            verb: "manage",
+            kind: "edit",
+            icon: "briefcase",
+            target: &["{op}", "project org access"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "aws_profiles",
         Spec {
             verb: "list",
@@ -2126,6 +2214,7 @@ pub(super) const FAMILIES: &[&str] = &[
     "mod",
     "theme",
     "project",
+    "org",
     "aws",
     "bitbucket",
     "db",

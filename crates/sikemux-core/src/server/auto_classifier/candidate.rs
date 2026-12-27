@@ -596,6 +596,42 @@ impl ActionCandidate {
                 taint: TaintSnapshot::from_state(taint),
                 auth_snapshot,
             }),
+            "org.apply" => Some(Self {
+                agent_id: agent_id.to_owned(),
+                work_id,
+                surface: ActionSurface::Cloud,
+                action: "org.apply".to_owned(),
+                scope: ActionScope::Production,
+                target: params
+                    .get("planId")
+                    .and_then(Value::as_str)
+                    .map(|s| clip_chars(&redact_text(s), MAX_TARGET_CHARS))
+                    .unwrap_or_else(|| "org.plan".to_owned()),
+                reversible: Reversibility::HardToReverse,
+                summary: redact_summary(params),
+                taint: TaintSnapshot::from_state(taint),
+                auth_snapshot,
+            }),
+            "org.project.access"
+                if matches!(params.get("op").and_then(Value::as_str), Some("apply")) =>
+            {
+                Some(Self {
+                    agent_id: agent_id.to_owned(),
+                    work_id,
+                    surface: ActionSurface::Cloud,
+                    action: "org.project.access".to_owned(),
+                    scope: ActionScope::Production,
+                    target: params
+                        .get("planId")
+                        .and_then(Value::as_str)
+                        .map(|s| clip_chars(&redact_text(s), MAX_TARGET_CHARS))
+                        .unwrap_or_else(|| "org.project.access".to_owned()),
+                    reversible: Reversibility::HardToReverse,
+                    summary: redact_summary(params),
+                    taint: TaintSnapshot::from_state(taint),
+                    auth_snapshot,
+                })
+            }
             "project.undo" => Some(Self {
                 agent_id: agent_id.to_owned(),
                 work_id,

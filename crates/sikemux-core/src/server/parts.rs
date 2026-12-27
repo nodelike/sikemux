@@ -21,7 +21,7 @@ use super::{
     agent_vault, auto_classifier, batons, bug_reports, chief, device_view, egress_proxy,
     evidence_gate, finished, git, goal_summary, goals, harness, headless_browser, hooks, host_mode,
     host_stats, hosts, inbox, intake, layout, lifecycle, line, mail, mcp_discovery, memory, mods,
-    now, org_catalog, outside, pictures, pins, project_cards, project_mgmt, remote_image,
+    now, org_catalog, org_ops, outside, pictures, pins, project_cards, project_mgmt, remote_image,
     session_watch, settling, space, spare, stalls, swarm_safety, tailscale, tasks, tool_wal, tools,
     triggers, updates, voice, work_graph, Core,
 };
@@ -89,6 +89,7 @@ pub(crate) struct Fields {
     pub(super) exact_call_auth: sikemux_trust::ExactCallAuthGate,
     pub(super) mcp_discovery: mcp_discovery::McpDiscoveryIndex,
     pub(super) org_catalog_sync: org_catalog::sync::CatalogSync,
+    pub(super) org_ops: org_ops::OrgOps,
     pub(super) project_mgmt: project_mgmt::ProjectMgmt,
     pub(super) work_graph: work_graph::WorkGraph,
 }
@@ -150,6 +151,7 @@ pub(crate) trait Parts {
     fn exact_call_auth(&self) -> &sikemux_trust::ExactCallAuthGate;
     fn mcp_discovery(&self) -> &mcp_discovery::McpDiscoveryIndex;
     fn org_catalog_sync(&self) -> &org_catalog::sync::CatalogSync;
+    fn org_ops(&self) -> &org_ops::OrgOps;
     fn project_mgmt(&self) -> &project_mgmt::ProjectMgmt;
     fn work_graph(&self) -> &work_graph::WorkGraph;
 }
@@ -379,6 +381,10 @@ impl Parts for Core {
         &self.kept::<Fields>().org_catalog_sync
     }
 
+    fn org_ops(&self) -> &org_ops::OrgOps {
+        &self.kept::<Fields>().org_ops
+    }
+
     fn project_mgmt(&self) -> &project_mgmt::ProjectMgmt {
         &self.kept::<Fields>().project_mgmt
     }
@@ -390,7 +396,7 @@ impl Parts for Core {
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 59];
+    fn parts(&self) -> [&dyn Part; 60];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -406,7 +412,7 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 59] {
+    fn parts(&self) -> [&dyn Part; 60] {
         [
             self.harness(),
             self.headless_browser(),
@@ -463,6 +469,7 @@ impl PartCore for Core {
             self.now(),
             self.finishing(),
             self.org_catalog_sync(),
+            self.org_ops(),
             self.project_mgmt(),
             self.work_graph(),
             &super::lsp::Lsp,

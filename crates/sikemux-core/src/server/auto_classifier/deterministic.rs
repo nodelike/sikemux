@@ -553,6 +553,12 @@ fn match_always_human_gate(candidate: &ActionCandidate) -> Option<(&'static str,
             "Space/org project plan application requires human confirmation.".to_owned(),
         ));
     }
+    if candidate.action == "org.apply" || candidate.action == "org.project.access" {
+        return Some((
+            "org_plan_apply",
+            "Organization change plan application routes through org approval gates.".to_owned(),
+        ));
+    }
     let publish_markers = [
         "page.share",
         "git.push.force",
