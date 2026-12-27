@@ -9,6 +9,12 @@ final class ComposerFocus: ObservableObject {
     @Published var recent = false
 
     func request() { field?.becomeFirstResponder() }
+    /// Moves the caret to the end of the composer and raises the keyboard.
+    func requestAtEnd() {
+        guard let field else { return }
+        field.selectedRange = NSRange(location: field.attributedText.length, length: 0)
+        field.becomeFirstResponder()
+    }
     /// Where the caret sits in the draft's wire text, in UTF-16 units.
     var caret: Int? { field?.wireCaret }
     /// Empties the field, words the keyboard is still composing too.

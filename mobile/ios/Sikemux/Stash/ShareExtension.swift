@@ -74,6 +74,10 @@ enum ShareExtension {
         }
     }
 
+    static func currentLastOpenProject() -> (core: String, project: String)? {
+        lastOpenProject()
+    }
+
     private static func lastOpenProject() -> (core: String, project: String)? {
         if let lastOpen { return lastOpen }
         let scoped = Hub.shared.devices

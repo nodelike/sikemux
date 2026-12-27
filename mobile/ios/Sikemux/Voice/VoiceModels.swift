@@ -151,14 +151,24 @@ struct DictationTarget: Equatable, Sendable {
     static func ask(core: String, callId: String, agentId: String) -> DictationTarget {
         DictationTarget(core: core, composer: "ask:\(callId)", agentId: agentId.isEmpty ? nil : agentId)
     }
+
+    static func quick(core: String, project: String?, agentId: String?) -> DictationTarget {
+        DictationTarget(
+            core: core,
+            composer: "quick:\(project ?? agentId ?? "default")",
+            agentId: agentId,
+            project: project
+        )
+    }
 }
 
-/// Inline dictation session state shown inside the composer it was started in.
+/// Inline or quick dictation session state.
 struct VoiceDictationState: Equatable, Sendable {
     enum Phase: Equatable, Sendable {
         case idle
         case recording
         case polishing
+        case retryPending(PendingRetryDictation)
         case error(String, opensSettings: Bool)
     }
 
@@ -168,12 +178,21 @@ struct VoiceDictationState: Equatable, Sendable {
     var startedAt: Date?
     var partialText: String = ""
     var rmsLevel: Float = 0
+    var connectingHost: Bool = false
+    var bufferedBytes: Int = 0
+    var bufferedDurationMs: Int = 0
+    var bufferTruncated: Bool = false
 
     var isActive: Bool {
         switch phase {
         case .recording, .polishing: true
-        case .idle, .error: false
+        case .idle, .retryPending, .error: false
         }
+    }
+
+    var retryPending: PendingRetryDictation? {
+        if case .retryPending(let pending) = phase { return pending }
+        return nil
     }
 
     var elapsedMs: Int {

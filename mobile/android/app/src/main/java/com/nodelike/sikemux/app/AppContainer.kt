@@ -54,6 +54,7 @@ import com.nodelike.sikemux.stash.StashStore
 import com.nodelike.sikemux.updates.PrefsDismissedUpdateStore
 import com.nodelike.sikemux.updates.UpdateController
 import com.nodelike.sikemux.updates.createUpdateBackend
+import com.nodelike.sikemux.voice.DictationPlumbing
 import com.nodelike.sikemux.voice.VoiceStore
 import com.nodelike.sikemux.widgets.LimitsWidgetStore
 import kotlinx.coroutines.CoroutineScope
@@ -225,6 +226,7 @@ internal class AppContainer(
     val limitsWidgetStore = LimitsWidgetStore(context)
     val chatDetailStore = ChatDetailStore(context, hub, appScope)
     val voiceStore = VoiceStore(context, hub, appScope)
+    val dictation = DictationPlumbing(context, hub, voiceStore)
 
     val notifySwitch = NotifySwitch(context, hub, notifyHooks, notifyPrefs, serverAttachments::syncAllPushTokens)
 
@@ -274,9 +276,7 @@ internal class AppContainer(
         observeAccountLifecycle()
         observeNetworkAndLock()
         appScope.launch {
-            serverRegistry.planes.forEach { plane ->
-                runCatching { (plane.deviceSigner as? CoreDeviceSigner)?.prime() }
-            }
+            serverRegistry.planes.forEach { runCatching { (it.deviceSigner as? CoreDeviceSigner)?.prime() } }
             serverRegistry.loadAll()
             hub.reloadDevices()
             notifySwitch.syncWithSystem()
@@ -284,9 +284,7 @@ internal class AppContainer(
     }
 
     fun syncNotifications() {
-        appScope.launch {
-            notifySwitch.syncWithSystem()
-        }
+        appScope.launch { notifySwitch.syncWithSystem() }
     }
 
     fun startUpdatesIfNeeded() {
@@ -336,9 +334,7 @@ internal class AppContainer(
                 if (accounts != lastSignedInAccounts) {
                     lastSignedInAccounts = accounts
                     hostJoins.followAccounts(accounts)
-                    if (accounts.isNotEmpty()) {
-                        serverAttachments.syncAllPushTokens()
-                    }
+                    if (accounts.isNotEmpty()) serverAttachments.syncAllPushTokens()
                 }
                 val descriptors = registeredHostDescriptors(serverRegistry)
                 if (descriptors.isNotEmpty()) hostJoins.joinNew(descriptors)
@@ -348,19 +344,15 @@ internal class AppContainer(
 
     private fun observeNetworkAndLock() {
         appScope.launch {
-            networkMonitor.changes.collect { transition ->
-                if (transition.kind != NetworkChangeKind.Lost) serverRegistry.networkBackAll()
+            networkMonitor.changes.collect {
+                if (it.kind != NetworkChangeKind.Lost) serverRegistry.networkBackAll()
             }
         }
         appScope.launch {
-            lockStore.state.collect { lockState ->
-                router.setLocked(!lockState.isOpen && !_showcaseMode.value)
-            }
+            lockStore.state.collect { router.setLocked(!it.isOpen && !_showcaseMode.value) }
         }
         appScope.launch {
-            relayDirectory.updateRequired.collect { req ->
-                if (req != null) identityStore.goOffline()
-            }
+            relayDirectory.updateRequired.collect { if (it != null) identityStore.goOffline() }
         }
     }
 
@@ -386,6 +378,7 @@ internal class AppContainer(
             hostFiles.trimMemory()
             limitsStore.forget()
             limitsWidgetStore.forget()
+            dictation.clearOnSignOut()
             crashReports.account(null)
             crashReports.forget()
             lockStore.setEnabled(false)

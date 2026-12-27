@@ -38,6 +38,7 @@ import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.HostLive
 import com.nodelike.sikemux.home.AwayToastController
+import com.nodelike.sikemux.voice.joinDictated
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 
@@ -59,6 +60,7 @@ internal fun ChatHostScreen(
     val phoneOffline by container.hub.phoneOffline.collectAsState()
     val stash by container.stashStore.stash.collectAsState()
     val chatDetail by container.chatDetailStore.detail.collectAsState()
+    val dictationDraftTick by container.router.dictationDraftTick.collectAsState()
     val focus = remember(core, agentId) { ComposerFocus() }
 
     val keptStore =
@@ -127,6 +129,16 @@ internal fun ChatHostScreen(
         outbox.dropTaken()
         draft.takeIn()
     }
+    ConsumePendingDictationDraftEffect(
+        core = core,
+        agentId = agentId,
+        attached = chatState.attached,
+        isOpen = hostSnap.isOpen,
+        tick = dictationDraftTick,
+        router = container.router,
+        draft = draft,
+        focus = focus,
+    )
     LaunchedEffect(stashedPromptId) {
         if (stashedPromptId != null) {
             delay(STASH_TOAST_MS)
@@ -137,6 +149,9 @@ internal fun ChatHostScreen(
     val view = hostSnap.view
     val info = remember(view, agentId) { view?.chats?.firstOrNull { it.agentId == agentId } }
     val shownAgent = remember(view, agentId) { view?.inbox?.agents?.firstOrNull { it.agentId == agentId } }
+    LaunchedEffect(core, shownAgent?.project) {
+        shownAgent?.project?.let { container.dictation.targetPrefs.noteOpenProject(core, it) }
+    }
     var snoozeTick by remember(core, agentId) { mutableIntStateOf(0) }
     val nextSnoozeExpiryMs =
         remember(view, agentId, snoozeTick) { nextChatSnoozeExpiryMs(view, agentId) }
@@ -310,6 +325,28 @@ private fun rememberOutboxOverlay(outbox: Outbox): ChatOutboxOverlay =
             sending = outbox.sending,
         )
     }
+
+@Composable
+private fun ConsumePendingDictationDraftEffect(
+    core: String,
+    agentId: String,
+    attached: ChatAttached,
+    isOpen: Boolean,
+    tick: Long,
+    router: Router,
+    draft: ComposerDraft,
+    focus: ComposerFocus,
+) {
+    LaunchedEffect(core, agentId, attached, isOpen, tick, draft) {
+        if (attached != ChatAttached.Live && isOpen) return@LaunchedEffect
+        val pending = router.consumeDictationDraft(core, agentId) ?: return@LaunchedEffect
+        draft.takeIn()
+        val merged = joinDictated(draft.text, pending.text)
+        if (merged != draft.text) draft.write(merged)
+        draft.saveNow()
+        focus.request()
+    }
+}
 
 private fun offlineComposerPlaceholder(
     isOpen: Boolean,
