@@ -197,6 +197,8 @@ made for other apps.
   `SEND NOTE TO`), never a bare list of projects. The page stands in the chat's column under
   the chat's own composer, takes files dropped anywhere on it, and shows sent ones as a chat does.
 - Chat transcript text is reading text at full ink; don't mute it.
+- On phones the transcript fades out over 20 under the header and above the composer, and only on
+  a side with more to scroll to.
 - An agent's work in a chat has three levels and never a fourth: one line, the flat trace it
   opens onto in place, and one opened output under a call. Nothing opens itself, and once a
   turn settles the reader's own press decides. Chat detail (`Quiet` default, `Compact`,
