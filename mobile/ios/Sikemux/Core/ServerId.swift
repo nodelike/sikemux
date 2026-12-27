@@ -34,10 +34,7 @@ struct ServerId: Hashable, Codable, Sendable, RawRepresentable, CustomStringConv
     /// and fragments.
     static func canonicalOrigin(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        var stripped = trimmed
-        while stripped.hasSuffix("/") { stripped.removeLast() }
-        guard !stripped.isEmpty, let components = URLComponents(string: stripped) else { return nil }
+        guard !trimmed.isEmpty, let components = URLComponents(string: trimmed) else { return nil }
         guard let scheme = components.scheme?.lowercased(),
             let rawHost = components.host?.lowercased(),
             !rawHost.isEmpty
@@ -136,6 +133,13 @@ struct OrgJoinInvite: Equatable, Sendable {
     /// Canonical origin of the target self-hosted server, or `nil` for Sikemux Cloud.
     let serverOrigin: String?
     let serverId: ServerId
+
+    /// Server origin sent in `JoinOrgParams.server` so cores whose `primary()` is self-hosted
+    /// route Cloud invites strictly to Sikemux Cloud.
+    func rpcServerOrigin(targetServerId: ServerId? = nil) -> String? {
+        let resolved = targetServerId ?? serverId
+        return resolved.isCloud ? ServerId.cloudOrigin : serverOrigin
+    }
 }
 
 enum OrgJoinLinkResult: Equatable, Sendable {
@@ -175,9 +179,8 @@ enum OrgJoinLink {
             canonicalServer = canonical
         }
 
-        let fragmentToken = components.fragment?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let queryToken = items.first(where: { $0.name == "token" })?.value?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let fragmentToken = components.fragment
+        let queryToken = items.first(where: { $0.name == "token" })?.value
         let candidate = (fragmentToken?.isEmpty == false ? fragmentToken : nil) ?? queryToken
         guard let token = candidate, isValidInviteToken(token) else { return .invalidToken }
 

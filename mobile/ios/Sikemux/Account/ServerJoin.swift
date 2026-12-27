@@ -163,7 +163,10 @@ extension ServerRegistry {
         do {
             let joined = try await connection.call(
                 PhoneCall.AccountJoinOrg.self,
-                JoinOrgParams(token: invite.token, server: invite.serverOrigin)
+                JoinOrgParams(
+                    token: invite.token,
+                    server: invite.rpcServerOrigin(targetServerId: targetServerId)
+                )
             )
             Haptics.success()
             Toasts.shared.show(String(localized: "Joined \(joined.name)"))

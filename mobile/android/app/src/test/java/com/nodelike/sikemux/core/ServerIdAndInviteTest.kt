@@ -37,9 +37,13 @@ class ServerIdAndInviteTest {
         assertNull(ServerId.canonicalOrigin("javascript:alert(1)"))
         assertNull(ServerId.canonicalOrigin("file:///etc/passwd"))
         assertNull(ServerId.canonicalOrigin("https://user:pass@sikemux.fernhill.example"))
+        assertNull(ServerId.canonicalOrigin("https://@sikemux.fernhill.example"))
         assertNull(ServerId.canonicalOrigin("https://sikemux.fernhill.example/v1/auth"))
+        assertNull(ServerId.canonicalOrigin("https://sikemux.fernhill.example///"))
         assertNull(ServerId.canonicalOrigin("https://sikemux.fernhill.example?foo=bar"))
+        assertNull(ServerId.canonicalOrigin("https://sikemux.fernhill.example?"))
         assertNull(ServerId.canonicalOrigin("https://sikemux.fernhill.example#frag"))
+        assertNull(ServerId.canonicalOrigin("https://sikemux.fernhill.example#"))
     }
 
     @Test
@@ -96,24 +100,27 @@ class ServerIdAndInviteTest {
         val token = "A".repeat(43)
         val swishxId = requireNotNull(ServerId.fromOrigin("https://api.sikemux.swishx.com"))
 
+        val cloudInvite = OrgJoinInvite(token = token, serverOrigin = null, serverId = ServerId.CLOUD)
         assertEquals(
-            OrgJoinParseResult.Valid(OrgJoinInvite(token = token, serverOrigin = null, serverId = ServerId.CLOUD)),
+            OrgJoinParseResult.Valid(cloudInvite),
             OrgJoinUri.parse("sikemux://join#$token"),
         )
+        assertEquals(ServerId.CLOUD_ORIGIN, cloudInvite.rpcServerOrigin())
         assertEquals(
-            OrgJoinParseResult.Valid(OrgJoinInvite(token = token, serverOrigin = null, serverId = ServerId.CLOUD)),
+            OrgJoinParseResult.Valid(cloudInvite),
             OrgJoinUri.parse("sikemux://join?server=https%3A%2F%2Fapi.sikemux.com%2F#$token"),
         )
+        val swishxInvite =
+            OrgJoinInvite(
+                token = token,
+                serverOrigin = "https://api.sikemux.swishx.com",
+                serverId = swishxId,
+            )
         assertEquals(
-            OrgJoinParseResult.Valid(
-                OrgJoinInvite(
-                    token = token,
-                    serverOrigin = "https://api.sikemux.swishx.com",
-                    serverId = swishxId,
-                ),
-            ),
+            OrgJoinParseResult.Valid(swishxInvite),
             OrgJoinUri.parse("sikemux://join?server=https%3A%2F%2Fapi.sikemux.swishx.com%2F#$token"),
         )
+        assertEquals("https://api.sikemux.swishx.com", swishxInvite.rpcServerOrigin())
         val loopbackId = requireNotNull(ServerId.fromOrigin("http://localhost:8787"))
         assertEquals(
             OrgJoinParseResult.Valid(
@@ -153,6 +160,14 @@ class ServerIdAndInviteTest {
         assertEquals(
             OrgJoinParseResult.InvalidToken,
             OrgJoinUri.parse("sikemux://join?server=https%3A%2F%2Fapi.sikemux.swishx.com#short"),
+        )
+        assertEquals(
+            OrgJoinParseResult.InvalidToken,
+            OrgJoinUri.parse("sikemux://join#%20$token"),
+        )
+        assertEquals(
+            OrgJoinParseResult.InvalidToken,
+            OrgJoinUri.parse("sikemux://join?token=$token%20"),
         )
         assertNull(OrgJoinUri.parse("sikemux://servers"))
     }

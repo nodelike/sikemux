@@ -71,7 +71,10 @@ internal class OrgJoinHandler(
                 runCatching {
                     connection.call(
                         PhoneCall.AccountJoinOrg,
-                        JoinOrgParams(token = invite.token, server = invite.serverOrigin),
+                        JoinOrgParams(
+                            token = invite.token,
+                            server = invite.rpcServerOrigin(targetServerId),
+                        ),
                     )
                 }
             joined.fold(

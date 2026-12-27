@@ -410,14 +410,16 @@ impl Workbench {
     /// completing the join immediately if already signed in or carrying the token through sign-in.
     pub fn offer_server_for_join(&mut self, origin: String, token: String, cx: &mut Context<Self>) {
         let asked = Target::here(&self.asks).servers_discover(ServersDiscoverParams {
-            url: Some(origin),
+            url: Some(origin.clone()),
             ..Default::default()
         });
         self.report(
             asked,
             t!("This server could not be reached"),
             move |bench, found, cx| {
-                if bench.already_in(&found.server_id) {
+                if bench.already_in(&found.server_id)
+                    && discovered_matches_origin(&origin, &found.api_origin, &found.app_origin)
+                {
                     return bench.send_join_org(token, Some(found.api_origin), cx);
                 }
                 bench.overlays.adding_server =
@@ -1200,4 +1202,49 @@ pub fn stage_card(
     bench.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
     cx.notify();
     Ok(())
+}
+
+/// Ensures an unauthenticated `/v1/auth/config` response claiming an already-signed-in server's
+/// `apiOrigin` cannot bypass `Step::Trust` unless the requested origin matches the discovered
+/// `api_origin` or `app_origin`.
+fn discovered_matches_origin(requested_origin: &str, api_origin: &str, app_origin: &str) -> bool {
+    let Ok(requested) = sikemux_accounts::canonical_origin(requested_origin) else {
+        return false;
+    };
+    sikemux_accounts::canonical_origin(api_origin)
+        .ok()
+        .as_deref()
+        == Some(requested.as_str())
+        || sikemux_accounts::canonical_origin(app_origin)
+            .ok()
+            .as_deref()
+            == Some(requested.as_str())
+}
+
+#[cfg(test)]
+mod join_trust_tests {
+    use super::discovered_matches_origin;
+
+    #[test]
+    fn already_in_join_shortcut_requires_origin_match() {
+        let api = "https://api.sikemux.swishx.com";
+        let app = "https://app.sikemux.swishx.com";
+
+        assert!(discovered_matches_origin(api, api, app));
+        assert!(discovered_matches_origin(
+            "HTTPS://API.SIKEMUX.SWISHX.COM:443/",
+            api,
+            app
+        ));
+        assert!(discovered_matches_origin(app, api, app));
+
+        // Untrusted origin spoofing an already-signed-in server's apiOrigin/appOrigin must NOT match
+        assert!(!discovered_matches_origin("https://evil.example", api, app));
+        assert!(!discovered_matches_origin(
+            "http://api.sikemux.swishx.com",
+            api,
+            app
+        ));
+        assert!(!discovered_matches_origin("https://evil.example", "", ""));
+    }
 }

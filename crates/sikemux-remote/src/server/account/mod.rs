@@ -720,7 +720,9 @@ fn resolve_join_server(
     server_origin: Option<&str>,
 ) -> CoreResult<Arc<ServerContext>> {
     let Some(raw) = server_origin else {
-        return Ok(servers.primary());
+        return Ok(servers
+            .for_origin(sikemux_client::accounts::config::CLOUD_API_ORIGIN)
+            .unwrap_or_else(|| servers.primary()));
     };
     let canonical = sikemux_client::accounts::config::canonical_origin(raw)
         .map_err(|error| CoreError::from(format!("Invalid server URL: {error}")))?;
@@ -1002,5 +1004,60 @@ mod tests {
                 "invalid origin {bad:?} must error"
             );
         }
+    }
+
+    #[test]
+    fn join_org_routes_cloud_invites_to_cloud_even_when_self_hosted_is_primary() {
+        use super::super::registry::{ServerEntry, ServerRegistry};
+        use sikemux_accounts::auth_config::AuthConfig;
+        use sikemux_client::accounts::config::{ServerId, CLOUD_API_ORIGIN};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = ServerRegistry::new(Some(dir.path()), None);
+        let ee_api = "https://api.sikemux.swishx.com";
+        let ee_id = ServerId::from_origin(ee_api).expect("ee server id");
+        let oidc_cfg: AuthConfig = serde_json::from_value(serde_json::json!({
+            "provider": "oidc",
+            "apiOrigin": ee_api,
+            "appOrigin": "https://app.sikemux.swishx.com",
+            "serverName": "SwishX",
+            "oidc": {
+                "issuer": "https://login.microsoftonline.com/tenant/v2.0",
+                "authorizeUrl": "https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize",
+                "clientId": "swishx-client",
+                "scopes": ["openid", "profile", "email"],
+                "providerKind": "microsoft",
+                "label": "Microsoft"
+            }
+        }))
+        .expect("oidc auth config");
+        let ee_entry =
+            ServerEntry::from_origin(ee_api, None, Some(&oidc_cfg), true).expect("ee entry");
+        registry
+            .add_or_update(ee_entry, true)
+            .expect("make ee primary");
+        assert_eq!(registry.primary().server_id, ee_id);
+
+        // Bare Cloud join (server_origin = None) MUST route to Cloud when Cloud is registered,
+        // never leaking the Cloud token to the self-hosted primary server.
+        let bare_ctx = resolve_join_server(&registry, None).expect("routes bare join to cloud");
+        assert_eq!(bare_ctx.server_id, ServerId::cloud());
+
+        // Explicit Cloud origin also routes to Cloud, not the self-hosted primary.
+        let explicit_cloud =
+            resolve_join_server(&registry, Some(CLOUD_API_ORIGIN)).expect("routes explicit cloud");
+        assert_eq!(explicit_cloud.server_id, ServerId::cloud());
+
+        // When Cloud is removed so only the self-hosted server exists, None falls back to primary,
+        // while explicit Cloud origin strictly errors rather than leaking to self-hosted.
+        registry.remove(&ServerId::cloud()).expect("remove cloud");
+        assert_eq!(registry.primary().server_id, ee_id);
+        let sole_ctx =
+            resolve_join_server(&registry, None).expect("falls back to sole primary when no cloud");
+        assert_eq!(sole_ctx.server_id, ee_id);
+        assert!(
+            resolve_join_server(&registry, Some(CLOUD_API_ORIGIN)).is_err(),
+            "explicit Cloud origin must error when Cloud is not connected"
+        );
     }
 }
