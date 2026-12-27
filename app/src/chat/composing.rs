@@ -1950,6 +1950,64 @@ fn is_synthetic_single_model(picker: &ConfigPicker) -> bool {
     !choice.value.is_empty() && choice.label == choice.value && choice.description.is_none()
 }
 
+fn choice_count(picker: &ConfigPicker) -> usize {
+    let native = picker
+        .choices
+        .iter()
+        .filter(|choice| !choice.value.starts_with("sikemux-"))
+        .count();
+    if native > 0 {
+        native
+    } else {
+        picker.choices.len()
+    }
+}
+
+/// Picks the best launcher catalog for `provider` and optional `profile`: keeps `exact_id`
+/// whenever it is non-synthetic and non-truncated, falling back to the richest live sibling
+/// when the selected profile holds an empty, synthetic, or truncated cache.
+pub(super) fn best_model_launcher<'a>(
+    provider: &str,
+    profile: Option<&str>,
+    launchers: &'a [sikemux_view::workspace::LauncherInfo],
+) -> Option<&'a sikemux_view::workspace::LauncherInfo> {
+    let exact_id = profile.map(|profile| format!("{provider}:{profile}"));
+    let candidates: Vec<_> = launchers
+        .iter()
+        .filter_map(|launcher| {
+            (launcher.provider == provider)
+                .then_some(launcher.model.as_ref())
+                .flatten()
+                .filter(|model| !model.choices.is_empty())
+                .map(|model| {
+                    (
+                        launcher,
+                        is_synthetic_single_model(model),
+                        choice_count(model),
+                    )
+                })
+        })
+        .collect();
+    let max_count = candidates
+        .iter()
+        .filter(|(_, synthetic, _)| !*synthetic)
+        .map(|(_, _, count)| *count)
+        .max()
+        .unwrap_or(0);
+    candidates
+        .into_iter()
+        .max_by_key(|(launcher, synthetic, count)| {
+            (
+                !*synthetic,
+                count.saturating_mul(2) >= max_count,
+                exact_id.as_deref() == Some(launcher.id.as_str()),
+                *count,
+                launcher.id == provider,
+            )
+        })
+        .map(|(launcher, _, _)| launcher)
+}
+
 fn launcher_catalog<'a>(
     provider: &str,
     profile: Option<&str>,
@@ -1960,36 +2018,7 @@ fn launcher_catalog<'a>(
         .as_deref()
         .and_then(|id| launchers.iter().find(|launcher| launcher.id == id))
         .or_else(|| launchers.iter().find(|launcher| launcher.id == provider));
-    let choice_count = |picker: &ConfigPicker| -> usize {
-        let native = picker
-            .choices
-            .iter()
-            .filter(|choice| !choice.value.starts_with("sikemux-"))
-            .count();
-        if native > 0 {
-            native
-        } else {
-            picker.choices.len()
-        }
-    };
-    let model_owner = launchers
-        .iter()
-        .filter_map(|launcher| {
-            (launcher.provider == provider)
-                .then_some(launcher.model.as_ref())
-                .flatten()
-                .filter(|model| !model.choices.is_empty())
-                .map(|model| (launcher, model))
-        })
-        .max_by_key(|(launcher, model)| {
-            (
-                !is_synthetic_single_model(model),
-                choice_count(model),
-                exact_id.as_deref() == Some(launcher.id.as_str()),
-                launcher.id == provider,
-            )
-        })
-        .map(|(launcher, _)| launcher);
+    let model_owner = best_model_launcher(provider, profile, launchers);
     let model = model_owner.and_then(|launcher| launcher.model.as_ref());
     let effort = model_owner
         .and_then(|launcher| launcher.effort.as_ref())

@@ -265,54 +265,14 @@ fn browse_target(own: &str, clicked: &str) -> Option<String> {
     (clicked != own).then(|| clicked.to_owned())
 }
 
-/// Cached model choices for `provider` on a host, preferring the richest non-synthetic launcher
-/// so a stale or truncated per-profile cache never hides live models from a sibling account.
+/// Cached model choices for `provider` on a host, keeping the selected profile's catalog when
+/// healthy (non-synthetic and non-truncated) and falling back to the richest live sibling otherwise.
 fn catalog_models<'a>(
     provider: &str,
     profile: Option<&str>,
     launchers: &'a [sikemux_view::workspace::LauncherInfo],
 ) -> &'a [ConfigChoice] {
-    let exact_id = profile.map(|profile| format!("{provider}:{profile}"));
-    let is_synthetic = |choices: &[ConfigChoice]| -> bool {
-        let [choice] = choices else {
-            return false;
-        };
-        !choice.value.is_empty() && choice.label == choice.value && choice.description.is_none()
-    };
-    let choice_count = |choices: &[ConfigChoice]| -> usize {
-        let native = choices
-            .iter()
-            .filter(|choice| !choice.value.starts_with("sikemux-"))
-            .count();
-        if native > 0 {
-            native
-        } else {
-            choices.len()
-        }
-    };
-    let owner = launchers
-        .iter()
-        .filter(|launcher| {
-            launcher.provider == provider
-                && launcher
-                    .model
-                    .as_ref()
-                    .is_some_and(|model| !model.choices.is_empty())
-        })
-        .max_by_key(|launcher| {
-            let choices = launcher
-                .model
-                .as_ref()
-                .map(|model| model.choices.as_slice())
-                .unwrap_or_default();
-            (
-                !is_synthetic(choices),
-                choice_count(choices),
-                exact_id.as_deref() == Some(launcher.id.as_str()),
-                launcher.id == provider,
-            )
-        });
-    owner
+    super::composing::best_model_launcher(provider, profile, launchers)
         .and_then(|launcher| launcher.model.as_ref())
         .map(|model| model.choices.as_slice())
         .unwrap_or_default()
@@ -2314,5 +2274,75 @@ mod tests {
                 "claude-opus-5-5",
             ]
         );
+    }
+
+    #[test]
+    fn healthy_selected_profile_keeps_own_catalog_over_slightly_larger_sibling() {
+        let choice = |value: &str, label: &str| ConfigChoice {
+            value: value.to_owned(),
+            label: label.to_owned(),
+            description: None,
+            is_default: false,
+            superseded: false,
+            maker: None,
+        };
+        let launcher = |id: &str, provider: &str, choices: Vec<ConfigChoice>| LauncherInfo {
+            id: id.to_owned(),
+            provider: provider.to_owned(),
+            label: id.to_owned(),
+            permission_mode: PermissionMode::default(),
+            config_options: serde_json::Value::Null,
+            status: None,
+            model: Some(ConfigPicker {
+                id: "model".to_owned(),
+                current: String::new(),
+                choices,
+            }),
+            effort: None,
+            recent_models: Vec::new(),
+        };
+
+        // Tier difference (3 vs 4 models): selected non-truncated account keeps its own catalog.
+        let claude_launchers = vec![
+            launcher(
+                "claude:free",
+                "claude",
+                vec![
+                    choice("sonnet-free", "Sonnet"),
+                    choice("haiku-free", "Haiku"),
+                    choice("opus-free", "Opus"),
+                ],
+            ),
+            launcher(
+                "claude:max",
+                "claude",
+                vec![
+                    choice("opus-max", "Opus Max"),
+                    choice("sonnet-max", "Sonnet Max"),
+                    choice("haiku-max", "Haiku Max"),
+                    choice("opus-1m-max", "Opus 1M"),
+                ],
+            ),
+        ];
+        let free_values: Vec<&str> = catalog_models("claude", Some("free"), &claude_launchers)
+            .iter()
+            .map(|c| c.value.as_str())
+            .collect();
+        assert_eq!(free_values, vec!["sonnet-free", "haiku-free", "opus-free"]);
+
+        // Slightly different live Antigravity catalogs (9 vs 11 models): selected account wins.
+        let acct1_choices: Vec<ConfigChoice> = (1..=9)
+            .map(|i| choice(&format!("acct1-m{i}"), &format!("Acct1 Model {i}")))
+            .collect();
+        let acct2_choices: Vec<ConfigChoice> = (1..=11)
+            .map(|i| choice(&format!("acct2-m{i}"), &format!("Acct2 Model {i}")))
+            .collect();
+        let agy_launchers = vec![
+            launcher("antigravity:acct1", "antigravity", acct1_choices),
+            launcher("antigravity:acct2", "antigravity", acct2_choices),
+        ];
+        let acct1_models = catalog_models("antigravity", Some("acct1"), &agy_launchers);
+        assert_eq!(acct1_models.len(), 9);
+        assert_eq!(acct1_models[0].value, "acct1-m1");
     }
 }
