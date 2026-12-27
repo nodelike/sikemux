@@ -9,7 +9,7 @@ use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, Anchor, AnyElement, App, ClickEvent, Context, ElementId, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, RenderOnce, SharedString,
+    InteractiveElement, IntoElement, ParentElement, RenderOnce, Role, SharedString,
     StatefulInteractiveElement, Styled, Window,
 };
 use smallvec::SmallVec;
@@ -482,6 +482,9 @@ impl RenderOnce for Group {
             .children(self.actions)
             .when_some(self.fold, |heading, (folded, toggle)| {
                 heading
+                    .role(Role::Button)
+                    .aria_label(self.label.clone())
+                    .aria_expanded(!folded)
                     .hover(move |style| style.bg(t.surface_hover))
                     .clicks(move |event, window, cx| toggle(event, window, cx))
                     .child(motion::turn(
