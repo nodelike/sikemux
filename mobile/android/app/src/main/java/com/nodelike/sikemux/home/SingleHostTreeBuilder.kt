@@ -3,6 +3,8 @@ package com.nodelike.sikemux.home
 import com.nodelike.sikemux.core.AgentGroup
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.ProjectInfo
+import com.nodelike.sikemux.core.ProjectPlace
+import com.nodelike.sikemux.core.places
 import com.nodelike.sikemux.core.shownProjects
 
 fun listedInScope(
@@ -44,7 +46,7 @@ fun buildSingleHostTeams(
                 }
             }
             main.forEach { item ->
-                val key = item.project ?: item.projectName
+                val key = item.project ?: item.place?.name
                 if (!key.isNullOrBlank()) distinctProjects.add(key)
             }
             distinctProjects.size > 1
@@ -82,10 +84,10 @@ private fun collectSingleHostItems(
     flat: Boolean,
     chiefs: Set<String>,
 ): List<UnifiedItem> {
-    val projectNames = view.workspace.projects.associate { it.id to it.name }
-    val here = collectLocalHostItems(host, view, scope, provider, flat, chiefs, projectNames)
+    val places = view.places
+    val here = collectLocalHostItems(host, view, scope, provider, flat, chiefs, places)
     val seen = here.mapTo(HashSet()) { it.id }
-    val workers = collectRemoteHostItems(host, view, provider, flat, chiefs, projectNames, seen)
+    val workers = collectRemoteHostItems(host, view, provider, flat, chiefs, places, seen)
     val combined = here + workers
     if (scope == null) return combined
     val tops = topOfTree(combined.map { it.asLeaf() })
@@ -101,7 +103,7 @@ private fun collectLocalHostItems(
     provider: String,
     flat: Boolean,
     chiefs: Set<String>,
-    projectNames: Map<String, String>,
+    places: Map<String, ProjectPlace>,
 ): List<UnifiedItem> =
     view.inbox.agents
         .filter { listedInScope(scope, provider, it.project, it.cli) && (flat || it.chief != true) }
@@ -111,7 +113,7 @@ private fun collectLocalHostItems(
                 host = host,
                 lead = if (flat) null else shown.lead?.takeIf { it !in chiefs },
                 project = shown.project,
-                projectName = shown.project?.let(projectNames::get) ?: shown.projectName,
+                place = shown.project?.let(places::get) ?: shown.projectName?.let(::ProjectPlace),
                 snoozed = shown.snoozedUntil != null,
                 away = shown.snoozedUntil != null || shown.settledAt != null,
                 chiefLed = !flat && shown.lead != null && shown.lead in chiefs,
@@ -126,7 +128,7 @@ private fun collectRemoteHostItems(
     provider: String,
     flat: Boolean,
     chiefs: Set<String>,
-    projectNames: Map<String, String>,
+    places: Map<String, ProjectPlace>,
     seen: Set<String>,
 ): List<UnifiedItem> =
     view.inbox.remoteAgents
@@ -137,7 +139,7 @@ private fun collectRemoteHostItems(
                 host = host,
                 lead = if (flat) null else worker.lead?.takeIf { it !in chiefs },
                 project = worker.project,
-                projectName = worker.project?.let(projectNames::get) ?: worker.projectName,
+                place = worker.project?.let(places::get) ?: worker.projectName?.let(::ProjectPlace),
                 snoozed = worker.snoozedUntil != null,
                 away = worker.snoozedUntil != null || worker.settledAt != null,
                 chiefLed = !flat && worker.lead != null && worker.lead in chiefs,

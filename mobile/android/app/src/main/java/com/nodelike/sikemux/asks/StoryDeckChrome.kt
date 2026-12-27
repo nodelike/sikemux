@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.PersonCall
+import com.nodelike.sikemux.core.ProjectPlace
 import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.AgentInlinePill
 import com.nodelike.sikemux.design.BrandMark
@@ -31,6 +32,7 @@ import com.nodelike.sikemux.design.SikemuxChip
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
+import com.nodelike.sikemux.home.PlaceLabel
 
 @Composable
 internal fun StoryDeckProgressBar(
@@ -155,6 +157,7 @@ internal fun StoryDeckEmptyTopBar(
 @Composable
 internal fun StoryDeckMetaRow(
     call: PersonCall,
+    place: ProjectPlace?,
     crew: AskCrew,
     nowMs: Long,
     canSnooze: Boolean,
@@ -184,10 +187,23 @@ internal fun StoryDeckMetaRow(
             } else {
                 TeammateInlinePill(name = CallWords.askerLabel(call))
             }
-            Text(text = formatAgeShort(call.raisedAt, nowMs), style = typography.meta, color = palette.warn)
+            if (hasAgent && place != null) {
+                PlaceLabel(
+                    place = place,
+                    style = typography.meta,
+                    color = palette.secondary,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
+            Text(
+                text = formatAgeShort(call.raisedAt, nowMs),
+                style = typography.meta,
+                color = palette.warn,
+                maxLines = 1,
+            )
         }
         if (hasAgent) {
-            SikemuxChip(title = CallWords.OPEN_CHAT, onClick = onOpenChat)
+            SikemuxChip(title = CallWords.OPEN_CHAT, quiet = true, onClick = onOpenChat)
         }
         if (canSnooze) {
             IconActionButton(

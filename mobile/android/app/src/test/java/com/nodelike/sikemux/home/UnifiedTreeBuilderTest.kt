@@ -136,7 +136,7 @@ class UnifiedTreeBuilderTest {
 
         val ownTeam = result.teams.first()
         assertEquals(listOf("a-sike-own"), ownTeam.items.map { it.id })
-        assertEquals("sikemux", ownTeam.items.first().projectName)
+        assertEquals("sikemux", ownTeam.items.first().place?.name)
 
         val sikeTeam = result.teams[1]
         val split = byStarter(sikeTeam.items)

@@ -1,10 +1,12 @@
 package com.nodelike.sikemux.design
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
 import android.util.Log
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,33 +26,58 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import kotlin.math.roundToInt
+import android.graphics.Color as AndroidColor
 
 private const val PICTURE_CACHE_LIMIT = 16
 private const val PICTURE_CONNECT_TIMEOUT_MS = 8_000
 private const val PICTURE_READ_TIMEOUT_MS = 8_000
 private const val PICTURE_MAX_BYTES = 2 * 1024 * 1024
 
+private const val CLEAR_ALPHA = 127
+private const val CLEAR_SHARE = 20
+private const val NEAR_WHITE = 200
+
+/** [pale] is mostly near-white over nothing, so a light theme's surface would swallow it. */
+@Immutable
+class Picture(val image: ImageBitmap, val pale: Boolean)
+
+private fun Bitmap.asPicture() = Picture(asImageBitmap(), isPale())
+
+/** The Mac's rule: over a twentieth as much clear as drawn, and over half of what is drawn near-white. */
+fun Bitmap.isPale(): Boolean {
+    val pixels = IntArray(width * height)
+    getPixels(pixels, 0, width, 0, 0, width, height)
+    var seen = 0
+    var white = 0
+    for (pixel in pixels) {
+        if (AndroidColor.alpha(pixel) <= CLEAR_ALPHA) continue
+        seen++
+        if (minOf(AndroidColor.red(pixel), AndroidColor.green(pixel), AndroidColor.blue(pixel)) >= NEAR_WHITE) white++
+    }
+    return (pixels.size - seen) * CLEAR_SHARE > seen && white * 2 > seen
+}
+
 private object PictureCache {
     private val memory =
-        object : LinkedHashMap<String, ImageBitmap>(PICTURE_CACHE_LIMIT, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>): Boolean =
+        object : LinkedHashMap<String, Picture>(PICTURE_CACHE_LIMIT, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Picture>): Boolean =
                 size > PICTURE_CACHE_LIMIT
         }
 
-    fun peek(key: String): ImageBitmap? = synchronized(memory) { memory[key] }
+    fun peek(key: String): Picture? = synchronized(memory) { memory[key] }
 
     fun put(
         key: String,
-        bitmap: ImageBitmap,
+        picture: Picture,
     ) {
-        synchronized(memory) { memory[key] = bitmap }
+        synchronized(memory) { memory[key] = picture }
     }
 
     suspend fun load(
         context: Context,
         url: String,
         pixels: Int,
-    ): ImageBitmap? {
+    ): Picture? {
         val sizedUrl = sizedUrl(url, pixels)
         peek(sizedUrl)?.let { return it }
         if (url.startsWith("data:")) return decodeInline(url)?.also { put(url, it) }
@@ -61,13 +88,13 @@ private object PictureCache {
                 return@withContext it
             }
             val bytes = fetchBytes(sizedUrl) ?: return@withContext null
-            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() ?: return@withContext null
+            val picture = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asPicture() ?: return@withContext null
             runCatching {
                 file.parentFile?.mkdirs()
                 file.writeBytes(bytes)
             }
-            put(sizedUrl, bitmap)
-            bitmap
+            put(sizedUrl, picture)
+            picture
         }
     }
 
@@ -80,11 +107,11 @@ private object PictureCache {
         return "$url${sep}width=$pixels&height=$pixels&fit=scale-down&quality=100"
     }
 
-    private suspend fun decodeInline(uri: String): ImageBitmap? =
+    private suspend fun decodeInline(uri: String): Picture? =
         withContext(Dispatchers.Default) {
             runCatching {
                 val bytes = Base64.decode(uri.substringAfter(";base64,"), Base64.DEFAULT)
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asPicture()
             }.getOrNull()
         }
 
@@ -101,9 +128,9 @@ private object PictureCache {
         return File(File(context.cacheDir, "avatars"), "$hash.img")
     }
 
-    private fun decodeFile(file: File): ImageBitmap? {
+    private fun decodeFile(file: File): Picture? {
         if (!file.isFile || file.length() <= 0L) return null
-        return runCatching { BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap() }.getOrNull()
+        return runCatching { BitmapFactory.decodeFile(file.absolutePath)?.asPicture() }.getOrNull()
     }
 
     private fun fetchBytes(rawUrl: String): ByteArray? {
@@ -137,19 +164,19 @@ private object PictureCache {
 internal fun rememberPicture(
     url: String?,
     size: Dp,
-): ImageBitmap? {
+): Picture? {
     val context = LocalContext.current
     val pixels = with(LocalDensity.current) { size.toPx().roundToInt().coerceAtLeast(32) }
     val sizedKey = remember(url, pixels) { url?.let { PictureCache.sizedUrl(it, pixels) } }
-    var bitmap by remember(sizedKey) { mutableStateOf(sizedKey?.let(PictureCache::peek)) }
+    var picture by remember(sizedKey) { mutableStateOf(sizedKey?.let(PictureCache::peek)) }
 
     LaunchedEffect(url, pixels) {
         if (url.isNullOrBlank()) {
-            bitmap = null
+            picture = null
             return@LaunchedEffect
         }
         val loaded = PictureCache.load(context, url, pixels)
-        if (loaded != null) bitmap = loaded
+        if (loaded != null) picture = loaded
     }
-    return bitmap
+    return picture
 }
