@@ -510,6 +510,8 @@
   "Choose a file to encrypt in Vault": "选择要在保险库中加密的文件",
   "Choose access": "选择权限",
   "Choose agent": "选择智能体",
+  "Choose files": "选择文件",
+  "Choose files or folder": "选择文件或文件夹",
   "Choose folder": "选择文件夹",
   "Choose folder…": "选择文件夹…",
   "Choose who does the work.": "选择由谁来做。",

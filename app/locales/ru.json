@@ -510,6 +510,8 @@
   "Choose a file to encrypt in Vault": "Выберите файл для шифрования в Хранилище",
   "Choose access": "Выберите доступ",
   "Choose agent": "Выбрать агента",
+  "Choose files": "Выбрать файлы",
+  "Choose files or folder": "Выбрать файлы или папку",
   "Choose folder": "Выбрать папку",
   "Choose folder…": "Выбрать папку…",
   "Choose who does the work.": "Выберите, кто выполнит работу.",

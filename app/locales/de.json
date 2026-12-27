@@ -510,6 +510,8 @@
   "Choose a file to encrypt in Vault": "Wähle eine Datei, die im Tresor verschlüsselt wird",
   "Choose access": "Zugriff wählen",
   "Choose agent": "Agent wählen",
+  "Choose files": "Dateien auswählen",
+  "Choose files or folder": "Dateien oder Ordner auswählen",
   "Choose folder": "Ordner wählen",
   "Choose folder…": "Ordner wählen …",
   "Choose who does the work.": "Wähle, wer die Arbeit macht.",

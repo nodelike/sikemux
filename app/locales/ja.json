@@ -510,6 +510,8 @@
   "Choose a file to encrypt in Vault": "保管庫で暗号化するファイルを選択",
   "Choose access": "アクセスを選択",
   "Choose agent": "エージェントを選択",
+  "Choose files": "ファイルを選択",
+  "Choose files or folder": "ファイルまたはフォルダを選択",
   "Choose folder": "フォルダを選択",
   "Choose folder…": "フォルダを選択…",
   "Choose who does the work.": "作業を任せる相手を選択",

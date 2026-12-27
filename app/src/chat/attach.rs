@@ -667,11 +667,17 @@ impl Workbench {
         taken
     }
 
+    /// Whether the picker for `agent`'s next message offers folders: a chat on another host is
+    /// sent copies of files, and only some systems pick both at once.
+    pub fn adds_folders(&self, agent: &str, cx: &App) -> bool {
+        cx.can_select_mixed_files_and_dirs() && *self.chat_target(agent).place() == Place::This
+    }
+
     /// Opens the system's picker of files, for the next message of `agent`'s chat.
     pub fn add_files(&mut self, agent: &str, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
-            directories: false,
+            directories: self.adds_folders(agent, cx),
             multiple: true,
             prompt: None,
         });
