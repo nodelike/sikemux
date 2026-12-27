@@ -329,23 +329,14 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                 } else {
                     (None, None)
                 };
-                let is_shed_only = execution_policy
-                    == Some(sikemux_view::org_catalog::ProjectExecutionPolicy::ShedOnly);
-                let is_shed_preferred = execution_policy
-                    == Some(sikemux_view::org_catalog::ProjectExecutionPolicy::ShedPreferred);
-                let should_place = if explicit_host_set || is_shed_only {
-                    true
-                } else if target_repo_uncloned || is_shed_preferred {
-                    has_connected_peer
-                } else if requested_repo_clone.is_some() {
-                    false
-                } else {
-                    has_connected_peer
-                        && crate::git::is_git_repo(&cwd)
-                        && crate::git::Git::quick(&cwd)
-                            .trimmed(&["rev-parse", "--verify", "HEAD"])
-                            .is_ok()
-                };
+                let should_place = should_auto_place(
+                    explicit_host_set,
+                    execution_policy,
+                    has_connected_peer,
+                    target_repo_uncloned,
+                    requested_repo_clone.is_some(),
+                    &cwd,
+                );
                 Ok(PlacementLookup {
                     plan,
                     cwd,
@@ -885,6 +876,31 @@ fn woken_by_answers(mut answer: Value, reports: bool) -> Value {
     answer
 }
 
+fn should_auto_place(
+    explicit_host_set: bool,
+    execution_policy: Option<sikemux_view::org_catalog::ProjectExecutionPolicy>,
+    has_connected_peer: bool,
+    target_repo_uncloned: bool,
+    requested_repo_set: bool,
+    cwd: &Path,
+) -> bool {
+    let is_shed_only =
+        execution_policy == Some(sikemux_view::org_catalog::ProjectExecutionPolicy::ShedOnly);
+    let is_shed_preferred =
+        execution_policy == Some(sikemux_view::org_catalog::ProjectExecutionPolicy::ShedPreferred);
+    if explicit_host_set || is_shed_only {
+        true
+    } else if target_repo_uncloned || is_shed_preferred {
+        has_connected_peer
+    } else if requested_repo_set {
+        false
+    } else {
+        // Allow both git and zero-repo Work OS workspaces to auto-place on connected peers
+        // instead of requiring a local git HEAD.
+        has_connected_peer && cwd.is_dir()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1223,5 +1239,153 @@ mod tests {
             resolved_paths,
             vec![web_real.join("web-only.txt").to_string_lossy().into_owned()]
         );
+    }
+
+    #[test]
+    fn non_git_zero_repo_workspace_allows_auto_placement() {
+        use sikemux_view::org_catalog::ProjectExecutionPolicy;
+
+        let dir = tempfile::tempdir().unwrap();
+        let non_git = dir.path().join("legal-ops");
+        std::fs::create_dir_all(&non_git).unwrap();
+        assert!(!crate::git::is_git_repo(&non_git));
+        // Auto-omitted placement on a non-git directory must be allowed when a peer is connected.
+        assert!(should_auto_place(false, None, true, false, false, &non_git));
+        assert!(!should_auto_place(
+            false, None, false, false, false, &non_git
+        ));
+        // Explicit host or ShedOnly placement is always allowed even if cwd is missing.
+        assert!(should_auto_place(
+            true,
+            None,
+            false,
+            false,
+            false,
+            &dir.path().join("missing")
+        ));
+        assert!(should_auto_place(
+            false,
+            Some(ProjectExecutionPolicy::ShedOnly),
+            false,
+            false,
+            false,
+            &dir.path().join("missing")
+        ));
+        // When `repo:` was explicitly passed without `host:`, require an uncloned target repo.
+        assert!(!should_auto_place(false, None, true, false, true, &non_git));
+        assert!(should_auto_place(false, None, true, true, true, &non_git));
+    }
+
+    #[tokio::test]
+    async fn local_spawn_clamps_viewer_and_inactive_org_projects_by_path_or_id() {
+        use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+        use sikemux_wire::protocol::PermissionMode;
+
+        use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+        use crate::server::ServerCore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+
+        let mk_org_project =
+            |name: &str, role: ProjectRole, can_write: bool, org_sync_state: OrgSyncState| {
+                let folder = dir.path().join(name);
+                std::fs::create_dir_all(&folder).unwrap();
+                (
+                    folder,
+                    OrgProjectLink {
+                        org_id: "org_acme".into(),
+                        org_name: None,
+                        org_logo: None,
+                        org_project_id: format!("op_{name}"),
+                        slug: name.into(),
+                        role,
+                        can_write,
+                        can_manage: false,
+                        can_approve_production: false,
+                        git_permission: GitPermission::Read,
+                        org_sync_state,
+                        execution_policy: None,
+                        access_source: None,
+                        via_break_glass: false,
+                        vault_epoch: Some(1),
+                        last_synced_at: Some(1),
+                        paused: false,
+                        discoverable: false,
+                    },
+                )
+            };
+
+        let (viewer_dir, viewer_link) = mk_org_project(
+            "viewer-proj",
+            ProjectRole::Viewer,
+            false,
+            OrgSyncState::Active,
+        );
+        let viewer_proj = add_project(&core, AddProjectParams::at(viewer_dir))
+            .await
+            .unwrap();
+        let (revoked_dir, revoked_link) = mk_org_project(
+            "revoked-proj",
+            ProjectRole::Contributor,
+            true,
+            OrgSyncState::Revoked,
+        );
+        let revoked_proj = add_project(&core, AddProjectParams::at(revoked_dir))
+            .await
+            .unwrap();
+        let (contrib_dir, contrib_link) = mk_org_project(
+            "contrib-proj",
+            ProjectRole::Contributor,
+            true,
+            OrgSyncState::Active,
+        );
+        let contrib_proj = add_project(&core, AddProjectParams::at(contrib_dir))
+            .await
+            .unwrap();
+
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                for p in projects.iter_mut() {
+                    if p.id == viewer_proj.id {
+                        p.org_project = Some(viewer_link.clone());
+                    } else if p.id == revoked_proj.id {
+                        p.org_project = Some(revoked_link.clone());
+                    } else if p.id == contrib_proj.id {
+                        p.org_project = Some(contrib_link.clone());
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Lookup by path (the local spawn key format that previously missed clamping).
+        let viewer_path_key = viewer_proj.path.to_string_lossy().into_owned();
+        let mut mode = PermissionMode::Bypass;
+        launch::clamp_org_project_permission(&core, &viewer_path_key, &viewer_proj.path, &mut mode);
+        assert_eq!(mode, PermissionMode::WorkspaceWrite);
+
+        // Lookup by canonical project ID.
+        let mut mode = PermissionMode::Bypass;
+        launch::clamp_org_project_permission(&core, &viewer_proj.id, Path::new("/tmp"), &mut mode);
+        assert_eq!(mode, PermissionMode::WorkspaceWrite);
+
+        // Fallback lookup via cwd subdirectory when project key is unrecognized.
+        let nested = revoked_proj.path.join("subdir");
+        std::fs::create_dir_all(&nested).unwrap();
+        let mut mode = PermissionMode::Bypass;
+        launch::clamp_org_project_permission(&core, "unknown-key", &nested, &mut mode);
+        assert_eq!(mode, PermissionMode::WorkspaceWrite);
+
+        // Active contributor keeps Bypass untouched.
+        let contrib_path_key = contrib_proj.path.to_string_lossy().into_owned();
+        let mut mode = PermissionMode::Bypass;
+        launch::clamp_org_project_permission(
+            &core,
+            &contrib_path_key,
+            &contrib_proj.path,
+            &mut mode,
+        );
+        assert_eq!(mode, PermissionMode::Bypass);
     }
 }

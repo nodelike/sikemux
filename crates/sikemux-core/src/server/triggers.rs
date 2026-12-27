@@ -340,6 +340,7 @@ pub(crate) struct Triggers {
     ci_looking: Mutex<HashMap<u64, Option<bool>>>,
     ci_recently_fired: Mutex<VecDeque<(String, String, u64)>>,
     scope_keys: Mutex<cloud::ScopeKeyMap>,
+    scope_revocation_epochs: Mutex<cloud::RevocationEpochMap>,
 }
 
 struct Firing {

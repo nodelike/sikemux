@@ -1900,6 +1900,12 @@ pub(crate) async fn purge_revoked_org_project(core: &Arc<Core>, revoked: &Revoke
         &revoked.org_id,
         &revoked.org_project_id,
     );
+    super::super::triggers::cloud::revoke_org_project_trigger_keys(
+        core,
+        &revoked.org_id,
+        &revoked.org_project_id,
+        revoked.whole_org_revoked,
+    );
     core.org_catalog_sync()
         .remove_cached_project(&canonical_org, &revoked.org_project_id);
 }
@@ -2232,6 +2238,16 @@ pub(crate) async fn reconcile_cached_local(
                 continue;
             }
         }
+        let raw_org = core
+            .servers()
+            .for_org_str(&canonical_org)
+            .map(|(_, raw)| raw);
+        super::super::triggers::cloud::enforce_org_catalog_revocation_epochs(
+            core,
+            &canonical_org,
+            raw_org.as_deref(),
+            &catalog,
+        );
         let Some(outcome) = reconcile_single_org_in_workspace(
             core,
             &canonical_org,
@@ -2302,7 +2318,7 @@ pub(crate) async fn sync_all(
     let now_ms = epoch_ms();
 
     for org_id in &target_orgs {
-        let (_, _, canonical_org) = super::resolve_org_server(core, org_id)?;
+        let (_, raw_org, canonical_org) = super::resolve_org_server(core, org_id)?;
         let cached_etag = if use_etag {
             core.org_catalog_sync()
                 .etags
@@ -2363,6 +2379,12 @@ pub(crate) async fn sync_all(
             };
 
         synced_catalogs.push((canonical_org.clone(), catalog.clone()));
+        super::super::triggers::cloud::enforce_org_catalog_revocation_epochs(
+            core,
+            &canonical_org,
+            Some(&raw_org),
+            &catalog,
+        );
 
         let Some(outcome) = reconcile_single_org_in_workspace(
             core,

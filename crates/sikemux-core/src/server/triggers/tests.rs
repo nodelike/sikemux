@@ -1718,3 +1718,209 @@ async fn phase3_repo_path_rebasing_resolution_and_missing_repo_failover() {
         "host lacking repo:github.com/nodelike/not-checked-out must NACK delivery"
     );
 }
+
+#[tokio::test]
+async fn cloud_triggers_enforce_revocation_epochs_and_inactive_org_projects() {
+    use cloud::{
+        enforce_org_catalog_revocation_epochs, handle_trigger_delivery, register_scope_trigger_key,
+        revoke_org_project_trigger_keys, seal_spec, set_scope_revocation_epoch, SealedTriggerSpec,
+        TriggerTargetSpec,
+    };
+    use iroh::SecretKey;
+    use sikemux_accounts::hooks::TriggerDelivery;
+    use sikemux_accounts::triggers::{TriggerKind, TriggerTargetKind};
+    use sikemux_calls::org_catalog::{
+        BitbucketLocalMode, GitPermission, OrgCatalogProject, OrgCatalogResponse, OrgProjectStatus,
+        ProjectAccessSource, ProjectCreationPolicy, ProjectDefaultAccess, ProjectExecutionPolicy,
+        ProjectRole,
+    };
+    use sikemux_remote::server::workspace_state::WorkspaceParts;
+    use sikemux_view::device::OrgRole;
+    use sikemux_view::org_catalog::{OrgProjectLink, OrgSyncState};
+
+    use crate::server::remote_state::RemoteParts;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::ServerCore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    core.remote()
+        .stand_in(SecretKey::generate(), Some("user_rev_test"), Vec::new());
+
+    let project_dir = dir.path().join("org-rev-project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let scope_id = "project:org_acme:op_alpha";
+    let key_v1 = [0x11u8; 32];
+    let key_v3 = [0x33u8; 32];
+
+    assert!(register_scope_trigger_key(&core, scope_id, 1, key_v1));
+
+    // Raising the org revocation epoch via catalog sync must evict epoch 1 and reject re-registration.
+    let catalog = OrgCatalogResponse {
+        org_id: "org_acme".into(),
+        org_role: OrgRole::Member,
+        project_creation: ProjectCreationPolicy::EveryMember,
+        can_create_projects: true,
+        revocation_epoch: 3,
+        bitbucket_local_mode: BitbucketLocalMode::Proxy,
+        org_vcs_boundaries: Vec::new(),
+        projects: vec![OrgCatalogProject {
+            id: "op_alpha".into(),
+            org_id: "org_acme".into(),
+            slug: "alpha".into(),
+            name: "Alpha".into(),
+            description: String::new(),
+            default_access: ProjectDefaultAccess::AllMembers,
+            default_project_role: ProjectRole::Contributor,
+            execution_policy: ProjectExecutionPolicy::Any,
+            production_approval_quorum: 1,
+            status: OrgProjectStatus::Active,
+            created_by: "user_rev_test".into(),
+            created_at: "2026-12-26T00:00:00Z".into(),
+            updated_at: "2026-12-26T00:00:00Z".into(),
+            archived_at: None,
+            repos: Vec::new(),
+            effective_role: ProjectRole::Contributor,
+            can_write: true,
+            can_manage: false,
+            can_approve_production: false,
+            git_permission: GitPermission::Write,
+            access_source: ProjectAccessSource::DefaultAccess,
+            via_break_glass: false,
+            vault_epoch: 2,
+            discoverable: false,
+        }],
+    };
+    enforce_org_catalog_revocation_epochs(&core, "org_acme", None, &catalog);
+    assert!(
+        !register_scope_trigger_key(&core, scope_id, 2, [0x22u8; 32]),
+        "epoch below revocation floor must be rejected"
+    );
+    assert!(
+        register_scope_trigger_key(&core, scope_id, 3, key_v3),
+        "epoch at or above revocation floor must be accepted"
+    );
+
+    let spec = SealedTriggerSpec {
+        title: "Revocation check".into(),
+        prompt: "Run check".into(),
+        target: TriggerTargetSpec::Board {
+            project_identity: None,
+            project_folder: Some(folder.clone()),
+        },
+        local_trigger_id: None,
+        created_by_host_key: None,
+        repo_dir: None,
+    };
+
+    // 1. Delivery signed at stale epoch 1 must be ACK-dropped without creating a card.
+    let stale_sealed = seal_spec(scope_id, "trg_stale", 1, &key_v1, &spec).unwrap();
+    let stale_delivery = TriggerDelivery {
+        id: "td_stale_1".into(),
+        trigger_id: "trg_stale".into(),
+        scope_id: scope_id.into(),
+        idempotency_key: "sched:trg_stale:1".into(),
+        kind: TriggerKind::Once,
+        due_at: "2026-12-26T10:00:00Z".into(),
+        target_kind: TriggerTargetKind::Board,
+        epoch: 1,
+        sealed_spec: stale_sealed,
+        fencing_epoch: 1,
+        attempt: 1,
+        required_capabilities: Vec::new(),
+    };
+    assert!(handle_trigger_delivery(&core, stale_delivery).await);
+    assert!(
+        crate::server::board::project_view(&core, &folder)
+            .cards
+            .is_empty(),
+        "stale-epoch delivery must never create a board card"
+    );
+
+    // 2. Revoking the org project evicts epoch 3, bumps floor to 4, and blocks replay at epoch 3.
+    revoke_org_project_trigger_keys(&core, "org_acme", "op_alpha", false);
+    assert!(!register_scope_trigger_key(&core, scope_id, 3, key_v3));
+    let revoked_sealed = seal_spec(scope_id, "trg_revoked", 3, &key_v3, &spec).unwrap();
+    let revoked_delivery = TriggerDelivery {
+        id: "td_revoked_3".into(),
+        trigger_id: "trg_revoked".into(),
+        scope_id: scope_id.into(),
+        idempotency_key: "sched:trg_revoked:3".into(),
+        kind: TriggerKind::Once,
+        due_at: "2026-12-26T10:01:00Z".into(),
+        target_kind: TriggerTargetKind::Board,
+        epoch: 3,
+        sealed_spec: revoked_sealed,
+        fencing_epoch: 1,
+        attempt: 1,
+        required_capabilities: Vec::new(),
+    };
+    assert!(handle_trigger_delivery(&core, revoked_delivery).await);
+    assert!(
+        crate::server::board::project_view(&core, &folder)
+            .cards
+            .is_empty(),
+        "revoked project delivery must never execute"
+    );
+
+    // 3. Even if a personal-scope trigger targets a local project whose org link is Revoked, drop it.
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            if let Some(p) = projects.iter_mut().find(|p| p.id == project.id) {
+                p.org_project = Some(OrgProjectLink {
+                    org_id: "org_acme".into(),
+                    org_name: None,
+                    org_logo: None,
+                    org_project_id: "op_alpha".into(),
+                    slug: "alpha".into(),
+                    role: ProjectRole::Contributor,
+                    can_write: true,
+                    can_manage: false,
+                    can_approve_production: false,
+                    git_permission: GitPermission::Read,
+                    org_sync_state: OrgSyncState::Revoked,
+                    execution_policy: None,
+                    access_source: None,
+                    via_break_glass: false,
+                    vault_epoch: Some(4),
+                    last_synced_at: Some(1),
+                    paused: false,
+                    discoverable: false,
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let personal_scope = "personal:user_rev_test";
+    let key_p = [0x55u8; 32];
+    set_scope_revocation_epoch(&core, personal_scope, 1);
+    assert!(register_scope_trigger_key(&core, personal_scope, 1, key_p));
+    let inactive_sealed = seal_spec(personal_scope, "trg_inactive", 1, &key_p, &spec).unwrap();
+    let inactive_delivery = TriggerDelivery {
+        id: "td_inactive_target".into(),
+        trigger_id: "trg_inactive".into(),
+        scope_id: personal_scope.into(),
+        idempotency_key: "sched:trg_inactive:1".into(),
+        kind: TriggerKind::Once,
+        due_at: "2026-12-26T10:02:00Z".into(),
+        target_kind: TriggerTargetKind::Board,
+        epoch: 1,
+        sealed_spec: inactive_sealed,
+        fencing_epoch: 1,
+        attempt: 1,
+        required_capabilities: Vec::new(),
+    };
+    assert!(handle_trigger_delivery(&core, inactive_delivery).await);
+    assert!(
+        crate::server::board::project_view(&core, &folder)
+            .cards
+            .is_empty(),
+        "trigger targeting a revoked org project must be dropped"
+    );
+}

@@ -262,12 +262,92 @@ pub(super) fn schedule(when: &TriggerWhen) -> String {
         TriggerWhen::Webhook { .. } => t!("When its address is called").to_owned(),
         TriggerWhen::Ci { on } => t!("When CI on {branch} ends", branch = on),
         TriggerWhen::Mod { on } => t!("When {collection} changes", collection = on),
-        TriggerWhen::Mail { account, summary } => t!(
-            "When mail arrives in {account} ({summary})",
-            account = account,
-            summary = summary
-        ),
+        TriggerWhen::Mail { account, summary } => {
+            let safe_account = safe_mail_account(account);
+            let safe_summary = scrub_emails(summary);
+            let safe_summary = if safe_summary.is_empty() {
+                "new mail".to_owned()
+            } else {
+                safe_summary
+            };
+            t!(
+                "When mail arrives in {account} ({summary})",
+                account = safe_account,
+                summary = safe_summary
+            )
+        }
     }
+}
+
+fn safe_mail_account(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "mail".to_owned();
+    }
+    if trimmed.contains('@') {
+        if let Some((display, _)) = trimmed.split_once('<') {
+            let label = display.trim().trim_matches('"').trim_matches('\'').trim();
+            if !label.is_empty() && !label.contains('@') {
+                return label.to_owned();
+            }
+        }
+        return "mail account".to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn scrub_emails(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.contains('@') {
+        return trimmed.to_owned();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut first = true;
+    for token in trimmed.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        if looks_like_email_token(token) {
+            let prefix: String = token
+                .chars()
+                .take_while(|c| matches!(c, '<' | '(' | '[' | '"' | '\''))
+                .collect();
+            let rest = token.strip_prefix(prefix.as_str()).unwrap_or(token);
+            let suffix: String = rest
+                .chars()
+                .rev()
+                .take_while(|c| matches!(c, '>' | ')' | ']' | '"' | '\'' | ',' | '.' | ';' | ':'))
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            out.push_str(&prefix);
+            out.push_str("[redacted]");
+            out.push_str(&suffix);
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
+}
+
+fn looks_like_email_token(token: &str) -> bool {
+    let core = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '<' | '>' | '(' | ')' | '[' | ']' | '"' | '\'' | ',' | '.' | ';' | ':'
+        )
+    });
+    let Some((local, domain)) = core.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
 }
 
 fn every(seconds: u64) -> String {
@@ -292,4 +372,36 @@ fn clock_of(at: u64) -> String {
         .single()
         .map(|at| at.format("%-H:%M").to_string())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mail_automation_summary_never_exposes_raw_emails() {
+        let bare = schedule(&TriggerWhen::Mail {
+            account: "alice@acme.com".into(),
+            summary: "from bob@example.org about invoice".into(),
+        });
+        assert!(!bare.contains("alice@acme.com"), "leaked account: {bare}");
+        assert!(!bare.contains("bob@example.org"), "leaked summary: {bare}");
+        assert!(bare.contains("mail account"));
+        assert!(bare.contains("[redacted]"));
+
+        let named = schedule(&TriggerWhen::Mail {
+            account: "Alice Smith <alice@acme.com>".into(),
+            summary: "subject: \"urgent\" (<ceo@acme.com>,)".into(),
+        });
+        assert!(!named.contains("alice@acme.com"), "leaked account: {named}");
+        assert!(!named.contains("ceo@acme.com"), "leaked summary: {named}");
+        assert!(named.contains("Alice Smith"));
+
+        let alias = schedule(&TriggerWhen::Mail {
+            account: "work".into(),
+            summary: "label:inbox".into(),
+        });
+        assert!(alias.contains("work"));
+        assert!(alias.contains("label:inbox"));
+    }
 }
