@@ -389,6 +389,7 @@ pub struct Group {
     total: Option<usize>,
     counted: bool,
     heading_only: bool,
+    turned: Option<f32>,
     rows: SmallVec<[AnyElement; 8]>,
 }
 
@@ -404,6 +405,7 @@ impl Group {
             total: None,
             counted: false,
             heading_only: false,
+            turned: None,
             rows: SmallVec::new(),
         }
     }
@@ -447,6 +449,12 @@ impl Group {
         self.heading_only = true;
         self
     }
+
+    /// Its chevron turned to `angle`, for a heading whose turn is driven along with a move.
+    pub fn turned(mut self, angle: f32) -> Self {
+        self.turned = Some(angle);
+        self
+    }
 }
 
 impl ParentElement for Group {
@@ -488,12 +496,21 @@ impl RenderOnce for Group {
                     .aria_expanded(!folded)
                     .hover(move |style| style.bg(t.surface_hover))
                     .clicks(move |event, window, cx| toggle(event, window, cx))
-                    .child(motion::turn(
-                        format!("group-fold-{}", self.label),
-                        motion::fold_angle(!folded),
-                        motion::LANE_FOLD,
-                        icon(Icon::Chevron, 11.).text_color(t.text_tertiary),
-                    ))
+                    .child(match self.turned {
+                        Some(angle) => icon(Icon::Chevron, 11.)
+                            .text_color(t.text_tertiary)
+                            .with_transformation(gpui_kit::Transformation::rotate(
+                                gpui_kit::Radians(angle),
+                            ))
+                            .into_any_element(),
+                        None => motion::turn(
+                            format!("group-fold-{}", self.label),
+                            motion::fold_angle(!folded),
+                            motion::LANE_FOLD,
+                            icon(Icon::Chevron, 11.).text_color(t.text_tertiary),
+                        )
+                        .into_any_element(),
+                    })
             });
         div()
             .flex()

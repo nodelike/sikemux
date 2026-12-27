@@ -1,0 +1,43 @@
+# The tab rail's Pinned, Open and Recent sections: Recent folded at the foot by default, then
+# Pinned folded down beside it, all three folded, and Recent opened.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+project storefront shop
+project notes shop
+saved here "Check the overnight orders"
+saved here "Refund flow for split orders"
+saved here "Backfill the orders table"
+saved here "Slow orders query on checkout"
+saved here "Tidy the product image sizes"
+saved here "Draft the holiday banner copy"
+settle 5
+click "notes"
+settle 3
+move 700,400 0.2
+settle 1
+snap tab-rail-empty
+click "storefront"
+settle 3
+move 700,400 0.2
+settle 1
+snap tab-rail-default
+click "Pinned"
+settle 2
+move 700,400 0.2
+settle 1
+snap tab-rail-pinned-folded
+click "Open"
+settle 2
+move 700,400 0.2
+settle 1
+snap tab-rail-all-folded
+click "Open"
+settle 1
+click "Pinned"
+settle 1
+click "Recent"
+settle 2
+move 700,400 0.2
+settle 1
+snap tab-rail-recent-open
