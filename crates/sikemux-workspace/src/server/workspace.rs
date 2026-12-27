@@ -184,6 +184,9 @@ pub struct Saved {
     /// has not started yet offers the same models and efforts.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     launcher_options: BTreeMap<String, Value>,
+    /// Epoch-ms timestamp of each `launcher_options` update so live catalogs beat stale ones.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    launcher_options_at: BTreeMap<String, u64>,
     /// The model and effort the person last picked for each kind of agent, which its new
     /// chats start on.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

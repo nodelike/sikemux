@@ -1960,22 +1960,36 @@ fn launcher_catalog<'a>(
         .as_deref()
         .and_then(|id| launchers.iter().find(|launcher| launcher.id == id))
         .or_else(|| launchers.iter().find(|launcher| launcher.id == provider));
-    let model_owner = exact
-        .filter(|launcher| {
-            launcher
-                .model
-                .as_ref()
-                .is_some_and(|model| !model.choices.is_empty())
+    let choice_count = |picker: &ConfigPicker| -> usize {
+        let native = picker
+            .choices
+            .iter()
+            .filter(|choice| !choice.value.starts_with("sikemux-"))
+            .count();
+        if native > 0 {
+            native
+        } else {
+            picker.choices.len()
+        }
+    };
+    let model_owner = launchers
+        .iter()
+        .filter_map(|launcher| {
+            (launcher.provider == provider)
+                .then_some(launcher.model.as_ref())
+                .flatten()
+                .filter(|model| !model.choices.is_empty())
+                .map(|model| (launcher, model))
         })
-        .or_else(|| {
-            launchers.iter().find(|launcher| {
-                launcher.provider == provider
-                    && launcher
-                        .model
-                        .as_ref()
-                        .is_some_and(|model| !model.choices.is_empty())
-            })
-        });
+        .max_by_key(|(launcher, model)| {
+            (
+                !is_synthetic_single_model(model),
+                choice_count(model),
+                exact_id.as_deref() == Some(launcher.id.as_str()),
+                launcher.id == provider,
+            )
+        })
+        .map(|(launcher, _)| launcher);
     let model = model_owner.and_then(|launcher| launcher.model.as_ref());
     let effort = model_owner
         .and_then(|launcher| launcher.effort.as_ref())
