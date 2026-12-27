@@ -15,6 +15,8 @@ click "returns-portal"
 settle 3
 click 92,305
 settle 4
+click 930,67
+settle 2
 snap org-narrow-strip
 prefer themeId aura-day
 settle 1
@@ -23,6 +25,9 @@ prefer themeId aura-noir
 settle 1
 rclick 90,176
 settle 1
+move "Acme"
+settle 2
+move 340,418
 click "Browse Acme projects"
 settle 4
 snap org-narrow-directory

@@ -96,8 +96,9 @@ pub fn section_with(
                             .flex_1()
                             .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_baseline()
-                            .gap(SPACE_2)
+                            .gap_x(SPACE_2)
                             .when(named, |line| {
                                 line.child(
                                     ui::caps(crate::i18n::tr(&title), cx).whitespace_nowrap(),

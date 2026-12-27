@@ -24,6 +24,8 @@ prefer themeId aura-noir
 settle 1
 rclick 90,176
 settle 1
+move "Acme"
+settle 2
 snap org-actions-menu
 prefer themeId aura-day
 settle 1
@@ -42,6 +44,9 @@ key escape
 settle 1
 rclick 90,176
 settle 1
+move "Acme"
+settle 2
+move 340,418
 click "Browse Acme projects"
 settle 4
 snap org-actions-directory
