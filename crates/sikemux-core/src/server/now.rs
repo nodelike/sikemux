@@ -594,8 +594,13 @@ pub(crate) fn refs_moved(core: &Arc<Core>, path: &str) {
             .get(&path)
             .cloned()
             .unwrap_or_default();
-        let tip_moved = before.ci_asked.as_deref() != Some(tip.as_str());
-        let ask_ci = tip_moved
+        let first_read = before.ci_asked.is_none();
+        let tip_moved = before
+            .ci_asked
+            .as_deref()
+            .is_some_and(|prev| prev != tip.as_str());
+        let ask_ci = first_read
+            || tip_moved
             || before
                 .release
                 .as_ref()

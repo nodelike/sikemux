@@ -232,6 +232,11 @@ pub fn stuck(socket: &Path) -> Option<u32> {
     probe(socket, STUCK_PROBE).is_err().then_some(pid)
 }
 
+/// Waits until process `pid` has exited, up to `deadline`.
+pub fn wait_for_exit(pid: u32, deadline: Instant) -> bool {
+    platform::wait_for_exit(pid, deadline)
+}
+
 /// Ends core `pid` while it still holds the lock at `socket`: asks it to where the system can,
 /// then forces it, so a core that stopped answering cannot keep another from starting. Answers
 /// whether it is gone.

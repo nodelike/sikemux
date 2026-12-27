@@ -97,13 +97,14 @@ fn running_pid(socket: &Path) -> Option<u32> {
     probe(socket, PROBE_TIMEOUT).ok().map(|hello| hello.pid)
 }
 
-/// Whether the core at `socket` stopped within the time a core takes to settle.
-fn stopped(socket: &Path) -> bool {
+/// Whether the core at `socket` stopped, released its lock, and exited within the time a core takes to settle.
+fn stopped(socket: &Path, pid: u32) -> bool {
     let deadline = Instant::now() + SETTLE_TIMEOUT;
-    waiting::wait_until(socket, deadline, || {
-        running_pid(socket).is_none().then_some(())
+    let settled = waiting::wait_until(socket, deadline, || {
+        (running_pid(socket).is_none() && core_start::stuck(socket).is_none()).then_some(())
     })
-    .is_ok_and(|stopped| stopped.is_some())
+    .is_ok_and(|stopped| stopped.is_some());
+    settled && core_start::wait_for_exit(pid, deadline)
 }
 
 /// Starts the core, through the service that starts it at boot when there is
@@ -169,7 +170,7 @@ fn stop() -> Result<(), String> {
         Ok(Err(error)) => return Err(error.to_string()),
         Err(_) => return end_stuck(pid, &socket),
     }
-    if !stopped(&socket) {
+    if !stopped(&socket, pid) {
         return Err(format!("the core, pid {pid}, is still running"));
     }
     style::done(

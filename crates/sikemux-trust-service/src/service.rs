@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
     SetHandleInformation, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE,
-    HANDLE_FLAG_INHERIT, NO_ERROR, WAIT_OBJECT_0,
+    HANDLE_FLAG_INHERIT, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::RemoteDesktop::{WTSQueryUserToken, WTSSESSION_NOTIFICATION};
 use windows_sys::Win32::System::Services::{
@@ -501,9 +501,13 @@ impl Service {
         let user = person.user().map_err(|error| error.to_string())?;
         let mut cores = held(&self.cores);
         if let Some(running) = cores.get(&user) {
-            return Ok(Answer::Running {
-                pid: *held(&running.pid),
-            });
+            if running.is_alive() {
+                return Ok(Answer::Running {
+                    pid: *held(&running.pid),
+                });
+            }
+            running.ending.store(true, Ordering::SeqCst);
+            cores.remove(&user);
         }
         let launch = Launch {
             token: person
@@ -656,6 +660,15 @@ impl Service {
 }
 
 impl Running {
+    fn is_alive(&self) -> bool {
+        if self.ending.load(Ordering::SeqCst) {
+            return false;
+        }
+        let process = held(&self.process);
+        // SAFETY: the process handle is open; a zero timeout only polls whether it is still alive.
+        unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT }
+    }
+
     fn wait(&self) -> u32 {
         let process = held(&self.process).try_clone();
         let Ok(process) = process else {
