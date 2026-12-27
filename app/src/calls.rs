@@ -443,12 +443,12 @@ impl Cards {
         let typed = (!typed.is_empty()).then_some(typed);
         let id = call.id.clone();
         let chosen = self.chosen(call);
-        // A notice has one answer; a work request must be given one, as words alone read as a yes.
+        // A notice has one answer; a request must be given one, as words alone read as a yes.
         let only = (call.work.as_ref())
             .filter(|_| !call.is_work_request())
             .and_then(|_| call.options.first().map(|option| &option.id));
         match chosen.first().or(only) {
-            None if call.work.is_some() => None,
+            None if call.settles_on_a_pick() => None,
             None => typed.map(|words| AnswerCallParams {
                 id,
                 words: Some(words),

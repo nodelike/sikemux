@@ -35,7 +35,7 @@ pub(crate) use directory::{
 };
 pub(crate) use read::{
     batons, connected_org, folder_snapshot, heed_asking, heed_asking_sync, hosts_for_member,
-    local_folder_for_key, member_teammate, online_members, registry_teammates, tasks,
+    local_folder_for_key, member_teammate, online_members, org_member, registry_teammates, tasks,
     teammate_of_host,
 };
 pub(crate) use serve::{active_intents_for, agent_edit_paths, child_folder, serve, shared_folder};

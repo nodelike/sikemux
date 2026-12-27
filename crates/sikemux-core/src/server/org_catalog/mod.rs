@@ -679,6 +679,18 @@ pub(crate) async fn request(
                 "repos": super::project_mgmt::repos_for_server(&project).await,
             })
         }
+        OrgProjectAsk::NewProject { name, remotes } => {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err("a new project needs a name".into());
+            }
+            json!({
+                "kind": "create_project",
+                "name": name,
+                "slug": super::project_mgmt::slugify_name(name),
+                "repos": requests::with_remotes(Vec::new(), remotes)?,
+            })
+        }
         OrgProjectAsk::AttachRepo {
             project_id,
             target_project_id,

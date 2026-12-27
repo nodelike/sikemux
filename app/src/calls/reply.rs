@@ -300,7 +300,7 @@ fn composer_binding(
                 .into_iter()
                 .next()
                 .and_then(|opt_id| call.options.iter().find(|opt| opt.id == opt_id));
-            if call.is_work_request() {
+            if call.is_work_request() || call.is_org_project_request() {
                 let armed = cards.read(cx).effective_pick(call);
                 let sum = armed
                     .filter(|_| has_text || file_count > 0)
@@ -470,8 +470,8 @@ impl Workbench {
         let Some((_, call)) = self.call_at(id) else {
             return;
         };
-        if call.work.is_some() {
-            return self.take_work_call(id, None, window, cx);
+        if call.settles_on_a_pick() {
+            return self.take_request_call(id, None, window, cx);
         }
         let call = call.clone();
         let explicit = self.calls.read(cx).chosen(&call).into_iter().next();
@@ -557,9 +557,9 @@ impl Workbench {
         self.commit_call_undoable(params, toast, cx);
     }
 
-    /// Answers a call about a teammate's work request with `option`, or the one Return takes, and
+    /// Answers a call about a teammate's request with `option`, or the one Return takes, and
     /// the note in its composer. It always names an option: the core reads words alone as a yes.
-    pub(crate) fn take_work_call(
+    pub(crate) fn take_request_call(
         &mut self,
         id: &str,
         option: Option<&str>,
@@ -581,6 +581,8 @@ impl Workbench {
             .and_then(|person| person.name.split_whitespace().next())
             .unwrap_or_default();
         let toast = match (call.is_work_request(), picked.id.as_str()) {
+            (_, "approve") if call.is_org_project_request() => t!("Approved").to_owned(),
+            (_, "reject") if call.is_org_project_request() => t!("Rejected").to_owned(),
             (false, _) => t!("Marked as seen").to_owned(),
             (true, "research") => t!("Taken as research · @Chief has the task").to_owned(),
             (true, "build") => t!("Taken as a build · @Chief has the task").to_owned(),

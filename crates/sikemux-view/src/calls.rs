@@ -392,6 +392,11 @@ impl PersonCall {
         self.org_project_request.is_some()
     }
 
+    /// Whether an option settles this at once, so words alone are never its answer.
+    pub fn settles_on_a_pick(&self) -> bool {
+        self.work.is_some() || self.org_project_request.is_some()
+    }
+
     pub fn can_forward(&self) -> bool {
         self.state == CallState::Open
             && self.tab.is_none()

@@ -487,17 +487,22 @@ pub(crate) fn hosts_for_member(core: &Core, org: &str, member: &str) -> Vec<Stri
 }
 
 pub(crate) fn member_teammate(core: &Core, org: &str, member: &str) -> Option<Teammate> {
+    org_member(core, org, member).filter(|found| !found.you)
+}
+
+/// Who `member` of `org` is, the person themselves too.
+pub(crate) fn org_member(core: &Core, org: &str, member: &str) -> Option<Teammate> {
     if let Some(registry) = core.peer().registry.locked().as_ref() {
         for list in &registry.orgs {
             if !shares::orgs_equal(core, &list.org, org) {
                 continue;
             }
-            if let Some(found) = list.members.iter().find(|m| m.id == member && !m.you) {
+            if let Some(found) = list.members.iter().find(|m| m.id == member) {
                 return Some(Teammate {
                     member: found.id.clone(),
                     name: found.name.clone(),
                     picture: found.image_url.clone(),
-                    you: false,
+                    you: found.you,
                 });
             }
         }

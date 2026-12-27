@@ -8,14 +8,15 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use sikemux_calls::org_catalog::{
     OrgCatalogApproveRequestParams, OrgCatalogApproveRequestResponse,
-    OrgCatalogListOrgRequestsParams, OrgCatalogListOrgRequestsResponse,
+    OrgCatalogListOrgRequestsParams, OrgCatalogListOrgRequestsResponse, OrgCatalogListParams,
     OrgCatalogRejectRequestParams, OrgCatalogRejectRequestResponse, OrgCatalogResponse,
-    OrgProjectRequest, OrgProjectRequestCall, ProjectRequestKind, ProjectRequestStatus,
-    ProjectRole,
+    OrgDirectoryProject, OrgProjectRequest, OrgProjectRequestCall, ProjectRequestKind,
+    ProjectRequestStatus, ProjectRole, ProposedProjectRepo,
 };
 use sikemux_repo::server::person_calls::{self, OrgProjectRequestAsk, ORG_PROJECT_REQUEST};
 use sikemux_view::calls::{CallResult, PersonCall};
 use sikemux_view::device::OrgRole;
+use sikemux_view::teammates::Teammate;
 
 use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::WorkspaceParts;
@@ -55,7 +56,13 @@ pub async fn list_org_requests(
             .join("&");
         format!("/project-requests?{qs}")
     };
-    as_host_for_org(core, &params.org_id, Method::GET, &suffix, None).await
+    let mut listed: OrgCatalogListOrgRequestsResponse =
+        as_host_for_org(core, &params.org_id, Method::GET, &suffix, None).await?;
+    for request in &mut listed.requests {
+        request.requester =
+            crate::server::peer::org_member(core, &params.org_id, &request.requested_by_member_id);
+    }
+    Ok(listed)
 }
 
 /// Approves a pending org project request via
@@ -67,6 +74,14 @@ pub async fn approve_request(
 ) -> CoreResult<OrgCatalogApproveRequestResponse> {
     let (_, _, canonical_org) = resolve_org_server(core, &params.org_id)?;
     let request_id = validate_path_segment("requestId", &params.request_id)?;
+    let mut params = params;
+    if !params.add_remotes.is_empty() {
+        let kept = params.repos.take().unwrap_or_default();
+        params.repos = Some(with_remotes(kept, &params.add_remotes)?);
+    }
+    if let (None, Some(name)) = (&params.slug, &params.name) {
+        params.slug = Some(super::super::project_mgmt::slugify_name(name));
+    }
     let body = build_approve_request_body(&params);
     let suffix = format!("/project-requests/{request_id}/approve");
     let response: OrgCatalogApproveRequestResponse =
@@ -105,6 +120,36 @@ pub async fn reject_request(
     settle_org_project_request_ask(core, &canonical_org, &request_id, CallResult::Heard);
     sync::wake(core);
     Ok(response)
+}
+
+/// `repos` with the repositories `links` point to after them, each under a name of its own.
+pub(crate) fn with_remotes(
+    mut repos: Vec<ProposedProjectRepo>,
+    links: &[String],
+) -> CoreResult<Vec<ProposedProjectRepo>> {
+    let mut names: HashSet<String> = repos.iter().map(|repo| repo.alias.clone()).collect();
+    for link in links.iter().map(|link| link.trim()) {
+        let known = super::normalize_remote_with_ssh_fallback(link);
+        let (slug, Some(provider)) = super::parse_remote_metadata_from_normalized(&known) else {
+            return Err(format!("{link} is not a link to a repository").into());
+        };
+        let held = (repos.iter())
+            .any(|repo| super::normalize_remote_with_ssh_fallback(&repo.remote_url) == known);
+        if held {
+            continue;
+        }
+        let remote_url = super::canonical_remote_url_for_ee(link, &known);
+        let name = super::derive_repo_alias(None, None, slug.as_deref(), &remote_url);
+        repos.push(ProposedProjectRepo {
+            alias: super::unique_repo_alias(&name, &mut names),
+            provider,
+            remote_url,
+            default_branch: None,
+            is_primary: None,
+            project_hash: None,
+        });
+    }
+    Ok(repos)
 }
 
 fn build_approve_request_body(params: &OrgCatalogApproveRequestParams) -> Value {
@@ -274,7 +319,23 @@ pub(crate) async fn sync_org_project_request_asks(
         }
     };
 
-    reconcile_org_project_request_asks(core, canonical_org, catalog, &response.requests);
+    let requests = response.requests;
+    // An approver's own catalog leaves out the projects they are not on.
+    let unnamed = requests.iter().any(|request| {
+        (request.target_project_id.as_deref())
+            .is_some_and(|id| !catalog.projects.iter().any(|project| project.id == id))
+    });
+    let known = match unnamed {
+        true => {
+            let org_id = canonical_org.to_owned();
+            super::directory(core, OrgCatalogListParams { org_id })
+                .await
+                .map(|directory| directory.projects)
+                .unwrap_or_default()
+        }
+        false => Vec::new(),
+    };
+    reconcile_org_project_request_asks(core, canonical_org, catalog, &known, &requests);
 }
 
 /// Pure reconciliation of pending org project requests into Core's `person_calls` Asks feed:
@@ -283,6 +344,7 @@ pub(crate) fn reconcile_org_project_request_asks(
     core: &Core,
     canonical_org: &str,
     catalog: &OrgCatalogResponse,
+    known: &[OrgDirectoryProject],
     requests: &[OrgProjectRequest],
 ) {
     let prefix = org_project_request_org_prefix(canonical_org);
@@ -293,12 +355,10 @@ pub(crate) fn reconcile_org_project_request_asks(
         return;
     }
 
-    let org_name = core
-        .servers()
-        .shown_orgs()
-        .into_iter()
-        .find(|org| super::sync::org_ids_match(&org.id, canonical_org))
-        .map(|org| org.name);
+    let shown = (core.servers().shown_orgs().into_iter())
+        .find(|org| super::sync::org_ids_match(&org.id, canonical_org));
+    let org_id = (shown.as_ref()).map_or_else(|| canonical_org.to_owned(), |org| org.id.clone());
+    let org_name = shown.map(|org| org.name);
     let can_add_repo_rules = matches!(catalog.org_role, OrgRole::Owner | OrgRole::Admin);
     let local_projects = core.workspaces().projects();
 
@@ -314,11 +374,11 @@ pub(crate) fn reconcile_org_project_request_asks(
             crate::server::peer::member_teammate(core, canonical_org, &req.requested_by_member_id);
         let requester = from_person.as_ref().map(|person| person.name.clone());
         let target_project_name = req.target_project_id.as_deref().and_then(|pid| {
-            catalog
-                .projects
-                .iter()
-                .find(|project| project.id == pid)
-                .map(|project| project.name.clone())
+            let on_it = catalog.projects.iter().map(|on| (&on.id, &on.name));
+            let known = known.iter().map(|known| (&known.id, &known.name));
+            (on_it.chain(known))
+                .find(|(id, _)| *id == pid)
+                .map(|(_, name)| name.clone())
         });
         let local_project_path = resolve_local_project_path(
             &local_projects,
@@ -331,10 +391,12 @@ pub(crate) fn reconcile_org_project_request_asks(
             requester.as_deref(),
             target_project_name.as_deref(),
         );
-        let asker_name = requester
-            .clone()
-            .or_else(|| org_name.clone())
-            .unwrap_or_else(|| "Org request".to_owned());
+        let from_person = from_person.unwrap_or_else(|| Teammate {
+            member: req.requested_by_member_id.clone(),
+            name: "A teammate".to_owned(),
+            picture: None,
+            you: false,
+        });
         let context = req
             .reason
             .as_deref()
@@ -343,7 +405,7 @@ pub(crate) fn reconcile_org_project_request_asks(
             .map(str::to_owned);
 
         let metadata = OrgProjectRequestCall {
-            org_id: canonical_org.to_owned(),
+            org_id: org_id.clone(),
             org_name: org_name.clone(),
             request_id: req.id.clone(),
             kind: req.kind,
@@ -373,8 +435,8 @@ pub(crate) fn reconcile_org_project_request_asks(
                 headline,
                 question,
                 context,
-                asker_name,
-                from_person,
+                asker_name: from_person.name.clone(),
+                from_person: Some(from_person),
                 metadata,
             },
         );
@@ -431,52 +493,46 @@ fn format_request_ask_copy(
     let in_org = org_name
         .map(|name| format!(" in {name}"))
         .unwrap_or_default();
-    let repo_note = match req.proposed_repos.as_slice() {
-        [] => String::new(),
-        [only] => format!(" with repo `{}`", only.alias),
-        many => format!(" with {} repos", many.len()),
+    let repos = match req.proposed_repos.as_slice() {
+        [only] => only.alias.clone(),
+        many => format!("{} repositories", many.len()),
     };
+    let target = target_project_name.unwrap_or("a project");
 
     match req.kind {
         ProjectRequestKind::CreateProject => {
-            let label = req
-                .proposed_name
-                .as_deref()
+            let name = (req.proposed_name.as_deref())
                 .or(req.proposed_slug.as_deref())
-                .unwrap_or("new project");
-            let title = "Org project request".to_owned();
-            let headline = format!("Create project \"{label}\"");
-            let question =
-                format!("{who} requested creating org project \"{label}\"{in_org}{repo_note}.");
-            (title, headline, question)
-        }
-        ProjectRequestKind::AttachRepo => {
-            let target = target_project_name
-                .or(req.target_project_id.as_deref())
-                .unwrap_or("an org project");
-            let title = "Attach repo request".to_owned();
-            let headline = match req.proposed_repos.as_slice() {
-                [only] => format!("Attach `{}` to \"{target}\"", only.alias),
-                many => format!("Attach {} repos to \"{target}\"", many.len()),
+                .unwrap_or("a project");
+            let with = match req.proposed_repos.len() {
+                0 => String::new(),
+                _ => format!(", with {repos}"),
             };
-            let question =
-                format!("{who} requested attaching repos to \"{target}\"{in_org}{repo_note}.");
-            (title, headline, question)
+            (
+                format!("Create {name}"),
+                format!("Create {name}?"),
+                format!("{who} asked to create {name}{in_org}{with}."),
+            )
         }
+        ProjectRequestKind::AttachRepo => (
+            format!("Add {repos} to {target}"),
+            format!("Add {repos} to {target}?"),
+            format!("{who} asked to add {repos} to {target}{in_org}."),
+        ),
         ProjectRequestKind::AccessProject => {
-            let target = target_project_name
-                .or(req.target_project_id.as_deref())
-                .unwrap_or("an org project");
-            let role = req.requested_role.map(role_label).unwrap_or("member");
-            let title = "Project access request".to_owned();
-            let headline = format!("Grant {role} access to \"{target}\"");
-            let question = format!("{who} requested {role} access to \"{target}\"{in_org}.");
-            (title, headline, question)
+            let role = (req.requested_role)
+                .map(|role| format!(" as {}", role_label(role)))
+                .unwrap_or_default();
+            (
+                format!("Access to {target}{role}"),
+                format!("Let {who} into {target}{role}?"),
+                format!("{who} asked for access to {target}{in_org}{role}."),
+            )
         }
         ProjectRequestKind::Unknown => (
-            "Org project request".to_owned(),
-            "Org project request".to_owned(),
-            format!("{who} submitted a project request{in_org}."),
+            "Project request".to_owned(),
+            "Project request".to_owned(),
+            format!("{who} sent a project request{in_org}."),
         ),
     }
 }
@@ -641,6 +697,7 @@ mod tests {
             created_at: "2026-12-27T00:00:00Z".into(),
             decided_at: None,
             can_decide,
+            requester: None,
         }
     }
 
@@ -704,6 +761,7 @@ mod tests {
             description: Some("Updated".into()),
             default_access: Some(ProjectDefaultAccess::AllMembers),
             discoverable: Some(true),
+            add_remotes: Vec::new(),
             repos: Some(vec![ProposedProjectRepo {
                 alias: "billing-api".into(),
                 provider: GitProvider::Github,
@@ -757,6 +815,7 @@ mod tests {
             &core,
             "org_acme",
             &pm_catalog,
+            &[],
             &[req_create, req_forbidden],
         );
 
@@ -778,7 +837,7 @@ mod tests {
         assert!(!first.can_forward());
 
         // Reconciling with an empty queue withdraws the ask immediately.
-        reconcile_org_project_request_asks(&core, "org_acme", &pm_catalog, &[]);
+        reconcile_org_project_request_asks(&core, "org_acme", &pm_catalog, &[], &[]);
         let still_open = core
             .person_calls()
             .shown()

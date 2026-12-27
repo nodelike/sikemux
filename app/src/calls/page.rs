@@ -5,6 +5,7 @@ mod actions;
 mod chat_rows;
 mod header;
 mod opened;
+mod org_request;
 mod queue;
 mod snooze;
 mod story;
@@ -236,14 +237,14 @@ impl Page {
             }
         }
         match key {
-            "enter" if open.work.is_some() => {
+            "enter" if open.settles_on_a_pick() => {
                 let id = open.id.clone();
-                let _ = self
-                    .bench
-                    .update(cx, |bench, cx| bench.take_work_call(&id, None, window, cx));
+                let _ = self.bench.update(cx, |bench, cx| {
+                    bench.take_request_call(&id, None, window, cx)
+                });
                 cx.stop_propagation();
             }
-            "space" if open.work.is_some() => {}
+            "space" if open.settles_on_a_pick() => {}
             "enter" => {
                 if composer_busy {
                     let owner = reply::owner(&open.id);
@@ -736,8 +737,9 @@ pub(crate) fn takes_files(
 }
 
 pub(crate) fn reply_hint(call: &PersonCall, chosen: &[String]) -> SharedString {
-    if let (true, Some(person)) = (call.is_work_request(), &call.from_person) {
-        let who = person.name.split_whitespace().next().unwrap_or_default();
+    let request = call.is_work_request() || call.is_org_project_request();
+    if let (true, Some(person)) = (request, &call.from_person) {
+        let who = work::first_name(&person.name);
         return t!("Add a note for {who} (optional)…", who = who).into();
     }
     let worded = call.options.is_empty();

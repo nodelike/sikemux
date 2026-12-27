@@ -2148,13 +2148,13 @@ pub fn raise_org_project_request(core: &Core, ask: OrgProjectRequestAsk) -> Stri
                 CallOption {
                     id: "approve".to_owned(),
                     label: "Approve".to_owned(),
-                    detail: Some("Approve this org project request as submitted".to_owned()),
+                    detail: None,
                     picture: None,
                 },
                 CallOption {
                     id: "reject".to_owned(),
                     label: "Reject".to_owned(),
-                    detail: Some("Reject this request".to_owned()),
+                    detail: None,
                     picture: None,
                 },
             ],

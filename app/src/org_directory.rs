@@ -1,14 +1,15 @@
 //! An organization's projects, open to the person or not: finding one, asking to be let in, or
 //! picking the one a project on this computer belongs to.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::rc::Rc;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px, AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::layout::ActivateProjectParams;
@@ -33,26 +34,32 @@ use crate::workbench::Workbench;
 /// The core refuses a shorter reason, since the audit log keeps it.
 const SHORTEST_REASON: usize = 5;
 /// Six rows and half of the next, so a longer list shows that it scrolls.
-const LIST_HEIGHT: f32 = 358.;
+pub(crate) const LIST_HEIGHT: f32 = 358.;
 
 /// What the list is open for.
 #[derive(Clone, PartialEq)]
 pub(crate) enum Purpose {
     Browse,
+    /// What people ask of the org, beside its projects.
+    Requests,
     /// Picking the org project this local project is.
     Link(String),
 }
 
 /// An organization's projects, while they are open over the window.
 pub struct Directory {
-    place: Place,
-    org_id: String,
-    org: String,
+    pub(crate) place: Place,
+    pub(crate) org_id: String,
+    pub(crate) org: String,
     purpose: Purpose,
     query: Entity<InputState>,
     /// What the server answered, once it has.
-    read: Option<Result<OrgDirectory, String>>,
-    busy: HashSet<String>,
+    pub(crate) read: Option<Result<OrgDirectory, String>>,
+    /// What people asked for, once the server has said.
+    pub(crate) requests: Option<Result<Rc<Vec<OrgProjectRequest>>, String>>,
+    /// The requests that waited on the person when the list was last read.
+    pub(crate) followed: BTreeSet<String>,
+    pub(crate) busy: HashSet<String>,
     /// The project an admin is letting themselves into, and why.
     entering: Option<(String, Entity<InputState>)>,
     /// The project picked while the rail does not have it yet.
@@ -61,6 +68,31 @@ pub struct Directory {
 }
 
 impl Directory {
+    pub(crate) fn shows_requests(&self) -> bool {
+        self.purpose == Purpose::Requests
+    }
+
+    /// Whether the org's own projects and requests are shown, rather than picked from.
+    pub(crate) fn browses(&self) -> bool {
+        !matches!(self.purpose, Purpose::Link(_))
+    }
+
+    /// The name of the org's project `id`, when the person can see it.
+    pub(crate) fn project_name(&self, id: &str) -> Option<String> {
+        let read = self.read.as_ref()?.as_ref().ok()?;
+        let project = read.projects.iter().find(|project| project.id == id)?;
+        Some(project.name.clone())
+    }
+
+    /// Whether this is still the list opened with `query` as its search.
+    pub(crate) fn is(&self, query: &Entity<InputState>) -> bool {
+        self.query == *query
+    }
+
+    pub(crate) fn search(&self) -> Entity<InputState> {
+        self.query.clone()
+    }
+
     fn found(&self, query: &str) -> Vec<&OrgDirectoryProject> {
         let Some(Ok(directory)) = &self.read else {
             return Vec::new();
@@ -135,12 +167,15 @@ impl Workbench {
             purpose,
             query,
             read: None,
+            requests: None,
+            followed: crate::org_requests::asked_in(self, org_id),
             busy: HashSet::new(),
             entering: None,
             opening: None,
             _typed: typed,
         });
         self.read_directory(cx);
+        self.read_requests(cx);
         cx.notify();
     }
 
@@ -167,7 +202,15 @@ impl Workbench {
 
     /// The open list, unless it was closed or opened again since `query` was its search.
     fn directory_of(&mut self, query: &Entity<InputState>) -> Option<&mut Directory> {
-        (self.overlays.org_directory.as_mut()).filter(|open| open.query == *query)
+        (self.overlays.org_directory.as_mut()).filter(|open| open.is(query))
+    }
+
+    /// Shows the org's projects, or what people ask of it.
+    pub(crate) fn show_directory(&mut self, purpose: Purpose, cx: &mut Context<Self>) {
+        if let Some(open) = self.overlays.org_directory.as_mut() {
+            open.purpose = purpose;
+            cx.notify();
+        }
     }
 
     fn close_directory(&mut self, cx: &mut Context<Self>) {
@@ -419,7 +462,7 @@ fn row(
                         .tooltip(t!("Your project has no repository with a remote to add")),
                 })
             }
-            Purpose::Browse => ends.child(
+            Purpose::Browse | Purpose::Requests => ends.child(
                 small("open", t!("Open").to_owned(), Variant::Outline).on_click({
                     let id = id.clone();
                     cx.listener(move |bench, _, _, cx| bench.open_org_project(&id, cx))
@@ -521,46 +564,51 @@ fn entering_block(reason: &Entity<InputState>, cx: &mut Context<Workbench>) -> A
         .into_any_element()
 }
 
+/// The list's place while there is nothing to list in it.
+pub(crate) fn blank(icon: Icon, title: String, why: Option<String>) -> AnyElement {
+    let state = ui::EmptyState::new(icon, title);
+    centred(match why {
+        Some(why) => state.why(why),
+        None => state,
+    })
+}
+
+/// The list's place while it is being read.
+pub(crate) fn reading(cx: &App) -> AnyElement {
+    centred(ui::working(16., Tokens::get(cx).text_tertiary))
+}
+
+fn centred(held: impl IntoElement) -> AnyElement {
+    div()
+        .h(px(200.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(held)
+        .into_any_element()
+}
+
 pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
     let open = bench.overlays.org_directory.as_ref()?;
     let t = Tokens::get(cx).clone();
     let admin = crate::servers::is_org_admin(bench, &open.org_id);
     let remote = match &open.purpose {
-        Purpose::Browse => false,
+        Purpose::Browse | Purpose::Requests => false,
         Purpose::Link(id) => bench.project_on(&open.place, id).is_some_and(has_remote),
     };
     let query = open.query.read(cx).value();
     let found = open.found(&query);
-    let empty = |icon, title: String, why: Option<String>| {
-        let state = ui::EmptyState::new(icon, title);
-        div()
-            .h(px(200.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(match why {
-                Some(why) => state.why(why),
-                None => state,
-            })
-            .into_any_element()
-    };
     let list = match &open.read {
-        None => div()
-            .h(px(200.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(ui::working(16., t.text_tertiary))
-            .into_any_element(),
-        Some(Err(why)) => empty(
+        None => reading(cx),
+        Some(Err(why)) => blank(
             Icon::Warning,
             t!("Couldn't read {org}'s projects", org = open.org),
             Some(why.clone()),
         ),
         Some(Ok(_)) if found.is_empty() && !query.trim().is_empty() => {
-            empty(Icon::Search, t!("Nothing matches").to_owned(), None)
+            blank(Icon::Search, t!("Nothing matches").to_owned(), None)
         }
-        Some(Ok(_)) if found.is_empty() => empty(
+        Some(Ok(_)) if found.is_empty() => blank(
             Icon::Folder,
             t!("No projects to show").to_owned(),
             Some(t!(
@@ -585,7 +633,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
             .into_any_element(),
     };
     let title = match &open.purpose {
-        Purpose::Browse => t!("{org} projects", org = open.org),
+        Purpose::Browse | Purpose::Requests => t!("{org} projects", org = open.org),
         Purpose::Link(project) => {
             let name = &bench.project_on(&open.place, project)?.name;
             t!(
@@ -598,8 +646,13 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
     let body = dialog::marked_body()
         .pt(SPACE_2)
         .gap(SPACE_2)
-        .child(ui::Field::new(&open.query).icon(Icon::Search))
-        .child(list)
+        .children(crate::org_requests::tabs(open, admin, cx))
+        .map(|body| match open.purpose {
+            Purpose::Requests => body.child(crate::org_requests::queue(open, cx)),
+            _ => body
+                .child(ui::Field::new(&open.query).icon(Icon::Search))
+                .child(list),
+        })
         .into_any_element();
     let this = cx.entity();
     let close: dialog::Answer = {

@@ -58,6 +58,7 @@ mod opened_task;
 mod opening;
 mod org_directory;
 mod org_projects;
+mod org_requests;
 mod org_sharing;
 mod overlays;
 mod overload;

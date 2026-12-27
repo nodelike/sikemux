@@ -7,7 +7,7 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, AnyElement, App, Div, Entity, FocusHandle, FontWeight, HighlightStyle, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, RenderOnce, Role,
-    SharedString, StatefulInteractiveElement, Styled, StyledText, Subscription, Window,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledText, Subscription, Window,
 };
 
 use super::{icon, text, Clicks as _};
@@ -124,27 +124,45 @@ pub(crate) fn hinted_foot(note: impl IntoElement, cx: &App) -> Div {
 
 /// A one-line field of a sheet's body, under its name, in the mono face for what the machine
 /// reads, such as a command or a URL.
-pub(crate) fn field(name: &'static str, input: &Entity<InputState>, mono: bool, cx: &App) -> Div {
+pub(crate) fn field(
+    name: impl Into<SharedString>,
+    input: &Entity<InputState>,
+    mono: bool,
+    cx: &App,
+) -> Div {
     let t = Tokens::get(cx);
     div()
         .flex()
         .flex_col()
         .gap(SPACE_1H)
         .child(text(name, TEXT_XS, FontWeight::MEDIUM).text_color(t.text_secondary))
-        .child(
-            div()
-                .h(px(32.))
-                .px(SPACE_2H)
-                .flex()
-                .items_center()
-                .border(crate::theme::border())
-                .border_color(t.border_strong)
-                .rounded(radius_2())
-                .bg(t.surface_sunken)
-                .text_size(crate::theme::ui_text(TEXT_XS))
-                .when(mono, |field| field.font_family(theme::mono_font()))
-                .child(Input::new(input).appearance(false)),
-        )
+        .child(boxed(input, mono, cx))
+}
+
+/// The box of a [`field`], where what is around it already says what it takes.
+pub(crate) fn boxed(input: &Entity<InputState>, mono: bool, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    div()
+        .h(px(32.))
+        .px(SPACE_2H)
+        .flex()
+        .items_center()
+        .border(crate::theme::border())
+        .border_color(t.border_strong)
+        .rounded(radius_2())
+        .bg(t.surface_sunken)
+        .text_size(crate::theme::ui_text(TEXT_XS))
+        .when(mono, |field| field.font_family(theme::mono_font()))
+        .child(Input::new(input).appearance(false))
+}
+
+/// A part of a sheet that is more than one box, under its name.
+pub(crate) fn group(name: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(SPACE_2)
+        .child(text(name, TEXT_XS, FontWeight::MEDIUM).text_color(Tokens::get(cx).text_secondary))
 }
 
 /// What Escape does, as a foot's note says it.
@@ -169,6 +187,21 @@ pub(crate) fn marked_body() -> Div {
         .pb(SPACE_3H)
         .flex()
         .flex_col()
+}
+
+/// A sheet's body that scrolls once it is `tallest`, or once the window has no more room.
+#[derive(IntoElement)]
+pub(crate) struct LongBody {
+    pub body: Stateful<Div>,
+    pub tallest: Pixels,
+}
+
+impl RenderOnce for LongBody {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        // The head, the foot and the space around the sheet.
+        let room = window.viewport_size().height - px(150.);
+        self.body.max_h(self.tallest.min(room)).overflow_y_scroll()
+    }
 }
 
 pub(crate) fn prose(words: impl Into<SharedString>, t: &Tokens) -> Div {
