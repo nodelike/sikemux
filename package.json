@@ -63,7 +63,7 @@
     "doc-paths:check": "node scripts/check-doc-paths.mjs",
     "backdrop-stills": "node scripts/backdrop-stills.mjs",
     "rust:clippy": "scripts/check-rust.sh clippy",
-    "rust:test": "cargo test --all-targets --all-features",
+    "rust:test": "scripts/check-rust.sh test",
     "rust:no-plugins": "scripts/check-rust.sh no-plugins",
     "rust:gpui": "scripts/check-rust.sh gpui-clippy && scripts/check-rust.sh gpui-test",
     "release:check": "./scripts/check-release.sh",
