@@ -152,6 +152,10 @@ impl Turns {
         self.prompted.as_ref().is_some_and(|turn| turn.id.is_none())
     }
 
+    pub fn in_flight(&self) -> bool {
+        self.prompted.is_some() || self.unprompted.is_some()
+    }
+
     /// The turn running now, prompted or not.
     pub fn active(&self) -> Option<String> {
         self.prompted
@@ -215,6 +219,12 @@ impl Turns {
             self.stale.insert(id.clone());
         }
         Some(turn)
+    }
+
+    pub fn mark_stale(&mut self, id: &str) {
+        if !id.is_empty() {
+            self.stale.insert(id.to_owned());
+        }
     }
 
     pub fn is_stale(&self, id: &str) -> bool {
