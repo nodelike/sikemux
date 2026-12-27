@@ -69,12 +69,13 @@ pub(crate) fn evaluate_deterministic(
         };
     }
 
-    // 3b. ExternalChatTaint hard-denies outbound egress, browser, and external surfaces.
+    // 3b. ExternalChatTaint hard-denies outbound egress, file writes, browser, and external surfaces.
     if candidate.taint.external_chat
         && (is_external_egress_or_mutation(candidate)
             || matches!(
                 candidate.surface,
-                ActionSurface::Browser
+                ActionSurface::FileWrite
+                    | ActionSurface::Browser
                     | ActionSurface::Mail
                     | ActionSurface::Cloud
                     | ActionSurface::Database
@@ -83,7 +84,7 @@ pub(crate) fn evaluate_deterministic(
     {
         return DeterministicOutcome::HardDeny {
             category: "external_chat_taint",
-            reason: "Blocked by external A2A ChatTaint sandbox: outbound egress, browser, and external-surface actions are hard-blocked during external peer turns.".to_owned(),
+            reason: "Blocked by external A2A ChatTaint sandbox: outbound egress, file writes, browser, and external-surface actions are hard-blocked during external peer turns.".to_owned(),
         };
     }
 

@@ -107,7 +107,6 @@ struct LegacyStopped {
     #[serde(default)]
     everyone: bool,
     #[serde(default)]
-    #[allow(dead_code)]
     people: BTreeMap<String, String>,
 }
 
@@ -133,7 +132,8 @@ struct Kept {
 
 impl Kept {
     /// Migrates legacy `a2a_trust`, passive `trust`, and `stopped` into the unified store.
-    /// Explicit `postures` / `a2a_trust` entries are preserved verbatim; legacy passive
+    /// Fails closed: any legacy `trust == Revoked` or `stopped[*].people` entry revokes matching
+    /// `a2a_trust` / `postures` records and resets `work_intake` to `AskFirst`. Legacy passive
     /// `trust == Allowed` maps safely to `PullOnly` (Manual) and NEVER auto-upgrades to wakes.
     fn migrate_legacy(&mut self) -> bool {
         let mut migrated = false;
@@ -148,15 +148,36 @@ impl Kept {
         if !self.trust.is_empty() {
             migrated = true;
             for (key, legacy) in std::mem::take(&mut self.trust) {
-                if let Some(existing) = self.postures.get_mut(&key) {
-                    if existing.picture.is_none() && legacy.picture.is_some() {
-                        existing.picture = legacy.picture;
-                    }
-                    if existing.work_intake == WorkIntakeMode::AskFirst
-                        && legacy.work_intake != WorkIntakeMode::AskFirst
-                        && matches!(existing.state, A2ATrustPosture::Allowed { .. })
-                    {
-                        existing.work_intake = legacy.work_intake;
+                let matching_keys: Vec<String> = self
+                    .postures
+                    .iter()
+                    .filter(|(existing_key, record)| {
+                        *existing_key == &key
+                            || (record.member == legacy.member
+                                && (org_ids_match(&record.scope_id, &legacy.org)
+                                    || org_ids_match(&record.org, &legacy.org)))
+                    })
+                    .map(|(existing_key, _)| existing_key.clone())
+                    .collect();
+
+                if !matching_keys.is_empty() {
+                    for existing_key in matching_keys {
+                        if let Some(existing) = self.postures.get_mut(&existing_key) {
+                            if existing.picture.is_none() && legacy.picture.is_some() {
+                                existing.picture = legacy.picture.clone();
+                            }
+                            if legacy.state == TeammateTrustState::Revoked {
+                                existing.state = A2ATrustPosture::Revoked;
+                                existing.work_intake = WorkIntakeMode::AskFirst;
+                                existing.first_message_preview = None;
+                                existing.updated_at = existing.updated_at.max(legacy.updated_at);
+                            } else if existing.work_intake == WorkIntakeMode::AskFirst
+                                && legacy.work_intake != WorkIntakeMode::AskFirst
+                                && matches!(existing.state, A2ATrustPosture::Allowed { .. })
+                            {
+                                existing.work_intake = legacy.work_intake;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -195,9 +216,24 @@ impl Kept {
 
         if !self.stopped.is_empty() {
             migrated = true;
+            let mut stopped_members: BTreeSet<String> = BTreeSet::new();
             for (project, legacy) in std::mem::take(&mut self.stopped) {
                 if legacy.everyone {
                     self.paused_projects.insert(project);
+                }
+                for member in legacy.people.into_keys() {
+                    if !member.trim().is_empty() {
+                        stopped_members.insert(member);
+                    }
+                }
+            }
+            if !stopped_members.is_empty() {
+                for record in self.postures.values_mut() {
+                    if stopped_members.contains(&record.member) {
+                        record.state = A2ATrustPosture::Revoked;
+                        record.work_intake = WorkIntakeMode::AskFirst;
+                        record.first_message_preview = None;
+                    }
                 }
             }
         }
@@ -208,6 +244,51 @@ impl Kept {
 
 fn trust_key(org: &str, member: &str) -> String {
     format!("{org}|{member}")
+}
+
+fn split_org_scope(raw: &str) -> (Option<&str>, &str) {
+    let trimmed = raw.trim();
+    if let Some((prefix, rest)) = trimmed.split_once('/') {
+        let prefix = prefix.trim();
+        let rest = rest.trim();
+        if !prefix.is_empty() && !rest.is_empty() {
+            return (Some(prefix), rest);
+        }
+    }
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let prefix = prefix.trim();
+        let rest = rest.trim();
+        if !prefix.is_empty() && !rest.is_empty() {
+            return (Some(prefix), rest);
+        }
+    }
+    (None, trimmed)
+}
+
+/// Matches canonical server-scoped org IDs (`<server>/<org>` or `<server>:<org>`) against bare
+/// legacy org IDs (`<org>`) while keeping distinct servers (`srv_a/<org>` vs `srv_b/<org>`) isolated.
+fn org_ids_match(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let (sa, oa) = split_org_scope(a);
+    let (sb, ob) = split_org_scope(b);
+    if oa != ob {
+        return false;
+    }
+    match (sa, sb) {
+        (Some(left), Some(right)) => left == right,
+        (None, _) | (_, None) => true,
+    }
+}
+
+fn record_matches_org(record: &A2ATrustRecord, org: &str) -> bool {
+    org_ids_match(&record.scope_id, org) || org_ids_match(&record.org, org)
 }
 
 fn parse_trust_call_key(key: &str) -> Option<(&str, &str)> {
@@ -318,11 +399,21 @@ impl Teammates {
 
     pub(crate) fn work_intake(&self, org: &str, member: &str) -> WorkIntakeMode {
         let kept = self.kept.locked();
-        let record = kept.postures.get(&trust_key(org, member)).or_else(|| {
-            kept.postures.values().find(|record| {
-                record.member == member && (record.scope_id == org || record.org == org)
-            })
-        });
+        let matching: Vec<&A2ATrustRecord> = kept
+            .postures
+            .values()
+            .filter(|record| record.member == member && record_matches_org(record, org))
+            .collect();
+        if matching
+            .iter()
+            .any(|record| !matches!(record.state, A2ATrustPosture::Allowed { .. }))
+        {
+            return WorkIntakeMode::AskFirst;
+        }
+        let record = kept
+            .postures
+            .get(&trust_key(org, member))
+            .or_else(|| matching.first().copied());
         record
             .filter(|record| matches!(record.state, A2ATrustPosture::Allowed { .. }))
             .map_or(WorkIntakeMode::AskFirst, |record| record.work_intake)
@@ -344,9 +435,7 @@ impl Teammates {
                         .iter()
                         .find(|(_, record)| {
                             record.member == member
-                                && org.is_none_or(|wanted| {
-                                    record.org == wanted || record.scope_id == wanted
-                                })
+                                && org.is_none_or(|wanted| record_matches_org(record, wanted))
                         })
                         .map(|(key, _)| key.clone())
                 });
@@ -372,17 +461,30 @@ impl Teammates {
     }
 
     /// Returns the unified coordination posture for `(scope_id, member)`.
+    /// Fails closed across canonical vs legacy bare org keys: any matching `Revoked` wins.
     pub(crate) fn posture(&self, scope_id: &str, member: &str) -> TeammatePosture {
         let kept = self.kept.locked();
+        let mut fallback: Option<TeammatePosture> = None;
+        for record in kept.postures.values() {
+            if record.member != member || !record_matches_org(record, scope_id) {
+                continue;
+            }
+            if record.state == A2ATrustPosture::Revoked {
+                return A2ATrustPosture::Revoked;
+            }
+            if record.state == A2ATrustPosture::Paused {
+                fallback = Some(A2ATrustPosture::Paused);
+            } else if fallback.is_none() {
+                fallback = Some(record.state);
+            }
+        }
+        if fallback == Some(A2ATrustPosture::Paused) {
+            return A2ATrustPosture::Paused;
+        }
         if let Some(record) = kept.postures.get(&trust_key(scope_id, member)) {
             return record.state;
         }
-        kept.postures
-            .values()
-            .find(|record| {
-                record.member == member && (record.scope_id == scope_id || record.org == scope_id)
-            })
-            .map_or(A2ATrustPosture::Pending, |record| record.state)
+        fallback.unwrap_or(A2ATrustPosture::Pending)
     }
 
     /// Compatibility alias for callers reading the unified posture store.
@@ -437,28 +539,72 @@ impl Teammates {
     ) -> TeammatePosture {
         let (state, save) = {
             let mut kept = self.kept.locked();
-            let key = trust_key(scope_id, member);
-            if let Some(record) = kept.postures.get_mut(&key) {
+            let exact_key = trust_key(scope_id, member);
+            let matching_keys: Vec<String> = kept
+                .postures
+                .iter()
+                .filter(|(existing_key, record)| {
+                    *existing_key == &exact_key
+                        || (record.member == member
+                            && (record_matches_org(record, scope_id)
+                                || record_matches_org(record, org)))
+                })
+                .map(|(existing_key, _)| existing_key.clone())
+                .collect();
+
+            if !matching_keys.is_empty() {
+                let any_revoked = matching_keys.iter().any(|k| {
+                    kept.postures
+                        .get(k)
+                        .is_some_and(|r| r.state == A2ATrustPosture::Revoked)
+                });
+                let any_paused = matching_keys.iter().any(|k| {
+                    kept.postures
+                        .get(k)
+                        .is_some_and(|r| r.state == A2ATrustPosture::Paused)
+                });
+                let chosen_key = matching_keys
+                    .iter()
+                    .find(|k| {
+                        any_revoked
+                            && kept
+                                .postures
+                                .get(*k)
+                                .is_some_and(|r| r.state == A2ATrustPosture::Revoked)
+                    })
+                    .or_else(|| matching_keys.iter().find(|k| **k == exact_key))
+                    .unwrap_or(&matching_keys[0])
+                    .clone();
                 let mut changed = false;
-                if !name.is_empty() && record.name != name {
-                    record.name = name.to_owned();
-                    changed = true;
+                if let Some(record) = kept.postures.get_mut(&chosen_key) {
+                    if !name.is_empty() && record.name != name {
+                        record.name = name.to_owned();
+                        changed = true;
+                    }
+                    if org_slug.is_some() && record.org_slug.as_deref() != org_slug {
+                        record.org_slug = org_slug.map(str::to_owned);
+                        changed = true;
+                    }
+                    if picture.is_some() && record.picture != picture {
+                        record.picture = picture;
+                        changed = true;
+                    }
                 }
-                if org_slug.is_some() && record.org_slug.as_deref() != org_slug {
-                    record.org_slug = org_slug.map(str::to_owned);
-                    changed = true;
-                }
-                if picture.is_some() && record.picture != picture {
-                    record.picture = picture;
-                    changed = true;
-                }
-                let state = record.state;
+                let state = if any_revoked {
+                    A2ATrustPosture::Revoked
+                } else if any_paused {
+                    A2ATrustPosture::Paused
+                } else {
+                    kept.postures
+                        .get(&chosen_key)
+                        .map_or(A2ATrustPosture::Pending, |r| r.state)
+                };
                 let save = changed.then(|| self.file.prepare(&*kept)).flatten();
                 (state, save)
             } else {
                 let headline = sikemux_fold::first_words(preview);
                 kept.postures.insert(
-                    key,
+                    exact_key,
                     A2ATrustRecord {
                         scope_id: scope_id.to_owned(),
                         org: org.to_owned(),
@@ -496,12 +642,66 @@ impl Teammates {
     ) -> A2ATrustRecord {
         let (record, save) = {
             let mut kept = self.kept.locked();
-            let key = trust_key(scope_id, member);
-            let record = if let Some(record) = kept.postures.get_mut(&key) {
+            let exact_key = trust_key(scope_id, member);
+            let matching_keys: Vec<String> = kept
+                .postures
+                .iter()
+                .filter(|(existing_key, record)| {
+                    *existing_key == &exact_key
+                        || (record.member == member
+                            && (record_matches_org(record, scope_id)
+                                || org.is_some_and(|wanted| record_matches_org(record, wanted))))
+                })
+                .map(|(existing_key, _)| existing_key.clone())
+                .collect();
+
+            // Prefer keeping an existing canonical key (server-prefixed) when a bare alias writes,
+            // and consolidate any duplicate bare/scoped aliases into one record so keys never split.
+            let target_key = matching_keys
+                .iter()
+                .find(|k| {
+                    kept.postures
+                        .get(*k)
+                        .is_some_and(|r| split_org_scope(&r.scope_id).0.is_some())
+                })
+                .cloned()
+                .unwrap_or_else(|| exact_key.clone());
+
+            let mut existing = kept.postures.remove(&target_key);
+            for dup_key in matching_keys {
+                if dup_key == target_key {
+                    continue;
+                }
+                if let Some(dup) = kept.postures.remove(&dup_key) {
+                    if let Some(base) = existing.as_mut() {
+                        if base.picture.is_none() && dup.picture.is_some() {
+                            base.picture = dup.picture;
+                        }
+                        if base.org_slug.is_none() && dup.org_slug.is_some() {
+                            base.org_slug = dup.org_slug;
+                        }
+                        if base.work_intake == WorkIntakeMode::AskFirst
+                            && dup.work_intake != WorkIntakeMode::AskFirst
+                        {
+                            base.work_intake = dup.work_intake;
+                        }
+                    } else {
+                        existing = Some(dup);
+                    }
+                }
+            }
+
+            let record = if let Some(mut record) = existing {
                 if record.state != state {
                     record.updated_at = now;
                 }
                 record.state = state;
+                if split_org_scope(scope_id).0.is_some()
+                    && split_org_scope(&record.scope_id).0.is_none()
+                {
+                    record.scope_id = scope_id.to_owned();
+                    record.org = org.unwrap_or(scope_id).to_owned();
+                }
                 if let Some(name) = name.filter(|n| !n.is_empty()) {
                     record.name = name.to_owned();
                 }
@@ -511,7 +711,9 @@ impl Teammates {
                 if !matches!(state, A2ATrustPosture::Allowed { .. }) {
                     record.work_intake = WorkIntakeMode::AskFirst;
                 }
-                record.clone()
+                let final_key = trust_key(&record.scope_id, member);
+                kept.postures.insert(final_key, record.clone());
+                record
             } else {
                 let created = A2ATrustRecord {
                     scope_id: scope_id.to_owned(),
@@ -525,7 +727,7 @@ impl Teammates {
                     first_message_preview: None,
                     work_intake: WorkIntakeMode::AskFirst,
                 };
-                kept.postures.insert(key, created.clone());
+                kept.postures.insert(exact_key, created.clone());
                 created
             };
             (record, self.file.prepare(&*kept))
@@ -569,21 +771,35 @@ impl Teammates {
     ) -> Option<(String, String)> {
         let (resolved, save) = {
             let mut kept = self.kept.locked();
+            let matching_keys: Vec<String> = kept
+                .postures
+                .iter()
+                .filter(|(_, record)| {
+                    record.member == member
+                        && org.is_none_or(|wanted| record_matches_org(record, wanted))
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
             let key = org
                 .map(|org| trust_key(org, member))
                 .filter(|key| kept.postures.contains_key(key))
                 .or_else(|| {
-                    kept.postures
+                    matching_keys
                         .iter()
-                        .find(|(_, record)| {
-                            record.member == member
-                                && org.is_none_or(|wanted| {
-                                    record.org == wanted || record.scope_id == wanted
-                                })
+                        .find(|k| {
+                            kept.postures
+                                .get(*k)
+                                .is_some_and(|r| split_org_scope(&r.scope_id).0.is_some())
                         })
-                        .map(|(key, _)| key.clone())
-                });
+                        .cloned()
+                })
+                .or_else(|| matching_keys.first().cloned());
             let resolved = if let Some(key) = key {
+                for dup_key in &matching_keys {
+                    if dup_key != &key {
+                        kept.postures.remove(dup_key);
+                    }
+                }
                 if let Some(record) = kept.postures.get_mut(&key) {
                     let next_state = if allow {
                         match record.state {
@@ -689,7 +905,9 @@ fn settle_trust_calls(core: &Core, org: Option<&str>, member: &str) {
         };
         if call_member == member
             && org.is_none_or(|wanted| {
-                call_org == wanted || super::peer_a2a::orgs_match(core, call_org, wanted)
+                call_org == wanted
+                    || org_ids_match(call_org, wanted)
+                    || super::shares::orgs_equal(core, call_org, wanted)
             })
         {
             person_calls::set_outcome(core, &id, ended_call(CallResult::Heard));
@@ -709,9 +927,15 @@ pub(crate) fn check_peer_send_trust(
     let owner = owner_name(core);
     let now = epoch_ms();
     let asks = &core.harness().mailbox.asks;
+    let canonical_org = super::shares::canonical_org_id(core, &asker.org);
+    let org_scope = if canonical_org.is_empty() {
+        asker.org.as_str()
+    } else {
+        canonical_org.as_str()
+    };
     match asks.teammates.ensure_posture_pending(
-        &asker.org,
-        &asker.org,
+        org_scope,
+        org_scope,
         None,
         &asker.member,
         &asker.name,
@@ -724,11 +948,11 @@ pub(crate) fn check_peer_send_trust(
             Err(format!("Sending revoked by {owner}."))
         }
         A2ATrustPosture::Pending => {
-            let org_label = org_display_name(core, &asker.org);
+            let org_label = org_display_name(core, org_scope);
             ensure_a2a_trust_call(
                 core,
                 project,
-                &asker.org,
+                org_scope,
                 &org_label,
                 &asker.member,
                 &asker.name,
@@ -795,8 +1019,9 @@ pub(crate) fn of_project(core: &Core, folder: &str) -> Option<TeammateAsks> {
 
     let mut by_member: BTreeMap<String, TeammateTrust> = BTreeMap::new();
     for record in asks.teammates.a2a_records() {
-        if !super::peer_a2a::orgs_match(core, &record.org, &org)
-            && !super::peer_a2a::orgs_match(core, &record.scope_id, &org)
+        if !record_matches_org(&record, &org)
+            && !super::shares::orgs_equal(core, &record.org, &org)
+            && !super::shares::orgs_equal(core, &record.scope_id, &org)
         {
             continue;
         }
@@ -1027,10 +1252,16 @@ pub(crate) fn trust_call_answered(core: &Arc<Core>, call: &PersonCall, key: &str
             _ => return,
         };
         let next_state = clamp_posture_for_org(core, scope_id, raw_state);
+        let canonical_scope = super::shares::canonical_org_id(core, scope_id);
+        let resolved_scope = if canonical_scope.is_empty() {
+            scope_id
+        } else {
+            canonical_scope.as_str()
+        };
         core.harness().mailbox.asks.teammates.set_a2a_trust(
-            scope_id,
+            resolved_scope,
             member,
-            None,
+            Some(resolved_scope),
             None,
             next_state,
             epoch_ms(),
@@ -1061,10 +1292,16 @@ pub(crate) fn trust_call_answered(core: &Arc<Core>, call: &PersonCall, key: &str
         Some(DECLINE_OPTION) => A2ATrustPosture::Revoked,
         _ => return,
     };
+    let canonical_org = super::shares::canonical_org_id(core, org);
+    let resolved_org = if canonical_org.is_empty() {
+        org
+    } else {
+        canonical_org.as_str()
+    };
     core.harness().mailbox.asks.teammates.set_a2a_trust(
-        org,
+        resolved_org,
         member,
-        Some(org),
+        Some(resolved_org),
         None,
         next_state,
         epoch_ms(),
@@ -1150,8 +1387,9 @@ pub(crate) async fn list_a2a_trust(
             .into_iter()
             .filter(|rec| {
                 filter.is_none_or(|org| {
-                    super::peer_a2a::orgs_match(&core, &rec.org, org)
-                        || super::peer_a2a::orgs_match(&core, &rec.scope_id, org)
+                    record_matches_org(rec, org)
+                        || super::shares::orgs_equal(&core, &rec.org, org)
+                        || super::shares::orgs_equal(&core, &rec.scope_id, org)
                 })
             })
             .map(|rec| hydrate_a2a_trust_entry(&core, rec))
@@ -1172,11 +1410,17 @@ pub(crate) async fn set_a2a_trust_rpc(
     core: &Arc<Core>,
     params: SetTeammateA2ATrustParams,
 ) -> Result<A2ATrustEntry, String> {
-    let org_id = params.org_id.trim().to_owned();
+    let raw_org_id = params.org_id.trim().to_owned();
     let member = params.member.trim().to_owned();
-    if org_id.is_empty() || member.is_empty() {
+    if raw_org_id.is_empty() || member.is_empty() {
         return Err("orgId and member are required".into());
     }
+    let org_id = super::shares::canonical_org_id(core, &raw_org_id);
+    let org_id = if org_id.is_empty() {
+        raw_org_id
+    } else {
+        org_id
+    };
     let set_core = core.clone();
     let posture = params.posture;
     let entry = blocking(move || {
@@ -1221,13 +1465,18 @@ pub(crate) async fn set_trust(
             return Err("Allow this teammate before enabling automatic @Chief triage.".into());
         }
         let asks = &core.harness().mailbox.asks;
-        let org = params.org.clone().or_else(|| {
-            asks.teammates
-                .a2a_records()
-                .into_iter()
-                .find(|record| record.member == params.member)
-                .map(|record| record.org)
-        });
+        let org = params
+            .org
+            .as_deref()
+            .map(|o| super::shares::canonical_org_id(&core, o))
+            .filter(|o| !o.is_empty())
+            .or_else(|| {
+                asks.teammates
+                    .a2a_records()
+                    .into_iter()
+                    .find(|record| record.member == params.member)
+                    .map(|record| record.org)
+            });
         if params.work_intake == Some(WorkIntakeMode::AutoTriageChief) {
             if let Some(org_id) = org.as_deref() {
                 if !org_allows_auto_triage(&core, org_id) {
@@ -1288,7 +1537,7 @@ pub(crate) async fn set_asking(
     params: TeammateAskingParams,
 ) -> Result<ProjectTasks, String> {
     let set = core.clone();
-    let resume_pull = params.member.is_some() && !params.stop;
+    let resume_pull = !params.stop;
     let mut tasks = blocking(move || {
         let core = set;
         let folder = crate::server::board::project_at(&core, &params.project)?;
@@ -1298,7 +1547,8 @@ pub(crate) async fn set_asking(
                 asks.teammates.set_project_paused(&folder, params.stop);
             }
             Some(member) => {
-                let org = super::shares::shared_with(&core, &folder);
+                let org = super::shares::shared_with(&core, &folder)
+                    .map(|org| super::shares::canonical_org_id(&core, &org));
                 asks.teammates.set_legacy_trust(
                     org.as_deref(),
                     member,
@@ -1308,9 +1558,9 @@ pub(crate) async fn set_asking(
                     epoch_ms(),
                 );
                 settle_trust_calls(&core, org.as_deref(), member);
-                super::peer::changed(&core);
             }
         }
+        super::peer::changed(&core);
         core.changed(What::ReadIn(Topic::Boards, Some(&folder), None));
         Ok(super::task_list::of_folder(&core, &folder))
     })
@@ -1728,6 +1978,264 @@ mod tests {
             teammates.posture("org-1", "mem-1"),
             A2ATrustPosture::Revoked
         );
+    }
+
+    #[test]
+    fn legacy_migration_fails_closed_when_revoked_or_stopped_conflicts_with_a2a_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_json = json!({
+            "stopped": {
+                "/repo/a": {
+                    "everyone": false,
+                    "people": { "mem-stopped": "Stopped Sam" }
+                }
+            },
+            "trust": {
+                "org-1|mem-revoked-conflict": {
+                    "org": "org-1",
+                    "member": "mem-revoked-conflict",
+                    "name": "Conflict Carl",
+                    "state": "revoked",
+                    "updatedAt": 300,
+                    "workIntake": "autoTriageChief"
+                },
+                "org-1|mem-intake": {
+                    "org": "org-1",
+                    "member": "mem-intake",
+                    "name": "Intake Ivy",
+                    "state": "allowed",
+                    "updatedAt": 150,
+                    "workIntake": "autoTriageChief"
+                }
+            },
+            "a2aTrust": {
+                "srv_ee/org-1|mem-revoked-conflict": {
+                    "scopeId": "srv_ee/org-1",
+                    "org": "srv_ee/org-1",
+                    "member": "mem-revoked-conflict",
+                    "name": "Conflict Carl",
+                    "state": { "status": "allowed", "level": "direct_chief" },
+                    "updatedAt": 200,
+                    "workIntake": "autoTriageChief"
+                },
+                "org-1|mem-stopped": {
+                    "scopeId": "org-1",
+                    "org": "org-1",
+                    "member": "mem-stopped",
+                    "name": "Stopped Sam",
+                    "state": { "status": "allowed", "level": "direct_worker" },
+                    "updatedAt": 210,
+                    "workIntake": "autoTriageChief"
+                }
+            }
+        });
+        std::fs::write(
+            dir.path().join(FILE),
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let teammates = Teammates::new(Some(dir.path()));
+
+        // Revoked in legacy `trust` MUST override `a2aTrust == Allowed` even across bare/scoped keys.
+        assert_eq!(
+            teammates.posture("srv_ee/org-1", "mem-revoked-conflict"),
+            A2ATrustPosture::Revoked
+        );
+        assert_eq!(
+            teammates.posture("org-1", "mem-revoked-conflict"),
+            A2ATrustPosture::Revoked
+        );
+        assert_eq!(
+            teammates.work_intake("srv_ee/org-1", "mem-revoked-conflict"),
+            WorkIntakeMode::AskFirst
+        );
+
+        // Listed in `stopped[*].people` MUST revoke `a2aTrust == Allowed` and reset `work_intake`.
+        assert_eq!(
+            teammates.posture("org-1", "mem-stopped"),
+            A2ATrustPosture::Revoked
+        );
+        assert_eq!(
+            teammates.work_intake("org-1", "mem-stopped"),
+            WorkIntakeMode::AskFirst
+        );
+
+        // Non-conflicting legacy Allowed + AutoTriageChief migrates cleanly to Manual + AutoTriageChief,
+        // and revoking resets work_intake back to AskFirst.
+        assert_eq!(
+            teammates.posture("org-1", "mem-intake"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::PullOnly
+            }
+        );
+        assert_eq!(
+            teammates.work_intake("org-1", "mem-intake"),
+            WorkIntakeMode::AutoTriageChief
+        );
+        teammates.set_a2a_trust(
+            "org-1",
+            "mem-intake",
+            Some("org-1"),
+            None,
+            A2ATrustPosture::Revoked,
+            500,
+        );
+        assert_eq!(
+            teammates.work_intake("org-1", "mem-intake"),
+            WorkIntakeMode::AskFirst
+        );
+    }
+
+    #[test]
+    fn canonical_vs_bare_org_id_never_splits_or_bypasses_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let teammates = Teammates::new(Some(dir.path()));
+
+        // Allow under server-scoped key, then revoke with bare org_id -> must revoke single record.
+        teammates.set_a2a_trust(
+            "srv_ee:org_123",
+            "mem-1",
+            Some("srv_ee:org_123"),
+            Some("Alice"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::DirectChief,
+            },
+            100,
+        );
+        teammates.set_a2a_trust(
+            "org_123",
+            "mem-1",
+            Some("org_123"),
+            None,
+            A2ATrustPosture::Revoked,
+            200,
+        );
+        assert_eq!(
+            teammates.posture("srv_ee:org_123", "mem-1"),
+            A2ATrustPosture::Revoked
+        );
+        assert_eq!(
+            teammates.ensure_a2a_pending(
+                "srv_ee:org_123",
+                "srv_ee:org_123",
+                None,
+                "mem-1",
+                "Alice",
+                "hi",
+                250
+            ),
+            A2ATrustPosture::Revoked
+        );
+        assert_eq!(
+            teammates
+                .a2a_records()
+                .iter()
+                .filter(|r| r.member == "mem-1")
+                .count(),
+            1,
+            "canonical and bare org IDs must consolidate into one record"
+        );
+
+        // Migrated bare Revoked must block inbound server-scoped ticket on both `/` and `:` formats.
+        teammates.set_a2a_trust(
+            "org_legacy",
+            "mem-2",
+            Some("org_legacy"),
+            Some("Bob"),
+            A2ATrustPosture::Revoked,
+            300,
+        );
+        assert_eq!(
+            teammates.ensure_a2a_pending(
+                "srv_0123456789abcdef/org_legacy",
+                "srv_0123456789abcdef/org_legacy",
+                None,
+                "mem-2",
+                "Bob",
+                "ping",
+                350
+            ),
+            A2ATrustPosture::Revoked
+        );
+
+        // Distinct servers with the same raw org slug stay isolated.
+        teammates.set_a2a_trust(
+            "srv_aaaaaaaaaaaaaaaa/org_shared",
+            "mem-3",
+            Some("srv_aaaaaaaaaaaaaaaa/org_shared"),
+            Some("Carol"),
+            A2ATrustPosture::Revoked,
+            400,
+        );
+        assert_eq!(
+            teammates.posture("srv_bbbbbbbbbbbbbbbb/org_shared", "mem-3"),
+            A2ATrustPosture::Pending
+        );
+    }
+
+    #[test]
+    fn updated_at_stays_stable_on_noop_posture_and_work_intake_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let teammates = Teammates::new(Some(dir.path()));
+
+        let created = teammates.set_a2a_trust(
+            "org-1",
+            "mem-stable",
+            Some("org-1"),
+            Some("Stable Sam"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::DirectChief,
+            },
+            1000,
+        );
+        assert_eq!(created.updated_at, 1000);
+
+        // No-op posture update keeps updated_at stable.
+        let same_posture = teammates.set_a2a_trust(
+            "org-1",
+            "mem-stable",
+            Some("org-1"),
+            Some("Stable Sam"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::DirectChief,
+            },
+            2000,
+        );
+        assert_eq!(same_posture.updated_at, 1000);
+
+        // Work intake change keeps updated_at stable.
+        teammates
+            .set_work_intake_mode(Some("org-1"), "mem-stable", WorkIntakeMode::AutoTriageChief)
+            .unwrap();
+        let after_intake = teammates
+            .a2a_records()
+            .into_iter()
+            .find(|r| r.member == "mem-stable")
+            .unwrap();
+        assert_eq!(after_intake.updated_at, 1000);
+        assert_eq!(after_intake.work_intake, WorkIntakeMode::AutoTriageChief);
+
+        // Legacy allow=true no-op also keeps updated_at stable.
+        teammates.set_legacy_trust(Some("org-1"), "mem-stable", None, None, true, 3000);
+        let after_legacy_noop = teammates
+            .a2a_records()
+            .into_iter()
+            .find(|r| r.member == "mem-stable")
+            .unwrap();
+        assert_eq!(after_legacy_noop.updated_at, 1000);
+
+        // Actual posture change DOES bump updated_at and resets work_intake.
+        let revoked = teammates.set_a2a_trust(
+            "org-1",
+            "mem-stable",
+            Some("org-1"),
+            None,
+            A2ATrustPosture::Revoked,
+            4000,
+        );
+        assert_eq!(revoked.updated_at, 4000);
+        assert_eq!(revoked.work_intake, WorkIntakeMode::AskFirst);
     }
 
     #[test]

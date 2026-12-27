@@ -495,15 +495,16 @@ impl TaintRegistry {
         }
 
         if method == "git.commit" {
-            let push = params.get("push").and_then(serde_json::Value::as_bool) == Some(true);
-            let land = params.get("land").and_then(serde_json::Value::as_bool) == Some(true);
-            let force = params.get("force").and_then(serde_json::Value::as_bool) == Some(true);
-            if push || land || force {
-                return Err(
-                    "Blocked by external A2A ChatTaint sandbox: git push/land/force is hard-blocked during external peer turns (local branch commits only)."
-                        .into(),
-                );
-            }
+            return Err(
+                "Blocked by external A2A ChatTaint sandbox: `git.commit` is hard-blocked during external peer turns."
+                    .into(),
+            );
+        }
+
+        if matches!(method, "task.add" | "task.claim" | "task.update") {
+            return Err(format!(
+                "Blocked by external A2A ChatTaint sandbox: `{method}` board writes are hard-blocked during external peer turns."
+            ));
         }
 
         if method == "agent.list"

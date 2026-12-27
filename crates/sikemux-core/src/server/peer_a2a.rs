@@ -2064,9 +2064,13 @@ mod tests {
             ("agent.hire", json!({})),
             ("trigger.add", json!({ "every": 60 })),
             ("agent.list", json!({ "allProjects": true })),
+            ("git.commit", json!({ "message": "WIP local fix" })),
             ("git.commit", json!({ "message": "x", "push": true })),
             ("git.commit", json!({ "message": "x", "land": true })),
             ("git.commit", json!({ "message": "x", "force": true })),
+            ("task.add", json!({ "title": "Check schema" })),
+            ("task.claim", json!({ "task": 1 })),
+            ("task.update", json!({ "task": 1, "status": "done" })),
             ("agent.read", json!({ "project": "/workspace/other-repo" })),
             ("agent.spawn", json!({ "project": "/workspace/other-repo" })),
             ("agent.spawn", json!({ "host": "remote-mac" })),
@@ -2098,12 +2102,10 @@ mod tests {
             )
             .is_err());
 
-        // Internal bound-project tools (including local branch commits without push/land/force) are allowed.
+        // Read-only Internal bound-project tools remain allowed during external peer Q&A turns.
         for (method, params) in [
             ("task.list", json!({})),
-            ("task.add", json!({ "title": "Check schema" })),
             ("agent.list", json!({})),
-            ("git.commit", json!({ "message": "WIP local fix" })),
             ("ask", json!({ "question": "Approve deploy?" })),
             (
                 "page.show",

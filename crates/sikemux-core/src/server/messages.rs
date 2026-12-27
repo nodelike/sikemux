@@ -663,6 +663,11 @@ pub(crate) fn resolve_peer_a2a_target(
     if super::shares::paused(core, project) {
         return Some(Err("sharing is paused for this project".into()));
     }
+    if super::teammate_asks::is_project_paused(core, project) {
+        return Some(Err(
+            "teammate coordination is paused for this project".into()
+        ));
+    }
 
     let local_project = core.workspaces().projects().into_iter().find(|known| {
         known.path.to_string_lossy().trim_end_matches('/') == project.trim_end_matches('/')
