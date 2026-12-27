@@ -1,6 +1,8 @@
 //! The session's permission modes, models and effort levels: what the app
 //! picks from, and what Codex is told on every turn.
 
+use std::collections::BTreeMap;
+
 use agent_client_protocol::schema::v1::McpServer;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -186,6 +188,133 @@ pub(super) fn configured_servers(config: &Value) -> Vec<String> {
         .collect()
 }
 
+fn str_field<'a>(table: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| table.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn sanitize_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed).trim();
+    if without_query.is_empty() {
+        return None;
+    }
+    let Some((scheme, rest)) = without_query.split_once("://") else {
+        return Some(without_query.to_owned());
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, tail)) => (authority, Some(tail)),
+        None => (rest, None),
+    };
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, host_port)) => host_port,
+        None => authority,
+    };
+    if host_port.is_empty() {
+        return None;
+    }
+    match path {
+        Some(tail) => Some(format!("{scheme}://{host_port}/{tail}")),
+        None => Some(format!("{scheme}://{host_port}")),
+    }
+}
+
+/// The custom model endpoint Codex is pointed at, from `OPENAI_BASE_URL` or
+/// Codex's resolved config layers, with credentials and query strings removed.
+pub(super) fn base_url(config: Option<&Value>, env: &BTreeMap<String, String>) -> Option<String> {
+    if let Some(url) = env
+        .get("OPENAI_BASE_URL")
+        .and_then(|url| sanitize_endpoint(url))
+    {
+        return Some(url);
+    }
+    let config = config?;
+    let layers = config["layers"].as_array().into_iter().flatten().rev();
+    let tables = std::iter::once(&config["config"]).chain(layers.map(|layer| &layer["config"]));
+    let mut active_provider: Option<&str> = None;
+    let mut openai_url: Option<String> = None;
+    let mut realtime_url: Option<String> = None;
+    let mut provider_tables: Vec<&Value> = Vec::new();
+    for table in tables {
+        if active_provider.is_none() {
+            active_provider = str_field(table, &["model_provider", "modelProvider"]);
+        }
+        if openai_url.is_none() {
+            openai_url =
+                str_field(table, &["openai_base_url", "openaiBaseUrl"]).and_then(sanitize_endpoint);
+        }
+        if realtime_url.is_none() {
+            realtime_url = str_field(
+                table,
+                &[
+                    "experimental_realtime_ws_base_url",
+                    "experimentalRealtimeWsBaseUrl",
+                ],
+            )
+            .and_then(sanitize_endpoint);
+        }
+        if let Some(providers) = table
+            .get("model_providers")
+            .or_else(|| table.get("modelProviders"))
+        {
+            provider_tables.push(providers);
+        }
+    }
+    if let Some(provider) = active_provider.filter(|name| !name.eq_ignore_ascii_case("openai")) {
+        for providers in &provider_tables {
+            if let Some(url) = providers
+                .get(provider)
+                .and_then(|entry| str_field(entry, &["base_url", "baseUrl"]))
+                .and_then(sanitize_endpoint)
+            {
+                return Some(url);
+            }
+        }
+    }
+    if let Some(url) = openai_url {
+        return Some(url);
+    }
+    for providers in &provider_tables {
+        if let Some(url) = providers
+            .get("openai")
+            .and_then(|entry| str_field(entry, &["base_url", "baseUrl"]))
+            .and_then(sanitize_endpoint)
+        {
+            return Some(url);
+        }
+    }
+    realtime_url
+}
+
+pub(super) fn is_loopback_endpoint(url: &str) -> bool {
+    let without_scheme = match url.split_once("://") {
+        Some((_, rest)) => rest,
+        None => url,
+    };
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, host_port)) => host_port,
+        None => authority,
+    };
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    }
+    .to_ascii_lowercase();
+    matches!(host.as_str(), "localhost" | "::1" | "0.0.0.0")
+        || host.starts_with("127.")
+        || host.ends_with(".localhost")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +424,48 @@ mod tests {
             "layers": [{ "config": { "mcp_servers": { "b": {} } } }, { "config": {} }],
         });
         assert_eq!(configured_servers(&read), ["a", "b"]);
+    }
+
+    #[test]
+    fn base_url_reads_env_config_and_provider_and_strips_secrets() {
+        let empty = BTreeMap::new();
+        let read = json!({
+            "config": { "openai_base_url": "http://user:secret@127.0.0.1:10100/v1?key=1#frag" },
+            "layers": [],
+        });
+        assert_eq!(
+            base_url(Some(&read), &empty).as_deref(),
+            Some("http://127.0.0.1:10100/v1")
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "OPENAI_BASE_URL".into(),
+            "https://token@proxy.example.com/v1?x=1".into(),
+        );
+        assert_eq!(
+            base_url(Some(&read), &env).as_deref(),
+            Some("https://proxy.example.com/v1")
+        );
+
+        let custom_provider = json!({
+            "config": {
+                "model_provider": "local",
+                "model_providers": { "local": { "base_url": "http://localhost:9000/v1" } }
+            }
+        });
+        assert_eq!(
+            base_url(Some(&custom_provider), &empty).as_deref(),
+            Some("http://localhost:9000/v1")
+        );
+    }
+
+    #[test]
+    fn detects_loopback_endpoints() {
+        assert!(is_loopback_endpoint("http://127.0.0.1:10100/v1"));
+        assert!(is_loopback_endpoint("http://localhost:8080/v1"));
+        assert!(is_loopback_endpoint("http://[::1]:10100/v1"));
+        assert!(is_loopback_endpoint("http://0.0.0.0:10100/v1"));
+        assert!(!is_loopback_endpoint("https://api.openai.com/v1"));
     }
 }
