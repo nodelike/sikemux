@@ -1276,6 +1276,60 @@ pub(crate) fn project_entry_counts(core: &Core, project: &str) -> (usize, usize)
     (rules, knowledge)
 }
 
+/// Whether any project-scoped memory store for `folder` or `identity` holds rules, knowledge,
+/// or decisions (read-only; never creates a store).
+pub(crate) fn project_has_entries(core: &Core, folder: &str, identity: Option<&str>) -> bool {
+    let state = core.memory().state.locked();
+    let has_any = |held: &Held| {
+        !held.rules.is_empty() || !held.knowledge.is_empty() || !held.decisions.is_empty()
+    };
+    if state.own(folder).is_some_and(has_any) {
+        return true;
+    }
+    if let Some(id) = identity {
+        if state.held.get(id).is_some_and(has_any) {
+            return true;
+        }
+    }
+    if state.held.get(folder).is_some_and(has_any) {
+        return true;
+    }
+    state
+        .keys
+        .get(folder)
+        .and_then(|key| state.held.get(key))
+        .is_some_and(has_any)
+}
+
+/// Whether the Space memory store for `space_id` (or its home folder) holds any rules,
+/// knowledge, or decisions (read-only; never creates a store).
+pub(crate) fn space_has_entries(core: &Core, space_id: &str, home_folder: Option<&str>) -> bool {
+    let state = core.memory().state.locked();
+    let has_any = |held: &Held| {
+        !held.rules.is_empty() || !held.knowledge.is_empty() || !held.decisions.is_empty()
+    };
+    if state.held.get(&space_key(space_id)).is_some_and(has_any) {
+        return true;
+    }
+    let home_id = sikemux_view::workspace::space_home_identity(space_id);
+    if state.held.get(&home_id).is_some_and(has_any) {
+        return true;
+    }
+    if let Some(folder) = home_folder {
+        if state.own(folder).is_some_and(has_any)
+            || state.held.get(folder).is_some_and(has_any)
+            || state
+                .keys
+                .get(folder)
+                .and_then(|key| state.held.get(key))
+                .is_some_and(has_any)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// What applies to `project`, with sensitive entries left out unless Sikemux's
 /// own window reads it.
 fn view(core: &Core, project: &str, peer: &Peer) -> MemoryView {

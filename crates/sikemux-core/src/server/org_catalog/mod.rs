@@ -1715,87 +1715,19 @@ pub async fn connect_project(
         },
     )
     .await?;
-    let cproj = catalog
-        .projects
-        .iter()
-        .find(|project| project.id == params.org_project_id)
-        .cloned()
-        .ok_or_else(|| {
-            CoreError::from(format!(
-                "org project {} not found in catalog for {}",
-                params.org_project_id, params.org_id
-            ))
-        })?;
-
-    let now_ms = sikemux_process::clock::epoch_ms();
-    core.org_catalog_sync()
-        .store_cached(canonical_org.clone(), catalog.clone(), None, now_ms);
-
-    super::org_spaces::link(core);
-    let org_space_id = core
-        .workspaces()
-        .spaces()
-        .into_iter()
-        .find(|space| {
-            space
-                .org_id
-                .as_deref()
-                .is_some_and(|oid| super::shares::orgs_equal(core, oid, &canonical_org))
-        })
-        .map(|space| space.id);
-    let known = sync::collect_in_memory_identities(core);
-
-    let still = core.workspaces().standing_still()?;
-    let before = core
-        .workspaces()
-        .project_info(&params.local_project_id)
-        .and_then(|project| project.identity);
-    let workspaces = core.workspaces();
-    let (updated, absorbed_dirs) = workspaces.mutate_projects(|projects, _, _| {
-        sync::connect_local_project(
-            projects,
-            &known,
-            &params.local_project_id,
-            &canonical_org,
-            org_space_id.as_deref(),
-            &cproj,
-            catalog.revocation_epoch,
-            |path| workspaces.is_managed_project(path),
-        )
-    })?;
-    let renamed: Vec<(String, String)> = before
-        .zip(updated.identity.clone())
-        .filter(|(old, new)| old != new)
-        .into_iter()
-        .collect();
-    super::board::rekey(core);
-    super::memory::rekey(core, &renamed);
-    drop(still);
-
-    // Clear any leftover legacy `board.settings.shared_with` metadata cleanly on promotion.
-    let _ =
-        super::board::clear_legacy_share(core, updated.path.to_string_lossy().into_owned()).await;
-
-    for dir in absorbed_dirs {
-        let _ = std::fs::remove_dir(dir);
-    }
-
-    super::git::follow_projects(core);
-    super::memory::shares_changed(core);
-    super::triggers::cloud::enforce_org_project_revocation_epoch(
+    let mut final_project = connect_project_with_catalog(
         core,
+        &params.org_id,
         &canonical_org,
-        Some(&params.org_id),
-        &cproj.id,
-        catalog.revocation_epoch,
-        cproj.vault_epoch,
-    );
-    core.changed(What::View);
+        &params.local_project_id,
+        &params.org_project_id,
+        catalog,
+    )
+    .await?;
     drop(_run_guard);
 
     // If the caller has write access on this active org project and the local project carries
     // repos that are not yet registered in EE, reconcile them up immediately to prevent 0-repo drift.
-    let mut final_project = updated;
     if final_project
         .org_project
         .as_ref()
@@ -1814,6 +1746,124 @@ pub async fn connect_project(
     Ok(OrgCatalogConnectProjectResult {
         project: final_project,
     })
+}
+
+pub(crate) async fn connect_project_with_catalog(
+    core: &Arc<Core>,
+    raw_org_id: &str,
+    canonical_org: &str,
+    local_project_id: &str,
+    org_project_id: &str,
+    catalog: OrgCatalogResponse,
+) -> CoreResult<ProjectInfo> {
+    let cproj = catalog
+        .projects
+        .iter()
+        .find(|project| project.id == org_project_id)
+        .cloned()
+        .ok_or_else(|| {
+            CoreError::from(format!(
+                "org project {} not found in catalog for {}",
+                org_project_id, raw_org_id
+            ))
+        })?;
+
+    let now_ms = sikemux_process::clock::epoch_ms();
+    core.org_catalog_sync()
+        .store_cached(canonical_org.to_owned(), catalog.clone(), None, now_ms);
+
+    super::org_spaces::link(core);
+    let org_space_id = core
+        .workspaces()
+        .spaces()
+        .into_iter()
+        .find(|space| {
+            space
+                .org_id
+                .as_deref()
+                .is_some_and(|oid| super::shares::orgs_equal(core, oid, canonical_org))
+        })
+        .map(|space| space.id);
+    let known = sync::collect_in_memory_identities(core);
+    let stub_inputs = sync::StubCheckInputs::collect(core);
+    let stub_ctx = stub_inputs.as_context();
+
+    let still = core.workspaces().standing_still()?;
+    let before = core
+        .workspaces()
+        .project_info(local_project_id)
+        .and_then(|project| project.identity);
+    let known_org = super::shares::known_org(core, canonical_org);
+    let workspaces = core.workspaces();
+    let outcome = workspaces.mutate_projects(|projects, _, _| {
+        let mut outcome = sync::connect_local_project_with_context(
+            projects,
+            &known,
+            local_project_id,
+            canonical_org,
+            org_space_id.as_deref(),
+            &cproj,
+            catalog.revocation_epoch,
+            &stub_ctx,
+            |path| workspaces.is_managed_project(path),
+        )?;
+        if let Some(org) = &known_org {
+            if let Some(target) = projects.iter_mut().find(|p| p.id == local_project_id) {
+                if let Some(link) = target.org_project.as_mut() {
+                    super::shares::name_link(link, org);
+                }
+                outcome.project = target.clone();
+            }
+        }
+        Ok(outcome)
+    })?;
+    let mut updated = outcome.project;
+    let renamed: Vec<(String, String)> = before
+        .zip(updated.identity.clone())
+        .filter(|(old, new)| old != new)
+        .into_iter()
+        .collect();
+    super::board::rekey(core);
+    super::memory::rekey(core, &renamed);
+    drop(still);
+
+    // Purge cached artifacts for any replaced org link (keeping `orgproj:` stores intact).
+    if let Some(replaced) = outcome.replaced_org_project.as_ref() {
+        sync::purge_revoked_org_project(core, replaced).await;
+    }
+
+    // Clear any leftover legacy `board.settings.shared_with` metadata cleanly on promotion.
+    let _ =
+        super::board::clear_legacy_share(core, updated.path.to_string_lossy().into_owned()).await;
+
+    sync::close_absorbed_stubs(core, &outcome.absorbed_stubs);
+
+    if let Some(replaced) = outcome.replaced_org_project.as_ref() {
+        let rebound = vec![sync::ReboundOrgProject {
+            project_id: updated.id.clone(),
+            old_org_id: replaced.org_id.clone(),
+            new_org_id: canonical_org.to_owned(),
+            prev_space_id: outcome.prev_space_id.clone(),
+        }];
+        if sync::rebind_migrated_org_spaces(core, &rebound) {
+            if let Some(refreshed) = core.workspaces().project_info(&updated.id) {
+                updated = refreshed;
+            }
+        }
+    }
+
+    super::git::follow_projects(core);
+    super::memory::shares_changed(core);
+    super::triggers::cloud::enforce_org_project_revocation_epoch(
+        core,
+        canonical_org,
+        Some(raw_org_id),
+        &cproj.id,
+        catalog.revocation_epoch,
+        cproj.vault_epoch,
+    );
+    core.changed(What::View);
+    Ok(updated)
 }
 
 /// Maximum length of a repository alias accepted by EE (`ALIAS_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/`).
