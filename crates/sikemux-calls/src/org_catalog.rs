@@ -345,6 +345,9 @@ pub struct OrgCatalogSyncResult {
     /// Organizations, and servers, whose answer could not be read.
     #[serde(default)]
     pub unread: usize,
+    /// Names of the organizations that would not show this person their projects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden: Vec<String>,
     pub projects_materialized: usize,
     pub projects_updated: usize,
     pub projects_revoked: usize,
@@ -418,6 +421,9 @@ pub struct OrgCatalogKeepLocalParams {
 #[serde(rename_all = "camelCase")]
 pub struct OrgCatalogScanAndLinkParams {
     pub root_dir: PathBuf,
+    /// Links only this project's repositories; every project's without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

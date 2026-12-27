@@ -7,6 +7,7 @@ use sikemux_drivers::policy::{
     self, A2ATrustCeiling, ActionScope, AutoModePolicy, EgressMode, InsightSharingLevel,
     OrgAutonomyPolicy, PolicyIntegrityFailure, ShellRiskCap, YoloDecision, YoloMode,
 };
+use sikemux_view::org_catalog::ProjectExecutionPolicy;
 use sikemux_wire::protocol::PermissionMode;
 
 use super::account::PolicyVerification;
@@ -328,6 +329,32 @@ pub(crate) fn enforce_terminal_args(
 pub(crate) fn check_cli_provider(core: &Core, cwd: &Path, provider: &str) -> YoloDecision {
     let active = resolve_for_cwd(core, cwd);
     policy::evaluate_cli_provider(active.as_ref(), provider)
+}
+
+/// Why nothing may run in `cwd` on this host, when its organization keeps the project's work on
+/// a host of its own.
+pub(crate) fn kept_elsewhere(core: &Core, cwd: &Path) -> Option<String> {
+    let project = core.workspaces().project_of(cwd);
+    let project = core.workspaces().project_by_path_or_id(&project)?;
+    let link = (project.org_project.as_ref())
+        .filter(|link| link.execution_policy == Some(ProjectExecutionPolicy::ShedOnly))?;
+    if (core.host_mode().shed_meta()).is_some_and(|shed| shed.is_of(&link.org_id)) {
+        return None;
+    }
+    let org = org_display_name(core, &link.org_id).unwrap_or_else(|| "Your team".to_owned());
+    Some(format!(
+        "{org} runs {} only on its own host, so nothing starts here.",
+        project.name
+    ))
+}
+
+/// Why an agent of `provider` may not start in `cwd` on this host.
+pub(crate) fn refuses_agent(core: &Core, cwd: &Path, provider: &str) -> Option<String> {
+    kept_elsewhere(core, cwd).or_else(|| {
+        check_cli_provider(core, cwd, provider)
+            .denied_reason()
+            .map(str::to_owned)
+    })
 }
 
 /// Returns `true` when `provider` is permitted in `cwd`.

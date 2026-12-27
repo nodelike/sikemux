@@ -27,8 +27,9 @@ use crate::server::workspace_state::WorkspaceParts;
 pub use allowance::{refresh as refresh_allowance, refresh_on as refresh_allowance_on};
 pub use code::{sign_in_by_code, sign_in_by_code_on};
 pub use orgs::{
-    autonomy_policy, autonomy_policy_verified, canonical_policy_payload, policy as org_policy,
-    policy_cached as org_policy_cached, refresh as refresh_orgs, refresh_on as refresh_orgs_on,
+    autonomy_policy, autonomy_policy_verified, canonical_policy_payload,
+    fetch_logos_on as fetch_org_logos_on, policy as org_policy, policy_cached as org_policy_cached,
+    read_on as read_orgs_on, refresh as refresh_orgs, refresh_on as refresh_orgs_on,
     verify_policy_record, OrgAutonomyPolicyRecord, OrgPolicy, PolicySigningKeys,
     PolicyVerification, DEFAULT_OFFLINE_GRACE_SECS,
 };

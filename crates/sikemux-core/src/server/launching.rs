@@ -255,9 +255,7 @@ async fn launch_terminal(
     if by_hand(&agent.provider) && !first {
         return Err(TERMINAL_FIRST_ONLY.into());
     }
-    if let Some(reason) =
-        super::yolo_policy::check_cli_provider(core, &agent.cwd, &agent.provider).denied_reason()
-    {
+    if let Some(reason) = super::yolo_policy::refuses_agent(core, &agent.cwd, &agent.provider) {
         return Err(CoreError::from(reason));
     }
     let (permission_mode, _) =
@@ -472,9 +470,7 @@ pub(crate) async fn start(
     mut chosen: Launch,
 ) -> CoreResult<Arc<chat::Chat>> {
     let provider_kind = LauncherId::parse(&chosen.launcher).kind;
-    if let Some(reason) =
-        super::yolo_policy::check_cli_provider(core, &chosen.cwd, provider_kind).denied_reason()
-    {
+    if let Some(reason) = super::yolo_policy::refuses_agent(core, &chosen.cwd, provider_kind) {
         return Err(CoreError::from(reason));
     }
     let notice = place(core, &mut chosen).await;
@@ -697,6 +693,9 @@ pub(crate) async fn start_agent(
             briefed: true,
             notice: None,
         };
+        if let Some(why) = super::yolo_policy::kept_elsewhere(core, &launch.cwd) {
+            return Err(why.into());
+        }
         let started = chat::start(core, launch, origin, None, starting)?;
         core.changed(What::Event(&Event::ChatBegun {
             chat: Box::new(started.info()),
@@ -746,9 +745,7 @@ pub(crate) async fn restart_untracked(
     core: &Arc<Core>,
     plan: crate::server::chat_above::RestartChat,
 ) -> CoreResult<()> {
-    if let Some(reason) =
-        super::yolo_policy::check_cli_provider(core, &plan.cwd, &plan.provider).denied_reason()
-    {
+    if let Some(reason) = super::yolo_policy::refuses_agent(core, &plan.cwd, &plan.provider) {
         return Err(CoreError::from(reason));
     }
     let same_kind_launcher = plan
@@ -1055,8 +1052,7 @@ pub(crate) async fn start_new(
     let (cwd, worktree) = resumed.as_ref().map_or((project, None), |resumed| {
         (resumed.cwd.clone(), resumed.worktree.clone())
     });
-    if let Some(reason) = super::yolo_policy::check_cli_provider(core, &cwd, &kind).denied_reason()
-    {
+    if let Some(reason) = super::yolo_policy::refuses_agent(core, &cwd, &kind) {
         return Err(CoreError::from(reason));
     }
     let terminal = (core.workspaces().terminal_launcher(&choice.launcher)).or_else(|| {
@@ -1222,6 +1218,18 @@ pub(crate) async fn spawn(
     mut target: Box<SpawnTarget>,
     started_by: Option<String>,
 ) -> CoreResult<PendingStart> {
+    let folder = match target.as_ref() {
+        SpawnTarget::Task { request } => Some(request.cwd.clone()),
+        SpawnTarget::Terminal(spawn) => (spawn.context.as_ref())
+            .and_then(|context| context.project.clone())
+            .filter(|project| !project.is_empty())
+            .or_else(|| spawn.cwd.clone()),
+    };
+    if let Some(why) =
+        folder.and_then(|folder| super::yolo_policy::kept_elsewhere(&core, Path::new(&folder)))
+    {
+        return Err(why.into());
+    }
     let mut model_grant = None;
     if let SpawnTarget::Terminal(spawn) = target.as_mut() {
         core.spares().note_size(spawn.cols, spawn.rows);

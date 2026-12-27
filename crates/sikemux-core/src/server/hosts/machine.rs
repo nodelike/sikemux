@@ -199,21 +199,11 @@ impl HostStatus {
     }
 
     pub(crate) fn is_healthy_shed_for_org(&self, org_id: Option<&str>) -> bool {
-        let Some(shed) = self.shed.as_ref() else {
-            return false;
-        };
-        if shed.drain_state != ShedDrainState::Active {
-            return false;
-        }
-        match org_id.map(str::trim).filter(|id| !id.is_empty()) {
-            Some(wanted) => {
-                let raw_wanted = wanted.rsplit_once('/').map_or(wanted, |(_, raw)| raw);
-                let shed_org = shed.org_id.trim();
-                let raw_shed = shed_org.rsplit_once('/').map_or(shed_org, |(_, raw)| raw);
-                !raw_shed.is_empty() && raw_shed.eq_ignore_ascii_case(raw_wanted)
-            }
-            None => true,
-        }
+        self.shed.as_ref().is_some_and(|shed| {
+            shed.drain_state == ShedDrainState::Active
+                && (org_id.map(str::trim).filter(|id| !id.is_empty()))
+                    .is_none_or(|org| shed.is_of(org))
+        })
     }
 
     pub(crate) fn pressure_hint(&self) -> Option<String> {

@@ -2310,10 +2310,21 @@ pub(crate) async fn sync_all(
                     );
                     catalog
                 }
-                Ok(super::CatalogFetch::Refused(error)) => {
+                Ok(super::CatalogFetch::Missing(error)) => {
                     if only_org.is_some() {
                         return Err(error);
                     }
+                    continue;
+                }
+                Ok(super::CatalogFetch::Forbidden(error)) => {
+                    if only_org.is_some() {
+                        return Err(error);
+                    }
+                    eprintln!("sikemux core: {canonical_org} did not show its projects: {error}");
+                    summary.forbidden.push(
+                        shares::known_org(core, &canonical_org)
+                            .map_or_else(|| canonical_org.clone(), |org| org.name),
+                    );
                     continue;
                 }
                 Err(error) => {
@@ -3619,6 +3630,7 @@ mod tests {
             &core,
             OrgCatalogScanAndLinkParams {
                 root_dir: root.clone(),
+                project_id: None,
                 org_id: Some("org-acme".into()),
                 max_depth: Some(3),
                 dry_run: true,
@@ -3665,6 +3677,7 @@ mod tests {
             &core,
             OrgCatalogScanAndLinkParams {
                 root_dir: root.clone(),
+                project_id: None,
                 org_id: Some("org-acme".into()),
                 max_depth: Some(3),
                 dry_run: false,
@@ -3696,6 +3709,7 @@ mod tests {
             &core,
             OrgCatalogScanAndLinkParams {
                 root_dir: root,
+                project_id: None,
                 org_id: Some("org-acme".into()),
                 max_depth: Some(3),
                 dry_run: false,
