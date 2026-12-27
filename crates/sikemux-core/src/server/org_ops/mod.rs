@@ -1,5 +1,6 @@
 //! Folded `org` MCP tool (Org Space `@Chief`) and lazy `org_project_access` slice (org-linked
-//! Project `@Chief`) for Phase 1 org governance: Groups, Grants, Requests, People, and safe
+//! Project `@Chief`) for org governance: Groups, Grants, Requests, People, Audit Log,
+//! Fleet/Sheds/Leases/Devices, Policies/Repo Rules/Git Connections/Federations, and safe
 //! `plan` / `apply` mutations with TOCTOU `stateRevision`, taint guards, `ExactCallAuthGate`,
 //! and dual-actor `SikemuxHost` audit headers.
 
@@ -193,14 +194,21 @@ fn require_org_project_chief(
     })
 }
 
-fn require_clean_taint(core: &Core, agent_id: &str, action: &str) -> Result<(), String> {
-    let taint = core.space().taint().state(agent_id);
+fn check_taint_clean(
+    taint: &crate::server::space::taint::TaintState,
+    action: &str,
+) -> Result<(), String> {
     if taint.read_untrusted {
         return Err(format!(
             "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `{action}`."
         ));
     }
     Ok(())
+}
+
+fn require_clean_taint(core: &Core, agent_id: &str, action: &str) -> Result<(), String> {
+    let taint = core.space().taint().state(agent_id);
+    check_taint_clean(&taint, action)
 }
 
 fn audit_headers(
@@ -561,6 +569,404 @@ pub(crate) async fn tool_requests(core: &Core, request: &HarnessRequest) -> Resu
         "projectRequests": project_requests,
         "repoRequests": repo_requests,
     }))
+}
+
+fn validate_audit_cursor(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("`cursor` must be 1..=128 characters.".to_owned());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_' | b'.'))
+    {
+        return Err("`cursor` contains unsupported characters.".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn sanitize_json_emails(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if k.eq_ignore_ascii_case("email") {
+                    if let Some(email) = v.as_str().filter(|s| !s.trim().is_empty()) {
+                        out.insert("emailMasked".to_owned(), json!(mask_email(email)));
+                        continue;
+                    }
+                }
+                out.insert(k.clone(), sanitize_json_emails(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sanitize_json_emails).collect()),
+        other => other.clone(),
+    }
+}
+
+pub(crate) async fn tool_audit(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
+    let ctx = require_org_space_chief(core, request)?;
+    let http = OrgHttp::new(
+        core,
+        &ctx.org_id,
+        audit_headers(core, &ctx.agent_id, "org_space_chief", None),
+    )?;
+    let cursor = request
+        .params
+        .get("cursor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_audit_cursor)
+        .transpose()?;
+    let limit = match request.params.get("limit").and_then(Value::as_u64) {
+        Some(n) if (1..=50).contains(&n) => Some(n as usize),
+        Some(_) => return Err("`limit` must be an integer between 1 and 50.".to_owned()),
+        None => None,
+    };
+
+    let suffix = match cursor.as_deref() {
+        Some(c) => {
+            let encoded: String = url::form_urlencoded::byte_serialize(c.as_bytes()).collect();
+            format!("/audit?cursor={encoded}")
+        }
+        None => "/audit".to_owned(),
+    };
+    let path = http.v1_org_path(&suffix);
+    let resp = http.get(&path).await?;
+    let raw_entries = resp
+        .get("entries")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let server_page_count = raw_entries.len();
+    let server_next = resp.get("next").cloned().unwrap_or(Value::Null);
+    let truncated = limit.is_some_and(|cap| cap < server_page_count);
+    let entries: Vec<Value> = match limit {
+        Some(cap) => raw_entries
+            .into_iter()
+            .take(cap)
+            .map(|e| sanitize_json_emails(&e))
+            .collect(),
+        None => raw_entries
+            .into_iter()
+            .map(|e| sanitize_json_emails(&e))
+            .collect(),
+    };
+    let returned = entries.len();
+    let next = if truncated {
+        Value::Null
+    } else {
+        server_next.clone()
+    };
+    let has_more = truncated || server_next.is_string();
+
+    Ok(json!({
+        "orgId": http.canonical_org(),
+        "entries": entries,
+        "next": next,
+        "hasMore": has_more,
+        "returned": returned,
+        "serverPageCount": server_page_count,
+    }))
+}
+
+fn lease_matches_project(lease: &Value, project_id: &str) -> bool {
+    let identity = lease
+        .get("projectIdentity")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if identity == project_id {
+        return true;
+    }
+    identity
+        .rsplit(':')
+        .next()
+        .is_some_and(|tail| tail == project_id)
+}
+
+pub(crate) async fn tool_fleet(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
+    let ctx = require_org_space_chief(core, request)?;
+    let http = OrgHttp::new(
+        core,
+        &ctx.org_id,
+        audit_headers(core, &ctx.agent_id, "org_space_chief", None),
+    )?;
+    let section = request
+        .params
+        .get("section")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("all");
+    if !matches!(section, "all" | "sheds" | "leases" | "devices") {
+        return Err(format!(
+            "Invalid `section` `{section}`. Use one of: all, sheds, leases, devices."
+        ));
+    }
+    let project_filter = request
+        .params
+        .get("projectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let want_sheds = matches!(section, "all" | "sheds");
+    let want_leases = matches!(section, "all" | "leases");
+    let want_devices = matches!(section, "all" | "devices");
+
+    let sheds_path = http.ee_org_path("/sheds");
+    let leases_path = http.ee_org_path("/leases");
+    let devices_path = http.ee_org_path("/devices/pending");
+
+    let (sheds_res, leases_res, devices_res) = tokio::join!(
+        async {
+            if want_sheds {
+                Some(http.get(&sheds_path).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if want_leases {
+                Some(http.get(&leases_path).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if want_devices {
+                Some(http.get(&devices_path).await)
+            } else {
+                None
+            }
+        },
+    );
+
+    let mut out = serde_json::Map::new();
+    let mut errors = serde_json::Map::new();
+    let mut summary = serde_json::Map::new();
+    out.insert("orgId".to_owned(), json!(http.canonical_org()));
+    out.insert("section".to_owned(), json!(section));
+
+    if let Some(res) = sheds_res {
+        match res {
+            Ok(val) => {
+                let sheds = val
+                    .get("sheds")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut active_sheds = 0usize;
+                let mut revoked_sheds = 0usize;
+                let mut total_active_runs = 0u64;
+                for shed in &sheds {
+                    let status = shed
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if status == "revoked" {
+                        revoked_sheds += 1;
+                    } else {
+                        active_sheds += 1;
+                    }
+                    total_active_runs = total_active_runs.saturating_add(
+                        shed.get("activeRuns").and_then(Value::as_u64).unwrap_or(0),
+                    );
+                }
+                summary.insert("shedCount".to_owned(), json!(sheds.len()));
+                summary.insert("activeShedCount".to_owned(), json!(active_sheds));
+                summary.insert("revokedShedCount".to_owned(), json!(revoked_sheds));
+                summary.insert("totalActiveRuns".to_owned(), json!(total_active_runs));
+                out.insert("sheds".to_owned(), Value::Array(sheds));
+            }
+            Err(err) if section != "all" => return Err(err),
+            Err(err) => {
+                out.insert("sheds".to_owned(), json!([]));
+                errors.insert("sheds".to_owned(), json!(err));
+            }
+        }
+    }
+
+    if let Some(res) = leases_res {
+        match res {
+            Ok(val) => {
+                let leases: Vec<Value> = val
+                    .get("leases")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|lease| match project_filter {
+                        Some(pid) => lease_matches_project(lease, pid),
+                        None => true,
+                    })
+                    .cloned()
+                    .collect();
+                summary.insert("leaseCount".to_owned(), json!(leases.len()));
+                out.insert("leases".to_owned(), Value::Array(leases));
+            }
+            Err(err) if section != "all" => return Err(err),
+            Err(err) => {
+                out.insert("leases".to_owned(), json!([]));
+                errors.insert("leases".to_owned(), json!(err));
+            }
+        }
+    }
+
+    if let Some(res) = devices_res {
+        match res {
+            Ok(val) => {
+                let devices: Vec<Value> = val
+                    .get("devices")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(sanitize_json_emails)
+                    .collect();
+                summary.insert("pendingDeviceCount".to_owned(), json!(devices.len()));
+                out.insert("pendingDevices".to_owned(), Value::Array(devices));
+            }
+            Err(err) if section != "all" => return Err(err),
+            Err(err) => {
+                out.insert("pendingDevices".to_owned(), json!([]));
+                errors.insert("devices".to_owned(), json!(err));
+            }
+        }
+    }
+
+    out.insert("summary".to_owned(), Value::Object(summary));
+    if !errors.is_empty() {
+        out.insert("errors".to_owned(), Value::Object(errors));
+    }
+    Ok(Value::Object(out))
+}
+
+pub(crate) async fn tool_policies(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
+    let ctx = require_org_space_chief(core, request)?;
+    let http = OrgHttp::new(
+        core,
+        &ctx.org_id,
+        audit_headers(core, &ctx.agent_id, "org_space_chief", None),
+    )?;
+    let section = request
+        .params
+        .get("section")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("all");
+    if !matches!(
+        section,
+        "all" | "policy" | "rbac" | "autonomy" | "oidc" | "repos" | "git" | "federations"
+    ) {
+        return Err(format!(
+            "Invalid `section` `{section}`. Use one of: all, policy, rbac, autonomy, oidc, repos, git, federations."
+        ));
+    }
+
+    let want = |name: &str| section == "all" || section == name;
+
+    let policy_path = http.v1_org_path("/policy");
+    let rbac_path = http.ee_org_path("/rbac/settings");
+    let autonomy_path = http.ee_org_path("/policies/autonomy");
+    let oidc_path = http.ee_org_path("/oidc/group-mappings");
+    let repos_path = http.v1_org_path("/repos");
+    let git_path = http.ee_org_path("/git-connections");
+    let fed_path = http.ee_org_path("/federations");
+
+    let (policy_res, rbac_res, autonomy_res, oidc_res, repos_res, git_res, fed_res) = tokio::join!(
+        async {
+            if want("policy") {
+                Some(http.get(&policy_path).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if want("rbac") {
+                Some(http.get(&rbac_path).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if want("autonomy") {
+                Some(http.get(&autonomy_path).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if want("oidc") {
+                Some(http.get(&oidc_path).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if want("repos") {
+                Some(http.get(&repos_path).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if want("git") {
+                Some(http.get(&git_path).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if want("federations") {
+                Some(http.get(&fed_path).await)
+            } else {
+                None
+            }
+        },
+    );
+
+    let mut out = serde_json::Map::new();
+    let mut errors = serde_json::Map::new();
+    out.insert("orgId".to_owned(), json!(http.canonical_org()));
+    out.insert("section".to_owned(), json!(section));
+
+    let mut record = |key: &str,
+                      err_key: &str,
+                      res: Option<Result<Value, String>>,
+                      extract: Option<&str>|
+     -> Result<(), String> {
+        let Some(r) = res else { return Ok(()) };
+        match r {
+            Ok(val) => {
+                let value = match extract {
+                    Some(field) => val.get(field).cloned().unwrap_or(val),
+                    None => val,
+                };
+                out.insert(key.to_owned(), sanitize_json_emails(&value));
+                Ok(())
+            }
+            Err(err) if section != "all" => Err(err),
+            Err(err) => {
+                errors.insert(err_key.to_owned(), json!(err));
+                Ok(())
+            }
+        }
+    };
+
+    record("orgPolicy", "policy", policy_res, None)?;
+    record("rbacSettings", "rbac", rbac_res, None)?;
+    record("autonomyPolicy", "autonomy", autonomy_res, None)?;
+    record("oidcGroupMappings", "oidc", oidc_res, None)?;
+    record("repoRules", "repos", repos_res, Some("rules"))?;
+    record("gitConnections", "git", git_res, Some("connections"))?;
+    record("federations", "federations", fed_res, Some("federations"))?;
+
+    if !errors.is_empty() {
+        out.insert("errors".to_owned(), Value::Object(errors));
+    }
+    Ok(Value::Object(out))
 }
 
 pub(crate) async fn tool_plan(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
@@ -937,12 +1343,22 @@ pub(crate) async fn tool_project_access(
             }))
         }
         "sheds" => {
-            let path = http.ee_org_path("/sheds");
-            let resp = http.get(&path).await?;
+            let sheds_path = http.ee_org_path("/sheds");
+            let leases_path = http.ee_org_path("/leases");
+            let (sheds_res, leases_res) = tokio::join!(http.get(&sheds_path), http.get(&leases_path));
+            let sheds_resp = sheds_res?;
+            let own_leases: Vec<Value> = leases_res
+                .ok()
+                .and_then(|v| v.get("leases").and_then(Value::as_array).cloned())
+                .into_iter()
+                .flatten()
+                .filter(|lease| lease_matches_project(lease, &ctx.org_project_id))
+                .collect();
             Ok(json!({
                 "orgId": http.canonical_org(),
                 "projectId": ctx.org_project_id,
-                "sheds": resp.get("sheds").cloned().unwrap_or_else(|| json!([])),
+                "sheds": sheds_resp.get("sheds").cloned().unwrap_or_else(|| json!([])),
+                "leases": own_leases,
             }))
         }
         "request_access" => {
@@ -1169,4 +1585,194 @@ async fn verify_live_toctou(http: &OrgHttp, plan: &StoredOrgPlan) -> Result<(), 
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::tool_wal::is_side_effecting_tool;
+
+    #[test]
+    fn audit_cursor_validation_accepts_composite_and_blocks_injection() {
+        assert_eq!(validate_audit_cursor("12345").as_deref(), Ok("12345"));
+        assert_eq!(
+            validate_audit_cursor("1735290000000:2:1000000000042").as_deref(),
+            Ok("1735290000000:2:1000000000042")
+        );
+        assert!(validate_audit_cursor("").is_err());
+        assert!(validate_audit_cursor("123&admin=true").is_err());
+        assert!(validate_audit_cursor("../secrets").is_err());
+        assert!(validate_audit_cursor(&"9".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn sanitize_json_emails_masks_pii_and_preserves_dual_actor_agent_attribution() {
+        let entry = json!({
+            "id": "1735290000000:2:42",
+            "action": "role_changed",
+            "actor": { "id": "user_1", "email": "alice@example.com" },
+            "agent": {
+                "id": "agent-chief-1",
+                "name": "Chief",
+                "role": "org_space_chief",
+                "planId": "orgplan_abc"
+            },
+            "detail": { "email": "bob@acme.io", "note": "ok" }
+        });
+        let sanitized = sanitize_json_emails(&entry);
+        assert_eq!(
+            sanitized
+                .pointer("/actor/emailMasked")
+                .and_then(Value::as_str),
+            Some("a***@example.com")
+        );
+        assert!(sanitized.pointer("/actor/email").is_none());
+        assert_eq!(
+            sanitized
+                .pointer("/detail/emailMasked")
+                .and_then(Value::as_str),
+            Some("b***@acme.io")
+        );
+        assert!(sanitized.pointer("/detail/email").is_none());
+        assert_eq!(
+            sanitized.pointer("/agent/id").and_then(Value::as_str),
+            Some("agent-chief-1")
+        );
+        assert_eq!(
+            sanitized.pointer("/agent/planId").and_then(Value::as_str),
+            Some("orgplan_abc")
+        );
+    }
+
+    #[test]
+    fn lease_matches_project_handles_raw_proj_and_orgproj_identities() {
+        let orgproj = json!({ "projectIdentity": "orgproj:org-1:proj-42" });
+        let proj = json!({ "projectIdentity": "proj:proj-42" });
+        let exact = json!({ "projectIdentity": "proj-42" });
+        let other = json!({ "projectIdentity": "orgproj:org-1:proj-99" });
+        assert!(lease_matches_project(&orgproj, "proj-42"));
+        assert!(lease_matches_project(&proj, "proj-42"));
+        assert!(lease_matches_project(&exact, "proj-42"));
+        assert!(!lease_matches_project(&other, "proj-42"));
+    }
+
+    #[test]
+    fn tool_wal_marks_phase2_org_reads_non_side_effecting_and_apply_side_effecting() {
+        assert!(!is_side_effecting_tool(None, "org.audit", &json!({})));
+        assert!(!is_side_effecting_tool(None, "org.fleet", &json!({})));
+        assert!(!is_side_effecting_tool(None, "org.policies", &json!({})));
+        assert!(!is_side_effecting_tool(
+            None,
+            "org",
+            &json!({ "action": "audit" })
+        ));
+        assert!(!is_side_effecting_tool(
+            None,
+            "org",
+            &json!({ "action": "fleet" })
+        ));
+        assert!(!is_side_effecting_tool(
+            None,
+            "org",
+            &json!({ "action": "policies" })
+        ));
+        assert!(is_side_effecting_tool(
+            None,
+            "org",
+            &json!({ "action": "apply" })
+        ));
+        assert!(is_side_effecting_tool(None, "org.apply", &json!({})));
+    }
+
+    #[test]
+    fn org_apply_enforces_untrusted_taint_and_deterministic_human_gate() {
+        use crate::server::auto_classifier::candidate::{ActionCandidate, AuthSnapshot};
+        use crate::server::auto_classifier::deterministic::{
+            evaluate_deterministic, DeterministicOutcome,
+        };
+        use crate::server::space::taint::TaintState;
+        use sikemux_wire::protocol::PermissionMode;
+
+        let clean = TaintState::default();
+        assert!(check_taint_clean(&clean, "org.apply").is_ok());
+
+        let tainted = TaintState {
+            read_untrusted: true,
+            ..TaintState::default()
+        };
+        let err = check_taint_clean(&tainted, "org.apply").expect_err("must block tainted apply");
+        assert!(err.contains("untrusted-taint"));
+
+        let req = HarnessRequest {
+            id: "req-org-apply".into(),
+            project: "/tmp/space".into(),
+            agent_id: Some("agent-chief".into()),
+            method: "org.apply".into(),
+            params: json!({ "planId": "orgplan_123", "stateRevision": "rev_1" }),
+        };
+        let auth = AuthSnapshot {
+            policy_version: None,
+            taint_epoch: 0,
+            permission_mode: PermissionMode::Auto,
+            freeze_all: false,
+            org_fail_closed: false,
+        };
+        let clean_cand = ActionCandidate::from_harness_request(
+            "agent-chief",
+            None,
+            &req,
+            false,
+            &clean,
+            auth.clone(),
+        )
+        .expect("org.apply must classify as an ActionCandidate");
+        assert!(matches!(
+            evaluate_deterministic(&clean_cand, None, None),
+            DeterministicOutcome::AlwaysHuman {
+                category: "org_plan_apply",
+                ..
+            }
+        ));
+
+        let lethal = TaintState {
+            read_private: true,
+            read_untrusted: true,
+            ..TaintState::default()
+        };
+        let lethal_cand = ActionCandidate::from_harness_request(
+            "agent-chief",
+            None,
+            &req,
+            false,
+            &lethal,
+            auth.clone(),
+        )
+        .expect("org.apply candidate");
+        assert!(matches!(
+            evaluate_deterministic(&lethal_cand, None, None),
+            DeterministicOutcome::HardDeny { .. }
+        ));
+
+        for read_method in ["org.audit", "org.fleet", "org.policies"] {
+            let read_req = HarnessRequest {
+                id: "req-org-read".into(),
+                project: "/tmp/space".into(),
+                agent_id: Some("agent-chief".into()),
+                method: read_method.into(),
+                params: json!({}),
+            };
+            assert!(
+                ActionCandidate::from_harness_request(
+                    "agent-chief",
+                    None,
+                    &read_req,
+                    false,
+                    &clean,
+                    auth.clone(),
+                )
+                .is_none(),
+                "{read_method} should not trigger mutation classifier"
+            );
+        }
+    }
 }

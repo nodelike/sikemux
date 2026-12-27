@@ -1226,6 +1226,15 @@ async fn dispatch(
         "org.requests" => DispatchOutcome::Pending(Box::pin(async move {
             super::org_ops::tool_requests(core, &request).await
         })),
+        "org.audit" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_audit(core, &request).await
+        })),
+        "org.fleet" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_fleet(core, &request).await
+        })),
+        "org.policies" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_policies(core, &request).await
+        })),
         "org.plan" => DispatchOutcome::Pending(Box::pin(async move {
             super::org_ops::tool_plan(core, &request).await
         })),
