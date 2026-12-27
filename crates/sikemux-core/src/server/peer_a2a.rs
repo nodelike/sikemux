@@ -2795,6 +2795,7 @@ mod tests {
             vault_epoch: None,
             last_synced_at: None,
             paused: false,
+            discoverable: false,
         };
         assert!(viewer_link.is_viewer());
         core.workspaces()
