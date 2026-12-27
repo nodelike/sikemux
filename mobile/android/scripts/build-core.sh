@@ -2,7 +2,8 @@
 # Builds the core's phone client (crates/sikemux-mobile) for Android as
 # libsikemux_mobile.so into mobile/android/app/src/main/jniLibs, generates
 # Kotlin UniFFI bindings into mobile/android/app/build/generated/uniffi, and
-# runs the wire-type and icon generators.
+# runs the wire-type and icon generators. A core another checkout built from
+# the same Rust is cloned from ~/.cache/sikemux-phone-core instead of built again.
 #   build-core.sh [--profile dev|mobile] [--abis arm64-v8a,x86_64] [--skip-codegen]
 set -euo pipefail
 
@@ -62,6 +63,18 @@ if [ "${#abis[@]}" -eq 0 ]; then
   exit 2
 fi
 
+ndk_args=()
+for abi in "${abis[@]}"; do
+  case "$abi" in
+    arm64-v8a|x86_64|armeabi-v7a|x86) ;;
+    *)
+      echo "build-core.sh: unsupported ABI '$abi'" >&2
+      exit 2
+      ;;
+  esac
+  ndk_args+=(-t "$abi")
+done
+
 if [ -z "${ANDROID_NDK_HOME:-}" ]; then
   sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
   if [ -d "$sdk_root/ndk/27.1.12297006" ]; then
@@ -76,34 +89,36 @@ fi
 
 cd "$repo"
 
-if [ "$skip_codegen" -eq 0 ]; then
-  node scripts/generate-wire-types.mjs
-  node scripts/generate-android-icons.mjs
-  node scripts/generate-android-buddies.mjs
+if [ -z "${SIKEMUX_PHONE_CORE_BUILD:-}" ]; then
+  if [ "$skip_codegen" -eq 0 ]; then
+    node scripts/generate-wire-types.mjs
+    node scripts/generate-android-icons.mjs
+    node scripts/generate-android-buddies.mjs
+  fi
+  abis_key="$(printf '%s\n' "${abis[@]}" | sort -u | paste -sd '+' -)"
+  ndk_rev="unknown"
+  if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -f "$ANDROID_NDK_HOME/source.properties" ]; then
+    ndk_rev="$(sed -n 's/^Pkg\.Revision[[:space:]]*=[[:space:]]*//p' "$ANDROID_NDK_HOME/source.properties" | head -n 1)"
+  elif [ -n "${ANDROID_NDK_HOME:-}" ]; then
+    ndk_rev="$(basename "$ANDROID_NDK_HOME")"
+  fi
+  exec python3 "$repo/mobile/scripts/phone-core.py" \
+    --kind "android-$profile-$abis_key" --extra "ndk=$ndk_rev" \
+    --out mobile/android/app --stamp build/core.key \
+    --keep src/main/jniLibs build/generated/uniffi \
+    -- env SIKEMUX_PHONE_CORE_BUILD=1 "$android/scripts/build-core.sh" \
+      --profile "$profile" --abis "$abis_csv" --skip-codegen
 fi
 
-exports_map="$android/scripts/android-exports.map"
 jni_libs="$android/app/src/main/jniLibs"
 uniffi_out="$android/app/build/generated/uniffi"
 
+rm -rf "$jni_libs"
 mkdir -p "$jni_libs" "$uniffi_out"
 
-android_rustflags="${RUSTFLAGS:-}"
-android_rustflags="${android_rustflags:+$android_rustflags }-C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,--pack-dyn-relocs=android -C link-arg=-Wl,--undefined-version -C link-arg=-Wl,--version-script=$exports_map -C link-arg=-Wl,-z,max-page-size=16384"
-
-ndk_args=()
-for abi in "${abis[@]}"; do
-  case "$abi" in
-    arm64-v8a|x86_64|armeabi-v7a|x86) ;;
-    *)
-      echo "build-core.sh: unsupported ABI '$abi'" >&2
-      exit 2
-      ;;
-  esac
-  ndk_args+=(-t "$abi")
-done
-
-RUSTFLAGS="$android_rustflags" cargo ndk "${ndk_args[@]}" -P 28 -o "$jni_libs" \
+# Android cdylib linker flags (including --version-script and 16 KB page alignment) live in
+# crates/sikemux-mobile/build.rs so dependency crates share canonical kache/sccache keys.
+cargo ndk "${ndk_args[@]}" -P 28 -o "$jni_libs" \
   build -p sikemux-mobile --lib --profile "$profile"
 
 # cargo-ndk copies every cdylib produced in deps/ (such as unused iroh/iroh-relay .so
@@ -128,3 +143,9 @@ cargo run -q -p sikemux-mobile --features bindgen --bin uniffi-bindgen -- \
   generate --no-format --config "$android/scripts/uniffi.toml" --library "$first_so" --language kotlin --out-dir "$uniffi_out"
 
 echo "Built $jni_libs (${abis_csv}, profile=$profile) and $uniffi_out"
+if [[ "${GITHUB_ACTIONS:-}" == "true" || "${RUNNER_ENVIRONMENT:-}" == "self-hosted" ]]; then
+  target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+  if [[ -x "$repo/scripts/prune-rust-caches.sh" ]]; then
+    "$repo/scripts/prune-rust-caches.sh" --local-only --local-target "$target_dir" --max-age-hours 24 --max-gb 18 || true
+  fi
+fi
