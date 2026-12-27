@@ -1,4 +1,4 @@
-# The plan limits popover from the ring, with Antigravity's account in it.
+# The plan limits popover from the rail's footer, with Antigravity's account in it.
 stage 1440 900
 window 1440 900
 project storefront line-shop
