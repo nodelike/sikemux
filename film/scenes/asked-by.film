@@ -1,0 +1,49 @@
+# What teammates asked about a chat, from the line under its composer: one person's answer with
+# markdown in it, then three people, each dark then light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies asked-by.json
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+org-catalog org-projects.json
+settle 3
+chat Nami
+title "Tax per country"
+say "Tax shows 19% for every country"
+settle 3
+core shareProject {"project":"$project","org":"org_acme"}
+settle 4
+# A first ask only waits to be let in, so it is asked again after.
+ask Theo Pike 6 "Is tax looked up by **shipping** or `billing` country?"
+core setTeammateAskTrust {"member":"mem_theo","allow":true,"name":"Theo"}
+ask Theo Pike 6 "Is tax looked up by **shipping** or `billing` country?"
+settle 2
+snap asked-by-one
+click "Teammate asks answered from this chat"
+settle 2
+click 875,740
+settle 2
+snap asked-by-one-open
+prefer themeId aura-day
+settle 2
+snap asked-by-one-open-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+ask Priya Sable 6 "Which file does the rounding live in?"
+core setTeammateAskTrust {"member":"mem_priya","allow":true,"name":"Priya"}
+ask Priya Sable 6 "Which file does the rounding live in?"
+ask Maya Juno 6 "Will the table cover the EU only, or the US too?"
+core setTeammateAskTrust {"member":"mem_maya","allow":true,"name":"Maya"}
+ask Maya Juno 6 "Will the table cover the EU only, or the US too?"
+settle 2
+click "Teammate asks answered from this chat"
+settle 2
+snap asked-by-three-open
+prefer themeId aura-day
+settle 2
+snap asked-by-three-open-light

@@ -1,0 +1,22 @@
+[
+  {
+    "when": "looked up by",
+    "steps": [{ "say": "By the **shipping** country, in `src/tax/rates.ts`:\n\n- `rateFor(country)` reads the new table\n- The flat **19%** is gone\n- Unknown countries fall back to *no tax*\n\nIt landed in `3bac75b37efc131dec481fb8b626c7aa24666986` with [the rate table](https://example.com/rates)." }]
+  },
+  {
+    "when": "cover the eu only",
+    "steps": [{ "say": "The **EU** and the **UK** for now. `rates.json` leaves the US for a later task." }]
+  },
+  {
+    "when": "rounding",
+    "steps": [{ "say": "Not here. `lineTotal()` still rounds each line." }]
+  },
+  {
+    "when": "19% for every country",
+    "steps": [
+      { "tool": "mcp__sikemux-tools__task", "call": "task.add", "input": { "title": "Tax per country", "claim": true }, "ms": 300 },
+      { "say": "The rate table is in, looked up by shipping country." }
+    ]
+  },
+  { "when": "", "steps": [{ "say": "Looking into it." }] }
+]
