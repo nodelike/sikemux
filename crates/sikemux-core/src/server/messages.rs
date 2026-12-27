@@ -384,6 +384,12 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     {
         return result;
     }
+    if core.space().taint().external_chat(&from).is_some() || from.starts_with("a2a-") {
+        return Err(
+            "Blocked by external A2A ChatTaint sandbox: isolated A2A sessions may only send outbound peer A2A replies (`<teammate>#@<agent>`)."
+                .into(),
+        );
+    }
     super::hosts::peers::find(core, &to).await;
     let found = {
         let (core, request, answers) = (core.clone(), request.clone(), answers.clone());

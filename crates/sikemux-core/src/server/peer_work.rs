@@ -25,9 +25,9 @@ use crate::server::mail::sanitize::wrap_untrusted_teammate_request;
 use crate::server::messages;
 use crate::server::parts::Parts;
 use crate::server::peer::{self, TeammateStatus};
-use crate::server::peer_a2a::SAME_ORG_WAKES_PER_HOUR;
+use crate::server::peer_a2a::{self, SAME_ORG_WAKES_PER_HOUR};
 use crate::server::peer_send::{
-    self, clean_note, first_name, is_pending_trust, project_key_and_name, receiver_project_folder,
+    self, clean_note, first_name, is_pending_trust, project_key_and_name,
     require_connected_teammate, sender_teammate_v2, A2ADeliveryMethod, A2ATarget,
     ActiveWorkRequest, OutboundWorkRequest, OutboxEntry, PendingWorkRequest, QueuedKind,
     SendOutcome,
@@ -120,7 +120,7 @@ fn collect_page_blobs(core: &Core, page_ids: &[String]) -> Vec<ForwardedPageBlob
 }
 
 /// Resolves the org space's managed home folder for `org`, creating it lazily if the org space exists.
-fn org_space_home_folder(core: &Core, org: &str) -> Option<String> {
+pub(crate) fn org_space_home_folder(core: &Core, org: &str) -> Option<String> {
     let space = core.workspaces().spaces().into_iter().find(|s| {
         s.org_id
             .as_deref()
@@ -459,17 +459,12 @@ fn resolve_target_folder(core: &Core, pending: &PendingWorkRequest) -> String {
             .projects()
             .iter()
             .any(|p| p.path.to_string_lossy() == pending.target_project)
+        && peer_a2a::authorize_bound_folder(core, &pending.org, &pending.target_project, true)
+            .is_ok()
     {
         pending.target_project.clone()
     } else {
-        org_space_home_folder(core, &pending.org)
-            .or_else(|| {
-                core.workspaces()
-                    .projects()
-                    .first()
-                    .map(|p| p.path.to_string_lossy().into_owned())
-            })
-            .unwrap_or_else(|| pending.target_project.clone())
+        org_space_home_folder(core, &pending.org).unwrap_or_default()
     }
 }
 
@@ -484,14 +479,7 @@ fn try_reserve_auto_triage_slot(
     if target_folder.is_empty() {
         return None;
     }
-    if core
-        .harness()
-        .mailbox
-        .asks
-        .teammates
-        .work_intake(org, member)
-        != WorkIntakeMode::AutoTriageChief
-    {
+    if teammate_asks::effective_work_intake(core, org, member) != WorkIntakeMode::AutoTriageChief {
         return None;
     }
     if swarm_safety::is_a2a_blocked(core) || !teammate_asks::org_allows_auto_triage(core, org) {
@@ -579,24 +567,27 @@ pub(crate) async fn handle_a2a_work_request(
         );
     }
 
+    if let Err(reason) = peer_a2a::validate_project_scope(ticket, &msg.project) {
+        return work_ack(id, message_id, AgentDeliveryStatus::Rejected, Some(reason));
+    }
+    let dedup_key = format!("wr:{}:{}:{}", ticket.scope_id(), ticket.member, message_id);
+    if core.peer().a2a.is_work_message_seen(&dedup_key) {
+        return work_ack(
+            id,
+            message_id,
+            AgentDeliveryStatus::Delivered,
+            Some("duplicate message ignored".into()),
+        );
+    }
+
     let org = ticket.to_org.clone();
-    let sender = sender_teammate_v2(core, ticket);
-    let project_key = if !req.project_key.is_empty() {
-        req.project_key.clone()
-    } else if let ProjectBinding::RepoHash(hash) = &msg.project {
-        hash.clone()
-    } else {
-        String::new()
+    let target_project = match peer_a2a::resolve_bound_folder(core, ticket, &msg.project) {
+        Ok(folder) => folder,
+        Err(reason) => {
+            return work_ack(id, message_id, AgentDeliveryStatus::Rejected, Some(reason));
+        }
     };
-    let local_folder = receiver_project_folder(core, &org, &project_key)
-        .or_else(|| org_space_home_folder(core, &org));
-    let trust_project = local_folder.clone().unwrap_or_else(|| {
-        core.workspaces()
-            .projects()
-            .first()
-            .map(|p| p.path.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    });
+    let sender = sender_teammate_v2(core, ticket);
     let from_agent = (!msg.from_agent.trim().is_empty()).then(|| msg.from_agent.clone());
     let asker = Asker {
         org: org.clone(),
@@ -609,7 +600,7 @@ pub(crate) async fn handle_a2a_work_request(
         agent_cli: msg.from_agent_cli.clone(),
     };
     if let Err(reason) =
-        teammate_asks::check_peer_send_trust(core, &asker, &trust_project, &title_raw)
+        teammate_asks::check_peer_send_trust(core, &asker, &target_project, &title_raw)
     {
         let status = if is_pending_trust(&reason) {
             AgentDeliveryStatus::PendingTrust
@@ -618,8 +609,6 @@ pub(crate) async fn handle_a2a_work_request(
         };
         return work_ack(id, message_id, status, Some(reason));
     }
-
-    let target_project = local_folder.unwrap_or_else(|| trust_project.clone());
     let mut call_pages = Vec::new();
     let mut saved_page_ids = Vec::new();
     if !req.pages.is_empty() {
@@ -730,6 +719,7 @@ pub(crate) async fn handle_a2a_work_request(
             )
             .await;
         });
+        core.peer().a2a.record_work_message_seen(&dedup_key);
         return work_ack(id, message_id, AgentDeliveryStatus::Delivered, None);
     }
 
@@ -765,6 +755,7 @@ pub(crate) async fn handle_a2a_work_request(
         core.changed(What::Read(Topic::Pages));
     }
 
+    core.peer().a2a.record_work_message_seen(&dedup_key);
     work_ack(id, message_id, AgentDeliveryStatus::Delivered, None)
 }
 
@@ -1120,23 +1111,59 @@ pub(crate) async fn handle_a2a_work_status(
         );
     }
 
+    if let Err(reason) = peer_a2a::validate_project_scope(ticket, &msg.project) {
+        return work_ack(id, message_id, AgentDeliveryStatus::Rejected, Some(reason));
+    }
+    let dedup_key = format!("ws:{}:{}:{}", ticket.scope_id(), ticket.member, message_id);
+    if core.peer().a2a.is_work_message_seen(&dedup_key) {
+        return work_ack(
+            id,
+            message_id,
+            AgentDeliveryStatus::Delivered,
+            Some("duplicate message ignored".into()),
+        );
+    }
+
     let org = ticket.to_org.clone();
+    let Some(outbound) = core.peer().outbox.find_outbound_work(&work.request_id) else {
+        return work_ack(
+            id,
+            message_id,
+            AgentDeliveryStatus::Rejected,
+            Some("unknown work request status update".into()),
+        );
+    };
+    if !peer_a2a::orgs_match(core, &outbound.org, &org) || outbound.member != ticket.member {
+        return work_ack(
+            id,
+            message_id,
+            AgentDeliveryStatus::Rejected,
+            Some("work status sender does not match original work request recipient".into()),
+        );
+    }
+    let project = match peer_a2a::resolve_bound_folder(core, ticket, &msg.project) {
+        Ok(folder) => folder,
+        Err(reason) => {
+            if !outbound.project.is_empty() {
+                match peer_a2a::authorize_bound_folder(core, &org, &outbound.project, false) {
+                    Ok(folder) => folder,
+                    Err(auth_err) => {
+                        return work_ack(
+                            id,
+                            message_id,
+                            AgentDeliveryStatus::Rejected,
+                            Some(auth_err),
+                        );
+                    }
+                }
+            } else {
+                return work_ack(id, message_id, AgentDeliveryStatus::Rejected, Some(reason));
+            }
+        }
+    };
     let sender = sender_teammate_v2(core, ticket);
-    let outbound = core.peer().outbox.find_outbound_work(&work.request_id);
-    let project = outbound
-        .as_ref()
-        .map(|o| o.project.clone())
-        .filter(|p| !p.is_empty())
-        .or_else(|| org_space_home_folder(core, &org))
-        .unwrap_or_else(|| {
-            core.workspaces()
-                .projects()
-                .first()
-                .map(|p| p.path.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        });
     let asker = Asker {
-        org,
+        org: org.clone(),
         member: ticket.member.clone(),
         name: ticket.member_name.clone(),
         picture: sender.picture.clone(),
@@ -1170,8 +1197,13 @@ pub(crate) async fn handle_a2a_work_status(
     }
 
     let mut notified_agent = false;
-    if let Some(agent_id) = outbound.as_ref().and_then(|o| o.from_agent.clone()) {
-        if messages::from_sikemux(core, agent_id, message.clone())
+    if let Some(agent_id) = outbound.from_agent.clone() {
+        let wrapped = wrap_untrusted_teammate_request(&ticket.member, &sender.name, &org, &message);
+        core.space().taint().mark_untrusted(
+            &agent_id,
+            &format!("teammate-work-status:{}", work.request_id),
+        );
+        if messages::from_sikemux(core, agent_id, wrapped)
             .await
             .is_ok()
         {
@@ -1204,6 +1236,7 @@ pub(crate) async fn handle_a2a_work_status(
         );
     }
 
+    core.peer().a2a.record_work_message_seen(&dedup_key);
     work_ack(id, message_id, AgentDeliveryStatus::Delivered, None)
 }
 

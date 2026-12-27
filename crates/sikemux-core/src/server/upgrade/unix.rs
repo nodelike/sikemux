@@ -299,6 +299,9 @@ async fn hand_over(core: &Arc<Core>, binary: PathBuf) -> String {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
+    // Evict isolated `a2a-*` sessions before upgrade handover so they never resume untainted
+    // or unmetered across Core restarts; `ensure_isolated_session` rehydrates via `resume_id`.
+    super::super::peer_a2a::evict_all_for_upgrade(core);
     let chats = core.chats().hand_over().await;
     let replacing = core.clone();
     let replaced = blocking(move || {

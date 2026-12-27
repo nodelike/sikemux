@@ -684,6 +684,12 @@ impl Chats {
     pub async fn hand_over(&self) -> Vec<HandOver> {
         let mut releasing = tokio::task::JoinSet::new();
         for chat in self.take_all() {
+            if chat.agent_id().starts_with("a2a-") {
+                chat.feed.agent_gone();
+                chat.cut_turn();
+                Self::halt(&chat);
+                continue;
+            }
             releasing.spawn(chat.hand_over());
         }
         let mut handed = Vec::new();
