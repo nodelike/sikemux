@@ -1,0 +1,31 @@
+# The line under a composer too narrow for both of its sides, which then takes a second row.
+stage 1010 900
+window 1010 900
+replies chat-headings.json
+prefer themeId aura-noir
+prefer paneBackdrop theme
+prefer starAsked true
+prefer keptRunningNoticeShown true
+host temple
+project storefront shop
+account "edon Studio" 46 2
+git checkout -q -b feat/spare-laptop-models
+chat Wren
+title "Plan the local model work"
+trigger "Check the nightly build" 3600
+core addTrigger "{\"prompt\":\"Read the failed checks\",\"when\":{\"kind\":\"every\",\"seconds\":7200},\"wakes\":{\"kind\":\"project\",\"project\":\"$project\"}}"
+say "Plan the local model work for the spare laptops."
+settle 6
+front Wren
+settle 3
+snap composer-narrow-dark
+prefer themeId aura-day
+settle 3
+snap composer-narrow-light
+chat Mika
+title "Refund wording"
+settle 6
+snap composer-narrow-new-light
+prefer themeId aura-noir
+settle 3
+snap composer-narrow-new-dark
