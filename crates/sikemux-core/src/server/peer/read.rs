@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use iroh::endpoint::RecvStream;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 use sikemux_accounts::peer::{PeerHear, PeerSay, SharedBaton, SharedBoard, PEER_ALPN};
 use sikemux_client::join;
 use sikemux_process::clock::epoch_ms;
@@ -15,7 +14,7 @@ use sikemux_view::task_list::{SharedBy, TaskOf, TeammateTask};
 use sikemux_view::teammates::Teammate;
 use sikemux_wire::protocol::{read_frame_within, FrameKind, MAX_FRAME_BYTES};
 use tokio::io::AsyncRead;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::accounts::protocol::{PeerTicket, PeerTicketRequest};
 use crate::server::account::shares as registry;
@@ -28,8 +27,8 @@ use crate::server::Core;
 use super::super::shares;
 use super::serve::shared_folder;
 use super::{
-    note_registry, now, Asking, Copies, Copy, Reading, Session, OPENING, RENEW_EARLY_SECS,
-    RETRY_FIRST, RETRY_MOST,
+    note_registry, now, Copies, Copy, Reading, Session, OPENING, RENEW_EARLY_SECS, RETRY_FIRST,
+    RETRY_MOST,
 };
 
 pub(super) async fn read_teammates(core: &Arc<Core>) {
@@ -112,10 +111,9 @@ pub(super) async fn read_teammates(core: &Arc<Core>) {
         let member = person.member.clone();
         let connected = Arc::new(AtomicBool::new(false));
         let session_connected = connected.clone();
-        let (asks, mut asked) = mpsc::channel(4);
         let task = tokio::spawn({
             let open = open.clone();
-            async move { session(&core, open, person, session_connected, &mut asked).await }
+            async move { session(&core, open, person, session_connected).await }
         });
         reading.insert(
             open,
@@ -123,7 +121,6 @@ pub(super) async fn read_teammates(core: &Arc<Core>) {
                 task,
                 member,
                 connected,
-                asks,
             },
         );
     }
@@ -147,18 +144,12 @@ impl Drop for ConnectedGuard {
     }
 }
 
-async fn session(
-    core: &Arc<Core>,
-    open: Reading,
-    person: Teammate,
-    connected: Arc<AtomicBool>,
-    asked: &mut mpsc::Receiver<Asking>,
-) {
+async fn session(core: &Arc<Core>, open: Reading, person: Teammate, connected: Arc<AtomicBool>) {
     let mut wait = RETRY_FIRST;
     let mut wake = core.peer().wake.subscribe();
     let mut logged_offline = false;
     loop {
-        match read_once(core, &open, &person, &connected, asked).await {
+        match read_once(core, &open, &person, &connected).await {
             Ended::Over => return,
             Ended::Lost { heard, why } => {
                 if heard {
@@ -185,7 +176,6 @@ async fn session(
                                 break;
                             }
                         }
-                        Some(unanswered) = asked.recv() => drop(unanswered),
                     }
                 }
                 wait = if woke {
@@ -203,7 +193,6 @@ async fn read_once(
     open: &Reading,
     person: &Teammate,
     connected: &Arc<AtomicBool>,
-    asked: &mut mpsc::Receiver<Asking>,
 ) -> Ended {
     let _guard = ConnectedGuard {
         connected: connected.clone(),
@@ -242,8 +231,6 @@ async fn read_once(
     }
     let mut heard = frames::<PeerHear>(reader);
     let mut got = false;
-    let mut waiting: HashMap<u64, oneshot::Sender<Result<Value, String>>> = HashMap::new();
-    let mut next_id = 0;
     loop {
         let renew = u64::try_from(ticket.expires_at - RENEW_EARLY_SECS - now()).unwrap_or(0);
         tokio::select! {
@@ -280,33 +267,13 @@ async fn read_once(
                     eprintln!("sikemux core: a teammate's host would not share its board: {reason}");
                     return Ended::Over;
                 }
-                Some(PeerHear::Answered { id, said }) => {
-                    if let Some(answer) = waiting.remove(&id) {
-                        let _ = answer.send(Ok(said));
-                    }
-                }
-                Some(PeerHear::NotAnswered { id, reason }) => {
-                    if let Some(answer) = waiting.remove(&id) {
-                        let _ = answer.send(Err(reason));
-                    }
-                }
-                Some(PeerHear::Ack { .. } | PeerHear::AgentMessageAck { .. }) => {}
+                Some(
+                    PeerHear::Answered { .. }
+                    | PeerHear::NotAnswered { .. }
+                    | PeerHear::Ack { .. }
+                    | PeerHear::AgentMessageAck { .. },
+                ) => {}
             },
-            Some(asking) = asked.recv() => {
-                next_id += 1;
-                let ask = PeerSay::Ask {
-                    id: next_id,
-                    task: asking.task,
-                    focus: asking.focus,
-                    question: asking.question,
-                    agent: asking.agent,
-                    cli: asking.cli,
-                };
-                if join::send(&mut writer, &ask).await.is_err() {
-                    return Ended::Lost { heard: got, why: "failed sending peer ask" };
-                }
-                waiting.insert(next_id, asking.answer);
-            }
             () = tokio::time::sleep(Duration::from_secs(renew)) => {
                 let Some(next) = self::ticket(core, open).await else {
                     return Ended::Lost { heard: got, why: "could not renew peer ticket" };

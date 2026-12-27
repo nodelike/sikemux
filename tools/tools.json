@@ -1016,7 +1016,7 @@
       "properties": {
         "task": {"description": "Task #", "type": "integer", "minimum": 1},
         "work": {"description": "true: start work asked this turn", "type": "boolean"},
-        "to": {"description": "Name/id (comma-separated) or team", "type": "string", "minLength": 1, "maxLength": 2000},
+        "to": {"description": "Name/id (comma-separated), team, or teammate#@Chief for active A2A", "type": "string", "minLength": 1, "maxLength": 2000},
         "text": {"type": "string", "minLength": 1, "maxLength": 65536},
         "answers": {"description": "Question id that agent asked you", "type": "string", "minLength": 1, "maxLength": 200},
         "why": {"description": "Decision log reason", "type": "string", "minLength": 1, "maxLength": 8192},
@@ -1132,10 +1132,10 @@
       "name": "agent_read",
       "row": {"verb": "read", "kind": "read", "icon": "message", "target": ["{agent}"]},
       "method": "agent.read",
-      "description": "Read an agent or ask a teammate read-only.",
+      "description": "Read an agent, ask a local agent aside, or ask a teammate via active A2A.",
       "properties": {
         "agent": {
-          "description": "Agent name/id, or teammate with question",
+          "description": "Agent name/id, or teammate / teammate#<agent|task> with question",
           "type": "string",
           "minLength": 1,
           "maxLength": 200

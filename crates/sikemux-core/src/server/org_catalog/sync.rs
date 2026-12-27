@@ -2101,6 +2101,9 @@ fn reconcile_single_org_in_workspace(
     now_ms: u64,
     fail_if_moving: bool,
 ) -> CoreResult<Option<ReconcileOutcome>> {
+    core.peer()
+        .a2a
+        .set_min_revocation_epoch(canonical_org, catalog.revocation_epoch);
     let org_space_id = core
         .workspaces()
         .spaces()

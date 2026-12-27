@@ -589,12 +589,12 @@ fn peer_first_word(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-struct ResolvedPeerA2A {
+pub(crate) struct ResolvedPeerA2A {
     target: super::peer_send::A2ATarget,
     scope_id: String,
     bound_folder: String,
     project_binding: sikemux_accounts::peer::ProjectBinding,
-    to_agent: String,
+    pub(crate) to_agent: String,
     peer_handle: String,
     peer_label: String,
 }
@@ -623,7 +623,7 @@ fn parse_peer_a2a_handle(trimmed: &str) -> Option<(&str, String)> {
     Some((person_part, rest.to_owned()))
 }
 
-fn resolve_peer_a2a_target(
+pub(crate) fn resolve_peer_a2a_target(
     core: &Core,
     project: &str,
     _from: &str,
@@ -634,7 +634,7 @@ fn resolve_peer_a2a_target(
         return None;
     }
 
-    // Same-org A2A handle: `<person>#<agent>` or `<person>#@<agent>` (distinct from read-only `agent_read`).
+    // Same-org A2A handle: `<person>#<agent>` or `<person>#@<agent>`.
     let (person_part, to_agent) = parse_peer_a2a_handle(trimmed)?;
     let teammates = super::peer::teammates_of(core, project);
     let matched: Vec<_> = teammates
@@ -677,11 +677,6 @@ fn resolve_peer_a2a_target(
             if !link.is_active() {
                 return Some(Err(
                     "this org project is archived or your access was revoked".into(),
-                ));
-            }
-            if link.is_viewer() {
-                return Some(Err(
-                    "read-only project viewers cannot send agent-to-agent messages".into(),
                 ));
             }
             (
@@ -733,7 +728,7 @@ fn resolve_peer_a2a_target(
     }))
 }
 
-async fn try_send_peer_a2a(
+pub(crate) async fn try_send_peer_a2a(
     core: &Arc<Core>,
     request: &HarnessRequest,
     from: &str,

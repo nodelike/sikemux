@@ -1,4 +1,4 @@
-//! Read-only peer channel for sharing boards, active intents, batons, and asks across teammates.
+//! Peer channel for sharing boards, active intents, batons, and bounded A2A across teammates.
 
 mod ask;
 mod directory;
@@ -12,12 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sikemux_accounts::peer::SharedBoard;
 use sikemux_process::clock::epoch_secs;
 use sikemux_process::sync::Locked;
 use sikemux_view::teammates::Teammate;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::accounts::protocol::ShareRegistry;
@@ -28,7 +27,7 @@ use crate::server::Core;
 
 use super::shares;
 
-pub(crate) use ask::{ask, ask_board, with_teammates};
+pub(crate) use ask::with_teammates;
 pub(crate) use directory::{
     resolve_teammate, teammate_hint, teammates_of, teammates_summary, TeammateLookup,
     TeammateStatus,
@@ -38,7 +37,7 @@ pub(crate) use read::{
     local_folder_for_key, member_teammate, online_members, org_member, registry_teammates, tasks,
     teammate_of_host,
 };
-pub(crate) use serve::{active_intents_for, agent_edit_paths, child_folder, serve, shared_folder};
+pub(crate) use serve::{serve, shared_folder};
 
 #[cfg(test)]
 use self::read::receive_frame;
@@ -51,13 +50,11 @@ use crate::server::remote_state::RemoteParts;
 #[cfg(test)]
 use crate::server::roster;
 #[cfg(test)]
-use serde_json::json;
+use serde_json::{json, Value};
 #[cfg(test)]
 use sikemux_accounts::peer::{PeerSay, SharedAgentIntent};
 #[cfg(test)]
 use sikemux_client::join;
-#[cfg(test)]
-use sikemux_git::remote::ChildRepo;
 #[cfg(test)]
 use sikemux_process::clock::epoch_ms;
 #[cfg(test)]
@@ -71,7 +68,6 @@ const LINGER: Duration = Duration::from_secs(2);
 const RENEW_EARLY_SECS: i64 = 60;
 const RETRY_FIRST: Duration = Duration::from_secs(5);
 const RETRY_MOST: Duration = Duration::from_secs(300);
-const ANSWERING: Duration = Duration::from_secs(120);
 const MAX_ACTIVE_AGENTS: usize = 8;
 const MAX_INTENT_PATHS: usize = 8;
 
@@ -212,16 +208,6 @@ struct Session {
     task: JoinHandle<()>,
     member: String,
     connected: Arc<AtomicBool>,
-    asks: mpsc::Sender<Asking>,
-}
-
-struct Asking {
-    task: Option<u64>,
-    focus: Option<String>,
-    question: String,
-    agent: String,
-    cli: Option<String>,
-    answer: oneshot::Sender<Result<Value, String>>,
 }
 
 /// Tracks org membership departures because tickets can outlive seat removal by minutes.

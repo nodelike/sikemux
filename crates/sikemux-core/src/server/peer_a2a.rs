@@ -1,6 +1,6 @@
 //! Bounded agent-to-agent (A2A) coordination over `PEER_ALPN` and E2EE 72h dead-drop envelopes.
 //!
-//! Enforces the three-gate trust model (`PeerTicketV2` + project binding + separate `a2a_trust`),
+//! Enforces the three-gate trust model (`PeerTicketV2` + project binding + unified `TeammatePosture`),
 //! independent receiver-side hop/turn/loop/hourly-wake/concurrency caps, `SwarmSafety` backpressure,
 //! outbound DLP + Rule #15 PII/path scrubbing, and the mechanical `ExternalChatTaint` sandbox.
 
@@ -235,7 +235,16 @@ impl PeerA2A {
             .unwrap_or(0)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn min_revocation_epoch_for_server(
+        &self,
+        server: &crate::server::registry::ServerContext,
+        scope_id: &str,
+    ) -> u64 {
+        let canonical = server.canonical_org_id(scope_id);
+        self.min_revocation_epoch(&canonical)
+            .max(self.min_revocation_epoch(scope_id))
+    }
+
     pub(crate) fn set_min_revocation_epoch(&self, scope_id: &str, epoch: u64) {
         let mut stored = self.stored.locked();
         let entry = stored
@@ -403,7 +412,7 @@ fn normalize_folder_key(path: &str) -> &str {
 }
 
 /// Authorizes a resolved local folder against `ticket_org`, share pause state, and Unified Org
-/// Project RBAC (rejecting read-only viewers, archived/revoked links, and mismatched orgs).
+/// Project RBAC (rejecting archived/revoked links, paused projects, and mismatched orgs; Viewers may participate with receiver-side trust & sandbox enforced).
 fn authorize_bound_folder(
     core: &Core,
     ticket_org: &str,
@@ -412,6 +421,9 @@ fn authorize_bound_folder(
 ) -> Result<String, String> {
     if shares::paused(core, folder) {
         return Err("sharing is paused for this project".into());
+    }
+    if teammate_asks::is_project_paused(core, folder) {
+        return Err("teammate coordination is paused for this project".into());
     }
     let normalized = normalize_folder_key(folder);
     let known = core
@@ -428,9 +440,6 @@ fn authorize_bound_folder(
         }
         if !link.is_active() {
             return Err("this org project is archived or access was revoked".into());
-        }
-        if link.is_viewer() {
-            return Err("read-only project viewers cannot participate in A2A".into());
         }
         return Ok(folder.to_owned());
     }
@@ -1778,7 +1787,10 @@ pub(crate) async fn ingest_dead_drop_envelope(
     {
         return Err("dead-drop envelope metadata does not match decrypted payload".into());
     }
-    let min_epoch = core.peer().a2a.min_revocation_epoch(&envelope.scope_id);
+    let min_epoch = core
+        .peer()
+        .a2a
+        .min_revocation_epoch_for_server(server, &envelope.scope_id);
     server
         .remote
         .check_peer_v2(
@@ -2146,19 +2158,6 @@ mod tests {
             .a2a
             .bind_project_uid(&org_id, project_uid, &folder);
 
-        // Read-only agent_read trust is already Allowed — A2A trust must NOT inherit it!
-        core.harness()
-            .mailbox
-            .asks
-            .teammates
-            .allow_for_test(&org_id, "member-vikas");
-        assert!(core
-            .harness()
-            .mailbox
-            .asks
-            .teammates
-            .is_trusted(&org_id, "member-vikas"));
-
         let ticket = signed_v2_ticket(
             &signing,
             &org_id,
@@ -2182,6 +2181,7 @@ mod tests {
             Some("Chief"),
         );
 
+        // Fresh teammate starts Pending -> PendingTrust and raises the Story Deck trust card.
         let reply = handle_agent_message(&core, &ticket, "host-a", 1, msg.clone()).await;
         match reply {
             PeerHear::AgentMessageAck { status, .. } => {
@@ -2189,7 +2189,6 @@ mod tests {
             }
             other => panic!("expected PendingTrust ack, got {other:?}"),
         }
-        // Verify a dedicated A2A Story Deck trust card was raised.
         let calls = crate::server::person_calls::open_keyed_all(
             &core,
             crate::server::person_calls::TEAMMATE_TRUST,
@@ -2201,16 +2200,21 @@ mod tests {
             "expected teammate-trust:a2a Story Deck card"
         );
 
-        // Approve with pull_only = true, ChiefOnly target policy.
-        core.harness().mailbox.asks.teammates.set_a2a_trust(
-            &org_id,
-            "member-vikas",
-            Some(&org_id),
-            Some("Vikas"),
+        // Legacy passive read-only trust allow maps to Manual (PullOnly) — NEVER active wakes.
+        core.harness()
+            .mailbox
+            .asks
+            .teammates
+            .allow_for_test(&org_id, "member-vikas");
+        assert_eq!(
+            core.harness()
+                .mailbox
+                .asks
+                .teammates
+                .posture(&org_id, "member-vikas"),
             A2ATrustPosture::Allowed {
                 level: A2ATrustLevel::PullOnly,
-            },
-            epoch_ms(),
+            }
         );
 
         // Addressing a named worker under ChiefOnly must be rejected cleanly.
@@ -2763,5 +2767,101 @@ mod tests {
             );
         }
         assert!(prepare_outbound_thread(&core, caller, &org_id, "member-vikas", None).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn viewer_can_participate_in_a2a_and_project_pause_blocks_inbound() {
+        use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
+        use crate::server::workspace_state::WorkspaceParts;
+        use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+        use sikemux_view::workspace::ProjectInfo;
+
+        let (core, _dir, folder, org_id) = setup_core_with_repo_free_project().await;
+        let viewer_link = OrgProjectLink {
+            org_id: org_id.clone(),
+            org_name: Some("Nodelike".into()),
+            org_logo: None,
+            org_project_id: "org-proj-recpo".into(),
+            slug: "recpo".into(),
+            role: ProjectRole::Viewer,
+            can_write: false,
+            can_manage: false,
+            can_approve_production: false,
+            git_permission: GitPermission::Read,
+            org_sync_state: OrgSyncState::Active,
+            execution_policy: None,
+            access_source: None,
+            via_break_glass: false,
+            vault_epoch: None,
+            last_synced_at: None,
+            paused: false,
+        };
+        assert!(viewer_link.is_viewer());
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                projects.push(ProjectInfo {
+                    id: "proj-recpo".into(),
+                    name: "Recpo".into(),
+                    path: std::path::PathBuf::from(&folder),
+                    org_project: Some(viewer_link.clone()),
+                    ..ProjectInfo::default()
+                });
+                Ok(())
+            })
+            .unwrap();
+        core.peer().set_registry_for_test(ShareRegistry {
+            orgs: vec![OrgShareList {
+                org: org_id.clone(),
+                members: vec![
+                    ShareMember {
+                        id: "member-viewer".into(),
+                        name: "Guest".into(),
+                        image_url: None,
+                        you: true,
+                        online: Some(true),
+                    },
+                    ShareMember {
+                        id: "member-kishore".into(),
+                        name: "Kishore".into(),
+                        image_url: None,
+                        you: false,
+                        online: Some(true),
+                    },
+                ],
+                shares: vec![],
+                mine: vec![],
+                allowed_repos: None,
+                pending_repo_requests: None,
+            }],
+        });
+
+        // Outbound A2A target resolution succeeds for a Viewer on an active org project.
+        let outbound = crate::server::messages::resolve_peer_a2a_target(
+            &core,
+            &folder,
+            "agent-chief",
+            "Kishore#@Chief",
+        )
+        .expect("viewer should resolve teammate handle")
+        .expect("viewer outbound A2A must be allowed");
+        assert_eq!(outbound.to_agent, "Chief");
+
+        // Receiver-side project binding also allows Viewers so replies can land.
+        assert!(authorize_bound_folder(&core, &org_id, &folder, false).is_ok());
+
+        // Per-project Pause switch blocks inbound A2A until resumed.
+        core.harness()
+            .mailbox
+            .asks
+            .teammates
+            .set_project_paused(&folder, true);
+        assert!(authorize_bound_folder(&core, &org_id, &folder, false).is_err());
+
+        core.harness()
+            .mailbox
+            .asks
+            .teammates
+            .set_project_paused(&folder, false);
+        assert!(authorize_bound_folder(&core, &org_id, &folder, false).is_ok());
     }
 }

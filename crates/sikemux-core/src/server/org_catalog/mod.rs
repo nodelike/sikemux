@@ -332,7 +332,7 @@ pub(crate) async fn fetch_catalog_if_modified(
     org_id: &str,
     etag: Option<&str>,
 ) -> CoreResult<CatalogFetch> {
-    let (server, raw_org, _) = resolve_org_server(core, org_id)?;
+    let (server, raw_org, canonical_org) = resolve_org_server(core, org_id)?;
     let path = format!("/ee/v1/orgs/{raw_org}/catalog");
     let (base, authorization, _) =
         super::account::api::sign_host_request_on(&server, "GET", &path, &[])?;
@@ -385,6 +385,9 @@ pub(crate) async fn fetch_catalog_if_modified(
         ))
     })?;
     catalog.normalize();
+    core.peer()
+        .a2a
+        .set_min_revocation_epoch(&canonical_org, catalog.revocation_epoch);
     Ok(CatalogFetch::Modified {
         catalog,
         etag: next_etag,
@@ -393,9 +396,13 @@ pub(crate) async fn fetch_catalog_if_modified(
 
 /// Fetches `GET /ee/v1/orgs/:orgId/catalog` for the signed-in account.
 pub async fn list(core: &Core, params: OrgCatalogListParams) -> CoreResult<OrgCatalogResponse> {
+    let (_, _, canonical_org) = resolve_org_server(core, &params.org_id)?;
     let mut catalog: OrgCatalogResponse =
         as_host_for_org(core, &params.org_id, Method::GET, "/catalog", None).await?;
     catalog.normalize();
+    core.peer()
+        .a2a
+        .set_min_revocation_epoch(&canonical_org, catalog.revocation_epoch);
     Ok(catalog)
 }
 

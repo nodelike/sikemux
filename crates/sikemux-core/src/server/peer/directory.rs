@@ -418,9 +418,9 @@ pub(crate) fn teammates_summary(
         .map(|t| t.ask_target.as_str());
     let hint = match example {
         Some(target) => format!(
-            "Read-only ask: agent_read(agent: \"{target}\", question: \"...\") (or \"{target}#<agent>\" / \"{target}#<task>\"); A2A message: agent_send(to: \"{target}#@Chief\", text: \"...\")"
+            "Coordinate via active A2A: agent_send(to: \"{target}#@Chief\", text: \"...\") (or \"{target}#@<agent>\") or agent_read(agent: \"{target}\", question: \"...\")."
         ),
-        None => "Teammates in your org become askable once they share an overlapping repository."
+        None => "Teammates in your org become reachable once they connect this org project or share a repository."
             .to_owned(),
     };
     if !full {
@@ -589,17 +589,18 @@ pub(crate) fn named_tasks(core: &Core, folder: &str) -> Vec<(String, TeammateTas
 
 pub(crate) struct TeammateTaskTarget {
     pub task: TeammateTask,
-    pub project_key: String,
 }
 
 pub(crate) struct TeammateBoardTarget {
     pub person: Teammate,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub ask_target: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub project_key: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub repo: Option<String>,
     pub focus: Option<String>,
-    pub heard: Option<u64>,
-    pub shared_repos: Vec<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub active: Vec<SharedAgentIntent>,
 }
 
@@ -708,7 +709,6 @@ pub(crate) fn resolve_teammate(core: &Core, folder: &str, named: &str) -> Teamma
                                 heard: copy.heard,
                                 row: row.clone(),
                             },
-                            project_key: copy.project.clone(),
                         });
                     }
                 }
@@ -812,7 +812,6 @@ pub(crate) fn resolve_teammate(core: &Core, folder: &str, named: &str) -> Teamma
     let project_key = chosen_key.unwrap_or_default().to_owned();
     let repo =
         chosen_copy.and_then(|copy| copy.board.active.iter().find_map(|item| item.repo.clone()));
-    let heard = chosen_copy.map(|copy| copy.heard).or(tm.last_heard);
     let mut active = Vec::new();
     let mut seen_agents = HashSet::new();
     if let Some(copy) = chosen_copy {
@@ -828,8 +827,6 @@ pub(crate) fn resolve_teammate(core: &Core, folder: &str, named: &str) -> Teamma
         project_key,
         repo,
         focus,
-        heard,
-        shared_repos: tm.shared_repos.clone(),
         active,
     }))
 }
@@ -848,24 +845,29 @@ pub(crate) fn teammate_hint(core: &Core, folder: &str, wanted: &str) -> Option<S
                 .map(|tm| format!("{}#{id}", tm.ask_target))
                 .unwrap_or_else(|| wanted.to_owned());
             Some(format!(
-                "{target} is {}'s shared task; ask read-only with agent_read(agent: \"{target}\", question: \"...\").",
-                task.person.name
+                "{target} is {}'s shared task; ask via active A2A with agent_read(agent: \"{target}\", question: \"...\") or agent_send(to: \"{}#@Chief\", text: \"...\").",
+                task.person.name,
+                teammates
+                    .iter()
+                    .find(|tm| tm.person.member == task.person.member)
+                    .map(|tm| tm.ask_target.as_str())
+                    .unwrap_or(wanted)
             ))
         }
         TeammateLookup::Board(board) => {
             let target = match &board.focus {
-                Some(focus) => format!("{}#{focus}", board.ask_target),
-                None => board.ask_target.clone(),
+                Some(focus) => format!("{}#@{focus}", board.ask_target),
+                None => format!("{}#@Chief", board.ask_target),
             };
             Some(format!(
-                "{} is a teammate on this shared project; another person's agents can't be messaged, read directly, woken or closed. Ask read-only with agent_read(agent: \"{target}\", question: \"...\").",
+                "{} is a teammate on this org project; coordinate via active A2A with agent_send(to: \"{target}\", text: \"...\") or agent_read(agent: \"{target}\", question: \"...\").",
                 board.person.name
             ))
         }
         TeammateLookup::Error(msg) => Some(msg),
         TeammateLookup::NotFound => held_by_teammate(core, folder, wanted).map(|holder| {
             format!(
-                "{holder}. Another person's agents can't be messaged, read directly, woken or closed; ask read-only with agent_read and a question."
+                "{holder}. Coordinate via active A2A using agent_send(to: \"<teammate>#@Chief\", text: \"...\") or agent_read(agent: \"<teammate>#<agent>\", question: \"...\")."
             )
         }),
     }
