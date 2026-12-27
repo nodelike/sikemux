@@ -37,6 +37,7 @@ pub mod menu;
 pub(crate) mod numbers;
 pub mod palette;
 mod picker;
+mod recent_dock;
 mod recent_row;
 pub(crate) mod retitle;
 pub mod review;
@@ -51,6 +52,7 @@ pub(crate) mod tree;
 pub(crate) use agent_row::project_agents_list;
 pub(crate) use chrome::{faded, page_header, page_header_with, rail_empty, EDGE_FADE};
 pub(crate) use derive::{chief_id, project_agents, DerivedAgents, ProjectAgents};
+pub(crate) use recent_dock::RecentDock;
 
 use agent_row::{agent_row, team_rows, RowDraw, RowSurface};
 use chrome::{files_header, header, other_host, out_of_sight, pages, scope_switch};
@@ -59,7 +61,8 @@ use recent_row::{older_when_seen, other_hosts_line, recent_row};
 
 const PINNED: &str = "pinned";
 const BATONS: &str = "batons";
-const RECENT: &str = "recent";
+/// Recent starts folded, so its key is kept once the person opens it.
+pub(crate) const RECENT: &str = "recent-open";
 const SNOOZED: &str = "snoozed";
 
 pub fn tab_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
@@ -222,6 +225,7 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         .filter(|recent| !tagged && (!recent.pinned || bench.rails.all_projects))
         .map(|recent| recent_row(bench, recent, cx))
         .collect();
+    let recent_count = recent.len();
     if bench.has_older() && !recent.is_empty() && !bench.rails.folded(RECENT) {
         recent.push(older_when_seen(bench, cx));
     }
@@ -266,6 +270,25 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
             rail_empty(Icon::Agent, t!("No chats yet"), press, cx)
         }
     });
+    let recent = (!recent.is_empty()).then(|| {
+        let open = !bench.rails.folded(RECENT);
+        let chats = recent_count;
+        recent_dock::Recent {
+            heading: Group::new(t!("Recent"), "")
+                .folds(
+                    !open,
+                    cx.listener(|bench, _, _, cx| {
+                        bench.rails.recent_dock.aim(bench.rails.folded(RECENT));
+                        bench.fold_group(RECENT, cx)
+                    }),
+                )
+                .total(Some(
+                    (project.and_then(|project| bench.recent_total(project))).unwrap_or(chats),
+                )),
+            rows: recent,
+            open,
+        }
+    });
     page_body()
         .child(header(bench, cx))
         .children(tags::pill(bench, cx))
@@ -301,74 +324,70 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 )
                 .child(div().mt(SPACE_2).child(scope_switch(bench, cx))),
         )
-        .child(
-            faded(
-                div()
-                    .id("tab-rail-scroll")
-                    .track_scroll(&bench.rails.scroll)
-                    .on_scroll(cx.listener(|bench, _, _, cx| bench.hold_card(cx)))
-                    .size_full()
-                    .pt(px(EDGE_FADE))
-                    .px(SPACE_2H)
-                    .pb(px(EDGE_FADE))
-                    .overflow_y_scroll()
-                    .children(empty)
-                    .when(!pinned.is_empty(), |scroll| {
-                        scroll
-                            .child(
-                                folding(Group::new(t!("Pinned"), ""), PINNED, bench, cx)
-                                    .first()
-                                    .children(pinned),
+        .child(recent_dock::list(
+            bench.rails.recent_dock.clone(),
+            bench.rails.scroll.clone(),
+            div()
+                .id("tab-rail-scroll")
+                .track_scroll(&bench.rails.scroll)
+                .on_scroll(cx.listener(|bench, _, _, cx| bench.hold_card(cx)))
+                .size_full()
+                .pt(px(EDGE_FADE))
+                .px(SPACE_2H)
+                .pb(px(EDGE_FADE))
+                .overflow_y_scroll(),
+            div()
+                .flex_none()
+                .children(empty)
+                .when(!pinned.is_empty(), |scroll| {
+                    scroll
+                        .child(
+                            folding(Group::new(t!("Pinned"), ""), PINNED, bench, cx)
+                                .first()
+                                .children(pinned),
+                        )
+                        .when(!quiet, |scroll| {
+                            scroll.child(
+                                div()
+                                    .flex_none()
+                                    .h(px(1.))
+                                    .mx(SPACE_2)
+                                    .my(SPACE_2)
+                                    .bg(Tokens::get(cx).border),
                             )
-                            .when(!quiet, |scroll| {
-                                scroll.child(
-                                    div()
-                                        .flex_none()
-                                        .h(px(1.))
-                                        .mx(SPACE_2)
-                                        .my(SPACE_2)
-                                        .bg(Tokens::get(cx).border),
-                                )
-                            })
-                    })
-                    .child({
-                        let glide = bench.rails.glide.borrow();
-                        let skip = usize::from(copy.is_some());
-                        div().on_children_prepainted(glide.keep_origin()).child(
-                            div()
-                                .relative()
-                                .flex()
-                                .flex_col()
-                                .gap(SPACE_0)
-                                .children(copy)
-                                .children(rows)
-                                .on_children_prepainted(glide.keep_items(skip)),
-                        )
-                    })
-                    .when(!snoozed.is_empty(), |scroll| {
-                        scroll.child(
-                            folding(Group::new(t!("Snoozed"), ""), SNOOZED, bench, cx)
-                                .children(snoozed),
-                        )
-                    })
-                    .when(!batons.is_empty(), |scroll| {
-                        scroll.child(
-                            folding(Group::new(t!("Batons"), ""), BATONS, bench, cx)
-                                .children(batons),
-                        )
-                    })
-                    .when(!recent.is_empty(), |scroll| {
-                        scroll.child(
-                            folding(Group::new(t!("Recent"), ""), RECENT, bench, cx)
-                                .total(project.and_then(|project| bench.recent_total(project)))
-                                .children(recent),
-                        )
-                    }),
-                cx,
-            )
-            .children(unseen.chip(true, cx))
-            .children(unseen.chip(false, cx)),
-        )
+                        })
+                })
+                .child({
+                    let glide = bench.rails.glide.borrow();
+                    let skip = usize::from(copy.is_some());
+                    div().on_children_prepainted(glide.keep_origin()).child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .gap(SPACE_0)
+                            .children(copy)
+                            .children(rows)
+                            .on_children_prepainted(glide.keep_items(skip)),
+                    )
+                })
+                .when(!snoozed.is_empty(), |scroll| {
+                    scroll.child(
+                        folding(Group::new(t!("Snoozed"), ""), SNOOZED, bench, cx)
+                            .children(snoozed),
+                    )
+                })
+                .when(!batons.is_empty(), |scroll| {
+                    scroll.child(
+                        folding(Group::new(t!("Batons"), ""), BATONS, bench, cx).children(batons),
+                    )
+                }),
+            recent,
+            [unseen.chip(true, cx), unseen.chip(false, cx)]
+                .into_iter()
+                .flatten()
+                .collect(),
+        ))
         .into_any_element()
 }
 

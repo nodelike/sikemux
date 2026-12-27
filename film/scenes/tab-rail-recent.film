@@ -1,0 +1,23 @@
+# The tab rail's Recent folded at its foot: with no chats running, with a couple, then opened.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer foldedRailGroups ["recent"]
+project storefront shop
+saved here "Check the overnight orders"
+saved here "Refund flow for split orders"
+saved here "Backfill the orders table"
+saved here "Slow orders query on checkout"
+saved here "Tidy the product image sizes"
+saved here "Draft the holiday banner copy"
+settle 5
+snap tab-rail-recent-empty
+chat Mira
+title "Order emails"
+chat Flint
+title "Fix the rounding in cart totals"
+settle 5
+snap tab-rail-recent-active
+click "RECENT"
+settle 3
+snap tab-rail-recent-open
