@@ -5,10 +5,29 @@ import com.nodelike.sikemux.core.HostPhase
 import com.nodelike.sikemux.core.Hub
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.sikemux_mobile.ConnectionInterface
+
+internal const val WAVE_BAR_COUNT = 22
+internal const val IDLE_LEVEL = 0.08f
+internal const val STOP_FLUSH_TIMEOUT_MS = 350L
+internal const val LISTEN_CONNECT_WAIT_MS = 120_000L
+internal const val STOP_CONNECT_GRACE_MS = 4_000L
+internal const val RETRY_CONNECT_WAIT_MS = 8_000L
+
+internal fun CoroutineScope.discardRemoteDictation(
+    ioDispatcher: CoroutineDispatcher,
+    connection: ConnectionInterface,
+    sessionId: String,
+) {
+    launch(ioDispatcher) {
+        runCatching { connection.call("voiceDictationStop", VoiceWire.encodeDictationStop(sessionId, true)) }
+    }
+}
 
 internal fun startHubHostWatch(
     hub: Hub,
@@ -70,7 +89,33 @@ internal data class RetainedDictationAudio(
     val callback: (String, Boolean) -> Unit,
 ) {
     val totalBytes: Int get() = chunks.sumOf { it.pcm16.size }
+
+    fun sendingAgain() =
+        DictationSession(
+            phase = DictationPhase.CLEANING,
+            target = target,
+            connectingHost = true,
+            bufferedBytes = totalBytes,
+            bufferedDurationMs = durationMs,
+        )
+
+    fun heldForRetry(reason: String) =
+        DictationSession(
+            phase = DictationPhase.RETRY_PENDING,
+            target = target,
+            bufferedBytes = totalBytes,
+            bufferedDurationMs = durationMs,
+            retryPending = PendingRetryDictation(target, totalBytes, durationMs, reason),
+        )
 }
+
+internal fun listeningTo(target: DictationTarget) =
+    DictationSession(
+        phase = DictationPhase.LISTENING,
+        target = target,
+        levels = List(WAVE_BAR_COUNT) { IDLE_LEVEL },
+        connectingHost = true,
+    )
 
 internal sealed interface PreBufferFlushOutcome {
     data class Transcript(val text: String) : PreBufferFlushOutcome

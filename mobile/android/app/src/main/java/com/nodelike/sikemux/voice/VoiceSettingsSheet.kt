@@ -61,6 +61,7 @@ fun VoiceSettingsRow(
 fun VoiceSettingsSheet(
     voice: VoiceStore,
     onClose: () -> Unit,
+    quickDictation: @Composable () -> Unit,
 ) {
     val state = voice.shown()
     val config = state.config
@@ -88,7 +89,9 @@ fun VoiceSettingsSheet(
                 )
             }
 
-            InsetSectionLabel(text = "Speech engine", first = true)
+            quickDictation()
+
+            InsetSectionLabel(text = "Speech engine")
             InsetCard {
                 VoiceEngineChoice.entries.forEachIndexed { idx, choice ->
                     if (idx > 0) InsetDivider()

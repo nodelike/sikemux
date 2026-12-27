@@ -8,7 +8,6 @@ import androidx.core.content.edit
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.HostCalls
-import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.OpenChiefParams
 import com.nodelike.sikemux.core.PairedDevice
 import com.nodelike.sikemux.core.PhoneCall
@@ -193,6 +192,10 @@ fun resolveDictationTarget(
     return best.toResolved(source)
 }
 
+/** Every project words may be sent to, the most recently active first. */
+fun dictationProjects(hosts: List<Pair<PairedDevice, DeviceView?>>): List<ResolvedDictationTarget> =
+    collectFullAccessCandidates(hosts).map { it.toResolved(DictationTargetSource.EXPLICIT) }
+
 private fun resolveExplicitCandidate(
     request: DictateRequest?,
     candidates: List<ProjectCandidate>,
@@ -330,41 +333,5 @@ suspend fun openOrCreateChiefChat(
             params = OpenChiefParams(project = target.projectId),
             dispatcher = ioDispatcher,
         ).agentId
-    }
-}
-
-/**
- * Convenience seam combining `Hub`, `VoiceStore`, `DictationTargetPrefs`, and `OemDictationStore`
- * for PR 2 (`DictateActivity`, widgets, tiles, Settings) without bloating `AppContainer`.
- */
-@Stable
-class DictationPlumbing(
-    context: Context,
-    private val hub: Hub,
-    val voiceStore: VoiceStore,
-    val targetPrefs: DictationTargetPrefs = DictationTargetPrefs(context),
-    val oemStore: OemDictationStore = OemDictationStore(context),
-) {
-    fun resolveTarget(request: DictateRequest? = null): ResolvedDictationTarget? {
-        val snapshots = hub.snapshots.value
-        val hosts = hub.paired.value.devices.map { device -> device to snapshots[device.core]?.view }
-        return resolveDictationTarget(
-            request = request,
-            hosts = hosts,
-            pinned = targetPrefs.getPinnedProject(),
-            lastOpen = targetPrefs.getLastOpenProject(),
-        )
-    }
-
-    suspend fun ensureChiefAgentId(target: ResolvedDictationTarget): Result<String> {
-        target.chiefAgentId?.takeIf(String::isNotBlank)?.let { return Result.success(it) }
-        val conn =
-            hub.live(target.core).connection?.takeIf { it.isOpen() }
-                ?: return Result.failure(IllegalStateException("Host is offline."))
-        return openOrCreateChiefChat(target, conn)
-    }
-
-    fun clearOnSignOut() {
-        targetPrefs.clearAll()
     }
 }

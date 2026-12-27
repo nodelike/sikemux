@@ -9,6 +9,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
 import com.nodelike.sikemux.core.AppConfig
 import com.nodelike.sikemux.core.NotificationCard
+import com.nodelike.sikemux.core.openAppIntent
 import java.net.URLEncoder
 
 // The buttons a card carries and the intents behind them.
@@ -52,7 +53,7 @@ internal class CardActions(
             if (link != null) {
                 Intent(Intent.ACTION_VIEW, link).setPackage(context.packageName)
             } else {
-                context.packageManager.getLaunchIntentForPackage(context.packageName) ?: Intent()
+                openAppIntent(context)
             }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return PendingIntent.getActivity(

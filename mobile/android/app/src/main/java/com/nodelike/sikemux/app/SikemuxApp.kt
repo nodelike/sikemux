@@ -4,6 +4,9 @@ import android.app.Application
 import android.content.ComponentCallbacks2
 import com.nodelike.sikemux.core.DeviceIdentityStore
 import com.nodelike.sikemux.core.Hub
+import com.nodelike.sikemux.dictate.DictateDeps
+import com.nodelike.sikemux.dictate.DictateGraph
+import com.nodelike.sikemux.dictate.DictateStage
 import com.nodelike.sikemux.haptics.Haptics
 import com.nodelike.sikemux.notify.AnswerFailures
 import com.nodelike.sikemux.notify.NotifyGraph
@@ -12,9 +15,12 @@ import com.nodelike.sikemux.stash.StashApi
 import com.nodelike.sikemux.stash.StashGraph
 import com.nodelike.sikemux.stash.StashStore
 
-class SikemuxApp : Application(), NotifyGraph, StashGraph {
+class SikemuxApp : Application(), NotifyGraph, StashGraph, DictateGraph {
     internal lateinit var container: AppContainer
         private set
+
+    internal var dictateStage: DictateStage? = null
+    override val dictateDeps: DictateDeps by lazy { dictateDeps(container) { dictateStage } }
 
     override val hub: Hub get() = container.hub
     override val identityStore: DeviceIdentityStore get() = container.identityStore

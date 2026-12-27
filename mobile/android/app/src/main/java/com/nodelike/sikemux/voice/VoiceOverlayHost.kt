@@ -84,6 +84,7 @@ fun VoiceDockedHost(
 fun VoiceOverlayHost(
     voice: VoiceStore,
     hostTheme: HostTheme,
+    quickDictation: @Composable () -> Unit,
 ) {
     val state = voice.shown()
     val call = state.call
@@ -114,6 +115,7 @@ fun VoiceOverlayHost(
         VoiceSettingsSheet(
             voice = voice,
             onClose = voice::closeSettings,
+            quickDictation = quickDictation,
         )
     }
 }

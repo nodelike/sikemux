@@ -128,6 +128,14 @@ internal class BufferedDictationAudio(
             buffered.size
         }
 
+    /** Lets go of the uploader and lines up everything heard so far for the next one. */
+    fun rewind() =
+        synchronized(lock) {
+            uploader = null
+            pendingUpload.clear()
+            retained.snapshot().forEach(pendingUpload::append)
+        }
+
     fun retainedSnapshot(): List<VoiceAudioChunk> = synchronized(lock) { retained.snapshot() }
 
     fun retainedStats(): RingBufferStats = synchronized(lock) { retained.stats() }

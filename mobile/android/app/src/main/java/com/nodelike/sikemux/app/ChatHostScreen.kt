@@ -129,7 +129,9 @@ internal fun ChatHostScreen(
         outbox.dropTaken()
         draft.takeIn()
     }
+    val appLock by container.lockStore.state.collectAsState()
     ConsumePendingDictationDraftEffect(
+        unlocked = appLock.isOpen,
         core = core,
         agentId = agentId,
         attached = chatState.attached,
@@ -328,6 +330,7 @@ private fun rememberOutboxOverlay(outbox: Outbox): ChatOutboxOverlay =
 
 @Composable
 private fun ConsumePendingDictationDraftEffect(
+    unlocked: Boolean,
     core: String,
     agentId: String,
     attached: ChatAttached,
@@ -337,7 +340,8 @@ private fun ConsumePendingDictationDraftEffect(
     draft: ComposerDraft,
     focus: ComposerFocus,
 ) {
-    LaunchedEffect(core, agentId, attached, isOpen, tick, draft) {
+    LaunchedEffect(core, agentId, attached, isOpen, tick, draft, unlocked) {
+        if (!unlocked) return@LaunchedEffect
         if (attached != ChatAttached.Live && isOpen) return@LaunchedEffect
         val pending = router.consumeDictationDraft(core, agentId) ?: return@LaunchedEffect
         draft.takeIn()
