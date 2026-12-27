@@ -12,7 +12,7 @@ use gpui_kit::{
 use sikemux_view::workspace::AgentWorktree;
 
 use crate::icons::Icon;
-use crate::theme::{Tokens, SPACE_2, TEXT_2XS};
+use crate::theme::{Tokens, TEXT_2XS};
 use crate::ui;
 
 /// Where the chat stands with a worktree.
@@ -80,7 +80,6 @@ pub fn toggle(id: impl Into<SharedString>, switch: &Switch, flip: Flip, cx: &App
         .disabled(!settable)
         .h(px(24.))
         .flex_none()
-        .ml(SPACE_2)
         .flex()
         .items_center()
         .gap(px(5.))
