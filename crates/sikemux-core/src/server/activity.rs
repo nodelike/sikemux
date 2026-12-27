@@ -138,7 +138,13 @@ impl ActivityCore for Core {
             Activity::Problem(message) => {
                 if super::hosts::machine::is_auth_expired_error(message) {
                     if let Some(agent) = self.workspaces().agent(agent_id) {
-                        super::hosts::machine::mark_local_auth_expired(self, &agent.provider, None);
+                        if agent.model_provider.is_none() {
+                            super::hosts::machine::mark_local_auth_expired(
+                                self,
+                                &agent.provider,
+                                None,
+                            );
+                        }
                     }
                 }
                 self.journal_agent(agent_id, Happened::Failed);
