@@ -18,6 +18,7 @@ use super::{
 use crate::chat::Press;
 use crate::core::Target;
 use crate::hosts::Place;
+use crate::rail::PlaceMark;
 use crate::toast;
 use crate::ui;
 use crate::workbench::{PartSet, Workbench};
@@ -280,20 +281,22 @@ impl Workbench {
         let project = (self.view_at(place).into_iter())
             .flat_map(|view| &view.workspace.projects)
             .find(|project| project.path.to_string_lossy() == call.project)
-            .map(|project| project.name.clone())
-            .unwrap_or_else(|| {
-                let path = std::path::Path::new(&call.project);
-                (path.file_name()).map_or_else(
-                    || call.project.clone(),
-                    |name| name.to_string_lossy().into_owned(),
-                )
-            });
+            .map(|project| crate::rail::chief_of(self, place, project));
+        let (project, mark) = project.unwrap_or_else(|| {
+            let path = std::path::Path::new(&call.project);
+            let name = (path.file_name()).map_or_else(
+                || call.project.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            (name.into(), PlaceMark::Folder)
+        });
         let host = match place {
             Place::This => None,
             Place::Account(host) => Some(self.host_name(host).to_string()),
         };
         CallPlace {
             project,
+            mark,
             host,
             host_kind: self.host_kind_at(place),
         }

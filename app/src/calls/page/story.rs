@@ -70,7 +70,12 @@ pub(super) fn story_card(
             .child(div().ml_auto().child(btn))
             .into_any_element()
     });
-    let who = who(call, through, tail, cx);
+    // The banner over a teammate's ask already names its project.
+    let place = (call.from_person.is_none() && !asker.is_empty())
+        .then(|| through.bench.upgrade())
+        .flatten()
+        .map(|bench| bench.read(cx).call_place(through.target.place(), call));
+    let who = who(call, through, place.as_ref(), tail, cx);
     let has_tiles = !call.options.is_empty();
     let question = match has_tiles {
         true => prose.selectable(prose.headline_only("call-page", &call.id, window, cx)),
