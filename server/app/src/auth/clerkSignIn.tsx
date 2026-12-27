@@ -19,6 +19,7 @@ import { Gate, GateActions } from "../Frame.tsx";
 import "../gate.css";
 import { AppleMark, GitHubMark, GoogleMark, MicrosoftMark } from "../icons.tsx";
 import { useInviteOrg } from "../invite.ts";
+import { buildJoinDeepLink } from "../joinLink.ts";
 import {
   HOST,
   isPagePath,
@@ -30,6 +31,7 @@ import {
 } from "../navigation.ts";
 import { Btn, btnClass, Problem, Txt } from "../kit/index.ts";
 import { CodeEntry, PasswordField } from "./authFields.tsx";
+import { useAuthConfig } from "./context.tsx";
 
 type ClerkEnvironment = {
   __internal_environment?: {
@@ -138,6 +140,7 @@ export default function ClerkSignIn({
     back: () => void;
   };
 }) {
+  const authConfig = useAuthConfig();
   const clerk = useClerk();
   const { signIn } = useSignIn();
   const { signUp } = useSignUp();
@@ -361,7 +364,7 @@ export default function ClerkSignIn({
             <>
               <a
                 className={btnClass({ primary: true, className: "wide" })}
-                href={`sikemux://join#${inviteToken}`}
+                href={buildJoinDeepLink(inviteToken, authConfig.apiOrigin)}
               >
                 Open in Sikemux
               </a>

@@ -18,6 +18,7 @@ import {
   OktaMark,
 } from "../icons.tsx";
 import { useInviteOrg } from "../invite.ts";
+import { buildJoinDeepLink } from "../joinLink.ts";
 import {
   AUTH_CALLBACK,
   isPagePath,
@@ -528,7 +529,7 @@ export function OidcSignIn({
         <>
           <a
             className={btnClass({ primary: true, className: "wide" })}
-            href={`sikemux://join#${inviteToken}`}
+            href={buildJoinDeepLink(inviteToken, authConfig.apiOrigin)}
           >
             Open in Sikemux
           </a>
