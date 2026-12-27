@@ -67,6 +67,15 @@ const userDeleted = (id: string) => ({
   data: { id, object: "user", deleted: true },
 });
 
+const userMerged = (sourceUserId: string, targetUserId: string) => ({
+  type: "user.merged",
+  object: "event",
+  data: {
+    user: { id: targetUserId },
+    deleted_user: { id: sourceUserId },
+  },
+});
+
 async function state() {
   const users = await database.pool.query(
     "select id, deleted_at is not null as deleted, clerk_deleted_at is not null as gone_from_clerk, purge_after is not null as purging from users order by id",
@@ -167,5 +176,48 @@ describe("Clerk's webhook", () => {
     const response = await deliver(signed(userDeleted("user_a")));
     expect(response.status).toBe(503);
     expect((await state()).users).toEqual([]);
+  });
+
+  it("never copies staff privilege from a merged-away user onto the surviving account", async () => {
+    await registered(app, "user_source", "host");
+    await database.pool.query(
+      "update users set staff = true, admitted_at = now() where id = 'user_source'",
+    );
+    await database.pool.query(
+      "insert into users (id, staff) values ('user_target', false)",
+    );
+
+    const response = await deliver(
+      signed(userMerged("user_source", "user_target")),
+    );
+    expect(response.status).toBe(204);
+
+    const { rows: targetRows } = await database.pool.query<{
+      staff: boolean;
+      admitted: boolean;
+    }>(
+      "select staff, admitted_at is not null as admitted from users where id = 'user_target'",
+    );
+    expect(targetRows).toEqual([{ staff: false, admitted: true }]);
+
+    const { rows: devices } = await database.pool.query<{ user_id: string }>(
+      "select user_id from devices",
+    );
+    expect(devices).toEqual([{ user_id: "user_target" }]);
+
+    // Existing staff status on the surviving account stays intact when merging a non-staff user.
+    await database.pool.query(
+      "update users set staff = true where id = 'user_target'",
+    );
+    await database.pool.query(
+      "insert into users (id, staff) values ('user_other', false)",
+    );
+    expect(
+      (await deliver(signed(userMerged("user_other", "user_target")))).status,
+    ).toBe(204);
+    const { rows: keptRows } = await database.pool.query<{ staff: boolean }>(
+      "select staff from users where id = 'user_target'",
+    );
+    expect(keptRows).toEqual([{ staff: true }]);
   });
 });

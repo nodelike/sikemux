@@ -1,7 +1,7 @@
 import { useEffect, useState, type MouseEvent } from "react";
 
 import { config } from "./config.ts";
-import { extraPages } from "./extensions.tsx";
+import { extraPages, isExtraReturnPath } from "./extensions.tsx";
 
 export const DELETE_ACCOUNT = "/delete-account";
 export const CONSENT = "/oauth-consent";
@@ -154,7 +154,9 @@ export function sanitizeReturnPath(raw: string | null | undefined): string {
   if (path === "/" && appReturn(`?${query}`)) return raw;
   if (path === CONSENT || path === HOST || raw.startsWith(`${JOIN}#`))
     return raw;
-  return PAGES.has(path) || orgRoute(path) ? path : "/";
+  return PAGES.has(path) || orgRoute(path) || isExtraReturnPath(path)
+    ? path
+    : "/";
 }
 
 /** Notes, before a sign-in, what the person came to the page for, so a new account can be asked whether it is their first. */
