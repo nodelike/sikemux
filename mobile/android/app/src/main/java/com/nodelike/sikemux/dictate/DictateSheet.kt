@@ -163,9 +163,10 @@ private fun Note(text: String) {
 @Composable
 private fun HostAway(state: DictateUiState) {
     val host = state.shownHost() ?: "the host"
-    val refusal = state.session.retryPending?.takeIf { it.refused }
+    val held = state.session.retryPending
+    val refusal = held?.takeIf { it.refused }
     val title = if (refusal != null) "$host can't write this up" else "can't reach $host"
-    Header(title.replaceFirstChar(Char::uppercase), formatVoiceElapsed(state.session.elapsedSec))
+    Header(title.replaceFirstChar(Char::uppercase), held?.let { formatVoiceElapsed((it.durationMs / 1000).toInt()) })
     if (refusal != null && !state.hidden) Note(refusal.reason)
     val elsewhere = if (hasOtherHost(state)) " You can also pick a project on another host." else ""
     Note("Your recording is kept on this phone.$elsewhere")
