@@ -1245,7 +1245,9 @@
           "maxItems": 4,
           "items": {"type": "string", "minLength": 32, "maxLength": 32}
         },
-        "requestId": {"type": "string", "minLength": 32, "maxLength": 32}
+        "requestId": {"type": "string", "minLength": 32, "maxLength": 32},
+        "status": {"type": "string", "enum": ["accepted", "declined", "done"]},
+        "taskId": {"type": "integer", "minimum": 1}
       },
       "required": ["to"],
       "gatewayOnly": true
@@ -1345,7 +1347,8 @@
           "items": {"type": "integer", "minimum": 1}
         },
         "claim": {"type": "boolean"},
-        "lifecycle": {"type": "string", "enum": ["finite", "standing"]}
+        "lifecycle": {"type": "string", "enum": ["finite", "standing"]},
+        "workRequestId": {"description": "Teammate work request id to bind for status pings", "type": "string", "minLength": 32, "maxLength": 32}
       },
       "required": ["title"]
     },
@@ -1396,7 +1399,8 @@
         },
         "parent": {"description": "0: none", "type": "integer", "minimum": 0},
         "asked": {"description": "Close ask # instead of task", "type": "integer", "minimum": 1},
-        "commit": {"description": "Commit that closed it", "type": "string", "minLength": 4, "maxLength": 64}
+        "commit": {"description": "Commit that closed it", "type": "string", "minLength": 4, "maxLength": 64},
+        "workRequestId": {"description": "Teammate work request id to bind for status pings", "type": "string", "minLength": 32, "maxLength": 32}
       },
       "required": []
     },

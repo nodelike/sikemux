@@ -50,10 +50,8 @@ pub(in crate::calls) fn work_tag(call: &PersonCall, brief: bool, t: &Tokens) -> 
 
 fn stage_tag(stage: WorkStage, brief: bool, t: &Tokens) -> ui::Tag {
     match (stage, brief) {
-        (WorkStage::AcceptedResearch, false) => tag(Icon::Flask, t!("Accepted · Research"), t.live),
-        (WorkStage::AcceptedResearch, true) => tag(Icon::Flask, t!("Research"), t.live),
-        (WorkStage::AcceptedBuild, false) => tag(Icon::Wrench, t!("Accepted · Build"), t.live),
-        (WorkStage::AcceptedBuild, true) => tag(Icon::Wrench, t!("Build"), t.live),
+        (WorkStage::Accepted, false) => tag(Icon::CheckCircle, t!("Accepted"), t.live),
+        (WorkStage::Accepted, true) => tag(Icon::CheckCircle, t!("Accepted"), t.live),
         (WorkStage::Declined, _) => ui::Tag::new(t!("Declined")).icon(Icon::CircleSlash),
         (WorkStage::Done, _) => tag(Icon::CheckCircle, t!("Done"), t.live),
         (WorkStage::Unknown, _) => ui::Tag::new(t!("Updated")).icon(Icon::Briefcase),
@@ -183,8 +181,7 @@ pub(in crate::calls) fn work_stands(call: &PersonCall, t: &Tokens) -> Option<gpu
 
 fn stage_line(stage: WorkStage, who: &str, task: Option<u64>) -> String {
     let took = match stage {
-        WorkStage::AcceptedResearch => t!("{who} took this on as research.", who = who),
-        WorkStage::AcceptedBuild => t!("{who} took this on as a build.", who = who),
+        WorkStage::Accepted => t!("{who} took this on.", who = who),
         WorkStage::Declined => return t!("{who} passed on this one.", who = who),
         WorkStage::Done => t!("{who} finished this.", who = who),
         WorkStage::Unknown => return t!("{who} updated this request.", who = who),

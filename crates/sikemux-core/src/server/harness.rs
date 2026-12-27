@@ -985,9 +985,23 @@ async fn dispatch(
                 async move { super::why::tool(core, &request).await },
             ))
         }
-        "task.add" => {
-            DispatchOutcome::Pending(Box::pin(async move { board::add(core, &request).await }))
-        }
+        "task.add" => DispatchOutcome::Pending(Box::pin(async move {
+            let work_request_id = request
+                .params
+                .get("workRequestId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let value = board::add(core, &request).await?;
+            if let (Some(req_id), Some(task_id)) =
+                (work_request_id, value.get("task").and_then(Value::as_u64))
+            {
+                let project = super::caller::project_of(core, &request);
+                super::peer_work::bind_task_to_work_request(core, &req_id, &project, task_id);
+            }
+            Ok(value)
+        })),
         "task.list" => DispatchOutcome::Pending(Box::pin(async move {
             super::peer::with_teammates(core, &request, board::list(core, &request).await)
         })),
@@ -997,9 +1011,27 @@ async fn dispatch(
         "task.update" if request.params.get("asked").is_some() => {
             DispatchOutcome::Ready(super::now::asks::done(core, &request))
         }
-        "task.update" => {
-            DispatchOutcome::Pending(Box::pin(async move { board::update(core, &request).await }))
-        }
+        "task.update" => DispatchOutcome::Pending(Box::pin(async move {
+            let work_request_id = request
+                .params
+                .get("workRequestId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let value = board::update(core, &request).await?;
+            if let (Some(req_id), Some(task_id)) = (
+                work_request_id,
+                value
+                    .get("task")
+                    .and_then(Value::as_u64)
+                    .or_else(|| request.params.get("task").and_then(Value::as_u64)),
+            ) {
+                let project = super::caller::project_of(core, &request);
+                super::peer_work::bind_task_to_work_request(core, &req_id, &project, task_id);
+            }
+            Ok(value)
+        })),
         "decision.keep" => {
             DispatchOutcome::Pending(Box::pin(
                 async move { board::goal::tool(core, &request).await },
@@ -1745,9 +1777,11 @@ pub(super) fn handing(
             core.names().mark_for_person(agent, mark);
         }
     }
-    // Propagate active external A2A ChatTaint to any child spawned or messaged during a tainted turn
-    // so an agent can never escape the Internal-only sandbox via delegation.
+    // Propagate active untrusted taint and external A2A ChatTaint to any child spawned or messaged
+    // during a tainted turn so an agent cannot launder untrusted input via cross-project consults
+    // or worker delegation.
     for agent in &reached {
+        core.space().taint().inherit_untrusted(from, agent);
         core.space().taint().inherit_external_chat(from, agent);
     }
     answer

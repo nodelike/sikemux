@@ -194,6 +194,7 @@ fn set_teammate_trust(
             member,
             allow,
             name: Some(name),
+            work_intake: None,
         });
         let busy_done = busy_key.clone();
         cx.spawn(async move |bench, cx| {

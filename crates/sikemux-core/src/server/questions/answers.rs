@@ -329,7 +329,8 @@ async fn deliver_taken(core: &Arc<Core>, taken: Vec<TakenAnswer>) -> Result<(), 
             && done
                 .as_deref()
                 .is_some_and(|d| d.starts_with("The person turned it down"));
-        if !approval_declined {
+        let choice_declined = !settled_approval && is_decline_answer(&question, &given, &text);
+        if !approval_declined && !choice_declined {
             core.space()
                 .taint()
                 .clear_for_person_answer(&question.agent_id);
@@ -508,6 +509,36 @@ pub(super) fn answered(question: &Question, question_text: &str) -> messages::An
     }
 }
 
+/// Returns true when the person's response to a contextual (non-approval) ask is a clear decline
+/// or dismissal, which must not clear `read_untrusted` taint on the asking agent.
+fn is_decline_answer(question: &Question, given: &AnswerParams, text: &str) -> bool {
+    let candidate = given
+        .choice
+        .and_then(|idx| question.choices.get(idx))
+        .map(|choice| choice.label.as_str())
+        .unwrap_or(text);
+    let normalized = candidate.trim().to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "decline"
+            | "declined"
+            | "cancel"
+            | "cancelled"
+            | "canceled"
+            | "reject"
+            | "rejected"
+            | "dismiss"
+            | "discard"
+            | "pass"
+            | "no"
+    ) || normalized.starts_with("decline ")
+        || normalized.starts_with("decline —")
+        || normalized.starts_with("decline:")
+        || normalized.starts_with("no,")
+        || normalized.starts_with("don't ")
+        || normalized.starts_with("do not ")
+}
+
 /// What the person's answer says: the choice they picked, with any words, or their words alone.
 fn answer_text(question: &Question, params: &AnswerParams) -> Result<String, String> {
     match params.choice {
@@ -680,5 +711,104 @@ mod answer_integrity_tests {
         assert!(taint.read_private);
         assert!(taint.read_untrusted);
         assert_eq!(taint.allowed_origins, vec!["https://posthog.com"]);
+    }
+
+    #[tokio::test]
+    async fn contextual_ask_decline_preserves_untrusted_taint_while_affirmative_choice_clears_it() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let make_question = |id: &str, agent: &str| Question {
+            id: id.to_owned(),
+            agent_id: agent.to_owned(),
+            name: "Chief".to_owned(),
+            cli: "claude".to_owned(),
+            project: "/tmp/triage-test".to_owned(),
+            header: Some("Triage teammate request".to_owned()),
+            asked: "How should we handle Alice's request?".to_owned(),
+            text: "Choose how to proceed.".to_owned(),
+            choices: vec![
+                QuestionChoice {
+                    label: "Fix in sikemux".into(),
+                    detail: None,
+                    picture: None,
+                    recommended: true,
+                },
+                QuestionChoice {
+                    label: "Decline".into(),
+                    detail: None,
+                    picture: None,
+                    recommended: false,
+                },
+            ],
+            blocked: true,
+            page: None,
+            more_pages: Vec::new(),
+            link: None,
+            tab: None,
+            front: None,
+            opened: Vec::new(),
+            about: None,
+            holds: Vec::new(),
+            approval: None,
+            at: epoch_ms(),
+            stage: Stage::Person { lead: None },
+            from_host: None,
+            from_person: None,
+            relayed: None,
+            relay_taken: false,
+            undelivered: None,
+            dialog: None,
+            task_id: None,
+            work_id: None,
+        };
+
+        // 1. Declining a contextual (non-approval) ask MUST NOT clear `read_untrusted`.
+        let declined_agent = "chief-contextual-decline";
+        core.space()
+            .taint()
+            .mark_untrusted(declined_agent, "teammate_work_request:mem-1");
+        {
+            let mut state = core.harness().questions.state.locked();
+            state
+                .open
+                .push(make_question("q-ctx-decline", declined_agent));
+        }
+        let _ = answer(
+            &core,
+            AnswerParams {
+                id: "q-ctx-decline".into(),
+                choice: Some(1),
+                ..AnswerParams::default()
+            },
+        )
+        .await;
+        assert!(
+            core.space().taint().state(declined_agent).read_untrusted,
+            "Decline on a contextual ask must preserve read_untrusted taint"
+        );
+
+        // 2. Picking an affirmative option on a contextual ask clears `read_untrusted`.
+        let approved_agent = "chief-contextual-approve";
+        core.space()
+            .taint()
+            .mark_untrusted(approved_agent, "teammate_work_request:mem-1");
+        {
+            let mut state = core.harness().questions.state.locked();
+            state
+                .open
+                .push(make_question("q-ctx-approve", approved_agent));
+        }
+        let _ = answer(
+            &core,
+            AnswerParams {
+                id: "q-ctx-approve".into(),
+                choice: Some(0),
+                ..AnswerParams::default()
+            },
+        )
+        .await;
+        assert!(
+            !core.space().taint().state(approved_agent).read_untrusted,
+            "Affirmative choice on a contextual ask should clear read_untrusted taint"
+        );
     }
 }

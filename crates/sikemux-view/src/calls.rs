@@ -233,8 +233,7 @@ pub enum CallWhy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WorkStage {
-    AcceptedResearch,
-    AcceptedBuild,
+    Accepted,
     Declined,
     Done,
     #[serde(other)]
@@ -249,7 +248,7 @@ pub enum WorkStage {
     tag = "kind"
 )]
 pub enum CallWork {
-    /// A teammate asks for work: the person takes it on, investigates it, or discards it.
+    /// A teammate asks for work: the person hands it to @Chief or declines it.
     Request {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<String>,

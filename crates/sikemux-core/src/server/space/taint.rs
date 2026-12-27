@@ -334,6 +334,34 @@ impl TaintRegistry {
         self.bump_epoch();
     }
 
+    pub(crate) fn inherit_untrusted(&self, from_agent: &str, to_agent: &str) {
+        if from_agent.is_empty() || to_agent.is_empty() || from_agent == to_agent {
+            return;
+        }
+        let sources = {
+            let sessions = self.sessions.locked();
+            match sessions.get(from_agent) {
+                Some(state) if state.read_untrusted => state.untrusted_sources.clone(),
+                _ => return,
+            }
+        };
+        let mut sessions = self.sessions.locked();
+        let entry = sessions.entry(to_agent.to_owned()).or_default();
+        entry.read_untrusted = true;
+        if sources.is_empty() {
+            push_unique(
+                &mut entry.untrusted_sources,
+                &format!("inherited:{from_agent}"),
+            );
+        } else {
+            for source in &sources {
+                push_unique(&mut entry.untrusted_sources, source);
+            }
+        }
+        entry.updated_at = epoch_ms();
+        self.bump_epoch();
+    }
+
     pub(crate) fn inherit_external_chat(&self, from_agent: &str, to_agent: &str) {
         if from_agent.is_empty() || to_agent.is_empty() || from_agent == to_agent {
             return;

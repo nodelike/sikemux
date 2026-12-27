@@ -13,7 +13,7 @@ project storefront shop-site
 project notes line-shop https://github.com/ines/notes.git
 core openSpaceChief {"space":"space-org-org_acme"}
 settle 6
-work-status Maya research 14 "Compare rate limiters for the public API" "Starting with the token bucket write-up, back by Friday."
+work-status Maya accepted 14 "Compare rate limiters for the public API" "Starting with the token bucket write-up, back by Friday."
 work-status Theo declined - "Move the image pipeline to the new CDN" "Swamped until the launch. Priya knows that pipeline best."
 work-status Maya done 9 "Trim the onboarding email sequence"
 work-request Arjun Juno "Pick a direction for the checkout redesign" "We have two directions for the new checkout and need one by Thursday.\n\n- **A** keeps the order summary beside the form.\n- **B** folds it into a drawer on phones.\n\nCan you check both against the brief and say which one we should build?" "src/checkout/summary.tsx,src/checkout/drawer.tsx,docs/checkout-brief.md" pages/mockups.html "Checkout directions"
