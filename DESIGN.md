@@ -45,6 +45,8 @@ made for other apps.
   the chief of, marked as the rail marks it: the org's logo or letter, the green folder, or the
   workspace's icon. Short of room the role goes first and whole. With both rails shut the name
   leads and is not said twice.
+- An agent's row on the phones and an open ask everywhere name the project the same way, its mark
+  first. The phones' `@Chief` row is that header on one line: the project gives way, the role never.
 - A near-white logo with no ground of its own stands on a dark tile on Light, wherever it shows.
 - Leaving and ending are two words. `⌘W` closes an idle chat straight away, and leaves a
   working, split, or `@Chief` chat so it keeps running, never asking. End stops an agent, and

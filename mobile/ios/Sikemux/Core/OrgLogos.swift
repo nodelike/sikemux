@@ -1,7 +1,11 @@
 import SwiftUI
 import UIKit
 
+/// A company's logo, and whether a light theme needs a dark tile under it.
 struct OrgLogo: Sendable {
+    /// The ground a near-white logo stands on while the theme is light, as on the Mac.
+    static let paleTile = Color(hex: "#17171c")
+
     let image: UIImage
     /// Mostly near-white over nothing, so a light theme's surface would swallow it.
     let isPale: Bool

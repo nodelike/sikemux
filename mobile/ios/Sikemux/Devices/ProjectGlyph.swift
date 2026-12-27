@@ -41,11 +41,8 @@ struct ProjectGlyph: View {
 
     private func ground(under logo: OrgLogo?, hue: Double) -> Color {
         guard let logo else { return Self.hslColor(hue: hue, saturation: 0.5, lightness: 0.5, alpha: 0.2) }
-        return logo.isPale && palette.isLight ? Self.paleLogoTile : .clear
+        return logo.isPale && palette.isLight ? OrgLogo.paleTile : .clear
     }
-
-    /// The ground a near-white logo stands on while the theme is light, as on the Mac.
-    private static let paleLogoTile = Color(hex: "#17171c")
 
     private var faded: Double { org?.access.isOver == true ? 0.45 : 1 }
 
@@ -71,5 +68,64 @@ struct ProjectGlyph: View {
             default: (c, 0, x)
             }
         return Color(red: r + m, green: g + m, blue: b + m, opacity: alpha)
+    }
+}
+
+/// Fills `size` with an org's mark; a line icon weighs more, so it draws a little smaller.
+struct PlaceGlyph: View {
+    @Environment(\.palette) private var palette
+    let mark: PlaceMark
+    let size: CGFloat
+
+    var body: some View {
+        Group {
+            switch mark {
+            case .org(let org): ProjectGlyph(org: org, size: size)
+            case .icon(let name):
+                IconView(icon: Icons.ofSpace(name), size: size - 2).foregroundStyle(palette.secondary)
+            case .folder: ProjectGlyph(org: nil, size: size - 1)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Where an agent works, small and quiet beside its name; a long name gives way.
+struct PlaceLabel: View {
+    let place: ProjectPlace
+    let font: Font
+    let color: Color
+    var glyph: CGFloat = 14
+    var gap: CGFloat = 5
+
+    var body: some View {
+        HStack(spacing: gap) {
+            PlaceGlyph(mark: place.mark, size: glyph)
+            Text(verbatim: place.name).font(font).foregroundStyle(color).lineLimit(1)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+extension ProjectPlace {
+    /// The place as an agent's row carries it at its end.
+    @MainActor var rowTag: AnyView { AnyView(PlaceRowTag(place: self)) }
+}
+
+private struct PlaceRowTag: View {
+    @Environment(\.palette) private var palette
+    let place: ProjectPlace
+
+    var body: some View {
+        PlaceLabel(place: place, font: Theme.ui(11.5), color: palette.inkFaint, glyph: 13, gap: 4)
+    }
+}
+
+extension Icons {
+    /// A Space's icon by the name the core gives it, which is the Mac's file name for it.
+    static func ofSpace(_ name: String?) -> IconDef {
+        guard let name, !name.isEmpty else { return folder }
+        return named(name) ?? named("Icon\(name.prefix(1).uppercased())\(name.dropFirst())") ?? folder
     }
 }
