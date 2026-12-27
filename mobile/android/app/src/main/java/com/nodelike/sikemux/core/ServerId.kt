@@ -29,7 +29,7 @@ value class ServerId(
          * and fragments.
          */
         fun canonicalOrigin(raw: String): String? {
-            val trimmed = raw.trim().trimEnd('/')
+            val trimmed = raw.trim()
             val uri = trimmed.takeIf { it.isNotEmpty() }?.let { runCatching { URI(it) }.getOrNull() }
             return uri?.let(::formatValidOrigin)
         }
@@ -47,8 +47,8 @@ value class ServerId(
         private fun hasCleanOriginParts(uri: URI): Boolean {
             val path = uri.rawPath.orEmpty()
             val cleanPath = path.isEmpty() || path == "/"
-            val noExtras = uri.rawUserInfo.isNullOrEmpty() && uri.rawQuery.isNullOrEmpty()
-            return cleanPath && noExtras && uri.rawFragment.isNullOrEmpty()
+            val noUserInfo = uri.rawUserInfo == null && uri.rawAuthority?.contains('@') != true
+            return cleanPath && noUserInfo && uri.rawQuery == null && uri.rawFragment == null
         }
 
         fun fromOrigin(
@@ -140,7 +140,10 @@ data class OrgJoinInvite(
     val token: String,
     val serverOrigin: String? = null,
     val serverId: ServerId = ServerId.CLOUD,
-)
+) {
+    fun rpcServerOrigin(targetServerId: ServerId = serverId): String? =
+        if (targetServerId.isCloud) ServerId.CLOUD_ORIGIN else serverOrigin
+}
 
 @Immutable
 sealed interface OrgJoinParseResult {
@@ -215,8 +218,8 @@ object OrgJoinUri {
         fragment: String?,
         params: List<Pair<String, String>>,
     ): String? {
-        val fromFragment = fragment?.trim()?.takeIf { it.isNotEmpty() }
-        val fromQuery = params.firstOrNull { it.first == "token" }?.second?.trim()?.takeIf { it.isNotEmpty() }
+        val fromFragment = fragment?.takeIf { it.isNotEmpty() }
+        val fromQuery = params.firstOrNull { it.first == "token" }?.second?.takeIf { it.isNotEmpty() }
         val candidate = fromFragment ?: fromQuery ?: return null
         return candidate.takeIf(::isValidInviteToken)
     }

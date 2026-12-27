@@ -178,7 +178,12 @@ pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
         return open_org_project(bench, &id, cx);
     }
     match sikemux_accounts::discovery::parse_join_deep_link(link) {
-        Ok(Some(join)) => return bench.join_org_by_token(join.token, join.server, cx),
+        Ok(Some(join)) => {
+            let server = join
+                .server
+                .or_else(|| Some(sikemux_accounts::CLOUD_API_ORIGIN.to_owned()));
+            return bench.join_org_by_token(join.token, server, cx);
+        }
         Err(error) => return bench.notify(toast::error(error.to_string()), cx),
         Ok(None) => {}
     }
