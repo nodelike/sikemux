@@ -20,6 +20,7 @@ import com.nodelike.sikemux.auth.SignedOutCleanup
 import com.nodelike.sikemux.auth.accountHttpClient
 import com.nodelike.sikemux.chat.composer.DraftStore
 import com.nodelike.sikemux.chat.composer.OutboxStore
+import com.nodelike.sikemux.core.ActiveHostSelection
 import com.nodelike.sikemux.core.AndroidSecureKeyStore
 import com.nodelike.sikemux.core.ChatDetailStore
 import com.nodelike.sikemux.core.DeviceIdentityStore
@@ -183,7 +184,7 @@ internal class AppContainer(
             deviceResolver = serverRegistry,
         )
 
-    val hostForeground = HostForeground(hub)
+    val hostForeground = HostForeground(hub, serverRegistry) { _showcaseMode.value }
     val hostFiles = HostFiles(File(context.cacheDir, "host-files"), hub, appScope)
     val orgLogos = OrgLogos(hub, appScope)
     val artifactChunkCache = ArtifactChunkCache(File(context.cacheDir, "artifact-chunks"))
@@ -312,10 +313,12 @@ internal class AppContainer(
         router.setLocked(false)
         appScope.launch {
             hub.enterShowcase(launch.world)
+            launch.homeHost?.let { hub.selectHost(ActiveHostSelection.Single(it)) }
             router.resetToHome(launch.initialTab)
             if (launch.initialRoute != Route.Home) router.push(launch.initialRoute)
             if (launch.openSettings) router.openAccountSheet()
             launch.openUrl?.let { router.openUri(it) }
+            launch.draft?.let { router.handoffDictationDraft(it.core, it.agentId, it.text, it.project) }
         }
     }
 

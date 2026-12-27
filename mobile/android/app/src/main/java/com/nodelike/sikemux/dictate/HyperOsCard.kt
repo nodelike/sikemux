@@ -31,6 +31,7 @@ internal fun HyperOsCard(
     modifier: Modifier = Modifier,
 ) {
     val open = settingsOpener()
+    val working = phone.lockScreenVerified && !phone.lockedTileSilentlyDropped
     InsetCard(modifier) {
         if (phone.lockedTileSilentlyDropped) {
             Blocked()
@@ -38,15 +39,10 @@ internal fun HyperOsCard(
         }
         InsetActionRow(
             title = "Lock screen permissions",
-            detail = {
-                RowDetail(
-                    "Allow Show on Lock screen, Home screen shortcuts, and pop-up windows " +
-                        "while running in the background.",
-                )
-            },
+            detail = { if (working) RowDetail("Dictation opens over your lock screen.") else PermissionsToAllow() },
             end = {
                 SettingEnd(
-                    done = phone.lockScreenVerified && !phone.lockedTileSilentlyDropped,
+                    done = working,
                     doneText = "Working",
                     onOpen = { open(OemDictationEnv::openHyperOsOtherPermissions) },
                 )
@@ -55,7 +51,12 @@ internal fun HyperOsCard(
         InsetDivider(insetStart = SikemuxSpace.s3h)
         InsetActionRow(
             title = "Battery",
-            detail = { RowDetail("Choose No restrictions so the mic opens at once.") },
+            detail =
+                if (phone.batteryUnrestricted) {
+                    null
+                } else {
+                    { RowDetail("Choose No restrictions so the mic opens at once.") }
+                },
             end = {
                 SettingEnd(
                     done = phone.batteryUnrestricted,
@@ -67,9 +68,28 @@ internal fun HyperOsCard(
         InsetDivider(insetStart = SikemuxSpace.s3h)
         InsetActionRow(
             title = "Autostart",
+            detail = { RowDetail("Lets dictation start after the phone closes Sikemux.") },
             onClick = { open(OemDictationEnv::openHyperOsAutostart) },
             end = { BrandMark(PhoneIcons.External, size = 14.dp, tint = SikemuxTheme.palette.tertiary) },
         )
+    }
+}
+
+private val LOCK_SCREEN_PERMISSIONS =
+    listOf(
+        "Show on Lock screen",
+        "Display pop-up / Open new windows while running in the background",
+        "Home screen shortcuts",
+    )
+
+@Composable
+private fun PermissionsToAllow() {
+    RowDetail("Allow these three:")
+    LOCK_SCREEN_PERMISSIONS.forEach { name ->
+        Row(horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h)) {
+            RowDetail("•")
+            RowDetail(name)
+        }
     }
 }
 
@@ -98,14 +118,19 @@ private fun SettingEnd(
 ) {
     if (!done) {
         SikemuxChip(title = "Open", onClick = onOpen)
-        return
+    } else {
+        DoneText(doneText)
     }
+}
+
+@Composable
+internal fun DoneText(text: String) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
     ) {
         BrandMark(PhoneIcons.Check, size = 13.dp, tint = SikemuxTheme.palette.live)
-        StatusText(doneText)
+        StatusText(text)
     }
 }
 

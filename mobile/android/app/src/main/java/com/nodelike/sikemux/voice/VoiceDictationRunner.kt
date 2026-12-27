@@ -6,9 +6,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import uniffi.sikemux_mobile.ConnectionInterface
 
 /**
  * Owns the Android dictation session lifecycle: `<150 ms` instant capture into a bounded local
@@ -25,7 +22,6 @@ internal class VoiceDictationRunner(
     private val stopTimer: () -> Unit,
     private val endActiveCall: () -> Unit,
     private val showNotice: (String, DictationTarget?) -> Unit,
-    private val handleRpcFailure: (Throwable, String, DictationTarget?) -> Unit,
 ) {
     private var dictationCallback: ((String, Boolean) -> Unit)? = null
     private var dictationUploader: VoiceDictationUploader? = null
@@ -83,26 +79,30 @@ internal class VoiceDictationRunner(
     fun stop(sendImmediately: Boolean) {
         val current = mutableState.value.dictation
         if (!current.active || current.phase == DictationPhase.CLEANING) return
-        val attempt = dictationAttempt
-        val captureStopJob = capture.stop(flushPending = true)
-        stopTimer()
-        mutableState.update { it.copy(dictation = it.dictation.copy(phase = DictationPhase.CLEANING)) }
-        val stopCtx =
+        val ctx = endListening(sendImmediately)
+        scope.launch {
+            ctx.awaitLastWords()
+            finishStop(ctx)
+        }
+    }
+
+    private fun endListening(sendImmediately: Boolean): DictationStopContext {
+        val ctx =
             DictationStopContext(
-                attempt = attempt,
-                session = current,
+                attempt = dictationAttempt,
+                session = mutableState.value.dictation,
                 sendImmediately = sendImmediately,
                 buffer = dictationBuffer,
                 uploader = dictationUploader,
                 callback = dictationCallback,
+                lastWords = capture.stop(flushPending = true),
             )
+        stopTimer()
+        mutableState.update { it.copy(dictation = it.dictation.copy(phase = DictationPhase.CLEANING)) }
         dictationBuffer = null
         dictationCallback = null
         dictationUploader = null
-        scope.launch {
-            withTimeoutOrNull(STOP_FLUSH_TIMEOUT_MS) { captureStopJob?.join() }
-            finishStop(stopCtx)
-        }
+        return ctx
     }
 
     fun retryPending(onFinished: ((String, Boolean) -> Unit)? = null) {
@@ -212,17 +212,7 @@ internal class VoiceDictationRunner(
     ) {
         val stats = buffer.onChunk(chunk)
         scope.launch {
-            mutableState.update { state ->
-                val dict = state.dictation
-                if (dict.phase != DictationPhase.LISTENING) return@update state
-                val updated =
-                    dict.copy(
-                        bufferedBytes = stats.bufferedBytes,
-                        bufferedDurationMs = stats.durationMs,
-                        bufferTruncated = stats.truncated,
-                    )
-                state.copy(dictation = updated)
-            }
+            mutableState.update { it.withDictationBuffered(stats) }
         }
     }
 
@@ -233,30 +223,23 @@ internal class VoiceDictationRunner(
     ) {
         releaseHostWatch()
         dictationHostWatch = host.watchHost(target.core)
-        val conn = resolveConnectionForStart(target) ?: return
+        val conn =
+            when (val lookup = host.lookupWritableConnection(target.core)) {
+                is WritableConnectionLookup.Open -> lookup.connection
+                WritableConnectionLookup.WatchOnly -> return holdRefused(attempt, WatchOnlyRefusal)
+                WritableConnectionLookup.Offline ->
+                    host.awaitHostConnection(target.core, LISTEN_CONNECT_WAIT_MS) ?: return
+            }
         if (dictationAttempt != attempt || mutableState.value.dictation.phase != DictationPhase.LISTENING) return
         val polish = mutableState.value.config.cleanupDictation
-        val params = VoiceWire.encodeDictationStart(target, polish, VOICE_SAMPLE_RATE_HZ)
-        val startRes = withContext(ioDispatcher) { runCatching { conn.call("voiceDictationStart", params) } }
         val sessionId =
-            startRes.fold(
-                onSuccess = { raw -> VoiceWire.extractString(raw, "sessionId", "id") },
-                onFailure = { err ->
-                    logVoiceWarning("voiceDictationStart failed (target=$target)", err)
-                    if (dictationAttempt == attempt && !isTransientConnectionError(err)) {
-                        handleRpcFailure(err, "Could not start voice dictation on this host.", target)
-                        cancel()
-                    }
+            when (val started = openHostDictation(conn, target, polish, ioDispatcher)) {
+                is HostDictationStart.Opened -> started.sessionId
+                is HostDictationStart.Failed -> {
+                    if (started.failure.refused) holdRefused(attempt, started.failure)
                     return
-                },
-            )
-        if (sessionId == null) {
-            if (dictationAttempt == attempt) {
-                showNotice("Host returned an invalid dictation session.", target)
-                cancel()
+                }
             }
-            return
-        }
         if (dictationAttempt != attempt || mutableState.value.dictation.phase != DictationPhase.LISTENING) {
             scope.discardRemoteDictation(ioDispatcher, conn, sessionId)
             return
@@ -278,16 +261,19 @@ internal class VoiceDictationRunner(
         }
     }
 
-    private suspend fun resolveConnectionForStart(target: DictationTarget): ConnectionInterface? =
-        when (val lookup = host.lookupWritableConnection(target.core)) {
-            is WritableConnectionLookup.Open -> lookup.connection
-            WritableConnectionLookup.WatchOnly -> {
-                showNotice(WATCH_ONLY_DICTATION_NOTICE, target)
-                cancel()
-                null
-            }
-            WritableConnectionLookup.Offline -> host.awaitHostConnection(target.core, LISTEN_CONNECT_WAIT_MS)
-        }
+    /** Stops listening when the host says no, keeping what was said for another try or another host. */
+    private suspend fun holdRefused(
+        attempt: Long,
+        failure: PreBufferFlushOutcome.Retryable,
+    ) {
+        if (dictationAttempt != attempt || mutableState.value.dictation.phase != DictationPhase.LISTENING) return
+        val ctx = endListening(sendImmediately = false)
+        ctx.awaitLastWords()
+        if (dictationAttempt != attempt) return
+        val retained = ctx.buildRetained()
+        if (retained != null) holdRetryable(retained, failure) else endWithNotice(failure, ctx.session.target)
+        runNextDictation()
+    }
 
     private suspend fun finishStop(ctx: DictationStopContext) {
         val retained = ctx.buildRetained()
@@ -315,6 +301,10 @@ internal class VoiceDictationRunner(
                 showNotice("Dictation stopped before recording started.", ctx.session.target)
             }
         }
+        runNextDictation()
+    }
+
+    private fun runNextDictation() {
         nextDictation?.also { nextDictation = null }?.invoke()
     }
 
@@ -335,20 +325,16 @@ internal class VoiceDictationRunner(
                 host.lookupWritableConnection,
             )
         if (dictationAttempt != ctx.attempt) return
-        val transientFailure =
-            stopInput is DictationStopInput.Completed &&
-                stopInput.result.exceptionOrNull()?.let(::isTransientConnectionError) == true
-        if ((stopInput is DictationStopInput.HostDisconnected || transientFailure) && retained != null) {
-            holdRetryable(
-                retained,
-                "Host disconnected before dictation finished. Your recording is saved — tap Retry.",
-            )
+        val outcome = resolveDictationStop(stopInput, uploadError)
+        val failure = worthKeeping(stopInput, outcome, uploadError)
+        if (failure != null && retained != null) {
+            holdRetryable(retained, failure)
             return
         }
         ctx.buffer?.clear()
         releaseHostWatch()
         mutableState.update { it.copy(dictation = DictationSession()) }
-        when (val outcome = resolveDictationStop(stopInput, uploadError)) {
+        when (outcome) {
             is DictationStopOutcome.Transcript -> ctx.callback?.invoke(outcome.text, ctx.sendImmediately)
             is DictationStopOutcome.Notice -> {
                 if (outcome.unsupportedRpc) mutableState.update { it.copy(coreVoiceSupported = false) }
@@ -368,11 +354,10 @@ internal class VoiceDictationRunner(
                 mutableState.update { it.copy(dictation = DictationSession()) }
                 retained.callback(outcome.text, retained.sendImmediately)
             }
-            is PreBufferFlushOutcome.Retryable -> holdRetryable(retained, outcome.reason)
+            is PreBufferFlushOutcome.Retryable -> holdRetryable(retained, outcome)
             is PreBufferFlushOutcome.TerminalNotice -> {
                 retainedAudio = null
                 releaseHostWatch()
-                if (outcome.unsupportedRpc) mutableState.update { it.copy(coreVoiceSupported = false) }
                 mutableState.update { it.copy(dictation = DictationSession()) }
                 showNotice(outcome.message, retained.target)
             }
@@ -381,12 +366,25 @@ internal class VoiceDictationRunner(
 
     private fun holdRetryable(
         retained: RetainedDictationAudio,
-        reason: String,
+        failure: PreBufferFlushOutcome.Retryable,
     ) {
         retainedAudio = retained
+        endWithNotice(failure, retained.target, retained.heldForRetry(failure))
+    }
+
+    private fun endWithNotice(
+        failure: PreBufferFlushOutcome.Retryable,
+        target: DictationTarget?,
+        dictation: DictationSession = DictationSession(),
+    ) {
         releaseHostWatch()
-        val notice = VoiceNotice(reason, target = retained.target)
-        mutableState.update { it.copy(notice = notice, dictation = retained.heldForRetry(reason)) }
+        mutableState.update {
+            it.copy(
+                notice = VoiceNotice(failure.reason, target = target),
+                dictation = dictation,
+                coreVoiceSupported = it.coreVoiceSupported && !failure.unsupportedRpc,
+            )
+        }
     }
 
     private fun releaseHostWatch() {

@@ -35,6 +35,10 @@ sealed interface DictateStep {
     ) : DictateStep
 }
 
+/** Whether the microphone or the write-up is still at work, so the screen should not sleep. */
+internal val DictateStep.hearing: Boolean
+    get() = this == DictateStep.Starting || this == DictateStep.Recording || this == DictateStep.Finishing
+
 @Immutable
 data class DictateUiState(
     val step: DictateStep = DictateStep.Starting,
@@ -63,6 +67,7 @@ internal data class DictateProgress(
     val started: Boolean = false,
     val noHost: Boolean = false,
     val phoneLocked: Boolean = true,
+    val appLocked: Boolean = true,
     val heardText: String? = null,
     val chatProblem: String? = null,
     val target: ResolvedDictationTarget? = null,

@@ -116,7 +116,7 @@ private fun Listening(state: DictateUiState) {
     )
     when {
         !state.hidden && session.transcript.isNotBlank() -> HeardWords(session.transcript)
-        session.connectingHost -> Note("Connecting to host, audio buffered")
+        session.connectingHost -> Note("${connectingTo(state)} Your words are being saved.")
     }
     if (session.bufferTruncated) Note("Only the last 2 minutes are kept until the host answers.")
 }
@@ -162,11 +162,21 @@ private fun Note(text: String) {
 
 @Composable
 private fun HostAway(state: DictateUiState) {
-    val host = state.target?.hostName?.takeIf { it.isNotBlank() && !state.hidden }
-    Header("Can't reach ${host ?: "the host"}", formatVoiceElapsed(state.session.elapsedSec))
-    val elsewhere = if (hasOtherHost(state)) ", or pick a project on another host" else ""
-    Note("Your recording is kept on this phone. Try again when the host is back$elsewhere.")
+    val host = state.shownHost() ?: "the host"
+    val refusal = state.session.retryPending?.takeIf { it.refused }
+    val title = if (refusal != null) "$host can't write this up" else "can't reach $host"
+    Header(title.replaceFirstChar(Char::uppercase), formatVoiceElapsed(state.session.elapsedSec))
+    if (refusal != null && !state.hidden) Note(refusal.reason)
+    val elsewhere = if (hasOtherHost(state)) " You can also pick a project on another host." else ""
+    Note("Your recording is kept on this phone.$elsewhere")
 }
+
+private fun connectingTo(state: DictateUiState): String =
+    state.shownHost()?.let {
+        "Connecting to $it."
+    } ?: "Connecting."
+
+private fun DictateUiState.shownHost(): String? = target?.hostName?.takeIf { it.isNotBlank() && !hidden }
 
 private fun hasOtherHost(state: DictateUiState): Boolean =
     state.canRetarget && state.projects.any { it.core != state.target?.core }
@@ -182,8 +192,10 @@ private fun Message(step: DictateStep) {
                     } else {
                         "Sikemux needs it to hear you."
                     }
-            DictateStep.NoHost -> "No host to dictate to" to "Pair a computer with full access, then try again."
-            DictateStep.AwaitingUnlock -> "Unlock to review" to "Your words are ready and stay on this phone."
+            DictateStep.NoHost ->
+                "No host to dictate to" to
+                    "Sikemux needs a host with full access and at least one project."
+            DictateStep.AwaitingUnlock -> "Unlock to review" to "Your words are ready. Unlock to see them in the chat."
             DictateStep.OpeningChat -> "Opening the chat…" to null
             is DictateStep.ChatFailed -> "Couldn't open the chat" to "${step.reason} Your words are kept."
             is DictateStep.Ended -> "Nothing to review" to step.reason

@@ -57,6 +57,7 @@ data class PendingRetryDictation(
     val bufferedBytes: Int,
     val durationMs: Int,
     val reason: String,
+    val refused: Boolean = false,
 )
 
 /**

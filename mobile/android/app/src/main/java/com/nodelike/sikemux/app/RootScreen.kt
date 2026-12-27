@@ -27,6 +27,7 @@ import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PauseBackdropEffect
 import com.nodelike.sikemux.design.rememberLifecycleResumed
+import com.nodelike.sikemux.dictate.LockScreenBlockedHost
 import com.nodelike.sikemux.dictate.QuickDictationSettings
 import com.nodelike.sikemux.home.HomeCallbacks
 import com.nodelike.sikemux.home.HomeScreen
@@ -130,17 +131,25 @@ private fun AuthenticatedApp(
     BackHandler(enabled = anySheetOpen) { container.router.pop() }
     OpenDictateRequests(container.router)
     VoiceDockedHost(container.voiceStore, hostThemes(container)) {
-        RouteContent(
-            currentRoute = currentRoute,
-            anySheetOpen = anySheetOpen,
-            container = container,
-            activity = activity,
-            servers = servers,
-            showcaseMode = showcaseMode,
-            activeTab = activeTab,
-            updateState = updateState,
-            onCallSecure = onCallSecure,
-        )
+        val onHome = currentRoute == Route.Home
+        LockScreenBlockedHost(
+            deps = activity.dictateDeps,
+            onHome = onHome,
+            homeTheme = { banner -> HomeTheme(container, banner) },
+            onFix = container.voiceStore::openSettings,
+        ) {
+            RouteContent(
+                currentRoute = currentRoute,
+                anySheetOpen = anySheetOpen,
+                container = container,
+                activity = activity,
+                servers = servers,
+                showcaseMode = showcaseMode,
+                activeTab = activeTab,
+                updateState = updateState,
+                onCallSecure = onCallSecure,
+            )
+        }
     }
     AppOverlays(
         container = container,
@@ -262,7 +271,7 @@ private fun AppOverlays(
     VoiceOverlayHost(
         voice = container.voiceStore,
         hostTheme = hostThemes(container),
-        quickDictation = { QuickDictationSettings((activity.application as SikemuxApp).dictateDeps) },
+        quickDictation = { QuickDictationSettings(activity.dictateDeps) },
     )
 }
 

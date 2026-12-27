@@ -41,10 +41,10 @@ internal class DictateModel(
     val effects: Flow<DictateEffect> = effectQueue.receiveAsFlow()
 
     val state: StateFlow<DictateUiState> =
-        combine(progress, voice.state, deps.lockStore.state, deps.hub.snapshots) { now, heard, lock, _ ->
+        combine(progress, voice.state, deps.hub.snapshots) { now, heard, _ ->
             DictateUiState(
                 step = now.step(heard),
-                hidden = now.phoneLocked || lock.on,
+                hidden = now.phoneLocked || now.appLocked,
                 target = now.target,
                 projects = plumbing.projects(),
                 session = if (heard.dictation.isQuick()) heard.dictation else DictateUiState().session,
@@ -61,6 +61,7 @@ internal class DictateModel(
         visible = true
         lettingGo?.cancel()
         deps.holdHosts(this, true)
+        progress.update { it.copy(appLocked = deps.lockStore.isLockedNow()) }
         phoneLockChanged(phoneLocked)
     }
 
@@ -106,9 +107,11 @@ internal class DictateModel(
     }
 
     fun pick(target: ResolvedDictationTarget) {
+        val held = voice.state.value.dictation
         picked = true
         progress.update { it.copy(target = target) }
         voice.retargetDictation(target.toDictationTarget())
+        if (held.hasRetryPending && held.target?.core != target.core) voice.retryPendingDictation()
     }
 
     fun retry() {
@@ -158,13 +161,22 @@ internal class DictateModel(
         val next = plumbing.startTarget(request)
         when {
             next == null && !hostsLoaded -> Unit
-            next == null -> progress.update { it.copy(noHost = true, target = null) }
-            !now.started -> listen(next)
+            next == null -> nowhereToSend()
+            !now.started -> if (visible) listen(next)
             next != now.target -> {
-                progress.update { it.copy(target = next) }
+                progress.update { it.copy(target = next, noHost = false) }
                 voice.retargetDictation(next.toDictationTarget())
             }
         }
+    }
+
+    // Words already caught stay, for a host that gets a project later.
+    private fun nowhereToSend() {
+        val session = voice.state.value.dictation
+        val caught = session.isQuick() && session.phase != DictationPhase.LISTENING
+        if (caught || progress.value.heardText != null) return
+        if (listening) dropSession()
+        progress.update { it.copy(started = false, noHost = true, target = null) }
     }
 
     private fun ResolvedDictationTarget.answered(): Boolean =
@@ -180,7 +192,7 @@ internal class DictateModel(
                 val chief = target?.let { plumbing.ensureChiefAgentId(it) }
                 val agentId = chief?.getOrNull()
                 if (target == null || agentId == null) {
-                    val reason = chief?.exceptionOrNull()?.let(::problemOf) ?: "Its host has not answered yet."
+                    val reason = chief?.exceptionOrNull()?.let(::problemOf) ?: noTargetReason()
                     progress.update { it.copy(chatProblem = reason) }
                     return@launch
                 }
@@ -191,12 +203,20 @@ internal class DictateModel(
             }
     }
 
+    private fun noTargetReason(): String =
+        if (deps.hub.paired.value.loaded && plumbing.startTarget(request) == null) {
+            "None of your hosts has a project yet."
+        } else {
+            "Its host has not answered yet."
+        }
+
     private suspend fun settledTarget(): ResolvedDictationTarget? {
         val core = progress.value.target?.core ?: return null
         withTimeoutOrNull(HOST_ANSWER_MS) { deps.hub.snapshots.first { it[core]?.view != null } } ?: return null
         settleTarget(hostsLoaded = true)
         val target = progress.value.target ?: return null
-        return plumbing.projects().find { it.core == target.core && it.projectId == target.projectId } ?: target
+        val live = plumbing.projects().find { it.core == target.core && it.projectId == target.projectId } ?: target
+        return live.takeIf { it.projectId.isNotBlank() }
     }
 
     private companion object {

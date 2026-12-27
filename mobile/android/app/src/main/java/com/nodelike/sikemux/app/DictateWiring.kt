@@ -1,5 +1,6 @@
 package com.nodelike.sikemux.app
 
+import android.app.Activity
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -7,6 +8,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalContext
 import com.nodelike.sikemux.core.openAppIntent
 import com.nodelike.sikemux.dictate.DictateDeps
+import com.nodelike.sikemux.dictate.DictateGraph
 import com.nodelike.sikemux.dictate.DictateStage
 import com.nodelike.sikemux.dictate.dictateIntent
 
@@ -24,6 +26,8 @@ internal fun dictateDeps(
         openApp = { it.startActivity(openAppIntent(it)) },
         stage = stage,
     )
+
+internal val Activity.dictateDeps: DictateDeps get() = (application as DictateGraph).dictateDeps
 
 /** A dictation link that reached the main screen opens the dictation sheet over it. */
 @Composable

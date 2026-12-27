@@ -216,6 +216,17 @@ internal fun VoiceUiState.withDictationLevel(
     return copy(dictation = dictation.copy(levels = levels))
 }
 
+internal fun VoiceUiState.withDictationBuffered(stats: RingBufferStats): VoiceUiState {
+    if (dictation.phase != DictationPhase.LISTENING) return this
+    val buffered =
+        dictation.copy(
+            bufferedBytes = stats.bufferedBytes,
+            bufferedDurationMs = stats.durationMs,
+            bufferTruncated = stats.truncated,
+        )
+    return copy(dictation = buffered)
+}
+
 internal fun VoiceUiState.withDictationPartial(
     sessionId: String,
     partial: String,

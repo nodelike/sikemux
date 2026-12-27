@@ -300,7 +300,9 @@ made for other apps.
   timer, the level strip, the heard words in tertiary ink, the project it goes to as one pill,
   then Discard and `Stop & review`. While the phone or the app is locked it shows only the
   state, timer and strip, never a project, host or word. It never sends: the words land in the
-  chat's composer.
+  chat's composer. A host that says no never costs the recording: the sheet keeps it and offers
+  another try or another project. When HyperOS blocks the lock screen tile, one dismissible
+  banner above home says so and leads to Voice settings.
 - The composer's primary control (Send, Stop, Speak) is `--text-primary` with dark ink, never
   the accent; `--live` marks only a call that is on.
 - On a phone's sign-in screens, Continue on an address the person types is filled with the

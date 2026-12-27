@@ -67,7 +67,6 @@ class VoiceStore internal constructor(
             stopTimer = ::stopTimer,
             endActiveCall = ::endCall,
             showNotice = ::showNotice,
-            handleRpcFailure = ::handleRpcFailure,
         )
 
     fun openSettings() {

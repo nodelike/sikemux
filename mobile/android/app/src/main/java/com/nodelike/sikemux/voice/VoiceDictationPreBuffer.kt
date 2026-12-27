@@ -6,6 +6,7 @@ import com.nodelike.sikemux.core.Hub
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -70,7 +71,12 @@ internal class DictationStopContext(
     val buffer: BufferedDictationAudio?,
     val uploader: VoiceDictationUploader?,
     val callback: ((String, Boolean) -> Unit)?,
+    private val lastWords: Job?,
 ) {
+    suspend fun awaitLastWords() {
+        withTimeoutOrNull(STOP_FLUSH_TIMEOUT_MS) { lastWords?.join() }
+    }
+
     fun buildRetained(): RetainedDictationAudio? {
         val target = session.target ?: return null
         val cb = callback ?: return null
@@ -99,13 +105,13 @@ internal data class RetainedDictationAudio(
             bufferedDurationMs = durationMs,
         )
 
-    fun heldForRetry(reason: String) =
+    fun heldForRetry(failure: PreBufferFlushOutcome.Retryable) =
         DictationSession(
             phase = DictationPhase.RETRY_PENDING,
             target = target,
             bufferedBytes = totalBytes,
             bufferedDurationMs = durationMs,
-            retryPending = PendingRetryDictation(target, totalBytes, durationMs, reason),
+            retryPending = PendingRetryDictation(target, totalBytes, durationMs, failure.reason, failure.refused),
         )
 }
 
@@ -120,9 +126,45 @@ internal fun listeningTo(target: DictationTarget) =
 internal sealed interface PreBufferFlushOutcome {
     data class Transcript(val text: String) : PreBufferFlushOutcome
 
-    data class Retryable(val reason: String) : PreBufferFlushOutcome
+    /** The recording is kept. When [refused], the same host will most likely say no again. */
+    data class Retryable(
+        val reason: String,
+        val refused: Boolean = false,
+        val unsupportedRpc: Boolean = false,
+    ) : PreBufferFlushOutcome
 
-    data class TerminalNotice(val message: String, val unsupportedRpc: Boolean = false) : PreBufferFlushOutcome
+    data class TerminalNotice(val message: String) : PreBufferFlushOutcome
+}
+
+internal val WatchOnlyRefusal = PreBufferFlushOutcome.Retryable(WATCH_ONLY_DICTATION_NOTICE, refused = true)
+
+internal sealed interface HostDictationStart {
+    data class Opened(val sessionId: String) : HostDictationStart
+
+    data class Failed(val failure: PreBufferFlushOutcome.Retryable) : HostDictationStart
+}
+
+internal suspend fun openHostDictation(
+    conn: ConnectionInterface,
+    target: DictationTarget,
+    polish: Boolean,
+    ioDispatcher: CoroutineDispatcher,
+): HostDictationStart {
+    val params = VoiceWire.encodeDictationStart(target, polish, VOICE_SAMPLE_RATE_HZ)
+    val started = withContext(ioDispatcher) { runCatching { conn.call("voiceDictationStart", params) } }
+    return started.fold(
+        onSuccess = { raw ->
+            VoiceWire.extractString(raw, "sessionId", "id")?.let(HostDictationStart::Opened)
+                ?: HostDictationStart.Failed(
+                    PreBufferFlushOutcome.Retryable("Host returned an invalid dictation session.", refused = true),
+                )
+        },
+        onFailure = { err ->
+            if (err is CancellationException) throw err
+            logVoiceWarning("voiceDictationStart failed (target=$target)", err)
+            HostDictationStart.Failed(retryableFailure(err, "Could not start voice dictation on this host."))
+        },
+    )
 }
 
 internal suspend fun uploadRetainedDictation(
@@ -137,8 +179,7 @@ internal suspend fun uploadRetainedDictation(
     val core = retained.target.core
     val conn =
         when (val lookup = lookupConnection(core)) {
-            WritableConnectionLookup.WatchOnly ->
-                return PreBufferFlushOutcome.TerminalNotice(WATCH_ONLY_DICTATION_NOTICE)
+            WritableConnectionLookup.WatchOnly -> return WatchOnlyRefusal
             is WritableConnectionLookup.Open -> lookup.connection
             WritableConnectionLookup.Offline ->
                 withTimeoutOrNull(waitTimeoutMs) { awaitHostOpen(core, waitTimeoutMs) }
@@ -156,17 +197,11 @@ private suspend fun streamAndFinishRetained(
     ioDispatcher: CoroutineDispatcher,
     onPartial: (String) -> Unit,
 ): PreBufferFlushOutcome {
-    val startParams = VoiceWire.encodeDictationStart(retained.target, polish, VOICE_SAMPLE_RATE_HZ)
-    val startRes = withContext(ioDispatcher) { runCatching { conn.call("voiceDictationStart", startParams) } }
     val sessionId =
-        startRes.fold(
-            onSuccess = { raw -> VoiceWire.extractString(raw, "sessionId", "id") },
-            onFailure = { err ->
-                if (err is CancellationException) throw err
-                logVoiceWarning("Retained voiceDictationStart failed (target=${retained.target})", err)
-                return classifyUploadError(err, "Could not start voice dictation on this host.")
-            },
-        ) ?: return PreBufferFlushOutcome.TerminalNotice("Host returned an invalid dictation session.")
+        when (val started = openHostDictation(conn, retained.target, polish, ioDispatcher)) {
+            is HostDictationStart.Opened -> started.sessionId
+            is HostDictationStart.Failed -> return started.failure
+        }
 
     var uploadError: Throwable? = null
     val lastIndex = retained.chunks.lastIndex
@@ -200,7 +235,7 @@ private fun resolveRetainedStop(
             val text = VoiceWire.parseDictationTranscript(raw).orEmpty()
             when {
                 text.isNotEmpty() -> PreBufferFlushOutcome.Transcript(text)
-                uploadError != null -> classifyUploadError(uploadError, "Could not stream audio to the host.")
+                uploadError != null -> retryableFailure(uploadError, "Could not stream audio to the host.")
                 else -> PreBufferFlushOutcome.TerminalNotice("No speech detected.")
             }
         },
@@ -209,10 +244,30 @@ private fun resolveRetainedStop(
             if (!connectionStillOpen || isTransientConnectionError(err)) {
                 PreBufferFlushOutcome.Retryable("Host disconnected before transcription finished. Tap Retry.")
             } else {
-                classifyUploadError(err, "Voice dictation failed on the host.")
+                retryableFailure(err, "Voice dictation failed on the host.")
             }
         },
     )
+
+/** Why a stop that brought no words back should keep the recording, or null when there is nothing to keep. */
+internal fun worthKeeping(
+    input: DictationStopInput,
+    outcome: DictationStopOutcome,
+    uploadError: Throwable?,
+): PreBufferFlushOutcome.Retryable? {
+    if (outcome !is DictationStopOutcome.Notice) return null
+    val error = (input as? DictationStopInput.Completed)?.result?.exceptionOrNull() ?: uploadError
+    val dropped = input is DictationStopInput.HostDisconnected || error?.let(::isTransientConnectionError) == true
+    return when {
+        dropped ->
+            PreBufferFlushOutcome.Retryable(
+                "Host disconnected before dictation finished. Your recording is saved — tap Retry.",
+            )
+        input is DictationStopInput.WatchOnly || error != null ->
+            PreBufferFlushOutcome.Retryable(outcome.message, refused = true, outcome.unsupportedRpc)
+        else -> null
+    }
+}
 
 internal fun isTransientConnectionError(err: Throwable): Boolean {
     if (VoiceWire.isUnsupportedRpc(err)) return false
@@ -225,18 +280,11 @@ internal fun isTransientConnectionError(err: Throwable): Boolean {
         msg.contains("connection")
 }
 
-private fun classifyUploadError(
+private fun retryableFailure(
     err: Throwable,
     fallback: String,
-): PreBufferFlushOutcome =
-    when {
-        VoiceWire.isUnsupportedRpc(err) ->
-            PreBufferFlushOutcome.TerminalNotice(
-                message = VoiceWire.formatRpcError(err, fallback),
-                unsupportedRpc = true,
-            )
-        isTransientConnectionError(err) ->
-            PreBufferFlushOutcome.Retryable(VoiceWire.formatRpcError(err, fallback))
-        else ->
-            PreBufferFlushOutcome.TerminalNotice(VoiceWire.formatRpcError(err, fallback))
-    }
+) = PreBufferFlushOutcome.Retryable(
+    reason = VoiceWire.formatRpcError(err, fallback),
+    refused = !isTransientConnectionError(err),
+    unsupportedRpc = VoiceWire.isUnsupportedRpc(err),
+)

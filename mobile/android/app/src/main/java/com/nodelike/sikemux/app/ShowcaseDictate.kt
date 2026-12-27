@@ -11,11 +11,13 @@ import com.nodelike.sikemux.voice.HyperOsInfo
 import com.nodelike.sikemux.voice.OemDictationProfile
 import com.nodelike.sikemux.voice.OemDictationState
 import com.nodelike.sikemux.voice.OemFamily
+import com.nodelike.sikemux.voice.PendingDictationDraft
+import com.nodelike.sikemux.voice.PendingRetryDictation
 import com.nodelike.sikemux.voice.ResolvedDictationTarget
 
 /** Quick dictation held still for pictures. */
 internal object ShowcaseDictate {
-    private val target =
+    val target =
         ResolvedDictationTarget(
             core = ShowcaseWorld.STUDIO_CORE,
             hostName = "Studio",
@@ -33,6 +35,15 @@ internal object ShowcaseDictate {
             transcript = "Check why the nightly build got slower this week and put the three worst steps at the top",
         )
 
+    private fun held(refused: Boolean): DictationSession {
+        val spoken = target.toDictationTarget()
+        val reason = "This host is watch-only and does not allow dictation."
+        return heard.copy(
+            phase = DictationPhase.RETRY_PENDING,
+            retryPending = PendingRetryDictation(spoken, bufferedBytes = 0, durationMs = 14_000, reason, refused),
+        )
+    }
+
     fun scene(name: String?): DictateStage? =
         when (name) {
             "dictate" -> sheet(DictateStep.Recording, heard)
@@ -40,13 +51,20 @@ internal object ShowcaseDictate {
                 sheet(DictateStep.Recording, heard.copy(transcript = "", connectingHost = true, elapsedSec = 3))
             "dictate_locked" -> sheet(DictateStep.Recording, heard, hidden = true)
             "dictate_unlock" -> sheet(DictateStep.AwaitingUnlock, DictationSession(), hidden = true)
-            "dictate_host_away" -> sheet(DictateStep.HostAway, heard.copy(phase = DictationPhase.RETRY_PENDING))
+            "dictate_host_away" -> sheet(DictateStep.HostAway, held(refused = false))
+            "dictate_refused" -> sheet(DictateStep.HostAway, held(refused = true))
+            "dictate_blocked" -> DictateStage(blockedBanner = true)
             "voice_settings" -> DictateStage(oem = phone(OemFamily.PIXEL))
             "voice_settings_hyperos" -> DictateStage(oem = phone(OemFamily.XIAOMI_HYPEROS))
             "voice_settings_hyperos_blocked" ->
                 DictateStage(oem = phone(OemFamily.XIAOMI_HYPEROS).copy(lockedTileSilentlyDropped = true))
             else -> null
         }
+
+    /** The heard words, handed to the chat the way the sheet does it. */
+    fun draft(name: String?): PendingDictationDraft? =
+        PendingDictationDraft(target.core, ShowcaseHarness.CHAT_CHIEF, target.projectId, heard.transcript)
+            .takeIf { name == "dictate_draft" }
 
     private fun sheet(
         step: DictateStep,

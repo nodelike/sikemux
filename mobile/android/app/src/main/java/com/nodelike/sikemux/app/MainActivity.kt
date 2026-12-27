@@ -89,7 +89,6 @@ class MainActivity : FragmentActivity() {
         container.serverRegistry.resumedOidc()
         if (!container.showcaseMode.value) {
             container.lockStore.onAppForeground()
-            container.serverRegistry.foregroundAll()
             container.updateController.onForegroundResume()
             container.syncNotifications()
         }
@@ -107,7 +106,6 @@ class MainActivity : FragmentActivity() {
     override fun onStop() {
         if (!container.showcaseMode.value) {
             container.lockStore.onAppBackground()
-            container.serverRegistry.backgroundAll()
         }
         container.hostForeground.hold(this, false)
         super.onStop()

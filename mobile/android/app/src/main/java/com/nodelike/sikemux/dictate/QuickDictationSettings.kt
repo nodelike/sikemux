@@ -77,7 +77,7 @@ fun QuickDictationSettings(deps: DictateDeps) {
         DefaultProjectRow(pinned, projects, onOpen = { choosing = ProjectChooser.Default })
         if (DictateShortcuts.supported(context)) {
             InsetDivider(insetStart = SikemuxSpace.s3h)
-            HomeShortcutRow(phone, enabled = projects.isNotEmpty(), onOpen = { choosing = ProjectChooser.Shortcut })
+            HomeShortcutRow(enabled = projects.isNotEmpty(), onOpen = { choosing = ProjectChooser.Shortcut })
         }
     }
 
@@ -117,7 +117,7 @@ private fun TileRow(looks: Int) {
         },
         end = {
             when {
-                added -> StatusText("Added")
+                added -> DoneText("Added")
                 DictateTile.canAsk ->
                     SikemuxChip(
                         title = "Add",
@@ -161,7 +161,7 @@ private fun triggerHint(family: OemFamily?): String =
     when (family) {
         OemFamily.XIAOMI_HYPEROS -> "Adds a mic icon you can put in Quick Ball or the Sidebar."
         OemFamily.SAMSUNG -> "Adds a mic icon. Set Side button, double press to open it."
-        OemFamily.PIXEL -> "Adds a mic icon. Set Quick Tap to open it."
+        OemFamily.PIXEL -> "Adds a mic icon. Open it with Quick Tap: Settings → System → Gestures → Quick Tap."
         OemFamily.ONEPLUS -> "Adds a mic icon. Set a screen-off gesture to open it."
         else -> "Adds a mic icon to your apps that starts dictation."
     }
@@ -194,7 +194,6 @@ private fun DefaultProjectRow(
 
 @Composable
 private fun HomeShortcutRow(
-    phone: OemDictationState?,
     enabled: Boolean,
     onOpen: () -> Unit,
 ) {
@@ -208,11 +207,10 @@ private fun HomeShortcutRow(
         },
         detail = {
             RowDetail(
-                when {
-                    !enabled -> "Projects show here once a host connects."
-                    phone?.profile?.family == OemFamily.XIAOMI_HYPEROS ->
-                        "Allow Home screen shortcuts in the permissions above first."
-                    else -> "One tap to dictate to that project's @Chief."
+                if (enabled) {
+                    "Puts an icon on your home screen that starts dictating to that project's @Chief."
+                } else {
+                    "Projects show here once a host connects."
                 },
             )
         },
