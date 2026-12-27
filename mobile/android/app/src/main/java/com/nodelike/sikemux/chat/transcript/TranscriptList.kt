@@ -45,6 +45,7 @@ import com.nodelike.sikemux.design.PauseBackdropEffect
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.fadeEdges
 import com.nodelike.sikemux.haptics.Haptics
 import kotlinx.coroutines.launch
 
@@ -147,7 +148,7 @@ fun TranscriptList(
         LazyColumn(
             state = listState,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().fadeEdges(listState),
         ) {
             item(key = "__header__", contentType = TranscriptItemType.Header) {
                 EarlierHeader(

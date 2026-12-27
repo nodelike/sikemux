@@ -156,6 +156,7 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
     /// The content's distance from its bottom to the top of the view, kept through a change above the rows in view.
     private var heldFromBottom: CGFloat?
     private var sizeWatch: NSKeyValueObservation?
+    private let fade = EdgeFade()
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -344,6 +345,7 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
 
     private func sizeChanged(from old: CGSize?, to new: CGSize?) {
         guard old != new else { return }
+        defer { fade.follow(collection, in: view) }
         if let held = heldFromBottom {
             heldFromBottom = nil
             collection.contentOffset.y = (new?.height ?? 0) - held
@@ -360,6 +362,7 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         if pinned { stickToEnd() }
+        fade.follow(collection, in: view)
     }
 
     // MARK: The reader scrolling
@@ -372,6 +375,7 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        fade.follow(scrollView, in: view)
         let fromEnd = bottomOffset - scrollView.contentOffset.y
         let userScrolling = scrollView.isDragging || scrollView.isDecelerating
         if userScrolling {
