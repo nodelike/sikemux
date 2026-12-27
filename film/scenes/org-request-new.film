@@ -1,0 +1,47 @@
+# Someone whose org lets them only ask, asking for a project with no folder on the Mac.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+chat Senku
+title "Invoice pay button"
+settle 4
+org-catalog org-projects.json org_acme=asks
+settle 6
+settings Team
+settle 4
+click 844,260
+settle 3
+snap org-request-new-list
+prefer themeId aura-day
+settle 1
+snap org-request-new-list-light
+prefer themeId aura-noir
+settle 1
+click "Request project"
+settle 2
+snap org-request-new-empty
+prefer themeId aura-day
+settle 1
+snap org-request-new-empty-light
+prefer themeId aura-noir
+settle 1
+type "Gift cards"
+settle 1
+snap org-request-new
+prefer themeId aura-day
+settle 1
+snap org-request-new-light
+prefer themeId aura-noir
+settle 1
+click "Send request"
+settle 4
+snap org-request-new-sent
+prefer themeId aura-day
+settle 1
+snap org-request-new-sent-light
+prefer themeId aura-noir
+settle 1
