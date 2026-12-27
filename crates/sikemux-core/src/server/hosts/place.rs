@@ -13,13 +13,13 @@ use std::sync::{Arc, Mutex};
 
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
+use sikemux_view::org_catalog::ProjectExecutionPolicy;
 use sikemux_view::playbook::RoleCandidate;
 use sikemux_wire::protocol::AgentStatus;
 
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::role_routing::{self, PlacementPlan, ResolvedRole};
-use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 
 use super::super::remote::StoredLink;
@@ -122,11 +122,21 @@ pub(crate) struct PlaceRequest<'a> {
     pub cwd: &'a Path,
     pub prompt: &'a str,
     pub title: Option<&'a str>,
-    /// Normalized git identity of an uncloned attached repo on a 0-repo/managed project so
-    /// placement can route to a peer host that holds a local checkout of that repo.
+    /// Stable project identity (`org:...` or `ws:...`) for per-repo copy lookup.
+    pub project_identity: Option<&'a str>,
+    /// Normalized git identity of an attached repo so placement can route to a peer/Shed that
+    /// holds a local checkout of that repo.
     pub repo_identity: Option<&'a str>,
-    /// Display alias of that attached repo for placement diagnostics.
+    /// Display alias of that attached repo for per-repo copy lookup and placement diagnostics.
     pub repo_alias: Option<&'a str>,
+    /// True when the target repo is not cloned locally on this host.
+    pub target_repo_uncloned: bool,
+    /// True when an uncloned target repo has a remote URL so an Org Shed can auto-clone it.
+    pub target_repo_has_remote_url: bool,
+    /// Optional org project execution policy (`Any | ShedPreferred | ShedOnly`).
+    pub execution_policy: Option<ProjectExecutionPolicy>,
+    /// Optional owning org ID for Org Shed matching.
+    pub org_id: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -735,6 +745,10 @@ struct ScoreContext {
     inferred_os: Option<&'static str>,
     prefers_browser_home: bool,
     local_missing_repo: bool,
+    execution_policy: Option<ProjectExecutionPolicy>,
+    org_id: Option<String>,
+    target_repo_uncloned: bool,
+    target_repo_has_remote_url: bool,
 }
 
 fn score_candidate(candidate: &Candidate, ctx: &ScoreContext) -> (f64, Vec<String>) {
@@ -745,6 +759,15 @@ fn score_candidate(candidate: &Candidate, ctx: &ScoreContext) -> (f64, Vec<Strin
     score -= f64::from(active) * 8.0;
     let mut reasons = Vec::new();
 
+    if ctx.execution_policy == Some(ProjectExecutionPolicy::ShedPreferred)
+        && candidate
+            .status
+            .is_healthy_shed_for_org(ctx.org_id.as_deref())
+    {
+        score += 60.0;
+        reasons.push("org shed preferred".to_owned());
+    }
+
     let idle = active == 0
         && candidate.status.builds_in_use == 0
         && candidate.status.pressure.max_level() == PressureLevel::None;
@@ -754,13 +777,24 @@ fn score_candidate(candidate: &Candidate, ctx: &ScoreContext) -> (f64, Vec<Strin
     }
 
     if candidate.warm_repo {
-        if ctx.local_missing_repo && candidate.is_remote() {
+        if (ctx.local_missing_repo || ctx.target_repo_uncloned) && candidate.is_remote() {
             score += 40.0;
-            reasons.push("peer has repo checkout".to_owned());
+            if candidate.status.is_org_shed() {
+                reasons.push("warm org shed checkout".to_owned());
+            } else {
+                reasons.push("peer has repo checkout".to_owned());
+            }
         } else {
             score += 8.0;
             reasons.push("warm repo".to_owned());
         }
+    } else if ctx.target_repo_uncloned
+        && ctx.target_repo_has_remote_url
+        && candidate
+            .status
+            .is_healthy_shed_for_org(ctx.org_id.as_deref())
+    {
+        reasons.push("org shed auto-clone".to_owned());
     }
     if let Some(cache) = ["kache", "sccache"]
         .into_iter()
@@ -848,6 +882,11 @@ struct SelectParams<'a> {
     local_builds: u32,
     local_os: &'a str,
     local_active_load: u32,
+    execution_policy: Option<ProjectExecutionPolicy>,
+    org_id: Option<&'a str>,
+    target_repo_uncloned: bool,
+    target_repo_has_remote_url: bool,
+    repo_alias: Option<&'a str>,
 }
 
 struct SelectedHost {
@@ -866,6 +905,39 @@ fn select_host(
     let mut sign_in_fallbacks: Vec<(StoredLink, String, bool, u64)> = Vec::new();
     for host in hosts {
         let is_remote = host.link.is_some();
+        if host.status.is_shed_draining() {
+            rejected.push(format!("{}: org shed is draining/standby", host.name));
+            continue;
+        }
+        if params.execution_policy == Some(ProjectExecutionPolicy::ShedOnly)
+            && !host.status.is_healthy_shed_for_org(params.org_id)
+        {
+            let why = if host.status.is_org_shed() {
+                "org shed belongs to another org"
+            } else {
+                "project execution policy requires an Org Shed (shed_only)"
+            };
+            rejected.push(format!("{}: {why}", host.name));
+            continue;
+        }
+        if params.target_repo_uncloned {
+            let repo_label = params.repo_alias.unwrap_or("target repo");
+            if !is_remote {
+                rejected.push(format!("{}: {repo_label} is not cloned locally", host.name));
+                continue;
+            }
+            if !host.warm_repo {
+                let can_shed_autoclone = params.target_repo_has_remote_url
+                    && host.status.is_healthy_shed_for_org(params.org_id);
+                if !can_shed_autoclone {
+                    rejected.push(format!(
+                        "{}: does not have a local checkout of {repo_label}",
+                        host.name
+                    ));
+                    continue;
+                }
+            }
+        }
         if let Some(why) = host_constraint_reason(&host.status, params.req) {
             rejected.push(format!("{}: {why}", host.name));
             continue;
@@ -926,11 +998,18 @@ fn select_host(
             .map(|item| item.cli.as_str())
             .collect::<Vec<_>>()
             .join("/");
-        let detail = format!(
-            "No eligible host matched {} for {wanted}: {}",
-            params.selector_label,
-            rejected.join("; ")
-        );
+        let detail = if params.execution_policy == Some(ProjectExecutionPolicy::ShedOnly) {
+            format!(
+                "Project execution policy is shed_only and no healthy active Org Shed is available for {wanted}: {}",
+                rejected.join("; ")
+            )
+        } else {
+            format!(
+                "No eligible host matched {} for {wanted}: {}",
+                params.selector_label,
+                rejected.join("; ")
+            )
+        };
         if !sign_in_fallbacks.is_empty() {
             sign_in_fallbacks.sort_by(|a, b| {
                 b.2.cmp(&a.2)
@@ -994,6 +1073,11 @@ fn select_host(
             && candidates
                 .iter()
                 .any(|cand| cand.is_remote() && cand.warm_repo);
+        let prefers_remote_shed = params.execution_policy
+            == Some(ProjectExecutionPolicy::ShedPreferred)
+            && candidates
+                .iter()
+                .any(|cand| cand.is_remote() && cand.status.is_healthy_shed_for_org(params.org_id));
         let local_idx = candidates.iter().position(|cand| !cand.is_remote());
         if let Some(idx) = local_idx {
             if let Some(local) = candidates.get(idx) {
@@ -1007,7 +1091,12 @@ fn select_host(
                     .min();
                 let local_has_best_cli = best_remote_chain
                     .is_none_or(|remote_idx| local.picked.chain_index <= remote_idx);
-                if local_idle && local_has_best_cli && !peer_wants_os && !peer_has_uncloned_repo {
+                if local_idle
+                    && local_has_best_cli
+                    && !peer_wants_os
+                    && !peer_has_uncloned_repo
+                    && !prefers_remote_shed
+                {
                     let winner = candidates.remove(idx);
                     return Ok(build_selected(
                         winner,
@@ -1030,6 +1119,10 @@ fn select_host(
             .iter()
             .any(|cap| matches!(*cap, "browser" | "vault")),
         local_missing_repo,
+        execution_policy: params.execution_policy,
+        org_id: params.org_id.map(str::to_owned),
+        target_repo_uncloned: params.target_repo_uncloned,
+        target_repo_has_remote_url: params.target_repo_has_remote_url,
     };
 
     let mut scored: Vec<(Candidate, f64, Vec<String>)> = candidates
@@ -1126,6 +1219,39 @@ fn active_foreign_workers_on(core: &Core, host_id: &str) -> u32 {
         .count() as u32
 }
 
+fn validate_explicit_remote(
+    core: &Core,
+    link: &StoredLink,
+    request: &PlaceRequest<'_>,
+) -> Result<(), PlaceError> {
+    match core.hosts().machines.get(&link.id) {
+        Some(status) => {
+            if status.is_shed_draining() {
+                return Err(PlaceError::Other(format!(
+                    "{} is an Org Shed that is currently draining or in standby and cannot accept new work",
+                    link.name
+                )));
+            }
+            if request.execution_policy == Some(ProjectExecutionPolicy::ShedOnly)
+                && !status.is_healthy_shed_for_org(request.org_id)
+            {
+                return Err(PlaceError::Other(format!(
+                    "Project execution policy is shed_only; {} is not a healthy Org Shed for this org",
+                    link.name
+                )));
+            }
+        }
+        None if request.execution_policy == Some(ProjectExecutionPolicy::ShedOnly) => {
+            return Err(PlaceError::Other(format!(
+                "Project execution policy is shed_only; {} has not reported healthy Org Shed status yet",
+                link.name
+            )));
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 /// Resolves an `agent_spawn` `host` parameter (or omitted `host` when peers are connected):
 /// an explicit linked host name/key, `"auto"`, `"this"`/`"local"`, or an OS/arch/capability/tool
 /// selector such as `"linux"`, `"linux/x86_64"`, `"macos"`, `"gpu"`, or `"docker"`.
@@ -1139,6 +1265,7 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
         || trimmed.eq_ignore_ascii_case("local");
     if !reserved_word {
         if let Ok(link) = super::find(core, trimmed) {
+            validate_explicit_remote(core, &link, &request)?;
             let guard = PendingDispatches::reserve(core, &link.id);
             return Ok(Target::ExplicitRemote {
                 link,
@@ -1149,6 +1276,7 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
     let Some(selector) = Selector::parse(trimmed) else {
         return match super::find(core, trimmed) {
             Ok(link) => {
+                validate_explicit_remote(core, &link, &request)?;
                 let guard = PendingDispatches::reserve(core, &link.id);
                 Ok(Target::ExplicitRemote {
                     link,
@@ -1162,6 +1290,27 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
     };
     let mut req = match selector {
         Selector::Local => {
+            let local_status = status_here(core);
+            if local_status.is_shed_draining() {
+                return Err(PlaceError::Other(
+                    "this Org Shed is currently draining or in standby and cannot accept new work"
+                        .into(),
+                ));
+            }
+            if request.execution_policy == Some(ProjectExecutionPolicy::ShedOnly)
+                && !local_status.is_healthy_shed_for_org(request.org_id)
+            {
+                return Err(PlaceError::Other(
+                    "Project execution policy is shed_only and does not allow local execution on a non-Shed host"
+                        .into(),
+                ));
+            }
+            if request.target_repo_uncloned {
+                let repo_label = request.repo_alias.unwrap_or("target repo");
+                return Err(PlaceError::Other(format!(
+                    "Repository \"{repo_label}\" is not cloned locally on this host; omit host or pass host: \"auto\" to route to a peer or Org Shed"
+                )));
+            }
             let guard = PendingDispatches::reserve(core, LOCAL_KEY);
             return Ok(Target::PlacedLocal {
                 placed_because: "explicit local host".into(),
@@ -1197,20 +1346,14 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
     );
 
     let cwd_str = request.cwd.to_string_lossy();
-    let local_has_repo = request.repo_identity.is_none() || crate::git::is_git_repo(request.cwd);
-    let _repo_alias = request.repo_alias;
+    let local_has_repo = !request.target_repo_uncloned
+        && (request.repo_identity.is_none() || crate::git::is_git_repo(request.cwd));
     let identity = request
         .repo_identity
         .map(str::to_owned)
         .or_else(|| crate::git::remote::project_identity(&cwd_str))
         .or_else(|| {
-            core.workspaces()
-                .projects()
-                .into_iter()
-                .find(|project| {
-                    request.cwd == project.path || request.cwd.starts_with(&project.path)
-                })
-                .and_then(|project| project.identity)
+            super::code::project_for_cwd(core, request.cwd).and_then(|project| project.identity)
         });
     let root_commit = if request.repo_identity.is_some() {
         None
@@ -1256,10 +1399,13 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
             }
             continue;
         };
-        let warm_repo =
-            core.hosts()
-                .copies
-                .has_repo(&link.id, identity.as_deref(), root_commit.as_deref());
+        let warm_repo = core.hosts().copies.has_attached_repo(
+            &link.id,
+            request.project_identity,
+            identity.as_deref(),
+            root_commit.as_deref(),
+            request.repo_alias,
+        );
         let foreign_active = active_foreign_workers_on(core, &link.id);
         let active_load = status.active_agents.max(foreign_active);
         inputs.push(HostInput {
@@ -1288,6 +1434,11 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
             local_builds,
             local_os: &local_os,
             local_active_load,
+            execution_policy: request.execution_policy,
+            org_id: request.org_id,
+            target_repo_uncloned: request.target_repo_uncloned,
+            target_repo_has_remote_url: request.target_repo_has_remote_url,
+            repo_alias: request.repo_alias,
         },
     )?;
 

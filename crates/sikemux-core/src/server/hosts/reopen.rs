@@ -248,6 +248,8 @@ pub(super) async fn reopen_here(
                 workspace_sync: false,
                 zero_commit_git: false,
                 base_manifest: None,
+                remote_only: false,
+                repo_alias: None,
             });
         }
     }

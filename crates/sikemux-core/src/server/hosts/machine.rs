@@ -13,7 +13,7 @@ use sikemux_process::machine;
 use sikemux_process::memory_pressure::Pressure;
 use sikemux_process::sync::Locked;
 use sikemux_view::changed::Topic;
-use sikemux_view::device::HostKind;
+use sikemux_view::device::{HostKind, ShedDrainState, ShedMeta};
 
 use crate::agent_accounts::status::AgentStatus as AccountStatus;
 use crate::agent_accounts::{unpaid, usage};
@@ -148,6 +148,8 @@ pub(crate) struct HostStatus {
     pub tailnet_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shed: Option<ShedMeta>,
 }
 
 impl HostStatus {
@@ -184,6 +186,34 @@ impl HostStatus {
         self.capabilities
             .iter()
             .any(|entry| entry.eq_ignore_ascii_case(capability))
+    }
+
+    pub(crate) fn is_org_shed(&self) -> bool {
+        self.shed.is_some()
+    }
+
+    pub(crate) fn is_shed_draining(&self) -> bool {
+        self.shed
+            .as_ref()
+            .is_some_and(|shed| shed.drain_state != ShedDrainState::Active)
+    }
+
+    pub(crate) fn is_healthy_shed_for_org(&self, org_id: Option<&str>) -> bool {
+        let Some(shed) = self.shed.as_ref() else {
+            return false;
+        };
+        if shed.drain_state != ShedDrainState::Active {
+            return false;
+        }
+        match org_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(wanted) => {
+                let raw_wanted = wanted.rsplit_once('/').map_or(wanted, |(_, raw)| raw);
+                let shed_org = shed.org_id.trim();
+                let raw_shed = shed_org.rsplit_once('/').map_or(shed_org, |(_, raw)| raw);
+                !raw_shed.is_empty() && raw_shed.eq_ignore_ascii_case(raw_wanted)
+            }
+            None => true,
+        }
     }
 
     pub(crate) fn pressure_hint(&self) -> Option<String> {
@@ -932,7 +962,7 @@ pub(crate) fn status_here(core: &Core) -> HostStatus {
         protocol_gen: PROTOCOL_GEN,
         os: std::env::consts::OS.to_owned(),
         arch: machine::native_arch().to_owned(),
-        kind: Some(super::super::host::kind()),
+        kind: Some(core.host_mode().host_kind()),
         cores,
         memory_total,
         memory_used,
@@ -949,6 +979,7 @@ pub(crate) fn status_here(core: &Core) -> HostStatus {
             && core.headless_browser().is_available_for(core),
         tailnet_id: core.tailscale().own_node_id(),
         addresses: super::own_addresses(core),
+        shed: core.host_mode().shed_meta(),
     }
 }
 

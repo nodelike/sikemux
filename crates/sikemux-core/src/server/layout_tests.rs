@@ -196,6 +196,7 @@ async fn opening_remote_worker_tab_keeps_tab_in_lead_project_and_closing_tab_kee
         active_at: Some(10),
         last_heard: Some(10),
         repo: None,
+        remote_only: false,
         landed: None,
         landed_head: None,
         branch: None,
@@ -400,6 +401,8 @@ async fn desk_terminal_opens_for_remote_worker_tree_and_persists_across_reload()
             workspace_sync: false,
             zero_commit_git: false,
             base_manifest: None,
+            remote_only: false,
+            repo_alias: None,
         });
 
     let session = open_desk_terminal(

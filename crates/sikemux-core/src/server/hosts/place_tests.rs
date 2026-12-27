@@ -26,6 +26,7 @@ fn host_status(
         os: os.to_owned(),
         arch: "arm64".to_owned(),
         kind: None,
+        shed: None,
         cores,
         memory_total: ram_gb * GIB,
         memory_used: (ram_gb / 2) * GIB,
@@ -133,6 +134,11 @@ fn single_idle_local_spawn_stays_local_even_with_chief_active() {
             local_builds: 0,
             local_os: "macos",
             local_active_load: 0,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("placement succeeds");
@@ -223,6 +229,11 @@ fn parallel_burst_fans_out_to_idle_peers_at_zero_pressure() {
             local_builds: 0,
             local_os: "macos",
             local_active_load: 1,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("2nd spawn places on temple");
@@ -275,6 +286,11 @@ fn parallel_burst_fans_out_to_idle_peers_at_zero_pressure() {
             local_builds: 0,
             local_os: "macos",
             local_active_load: 1,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("3rd spawn places on nexus");
@@ -346,6 +362,11 @@ fn role_routing_falls_back_on_peer_while_explicit_cli_stays_strict() {
             local_builds: 0,
             local_os: "macos",
             local_active_load: 1,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("role fallback places on temple");
@@ -402,6 +423,11 @@ fn role_routing_falls_back_on_peer_while_explicit_cli_stays_strict() {
             local_builds: 0,
             local_os: "macos",
             local_active_load: 1,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("strict cli stays on host that has it");
@@ -504,6 +530,11 @@ fn heavy_build_guard_keeps_heavy_builds_off_8gb_peers_while_routing_light_work_t
             local_builds: 0,
             local_os: "macos",
             local_active_load: 1,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("heavy build stays on 32 GB throne");
@@ -544,6 +575,11 @@ fn heavy_build_guard_keeps_heavy_builds_off_8gb_peers_while_routing_light_work_t
             local_builds: 0,
             local_os: "macos",
             local_active_load: 1,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("light task bursts to idle nexus");
@@ -607,6 +643,11 @@ fn os_affinity_routes_linux_tasks_to_linux_peer() {
             local_builds: 0,
             local_os: "macos",
             local_active_load: 0,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("linux affinity routes to temple");
@@ -672,6 +713,11 @@ fn placement_skips_auth_expired_cli_and_walks_fallback_or_healthy_host() {
             local_builds: 0,
             local_os: "macos",
             local_active_load: 1,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("skips auth-expired peers and picks healthy host");
@@ -707,6 +753,11 @@ fn placement_skips_auth_expired_cli_and_walks_fallback_or_healthy_host() {
             local_builds: 0,
             local_os: "macos",
             local_active_load: 0,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("walks fallback to codex");
@@ -737,6 +788,11 @@ fn placement_skips_auth_expired_cli_and_walks_fallback_or_healthy_host() {
             local_builds: 0,
             local_os: "macos",
             local_active_load: 0,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .err()
@@ -904,6 +960,11 @@ fn select_host_returns_needs_sign_in_only_when_matching_peer_lacks_auth() {
             local_builds: 0,
             local_os: "macos",
             local_active_load: 0,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .err()
@@ -943,6 +1004,11 @@ fn select_host_returns_needs_sign_in_only_when_matching_peer_lacks_auth() {
             local_builds: 0,
             local_os: "macos",
             local_active_load: 0,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .err()
@@ -981,6 +1047,11 @@ fn select_host_returns_needs_sign_in_only_when_matching_peer_lacks_auth() {
             local_builds: 0,
             local_os: "macos",
             local_active_load: 0,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .err()
@@ -1019,6 +1090,11 @@ fn select_host_returns_needs_sign_in_only_when_matching_peer_lacks_auth() {
             local_builds: 0,
             local_os: "macos",
             local_active_load: 0,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .err()
@@ -1096,6 +1172,11 @@ fn small_ram_host_enforces_single_worker_concurrency_cap_for_builds_and_engineer
             local_builds: 0,
             local_os: "macos",
             local_active_load: 0,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("idle small-RAM Linux host takes first build");
@@ -1125,6 +1206,11 @@ fn small_ram_host_enforces_single_worker_concurrency_cap_for_builds_and_engineer
             local_builds: 0,
             local_os: "macos",
             local_active_load: 0,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     );
     let err = second
@@ -1172,6 +1258,11 @@ fn small_ram_host_enforces_single_worker_concurrency_cap_for_builds_and_engineer
             local_builds: 0,
             local_os: "macos",
             local_active_load: 1,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("spills off busy <=8 GiB host onto 32 GiB host");
@@ -1206,6 +1297,11 @@ fn small_ram_host_enforces_single_worker_concurrency_cap_for_builds_and_engineer
             local_builds: 0,
             local_os: "macos",
             local_active_load: 0,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("light role still allowed on <=8 GiB host");
@@ -1312,6 +1408,11 @@ fn browser_and_vault_work_stays_on_local_desk_host_under_elevated_pressure() {
                 local_builds: 0,
                 local_os: "macos",
                 local_active_load: 1,
+                execution_policy: None,
+                org_id: None,
+                target_repo_uncloned: false,
+                target_repo_has_remote_url: false,
+                repo_alias: None,
             },
         )
         .expect("browser/vault task should stay local");
@@ -1355,6 +1456,11 @@ fn browser_and_vault_work_stays_on_local_desk_host_under_elevated_pressure() {
             local_builds: 0,
             local_os: "macos",
             local_active_load: 1,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("plain coding task should still burst");
@@ -1383,6 +1489,11 @@ fn browser_and_vault_work_stays_on_local_desk_host_under_elevated_pressure() {
             local_builds: 0,
             local_os: "macos",
             local_active_load: 1,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("explicit linux selector should still route to temple");
@@ -1435,6 +1546,11 @@ fn zero_repo_managed_project_routes_to_warm_peer_when_local_lacks_repo() {
             local_builds: 0,
             local_os: "macos",
             local_active_load: 0,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("warm peer should be selected when local lacks repo");
@@ -1490,6 +1606,11 @@ fn headless_browser_placement_and_selector_rules() {
             local_builds: 0,
             local_os: "linux",
             local_active_load: 0,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("standalone headless host should satisfy inferred browser need");
@@ -1522,6 +1643,11 @@ fn headless_browser_placement_and_selector_rules() {
             local_builds: 0,
             local_os: "linux",
             local_active_load: 0,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     );
     assert!(
@@ -1577,6 +1703,11 @@ fn headless_browser_placement_and_selector_rules() {
             local_builds: 0,
             local_os: "linux",
             local_active_load: 2,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
         },
     )
     .expect("peer selection with both desktop and headless hosts");
@@ -1584,4 +1715,378 @@ fn headless_browser_placement_and_selector_rules() {
         preferred.key, "throne",
         "awake desktop Browser Home should outscore headless-only peer"
     );
+}
+
+fn shed_status(
+    org_id: &str,
+    shed_id: &str,
+    drain_state: sikemux_view::device::ShedDrainState,
+    clis: &[(&str, u8)],
+) -> HostStatus {
+    let mut status = host_status("linux", 16, 32, 0, clis, &["cargo", "git"]);
+    status.kind = Some(sikemux_view::device::HostKind::Server);
+    status.shed = Some(sikemux_view::device::ShedMeta {
+        shed_id: shed_id.to_owned(),
+        org_id: org_id.to_owned(),
+        org_name: "Acme".to_owned(),
+        always_on: true,
+        drain_state,
+        policy_version: Some(1),
+    });
+    status
+}
+
+#[test]
+fn execution_policy_and_draining_shed_rules_are_enforced() {
+    use sikemux_view::device::ShedDrainState;
+
+    let local = host_status("macos", 10, 32, 0, &[("claude", 100)], &["cargo"]);
+    let active_shed = shed_status(
+        "org-1",
+        "shed-eu-1",
+        ShedDrainState::Active,
+        &[("claude", 100)],
+    );
+    let draining_shed = shed_status(
+        "org-1",
+        "shed-eu-2",
+        ShedDrainState::Draining,
+        &[("claude", 100)],
+    );
+    let other_org_shed = shed_status(
+        "org-2",
+        "shed-us-1",
+        ShedDrainState::Active,
+        &[("claude", 100)],
+    );
+    let plan = role_plan("engineering", false, &[("claude", None, Some("medium"))]);
+    let req = Requirements::default();
+
+    // 1. ShedOnly: rejects local, draining shed, and wrong-org shed; picks healthy matching shed.
+    let shed_only = select_host(
+        vec![
+            HostInput {
+                key: LOCAL_KEY.to_owned(),
+                name: "this".to_owned(),
+                link: None,
+                status: local.clone(),
+                warm_repo: true,
+                active_load: 0,
+                pending: 0,
+            },
+            HostInput {
+                key: "shed-drain".to_owned(),
+                name: "shed-drain".to_owned(),
+                link: Some(link("shed-drain", "shed-drain")),
+                status: draining_shed.clone(),
+                warm_repo: true,
+                active_load: 0,
+                pending: 0,
+            },
+            HostInput {
+                key: "shed-other".to_owned(),
+                name: "shed-other".to_owned(),
+                link: Some(link("shed-other", "shed-other")),
+                status: other_org_shed,
+                warm_repo: true,
+                active_load: 0,
+                pending: 0,
+            },
+            HostInput {
+                key: "shed-ok".to_owned(),
+                name: "shed-ok".to_owned(),
+                link: Some(link("shed-ok", "shed-ok")),
+                status: active_shed.clone(),
+                warm_repo: false,
+                active_load: 0,
+                pending: 0,
+            },
+        ],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "auto",
+            mode: AutoMode::Omitted,
+            plan: &plan,
+            req: &req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 0,
+            execution_policy: Some(ProjectExecutionPolicy::ShedOnly),
+            org_id: Some("org-1"),
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
+        },
+    )
+    .expect("ShedOnly selects healthy matching org shed");
+    assert_eq!(shed_only.key, "shed-ok");
+
+    // 2. ShedOnly with only local + draining shed fails cleanly with actionable message.
+    let err = select_host(
+        vec![
+            HostInput {
+                key: LOCAL_KEY.to_owned(),
+                name: "this".to_owned(),
+                link: None,
+                status: local.clone(),
+                warm_repo: true,
+                active_load: 0,
+                pending: 0,
+            },
+            HostInput {
+                key: "shed-drain".to_owned(),
+                name: "shed-drain".to_owned(),
+                link: Some(link("shed-drain", "shed-drain")),
+                status: draining_shed.clone(),
+                warm_repo: true,
+                active_load: 0,
+                pending: 0,
+            },
+        ],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "auto",
+            mode: AutoMode::Omitted,
+            plan: &plan,
+            req: &req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 0,
+            execution_policy: Some(ProjectExecutionPolicy::ShedOnly),
+            org_id: Some("org-1"),
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
+        },
+    )
+    .err()
+    .expect("ShedOnly must fail when no healthy matching org shed is online");
+    assert!(
+        err.to_string().contains("shed_only") && err.to_string().contains("draining"),
+        "expected actionable shed_only + draining message, got: {err}"
+    );
+
+    // 3. ShedPreferred: bypasses idle-local fast-path and picks healthy matching shed ahead of local.
+    let preferred = select_host(
+        vec![
+            HostInput {
+                key: LOCAL_KEY.to_owned(),
+                name: "this".to_owned(),
+                link: None,
+                status: local.clone(),
+                warm_repo: true,
+                active_load: 0,
+                pending: 0,
+            },
+            HostInput {
+                key: "shed-ok".to_owned(),
+                name: "shed-ok".to_owned(),
+                link: Some(link("shed-ok", "shed-ok")),
+                status: active_shed,
+                warm_repo: false,
+                active_load: 0,
+                pending: 0,
+            },
+        ],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "auto",
+            mode: AutoMode::Omitted,
+            plan: &plan,
+            req: &req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 0,
+            execution_policy: Some(ProjectExecutionPolicy::ShedPreferred),
+            org_id: Some("org-1"),
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
+        },
+    )
+    .expect("ShedPreferred ranks healthy shed ahead of idle local");
+    assert_eq!(preferred.key, "shed-ok");
+    assert!(preferred.placed_because.contains("org shed preferred"));
+
+    // 4. ShedPreferred falls back to local when the only Org Shed is draining.
+    let fallback = select_host(
+        vec![
+            HostInput {
+                key: LOCAL_KEY.to_owned(),
+                name: "this".to_owned(),
+                link: None,
+                status: local,
+                warm_repo: true,
+                active_load: 0,
+                pending: 0,
+            },
+            HostInput {
+                key: "shed-drain".to_owned(),
+                name: "shed-drain".to_owned(),
+                link: Some(link("shed-drain", "shed-drain")),
+                status: draining_shed,
+                warm_repo: true,
+                active_load: 0,
+                pending: 0,
+            },
+        ],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "auto",
+            mode: AutoMode::Omitted,
+            plan: &plan,
+            req: &req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 0,
+            execution_policy: Some(ProjectExecutionPolicy::ShedPreferred),
+            org_id: Some("org-1"),
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
+        },
+    )
+    .expect("ShedPreferred falls back to local when Shed is draining");
+    assert_eq!(fallback.key, LOCAL_KEY);
+}
+
+#[test]
+fn mixed_multi_repo_uncloned_target_routes_to_warm_peer_or_shed_autoclone() {
+    use sikemux_view::device::ShedDrainState;
+
+    let local = host_status("macos", 10, 32, 0, &[("claude", 100)], &["cargo"]);
+    let peer = host_status("linux", 16, 32, 0, &[("claude", 100)], &["cargo"]);
+    let shed = shed_status(
+        "org-1",
+        "shed-eu-1",
+        ShedDrainState::Active,
+        &[("claude", 100)],
+    );
+    let plan = role_plan("engineering", false, &[("claude", None, Some("medium"))]);
+    let req = Requirements::default();
+
+    // Case 1: warm peer beats cold shed under policy Any; local is never chosen.
+    let to_peer = select_host(
+        vec![
+            HostInput {
+                key: LOCAL_KEY.to_owned(),
+                name: "this".to_owned(),
+                link: None,
+                status: local.clone(),
+                warm_repo: false,
+                active_load: 0,
+                pending: 0,
+            },
+            HostInput {
+                key: "peer-warm".to_owned(),
+                name: "peer-warm".to_owned(),
+                link: Some(link("peer-warm", "peer-warm")),
+                status: peer.clone(),
+                warm_repo: true,
+                active_load: 0,
+                pending: 0,
+            },
+            HostInput {
+                key: "shed-cold".to_owned(),
+                name: "shed-cold".to_owned(),
+                link: Some(link("shed-cold", "shed-cold")),
+                status: shed.clone(),
+                warm_repo: false,
+                active_load: 0,
+                pending: 0,
+            },
+        ],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "auto",
+            mode: AutoMode::Omitted,
+            plan: &plan,
+            req: &req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 0,
+            execution_policy: Some(ProjectExecutionPolicy::Any),
+            org_id: Some("org-1"),
+            target_repo_uncloned: true,
+            target_repo_has_remote_url: true,
+            repo_alias: Some("terraform"),
+        },
+    )
+    .expect("routes uncloned repo to warm peer");
+    assert_eq!(to_peer.key, "peer-warm");
+
+    // Case 2: no warm peer -> cold non-shed peer rejected, healthy org shed chosen for auto-clone.
+    let to_shed = select_host(
+        vec![
+            HostInput {
+                key: LOCAL_KEY.to_owned(),
+                name: "this".to_owned(),
+                link: None,
+                status: local,
+                warm_repo: false,
+                active_load: 0,
+                pending: 0,
+            },
+            HostInput {
+                key: "peer-cold".to_owned(),
+                name: "peer-cold".to_owned(),
+                link: Some(link("peer-cold", "peer-cold")),
+                status: peer,
+                warm_repo: false,
+                active_load: 0,
+                pending: 0,
+            },
+            HostInput {
+                key: "shed-cold".to_owned(),
+                name: "shed-cold".to_owned(),
+                link: Some(link("shed-cold", "shed-cold")),
+                status: shed,
+                warm_repo: false,
+                active_load: 0,
+                pending: 0,
+            },
+        ],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "auto",
+            mode: AutoMode::Omitted,
+            plan: &plan,
+            req: &req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 0,
+            execution_policy: Some(ProjectExecutionPolicy::Any),
+            org_id: Some("org-1"),
+            target_repo_uncloned: true,
+            target_repo_has_remote_url: true,
+            repo_alias: Some("terraform"),
+        },
+    )
+    .expect("routes uncloned repo to healthy org shed for auto-clone");
+    assert_eq!(to_shed.key, "shed-cold");
+    assert!(to_shed.placed_because.contains("org shed auto-clone"));
 }

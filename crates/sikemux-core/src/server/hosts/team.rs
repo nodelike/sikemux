@@ -64,6 +64,10 @@ pub(crate) struct Foreign {
     /// The branch here its commits come back on, kept across its reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// True when the lead's host has no local checkout of the worker's repo; commits stay on the
+    /// remote branch (push/PR) instead of bundle-landing into a local checkout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_only: bool,
     /// The call that starts it there, while whether it started is not known yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<String>,
@@ -111,6 +115,13 @@ pub(crate) struct Tree {
     /// Path to the JSON base manifest captured when this workspace snapshot was unpacked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_manifest: Option<PathBuf>,
+    /// True when the lead's host has no local checkout of this repository, so commits must not
+    /// bundle-land back to the lead and instead complete remotely (keep branch / push + PR).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_only: bool,
+    /// Attached repository alias on the lead's project for remote completion summaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_alias: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]

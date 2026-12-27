@@ -825,7 +825,11 @@ pub(crate) fn resolve_spawn_repo(
             if info.has_repos() {
                 match info.resolve_repo(spec) {
                     Ok(attached) => {
-                        if let Some(path) = attached.path.as_ref() {
+                        if let Some(path) = attached
+                            .path
+                            .as_ref()
+                            .filter(|p| p.is_dir() && crate::git::is_git_repo(p))
+                        {
                             return Ok(path.clone());
                         }
                         return Err(format!(

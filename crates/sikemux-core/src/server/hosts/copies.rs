@@ -31,6 +31,21 @@ use super::{ask, ASK_WAIT};
 
 const KEPT_FILE: &str = "host-copies.json";
 
+/// Per-repo checkout availability advertised by a host inside a multi-repo project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HeldRepo {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_repo_id: Option<String>,
+}
+
 /// One project of a host, as it tells the others.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,6 +63,9 @@ pub(crate) struct Held {
     repo_identities: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     repo_root_commits: Vec<String>,
+    /// Structured per-repo availability for multi-repo projects (attached repo IDs/aliases/identities).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    repos: Vec<HeldRepo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git: Option<ProjectGit>,
     /// The project's chief on that host, by agent id, once it has one.
@@ -172,6 +190,20 @@ impl Copies {
         identity: Option<&str>,
         root_commit: Option<&str>,
     ) -> bool {
+        self.has_attached_repo(host, None, identity, root_commit, None)
+    }
+
+    /// Whether `host` holds a warm copy of a specific repository, matching by git `identity`,
+    /// `root_commit`, or attached repo alias/ID within the matching `project_identity`.
+    pub(crate) fn has_attached_repo(
+        &self,
+        host: &str,
+        project_identity: Option<&str>,
+        identity: Option<&str>,
+        root_commit: Option<&str>,
+        repo_alias: Option<&str>,
+    ) -> bool {
+        let alias = repo_alias.map(str::trim).filter(|value| !value.is_empty());
         let in_projects = self
             .heard
             .locked()
@@ -179,13 +211,32 @@ impl Copies {
             .into_iter()
             .flatten()
             .any(|held| {
-                identity.is_some_and(|id| {
+                let by_identity = identity.is_some_and(|id| {
                     held.identity.as_deref() == Some(id)
                         || held.repo_identities.iter().any(|rid| rid == id)
-                }) || root_commit.is_some_and(|root| {
+                        || held
+                            .repos
+                            .iter()
+                            .any(|repo| repo.identity.as_deref() == Some(id))
+                });
+                let by_root = root_commit.is_some_and(|root| {
                     held.root_commit.as_deref() == Some(root)
                         || held.repo_root_commits.iter().any(|rc| rc == root)
-                })
+                        || held
+                            .repos
+                            .iter()
+                            .any(|repo| repo.root_commit.as_deref() == Some(root))
+                });
+                let by_project_repo = project_identity
+                    .is_some_and(|pid| held.identity.as_deref() == Some(pid))
+                    && alias.is_some_and(|wanted| {
+                        held.repos.iter().any(|repo| {
+                            repo.name.eq_ignore_ascii_case(wanted)
+                                || repo.id == wanted
+                                || repo.org_repo_id.as_deref() == Some(wanted)
+                        })
+                    });
+                by_identity || by_root || by_project_repo
             });
         if in_projects {
             return true;
@@ -199,6 +250,11 @@ impl Copies {
                 identity.is_some_and(|id| mirror.identity.as_deref() == Some(id))
                     || root_commit.is_some_and(|root| mirror.root_commit.as_deref() == Some(root))
             })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_held_for_test(&self, host: &str, held: Vec<Held>) {
+        self.heard.locked().insert(host.to_owned(), held);
     }
 
     #[cfg(test)]
@@ -429,22 +485,34 @@ fn held_here(core: &Core) -> Vec<Held> {
             let root_commit = crate::git::remote::root_commit(&path_str);
             let mut repo_identities = Vec::new();
             let mut repo_root_commits = Vec::new();
+            let mut repos = Vec::new();
             for (repo, repo_path) in project.local_repos() {
+                if !repo_path.is_dir() || !crate::git::is_git_repo(repo_path) {
+                    continue;
+                }
                 let repo_str = repo_path.to_string_lossy();
-                if let Some(id) = repo
+                let resolved_identity = repo
                     .identity
                     .clone()
-                    .or_else(|| crate::git::remote::project_identity(&repo_str))
-                {
-                    if !repo_identities.contains(&id) {
-                        repo_identities.push(id);
+                    .or_else(|| crate::git::remote::project_identity(&repo_str));
+                if let Some(id) = resolved_identity.as_ref() {
+                    if !repo_identities.contains(id) {
+                        repo_identities.push(id.clone());
                     }
                 }
-                if let Some(rc) = crate::git::remote::root_commit(&repo_str) {
-                    if !repo_root_commits.contains(&rc) {
-                        repo_root_commits.push(rc);
+                let resolved_root = crate::git::remote::root_commit(&repo_str);
+                if let Some(rc) = resolved_root.as_ref() {
+                    if !repo_root_commits.contains(rc) {
+                        repo_root_commits.push(rc.clone());
                     }
                 }
+                repos.push(HeldRepo {
+                    id: repo.id.clone(),
+                    name: repo.name.clone(),
+                    identity: resolved_identity,
+                    root_commit: resolved_root,
+                    org_repo_id: repo.org_repo_id.clone(),
+                });
             }
             let name = sikemux_view::workspace::canonical_project_name(
                 &project.name,
@@ -462,6 +530,7 @@ fn held_here(core: &Core) -> Vec<Held> {
                 identity: project.identity,
                 repo_identities,
                 repo_root_commits,
+                repos,
                 chief_count: project.chief_count,
                 chief_wrote: (project.chief.as_deref())
                     .and_then(|chief| crate::server::chief::person_wrote_at(core, chief))
@@ -617,6 +686,7 @@ mod tests {
             root_commit: None,
             repo_identities: Vec::new(),
             repo_root_commits: Vec::new(),
+            repos: Vec::new(),
             git: None,
             chief: None,
             chief_count: 0,
@@ -828,5 +898,74 @@ mod tests {
         assert_eq!(workspace.elsewhere.len(), 1);
         assert_eq!(workspace.elsewhere[0].name, "sikemux");
         assert_eq!(workspace.elsewhere[0].copies[0].name, "sikemux");
+    }
+
+    #[test]
+    fn copies_tracks_per_repo_availability_in_multi_repo_project() {
+        let copies = Copies::new(None);
+        let mut peer_project = held(
+            "proj-ops",
+            "Ops",
+            "/work/ops",
+            Some("org:org-1/proj-ops"),
+            false,
+        );
+        peer_project.repo_identities = vec!["github.com/acme/runbooks".into()];
+        peer_project.repos = vec![HeldRepo {
+            id: "r-runbooks".into(),
+            name: "runbooks".into(),
+            identity: Some("github.com/acme/runbooks".into()),
+            root_commit: None,
+            org_repo_id: Some("org-repo-runbooks".into()),
+        }];
+
+        let mut shed_project = held(
+            "proj-ops",
+            "Ops",
+            "/shed/ops",
+            Some("org:org-1/proj-ops"),
+            false,
+        );
+        shed_project.repo_identities = vec!["github.com/acme/terraform".into()];
+        shed_project.repos = vec![HeldRepo {
+            id: "r-tf".into(),
+            name: "terraform".into(),
+            identity: Some("github.com/acme/terraform".into()),
+            root_commit: None,
+            org_repo_id: Some("org-repo-tf".into()),
+        }];
+
+        copies.set_held_for_test("peer-mac", vec![peer_project]);
+        copies.set_held_for_test("shed-eu", vec![shed_project]);
+
+        assert!(copies.has_attached_repo(
+            "peer-mac",
+            Some("org:org-1/proj-ops"),
+            Some("github.com/acme/runbooks"),
+            None,
+            Some("runbooks"),
+        ));
+        assert!(!copies.has_attached_repo(
+            "peer-mac",
+            Some("org:org-1/proj-ops"),
+            Some("github.com/acme/terraform"),
+            None,
+            Some("terraform"),
+        ));
+        assert!(copies.has_attached_repo(
+            "shed-eu",
+            Some("org:org-1/proj-ops"),
+            Some("github.com/acme/terraform"),
+            None,
+            Some("terraform"),
+        ));
+        // Alias match inside the same org project also works even before identity is resolved.
+        assert!(copies.has_attached_repo(
+            "shed-eu",
+            Some("org:org-1/proj-ops"),
+            None,
+            None,
+            Some("terraform"),
+        ));
     }
 }

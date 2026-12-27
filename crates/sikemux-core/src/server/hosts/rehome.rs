@@ -417,6 +417,7 @@ pub(super) fn lead_moved_here(
         active_at: None,
         last_heard: None,
         repo: Some(project.path),
+        remote_only: false,
         landed: None,
         landed_head: None,
         branch: None,
