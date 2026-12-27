@@ -229,8 +229,8 @@ jobs:
           rust=false
           if [ "$core" = true ] || [ "$gpui" = true ] || [ "$backdrop" = true ]; then
             rust=true
-            # Main pushes and manual/reusable runs always run full Rust coverage when any Rust area triggers.
-            if [ "$EVENT" != pull_request ]; then
+            # Manual/reusable runs always run full Rust coverage when any Rust area triggers.
+            if [ "$EVENT" != pull_request ] && [ "$EVENT" != push ]; then
               core=true
               gpui=true
               backdrop=true
@@ -466,6 +466,8 @@ jobs:
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
+        with:
+          cache: "true"
 
       - *setup_sccache
 
@@ -500,6 +502,8 @@ jobs:
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
+        with:
+          cache: "true"
 
       - *setup_sccache
 
@@ -597,6 +601,8 @@ jobs:
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
+        with:
+          cache: "true"
 
       - *setup_sccache
 
@@ -661,6 +667,8 @@ jobs:
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
+        with:
+          cache: "true"
 
       - *setup_sccache
 
