@@ -90,21 +90,8 @@ pub(super) fn item(
         .offset(SPACE_2)
         .trigger_with(move |open, _, _| {
             let group = trigger_id.clone();
-            let text_primary = t.text_primary;
-            let scheduled_active_icon = match scheduled_icon {
-                Icon::Timer => t.warn,
-                _ => t.text_primary,
-            };
-            let words_color = if open {
-                t.text_primary
-            } else {
-                t.text_tertiary
-            };
-            let scheduled_icon_color = if open {
-                scheduled_active_icon
-            } else {
-                t.text_tertiary
-            };
+            let hover_ink = t.text_primary;
+            let ink = if open { hover_ink } else { t.text_tertiary };
 
             BaseButton::new(trigger_id.clone())
                 .accessibility_label(trigger_tip.clone())
@@ -115,12 +102,11 @@ pub(super) fn item(
                 .items_center()
                 .gap(SPACE_2H)
                 .cursor_pointer()
+                .text_color(ink)
                 .when(!open, |trigger| {
-                    let tip = trigger_tip.clone();
-                    gpui_kit::StatefulInteractiveElement::tooltip(trigger, ui::tooltip(tip))
+                    trigger.hover(move |style| style.text_color(hover_ink))
                 })
                 .when(waiting_count > 0, |trigger| {
-                    let group = group.clone();
                     trigger.child(
                         div()
                             .flex_none()
@@ -144,47 +130,32 @@ pub(super) fn item(
                                     TEXT_XS,
                                     FontWeight::NORMAL,
                                 )
-                                .font_features(theme::tabular())
-                                .text_color(words_color)
-                                .when(!open, |label| {
-                                    label.group_hover(group, move |style| {
-                                        style.text_color(text_primary)
-                                    })
-                                }),
+                                .font_features(theme::tabular()),
                             ),
                     )
                 })
                 .when(scheduled_total > 0, |trigger| {
-                    let icon_group = group.clone();
-                    let label_group = group.clone();
                     trigger.child(
                         div()
                             .flex_none()
                             .flex()
                             .items_center()
                             .gap(px(5.))
-                            .child(
-                                ui::icon(scheduled_icon, 11.5)
-                                    .text_color(scheduled_icon_color)
-                                    .when(!open, |icon| {
-                                        icon.group_hover(icon_group, move |style| {
-                                            style.text_color(scheduled_active_icon)
-                                        })
-                                    }),
-                            )
+                            .child(ui::icon(scheduled_icon, 11.5).text_color(ink).when(
+                                !open,
+                                |icon| {
+                                    icon.group_hover(group, move |style| {
+                                        style.text_color(hover_ink)
+                                    })
+                                },
+                            ))
                             .child(
                                 ui::text(
                                     t!("{count} scheduled", count = scheduled_total),
                                     TEXT_XS,
                                     FontWeight::NORMAL,
                                 )
-                                .font_features(theme::tabular())
-                                .text_color(words_color)
-                                .when(!open, |label| {
-                                    label.group_hover(label_group, move |style| {
-                                        style.text_color(text_primary)
-                                    })
-                                }),
+                                .font_features(theme::tabular()),
                             ),
                     )
                 })
