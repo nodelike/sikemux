@@ -35,7 +35,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <intent-filter>
+            <intent-filter android:priority="-1">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
@@ -83,6 +83,54 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".dictate.DictateActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_dictate"
+            android:label="@string/sikemux_dictate_tile"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:showWhenLocked="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Sikemux.Share"
+            android:turnScreenOn="true">
+
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="${appScheme}"
+                    android:host="dictate" />
+            </intent-filter>
+        </activity>
+
+        <activity-alias
+            android:name="com.nodelike.sikemux.QuickDictateAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_dictate"
+            android:label="${appName} Mic"
+            android:targetActivity=".dictate.DictateActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <service
+            android:name=".dictate.DictateTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_dictate_mic"
+            android:label="@string/sikemux_dictate_tile"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -118,6 +166,30 @@
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/sikemux_limits_widget" />
+        </receiver>
+
+        <receiver
+            android:name=".dictate.MicWidget"
+            android:exported="false"
+            android:label="@string/sikemux_mic_widget">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/sikemux_mic_widget" />
+        </receiver>
+
+        <receiver
+            android:name=".dictate.WideMicWidget"
+            android:exported="false"
+            android:label="@string/sikemux_mic_widget_wide">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/sikemux_mic_widget_wide" />
         </receiver>
 
         <meta-data

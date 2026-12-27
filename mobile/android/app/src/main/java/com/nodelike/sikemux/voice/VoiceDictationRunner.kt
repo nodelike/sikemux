@@ -57,14 +57,7 @@ internal class VoiceDictationRunner(
         val buffer = BufferedDictationAudio()
         dictationCallback = onFinished
         dictationBuffer = buffer
-        val listening =
-            DictationSession(
-                phase = DictationPhase.LISTENING,
-                target = target,
-                levels = List(WAVE_BAR_COUNT) { IDLE_LEVEL },
-                connectingHost = true,
-            )
-        mutableState.update { it.copy(notice = null, dictation = listening) }
+        mutableState.update { it.copy(notice = null, dictation = listeningTo(target)) }
         startTimer { mutableState.update(VoiceUiState::withDictationTick) }
         val started =
             capture.start(
@@ -118,19 +111,7 @@ internal class VoiceDictationRunner(
         val effective = if (onFinished != null) retained.copy(callback = onFinished) else retained
         val attempt = ++dictationAttempt
         retainedAudio = null
-        mutableState.update {
-            it.copy(
-                notice = null,
-                dictation =
-                    DictationSession(
-                        phase = DictationPhase.CLEANING,
-                        target = effective.target,
-                        connectingHost = true,
-                        bufferedBytes = effective.totalBytes,
-                        bufferedDurationMs = effective.durationMs,
-                    ),
-            )
-        }
+        mutableState.update { it.copy(notice = null, dictation = effective.sendingAgain()) }
         scope.launch {
             val watch = host.watchHost(effective.target.core)
             try {
@@ -172,12 +153,57 @@ internal class VoiceDictationRunner(
         retainedAudio = null
         releaseHostWatch()
         mutableState.update { it.copy(dictation = DictationSession()) }
-        val sessionId = current.sessionId ?: return
-        val core = current.target?.core ?: return
+        discardOnHost(current)
+    }
+
+    private fun discardOnHost(session: DictationSession) {
+        val sessionId = session.sessionId ?: return
+        val core = session.target?.core ?: return
         val conn =
             (host.lookupWritableConnection(core) as? WritableConnectionLookup.Open)?.connection
                 ?: return logVoiceWarning("Dictation not discarded on the host, it is away (sessionId=$sessionId)")
-        discardRemote(conn, sessionId)
+        scope.discardRemoteDictation(ioDispatcher, conn, sessionId)
+    }
+
+    /**
+     * Points words being heard, or audio held for a retry, at another chat. The microphone never stops:
+     * another host is sent everything heard so far.
+     */
+    fun retarget(target: DictationTarget) {
+        val current = mutableState.value.dictation
+        val from = current.target ?: return
+        if (from == target || host.deviceAccess(target.core) == DeviceAccess.WATCH) return
+        when (current.phase) {
+            DictationPhase.RETRY_PENDING -> {
+                retainedAudio = retainedAudio?.copy(target = target)
+                val pending = current.retryPending?.copy(target = target)
+                mutableState.update {
+                    it.copy(notice = null, dictation = it.dictation.copy(target = target, retryPending = pending))
+                }
+            }
+            DictationPhase.LISTENING -> if (from.core == target.core) keepHost(target) else changeHost(current, target)
+            else -> Unit
+        }
+    }
+
+    private fun keepHost(target: DictationTarget) =
+        mutableState.update { it.copy(dictation = it.dictation.copy(target = target)) }
+
+    private fun changeHost(
+        current: DictationSession,
+        target: DictationTarget,
+    ) {
+        val buffer = dictationBuffer ?: return
+        val attempt = ++dictationAttempt
+        dictationUploader?.cancel()
+        dictationUploader = null
+        buffer.rewind()
+        discardOnHost(current)
+        mutableState.update {
+            val moved = it.dictation.copy(sessionId = null, target = target, transcript = "", connectingHost = true)
+            it.copy(dictation = moved)
+        }
+        scope.launch { establishRemote(attempt, target, buffer) }
     }
 
     private fun onCapturedChunk(
@@ -217,7 +243,7 @@ internal class VoiceDictationRunner(
                 onSuccess = { raw -> VoiceWire.extractString(raw, "sessionId", "id") },
                 onFailure = { err ->
                     logVoiceWarning("voiceDictationStart failed (target=$target)", err)
-                    if (!isTransientConnectionError(err)) {
+                    if (dictationAttempt == attempt && !isTransientConnectionError(err)) {
                         handleRpcFailure(err, "Could not start voice dictation on this host.", target)
                         cancel()
                     }
@@ -225,12 +251,14 @@ internal class VoiceDictationRunner(
                 },
             )
         if (sessionId == null) {
-            showNotice("Host returned an invalid dictation session.", target)
-            cancel()
+            if (dictationAttempt == attempt) {
+                showNotice("Host returned an invalid dictation session.", target)
+                cancel()
+            }
             return
         }
         if (dictationAttempt != attempt || mutableState.value.dictation.phase != DictationPhase.LISTENING) {
-            discardRemote(conn, sessionId)
+            scope.discardRemoteDictation(ioDispatcher, conn, sessionId)
             return
         }
         val uploader =
@@ -357,38 +385,12 @@ internal class VoiceDictationRunner(
     ) {
         retainedAudio = retained
         releaseHostWatch()
-        val pending = PendingRetryDictation(retained.target, retained.totalBytes, retained.durationMs, reason)
-        val session =
-            DictationSession(
-                phase = DictationPhase.RETRY_PENDING,
-                target = retained.target,
-                bufferedBytes = retained.totalBytes,
-                bufferedDurationMs = retained.durationMs,
-                retryPending = pending,
-            )
-        mutableState.update { it.copy(notice = VoiceNotice(reason, target = retained.target), dictation = session) }
+        val notice = VoiceNotice(reason, target = retained.target)
+        mutableState.update { it.copy(notice = notice, dictation = retained.heldForRetry(reason)) }
     }
 
     private fun releaseHostWatch() {
         dictationHostWatch?.invoke()
         dictationHostWatch = null
-    }
-
-    private fun discardRemote(
-        conn: ConnectionInterface,
-        sessionId: String,
-    ) {
-        scope.launch(ioDispatcher) {
-            runCatching { conn.call("voiceDictationStop", VoiceWire.encodeDictationStop(sessionId, true)) }
-        }
-    }
-
-    private companion object {
-        const val WAVE_BAR_COUNT = 22
-        const val IDLE_LEVEL = 0.08f
-        const val STOP_FLUSH_TIMEOUT_MS = 350L
-        const val LISTEN_CONNECT_WAIT_MS = 120_000L
-        const val STOP_CONNECT_GRACE_MS = 4_000L
-        const val RETRY_CONNECT_WAIT_MS = 8_000L
     }
 }

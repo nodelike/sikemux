@@ -19,9 +19,12 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.nodelike.sikemux.core.LocalOrgLogos
 import com.nodelike.sikemux.design.LocalToast
+import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.dictate.dictateIntent
 import com.nodelike.sikemux.haptics.Haptics
 import com.nodelike.sikemux.haptics.LocalHaptics
+import com.nodelike.sikemux.voice.DictateRequest
 import com.nodelike.sikemux.voice.LocalVoiceStage
 import com.nodelike.sikemux.voice.VoiceUiState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,6 +38,7 @@ class MainActivity : FragmentActivity() {
         get() = (application as SikemuxApp).container
 
     private var voiceStage by mutableStateOf<VoiceUiState?>(null)
+    private var stagePalette by mutableStateOf(SikemuxPalette.Standard)
 
     private val callSecretActive = MutableStateFlow(false)
 
@@ -61,7 +65,7 @@ class MainActivity : FragmentActivity() {
                 LocalToast provides container.toast,
                 LocalVoiceStage provides voiceStage,
             ) {
-                SikemuxTheme {
+                SikemuxTheme(palette = stagePalette) {
                     RootScreen(
                         container = container,
                         activity = this@MainActivity,
@@ -89,7 +93,7 @@ class MainActivity : FragmentActivity() {
             container.updateController.onForegroundResume()
             container.syncNotifications()
         }
-        container.hub.onAppForeground()
+        container.hostForeground.hold(this, true)
     }
 
     override fun onPause() {
@@ -105,7 +109,7 @@ class MainActivity : FragmentActivity() {
             container.lockStore.onAppBackground()
             container.serverRegistry.backgroundAll()
         }
-        container.hub.onAppBackground()
+        container.hostForeground.hold(this, false)
         super.onStop()
     }
 
@@ -113,7 +117,10 @@ class MainActivity : FragmentActivity() {
         val showcase = ShowcaseHarness.parseIntent(this, intent)
         if (showcase != null) {
             voiceStage = showcase.voice
+            stagePalette = SikemuxPalette.fromPublished(showcase.palette)
+            (application as SikemuxApp).dictateStage = showcase.dictate
             container.enterShowcase(showcase)
+            if (showcase.dictate?.sheet != null) startActivity(dictateIntent(this, DictateRequest()))
             return
         }
         val uri = intent?.data ?: return

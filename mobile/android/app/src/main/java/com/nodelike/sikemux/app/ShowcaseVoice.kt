@@ -13,20 +13,22 @@ internal object ShowcaseVoice {
     // How loud a recorded sentence is, one level for each 200 ms the microphone reports, held as bars pass.
     private val SENTENCE =
         listOf(.02f, .74f, .11f, .84f, .55f, .67f, .27f, .02f, .02f, .52f, .64f, .65f, .57f, .35f, .61f, .39f)
-    private val SPEECH = List(64) { SENTENCE[(it * 55 / 200) % SENTENCE.size] }
+    val SPEECH = List(64) { SENTENCE[(it * 55 / 200) % SENTENCE.size] }
 
     // The scene's voice, spoken into the composer of the screen it opens on.
     fun scene(
         name: String?,
-        target: DictationTarget,
+        target: DictationTarget?,
     ): VoiceUiState? {
-        val call = target.agentId?.let { call(target.core, it) }
+        val call = target?.agentId?.let { call(target.core, it) }
         return when (name) {
             "dictation", "new_chat_dictation", "artifact_dictation", "ask_dictation" ->
-                VoiceUiState(dictation = dictation(target))
+                target?.let { VoiceUiState(dictation = dictation(it)) }
             "voice_call" -> call?.let { VoiceUiState(call = it) }
             "voice_call_minimized" ->
                 call?.let { VoiceUiState(call = it.copy(phase = VoiceCallPhase.LISTENING, minimized = true)) }
+            "voice_settings", "voice_settings_hyperos", "voice_settings_hyperos_blocked" ->
+                VoiceUiState(settingsOpen = true)
             else -> null
         }
     }

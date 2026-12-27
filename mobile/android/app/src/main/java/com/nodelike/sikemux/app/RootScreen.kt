@@ -27,6 +27,7 @@ import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PauseBackdropEffect
 import com.nodelike.sikemux.design.rememberLifecycleResumed
+import com.nodelike.sikemux.dictate.QuickDictationSettings
 import com.nodelike.sikemux.home.HomeCallbacks
 import com.nodelike.sikemux.home.HomeScreen
 import com.nodelike.sikemux.home.HomeTab
@@ -127,6 +128,7 @@ private fun AuthenticatedApp(
 
     val anySheetOpen = accountSheetOpen || notifySheetOpen || stashSheetOpen || playbookCore != null
     BackHandler(enabled = anySheetOpen) { container.router.pop() }
+    OpenDictateRequests(container.router)
     VoiceDockedHost(container.voiceStore, hostThemes(container)) {
         RouteContent(
             currentRoute = currentRoute,
@@ -257,7 +259,11 @@ private fun AppOverlays(
         )
     }
     removeProblem?.let { RemoveDeviceFailedDialog(problem = it, onDismiss = { removeProblem = null }) }
-    VoiceOverlayHost(container.voiceStore, hostThemes(container))
+    VoiceOverlayHost(
+        voice = container.voiceStore,
+        hostTheme = hostThemes(container),
+        quickDictation = { QuickDictationSettings((activity.application as SikemuxApp).dictateDeps) },
+    )
 }
 
 @Composable

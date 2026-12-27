@@ -117,6 +117,9 @@ class VoiceStore internal constructor(
         onTranscript: (String) -> Unit,
     ) = dictationRunner.start(target) { text, _ -> onTranscript(text) }
 
+    /** Sends what is being heard to another chat without stopping the microphone. */
+    fun retargetDictation(target: DictationTarget) = dictationRunner.retarget(target)
+
     /**
      * Listens immediately (`<150 ms`) into a bounded local PCM16LE ring buffer while connecting
      * to the host in parallel. Words another composer is still hearing are first kept in its draft.

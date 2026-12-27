@@ -40,6 +40,7 @@ import com.nodelike.sikemux.core.ServerId
 import com.nodelike.sikemux.core.resolveAndroidDeviceName
 import com.nodelike.sikemux.core.resolveAndroidInstallationId
 import com.nodelike.sikemux.design.ToastState
+import com.nodelike.sikemux.dictate.WideMicWidget
 import com.nodelike.sikemux.lock.LockStore
 import com.nodelike.sikemux.notify.AnswerFailures
 import com.nodelike.sikemux.notify.NotifyHooks
@@ -182,6 +183,7 @@ internal class AppContainer(
             deviceResolver = serverRegistry,
         )
 
+    val hostForeground = HostForeground(hub)
     val hostFiles = HostFiles(File(context.cacheDir, "host-files"), hub, appScope)
     val orgLogos = OrgLogos(hub, appScope)
     val artifactChunkCache = ArtifactChunkCache(File(context.cacheDir, "artifact-chunks"))
@@ -379,6 +381,7 @@ internal class AppContainer(
             limitsStore.forget()
             limitsWidgetStore.forget()
             dictation.clearOnSignOut()
+            WideMicWidget.redraw(context)
             crashReports.account(null)
             crashReports.forget()
             lockStore.setEnabled(false)

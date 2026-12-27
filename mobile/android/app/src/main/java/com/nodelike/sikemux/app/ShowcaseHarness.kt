@@ -6,6 +6,7 @@ import android.net.Uri
 import com.nodelike.sikemux.BuildConfig
 import com.nodelike.sikemux.core.ShowcaseWorld
 import com.nodelike.sikemux.core.WireJson
+import com.nodelike.sikemux.dictate.DictateStage
 import com.nodelike.sikemux.home.HomeTab
 import com.nodelike.sikemux.voice.DictationTarget
 import com.nodelike.sikemux.voice.VoiceUiState
@@ -21,11 +22,14 @@ internal data class ShowcaseLaunch(
     val openSettings: Boolean = false,
     val openUrl: Uri? = null,
     val voice: VoiceUiState? = null,
+    val dictate: DictateStage? = null,
+    val palette: Map<String, String>? = null,
 )
 
 internal object ShowcaseHarness {
     const val EXTRA_SHOWCASE = "showcase"
     const val EXTRA_SCENE = "showcase_scene"
+    const val EXTRA_LIGHT = "showcase_light"
     const val EXTRA_SERVERS = "sikemux_showcase_servers"
 
     const val CHAT_CHIEF = "showcase-chief"
@@ -67,9 +71,12 @@ internal object ShowcaseHarness {
         val core = world.paired.firstOrNull()?.core ?: ShowcaseWorld.STUDIO_CORE
         val (route, tab, settings) = resolveScene(core, scene)
         val composer = openUrl?.let { composerOf(core, it) } ?: composerOf(route)
-        val voice = composer?.let { ShowcaseVoice.scene(scene, it) }
+        val voice = ShowcaseVoice.scene(scene, composer)
         val servers = ShowcaseServers(file, main.paired)
-        return ShowcaseLaunch(world, servers, route, tab, settings, openUrl, voice)
+        val palette = ShowcasePalette.LIGHT.takeIf { intent.getBooleanExtra(EXTRA_LIGHT, false) }
+        val painted = palette?.let { ShowcasePalette.paint(world, it) } ?: world
+        val dictate = ShowcaseDictate.scene(scene)
+        return ShowcaseLaunch(painted, servers, route, tab, settings, openUrl, voice, dictate, palette)
     }
 
     private fun composerOf(
