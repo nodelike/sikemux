@@ -1436,6 +1436,159 @@ fn cold_antigravity_launcher_info_offers_catalog_thought_levels() {
 }
 
 #[test]
+fn stale_profile_cache_uses_live_bare_or_sibling_antigravity_catalog() {
+    let data = tempfile::tempdir().unwrap();
+    let models_opt = |items: &[(&str, &str)]| {
+        let options: Vec<_> = items
+            .iter()
+            .map(|(value, name)| serde_json::json!({ "value": value, "name": name }))
+            .collect();
+        serde_json::json!([
+            {
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": items[0].0,
+                "options": options
+            }
+        ])
+    };
+    let live_eleven = models_opt(&[
+        ("gemini-4-neon", "Gemini Neon"),
+        ("gemini-4-carbon", "Gemini Carbon"),
+        ("gemini-4-argon", "Gemini Argon"),
+        ("gemini-4-hydrogen", "Gemini Hydrogen"),
+        ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+        ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+        ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
+        ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+        ("claude-opus-5-5", "Claude Opus 5.5"),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+        ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
+    ]);
+    let older_eight = models_opt(&[
+        ("gemini-4-neon", "Gemini Neon"),
+        ("gemini-4-carbon", "Gemini Carbon"),
+        ("gemini-helium", "Gemini Helium"),
+        ("gemini-4-hydrogen", "Gemini Hydrogen"),
+        ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+        ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+        ("claude-opus-5-5", "Claude Opus 5.5"),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+    ]);
+    let stale_two = models_opt(&[
+        ("gemini-helium", "Gemini Helium"),
+        ("gemini-4-hydrogen", "Gemini Hydrogen"),
+    ]);
+
+    // Reproduce persisted workspace.json where bare "antigravity" has the 11 live models while
+    // the profiled launchers still hold older 8-model and stale 2-model snapshots.
+    let persisted = serde_json::json!({
+        "version": 8,
+        "launcherOptions": {
+            "antigravity": live_eleven,
+            "antigravity:builtin-antigravity": older_eight,
+            "antigravity:profile-1a212e8b79d": stale_two
+        }
+    });
+    std::fs::write(
+        data.path().join("workspace.json"),
+        serde_json::to_vec(&persisted).unwrap(),
+    )
+    .unwrap();
+
+    let workspaces = Workspaces::new(Some(data.path()), None);
+    let mk_launcher = |id: &str| Launcher {
+        id: id.into(),
+        label: "Antigravity".into(),
+        agent: AgentSpec::new("antigravity"),
+        permission_mode: PermissionMode::Bypass,
+        status: None,
+        program: Some("/usr/local/bin/agy".into()),
+    };
+    workspaces.set_launchers(vec![
+        mk_launcher("antigravity:builtin-antigravity"),
+        mk_launcher("antigravity:profile-1a212e8b79d"),
+    ]);
+
+    // Both WorkspaceView launchers (used by Mac & mobile model pickers) and bare launcher_options
+    // (used by agent_list) expose the exact same 11 live models.
+    let view = workspaces.view();
+    for id in [
+        "antigravity:builtin-antigravity",
+        "antigravity:profile-1a212e8b79d",
+    ] {
+        let info = view
+            .launchers
+            .iter()
+            .find(|l| l.id == id)
+            .expect("antigravity launcher present");
+        let values: Vec<&str> = info
+            .model
+            .as_ref()
+            .expect("models populated")
+            .choices
+            .iter()
+            .map(|c| c.value.as_str())
+            .collect();
+        assert_eq!(values.len(), 11, "{id} should expose all 11 live models");
+        assert!(values.contains(&"gemini-4-neon"));
+        assert!(values.contains(&"gemini-4-argon"));
+        assert!(values.contains(&"gemini-3.8-flash"));
+        assert!(values.contains(&"claude-opus-5-5"));
+        assert!(values.contains(&"gpt-oss-120b-medium"));
+        assert!(!values.contains(&"gemini-helium"));
+    }
+    assert!(!workspaces.keeps_options("antigravity:profile-1a212e8b79d"));
+
+    // A fresh live session update on a healthy profile supersedes legacy untimestamped entries
+    // and syncs bare "antigravity", while a degraded 2-model update cannot hijack the catalog.
+    let newer_nine = models_opt(&[
+        ("gemini-4-neon", "Gemini Neon"),
+        ("gemini-4-carbon", "Gemini Carbon"),
+        ("gemini-4-argon", "Gemini Argon"),
+        ("gemini-4-hydrogen", "Gemini Hydrogen"),
+        ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+        ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+        ("claude-opus-5-5", "Claude Opus 5.5"),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+        ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
+    ]);
+    workspaces.note_config_options(
+        "antigravity:builtin-antigravity",
+        &newer_nine,
+        &ModelPick::default(),
+    );
+    workspaces.note_config_options(
+        "antigravity:profile-1a212e8b79d",
+        &stale_two,
+        &ModelPick::default(),
+    );
+
+    let bare_after = workspaces
+        .launcher_options("antigravity")
+        .expect("bare options present");
+    let (bare_models, _) = sikemux_agents::acp::pickers::pickers(&bare_after);
+    assert_eq!(bare_models.expect("bare models").choices.len(), 9);
+
+    let profile_view = workspaces
+        .view()
+        .launchers
+        .into_iter()
+        .find(|l| l.id == "antigravity:profile-1a212e8b79d")
+        .expect("profile launcher present");
+    let profile_model = profile_view.model.expect("profile models");
+    let profile_values: Vec<&str> = profile_model
+        .choices
+        .iter()
+        .map(|c| c.value.as_str())
+        .collect();
+    assert_eq!(profile_values.len(), 9);
+    assert!(profile_values.contains(&"gemini-4-neon"));
+    assert!(!profile_values.contains(&"gemini-helium"));
+}
+
+#[test]
 fn v7_to_v8_migration_populates_repos_and_preserves_workspace_state() {
     let data = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
