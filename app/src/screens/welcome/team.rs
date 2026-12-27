@@ -25,9 +25,11 @@ pub(super) fn team_projects(bench: &Workbench) -> Vec<&ProjectInfo> {
     let projects = bench
         .this_view()
         .map_or(&[][..], |view| view.workspace.projects.as_slice());
-    (projects.iter())
+    let mut projects: Vec<_> = (projects.iter())
         .filter(|project| project.org_project.is_some() && !Access::of(project).ended())
-        .collect()
+        .collect();
+    projects.sort_by_cached_key(|project| project.name.to_lowercase());
+    projects
 }
 
 /// Asks for the team's projects.
@@ -104,7 +106,7 @@ pub(super) fn finish(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     leave(bench, cx);
     bench.activate_project(&project, cx);
     match wants_code {
-        true => bench.open_project_settings(&project),
+        true => bench.open_repositories(&project),
         false => bench.open_rail_on(TabRailPage::Agents, cx),
     }
 }

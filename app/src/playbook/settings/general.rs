@@ -245,7 +245,10 @@ pub(super) fn remove_footer(
     let project = bench.project_at(folder)?;
     let name = project.name.clone();
     let path = project.path.clone();
-    let forgets = t!("Forgets its chats, memory and settings here. The folder stays.");
+    let forgets = match crate::run_place::has_files(project) {
+        true => t!("Forgets its chats, memory and settings here. The folder stays."),
+        false => t!("Forgets its chats, memory and settings here."),
+    };
 
     let row = if settings.confirm_remove {
         let (this_no, folder_no) = (this.clone(), folder.to_owned());

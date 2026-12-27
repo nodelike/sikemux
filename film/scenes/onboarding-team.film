@@ -13,6 +13,8 @@ settle 1
 snap onboarding-team-light
 prefer themeId aura-noir
 settle 1
+key down
+settle 1
 key enter
 settle 4
 snap onboarding-team-opened
