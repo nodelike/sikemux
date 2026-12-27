@@ -13,7 +13,7 @@ use super::super::*;
 use super::actions::{accent_deck_button, later_button};
 use super::{kbd_chip, org_request, Page};
 
-/// Under this width Later and the three ways to take a request do not fit in one row.
+/// Under this width Later and the ways to answer a request do not fit in one row.
 const ROOMY: f32 = 460.;
 /// The same for a project request, whose ways are wordier.
 const ORG_ROOMY: f32 = 510.;
@@ -55,8 +55,7 @@ pub(in crate::calls) fn work_tag(call: &PersonCall, brief: bool, t: &Tokens) -> 
 
 fn stage_tag(stage: WorkStage, brief: bool, t: &Tokens) -> ui::Tag {
     match (stage, brief) {
-        (WorkStage::Accepted, false) => tag(Icon::CheckCircle, t!("Accepted"), t.live),
-        (WorkStage::Accepted, true) => tag(Icon::CheckCircle, t!("Accepted"), t.live),
+        (WorkStage::Accepted, _) => tag(Icon::CheckCircle, t!("Accepted"), t.live),
         (WorkStage::Declined, _) => ui::Tag::new(t!("Declined")).icon(Icon::CircleSlash),
         (WorkStage::Done, _) => tag(Icon::CheckCircle, t!("Done"), t.live),
         (WorkStage::Unknown, _) => ui::Tag::new(t!("Updated")).icon(Icon::Briefcase),
@@ -284,21 +283,24 @@ pub(super) fn card(
                     )))
                     .mt(px(8.))
             });
-            let what_happens = div()
-                .mt(px(16.))
-                .text_size(theme::ui_text(12.))
-                .line_height(relative(1.5))
-                .text_color(t.text_tertiary)
-                .child(t!(
-                    "Research or Build adds a task and wakes @Chief. Discard tells {who} you passed.",
-                    who = first_name(&person.name)
-                ));
+            let offers = |id: &str| call.options.iter().any(|option| option.id == id);
+            let what_happens = (offers(ACCEPT) && offers(DECLINE)).then(|| {
+                div()
+                    .mt(px(16.))
+                    .text_size(theme::ui_text(12.))
+                    .line_height(relative(1.5))
+                    .text_color(t.text_tertiary)
+                    .child(t!(
+                        "Hand it over and @Chief takes it from here. {who} hears either way.",
+                        who = first_name(&person.name)
+                    ))
+            });
             Some(
                 card.child(sender(call, person, under, tight, through, &t, cx))
                     .child(headline)
                     .children(details)
                     .children(attached(call, through, cx))
-                    .child(what_happens),
+                    .children(what_happens),
             )
         }
         CallWork::Status { .. } => {
@@ -348,11 +350,20 @@ pub(super) fn said(
         )
 }
 
+/// The option of a work request that hands it to the chief.
+pub(in crate::calls) const ACCEPT: &str = "accept";
+const DECLINE: &str = "decline";
+
+/// Whether the option `id` passes on a work request; its asker may offer options of its own.
+pub(in crate::calls) fn turns_down(id: &str) -> bool {
+    matches!(id, DECLINE | "discard" | "reject")
+}
+
 fn option_mark(option: &CallOption) -> Icon {
     match option.id.as_str() {
-        "research" => Icon::Flask,
-        "build" => Icon::Wrench,
-        _ => Icon::Close,
+        ACCEPT => Icon::HandOff,
+        id if turns_down(id) => Icon::Close,
+        _ => Icon::Check,
     }
 }
 
@@ -400,7 +411,7 @@ pub(super) fn way(
         .disabled(sending)
         .map(|button| match tight {
             true => button.flex_auto().min_w_0().justify_center(),
-            false => button.flex_none(),
+            false => button.flex_none().max_w_full(),
         })
         .map(|button| match armed {
             true => (button.bg(t.accent).border_color(t.accent))
@@ -533,6 +544,7 @@ pub(super) fn actions(
             .pt(px(10.))
             .pb(px(10.))
             .flex()
+            .when(org_request.is_none(), |row| row.flex_wrap())
             .items_center()
             .justify_end()
             .gap(px(8.))

@@ -17,7 +17,7 @@ use sikemux_view::device::AccountOrg;
 use sikemux_view::org_catalog::{OrgProjectLink, OrgSyncState};
 use sikemux_view::teammates::{
     ApprovalEntryKind, PendingOrgApproval, ProjectAskSummary, TeamOrg, TeamProject, TeamSharing,
-    TeammateTrust, TeammateTrustState,
+    TeammateTrust, TeammateTrustState, WorkIntakeMode,
 };
 use sikemux_view::workspace::ProjectInfo;
 
@@ -43,7 +43,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     section(
         Team,
         "Teammates",
-        "team teammates trust allow revoke decline access asks",
+        "team teammates trust allow revoke decline access asks work requests auto triage chief",
     ),
     section(
         Team,
@@ -229,6 +229,115 @@ fn set_teammate_trust(
         })
         .detach();
     });
+}
+
+/// Sets whether a trusted teammate's work requests ask the person first or go to the chief.
+fn set_work_intake(
+    this: &Entity<Workbench>,
+    teammate: &TeammateTrust,
+    mode: WorkIntakeMode,
+    cx: &mut App,
+) {
+    let (org, person) = (teammate.org.clone(), &teammate.person);
+    let busy_key = format!("trust:{org}:{}", person.member);
+    let first = first_name(&person.name).to_owned();
+    this.update(cx, |bench, cx| {
+        set_busy(bench, &busy_key, true, cx);
+        let asked = Target::here(&bench.asks).request_typed::<call::SetTeammateAskTrust>(
+            SetTeammateAskTrustParams {
+                org: Some(org),
+                member: person.member.clone(),
+                allow: true,
+                name: Some(person.name.clone()),
+                work_intake: Some(mode),
+            },
+        );
+        cx.spawn(async move |bench, cx| {
+            let outcome = asked.await;
+            let _ = bench.update(cx, |bench, cx| {
+                set_busy(bench, &busy_key, false, cx);
+                let said = match outcome {
+                    Ok(data) => {
+                        super::change_pages(bench, cx, |pages, _| {
+                            let fields = pages.team.get_or_insert_default();
+                            fields.data = Some(data);
+                            fields.stale = false;
+                        });
+                        toast::success(match mode {
+                            WorkIntakeMode::AskFirst => {
+                                t!("{name}'s work requests ask you first", name = first)
+                            }
+                            WorkIntakeMode::AutoTriageChief => {
+                                t!("{name}'s work requests go to @Chief", name = first)
+                            }
+                        })
+                    }
+                    Err(error) => {
+                        toast::error(t!("Could not update work requests: {error}", error = error))
+                    }
+                };
+                bench.notify(said, cx);
+            });
+        })
+        .detach();
+    });
+}
+
+/// Under a trusted teammate's row: what happens to the work they send.
+fn work_intake_line(
+    teammate: &TeammateTrust,
+    busy: bool,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let allowed = teammate.org_auto_triage_allowed;
+    let auto = allowed && teammate.work_intake == WorkIntakeMode::AutoTriageChief;
+    let locked = (!allowed).then(|| t!("Auto-triage is off by org policy"));
+    let choice = ui::Segmented::words(
+        SharedString::from(format!(
+            "team-work-intake-{}-{}",
+            teammate.org, teammate.person.member
+        )),
+        vec![
+            (t!("Ask first").into(), None),
+            (t!("Auto-triage with @Chief").into(), None),
+        ],
+        usize::from(auto),
+    )
+    .disabled_because(locked)
+    .when(!busy, |choice| {
+        let (this, teammate) = (this.clone(), teammate.clone());
+        choice.on_select(move |at: &usize, _, cx| {
+            let mode = match *at {
+                0 => WorkIntakeMode::AskFirst,
+                _ => WorkIntakeMode::AutoTriageChief,
+            };
+            if (mode == WorkIntakeMode::AutoTriageChief) != auto {
+                set_work_intake(&this, &teammate, mode, cx);
+            }
+        })
+    });
+    let quiet = |words: &'static str| {
+        div()
+            .text_size(theme::ui_text(TEXT_2XS_H))
+            .text_color(t.text_tertiary)
+            .child(words)
+    };
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(SPACE_2)
+        .pl(px(56.))
+        .pr(SPACE_4)
+        .pb(px(10.))
+        .border_b(theme::border())
+        .border_color(t.line_soft)
+        .child(quiet(t!("Work requests")).text_color(t.text_secondary))
+        .children(locked.map(quiet))
+        .child(div().flex_none().ml_auto().child(choice))
+        .into_any_element()
 }
 
 fn open_project_tasks(this: &Entity<Workbench>, folder: String, cx: &mut App) {
@@ -633,13 +742,20 @@ fn teammates_section(
                         .into_any_element()
                     }
                 };
-                rows::row_parts(
+                let intake = (tm.state == TeammateTrustState::Allowed)
+                    .then(|| work_intake_line(tm, is_busy, this, cx));
+                let row = rows::row_parts(
                     Some(mark),
                     tm.person.name.clone(),
                     Some(about),
                     controls,
                     cx,
-                )
+                );
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(row.when(intake.is_some(), |row| row.border_b(px(0.))))
+                    .children(intake)
             }))
             .into_any_element()
     };
