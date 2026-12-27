@@ -132,7 +132,7 @@ pub(super) fn row(
         .filter(|_| team.is_none() && (quiet || stretch.is_some()));
     // The work of the turn still running folds like a finished turn's, behind the line that
     // says what the agent is doing, until the reader opens it.
-    let live = (looks.reading.live_work.as_deref())
+    let live = (looks.reading.live_from.as_deref())
         .filter(|_| quiet && team.is_none())
         .and_then(|first| live_from(rows, first))
         .filter(|from| ix >= *from);

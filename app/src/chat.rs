@@ -583,6 +583,15 @@ impl Chat {
             (reading.live_work.clone(), reading.live_open)
         };
         let open = was_open && self.same_work(was_work.as_deref(), from.as_deref(), cx);
+        let core_from = (self.state.as_ref())
+            .and_then(|head| head.live_work.as_ref())
+            .map(|work| &work.from);
+        if self.reader.read(cx).live_from.as_ref() != core_from {
+            self.reader.update(cx, |reading, cx| {
+                reading.live_from = core_from.cloned();
+                cx.notify();
+            });
+        }
         if (&from, &open) != (&was_work, &was_open) {
             self.reader.update(cx, |reading, cx| {
                 (reading.live_work, reading.live_open) = (from.clone(), open);

@@ -96,8 +96,10 @@ impl RowIndex {
 pub(super) struct Reading {
     pub(super) opened: HashSet<String>,
     pub(super) folds: HashMap<String, bool>,
-    /// The first row of the work the running turn folds away in `Quiet`, when it has any.
+    /// The first row held of the work the running turn folds away in `Quiet`, when it has any.
     pub(super) live_work: Option<String>,
+    /// Where the core says that work starts, for rows drawn before `live_work` catches up.
+    pub(super) live_from: Option<String>,
     /// Whether the reader opened that work, which folds again once it is over or another
     /// message takes over from it.
     pub(super) live_open: bool,
