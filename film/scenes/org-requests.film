@@ -27,7 +27,9 @@ settle 1
 key escape
 settle 1
 click 95,176
-settle 4
+settle 6
+click 1190,184
+settle 3
 click "3 asks"
 settle 3
 click "Maya asked to create Gift cards in Acme, with 2 repositories."
