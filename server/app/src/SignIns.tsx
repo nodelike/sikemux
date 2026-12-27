@@ -18,6 +18,7 @@ const SERVICE_NAMES: Record<string, string> = {
   "sikemux.rundeck": "Rundeck",
   "sikemux.googleplay": "Google Play",
   "sikemux.database": "Database",
+  "sikemux.remote-mcp": "Remote MCP",
 };
 
 export const serviceName = (plugin: string) => SERVICE_NAMES[plugin] ?? plugin;

@@ -31,7 +31,7 @@ use schema::{
 };
 pub use vault::{OrgVaultCredential, VAULT_BOOK};
 
-pub const MANAGEMENT_PLUGIN_ID: &str = "sikemux.remote_mcp";
+pub const MANAGEMENT_PLUGIN_ID: &str = "sikemux.remote-mcp";
 pub(crate) const CONFIG_FILE: &str = "remote_mcp.json";
 const MAX_PREVIEW_CHARS: usize = 600;
 
