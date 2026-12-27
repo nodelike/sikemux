@@ -255,6 +255,7 @@ fn render_popover(
                             member: member.clone(),
                             allow,
                             name: Some(full_name.clone()),
+                            work_intake: None,
                         });
                     let name = first.clone();
                     bench.report(

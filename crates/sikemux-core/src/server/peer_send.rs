@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use sikemux_accounts::peer::{
     AgentDeliveryStatus, ForwardedAskAction, ForwardedAskPayload, ForwardedAskReplyPayload,
     ForwardedPageBlob, ForwardedPictureBlob, GiveItemKind, GiveItemPayload, PeerAgentMessage,
-    PeerHear, PeerSay, PeerTicketV2, WorkRequestMode, WorkRequestPayload, WorkStatusPayload,
-    CAP_A2A, MAX_DEAD_DROP_TTL_SECS, PEER_ALPN,
+    PeerHear, PeerSay, PeerTicketV2, WorkRequestPayload, WorkStatusPayload, CAP_A2A,
+    MAX_DEAD_DROP_TTL_SECS, PEER_ALPN,
 };
 use sikemux_calls::baton::{BatonResumed, ResumeBatonParams};
 use sikemux_calls::harness::{PageSender, ReceivedKind};
@@ -115,18 +115,19 @@ pub(crate) struct PendingWorkRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct TrackedWorkTask {
-    pub(crate) project: String,
-    pub(crate) task_id: u64,
+pub(crate) struct ActiveWorkRequest {
     pub(crate) request_id: String,
     pub(crate) org: String,
     pub(crate) member: String,
     pub(crate) member_name: String,
     pub(crate) sender_host: String,
     pub(crate) title: String,
-    pub(crate) mode: WorkRequestMode,
-    #[serde(default)]
-    pub(crate) done_sent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bound_project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bound_task_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_status_sent: Option<String>,
     pub(crate) created_at: u64,
 }
 
@@ -155,9 +156,10 @@ struct StoredOutbox {
     /// Incoming teammate work requests awaiting Story Deck triage.
     #[serde(default)]
     pending_work: Vec<PendingWorkRequest>,
-    /// Accepted work requests linked to local board tasks so Done sends a status ping back.
+    /// Active incoming work requests keyed by `request_id` (optionally bound to a board task
+    /// in any project) so status pings work with or without an eagerly created local board card.
     #[serde(default)]
-    tracked_work: Vec<TrackedWorkTask>,
+    active_work: Vec<ActiveWorkRequest>,
     /// Outbound work requests sent by this host (tracks originating agent for status callbacks).
     #[serde(default)]
     outbound_work: Vec<OutboundWorkRequest>,
@@ -267,30 +269,77 @@ impl Outbox {
         Some(req)
     }
 
-    pub(crate) fn note_tracked_work(&self, task: TrackedWorkTask) {
+    pub(crate) fn note_active_work(&self, req: ActiveWorkRequest) {
         let mut stored = self.stored.locked();
         stored
-            .tracked_work
-            .retain(|t| !(t.project == task.project && t.task_id == task.task_id));
-        stored.tracked_work.push(task);
-        if stored.tracked_work.len() > MAX_TRACKED_WORK {
-            let extra = stored.tracked_work.len() - MAX_TRACKED_WORK;
-            stored.tracked_work.drain(..extra);
+            .active_work
+            .retain(|existing| existing.request_id != req.request_id);
+        stored.active_work.push(req);
+        if stored.active_work.len() > MAX_TRACKED_WORK {
+            let extra = stored.active_work.len() - MAX_TRACKED_WORK;
+            stored.active_work.drain(..extra);
         }
         self.file.save_soon(&*stored);
     }
 
-    pub(crate) fn mark_tracked_work_done(
+    pub(crate) fn find_active_work(&self, request_id: &str) -> Option<ActiveWorkRequest> {
+        self.stored
+            .locked()
+            .active_work
+            .iter()
+            .find(|req| req.request_id == request_id)
+            .cloned()
+    }
+
+    pub(crate) fn bind_active_work_task(
+        &self,
+        request_id: &str,
+        project: &str,
+        task_id: u64,
+    ) -> Option<ActiveWorkRequest> {
+        let mut stored = self.stored.locked();
+        let found = stored
+            .active_work
+            .iter_mut()
+            .find(|req| req.request_id == request_id)?;
+        found.bound_project = Some(project.to_owned());
+        found.bound_task_id = Some(task_id);
+        let snapshot = found.clone();
+        self.file.save_soon(&*stored);
+        Some(snapshot)
+    }
+
+    pub(crate) fn record_active_work_status(
+        &self,
+        request_id: &str,
+        stage: &str,
+    ) -> Option<ActiveWorkRequest> {
+        let mut stored = self.stored.locked();
+        let found = stored
+            .active_work
+            .iter_mut()
+            .find(|req| req.request_id == request_id)?;
+        if found.last_status_sent.as_deref() == Some(stage) {
+            return None;
+        }
+        found.last_status_sent = Some(stage.to_owned());
+        let snapshot = found.clone();
+        self.file.save_soon(&*stored);
+        Some(snapshot)
+    }
+
+    pub(crate) fn mark_active_work_done_for_task(
         &self,
         project: &str,
         task_id: u64,
-    ) -> Option<TrackedWorkTask> {
+    ) -> Option<ActiveWorkRequest> {
         let mut stored = self.stored.locked();
-        let found = stored
-            .tracked_work
-            .iter_mut()
-            .find(|t| t.project == project && t.task_id == task_id && !t.done_sent)?;
-        found.done_sent = true;
+        let found = stored.active_work.iter_mut().find(|req| {
+            req.bound_project.as_deref() == Some(project)
+                && req.bound_task_id == Some(task_id)
+                && req.last_status_sent.as_deref() != Some("done")
+        })?;
+        found.last_status_sent = Some("done".to_owned());
         let snapshot = found.clone();
         self.file.save_soon(&*stored);
         Some(snapshot)

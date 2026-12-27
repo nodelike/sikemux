@@ -2004,20 +2004,16 @@ pub fn raise_teammate_work_request(core: &Core, req: TeammateWorkRequest) -> Str
             assumption: None,
             options: vec![
                 CallOption {
-                    id: "research".to_owned(),
-                    label: "Research".to_owned(),
-                    detail: Some("Create a task and ask @Chief to research this".to_owned()),
+                    id: "accept".to_owned(),
+                    label: "Hand to @Chief".to_owned(),
+                    detail: Some(
+                        "Send this request to @Chief to inspect, route, or triage".to_owned(),
+                    ),
                     picture: None,
                 },
                 CallOption {
-                    id: "build".to_owned(),
-                    label: "Build".to_owned(),
-                    detail: Some("Create a task and ask @Chief to build this".to_owned()),
-                    picture: None,
-                },
-                CallOption {
-                    id: "discard".to_owned(),
-                    label: "Discard".to_owned(),
+                    id: "decline".to_owned(),
+                    label: "Decline".to_owned(),
                     detail: Some("Decline and notify the sender".to_owned()),
                     picture: None,
                 },

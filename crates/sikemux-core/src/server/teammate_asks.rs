@@ -23,6 +23,7 @@ use sikemux_view::peer_a2a::{A2ATrustEntry, A2ATrustLevel, A2ATrustPosture};
 use sikemux_view::task_list::{AskingOff, ProjectTasks, TeammateAsk, TeammateAsks};
 use sikemux_view::teammates::{
     ProjectAskSummary, TeamSharing, Teammate as ViewTeammate, TeammateTrust, TeammateTrustState,
+    WorkIntakeMode,
 };
 
 use super::changed::{ChangedCore, Topic, What};
@@ -119,6 +120,8 @@ struct TrustRecord {
     updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_question: Option<String>,
+    #[serde(default)]
+    work_intake: WorkIntakeMode,
 }
 
 fn trust_key(org: &str, member: &str) -> String {
@@ -227,6 +230,56 @@ impl Teammates {
         kept.trust
             .get(&trust_key(org, member))
             .is_some_and(|record| record.state == TeammateTrustState::Allowed)
+    }
+
+    pub(crate) fn work_intake(&self, org: &str, member: &str) -> WorkIntakeMode {
+        let kept = self.kept.locked();
+        kept.trust
+            .get(&trust_key(org, member))
+            .filter(|record| record.state == TeammateTrustState::Allowed)
+            .map_or(WorkIntakeMode::AskFirst, |record| record.work_intake)
+    }
+
+    pub(crate) fn set_work_intake_mode(
+        &self,
+        org: Option<&str>,
+        member: &str,
+        mode: WorkIntakeMode,
+        now: u64,
+    ) -> Result<(String, String), String> {
+        let (result, save) = {
+            let mut kept = self.kept.locked();
+            let key = org
+                .map(|org| trust_key(org, member))
+                .filter(|key| kept.trust.contains_key(key))
+                .or_else(|| {
+                    kept.trust
+                        .iter()
+                        .find(|(_, record)| {
+                            record.member == member && org.is_none_or(|wanted| record.org == wanted)
+                        })
+                        .map(|(key, _)| key.clone())
+                });
+            let Some(key) = key else {
+                return Err("No teammate trust entry found for that member".into());
+            };
+            let Some(record) = kept.trust.get_mut(&key) else {
+                return Err("No teammate trust entry found for that member".into());
+            };
+            if mode == WorkIntakeMode::AutoTriageChief
+                && record.state != TeammateTrustState::Allowed
+            {
+                return Err("Allow this teammate before enabling automatic @Chief triage.".into());
+            }
+            record.work_intake = mode;
+            record.updated_at = now;
+            let resolved = (record.org.clone(), record.member.clone());
+            (Ok(resolved), self.file.prepare(&*kept))
+        };
+        if let Some(save) = save {
+            save.write_blocking();
+        }
+        result
     }
 
     /// Returns the separate A2A trust posture for `(scope_id, member)`.
@@ -399,6 +452,7 @@ impl Teammates {
                         state: TeammateTrustState::Pending,
                         updated_at: now,
                         first_question: (!headline.is_empty()).then_some(headline),
+                        work_intake: WorkIntakeMode::AskFirst,
                     },
                 );
                 (TeammateTrustState::Pending, self.file.prepare(&*kept))
@@ -445,6 +499,9 @@ impl Teammates {
                     if state != TeammateTrustState::Pending {
                         record.first_question = None;
                     }
+                    if state != TeammateTrustState::Allowed {
+                        record.work_intake = WorkIntakeMode::AskFirst;
+                    }
                     Some((record.org.clone(), record.member.clone()))
                 } else {
                     None
@@ -461,6 +518,7 @@ impl Teammates {
                         state,
                         updated_at: now,
                         first_question: None,
+                        work_intake: WorkIntakeMode::AskFirst,
                     },
                 );
                 Some((org.to_owned(), member.to_owned()))
@@ -1233,6 +1291,18 @@ fn entry_to_ask(
     })
 }
 
+/// Whether org autonomy policy permits opting a trusted teammate into `AutoTriageChief`.
+pub(crate) fn org_allows_auto_triage(core: &Core, org: &str) -> bool {
+    super::yolo_policy::resolve_for_org(core, org).is_none_or(|policy| {
+        policy.effective_a2a_enabled()
+            && matches!(
+                policy.effective_a2a_max_trust(),
+                A2ATrustCeiling::DirectChief | A2ATrustCeiling::DirectWorker
+            )
+            && policy.effective_a2a_max_wakes_per_hour(super::peer_a2a::SAME_ORG_WAKES_PER_HOUR) > 0
+    })
+}
+
 /// What teammates' agents asked about the project in `folder` and each teammate's trust state.
 pub(crate) fn of_project(core: &Core, folder: &str) -> Option<TeammateAsks> {
     let asks = &core.harness().mailbox.asks;
@@ -1243,6 +1313,7 @@ pub(crate) fn of_project(core: &Core, folder: &str) -> Option<TeammateAsks> {
     let org =
         super::shares::shared_with(core, folder).filter(|org| !super::shares::hidden(core, org))?;
     let org_name = org_display_name(core, &org);
+    let org_auto_triage_allowed = org_allows_auto_triage(core, &org);
     let open_calls = open_trust_calls(core);
 
     let mut counts: HashMap<&str, (u32, u64, &Teammate)> = HashMap::new();
@@ -1291,6 +1362,12 @@ pub(crate) fn of_project(core: &Core, folder: &str) -> Option<TeammateAsks> {
                 first_question: record.first_question,
                 ask_count,
                 last_asked_at,
+                work_intake: if record.state == TeammateTrustState::Allowed {
+                    record.work_intake
+                } else {
+                    WorkIntakeMode::AskFirst
+                },
+                org_auto_triage_allowed,
             },
         );
     }
@@ -1317,6 +1394,8 @@ pub(crate) fn of_project(core: &Core, folder: &str) -> Option<TeammateAsks> {
                 first_question: None,
                 ask_count: *ask_count,
                 last_asked_at: Some(*last_asked_at),
+                work_intake: WorkIntakeMode::AskFirst,
+                org_auto_triage_allowed,
             }
         });
     }
@@ -1394,6 +1473,7 @@ pub(crate) fn all_teammates(core: &Core) -> Vec<TeammateTrust> {
             });
         let call_id = open_calls.get(&key).cloned();
         let org_name = org_display_name(core, &record.org);
+        let org_auto_triage_allowed = org_allows_auto_triage(core, &record.org);
         by_key.insert(
             key,
             TeammateTrust {
@@ -1411,6 +1491,12 @@ pub(crate) fn all_teammates(core: &Core) -> Vec<TeammateTrust> {
                 first_question: record.first_question,
                 ask_count,
                 last_asked_at,
+                work_intake: if record.state == TeammateTrustState::Allowed {
+                    record.work_intake
+                } else {
+                    WorkIntakeMode::AskFirst
+                },
+                org_auto_triage_allowed,
             },
         );
     }
@@ -1420,6 +1506,7 @@ pub(crate) fn all_teammates(core: &Core) -> Vec<TeammateTrust> {
             continue;
         }
         let org_name = org_display_name(core, &org);
+        let org_auto_triage_allowed = org_allows_auto_triage(core, &org);
         by_key
             .entry((org.clone(), member))
             .or_insert_with(|| TeammateTrust {
@@ -1437,6 +1524,8 @@ pub(crate) fn all_teammates(core: &Core) -> Vec<TeammateTrust> {
                 first_question: None,
                 ask_count,
                 last_asked_at: Some(last_asked_at),
+                work_intake: WorkIntakeMode::AskFirst,
+                org_auto_triage_allowed,
             });
     }
 
@@ -1798,7 +1887,8 @@ pub(crate) async fn set_a2a_trust_rpc(
     Ok(entry)
 }
 
-/// Switches a teammate between Allowed and Revoked globally across all connected org projects.
+/// Switches a teammate between Allowed and Revoked globally across all connected org projects,
+/// and optionally updates their per-teammate work-request intake mode (`AskFirst` vs `AutoTriageChief`).
 pub(crate) async fn set_trust(
     core: &Arc<Core>,
     params: SetTeammateAskTrustParams,
@@ -1806,6 +1896,9 @@ pub(crate) async fn set_trust(
     let set = core.clone();
     blocking(move || {
         let core = set;
+        if !params.allow && params.work_intake == Some(WorkIntakeMode::AutoTriageChief) {
+            return Err("Allow this teammate before enabling automatic @Chief triage.".into());
+        }
         let state = if params.allow {
             TeammateTrustState::Allowed
         } else {
@@ -1836,18 +1929,52 @@ pub(crate) async fn set_trust(
                 }
             }
         }
+        if org.is_none() {
+            org = asks
+                .teammates
+                .records()
+                .into_iter()
+                .find(|record| record.member == params.member)
+                .map(|record| record.org);
+        }
+        if params.work_intake == Some(WorkIntakeMode::AutoTriageChief) {
+            if let Some(org_id) = org.as_deref() {
+                if !org_allows_auto_triage(&core, org_id) {
+                    return Err(
+                        "Your organization policy does not allow automatic @Chief triage for teammate work requests."
+                            .into(),
+                    );
+                }
+            }
+        }
+        let now = epoch_ms();
         let resolved = asks.teammates.set_trust_state(
             org.as_deref(),
             &params.member,
             name.as_deref(),
             picture,
             state,
-            epoch_ms(),
+            now,
         );
         if resolved.is_none() {
             return Err("No teammate trust entry found for that member".into());
         }
         let resolved_org = resolved.as_ref().map(|(o, _)| o.as_str());
+        if let Some(mode) = params.work_intake.filter(|_| params.allow) {
+            if mode == WorkIntakeMode::AutoTriageChief {
+                if let Some(org_id) = resolved_org {
+                    if !org_allows_auto_triage(&core, org_id) {
+                        return Err(
+                            "Your organization policy does not allow automatic @Chief triage for teammate work requests."
+                                .into(),
+                        );
+                    }
+                }
+            }
+            asks.teammates
+                .set_work_intake_mode(resolved_org, &params.member, mode, now)
+                .map_err(super::CoreError::from)?;
+        }
         settle_trust_calls(&core, resolved_org, &params.member);
         sync_all_chat_asks(&core);
         core.changed(What::Read(Topic::Boards));

@@ -8,8 +8,8 @@ use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
 use sha2::Digest as _;
 use sikemux_accounts::peer::{
-    ForwardedPageBlob, PeerHear, PeerSay, WorkRequestMode, WorkRequestPayload, WorkRequestStatus,
-    WorkStatusPayload, PEER_ALPN,
+    ForwardedPageBlob, PeerHear, PeerSay, WorkRequestPayload, WorkRequestStatus, WorkStatusPayload,
+    PEER_ALPN,
 };
 use sikemux_accounts::protocol::PeerTicket;
 use sikemux_client::join;
@@ -481,16 +481,11 @@ pub(super) struct WorkAsked {
 
 /// Where a scene says a work request stands, with the task it became.
 pub(super) fn work_status(stage: &str, task: Option<u64>) -> anyhow::Result<WorkRequestStatus> {
-    let accepted = |mode| WorkRequestStatus::Accepted {
-        mode,
-        task_id: task,
-    };
     Ok(match stage {
-        "research" => accepted(WorkRequestMode::Research),
-        "build" => accepted(WorkRequestMode::Build),
+        "accepted" => WorkRequestStatus::Accepted { task_id: task },
         "declined" => WorkRequestStatus::Declined,
         "done" => WorkRequestStatus::Done { task_id: task },
-        other => bail!("a work request is research, build, declined or done, not {other}"),
+        other => bail!("a work request is accepted, declined or done, not {other}"),
     })
 }
 

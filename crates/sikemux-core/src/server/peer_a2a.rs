@@ -317,7 +317,7 @@ impl PeerA2A {
         )
     }
 
-    fn check_and_record_hourly_wake_with_limit(
+    pub(crate) fn check_and_record_hourly_wake_with_limit(
         &self,
         scope_id: &str,
         member: &str,
@@ -344,7 +344,7 @@ impl PeerA2A {
         Ok(())
     }
 
-    fn try_reserve_external_turn(&self, thread_id: &str, now_ms: u64) -> bool {
+    pub(crate) fn try_reserve_external_turn(&self, thread_id: &str, now_ms: u64) -> bool {
         let mut active = self.active_external_turns.locked();
         active.retain(|_, &mut ts| now_ms.saturating_sub(ts) < ACTIVE_TURN_STALE_MS);
         if !active.contains_key(thread_id) && active.len() >= MAX_CONCURRENT_EXTERNAL_TURNS {
@@ -354,7 +354,7 @@ impl PeerA2A {
         true
     }
 
-    fn note_agent_external_turn(&self, agent_id: &str, thread_id: &str) {
+    pub(crate) fn note_agent_external_turn(&self, agent_id: &str, thread_id: &str) {
         self.agent_turns
             .locked()
             .insert(agent_id.to_owned(), thread_id.to_owned());

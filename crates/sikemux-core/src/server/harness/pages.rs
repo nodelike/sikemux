@@ -1278,7 +1278,7 @@ pub(crate) async fn list_pages(
                 let index_save = core.harness().page_index.clone();
                 let (id_save, agent_save, title_save, link_save) = (
                     id.clone(),
-                    lookup_agent.unwrap_or_default(),
+                    lookup_agent.clone().unwrap_or_default(),
                     lookup_title.unwrap_or_default(),
                     link.clone(),
                 );
@@ -1300,6 +1300,16 @@ pub(crate) async fn list_pages(
                         serde_json::to_value(shared).unwrap_or_default(),
                     );
                 }
+            }
+        }
+        if let Some(agent_id) = request.agent_id.as_deref() {
+            if lookup_agent
+                .as_deref()
+                .is_some_and(|author| author.starts_with("teammate:"))
+            {
+                core.space()
+                    .taint()
+                    .mark_untrusted(agent_id, &format!("teammate_page:{id}"));
             }
         }
         return Ok(json!({ "page": meta }));

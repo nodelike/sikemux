@@ -503,34 +503,10 @@ pub struct SharedBoard {
     pub batons: Vec<SharedBaton>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum WorkRequestMode {
-    Research,
-    Build,
-}
-
-impl WorkRequestMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Research => "research",
-            Self::Build => "build",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Research => "Research",
-            Self::Build => "Build",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum WorkRequestStatus {
     Accepted {
-        mode: WorkRequestMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<u64>,
     },
