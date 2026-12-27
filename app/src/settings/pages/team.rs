@@ -312,11 +312,6 @@ fn open_web(
 
 fn initial_mark(name: &str, warm: bool, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
-    let letter: String = name
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "?".to_owned());
     let (bg, fg) = if warm {
         (t.warn.opacity(0.16), t.warn)
     } else {
@@ -333,7 +328,7 @@ fn initial_mark(name: &str, warm: bool, cx: &App) -> AnyElement {
         .justify_center()
         .text_size(theme::ui_text(TEXT_2XS_H))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(letter)
+        .child(ui::letters_of(name))
         .into_any_element()
 }
 
