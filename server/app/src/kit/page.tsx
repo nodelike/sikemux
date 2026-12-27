@@ -303,12 +303,18 @@ export function EmptyState({
 
 export function Badge({
   tone,
+  title,
   children,
 }: {
   tone?: "strong" | "warn" | "bad";
+  title?: string;
   children: ReactNode;
 }) {
-  return <span className={tone ? `badge ${tone}` : "badge"}>{children}</span>;
+  return (
+    <span className={tone ? `badge ${tone}` : "badge"} title={title}>
+      {children}
+    </span>
+  );
 }
 
 /** How something stands, as a dot and a word. */

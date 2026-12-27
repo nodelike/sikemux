@@ -94,10 +94,13 @@ export function SkeletonTable({
 export function SkeletonRows({
   rows = 3,
   lead,
+  under = true,
   end,
 }: {
   rows?: number;
   lead?: "circle" | "squircle";
+  /** Whether the rows have a line under their name. */
+  under?: boolean;
   end?: ReactNode;
 }) {
   return (
@@ -106,7 +109,10 @@ export function SkeletonRows({
         <li key={row} className="row">
           {lead ? <Skeleton shape={lead} size={30} /> : null}
           <span className="what">
-            <SkeletonWords width={LENGTHS[row % LENGTHS.length]} under={200} />
+            <SkeletonWords
+              width={LENGTHS[row % LENGTHS.length]}
+              under={under ? 200 : undefined}
+            />
           </span>
           <span className="end">
             {end ?? <Skeleton shape="box" size={64} />}

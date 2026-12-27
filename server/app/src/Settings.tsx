@@ -52,7 +52,7 @@ const JOINING: { value: OrgDomainJoining; name: string; detail: string }[] = [
   {
     value: "offered",
     name: JOINING_WORDS.offered,
-    detail: "People are asked when they sign in, and join as a member.",
+    detail: "People are asked to join when they sign in, as a member.",
   },
   {
     value: "open",
@@ -459,7 +459,7 @@ function DomainRow({
         verified
           ? domain.joining === "open"
             ? `Anyone with a ${domain.domain} address joins on a free seat, as a member.${since}`
-            : `People with a ${domain.domain} address are asked when they sign in, and join as a member.${since}`
+            : `People with a ${domain.domain} address are asked to join when they sign in, as a member.${since}`
           : "Nobody can join through it yet."
       }
       end={
