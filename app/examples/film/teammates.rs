@@ -212,8 +212,16 @@ fn handle_recorded_http(
             match (method, asked) {
                 ("GET", "catalog") => Some(catalog.clone()),
                 ("GET", "directory") => catalog.get("directory").cloned(),
-                ("GET", "project-requests") => Some(json!({ "requests": [] })),
-                ("POST", "project-requests") => Some(json!({ "request": { "id": "request_1" } })),
+                ("GET", "project-requests") => Some(json!({ "orgId": org, "requests": [] })),
+                ("POST", "project-requests") => Some(json!({ "request": {
+                    "id": "request_1",
+                    "orgId": org,
+                    "kind": "create_project",
+                    "status": "pending",
+                    "requestedByUserId": "user_1",
+                    "requestedByMemberId": "member_1",
+                    "createdAt": "2026-12-27T09:00:00.000Z",
+                } })),
                 _ => None,
             }
         });
