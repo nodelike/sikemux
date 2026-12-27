@@ -210,9 +210,17 @@ private struct ChatPane: View {
         }
         .onChange(of: find?.finding) { _, found in context.finding = found }
         .onChange(of: session.attached, initial: true) { _, attached in
-            guard attached == .live, let words = PendingFind.take(core: core, agent: agentId) else { return }
+            guard attached == .live else { return }
+            DictationPlumbing.applyPendingDraftIfNeeded(
+                core: core, agentId: agentId, draft: session.draft, focus: focus)
+            guard let words = PendingFind.take(core: core, agent: agentId) else { return }
             openFind()
             find?.text = words
+        }
+        .onChange(of: Router.shared.dictationDraftVersion) { _, _ in
+            guard session.attached == .live else { return }
+            DictationPlumbing.applyPendingDraftIfNeeded(
+                core: core, agentId: agentId, draft: session.draft, focus: focus)
         }
     }
 

@@ -48,7 +48,16 @@ enum class DictationPhase {
     IDLE,
     LISTENING,
     CLEANING,
+    RETRY_PENDING,
 }
+
+@Immutable
+data class PendingRetryDictation(
+    val target: DictationTarget,
+    val bufferedBytes: Int,
+    val durationMs: Int,
+    val reason: String,
+)
 
 /**
  * The composer the spoken words go to, and the agent or project whose names the host listens for.
@@ -85,6 +94,12 @@ data class DictationTarget(
             callId: String,
             agentId: String?,
         ) = DictationTarget(core, "ask:$callId", agentId = agentId)
+
+        fun quick(
+            core: String,
+            project: String?,
+            agentId: String? = null,
+        ) = DictationTarget(core, "quick", agentId = agentId, project = project)
     }
 }
 
@@ -96,9 +111,17 @@ data class DictationSession(
     val elapsedSec: Int = 0,
     val levels: List<Float> = emptyList(),
     val transcript: String = "",
+    val connectingHost: Boolean = false,
+    val bufferedBytes: Int = 0,
+    val bufferedDurationMs: Int = 0,
+    val bufferTruncated: Boolean = false,
+    val retryPending: PendingRetryDictation? = null,
 ) {
     val active: Boolean
-        get() = phase != DictationPhase.IDLE
+        get() = phase == DictationPhase.LISTENING || phase == DictationPhase.CLEANING
+
+    val hasRetryPending: Boolean
+        get() = phase == DictationPhase.RETRY_PENDING && retryPending != null
 }
 
 enum class VoiceCallPhase {

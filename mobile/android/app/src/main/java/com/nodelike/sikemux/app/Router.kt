@@ -5,6 +5,8 @@ import com.nodelike.sikemux.chat.composer.NewChatStarted
 import com.nodelike.sikemux.core.ActiveHostSelection
 import com.nodelike.sikemux.core.ServerInvite
 import com.nodelike.sikemux.home.HomeTab
+import com.nodelike.sikemux.voice.DictateRequest
+import com.nodelike.sikemux.voice.PendingDictationDraft
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,7 +35,14 @@ internal class Router(
     private val _playbookSheetCore = MutableStateFlow<String?>(null)
     val playbookSheetCore: StateFlow<String?> = _playbookSheetCore.asStateFlow()
 
+    private val _activeDictateRequest = MutableStateFlow<DictateRequest?>(null)
+    val activeDictateRequest: StateFlow<DictateRequest?> = _activeDictateRequest.asStateFlow()
+
+    private val _dictationDraftTick = MutableStateFlow(0L)
+    val dictationDraftTick: StateFlow<Long> = _dictationDraftTick.asStateFlow()
+
     private val pendingFirstSends = ConcurrentHashMap<String, NewChatStarted>()
+    private val pendingDictationDrafts = ConcurrentHashMap<String, PendingDictationDraft>()
 
     private var locked: Boolean = false
     private val queuedTargets = ArrayDeque<DeepLinkTarget>()
@@ -139,6 +148,60 @@ internal class Router(
         agentId: String,
     ): NewChatStarted? = pendingFirstSends.remove("$core|$agentId")
 
+    fun openDictate(
+        core: String? = null,
+        project: String? = null,
+        source: String? = null,
+    ) {
+        val target =
+            DeepLinkTarget.OpenDictate(
+                DictateRequest(
+                    core = core?.takeIf(String::isNotBlank),
+                    project = project?.takeIf(String::isNotBlank),
+                    source = source?.takeIf(String::isNotBlank),
+                ),
+            )
+        if (locked) {
+            queuedTargets.addLast(target)
+        } else {
+            applyTarget(target)
+        }
+    }
+
+    fun consumeDictateRequest(): DictateRequest? {
+        val current = _activeDictateRequest.value ?: return null
+        _activeDictateRequest.value = null
+        return current
+    }
+
+    /**
+     * Hands off a dictated transcript to `@Chief` chat: navigates to the chat and appends
+     * non-destructively in the composer with caret at end — never auto-sends.
+     */
+    fun handoffDictationDraft(
+        core: String,
+        agentId: String,
+        text: String,
+        project: String? = null,
+    ) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val draft = PendingDictationDraft(core = core, agentId = agentId, project = project, text = clean)
+        pendingDictationDrafts["$core|$agentId"] = draft
+        _dictationDraftTick.update { it + 1L }
+        closeSheets()
+        val route = Route.Chat(core = core, agentId = agentId)
+        val top = current
+        if (top !is Route.Chat || top.core != core || top.agentId != agentId) {
+            _stack.value = listOf(Route.Home, route)
+        }
+    }
+
+    fun consumeDictationDraft(
+        core: String,
+        agentId: String,
+    ): PendingDictationDraft? = pendingDictationDrafts.remove("$core|$agentId")
+
     fun setLocked(isLocked: Boolean) {
         locked = isLocked
         if (!isLocked) {
@@ -166,6 +229,10 @@ internal class Router(
                 _stashSheetOpen.value = true
             }
             is DeepLinkTarget.OpenServerInvite -> onServerInvite(target.invite)
+            is DeepLinkTarget.OpenDictate -> {
+                closeSheets()
+                _activeDictateRequest.value = target.request
+            }
             is DeepLinkTarget.OpenRoute -> {
                 closeSheets()
                 target.selectCore?.let { selectHost(ActiveHostSelection.Single(it)) }
