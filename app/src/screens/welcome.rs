@@ -128,8 +128,8 @@ pub struct Welcome {
     signed_in: bool,
     joining: bool,
     join_failed: bool,
-    /// The organizations that bring their own models, once read.
-    team_models: Option<Vec<String>>,
+    /// Names of the organizations that would not show the person their projects.
+    refused: Vec<String>,
     /// The team project to open.
     joined: Option<String>,
     /// The step this opened on, which has nothing before it.
@@ -171,7 +171,7 @@ impl Welcome {
             signed_in: false,
             joining: false,
             join_failed: false,
-            team_models: None,
+            refused: Vec::new(),
             joined: None,
             first,
             _typing: None,
@@ -302,7 +302,7 @@ pub fn render(
         ),
     };
     let shares = bench.preferences().share_usage_data;
-    let sharing = privacy(shares, lit, room, this, &t);
+    let sharing = privacy(shares, welcome.stage, lit, room, this, &t);
     let keys = this.clone();
     let next = this.clone();
     let previous = this.clone();

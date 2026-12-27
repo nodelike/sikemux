@@ -329,7 +329,8 @@ impl Workbench {
         let running = self.person_runs().0.map(|running| &running.run);
         let idle =
             (tasks.iter()).filter(|task| running.is_none_or(|running| running.task_id != task.id));
-        rows.extend(idle.map(|task| {
+        let starts_here = self.runs_processes();
+        rows.extend(idle.filter(|_| starts_here).map(|task| {
             Row::new(Pick::RunTask(&task.id).key(), task.label.clone())
                 .meta(t!("Processes"))
                 .also(&t!("Run process from {cwd}", cwd = task.cwd))
@@ -342,7 +343,7 @@ impl Workbench {
         let label = (listed.map(|task| task.label.as_str()))
             .or(running.label.as_deref())
             .unwrap_or(&running.task_id);
-        if listed.is_some() {
+        if starts_here && listed.is_some() {
             rows.push(
                 Row::new(
                     Pick::RestartTask(&running.task_id).key(),

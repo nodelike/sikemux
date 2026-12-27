@@ -1681,8 +1681,12 @@ impl Workbench {
 
         let Some(agent_id) = resolved else {
             if let Some(project) = active.project.clone() {
-                let req = Target::here(&self.asks)
-                    .request_typed::<call::OpenChief>(OpenChiefParams { project });
+                let Some((target, project)) =
+                    self.work_target(crate::hosts::Place::This, &project, cx)
+                else {
+                    return;
+                };
+                let req = target.request_typed::<call::OpenChief>(OpenChiefParams { project });
                 cx.spawn_in(window, async move |this, cx| match req.await {
                     Ok(opened) => {
                         let _ = this.update_in(cx, |bench, window, cx| {

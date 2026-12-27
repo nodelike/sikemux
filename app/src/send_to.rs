@@ -34,8 +34,10 @@ use crate::chat::composer::{Act, Composer};
 use crate::core::Target;
 use crate::editor::deck::Deck;
 use crate::editor::FileKey;
+use crate::hosts::{HostChoice, Place};
 use crate::icons::Icon;
 use crate::picture::Picture;
+use crate::run_place::RunsAt;
 use crate::tabs::chats;
 use crate::theme::{
     self, radius_2, radius_4, ui_text, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3,
@@ -57,7 +59,11 @@ pub struct Choice {
 #[derive(Clone)]
 pub enum Recipient {
     Agent(String),
-    NewChat { launcher: String, project: String },
+    NewChat {
+        place: Place,
+        launcher: String,
+        project: String,
+    },
 }
 
 /// The project's agents, the one in front first and the rest in tab order, then a new chat with
@@ -86,18 +92,23 @@ pub fn choices(bench: &Workbench) -> Vec<Choice> {
     let installed = |launcher: &&LauncherInfo| {
         !matches!(launcher.status.as_deref(), Some("missing" | "broken"))
     };
-    let starts_here = bench.runs_there(&bench.place(), &project.id);
-    let fresh = bench
-        .launchers()
-        .iter()
-        .filter(|_| starts_here)
-        .filter(installed)
-        .map(|launcher| Choice {
+    let runs = match bench.runs_at(&bench.place(), &project.id) {
+        RunsAt::There => Some((bench.place(), project.id.clone())),
+        RunsAt::OrgHost { host, project } => Some((Place::Account(host), project)),
+        RunsAt::Nowhere => None,
+    };
+    let fresh = (runs.iter())
+        .flat_map(|(place, project)| {
+            (bench.launchers_at(place).iter()).map(move |launcher| (place, project, launcher))
+        })
+        .filter(|(_, _, launcher)| installed(launcher))
+        .map(|(place, project, launcher)| Choice {
             label: t!("New {agent} chat", agent = launcher.label).into(),
             provider: launcher.provider.clone(),
             to: Recipient::NewChat {
+                place: place.clone(),
                 launcher: launcher.id.clone(),
-                project: project.id.clone(),
+                project: project.clone(),
             },
         });
     open.chain(fresh).collect()
@@ -128,11 +139,12 @@ pub fn send(
 ) {
     let agent = match to {
         Recipient::Agent(agent) => Task::ready(Some(agent)),
-        Recipient::NewChat { launcher, project } => {
-            let (started, agent) = oneshot::channel();
-            bench
-                .target()
-                .start_chat(launcher, project, None, Some(started));
+        Recipient::NewChat {
+            place,
+            launcher,
+            project,
+        } => {
+            let agent = bench.start_chat_for(place, launcher, project, cx);
             cx.background_spawn(async move { agent.await.ok() })
         }
     };
@@ -739,6 +751,25 @@ impl Workbench {
         .detach();
     }
 
+    /// Starts the chat a [`Recipient::NewChat`] names, bringing its host forward, and gives the
+    /// agent's id once it is there.
+    pub(crate) fn start_chat_for(
+        &mut self,
+        place: Place,
+        launcher: String,
+        project: String,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<String> {
+        let (started, agent) = oneshot::channel();
+        Target::new(&self.asks, place.clone()).start_chat(launcher, project, None, Some(started));
+        if let Place::Account(host) = place {
+            if self.place() != Place::Account(host.clone()) {
+                self.choose_host(HostChoice::Account(host), cx);
+            }
+        }
+        agent
+    }
+
     /// Attaches the file to the chat in front, or to the first one there is to send to,
     /// and says `said` once it is there.
     pub(crate) fn add_file_to_chat(
@@ -761,10 +792,12 @@ impl Workbench {
                     self.open_agent(&agent, cx);
                     self.notify(toast::success(said.clone()), cx);
                 }
-                Recipient::NewChat { launcher, project } => {
-                    let (started, agent_rx) = oneshot::channel();
-                    self.target()
-                        .start_chat(launcher, project, None, Some(started));
+                Recipient::NewChat {
+                    place,
+                    launcher,
+                    project,
+                } => {
+                    let agent_rx = self.start_chat_for(place, launcher, project, cx);
                     cx.spawn_in(window, async move |bench, cx| {
                         if let Ok(agent) = agent_rx.await {
                             let _ = bench.update_in(cx, |bench, window, cx| {

@@ -151,6 +151,7 @@ pub(super) fn tail(
         cx.stop_propagation();
         bench.new_terminal_at(&opens, cx);
     }));
+    let terminal = bench.runs_processes().then_some(terminal);
     let said = div()
         .min_w_0()
         .flex()
@@ -188,7 +189,7 @@ pub(super) fn tail(
                     .items_center()
                     .invisible()
                     .group_hover(ROW, |button| button.visible())
-                    .child(terminal),
+                    .children(terminal),
             )
             .into_any_element(),
     )
@@ -555,14 +556,15 @@ fn of_row(
                         bench.name_new_entry(true, window, cx);
                     })),
             )
-            .separator()
-            .item(
-                PopupMenuItem::new(t!("Open terminal here"))
-                    .icon(Icon::Terminal)
-                    .on_click(on(this, path, dir, |bench, path, _, _, cx| {
-                        bench.new_terminal_at(path, cx)
-                    })),
-            )
+            .when(bench.runs_processes(), |popup| {
+                popup.separator().item(
+                    PopupMenuItem::new(t!("Open terminal here"))
+                        .icon(Icon::Terminal)
+                        .on_click(on(this, path, dir, |bench, path, _, _, cx| {
+                            bench.new_terminal_at(path, cx)
+                        })),
+                )
+            })
     } else {
         popup.item(PopupMenuItem::new(t!("Open")).icon(Icon::File).on_click(on(
             this,

@@ -442,17 +442,19 @@ impl Workbench {
             self.notify(crate::toast::info(note), cx);
             return None;
         };
-        let (launcher, project) = match choice.to {
+        let (place, launcher, project) = match choice.to {
             Recipient::Agent(agent) => {
                 self.attach_picture(&agent, made, window, cx);
                 return Some(choice.label);
             }
-            Recipient::NewChat { launcher, project } => (launcher, project),
+            Recipient::NewChat {
+                place,
+                launcher,
+                project,
+            } => (place, launcher, project),
         };
         self.chats.pictures_for_new_chat = Some(vec![made]);
-        let (started, agent) = oneshot::channel();
-        self.target()
-            .start_chat(launcher, project, None, Some(started));
+        let agent = self.start_chat_for(place, launcher, project, cx);
         cx.spawn_in(window, async move |bench, cx| {
             let agent = agent.await.ok();
             let _ = bench.update_in(cx, |bench, window, cx| {

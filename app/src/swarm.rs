@@ -100,7 +100,7 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                     "Every agent you start, on this host and the ones linked to it, shows here."
                 ))
                 .action(
-                    ui::Button::new("swarm-new-agent", t!("New agent"), ui::Variant::Outline)
+                    ui::Button::new("swarm-new-chat", t!("New chat"), ui::Variant::Outline)
                         .on_click(cx.listener(|bench, _, window, cx| bench.new_chat(window, cx))),
                 )
                 .filling()

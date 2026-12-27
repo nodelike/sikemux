@@ -76,7 +76,9 @@ impl Workbench {
             let _ = self.bring_latest(None, cx);
             return;
         };
-        let target = self.target();
+        let Some((target, project)) = self.work_target(self.place(), &project, cx) else {
+            return;
+        };
         let opening =
             target.request_typed::<call::OpenChief>(sikemux_calls::chief::OpenChiefParams {
                 project: project.clone(),

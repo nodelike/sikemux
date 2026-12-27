@@ -17,7 +17,6 @@ use gpui_kit::{
 
 use crate::agents::menu::{AgentMenu, HeaderView};
 use crate::icons::Icon;
-use crate::run_place::RunsAt;
 use crate::theme::{
     self, Tokens, SPACE_1H, SPACE_2, SPACE_3, SPACE_6, TEXT_SM, TEXT_XL, TEXT_XS, TEXT_XS_H,
 };
@@ -202,46 +201,47 @@ fn under_header(
 fn empty_stage(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
     let hint = |id: CommandId| crate::keymap::hint(id, cx);
     let place = bench.place();
-    let runs =
-        (bench.project()).map_or(RunsAt::There, |project| bench.runs_at(&place, &project.id));
-    let terminals = matches!(runs, RunsAt::There);
-    let kept = bench
-        .project()
-        .and_then(|project| bench.kept_words(&place, project));
-    let openers = div()
-        .flex()
-        .gap(SPACE_2)
-        .child(
-            Button::new("empty-new-agent", t!("New agent"), Variant::Outline)
-                .keys(hint(actions::NewChat::ID))
-                .disabled(matches!(runs, RunsAt::Nowhere))
-                .on_click(cx.listener(|bench, _, window, cx| bench.new_chat(window, cx))),
-        )
-        .children(terminals.then(|| {
-            Button::new("empty-new-terminal", t!("New terminal"), Variant::Outline)
-                .keys(hint(actions::NewTerminal::ID))
-                .on_click(|_, window, cx| {
-                    crate::keymap::dispatch(actions::NewTerminal::ID, window, cx)
-                })
-        }))
-        .child(
-            Button::new("empty-open-browser", t!("Open browser"), Variant::Outline)
-                .keys(hint(actions::NewPage::ID))
-                .on_click(|_, window, cx| {
-                    crate::keymap::dispatch(actions::NewPage::ID, window, cx)
-                }),
-        )
-        .child(
-            Button::new("empty-open-file", t!("Open file"), Variant::Outline)
-                .keys(hint(actions::OpenFile::ID))
-                .on_click(|_, window, cx| {
-                    crate::keymap::dispatch(actions::OpenFile::ID, window, cx)
-                }),
-        );
+    let project = bench.project();
+    let without_files = project.is_some_and(|project| !crate::run_place::has_files(project));
+    let kept = project.and_then(|project| bench.kept_words(&place, project));
+    let chat = Button::new("empty-new-chat", t!("New chat"), Variant::Outline)
+        .keys(hint(actions::NewChat::ID))
+        .disabled(bench.no_chat_reason().is_some())
+        .on_click(cx.listener(|bench, _, window, cx| bench.new_chat(window, cx)));
+    let open = |id: &'static str, label: &'static str, command: CommandId| {
+        Button::new(id, label, Variant::Outline)
+            .keys(hint(command))
+            .on_click(move |_, window, cx| crate::keymap::dispatch(command, window, cx))
+    };
+    let empty = if without_files {
+        ui::EmptyState::new(Icon::Agent, t!("No chats yet")).action(chat)
+    } else {
+        let openers = div()
+            .flex()
+            .gap(SPACE_2)
+            .child(chat)
+            .children(bench.runs_processes().then(|| {
+                open(
+                    "empty-new-terminal",
+                    t!("New terminal"),
+                    actions::NewTerminal::ID,
+                )
+            }))
+            .child(open(
+                "empty-open-browser",
+                t!("Open browser"),
+                actions::NewPage::ID,
+            ))
+            .child(open(
+                "empty-open-file",
+                t!("Open file"),
+                actions::OpenFile::ID,
+            ));
+        ui::EmptyState::new(Icon::Folder, t!("Nothing open in this project")).action(openers)
+    };
     div().size_full().flex().child(
-        ui::EmptyState::new(Icon::Folder, t!("Nothing open in this project"))
+        empty
             .when_some(kept, |empty, kept| empty.why(kept))
-            .action(openers)
             .filling(),
     )
 }

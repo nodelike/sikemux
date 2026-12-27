@@ -309,8 +309,11 @@ pub(super) fn page(
         );
     }
 
-    let starts_here =
-        (bench.project()).is_none_or(|project| bench.runs_there(&bench.place(), &project.id));
+    let starts_here = bench.runs_processes();
+    // What still runs stays listed, so it can be stopped.
+    let tasks: Vec<_> = (tasks.iter())
+        .filter(|task| starts_here || run_of(&bench.feeds.in_front().runs, folder, task).is_some())
+        .collect();
     let show_procs = !tasks.is_empty() || (query.is_empty() && starts_here);
     if show_procs {
         let config_path = settings.config.as_ref().and_then(|cfg| match &cfg.load {
@@ -381,12 +384,9 @@ pub(super) fn page(
                         .mx(px(-10.))
                         .flex()
                         .flex_col()
-                        .children(
-                            tasks
-                                .iter()
-                                .enumerate()
-                                .map(|(ix, task)| proc_row(ix, task, &runs, folder, this, cx)),
-                        )
+                        .children(tasks.iter().enumerate().map(|(ix, task)| {
+                            proc_row(ix, task, &runs, folder, starts_here, this, cx)
+                        }))
                         .children(add_row),
                 )
                 .into_any_element(),
@@ -622,20 +622,26 @@ fn stat_strip(
         .into_any_element()
 }
 
+/// The run of `task` going on now.
+fn run_of<'a>(runs: &'a [RunView], folder: &str, task: &TaskView) -> Option<&'a RunView> {
+    runs.iter().find(|listed| {
+        listed.run.project == folder
+            && listed.run.task_id == task.id
+            && matches!(listed.run.status, RunStatus::Running | RunStatus::Starting)
+    })
+}
+
 fn proc_row(
     ix: usize,
     task: &TaskView,
     runs: &[RunView],
     folder: &str,
+    starts_here: bool,
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let active_run = runs.iter().find(|r| {
-        r.run.project == folder
-            && r.run.task_id == task.id
-            && matches!(r.run.status, RunStatus::Running | RunStatus::Starting)
-    });
+    let active_run = run_of(runs, folder, task);
     let starting = active_run.is_some_and(|r| r.run.status == RunStatus::Starting);
     let live = active_run.is_some_and(|r| r.run.status == RunStatus::Running) || task.running;
     let preview_url = active_run.and_then(|r| r.run.preview_url.clone());
@@ -668,7 +674,7 @@ fn proc_row(
             .on_click(move |_, _, cx| cx.open_url(&url))
             .into_any_element()
         });
-        let restart_btn = {
+        let restart_btn = starts_here.then(|| {
             let (this, folder, task_id) = (this.clone(), folder.to_owned(), task.id.clone());
             IconButton::new(
                 SharedString::from(format!("home-proc-restart-{ix}")),
@@ -681,7 +687,7 @@ fn proc_row(
                 this.update(cx, |bench, cx| bench.start_task_in(folder, &task_id, cx));
             })
             .into_any_element()
-        };
+        });
         let stop_btn = execution_id.map(|exec| {
             let this = this.clone();
             IconButton::new(
@@ -726,7 +732,7 @@ fn proc_row(
                     .opacity(0.)
                     .group_hover(PROC_ROW, |s| s.opacity(1.))
                     .children(open_btn)
-                    .child(restart_btn)
+                    .children(restart_btn)
                     .children(stop_btn),
             )
             .into_any_element()

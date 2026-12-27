@@ -315,18 +315,18 @@ impl Workbench {
 
     /// Whether the project in front has files on its host, is getting them, or could get them.
     pub(crate) fn shows_files(&self) -> bool {
-        self.project().is_none_or(|project| {
-            !project.local_roots().is_empty()
-                || project.cloning.is_some()
-                || crate::org_projects::elsewhere(project).next().is_some()
-        })
+        self.project().is_none_or(crate::run_place::has_files)
     }
 
     /// The tab rail's pages for the project in front, and the one shown whatever it is.
     pub(crate) fn rail_pages(&self) -> Vec<TabRailPage> {
         let files = self.shows_files() || self.rails.page == TabRailPage::Files;
+        let terminals = (self.project()).is_none_or(crate::run_place::has_files)
+            || self.rails.page == TabRailPage::Terminals
+            || crate::agents::terminal_pages::any_listed(self);
         (crate::pane_kind::PAGES.into_iter())
             .filter(|page| files || *page != TabRailPage::Files)
+            .filter(|page| terminals || *page != TabRailPage::Terminals)
             .collect()
     }
 

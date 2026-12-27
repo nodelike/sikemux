@@ -24,6 +24,8 @@ use crate::workbench::Workbench;
 pub(crate) const EDGE_FADE: f32 = 14.;
 
 pub(super) fn header(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let blocked = bench.no_chat_reason();
+    let add = (blocked.clone()).unwrap_or_else(|| t!("Choose agent").into());
     header_frame(
         picker(bench, cx),
         tags::button(bench, cx).into_iter().chain([
@@ -34,7 +36,8 @@ pub(super) fn header(bench: &Workbench, cx: &mut Context<Workbench>) -> impl Int
                     bench.redraw_rail(Rail::Agents, cx);
                 }))
                 .into_any_element(),
-            IconButton::new("start-agent", Icon::Plus, t!("Choose agent"))
+            IconButton::new("start-agent", Icon::Plus, add)
+                .disabled(blocked.is_some())
                 .on_click(|_, window, cx| {
                     crate::keymap::dispatch(actions::ChooseAgent::ID, window, cx)
                 })
@@ -119,18 +122,23 @@ pub(super) fn pages(bench: &Workbench, cx: &mut Context<Workbench>) -> impl Into
             TabRailPage::Agents,
             cx,
         ))
-        .child(
-            div()
-                .relative()
-                .child(page(
-                    "page-terminals",
-                    Icon::Terminal,
-                    t!("Terminals").into(),
-                    TabRailPage::Terminals,
-                    cx,
-                ))
-                .when(super::terminal_pages::any_failed(bench), |page| {
-                    page.child(ui::corner_dot(Tokens::get(cx).danger, cx))
+        .children(
+            bench
+                .rail_pages()
+                .contains(&TabRailPage::Terminals)
+                .then(|| {
+                    div()
+                        .relative()
+                        .child(page(
+                            "page-terminals",
+                            Icon::Terminal,
+                            t!("Terminals").into(),
+                            TabRailPage::Terminals,
+                            cx,
+                        ))
+                        .when(super::terminal_pages::any_failed(bench), |page| {
+                            page.child(ui::corner_dot(Tokens::get(cx).danger, cx))
+                        })
                 }),
         )
         .children(bench.rail_pages().contains(&TabRailPage::Files).then(|| {
@@ -405,7 +413,12 @@ pub(super) fn scope_switch(bench: &Workbench, cx: &mut Context<Workbench>) -> im
         ),
         (Icon::Stack, SharedString::from(t!("All projects"))),
     ];
+    let org = (bench.project())
+        .filter(|project| project.org_project.is_some())
+        .and_then(|project| crate::org_projects::org_of(bench, project))
+        .map(|(id, name)| ui::org_mark(name, id, 13., cx).into_any_element());
     Segmented::new("scope", scope, usize::from(bench.rails.all_projects))
+        .mark(0, org)
         .waiting(1, waiting_elsewhere(bench))
         .on_select(cx.listener(|bench, all: &usize, _, cx| {
             bench.rails.all_projects = *all == 1;

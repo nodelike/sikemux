@@ -229,6 +229,8 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         recent.extend(other_hosts_line(bench, cx));
     }
     let quiet = rows.is_empty() && snoozed.is_empty();
+    let blocked = bench.no_chat_reason();
+    let press = (blocked.is_none()).then(|| (actions::NewChat::ID, t!("to start one")));
     let empty = (quiet && pinned.is_empty() && batons.is_empty() && recent.is_empty()).then(|| {
         let shown = (project.zip(other_host(bench)))
             .filter(|_| bench.filter_text().is_empty())
@@ -241,12 +243,7 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 ),
             });
         if let Some(title) = shown {
-            rail_empty(
-                Icon::Agent,
-                title,
-                Some((actions::NewChat::ID, t!("to start one"))),
-                cx,
-            )
+            rail_empty(Icon::Agent, title, press, cx)
         } else if project.is_none() {
             rail_empty(
                 Icon::Agent,
@@ -266,12 +263,7 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         } else if !bench.filter_text().is_empty() || tagged {
             rail_empty(Icon::Search, t!("No chats match"), None, cx)
         } else {
-            rail_empty(
-                Icon::Agent,
-                t!("No agents yet"),
-                Some((actions::NewChat::ID, t!("to start one"))),
-                cx,
-            )
+            rail_empty(Icon::Agent, t!("No chats yet"), press, cx)
         }
     });
     page_body()
@@ -299,7 +291,13 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                         cx,
                     )
                     .children(elsewhere_chip("new-chat-copy", bench, cx))
-                    .on_click(cx.listener(|bench, _, window, cx| bench.new_chat(window, cx))),
+                    .tip(blocked.clone())
+                    .map(|row| match blocked {
+                        Some(_) => row.disabled(),
+                        None => row.on_click(
+                            cx.listener(|bench, _, window, cx| bench.new_chat(window, cx)),
+                        ),
+                    }),
                 )
                 .child(div().mt(SPACE_2).child(scope_switch(bench, cx))),
         )

@@ -9,6 +9,7 @@ mod work;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{div, px, AnyElement, App, Context, Entity, IntoElement, ParentElement, Styled};
 use sikemux_view::playbook::{Playbook, RunsAlone};
+use sikemux_view::workspace::ProjectInfo;
 
 use self::automation::{automation_group, schedule};
 use self::general::{general_group, remove_footer};
@@ -37,12 +38,12 @@ pub(super) fn filter_count(
     }
     let mut hits = 0usize;
     let check_text = settings.check.read(cx).value().to_lowercase();
+    let kept_by_sikemux = (bench.project_at(folder)).is_some_and(ProjectInfo::kept_by_sikemux);
     let static_rows = [
         "name rename project".to_owned(),
-        format!("folder path {folder}"),
         "space".to_owned(),
         "browser profile".to_owned(),
-        "who lands agents you".to_owned(),
+        work::who_row(without_code(bench, folder)).to_owned(),
         "same for every project notifications limits quiet hours outbound host-wide".to_owned(),
         "trust graduate decide without asking".to_owned(),
         "remove from sikemux".to_owned(),
@@ -58,8 +59,9 @@ pub(super) fn filter_count(
         "landed means committed pushed merged",
         "language servers lsp trust",
     ];
+    hits += usize::from(!kept_by_sikemux && format!("folder path {folder}").contains(query));
     if without_code(bench, folder) {
-        hits += usize::from("repositories git attach".contains(query));
+        hits += usize::from(repos::NO_CODE_ROW.contains(query));
         hits += usize::from(!check_text.is_empty() && check_row.contains(query));
     } else {
         hits += code_rows.iter().filter(|hay| hay.contains(query)).count();
@@ -119,7 +121,11 @@ pub(super) fn page(
         groups.push(gutter_group(
             t!("General"),
             None,
-            t!("What it's called and where it lives on this host."),
+            if without_code {
+                t!("Its name and who can see it.")
+            } else {
+                t!("What it's called and where it lives on this host.")
+            },
             None,
             general_rows,
             wide,

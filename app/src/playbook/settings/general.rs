@@ -45,17 +45,6 @@ pub(super) fn general_group(
     }
 
     let kept_by_sikemux = project.is_some_and(ProjectInfo::kept_by_sikemux);
-    if kept_by_sikemux && match_row(query, "folder path") {
-        rows.push(setting_row(
-            t!("Folder"),
-            Some(t!("Kept by Sikemux. You never need to open it.").into()),
-            true,
-            narrow,
-            div().into_any_element(),
-            cx,
-        ));
-    }
-
     if !kept_by_sikemux && match_row(query, &format!("folder path {folder}")) {
         let copied = folder.to_owned();
         let copy_this = this.clone();

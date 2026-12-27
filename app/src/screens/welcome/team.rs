@@ -7,16 +7,16 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::org_catalog::OrgCatalogSyncParams;
-use sikemux_calls::params::NoParams;
 use sikemux_calls::usage::Step;
-use sikemux_view::prefs::PreferenceChange;
+use sikemux_view::prefs::{PreferenceChange, TabRailPage};
 use sikemux_view::workspace::ProjectInfo;
 
 use super::layout::Room;
 use super::nav::{activate, go, keep_press, leave, usable_agents};
 use super::{redraw, welcome_in, welcome_of, Stage, Stop, Welcome};
 use crate::core::Target;
-use crate::org_projects::{org_of, Access};
+use crate::hosts::Place;
+use crate::org_projects::{elsewhere, org_of, Access};
 use crate::theme::{self, Tokens};
 use crate::ui::{self, Clicks};
 use crate::workbench::Workbench;
@@ -30,29 +30,13 @@ pub(super) fn team_projects(bench: &Workbench) -> Vec<&ProjectInfo> {
         .collect()
 }
 
-/// Asks for the team's projects, and whether the team brings its own models.
+/// Asks for the team's projects.
 pub(super) fn read(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     if let Some(welcome) = welcome_of(bench) {
         welcome.joining = true;
         welcome.join_failed = false;
     }
     let here = Target::here(&bench.asks);
-    let models = here.request_typed::<call::ModelProviders>(NoParams {});
-    cx.spawn(async move |bench, cx| {
-        let models = models.await.unwrap_or_default();
-        let _ = bench.update(cx, |bench, cx| {
-            if let Some(welcome) = welcome_of(bench) {
-                welcome.team_models = Some(
-                    (models.into_iter())
-                        .filter(|provider| provider.connected)
-                        .filter_map(|provider| Some(provider.org?.id))
-                        .collect(),
-                );
-            }
-            redraw(bench, cx);
-        });
-    })
-    .detach();
     cx.spawn(async move |bench, cx| {
         let synced = here
             .request_typed::<call::OrgCatalogSync>(OrgCatalogSyncParams { org_id: None })
@@ -60,7 +44,8 @@ pub(super) fn read(bench: &mut Workbench, cx: &mut Context<Workbench>) {
         let _ = bench.update(cx, |bench, cx| {
             if let Some(welcome) = welcome_of(bench) {
                 welcome.joining = false;
-                welcome.join_failed = !synced.is_ok_and(|synced| synced.unread == 0);
+                welcome.join_failed = !synced.as_ref().is_ok_and(|synced| synced.unread == 0);
+                welcome.refused = synced.map(|synced| synced.forbidden).unwrap_or_default();
             }
             redraw(bench, cx);
         });
@@ -73,20 +58,15 @@ pub(super) fn settled(bench: &Workbench, welcome: &Welcome) -> bool {
     if team_projects(bench).is_empty() {
         return !welcome.joining;
     }
-    bench.agent_setup.found.is_some()
-        && (welcome.team_models.is_some() || !needs_agent(bench, welcome))
+    bench.agent_setup.found.is_some() || !needs_agent(bench, welcome)
 }
 
-/// Whether an agent still has to be set up here. A team with its own host or models brings one.
+/// Whether an agent still has to be set up here, as it does unless the team's own host runs the
+/// project.
 pub(super) fn needs_agent(bench: &Workbench, welcome: &Welcome) -> bool {
-    let org = (chosen_project(bench, welcome))
-        .and_then(|project| project.org_project.as_ref())
-        .map(|link| link.org_id.as_str());
-    let brought = org.is_some_and(|org| {
-        let models = (welcome.team_models.iter().flatten()).any(|known| known == org);
-        models || bench.org_host_answers(org)
-    });
-    usable_agents(bench) == 0 && !brought
+    usable_agents(bench) == 0
+        && !chosen_project(bench, welcome)
+            .is_some_and(|project| bench.org_host_ready(&Place::This, &project.id))
 }
 
 /// The project the person pointed at last, or the first one listed.
@@ -106,7 +86,11 @@ pub(super) fn finish(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     let Some(welcome) = welcome_in(bench) else {
         return;
     };
-    let Some(project) = chosen_project(bench, welcome).map(|project| project.id.clone()) else {
+    let Some((project, wants_code)) = chosen_project(bench, welcome).map(|project| {
+        let runs_here = bench.runs_there(&Place::This, &project.id);
+        let away = runs_here && elsewhere(project).next().is_some();
+        (project.id.clone(), away)
+    }) else {
         return;
     };
     let (required, agent) = (welcome.required, welcome.chosen.clone());
@@ -118,8 +102,11 @@ pub(super) fn finish(bench: &mut Workbench, cx: &mut Context<Workbench>) {
         crate::settings::set(bench, PreferenceChange::LastAgentType(agent));
     }
     leave(bench, cx);
-    bench.activate_project(&project);
-    bench.open_project_settings(&project);
+    bench.activate_project(&project, cx);
+    match wants_code {
+        true => bench.open_project_settings(&project),
+        false => bench.open_rail_on(TabRailPage::Agents, cx),
+    }
 }
 
 fn project_row(
@@ -179,6 +166,26 @@ fn project_row(
         .into_any_element()
 }
 
+/// Says which organizations kept their projects from the person.
+fn refused_words(orgs: &[String]) -> String {
+    t!(
+        "You don't have access to projects in {orgs}.",
+        orgs = orgs.join(", ")
+    )
+}
+
+fn note(words: AnyElement, room: Room, t: &Tokens) -> AnyElement {
+    div()
+        .min_h(px(room.row_height()))
+        .px(px(room.list_edge()))
+        .flex()
+        .items_center()
+        .text_size(theme::ui_text(room.fit(15., 12.5)))
+        .text_color(t.text_tertiary)
+        .child(div().flex_1().min_w_0().child(words))
+        .into_any_element()
+}
+
 pub(super) fn team_pane(
     bench: &Workbench,
     welcome: &Welcome,
@@ -195,25 +202,21 @@ pub(super) fn team_pane(
         })
         .collect();
     if rows.is_empty() {
+        let refused = (!welcome.refused.is_empty()).then(|| refused_words(&welcome.refused));
         let words = match (welcome.joining, welcome.join_failed) {
             (true, _) => {
                 ui::shimmer::shimmer("welcome-team-looking", t!("Getting your team's projects…"))
                     .into_any_element()
             }
             (false, true) => t!("Couldn't get your team's projects.").into_any_element(),
-            (false, false) => t!("No projects are shared with you yet.").into_any_element(),
-        };
-        rows.push(
-            div()
-                .h(px(room.row_height()))
-                .px(px(room.list_edge()))
-                .flex()
-                .items_center()
-                .text_size(theme::ui_text(room.fit(15., 12.5)))
-                .text_color(t.text_tertiary)
-                .child(words)
+            (false, false) => refused
+                .unwrap_or_else(|| t!("No projects are shared with you yet.").to_owned())
                 .into_any_element(),
-        );
+        };
+        rows.push(note(words, room, &t));
+    } else if !welcome.refused.is_empty() {
+        let words = refused_words(&welcome.refused).into_any_element();
+        rows.push(note(words, room, &t));
     }
     div()
         .size_full()

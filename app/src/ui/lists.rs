@@ -57,6 +57,7 @@ pub struct Row {
     /// What shows in place of the title, such as a field while it is edited.
     title_view: Option<AnyElement>,
     quiet: bool,
+    disabled: bool,
     bold: bool,
     chosen: bool,
     held: bool,
@@ -88,6 +89,7 @@ impl Row {
             title: title.into(),
             title_view: None,
             quiet: false,
+            disabled: false,
             bold: false,
             chosen: false,
             held: false,
@@ -112,6 +114,12 @@ impl Row {
     pub fn mark(mut self, slot: f32, mark: impl IntoElement) -> Self {
         self.slot = slot;
         self.mark = Some(mark.into_any_element());
+        self
+    }
+
+    /// Dims the row and leaves it unlit under the pointer.
+    pub fn disabled(mut self) -> Self {
+        self.disabled = true;
         self
     }
 
@@ -232,7 +240,7 @@ impl RenderOnce for Row {
         let hovered = ElementId::NamedChild(Arc::new(self.id.clone()), "hover".into());
         let lit = motion::follow(
             hovered,
-            if (over || self.held) && !self.chosen {
+            if (over || self.held) && !self.chosen && !self.disabled {
                 1.
             } else {
                 0.
@@ -290,6 +298,7 @@ impl RenderOnce for Row {
             .rounded(radius_2())
             .text_color(ink)
             .bg(tint)
+            .when(self.disabled, |row| row.opacity(0.5))
             .on_hover(keep_over)
             .when_some(self.tip, |row, tip| row.tooltip(super::tooltip(tip)))
             .when_some(on_click, |row, handler| {

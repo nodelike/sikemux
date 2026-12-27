@@ -614,6 +614,8 @@ pub struct Segmented {
     /// What each choice does, in a line, shown over it.
     tooltips: Vec<SharedString>,
     icons_only: bool,
+    /// Drawn in place of the icon of the choice at an index.
+    mark: Option<(usize, AnyElement)>,
 }
 
 impl Segmented {
@@ -638,6 +640,7 @@ impl Segmented {
             slot: 50.,
             tooltips: Vec::new(),
             icons_only: false,
+            mark: None,
         }
     }
 
@@ -663,6 +666,7 @@ impl Segmented {
             slot: 50.,
             tooltips: Vec::new(),
             icons_only: false,
+            mark: None,
         }
     }
 
@@ -681,6 +685,12 @@ impl Segmented {
     /// Marks the choice at `index` with a dot, saying `why` over it.
     pub fn marked(mut self, index: usize, why: Option<impl Into<SharedString>>) -> Self {
         self.marked = why.map(|why| (index, why.into()));
+        self
+    }
+
+    /// Draws `mark` in place of the icon of the choice at `index`.
+    pub fn mark(mut self, index: usize, mark: Option<AnyElement>) -> Self {
+        self.mark = mark.map(|mark| (index, mark));
         self
     }
 
@@ -821,6 +831,7 @@ impl RenderOnce for Segmented {
         let waiting = self.waiting;
         let (marked, tooltips) = (self.marked, self.tooltips);
         let icons_only = self.icons_only;
+        let mut mark = self.mark;
         div()
             .id(self.id)
             .flex()
@@ -839,6 +850,8 @@ impl RenderOnce for Segmented {
                     .enumerate()
                     .map(|(index, (glyph, label, count))| {
                         let chosen = index == self.selected;
+                        let mark = mark.take_if(|(at, _)| *at == index).map(|(_, mark)| mark);
+                        let glyph = glyph.filter(|_| mark.is_none());
                         let on_select = on_select.clone();
                         let why = (marked.as_ref())
                             .filter(|(at, _)| *at == index)
@@ -856,7 +869,9 @@ impl RenderOnce for Segmented {
                             .group(GROUP)
                             .selected(chosen)
                             .accessibility_label(label.clone())
-                            .when(glyph.is_some(), |segment| segment.flex_1())
+                            .when(glyph.is_some() || mark.is_some(), |segment| {
+                                segment.flex_1()
+                            })
                             .h_full()
                             .px(SPACE_2)
                             .flex()
@@ -875,6 +890,7 @@ impl RenderOnce for Segmented {
                             .when_some(tip, |segment, tip: SharedString| {
                                 segment.tooltip(super::tooltip(tip))
                             })
+                            .children(mark)
                             .children(glyph.map(|glyph| {
                                 if glyph.is_picture() {
                                     super::picture(glyph, 13., ink(chosen))
