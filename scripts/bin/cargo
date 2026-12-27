@@ -6,8 +6,11 @@ Cargo wrapper (put scripts/bin first on PATH; Makefile does this automatically):
 - Paces concurrent builds by free memory (5-20s admission gap, paused under macOS/Linux
   memory pressure, capped to 1 concurrent run on <=8 GiB hosts); queued runs start on
   their own, so never wait with sleep or pgrep.
-- Agent runs drop dev debuginfo (CARGO_PROFILE_DEV_DEBUG=0, matching CI) and execute at
-  utility priority (taskpolicy -c utility) to cut per-worktree disk and keep the app smooth.
+- Both interactive and agent dev runs default to CARGO_PROFILE_DEV_DEBUG=0 (matching
+  CI and Cargo.toml) so human and agent builds share warm caches; agent runs execute at
+  utility priority (taskpolicy -c utility) on macOS to keep the app smooth.
+- Under kache, enables adaptive incremental for edited leaf crates and executable caching
+  on macOS/Linux (unless explicitly overridden by env).
 - Env: SIKEMUX_CARGO_RUNS overrides concurrency; SIKEMUX_CARGO_PRIORITY=final|normal
   controls queue priority (clippy/test/nextest default to final, jumping up to 15m ahead).
 """
@@ -413,6 +416,30 @@ def run(command, env, slot, runs_programs):
     return 128 - code if code < 0 else code
 
 
+def configure_cache_env(env, platform, uid=None, xdg_runtime=None):
+    wrapper_name = os.path.basename(env.get("RUSTC_WRAPPER", ""))
+    if wrapper_name == "kache":
+        # Adaptive incremental keeps unchanged deps on kache while edited leaf crates build
+        # incrementally in target/*/incremental.kache-auto/v2 (pruned by stale_builds).
+        env.setdefault("KACHE_ADAPTIVE_INCREMENTAL", "1")
+        if platform != "win32":
+            # Build scripts, test binaries, and executables share warm cache across worktrees.
+            env.setdefault("KACHE_CACHE_EXECUTABLES", "1")
+    elif wrapper_name == "sccache":
+        # sccache cannot cache incremental builds, which also bloat target/debug/incremental.
+        env.setdefault("CARGO_INCREMENTAL", "0")
+        if platform.startswith("linux") and "SCCACHE_SERVER_UDS" not in env and uid is not None:
+            # Agent TMPDIRs on Linux live under ~/.local/share/.../temp/agent-<hex> (~96 bytes),
+            # which exceeds Linux's 108-byte Unix socket sun_path limit when sccache puts its UDS there.
+            uds = default_sccache_uds(platform, uid, xdg_runtime)
+            if uds:
+                env["SCCACHE_SERVER_UDS"] = uds
+    # Unify interactive and agent dev debug profile keys with CI so both share warm caches;
+    # set CARGO_PROFILE_DEV_DEBUG=line-tables-only when you need source lines in a debugger.
+    env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
+    return wrapper_name
+
+
 def main():
     args = sys.argv[1:]
     path = path_without_this_folder()
@@ -436,30 +463,11 @@ def main():
     cache = next(filter(None, (shutil.which(name, path=path) for name in COMPILER_CACHES)), None)
     if cache and "RUSTC_WRAPPER" not in env:
         env["RUSTC_WRAPPER"] = cache
-    wrapper_name = os.path.basename(env.get("RUSTC_WRAPPER", ""))
-    if wrapper_name == "kache":
-        # kache's own copies of each crate's incremental state in target/*/incremental.kache-auto
-        # go only after 30 days unused, and reached 86 GB in the main checkout.
-        env.setdefault("KACHE_ADAPTIVE_INCREMENTAL", "0")
-        # Final binaries and test executables are 450-880 MB each with near-zero reuse across
-        # branches, pushing kache past its 20 GiB cap and into 2-hour GC backoff.
-        env.setdefault("KACHE_CACHE_EXECUTABLES", "0")
-    elif wrapper_name == "sccache":
-        # sccache cannot cache incremental builds, which also bloat target/debug/incremental.
-        env.setdefault("CARGO_INCREMENTAL", "0")
-        if sys.platform.startswith("linux") and "SCCACHE_SERVER_UDS" not in env:
-            # Agent TMPDIRs on Linux live under ~/.local/share/.../temp/agent-<hex> (~96 bytes),
-            # which exceeds Linux's 108-byte Unix socket sun_path limit when sccache puts its UDS there.
-            xdg_runtime = env.get("XDG_RUNTIME_DIR")
-            if xdg_runtime and not os.path.isdir(xdg_runtime):
-                xdg_runtime = None
-            uds = default_sccache_uds(sys.platform, os.getuid(), xdg_runtime)
-            if uds:
-                env["SCCACHE_SERVER_UDS"] = uds
-    if "SIKEMUX_AGENT_ID" in env:
-        # Match CI (CARGO_PROFILE_DEV_DEBUG=0): eliminates macOS .rcgu.o split-debuginfo bloat
-        # and cuts workspace .rlib size while keeping third-party kache keys shared with make dev.
-        env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
+    xdg_runtime = env.get("XDG_RUNTIME_DIR")
+    if xdg_runtime and not os.path.isdir(xdg_runtime):
+        xdg_runtime = None
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    wrapper_name = configure_cache_env(env, sys.platform, uid, xdg_runtime)
     policy = shutil.which("taskpolicy") if sys.platform == "darwin" and "SIKEMUX_AGENT_ID" in env else None
     if policy:
         command = [policy, "-c", "utility", *command]

@@ -75,8 +75,8 @@ max_age_secs = max(0.0, float(sys.argv[2]) * 3600.0)
 max_bytes = max(0, int(float(sys.argv[3]) * 1_000_000_000))
 now = time.time()
 
-PROFILE_MARKERS = ("deps", ".fingerprint", "incremental", "build", "examples")
-INTERMEDIATE_DIRS = ("deps", "incremental", "build", ".fingerprint", "examples")
+PROFILE_MARKERS = ("deps", ".fingerprint", "incremental", "incremental.kache-auto", "build", "examples")
+INTERMEDIATE_DIRS = ("deps", "incremental", "incremental.kache-auto", "build", ".fingerprint", "examples")
 
 
 def safe_lstat(path: Path):
@@ -339,6 +339,7 @@ try:
             freed += prune_unit_dir(profile / "examples")
             freed += prune_subdir_entries(profile / "build")
             freed += prune_subdir_entries(profile / "incremental")
+            freed += prune_subdir_entries(profile / "incremental.kache-auto" / "v2")
             freed += trim_fingerprints(profile)
 
     if max_bytes > 0:
