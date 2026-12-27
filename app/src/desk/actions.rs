@@ -79,7 +79,9 @@ impl Workbench {
                 self.desks.read(cx).rearm_snips();
                 self.show_pins(cx);
                 self.sync_page_find(cx);
+                self.follow_login_sites(cx);
             }
+            Heard::LoginOffer { tab, offer } => self.login_offer_changed(tab, offer, window, cx),
             Heard::Pinned(agent, tab, pin) => self.pinned(&agent, tab, pin, cx),
             Heard::DraftPinned(agent, tab, pin) => self.draft_pinned(&agent, tab, pin, cx),
             Heard::ElementPicked(agent, tab, element) => {

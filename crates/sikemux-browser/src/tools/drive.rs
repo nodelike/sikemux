@@ -949,7 +949,8 @@ impl<'a> DriveBackend for LiveBackend<'a> {
         }
         Box::pin(async move {
             let tab_hint = requested_tab(&params).map(str::to_owned);
-            let mut acting = ActingGuard::new(self.manager, self.agent_id);
+            let mut acting = ActingGuard::new(self.manager, self.agent_id)
+                .watching(only_watches(&method, &params));
             if !manages_own_acting(&method, &params) {
                 let reloading = self
                     .manager

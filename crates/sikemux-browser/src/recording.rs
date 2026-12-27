@@ -499,8 +499,13 @@ async fn film(
         let Ok((resolved_id, view)) = manager.tab_view(&agent_id, tab_id.as_deref()) else {
             return None;
         };
-        *current_tab.locked() = resolved_id;
         let (reply, arrived) = tokio::sync::oneshot::channel();
+        // No frame is taken while the person types a password; the film picks up after.
+        if manager.is_signing_in(&resolved_id) {
+            let _ = reply.send(None);
+            return Some(arrived);
+        }
+        *current_tab.locked() = resolved_id;
         let capture_queue = Arc::clone(&queue);
         view.run(move |webview| {
             if capture_queue.is_stopped() {

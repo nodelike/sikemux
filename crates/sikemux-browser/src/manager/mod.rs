@@ -253,6 +253,9 @@ pub(crate) struct TabFacts {
     /// Single live password currently being typed in this tab (replaced on each keystroke,
     /// cleared on blur/submit/navigation); prevents incremental prefix pollution.
     pub(crate) active_typing_secret: Option<zeroize::Zeroizing<String>>,
+    /// The mark of the latest agent call that can change this tab's fields. A call that only
+    /// watches the page (a plain `browser.wait`) leaves it empty.
+    pub(crate) agent_input: Option<u64>,
 }
 
 pub struct BrowserManager {
@@ -438,11 +441,31 @@ impl BrowserManager {
         }
     }
 
-    pub(crate) fn is_tab_agent_acting(&self, tab_id: &str) -> bool {
-        self.agents
+    pub(crate) fn mark_agent_input(&self, tab_id: &str, mark: u64) {
+        self.tabs
             .locked()
-            .values()
-            .any(|agent| agent.strip.acting.contains_key(tab_id))
+            .entry(tab_id.to_owned())
+            .or_default()
+            .agent_input = Some(mark);
+    }
+
+    pub(crate) fn release_agent_input(&self, marks: &[(String, u64)]) {
+        let mut tabs = self.tabs.locked();
+        for (tab, mark) in marks {
+            if let Some(facts) = tabs.get_mut(tab) {
+                if facts.agent_input == Some(*mark) {
+                    facts.agent_input = None;
+                }
+            }
+        }
+    }
+
+    /// True while an agent call that can change `tab_id`'s fields is running or just ended.
+    pub(crate) fn is_tab_agent_input(&self, tab_id: &str) -> bool {
+        self.tabs
+            .locked()
+            .get(tab_id)
+            .is_some_and(|facts| facts.agent_input.is_some())
     }
 
     /// Returns pre-expanded, longest-first deduplicated redaction tokens for `tab_id` (or all
@@ -509,6 +532,26 @@ impl BrowserManager {
         self.apply_login_actions(tab_id, actions);
     }
 
+    /// Puts a login offer on `tab_id` without a sign-in, for the film's staged shots.
+    pub fn stage_login_offer(
+        &self,
+        tab_id: &str,
+        site: &str,
+        title: &str,
+        username: &str,
+        password: &str,
+    ) {
+        let actions = self.login.stage_offer(
+            tab_id,
+            site,
+            title,
+            username,
+            zeroize::Zeroizing::new(password.to_owned()),
+            std::time::Instant::now(),
+        );
+        self.apply_login_actions(tab_id, actions);
+    }
+
     /// True while the person is actively typing a password in `tab_id`.
     pub fn is_signing_in(&self, tab_id: &str) -> bool {
         self.login.is_signing_in(tab_id, std::time::Instant::now())
@@ -558,7 +601,7 @@ impl BrowserManager {
             is_private,
         };
         let last_human_key = crate::person::last_typed_at(tab_id);
-        let agent_acting = self.is_tab_agent_acting(tab_id);
+        let agent_acting = self.is_tab_agent_input(tab_id);
         let actions = self.login.handle_message(
             &ctx,
             payload,

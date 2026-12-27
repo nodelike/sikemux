@@ -713,6 +713,37 @@ impl LoginCaptureStore {
     pub(crate) fn complete_offer(&self, tab_id: &str, offer_id: &str) -> LoginActions {
         self.dismiss_offer(tab_id, Some(offer_id))
     }
+
+    /// Puts an offer on `tab_id` as a finished sign-in would, for the film's staged shots.
+    pub(crate) fn stage_offer(
+        &self,
+        tab_id: &str,
+        site: &str,
+        title: &str,
+        username: &str,
+        password: Zeroizing<String>,
+        now: Instant,
+    ) -> LoginActions {
+        let mut actions = LoginActions::default();
+        let mut tabs = self.tabs.locked();
+        let state = tabs.entry(tab_id.to_owned()).or_default();
+        let gen = state.bump_settle_gen();
+        state.submitted = Some(SubmittedLogin {
+            id: format!("staged-{gen}"),
+            site: site.to_owned(),
+            page_site: site.to_owned(),
+            return_site: None,
+            username: username.to_owned(),
+            password,
+            title: title.to_owned(),
+            saw_navigation: true,
+            waiting_2fa: false,
+            password_gone_since: None,
+            settle_gen: gen,
+        });
+        promote_submitted_to_offer(state, tab_id, now, &mut actions);
+        actions
+    }
 }
 
 fn promote_submitted_to_offer(

@@ -7,6 +7,7 @@ mod dialog;
 mod downloads;
 mod engine;
 mod find;
+mod login;
 mod pages;
 mod pins;
 mod render;
@@ -130,6 +131,7 @@ pub struct Desks {
     pub(crate) told: mpsc::UnboundedSender<Heard>,
     /// Recent blind-fill or blind-upload notices per agent desk, shown as a subtle chrome pill.
     pub(crate) blind_fills: HashMap<String, BlindFillBadge>,
+    pub(crate) logins: login::Logins,
     /// The desks in snip mode.
     snips: HashMap<String, snip::Snipper>,
     /// Pictures of pages at other widths, which All shows beside the live page.
@@ -413,6 +415,11 @@ pub(crate) enum Heard {
         label: String,
         upload: bool,
     },
+    /// A login the person typed in `tab` waits to be saved, or stopped waiting. Never the password.
+    LoginOffer {
+        tab: String,
+        offer: Option<sikemux_browser::LoginOfferMeta>,
+    },
     ArtifactShown {
         agent: String,
         turn_to_pages: bool,
@@ -525,6 +532,7 @@ impl Desks {
             hearing,
             told: heard,
             blind_fills: HashMap::new(),
+            logins: login::Logins::default(),
             snips: HashMap::new(),
             pictures: width::Pictures::default(),
             pins_shown: pins::PinsShown::default(),
