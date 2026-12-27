@@ -169,7 +169,7 @@ pub(crate) fn permission_ask(payload: &Value) -> Option<PermissionAsk> {
     let mut call = tools::call(tool_call);
     if call.title.is_empty() {
         call.title = "Agent tool".into();
-        call = call.with_row();
+        call = call.with_row_from(tool_call.get("rawInput"));
     }
     let options = payload
         .get("options")?

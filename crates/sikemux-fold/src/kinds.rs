@@ -43,6 +43,7 @@ pub(super) fn kind(
     args: &Map<String, Value>,
     action: ToolAction,
     server: Option<&str>,
+    full_input: Option<&Value>,
 ) -> Kind {
     let called = sikemux_tool_of(&tool.title, tool.raw_input.as_ref(), args);
     let is_ours_spec = |candidate: &str| {
@@ -72,7 +73,7 @@ pub(super) fn kind(
     if HOUSEKEEPING.contains(&name) || setup {
         return plain(ToolFamily::Housekeeping, ToolIntent::Use);
     }
-    if let Some(kind) = named(name, tool, args) {
+    if let Some(kind) = named(name, tool, args, full_input) {
         return kind;
     }
     if let Some(server) = server.filter(|_| ours.is_none()) {
@@ -96,7 +97,7 @@ pub(super) fn kind(
         return plain(ToolFamily::Other, intent);
     }
     match action {
-        ToolAction::Execute => command(tool),
+        ToolAction::Execute => command(tool, full_input),
         ToolAction::Read if tool.path.as_deref().is_some_and(is_picture) => {
             plain(ToolFamily::Files, ToolIntent::View)
         }
@@ -117,7 +118,12 @@ pub(super) fn kind(
 }
 
 /// A tool known by its name: ours, an agent's own, or Claude's browser's.
-fn named(name: &str, tool: &ToolCall, args: &Map<String, Value>) -> Option<Kind> {
+fn named(
+    name: &str,
+    tool: &ToolCall,
+    args: &Map<String, Value>,
+    full_input: Option<&Value>,
+) -> Option<Kind> {
     use ToolFamily as F;
     use ToolIntent as I;
     let arg = |key: &str| {
@@ -137,7 +143,7 @@ fn named(name: &str, tool: &ToolCall, args: &Map<String, Value>) -> Option<Kind>
         (!text.is_empty()).then(|| text.to_owned())
     };
     let (family, intent, subject) = match name {
-        "Bash" | "PowerShell" => return Some(command(tool)),
+        "Bash" | "PowerShell" => return Some(command(tool, full_input)),
         "WebSearch" | "search_web" => (F::Web, I::Search, arg("query")),
         "WebFetch" => (F::Web, I::Fetch, None),
         "Write" | "write_file" => (F::Files, I::Write, None),
@@ -345,21 +351,29 @@ fn service_intent(name: &str) -> ToolIntent {
 }
 
 /// A shell command by what it does: reading, searching, listing, testing, building, git.
-pub(super) fn command(tool: &ToolCall) -> Kind {
-    let typed = typed_command(tool);
-    let (intent, subject) = typed
-        .as_deref()
-        .map_or((ToolIntent::Run, None), command_intent);
+pub(super) fn command(tool: &ToolCall, full_input: Option<&Value>) -> Kind {
+    let typed = typed_command(tool, full_input);
+    let selected = typed.as_deref().and_then(primary_step);
+    let (intent, subject) = selected
+        .as_ref()
+        .map_or((ToolIntent::Run, None), |selected| {
+            step_intent(&selected.step.words)
+        });
+    let within = selected
+        .as_ref()
+        .and_then(|selected| step_within(&selected.step.words));
     Kind {
         family: ToolFamily::Shell,
         intent,
         subject,
-        within: typed.as_deref().and_then(command_within),
+        within,
     }
 }
 
-pub(super) fn typed_command(tool: &ToolCall) -> Option<String> {
-    let input = tool.raw_input.as_ref().and_then(Value::as_object);
+pub(super) fn typed_command(tool: &ToolCall, full_input: Option<&Value>) -> Option<String> {
+    let input = full_input
+        .or(tool.raw_input.as_ref())
+        .and_then(Value::as_object);
     match input.and_then(|input| input.get("command")) {
         Some(Value::String(command)) => Some(command.clone()),
         Some(Value::Array(words)) => {
@@ -377,29 +391,1368 @@ pub(super) fn typed_command(tool: &ToolCall) -> Option<String> {
     }
 }
 
-/// The step of a command that does its work: its first that is not a `cd` or a setting, up to
-/// any pipe.
-fn first_step(command: &str) -> Option<Vec<String>> {
-    let line = command.lines().next().unwrap_or_default();
-    line.split("&&")
-        .flat_map(|part| part.split(';'))
-        .flat_map(|part| part.split("||"))
-        .map(|step| step.split('|').next().unwrap_or_default())
-        .map(words)
-        .map(|words| without_prefixes(&words))
-        .find(|words| {
-            words.first().is_some_and(|first| {
-                !matches!(
-                    first.as_str(),
-                    "cd" | "export" | "set" | "source" | "." | "pushd"
-                )
-            })
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum StepPriority {
+    Setup,
+    Trivial,
+    Inspect,
+    General,
+    Primary,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Frame {
+    SingleQuote,
+    DoubleQuote,
+    DollarParen,
+    Paren,
+    Brace,
+    Backtick,
+}
+
+struct Token {
+    value: String,
+    raw: String,
+}
+
+struct Step {
+    words: Vec<String>,
+    display: String,
+    priority: StepPriority,
+}
+
+struct SelectedStep {
+    step: Step,
+    compound: bool,
+    others: usize,
+}
+
+/// The step of a command that does its main work: long-running build, test, lint or git
+/// actions win over setup and quick inspection steps in compound chains.
+fn primary_step(command: &str) -> Option<SelectedStep> {
+    let mut steps = Vec::new();
+    collect_steps(command, 0, &mut steps);
+    let compound = steps.len() > 1;
+    let best_idx = steps
+        .iter()
+        .enumerate()
+        .filter(|(_, step)| step.priority > StepPriority::Setup && !step.words.is_empty())
+        .fold(
+            None::<(usize, StepPriority)>,
+            |best, (idx, step)| match best {
+                Some((_, best_prio)) if best_prio >= step.priority => best,
+                _ => Some((idx, step.priority)),
+            },
+        )
+        .map(|(idx, _)| idx)?;
+    let others = steps
+        .iter()
+        .enumerate()
+        .filter(|&(idx, step)| idx != best_idx && step.priority >= StepPriority::Inspect)
+        .count();
+    let step = steps.swap_remove(best_idx);
+    Some(SelectedStep {
+        step,
+        compound,
+        others,
+    })
+}
+
+fn collect_steps(command: &str, depth: usize, out: &mut Vec<Step>) {
+    const MAX_GROUP_DEPTH: usize = 8;
+    for segment in split_list(command) {
+        let stages = split_pipeline(&segment);
+        if stages.len() == 1 && depth < MAX_GROUP_DEPTH {
+            if let Some(inner) = stages.first().and_then(|stage| unwrap_group(stage)) {
+                collect_steps(inner, depth + 1, out);
+                continue;
+            }
+        }
+        if let Some(step) = best_pipeline_step(&stages, depth) {
+            out.push(step);
+        }
+    }
+}
+
+fn best_pipeline_step(stages: &[String], depth: usize) -> Option<Step> {
+    const MAX_GROUP_DEPTH: usize = 8;
+    let mut best: Option<Step> = None;
+    for stage in stages {
+        let candidate = if depth < MAX_GROUP_DEPTH {
+            if let Some(inner) = unwrap_group(stage) {
+                let mut inner_steps = Vec::new();
+                collect_steps(inner, depth + 1, &mut inner_steps);
+                inner_steps
+                    .into_iter()
+                    .fold(None::<Step>, |acc, step| match &acc {
+                        Some(best) if best.priority >= step.priority => acc,
+                        _ => Some(step),
+                    })
+            } else {
+                parse_stage(stage)
+            }
+        } else {
+            parse_stage(stage)
+        };
+        if let Some(step) = candidate {
+            let take = match &best {
+                None => true,
+                Some(current) => step.priority > current.priority,
+            };
+            if take {
+                best = Some(step);
+            }
+        }
+    }
+    best
+}
+
+fn parse_stage(stage: &str) -> Option<Step> {
+    let tokens = tokenize_stage(stage);
+    if tokens.is_empty() {
+        return None;
+    }
+    let trimmed = without_prefixes(&tokens);
+    let words: Vec<String> = trimmed.iter().map(|token| token.value.clone()).collect();
+    let display = trimmed
+        .iter()
+        .map(|token| token.raw.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let priority = step_priority(&words);
+    Some(Step {
+        words,
+        display,
+        priority,
+    })
+}
+
+/// Splits a shell script on top-level `&&`, `||`, `;`, `&`, and newlines while respecting
+/// quotes, escapes, `$(...)`, backticks, subshells, brace groups, comments, and heredocs.
+fn split_list(command: &str) -> Vec<String> {
+    let chars: Vec<(usize, char)> = command.char_indices().collect();
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
+    let mut token_start = true;
+    let mut prev_char: Option<char> = None;
+    let mut i = 0;
+
+    let flush = |current: &mut String,
+                 out: &mut Vec<String>,
+                 token_start: &mut bool,
+                 prev_char: &mut Option<char>| {
+        let trimmed = current.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+        current.clear();
+        *token_start = true;
+        *prev_char = None;
+    };
+
+    while let Some(&(_, c)) = chars.get(i) {
+        let next = chars.get(i + 1).map(|&(_, ch)| ch);
+        let top = stack.last().copied();
+
+        if top == Some(Frame::SingleQuote) {
+            current.push(c);
+            if c == '\'' {
+                stack.pop();
+            }
+            token_start = false;
+            prev_char = Some(c);
+            i += 1;
+            continue;
+        }
+
+        if c == '\\' {
+            if next == Some('\n') {
+                i += 2;
+                continue;
+            }
+            if next == Some('\r') && chars.get(i + 2).map(|&(_, ch)| ch) == Some('\n') {
+                i += 3;
+                continue;
+            }
+            current.push(c);
+            if let Some(escaped) = next {
+                current.push(escaped);
+                prev_char = Some(escaped);
+                i += 2;
+            } else {
+                prev_char = Some('\\');
+                i += 1;
+            }
+            token_start = false;
+            continue;
+        }
+
+        if top == Some(Frame::DoubleQuote) {
+            if c == '"' {
+                stack.pop();
+                current.push(c);
+                token_start = false;
+                prev_char = Some(c);
+                i += 1;
+                continue;
+            }
+            if c == '$' && next == Some('(') {
+                stack.push(Frame::DollarParen);
+                current.push('$');
+                current.push('(');
+                token_start = true;
+                prev_char = Some('(');
+                i += 2;
+                continue;
+            }
+            if c == '`' {
+                stack.push(Frame::Backtick);
+                current.push(c);
+                token_start = true;
+                prev_char = Some(c);
+                i += 1;
+                continue;
+            }
+            current.push(c);
+            token_start = false;
+            prev_char = Some(c);
+            i += 1;
+            continue;
+        }
+
+        if top == Some(Frame::Backtick) {
+            if c == '`' {
+                stack.pop();
+            }
+            current.push(c);
+            token_start = false;
+            prev_char = Some(c);
+            i += 1;
+            continue;
+        }
+
+        if c == '#' && token_start {
+            while chars.get(i).is_some_and(|&(_, ch)| ch != '\n') {
+                i += 1;
+            }
+            continue;
+        }
+
+        match c {
+            '\'' => {
+                stack.push(Frame::SingleQuote);
+                current.push(c);
+                token_start = false;
+                prev_char = Some(c);
+                i += 1;
+                continue;
+            }
+            '"' => {
+                stack.push(Frame::DoubleQuote);
+                current.push(c);
+                token_start = false;
+                prev_char = Some(c);
+                i += 1;
+                continue;
+            }
+            '`' => {
+                stack.push(Frame::Backtick);
+                current.push(c);
+                token_start = true;
+                prev_char = Some(c);
+                i += 1;
+                continue;
+            }
+            '$' if next == Some('(') => {
+                stack.push(Frame::DollarParen);
+                current.push('$');
+                current.push('(');
+                token_start = true;
+                prev_char = Some('(');
+                i += 2;
+                continue;
+            }
+            '(' => {
+                stack.push(Frame::Paren);
+                current.push(c);
+                token_start = true;
+                prev_char = Some(c);
+                i += 1;
+                continue;
+            }
+            ')' => {
+                if matches!(top, Some(Frame::DollarParen | Frame::Paren)) {
+                    stack.pop();
+                }
+                current.push(c);
+                token_start = false;
+                prev_char = Some(c);
+                i += 1;
+                continue;
+            }
+            '{' if token_start && next.is_some_and(|ch| ch.is_whitespace()) => {
+                stack.push(Frame::Brace);
+                current.push(c);
+                token_start = true;
+                prev_char = Some(c);
+                i += 1;
+                continue;
+            }
+            '}' if top == Some(Frame::Brace) && token_start => {
+                stack.pop();
+                current.push(c);
+                token_start = false;
+                prev_char = Some(c);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        if stack.is_empty() {
+            if c == '<' && next == Some('<') && chars.get(i + 2).map(|&(_, ch)| ch) != Some('<') {
+                current.push('<');
+                current.push('<');
+                i += 2;
+                let strip_tabs = if chars.get(i).map(|&(_, ch)| ch) == Some('-') {
+                    current.push('-');
+                    i += 1;
+                    true
+                } else {
+                    false
+                };
+                while let Some(&(_, ch)) = chars.get(i) {
+                    if !matches!(ch, ' ' | '\t') {
+                        break;
+                    }
+                    current.push(ch);
+                    i += 1;
+                }
+                let mut delim = String::new();
+                let mut delim_quote: Option<char> = None;
+                while let Some(&(_, ch)) = chars.get(i) {
+                    match (delim_quote, ch) {
+                        (Some(open), ch) if ch == open => {
+                            current.push(ch);
+                            delim_quote = None;
+                            i += 1;
+                        }
+                        (Some(_), ch) => {
+                            current.push(ch);
+                            delim.push(ch);
+                            i += 1;
+                        }
+                        (None, '\'' | '"') => {
+                            current.push(ch);
+                            delim_quote = Some(ch);
+                            i += 1;
+                        }
+                        (None, '\\') => {
+                            current.push('\\');
+                            if let Some(&(_, esc)) = chars.get(i + 1) {
+                                current.push(esc);
+                                delim.push(esc);
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        (None, ch)
+                            if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '<' | '>') =>
+                        {
+                            break;
+                        }
+                        (None, ch) => {
+                            current.push(ch);
+                            delim.push(ch);
+                            i += 1;
+                        }
+                    }
+                }
+                if !delim.is_empty() {
+                    heredocs.push((delim, strip_tabs));
+                }
+                token_start = false;
+                prev_char = None;
+                continue;
+            }
+
+            match c {
+                ';' => {
+                    flush(&mut current, &mut out, &mut token_start, &mut prev_char);
+                    i += 1;
+                    continue;
+                }
+                '\n' => {
+                    flush(&mut current, &mut out, &mut token_start, &mut prev_char);
+                    i += 1;
+                    for (delim, strip_tabs) in heredocs.drain(..) {
+                        while let Some(&(line_start, _)) = chars.get(i) {
+                            while chars.get(i).is_some_and(|&(_, ch)| ch != '\n') {
+                                i += 1;
+                            }
+                            let line_end = chars.get(i).map_or(command.len(), |&(pos, _)| pos);
+                            if i < chars.len() {
+                                i += 1;
+                            }
+                            let line = command
+                                .get(line_start..line_end)
+                                .unwrap_or_default()
+                                .trim_end_matches('\r');
+                            let check = if strip_tabs {
+                                line.trim_start_matches('\t')
+                            } else {
+                                line
+                            };
+                            if check == delim {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                '&' if next == Some('&') => {
+                    flush(&mut current, &mut out, &mut token_start, &mut prev_char);
+                    i += 2;
+                    continue;
+                }
+                '&' if next != Some('>') && !matches!(prev_char, Some('>' | '<' | '|')) => {
+                    flush(&mut current, &mut out, &mut token_start, &mut prev_char);
+                    i += 1;
+                    continue;
+                }
+                '|' if next == Some('|') => {
+                    flush(&mut current, &mut out, &mut token_start, &mut prev_char);
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        current.push(c);
+        token_start = c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')');
+        prev_char = Some(c);
+        i += 1;
+    }
+
+    flush(&mut current, &mut out, &mut token_start, &mut prev_char);
+    out
+}
+
+/// Splits one shell list segment into pipeline stages on top-level `|` or `|&`.
+fn split_pipeline(segment: &str) -> Vec<String> {
+    let chars: Vec<(usize, char)> = segment.char_indices().collect();
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut token_start = true;
+    let mut prev_char: Option<char> = None;
+    let mut i = 0;
+
+    while let Some(&(_, c)) = chars.get(i) {
+        let next = chars.get(i + 1).map(|&(_, ch)| ch);
+        let top = stack.last().copied();
+
+        if top == Some(Frame::SingleQuote) {
+            current.push(c);
+            if c == '\'' {
+                stack.pop();
+            }
+            token_start = false;
+            prev_char = Some(c);
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            current.push(c);
+            if let Some(escaped) = next {
+                current.push(escaped);
+                prev_char = Some(escaped);
+                i += 2;
+            } else {
+                prev_char = Some('\\');
+                i += 1;
+            }
+            token_start = false;
+            continue;
+        }
+        if top == Some(Frame::DoubleQuote) {
+            if c == '"' {
+                stack.pop();
+            } else if c == '$' && next == Some('(') {
+                stack.push(Frame::DollarParen);
+                current.push('$');
+                current.push('(');
+                token_start = true;
+                prev_char = Some('(');
+                i += 2;
+                continue;
+            } else if c == '`' {
+                stack.push(Frame::Backtick);
+            }
+            current.push(c);
+            token_start = false;
+            prev_char = Some(c);
+            i += 1;
+            continue;
+        }
+        if top == Some(Frame::Backtick) {
+            if c == '`' {
+                stack.pop();
+            }
+            current.push(c);
+            token_start = false;
+            prev_char = Some(c);
+            i += 1;
+            continue;
+        }
+
+        match c {
+            '\'' => stack.push(Frame::SingleQuote),
+            '"' => stack.push(Frame::DoubleQuote),
+            '`' => stack.push(Frame::Backtick),
+            '$' if next == Some('(') => {
+                stack.push(Frame::DollarParen);
+                current.push('$');
+                current.push('(');
+                token_start = true;
+                prev_char = Some('(');
+                i += 2;
+                continue;
+            }
+            '(' => stack.push(Frame::Paren),
+            ')' if matches!(top, Some(Frame::DollarParen | Frame::Paren)) => {
+                stack.pop();
+            }
+            '{' if token_start && next.is_some_and(|ch| ch.is_whitespace()) => {
+                stack.push(Frame::Brace);
+            }
+            '}' if top == Some(Frame::Brace) && token_start => {
+                stack.pop();
+            }
+            '|' if stack.is_empty() && prev_char != Some('>') && next != Some('|') => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_owned());
+                }
+                current.clear();
+                token_start = true;
+                prev_char = None;
+                i += if next == Some('&') { 2 } else { 1 };
+                continue;
+            }
+            _ => {}
+        }
+
+        current.push(c);
+        token_start = c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')');
+        prev_char = Some(c);
+        i += 1;
+    }
+
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_owned());
+    }
+    out
+}
+
+/// Unwraps a top-level subshell `(...)` or brace group `{ ... }` (with optional trailing
+/// redirections) so its inner steps can be ranked.
+fn unwrap_group(stage: &str) -> Option<&str> {
+    let trimmed = stage.trim();
+    let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
+    let (_, first) = *chars.first()?;
+    let (open_frame, close_char) = match first {
+        '(' => {
+            if trimmed.starts_with("((") {
+                return None;
+            }
+            (Frame::Paren, ')')
+        }
+        '{' if chars.get(1).is_some_and(|&(_, ch)| ch.is_whitespace()) => (Frame::Brace, '}'),
+        _ => return None,
+    };
+
+    let mut stack = vec![open_frame];
+    let mut token_start = true;
+    let mut i = 1;
+    while let Some(&(byte_pos, c)) = chars.get(i) {
+        let next = chars.get(i + 1).map(|&(_, ch)| ch);
+        let top = stack.last().copied();
+
+        if top == Some(Frame::SingleQuote) {
+            if c == '\'' {
+                stack.pop();
+            }
+            token_start = false;
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            token_start = false;
+            i += if next.is_some() { 2 } else { 1 };
+            continue;
+        }
+        if top == Some(Frame::DoubleQuote) {
+            if c == '"' {
+                stack.pop();
+            } else if c == '$' && next == Some('(') {
+                stack.push(Frame::DollarParen);
+                token_start = true;
+                i += 2;
+                continue;
+            } else if c == '`' {
+                stack.push(Frame::Backtick);
+            }
+            token_start = false;
+            i += 1;
+            continue;
+        }
+        if top == Some(Frame::Backtick) {
+            if c == '`' {
+                stack.pop();
+            }
+            token_start = false;
+            i += 1;
+            continue;
+        }
+
+        match c {
+            '\'' => stack.push(Frame::SingleQuote),
+            '"' => stack.push(Frame::DoubleQuote),
+            '`' => stack.push(Frame::Backtick),
+            '$' if next == Some('(') => {
+                stack.push(Frame::DollarParen);
+                token_start = true;
+                i += 2;
+                continue;
+            }
+            '(' => stack.push(Frame::Paren),
+            ')' if matches!(top, Some(Frame::DollarParen | Frame::Paren)) => {
+                stack.pop();
+            }
+            '{' if token_start && next.is_some_and(|ch| ch.is_whitespace()) => {
+                stack.push(Frame::Brace);
+            }
+            '}' if top == Some(Frame::Brace) && token_start => {
+                stack.pop();
+            }
+            _ => {}
+        }
+
+        if stack.is_empty() && c == close_char {
+            let suffix = trimmed
+                .get(byte_pos + c.len_utf8()..)
+                .unwrap_or_default()
+                .trim();
+            if suffix.is_empty() || tokenize_stage(suffix).is_empty() {
+                return trimmed.get(first.len_utf8()..byte_pos).map(str::trim);
+            }
+            return None;
+        }
+
+        token_start = c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')');
+        i += 1;
+    }
+    None
+}
+
+/// Tokenizes one pipeline stage into words, dropping unquoted redirections and comments while
+/// keeping both unquoted values and original shell spellings.
+fn tokenize_stage(stage: &str) -> Vec<Token> {
+    let chars: Vec<(usize, char)> = stage.char_indices().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+
+    while i < chars.len() {
+        while chars.get(i).is_some_and(|&(_, ch)| ch.is_whitespace()) {
+            i += 1;
+        }
+        let Some(&(_, cur)) = chars.get(i) else {
+            break;
+        };
+        if cur == '#' {
+            break;
+        }
+
+        // Check for an unquoted redirection (`2>&1`, `>/dev/null`, `> out`, `<<'EOF'`, `&>log`).
+        let mut fd_end = i;
+        while chars
+            .get(fd_end)
+            .is_some_and(|&(_, ch)| ch.is_ascii_digit())
+        {
+            fd_end += 1;
+        }
+        let op_at = if chars
+            .get(fd_end)
+            .is_some_and(|&(_, ch)| matches!(ch, '<' | '>'))
+        {
+            Some(fd_end)
+        } else if fd_end == i && cur == '&' && chars.get(i + 1).map(|&(_, ch)| ch) == Some('>') {
+            Some(i)
+        } else {
+            None
+        };
+
+        if let Some(op_pos) = op_at {
+            let op = chars.get(op_pos).map(|&(_, ch)| ch).unwrap_or_default();
+            let op_next = chars.get(op_pos + 1).map(|&(_, ch)| ch);
+            let op_third = chars.get(op_pos + 2).map(|&(_, ch)| ch);
+            i = match (op, op_next, op_third) {
+                ('&', Some('>'), Some('>')) => op_pos + 3,
+                ('&', Some('>'), _) => op_pos + 2,
+                ('>', Some('>' | '|' | '&'), _) => op_pos + 2,
+                ('>', _, _) => op_pos + 1,
+                ('<', Some('<'), Some('<' | '-')) => op_pos + 3,
+                ('<', Some('<' | '&' | '>'), _) => op_pos + 2,
+                ('<', _, _) => op_pos + 1,
+                _ => op_pos + 1,
+            };
+            while chars
+                .get(i)
+                .is_some_and(|&(_, ch)| matches!(ch, ' ' | '\t'))
+            {
+                i += 1;
+            }
+            if chars
+                .get(i)
+                .is_some_and(|&(_, ch)| !matches!(ch, '<' | '>' | '#'))
+            {
+                let _ = read_token(&chars, &mut i);
+            }
+            continue;
+        }
+
+        if let Some(token) = read_token(&chars, &mut i) {
+            tokens.push(token);
+        }
+    }
+
+    tokens
+}
+
+fn read_token(chars: &[(usize, char)], i: &mut usize) -> Option<Token> {
+    let mut value = String::new();
+    let mut raw = String::new();
+    let mut started = false;
+
+    while let Some(&(_, c)) = chars.get(*i) {
+        let next = chars.get(*i + 1).map(|&(_, ch)| ch);
+        match c {
+            c if c.is_whitespace() => break,
+            '<' | '>' => break,
+            '&' if next == Some('>') => break,
+            '\'' => {
+                started = true;
+                raw.push(c);
+                *i += 1;
+                while let Some(&(_, ch)) = chars.get(*i) {
+                    raw.push(ch);
+                    *i += 1;
+                    if ch == '\'' {
+                        break;
+                    }
+                    value.push(ch);
+                }
+            }
+            '"' => {
+                started = true;
+                raw.push(c);
+                *i += 1;
+                while let Some(&(_, ch)) = chars.get(*i) {
+                    if ch == '\\' {
+                        raw.push('\\');
+                        if let Some(&(_, esc)) = chars.get(*i + 1) {
+                            raw.push(esc);
+                            if matches!(esc, '"' | '\\' | '$' | '`') {
+                                value.push(esc);
+                            } else {
+                                value.push('\\');
+                                value.push(esc);
+                            }
+                            *i += 2;
+                        } else {
+                            value.push('\\');
+                            *i += 1;
+                        }
+                        continue;
+                    }
+                    raw.push(ch);
+                    *i += 1;
+                    if ch == '"' {
+                        break;
+                    }
+                    value.push(ch);
+                }
+            }
+            '\\' => {
+                started = true;
+                raw.push('\\');
+                if let Some(&(_, esc)) = chars.get(*i + 1) {
+                    raw.push(esc);
+                    value.push(esc);
+                    *i += 2;
+                } else {
+                    value.push('\\');
+                    *i += 1;
+                }
+            }
+            '$' if next == Some('(') => {
+                started = true;
+                let mut depth = 0usize;
+                while let Some(&(_, ch)) = chars.get(*i) {
+                    raw.push(ch);
+                    value.push(ch);
+                    *i += 1;
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            '`' => {
+                started = true;
+                raw.push(c);
+                value.push(c);
+                *i += 1;
+                while let Some(&(_, ch)) = chars.get(*i) {
+                    raw.push(ch);
+                    value.push(ch);
+                    *i += 1;
+                    if ch == '`' {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                started = true;
+                raw.push(c);
+                value.push(c);
+                *i += 1;
+            }
+        }
+    }
+
+    (started || !value.is_empty()).then_some(Token { value, raw })
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// A step without what only sets it up: `env`, `time`, `sudo`, `VAR=value`, `timeout 60`,
+/// or leading shell control keywords (`if`, `then`, `elif`, `else`, `do`, `!`).
+fn without_prefixes(tokens: &[Token]) -> &[Token] {
+    let mut at = 0;
+    while let Some(token) = tokens.get(at) {
+        let word = token.value.as_str();
+        if is_env_assignment(word) {
+            at += 1;
+            continue;
+        }
+        match word {
+            "if" | "then" | "elif" | "else" | "do" | "!" | "exec" | "nohup" => {
+                at += 1;
+            }
+            "time" => {
+                at += 1;
+                while let Some(arg) = tokens.get(at) {
+                    if matches!(arg.value.as_str(), "-p" | "--") {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "command" => {
+                // `command -v foo` checks for a binary (like `which`), not a wrapper.
+                if tokens
+                    .get(at + 1)
+                    .is_some_and(|next| matches!(next.value.as_str(), "-v" | "-V"))
+                {
+                    break;
+                }
+                at += 1;
+                while let Some(arg) = tokens.get(at) {
+                    if matches!(arg.value.as_str(), "-p" | "--") {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "env" => {
+                at += 1;
+                while let Some(arg) = tokens.get(at) {
+                    let v = arg.value.as_str();
+                    if v == "--" {
+                        at += 1;
+                        break;
+                    }
+                    if matches!(
+                        v,
+                        "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
+                    ) {
+                        at += 2;
+                    } else if v.starts_with('-') || is_env_assignment(v) {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "nice" => {
+                at += 1;
+                if let Some(arg) = tokens.get(at) {
+                    let v = arg.value.as_str();
+                    if v == "-n" {
+                        at += 2;
+                    } else if v.starts_with('-') {
+                        at += 1;
+                    }
+                }
+            }
+            "sudo" => {
+                at += 1;
+                while let Some(arg) = tokens.get(at) {
+                    let v = arg.value.as_str();
+                    if v == "--" {
+                        at += 1;
+                        break;
+                    }
+                    if matches!(v, "-u" | "-g" | "-C" | "-D" | "-p" | "-r" | "-t" | "-U") {
+                        at += 2;
+                    } else if v.starts_with('-') {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "timeout" | "gtimeout" => {
+                at += 1;
+                while let Some(arg) = tokens.get(at) {
+                    let v = arg.value.as_str();
+                    if v == "--" {
+                        at += 1;
+                        break;
+                    }
+                    if matches!(v, "-k" | "-s" | "--kill-after" | "--signal") {
+                        at += 2;
+                    } else if v.starts_with('-') {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if at < tokens.len() {
+                    at += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    tokens.get(at..).unwrap_or(&[])
+}
+
+fn is_version_or_help(args: &[String]) -> bool {
+    !args.is_empty()
+        && args.iter().all(|arg| {
+            matches!(
+                arg.as_str(),
+                "--version" | "-V" | "-v" | "version" | "--help" | "-h" | "help"
+            )
         })
 }
 
-/// Where a search command looked, when it says.
-pub(super) fn command_within(command: &str) -> Option<String> {
-    let step = first_step(command)?;
+/// Finds the git subcommand and its index in `args`, skipping global flags like `-C /path`.
+fn git_subcommand(args: &[String]) -> Option<(usize, &str)> {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        let v = arg.as_str();
+        if v == "--" {
+            return None;
+        }
+        if matches!(
+            v,
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--config-env"
+                | "--exec-path"
+        ) {
+            i += 2;
+            continue;
+        }
+        if v.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some((i, v));
+    }
+    None
+}
+
+/// Finds the cargo subcommand, skipping leading `+toolchain` and flags.
+fn cargo_subcommand(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        let v = arg.as_str();
+        if v == "--" {
+            return None;
+        }
+        if matches!(v, "-C" | "--config" | "--color" | "-Z" | "--explain") {
+            i += 2;
+            continue;
+        }
+        if v.starts_with('-') || v.starts_with('+') {
+            i += 1;
+            continue;
+        }
+        return Some(v);
+    }
+    None
+}
+
+/// Finds the script or subcommand for JS/TS package runners, skipping flags like `-C` / `--filter`.
+fn js_script(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        let v = arg.as_str();
+        if v == "--" {
+            return None;
+        }
+        if matches!(
+            v,
+            "-C" | "--dir"
+                | "--cwd"
+                | "-F"
+                | "--filter"
+                | "--prefix"
+                | "--workspace"
+                | "-w"
+                | "--config"
+        ) {
+            i += 2;
+            continue;
+        }
+        if v.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if matches!(v, "run" | "exec" | "x" | "dlx") {
+            i += 1;
+            while let Some(inner) = args.get(i) {
+                if inner == "--" {
+                    return None;
+                }
+                if inner.starts_with('-') {
+                    i += 1;
+                } else {
+                    return Some(inner.as_str());
+                }
+            }
+            return None;
+        }
+        return Some(v);
+    }
+    None
+}
+
+fn step_priority(words: &[String]) -> StepPriority {
+    let Some((program, args)) = words.split_first() else {
+        return StepPriority::Setup;
+    };
+    let program = program.rsplit('/').next().unwrap_or_default();
+    if matches!(
+        program,
+        "cd" | "pushd"
+            | "popd"
+            | "export"
+            | "unset"
+            | "set"
+            | "shopt"
+            | "source"
+            | "."
+            | "alias"
+            | "unalias"
+            | "umask"
+            | "ulimit"
+            | "hash"
+            | "true"
+            | "false"
+            | ":"
+            | "fi"
+            | "done"
+            | "esac"
+            | "for"
+            | "while"
+            | "until"
+            | "case"
+            | "in"
+            | "function"
+            | "local"
+            | "declare"
+            | "typeset"
+            | "readonly"
+            | "shift"
+            | "trap"
+            | "exit"
+            | "return"
+            | "eval"
+    ) {
+        return StepPriority::Setup;
+    }
+
+    if is_version_or_help(args) {
+        return StepPriority::Trivial;
+    }
+
+    if matches!(
+        program,
+        "echo"
+            | "printf"
+            | "pwd"
+            | "which"
+            | "whereis"
+            | "type"
+            | "command"
+            | "whoami"
+            | "id"
+            | "hostname"
+            | "uname"
+            | "date"
+            | "mkdir"
+            | "touch"
+            | "sleep"
+            | "test"
+            | "["
+            | "[["
+            | "basename"
+            | "dirname"
+            | "realpath"
+            | "readlink"
+            | "env"
+            | "printenv"
+            | "stat"
+            | "du"
+            | "df"
+            | "nproc"
+            | "sysctl"
+            | "sw_vers"
+            | "pgrep"
+            | "ps"
+            | "lsof"
+            | "ss"
+            | "netstat"
+            | "free"
+            | "uptime"
+            | "clear"
+            | "tput"
+            | "yes"
+            | "tee"
+            | "column"
+            | "sponge"
+            | "pbcopy"
+            | "wl-copy"
+            | "xclip"
+            | "xsel"
+            | "clip"
+    ) {
+        return StepPriority::Trivial;
+    }
+
+    if matches!(
+        program,
+        "cat"
+            | "head"
+            | "tail"
+            | "less"
+            | "more"
+            | "bat"
+            | "nl"
+            | "wc"
+            | "xxd"
+            | "hexdump"
+            | "file"
+            | "sed"
+            | "awk"
+            | "strings"
+            | "cut"
+            | "sort"
+            | "uniq"
+            | "tr"
+            | "jq"
+            | "yq"
+            | "diff"
+            | "cmp"
+            | "comm"
+            | "md5"
+            | "md5sum"
+            | "shasum"
+            | "sha256sum"
+            | "cksum"
+            | "od"
+            | "grep"
+            | "rg"
+            | "ag"
+            | "ack"
+            | "egrep"
+            | "fgrep"
+            | "find"
+            | "fd"
+            | "locate"
+            | "ls"
+            | "tree"
+            | "eza"
+            | "exa"
+            | "ll"
+            | "la"
+    ) {
+        return StepPriority::Inspect;
+    }
+
+    let first_pos = args
+        .iter()
+        .map(String::as_str)
+        .find(|arg| !arg.starts_with('-'))
+        .unwrap_or_default();
+    let second_pos = args
+        .iter()
+        .map(String::as_str)
+        .filter(|arg| !arg.starts_with('-'))
+        .nth(1)
+        .unwrap_or_default();
+
+    match program {
+        "git" => match git_subcommand(args).map(|(_, sub)| sub).unwrap_or_default() {
+            "status" | "rev-parse" | "branch" | "log" | "grep" | "diff" | "show" | "cat-file"
+            | "ls-files" | "ls-tree" | "ls-remote" | "describe" | "tag" | "remote" | "config"
+            | "rev-list" | "merge-base" | "for-each-ref" | "symbolic-ref" | "shortlog"
+            | "blame" | "reflog" | "check-ignore" | "name-rev" | "count-objects"
+            | "verify-commit" | "version" | "help" | "var" | "check-ref-format" | "diff-index"
+            | "diff-files" | "diff-tree" => StepPriority::Inspect,
+            "push" | "pull" | "rebase" | "merge" | "cherry-pick" | "commit" | "clone"
+            | "bisect" | "submodule" | "gc" | "fsck" | "bundle" => StepPriority::Primary,
+            _ => StepPriority::General,
+        },
+        "gh" => match (first_pos, second_pos) {
+            ("status" | "api" | "version" | "help", _)
+            | ("auth", "status" | "token")
+            | ("pr", "view" | "list" | "checks" | "diff" | "status")
+            | ("issue", "view" | "list" | "status")
+            | ("run", "view" | "list")
+            | ("repo", "view" | "list")
+            | ("release", "view" | "list")
+            | ("workflow", "view" | "list") => StepPriority::Inspect,
+            (
+                "pr",
+                "merge" | "create" | "review" | "edit" | "ready" | "close" | "reopen" | "checkout",
+            )
+            | ("release", "create" | "upload" | "delete" | "edit")
+            | ("workflow", "run")
+            | ("run", "watch" | "rerun" | "cancel")
+            | ("issue", "create" | "close" | "edit" | "comment") => StepPriority::Primary,
+            _ => StepPriority::General,
+        },
+        "cargo" => match cargo_subcommand(args).unwrap_or_default() {
+            "metadata" | "locate-project" | "tree" | "pkgid" | "read-manifest" | "version"
+            | "help" | "search" => StepPriority::Inspect,
+            "" => StepPriority::General,
+            _ => StepPriority::Primary,
+        },
+        "pnpm" | "npm" | "yarn" | "bun" => match js_script(args).unwrap_or_default() {
+            "list" | "ls" | "view" | "info" | "why" | "outdated" | "config" | "root" | "bin"
+            | "help" | "version" | "whoami" => StepPriority::Inspect,
+            "" => StepPriority::General,
+            _ => StepPriority::Primary,
+        },
+        "npx" | "bunx" => StepPriority::Primary,
+        "deno" => match js_script(args).unwrap_or_default() {
+            "info" | "types" | "help" | "version" => StepPriority::Inspect,
+            "" => StepPriority::General,
+            _ => StepPriority::Primary,
+        },
+        "go" => match first_pos {
+            "version" | "env" | "list" | "doc" | "help" => StepPriority::Inspect,
+            "test" | "build" | "vet" | "run" | "generate" | "install" | "mod" | "fmt" | "tool"
+            | "work" => StepPriority::Primary,
+            _ => StepPriority::General,
+        },
+        "docker" | "podman" | "nerdctl" => match first_pos {
+            "ps" | "images" | "image" | "inspect" | "logs" | "info" | "version" | "stats"
+            | "network" | "volume" | "top" | "port" | "events" => StepPriority::Inspect,
+            "build" | "buildx" | "compose" | "run" | "push" | "pull" | "exec" | "load" | "save"
+            | "bake" => StepPriority::Primary,
+            _ => StepPriority::General,
+        },
+        "swift" => match first_pos {
+            "build" | "test" | "run" | "package" => StepPriority::Primary,
+            _ => StepPriority::General,
+        },
+        "python" | "python3" => {
+            let module = args
+                .iter()
+                .position(|arg| arg == "-m")
+                .and_then(|at| args.get(at + 1))
+                .map(String::as_str);
+            if matches!(
+                module,
+                Some(
+                    "pytest"
+                        | "unittest"
+                        | "mypy"
+                        | "ruff"
+                        | "flake8"
+                        | "black"
+                        | "build"
+                        | "pip"
+                        | "tox"
+                        | "nox"
+                )
+            ) {
+                StepPriority::Primary
+            } else {
+                StepPriority::General
+            }
+        }
+        "pytest" | "vitest" | "jest" | "mocha" | "playwright" | "nextest" | "cargo-nextest"
+        | "rspec" | "phpunit" | "ctest" | "gotestsum" | "ava" | "bats" | "cypress" | "k6"
+        | "tox" | "nox" | "xcodebuild" | "xcodegen" | "xcrun" | "fastlane" | "pod" | "gradle"
+        | "gradlew" | "mvn" | "mvnw" | "dotnet" | "zig" | "make" | "gmake" | "cmake" | "ninja"
+        | "meson" | "bazel" | "bazelisk" | "buck" | "buck2" | "just" | "scons" | "ant" | "sbt"
+        | "mill" | "cabal" | "stack" | "dune" | "gleam" | "earthly" | "dagger"
+        | "docker-compose" | "rustc" | "rustdoc" | "rustfmt" | "clippy" | "clippy-driver"
+        | "gcc" | "g++" | "cc" | "c++" | "clang" | "clang++" | "javac" | "kotlinc" | "swiftc"
+        | "tsc" | "eslint" | "prettier" | "biome" | "swiftlint" | "ruff" | "mypy" | "pyright"
+        | "flake8" | "pylint" | "black" | "isort" | "esbuild" | "webpack" | "vite" | "rollup"
+        | "swc" | "oxlint" | "turbo" | "nx" | "lerna" | "trunk" | "wasm-pack" | "maturin"
+        | "flutter" | "dart" | "mix" | "bundle" | "rake" | "uv" | "poetry" | "pip" | "pip3"
+        | "conda" | "pdm" | "hatch" | "rye" | "terraform" | "tofu" | "pulumi" | "helm" | "fly"
+        | "flyctl" | "vercel" | "netlify" | "wrangler" | "brew" | "apt" | "apt-get" | "pacman"
+        | "yay" | "paru" | "dnf" | "apk" | "nix" => StepPriority::Primary,
+        _ => StepPriority::General,
+    }
+}
+
+fn step_within(step: &[String]) -> Option<String> {
     let (program, args) = step.split_first()?;
     let program = program.rsplit('/').next().unwrap_or_default();
     let positional: Vec<&str> = args
@@ -412,18 +1765,35 @@ pub(super) fn command_within(command: &str) -> Option<String> {
             positional.get(1..).and_then(|rest| rest.last()).copied()
         }
         "find" | "fd" => positional.first().copied(),
-        "git" if positional.first() == Some(&"grep") => {
-            positional.get(2..).and_then(|rest| rest.last()).copied()
+        "git" => {
+            let (sub_idx, sub) = git_subcommand(args)?;
+            if sub != "grep" {
+                return None;
+            }
+            let after: Vec<&str> = args
+                .get(sub_idx + 1..)
+                .unwrap_or_default()
+                .iter()
+                .map(String::as_str)
+                .filter(|arg| !arg.starts_with('-'))
+                .collect();
+            after.get(1..).and_then(|rest| rest.last()).copied()
         }
         _ => None,
     }?;
     (!matches!(place, "." | "./")).then(|| place.to_owned())
 }
 
-/// What a command does, read from its first step that is not a `cd` or a setting, and what
-/// it reads, searches for or lists.
+/// What a command does, read from its primary step, and what it reads, searches for or lists.
+#[cfg(test)]
 pub(super) fn command_intent(command: &str) -> (ToolIntent, Option<String>) {
-    let step = first_step(command).unwrap_or_default();
+    let Some(selected) = primary_step(command) else {
+        return (ToolIntent::Run, None);
+    };
+    step_intent(&selected.step.words)
+}
+
+fn step_intent(step: &[String]) -> (ToolIntent, Option<String>) {
     let Some((program, args)) = step.split_first() else {
         return (ToolIntent::Run, None);
     };
@@ -462,20 +1832,25 @@ pub(super) fn command_intent(command: &str) -> (ToolIntent, Option<String>) {
             ToolIntent::List,
             Some(positional.last().map_or(".", |path| *path).to_owned()),
         ),
-        "git" => match sub {
-            "grep" => (
-                ToolIntent::Search,
-                positional.get(1).map(|pattern| (*pattern).to_owned()),
-            ),
-            "show" | "cat-file" => (ToolIntent::Read, None),
-            "commit" => (ToolIntent::Commit, None),
+        "git" => match git_subcommand(args) {
+            Some((sub_idx, "grep")) => {
+                let pattern = args
+                    .get(sub_idx + 1..)
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|arg| !arg.starts_with('-'))
+                    .cloned();
+                (ToolIntent::Search, pattern)
+            }
+            Some((_, "show" | "cat-file")) => (ToolIntent::Read, None),
+            Some((_, "commit")) => (ToolIntent::Commit, None),
             _ => (ToolIntent::Git, None),
         },
-        "pytest" | "vitest" | "jest" | "mocha" | "playwright" | "nextest" => {
+        "pytest" | "vitest" | "jest" | "mocha" | "playwright" | "nextest" | "cargo-nextest" => {
             (ToolIntent::Test, None)
         }
         "tsc" | "eslint" | "prettier" | "biome" | "clippy" | "swiftlint" | "rustfmt" | "ruff"
-        | "mypy" | "make" | "ninja" | "gradle" | "xcodebuild" => {
+        | "mypy" | "make" | "gmake" | "ninja" | "gradle" | "gradlew" | "xcodebuild" => {
             let testing = positional.iter().any(|arg| arg.contains("test"));
             (
                 if testing {
@@ -486,7 +1861,14 @@ pub(super) fn command_intent(command: &str) -> (ToolIntent, Option<String>) {
                 None,
             )
         }
-        "cargo" | "go" | "swift" | "dotnet" | "mvn" | "zig" => match sub {
+        "cargo" => match cargo_subcommand(args).unwrap_or_default() {
+            "test" | "nextest" => (ToolIntent::Test, None),
+            "build" | "check" | "clippy" | "fmt" | "vet" | "lint" | "doc" => {
+                (ToolIntent::Build, None)
+            }
+            _ => (ToolIntent::Run, None),
+        },
+        "go" | "swift" | "dotnet" | "mvn" | "mvnw" | "zig" => match sub {
             "test" | "nextest" => (ToolIntent::Test, None),
             "build" | "check" | "clippy" | "fmt" | "vet" | "lint" | "doc" => {
                 (ToolIntent::Build, None)
@@ -494,10 +1876,7 @@ pub(super) fn command_intent(command: &str) -> (ToolIntent, Option<String>) {
             _ => (ToolIntent::Run, None),
         },
         "pnpm" | "npm" | "yarn" | "bun" | "npx" | "bunx" | "deno" => {
-            let script = match sub {
-                "run" | "exec" | "x" | "dlx" => positional.get(1).copied().unwrap_or_default(),
-                script => script,
-            };
+            let script = js_script(args).unwrap_or_default();
             if script.starts_with("test") || matches!(script, "vitest" | "jest" | "playwright") {
                 (ToolIntent::Test, None)
             } else if [
@@ -523,8 +1902,8 @@ pub(super) fn command_intent(command: &str) -> (ToolIntent, Option<String>) {
 
 /// A command's row in what it did: the verb, its icon, what it acted on and anything quieter.
 pub(super) struct Said {
-    pub verb: &'static str,
-    pub icon: &'static str,
+    pub verb: Option<&'static str>,
+    pub icon: Option<&'static str>,
     pub target: String,
     pub detail: Option<String>,
 }
@@ -541,6 +1920,9 @@ const VALUED_FLAGS: &[&str] = &[
     "--jobs",
     "--manifest-path",
     "-C",
+    "--dir",
+    "--cwd",
+    "--prefix",
     "--bin",
     "--test",
     "--example",
@@ -550,9 +1932,37 @@ const VALUED_FLAGS: &[&str] = &[
 ];
 
 /// A command in the words of what it does, when it does one of the things a row names:
-/// searching, reading, listing, testing, building or git. A plain command stays as typed.
+/// searching, reading, listing, testing, building or git. A single plain command stays as
+/// typed; a compound chain names its primary step and how many other steps rode along.
 pub(super) fn said(command: &str) -> Option<Said> {
-    let step = first_step(command)?;
+    let selected = primary_step(command)?;
+    let with_others =
+        |detail: Option<String>| match (detail.filter(|d| !d.is_empty()), selected.others) {
+            (Some(detail), 0) => Some(detail),
+            (None, 0) => None,
+            (Some(detail), n) => Some(format!("{detail} · and {n} more")),
+            (None, n) => Some(format!("and {n} more")),
+        };
+    if let Some(mut said) = said_step(&selected.step.words) {
+        said.detail = with_others(said.detail);
+        return Some(said);
+    }
+    if selected.compound && !selected.step.display.is_empty() {
+        let target = match selected.step.display.char_indices().nth(240) {
+            Some((at, _)) => format!("{}…", selected.step.display.get(..at).unwrap_or_default()),
+            None => selected.step.display,
+        };
+        return Some(Said {
+            verb: None,
+            icon: None,
+            target,
+            detail: with_others(None),
+        });
+    }
+    None
+}
+
+fn said_step(step: &[String]) -> Option<Said> {
     let (program, args) = step.split_first()?;
     let program = program.rsplit('/').next().unwrap_or_default();
     let positional: Vec<&str> = args
@@ -563,15 +1973,23 @@ pub(super) fn said(command: &str) -> Option<Said> {
     let said = |verb, icon, target: Option<String>, detail: Option<String>| {
         let target = target.filter(|target| !target.is_empty())?;
         Some(Said {
-            verb,
-            icon,
+            verb: Some(verb),
+            icon: Some(icon),
             target,
             detail: detail.filter(|detail| !detail.is_empty()),
         })
     };
     if program == "git" {
-        let sub = positional.first().copied().unwrap_or_default();
-        let rest = || positional.get(1..).unwrap_or_default().join(" ");
+        let (sub_idx, sub) = git_subcommand(args).unwrap_or((0, ""));
+        let after = args.get(sub_idx + 1..).unwrap_or_default();
+        let rest = || {
+            after
+                .iter()
+                .map(String::as_str)
+                .filter(|arg| !arg.starts_with('-'))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         return match sub {
             "push" => said(
                 "push",
@@ -582,10 +2000,10 @@ pub(super) fn said(command: &str) -> Option<Said> {
                 None,
             ),
             "commit" => {
-                let message = args
+                let message = after
                     .iter()
                     .position(|arg| matches!(arg.as_str(), "-m" | "--message"))
-                    .and_then(|at| args.get(at + 1))
+                    .and_then(|at| after.get(at + 1))
                     .map(|message| message.lines().next().unwrap_or_default().to_owned());
                 said(
                     "commit",
@@ -595,12 +2013,17 @@ pub(super) fn said(command: &str) -> Option<Said> {
                 )
             }
             "grep" => None,
-            _ => said("git", "git", Some(args.join(" ")), None),
+            _ => said(
+                "git",
+                "git",
+                Some(args.get(sub_idx..).unwrap_or(args).join(" ")),
+                None,
+            ),
         };
     }
-    let (intent, subject) = command_intent(command);
+    let (intent, subject) = step_intent(step);
     match intent {
-        ToolIntent::Search => said("search", "search", subject, command_within(command)),
+        ToolIntent::Search => said("search", "search", subject, step_within(step)),
         ToolIntent::Read => said(
             "read",
             "file",
@@ -663,6 +2086,7 @@ fn built(program: &str, args: &[String], verb: &str) -> (String, Option<String>)
                 words.next();
             }
             flag if flag.starts_with('-') => {}
+            toolchain if program == "cargo" && rest.is_empty() && toolchain.starts_with('+') => {}
             word => rest.push(word),
         }
     }
@@ -673,8 +2097,10 @@ fn built(program: &str, args: &[String], verb: &str) -> (String, Option<String>)
             | "swift"
             | "dotnet"
             | "mvn"
+            | "mvnw"
             | "zig"
             | "make"
+            | "gmake"
             | "pnpm"
             | "npm"
             | "yarn"
@@ -698,50 +2124,6 @@ fn built(program: &str, args: &[String], verb: &str) -> (String, Option<String>)
     };
     let detail = (!rest.is_empty()).then(|| rest.join(" "));
     (target, detail)
-}
-
-/// A step's words, with quotes taken off.
-fn words(step: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quote: Option<char> = None;
-    let mut started = false;
-    for c in step.chars() {
-        match (quote, c) {
-            (Some(open), c) if c == open => quote = None,
-            (Some(_), c) => word.push(c),
-            (None, '\'' | '"') => {
-                quote = Some(c);
-                started = true;
-            }
-            (None, c) if c.is_whitespace() => {
-                if started || !word.is_empty() {
-                    words.push(std::mem::take(&mut word));
-                }
-                started = false;
-            }
-            (None, c) => word.push(c),
-        }
-    }
-    if started || !word.is_empty() {
-        words.push(word);
-    }
-    words
-}
-
-/// A step without what only sets it up: `env`, `time`, `sudo`, `VAR=value`, `timeout 60`.
-fn without_prefixes(words: &[String]) -> Vec<String> {
-    let mut at = 0;
-    while let Some(word) = words.get(at) {
-        let setting = word.contains('=') && !word.starts_with('-') && !word.starts_with('=');
-        match word.as_str() {
-            "env" | "time" | "sudo" | "command" | "exec" | "nice" | "nohup" => at += 1,
-            "timeout" | "gtimeout" => at += 2,
-            _ if setting => at += 1,
-            _ => break,
-        }
-    }
-    words.iter().skip(at).cloned().collect()
 }
 
 fn basename(path: &str) -> &str {

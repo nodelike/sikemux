@@ -8,17 +8,25 @@ use sikemux_view::chat::{ToolAction, ToolCall, ToolRow};
 use super::kinds;
 use super::row::{activity, basename, duration, tool_name};
 
-pub(super) fn reword(tool: &ToolCall, args: &Map<String, Value>, row: &mut ToolRow) {
+pub(super) fn reword(
+    tool: &ToolCall,
+    args: &Map<String, Value>,
+    row: &mut ToolRow,
+    full_input: Option<&Value>,
+) {
     if row.server.is_some() {
         return;
     }
     if row.action == ToolAction::Execute {
-        if let Some(said) = kinds::typed_command(tool).as_deref().and_then(kinds::said) {
-            row.verb = Some(said.verb.to_owned());
-            row.icon = Some(said.icon.to_owned());
+        if let Some(said) = kinds::typed_command(tool, full_input)
+            .as_deref()
+            .and_then(kinds::said)
+        {
+            row.verb = said.verb.map(str::to_owned);
+            row.icon = said.icon.map(str::to_owned);
             row.target = said.target;
             row.detail = said.detail;
-            row.activity = Some(activity(said.verb, &row.target));
+            row.activity = said.verb.map(|verb| activity(verb, &row.target));
         }
         return;
     }
