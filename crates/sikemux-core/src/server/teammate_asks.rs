@@ -173,7 +173,11 @@ impl Kept {
                                 existing.updated_at = existing.updated_at.max(legacy.updated_at);
                             } else if existing.work_intake == WorkIntakeMode::AskFirst
                                 && legacy.work_intake != WorkIntakeMode::AskFirst
-                                && matches!(existing.state, A2ATrustPosture::Allowed { .. })
+                                && matches!(
+                                    existing.state,
+                                    A2ATrustPosture::Allowed { level }
+                                        if level != A2ATrustLevel::PullOnly
+                                )
                             {
                                 existing.work_intake = legacy.work_intake;
                             }
@@ -208,7 +212,11 @@ impl Kept {
                         } else {
                             legacy.first_question
                         },
-                        work_intake: if matches!(state, A2ATrustPosture::Allowed { .. }) {
+                        work_intake: if matches!(
+                            state,
+                            A2ATrustPosture::Allowed { level }
+                                if level != A2ATrustLevel::PullOnly
+                        ) {
                             legacy.work_intake
                         } else {
                             WorkIntakeMode::AskFirst
@@ -2101,6 +2109,15 @@ mod tests {
                     "state": { "status": "allowed", "level": "direct_worker" },
                     "updatedAt": 210,
                     "workIntake": "autoTriageChief"
+                },
+                "org-1|mem-active-intake": {
+                    "scopeId": "org-1",
+                    "org": "org-1",
+                    "member": "mem-active-intake",
+                    "name": "Active Ava",
+                    "state": { "status": "allowed", "level": "direct_chief" },
+                    "updatedAt": 220,
+                    "workIntake": "autoTriageChief"
                 }
             }
         });
@@ -2136,8 +2153,7 @@ mod tests {
             WorkIntakeMode::AskFirst
         );
 
-        // Non-conflicting legacy Allowed + AutoTriageChief migrates cleanly to Manual + AutoTriageChief,
-        // and revoking resets work_intake back to AskFirst.
+        // Standalone legacy Allowed migrates to PullOnly and fails closed on AutoTriageChief (P1-4).
         assert_eq!(
             teammates.posture("org-1", "mem-intake"),
             A2ATrustPosture::Allowed {
@@ -2146,18 +2162,31 @@ mod tests {
         );
         assert_eq!(
             teammates.work_intake("org-1", "mem-intake"),
+            WorkIntakeMode::AskFirst
+        );
+
+        // Non-conflicting DirectChief + AutoTriageChief preserves AutoTriageChief,
+        // and revoking resets work_intake back to AskFirst.
+        assert_eq!(
+            teammates.posture("org-1", "mem-active-intake"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::DirectChief
+            }
+        );
+        assert_eq!(
+            teammates.work_intake("org-1", "mem-active-intake"),
             WorkIntakeMode::AutoTriageChief
         );
         teammates.set_a2a_trust(
             "org-1",
-            "mem-intake",
+            "mem-active-intake",
             Some("org-1"),
             None,
             A2ATrustPosture::Revoked,
             500,
         );
         assert_eq!(
-            teammates.work_intake("org-1", "mem-intake"),
+            teammates.work_intake("org-1", "mem-active-intake"),
             WorkIntakeMode::AskFirst
         );
     }
