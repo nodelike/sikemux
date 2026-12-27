@@ -2,6 +2,7 @@ use serde_json::{json, Value};
 
 pub const CLAUDE_WINDOW: u64 = 183_000;
 pub const ANTIGRAVITY_AUTO_COMPACT: u64 = 140_000;
+pub const ANTIGRAVITY_CLI_AUTO_COMPACT: u64 = 240_000;
 pub const ANTIGRAVITY_COMPACT_FOCUS_CHARS: usize = 4_000;
 pub const ANTIGRAVITY_COMPACT_ENV_KEY: &str = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
 const FABLE_WINDOW: u64 = 283_000;
@@ -33,6 +34,16 @@ pub fn antigravity_compact_at(window: u64) -> u64 {
         return ANTIGRAVITY_AUTO_COMPACT;
     }
     window_pct(window, 75, 64_000, ANTIGRAVITY_AUTO_COMPACT)
+}
+
+/// Mid-turn safety ceiling passed to `AGY_CLI_AUTO_COMPACT_OVERRIDE`, kept strictly above
+/// [`antigravity_compact_at`] so idle between-turns compaction handles turns that finish near
+/// 140K instead of letting `agy` auto-compact mid-turn over an unanswered user request.
+pub fn antigravity_cli_compact_at(window: u64) -> u64 {
+    if window == 0 {
+        return 180_000;
+    }
+    window_pct(window, 90, 80_000, ANTIGRAVITY_CLI_AUTO_COMPACT)
 }
 
 pub fn effective_window(provider: &str, model: Option<&str>) -> u64 {
@@ -113,5 +124,20 @@ mod tests {
         assert_eq!(antigravity_compact_at(200_000), 140_000);
         assert_eq!(antigravity_compact_at(1_000_000), 140_000);
         assert_eq!(antigravity_compact_at(100_000), 75_000);
+
+        assert_eq!(antigravity_cli_compact_at(0), 180_000);
+        assert_eq!(antigravity_cli_compact_at(100_000), 90_000);
+        assert_eq!(antigravity_cli_compact_at(200_000), 180_000);
+        assert_eq!(antigravity_cli_compact_at(1_000_000), 240_000);
+        for window in [100_000, 200_000, 1_000_000] {
+            assert!(
+                antigravity_compact_at(window) < antigravity_cli_compact_at(window),
+                "mid-turn override must stay above idle cap for window {window}"
+            );
+            assert!(
+                antigravity_cli_compact_at(window) < window,
+                "mid-turn override must stay below hard window {window}"
+            );
+        }
     }
 }

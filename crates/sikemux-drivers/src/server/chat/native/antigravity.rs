@@ -1080,7 +1080,7 @@ pub(super) fn launch_env(
     let key = crate::server::chat::cap::ANTIGRAVITY_COMPACT_ENV_KEY;
     if !existing.contains_key(key) {
         let window = crate::server::chat::cap::effective_window("antigravity", model);
-        let threshold_k = crate::server::chat::cap::antigravity_compact_at(window) / 1000;
+        let threshold_k = crate::server::chat::cap::antigravity_cli_compact_at(window) / 1000;
         env.push((key.to_owned(), format!("{threshold_k}K")));
     }
     if let Some((store_key, store_val)) = crate::agent_accounts::antigravity::file_store(None) {

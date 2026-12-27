@@ -2374,3 +2374,20 @@ async fn antigravity_network_issue_notice_emits_quiet_reconnecting_and_scrubs_ra
     assert_eq!(sanitized["category"], "connection");
     assert_eq!(sanitized["title"], "");
 }
+
+#[test]
+fn antigravity_mid_turn_checkpoint_notifies_compacted_once() {
+    let (driver, sink, _rx) = test_driver();
+    driver.turns.locked().last_used = 44_801;
+
+    // No checkpoint, cancelled turn, or manual /compact must not double-notify compacted().
+    driver.note_antigravity_mid_turn_compaction(false, false, false);
+    driver.note_antigravity_mid_turn_compaction(true, false, true);
+    driver.note_antigravity_mid_turn_compaction(false, true, true);
+    assert!(sink.compacted.locked().is_empty());
+
+    // Unrequested mid-turn SYSTEM checkpoint notifies sink.compacted(last_used) so after-compaction
+    // continuity re-injects on the next turn and idle compact_over_cap does not re-compact.
+    driver.note_antigravity_mid_turn_compaction(false, false, true);
+    assert_eq!(*sink.compacted.locked(), vec![44_801]);
+}

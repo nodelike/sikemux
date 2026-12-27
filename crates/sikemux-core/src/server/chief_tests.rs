@@ -1,4 +1,4 @@
-use super::{can_start_key, week_before};
+use super::{can_start_key, hosts_key, week_before};
 
 #[test]
 fn can_start_key_ignores_stale_and_volatile_room_tags_but_tracks_catalog_changes() {
@@ -15,6 +15,27 @@ fn can_start_key_ignores_stale_and_volatile_room_tags_but_tracks_catalog_changes
 
     let removed_cli = "Model providers connected here:\n- lithosai (for opencode; paid per token): deepseek\nAgents you can start workers on here:\n- antigravity (plan): gemini-4-neon";
     assert_ne!(can_start_key(static_only), can_start_key(removed_cli));
+}
+
+#[test]
+fn hosts_key_ignores_volatile_pressure_hints_but_tracks_host_and_cli_changes() {
+    let busy_a = "this (darwin/arm64, 14c, 48GB, tools:cargo/node, clis:antigravity:ok,claude:ok, pressure:cpu:elevated · heaviest @Gero (4GB)); nexus (away)";
+    let busy_b = "this (darwin/arm64, 14c, 48GB, tools:cargo/node, clis:antigravity:ok,claude:ok, pressure:mem:high · heaviest @Sora (9GB)); nexus (away)";
+    let calm = "this (darwin/arm64, 14c, 48GB, tools:cargo/node, clis:antigravity:ok,claude:ok); nexus (away)";
+    assert_eq!(hosts_key(busy_a), hosts_key(busy_b));
+    assert_eq!(hosts_key(busy_a), hosts_key(calm));
+    assert!(!hosts_key(busy_a).contains("pressure:"));
+
+    let with_peer_gen =
+        "peer (linux/arm64, 8c, 32GB, pressure:cpu:high · heaviest @A (2GB), update-peer:gen2)";
+    let peer_gen_calm = "peer (linux/arm64, 8c, 32GB, update-peer:gen2)";
+    assert_eq!(hosts_key(with_peer_gen), hosts_key(peer_gen_calm));
+
+    let cli_exhausted = "this (darwin/arm64, 14c, 48GB, tools:cargo/node, clis:antigravity:low,claude:ok); nexus (away)";
+    assert_ne!(hosts_key(calm), hosts_key(cli_exhausted));
+
+    let host_online = "this (darwin/arm64, 14c, 48GB, tools:cargo/node, clis:antigravity:ok,claude:ok); nexus (linux/x86_64, 16c, 64GB)";
+    assert_ne!(hosts_key(calm), hosts_key(host_online));
 }
 
 #[test]

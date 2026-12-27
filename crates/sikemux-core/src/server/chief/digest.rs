@@ -180,6 +180,26 @@ fn standing_roles_untold(core: &Core, chief: &str) -> Option<ChatContext> {
     })
 }
 
+/// Strips volatile pressure hints so `hosts` dedup only fires on topology or CLI changes.
+pub(super) fn hosts_key(text: &str) -> String {
+    text.split("; ")
+        .map(|entry| {
+            if let Some((before, rest)) = entry.split_once(", pressure:") {
+                if let Some((_, after)) = rest.split_once(", update-peer:") {
+                    format!("{before}, update-peer:{after}")
+                } else if let Some((_, after)) = rest.rsplit_once(')') {
+                    format!("{before}){after}")
+                } else {
+                    before.to_owned()
+                }
+            } else {
+                entry.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
     use super::super::hosts::machine::{status_here, HostStatus, PROTOCOL_GEN};
     const GIB: u64 = 1 << 30;
@@ -261,12 +281,14 @@ fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
         }
     }
     let text = crate::text::clipped(&lines.join("; "), HOSTS_CHARS);
+    let key = hosts_key(&text);
     let forgot = (core.chats().get(chief)).map_or(0, |chat| chat.meter.forgot_at());
     let now = epoch_ms();
     let told = core.chiefs().seat(chief, |seat| {
-        let told = (seat.hosts_told.as_ref()).is_some_and(|(was, at)| *was == text && *at > forgot);
+        let told = (seat.hosts_told.as_ref())
+            .is_some_and(|(was, at)| hosts_key(was) == key && *at > forgot);
         if !told {
-            seat.hosts_told = Some((text.clone(), now));
+            seat.hosts_told = Some((key.clone(), now));
         }
         told
     });
