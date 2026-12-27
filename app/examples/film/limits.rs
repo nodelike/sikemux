@@ -22,6 +22,8 @@ struct Listed {
 struct Account {
     provider: String,
     name: String,
+    /// The name its agent gives for the account.
+    advertised: Option<String>,
     /// Signed out when it has none.
     email: Option<String>,
     /// The account new chats of its agent start on.
@@ -116,7 +118,7 @@ pub(super) fn staged(listed: &serde_json::Value) -> anyhow::Result<StagedAccount
         });
         statuses.push(AccountStatus {
             signed_in: account.email.is_some(),
-            name: None,
+            name: account.advertised,
             email: account.email,
             plan: None,
             organization: None,
