@@ -165,7 +165,11 @@ extension VoiceStore {
             } else {
                 let next = nextDictation
                 cancelDictation()
-                next?()
+                if let next {
+                    next()
+                } else if target.isQuick {
+                    failDictation(String(localized: "No speech detected."), in: target)
+                }
             }
         }
     }
@@ -293,7 +297,7 @@ extension VoiceStore {
             } catch {
                 if dictation.sessionId == sessionId, dictationUploadError == nil {
                     dictationUploadError = VoiceWireError.format(
-                        error, fallback: String(localized: "Could not stream audio to host."))
+                        error, detail: problem(error), fallback: String(localized: "Could not stream audio to host."))
                 }
             }
         }

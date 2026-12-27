@@ -82,8 +82,13 @@ struct RootView: View {
         .sheet(shown: Bindable(VoiceStore.shared).settingsShown, tall: true) {
             VoiceSettingsSheet()
         }
-        .quickDictation(signedIn: signedIn, ready: signedIn && lock.opened && hub.loaded, settled: settled)
         .asksAboutInvites(when: settled && (!signedIn || lock.opened))
+        .notificationsOffer()
+        .quickDictation(
+            signedIn: signedIn, ready: signedIn && lock.opened && lock.phase == .open && hub.loaded, settled: settled
+        )
+        .accessibilityHidden(covered)
+        .overlay { if covered { LockCover() } }
         .showsToasts()
         .alert("New device on your account", isPresented: newDeviceShown, presenting: session.newDevice) { device in
             Button("Keep", role: .cancel) {}
@@ -126,7 +131,6 @@ struct RootView: View {
                 if let url = Showcase.opening { Router.shared.open(url) }
             #endif
         }
-        .notificationsOffer()
         .task(id: signedIn) {
             guard signedIn else { return }
             ShareExtension.signIn()
@@ -137,6 +141,9 @@ struct RootView: View {
     }
 
     private var signedIn: Bool { account.isSignedIn || registry.hasSignedInServer }
+
+    /// The lock hides the app, its sheets too; before the first unlock `screens` asks by itself.
+    private var covered: Bool { signedIn && lock.opened && lock.phase != .open }
 
     private var settled: Bool { account.state != .loading || registry.hasSignedInServer }
 
@@ -167,7 +174,6 @@ struct RootView: View {
                             .navigationDestination(for: Route.self) { ScreenFor(route: $0) }
                     }
                 }
-                LockCover()
             }
         }
     }

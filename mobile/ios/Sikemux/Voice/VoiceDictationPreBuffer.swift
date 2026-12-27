@@ -97,7 +97,8 @@ enum VoiceDictationWireClient {
                 return .keepBuffering
             }
             let msg = VoiceWireError.format(
-                error, fallback: String(localized: "Could not start voice dictation on this host."))
+                error, detail: problem(error),
+                fallback: String(localized: "Could not start voice dictation on this host."))
             return .fatal(msg)
         }
     }
@@ -130,7 +131,7 @@ enum VoiceDictationWireClient {
                     String(localized: "Host disconnected before transcription finished. Your recording is saved."))
             }
             let msg = VoiceWireError.format(
-                error, fallback: String(localized: "Voice dictation failed on the host."))
+                error, detail: problem(error), fallback: String(localized: "Voice dictation failed on the host."))
             return .failed(msg)
         }
     }
@@ -178,7 +179,7 @@ enum VoiceDictationWireClient {
                     String(localized: "Host disconnected while uploading audio. Retry when reconnected."))
             }
             let msg = VoiceWireError.format(
-                error, fallback: String(localized: "Voice dictation failed on the host."))
+                error, detail: problem(error), fallback: String(localized: "Voice dictation failed on the host."))
             return .failed(msg)
         }
     }

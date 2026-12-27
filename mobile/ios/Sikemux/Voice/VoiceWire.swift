@@ -88,11 +88,11 @@ enum VoiceWireError {
             || msg.contains("unimplemented")
     }
 
-    static func format(_ error: Error, fallback: String) -> String {
+    static func format(_ error: Error, detail: String? = nil, fallback: String) -> String {
         if isUnsupportedRpc(error) {
             return String(localized: "Update your host to use unified dictation.")
         }
-        let detail = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = (detail ?? error.localizedDescription).trimmingCharacters(in: .whitespacesAndNewlines)
         return detail.isEmpty ? fallback : detail
     }
 }
@@ -152,6 +152,9 @@ struct VoiceDuetUpdateWire: Encodable {
                 break
             }
         }
+
+        static let showcaseWords =
+            "Ask someone to look at why refunds are slow since Tuesday, and write up what they find before standup."
 
         static var showcaseMode: String? {
             let args = ProcessInfo.processInfo.arguments

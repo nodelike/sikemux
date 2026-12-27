@@ -198,6 +198,10 @@ private struct LiftedSheet<SheetContent: View>: ViewModifier {
             .onChange(of: isPresented) { _, now in
                 if now { cover(true) } else { inner = false }
             }
+            .onChange(of: covering) { _, now in
+                // Dismissed from outside, as `Covers` does.
+                if !now, inner { inner = false }
+            }
             .onChange(of: inner) { _, now in
                 if !now && isPresented { isPresented = false }
             }

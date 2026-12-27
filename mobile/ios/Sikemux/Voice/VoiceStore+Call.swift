@@ -27,6 +27,7 @@ extension VoiceStore {
         )
 
         Task {
+            var sessionId = placeholderSession
             if let connection = Hub.shared.live(core).connection, connection.isOpen() {
                 let params = VoiceDuetStartWire(
                     project: project, agentId: agentId, agentName: name, sampleRateHz: capture.format.sampleRateHz
@@ -35,22 +36,27 @@ extension VoiceStore {
                 if let raw = try? await connection.call(method: "voiceDuetStart", paramsJson: paramsJson),
                     let session = try? JSONDecoder().decode(VoiceDuetSessionWire.self, from: Data(raw.utf8))
                 {
-                    if call?.sessionId == placeholderSession {
-                        call?.sessionId = session.sessionId
+                    guard call?.sessionId == placeholderSession else {
+                        stopRemoteCall(core: core, sessionId: session.sessionId)
+                        return
                     }
+                    sessionId = session.sessionId
+                    call?.sessionId = sessionId
                 } else if call?.sessionId == placeholderSession {
                     call?.notice = String(localized: "Host does not support live calls yet.")
                 }
-            } else {
+            } else if call?.sessionId == placeholderSession {
                 call?.notice = String(localized: "Host is offline.")
             }
 
+            // Ended while the host was answering: the microphone may already be a dictation's.
+            guard let current = call, current.sessionId == sessionId, !current.muted else { return }
             do {
                 try await capture.start(mode: .voiceChat) { event in
                     self.handleCallEvent(event)
                 }
             } catch {
-                if call != nil {
+                if call?.sessionId == sessionId {
                     call?.muted = true
                     call?.phase = .muted
                     call?.notice = (error as? VoiceCaptureProblem)?.message ?? error.localizedDescription
@@ -95,7 +101,9 @@ extension VoiceStore {
             capture.stop()
         } else {
             Task { [weak self] in
-                guard let self else { return }
+                guard let self, let current = call, current.sessionId == active.sessionId, !current.muted else {
+                    return
+                }
                 try? await self.capture.start(mode: .voiceChat) { [weak self] event in self?.handleCallEvent(event) }
             }
         }
@@ -139,13 +147,17 @@ extension VoiceStore {
         guard let active = call else { return }
         Haptics.select()
         call = nil
-        guard !active.sessionId.hasPrefix("local-"),
-            let connection = Hub.shared.live(active.core).connection, connection.isOpen()
-        else { return }
+        if !active.sessionId.hasPrefix("local-") {
+            stopRemoteCall(core: active.core, sessionId: active.sessionId)
+        }
+    }
+
+    private func stopRemoteCall(core: String, sessionId: String) {
+        guard let connection = Hub.shared.live(core).connection, connection.isOpen() else { return }
         Task {
             _ = try? await connection.call(
                 method: "voiceDuetStop",
-                paramsJson: #"{"sessionId":"\#(active.sessionId)","reason":"ended_by_user"}"#
+                paramsJson: #"{"sessionId":"\#(sessionId)","reason":"ended_by_user"}"#
             )
         }
     }

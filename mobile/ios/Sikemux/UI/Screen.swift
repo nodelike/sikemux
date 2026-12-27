@@ -100,6 +100,18 @@ enum Keyboard {
     }
 }
 
+/// What UIKit shows above the app's own window content, so above `sheet(shown:)` as well.
+@MainActor
+enum Covers {
+    /// An alert stays, since it asks for an answer.
+    static func dismiss() {
+        guard let root = keyWindow().rootViewController, let shown = root.presentedViewController,
+            !(shown is UIAlertController)
+        else { return }
+        root.dismiss(animated: false)
+    }
+}
+
 extension View {
     /// A tap anywhere in the scroll view around this content, outside a text field, puts the keyboard away.
     func tapPutsKeyboardAway() -> some View { background(KeyboardTapCatcher()) }

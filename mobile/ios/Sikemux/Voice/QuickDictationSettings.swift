@@ -11,7 +11,7 @@ struct QuickDictationSettings: View {
             InsetSectionLabel("Quick dictation")
             InsetCard { defaultProject }
             if choosing {
-                DictateProjectList(chosen: chosen, none: String(localized: "Last used project")) { next in
+                DictateProjectList(chosen: chosen, none: String(localized: "Last used")) { next in
                     pinned = next.map {
                         PinnedDictationProject(core: $0.core, projectId: $0.projectId, projectName: $0.projectName)
                     }

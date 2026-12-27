@@ -111,6 +111,7 @@ struct QuickDictateSheet: View {
             actions(leave: String(localized: "Close"), next: String(localized: "Start again"), act: quick.restart)
         case .landing:
             note(title: String(localized: "Opening the chat…"), detail: nil)
+            actions(leave: String(localized: "Cancel"), left: quick.keepWords)
         case .held(let text, let problem):
             ScrollView {
                 Text(text).font(Theme.ui(17)).foregroundStyle(palette.ink).lineSpacing(3)
@@ -121,8 +122,13 @@ struct QuickDictateSheet: View {
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 4)
             .padding(.vertical, 10)
-            status(String(localized: "Could not open the chat. \(problem)"), warns: true)
-            actions(next: String(localized: "Try again"), act: quick.land)
+            if let problem {
+                status(String(localized: "Could not open the chat. \(problem)"), warns: true)
+            } else {
+                status(String(localized: "Your words are kept until you open the chat or discard them."), warns: false)
+            }
+            actions(
+                next: problem == nil ? String(localized: "Open chat") : String(localized: "Try again"), act: quick.land)
         case .speaking:
             speaking
         }
@@ -173,7 +179,7 @@ struct QuickDictateSheet: View {
         guard state.connectingHost else { return String(localized: "Becomes a draft for @Chief. You send it.") }
         return state.bufferTruncated
             ? String(localized: "Still connecting to \(host). Only the last 2 minutes are kept.")
-            : String(localized: "Connecting to \(host). Your audio is buffered.")
+            : String(localized: "Connecting to \(host). Keep talking, your words are being kept.")
     }
 
     // MARK: - Pieces
@@ -203,12 +209,12 @@ struct QuickDictateSheet: View {
 
     private func actions(
         leave: String = String(localized: "Discard"), next: String? = nil, busy: Bool = false,
-        act: @escaping () -> Void = {}
+        left: (() -> Void)? = nil, act: @escaping () -> Void = {}
     ) -> some View {
         HStack(spacing: 10) {
             ActionButton(leave) {
                 Haptics.tap()
-                quick.close()
+                if let left { left() } else { quick.close() }
             }
             if let next { ActionButton(next, kind: .primary, busy: busy, action: act) }
         }
