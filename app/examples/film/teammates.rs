@@ -207,6 +207,9 @@ fn handle_recorded_http(
         ("GET", _) if catalog.is_some() => {
             ("200 OK", serde_json::to_vec(&catalog).unwrap_or_default())
         }
+        ("GET", path) if path.starts_with("/ee/v1/orgs/") && path.ends_with("/catalog") => {
+            ("404 Not Found", b"{}".to_vec())
+        }
         ("GET", "/v1/account/orgs") => ("200 OK", serde_json::to_vec(orgs).unwrap_or_default()),
         ("GET", "/v1/account/shares") => {
             let guard = shares.lock().unwrap_or_else(|e| e.into_inner());
