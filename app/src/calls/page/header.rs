@@ -73,6 +73,7 @@ pub(super) fn detail_header(
             div()
                 .min_w_0()
                 .truncate()
+                .line_height(relative(ui::LABEL_LINE))
                 .text_size(theme::ui_text(12.5))
                 .text_color(t.text_secondary)
                 .child(prose::plain_name(call)),
