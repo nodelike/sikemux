@@ -118,9 +118,7 @@ struct VoiceDuetUpdateWire: Encodable {
     @MainActor
     extension VoiceStore {
         func applyShowcaseVoiceLaunchIfNeeded() {
-            let args = ProcessInfo.processInfo.arguments
-            guard let idx = args.firstIndex(of: "-SikemuxShowcaseVoice"), idx + 1 < args.count else { return }
-            let mode = args[idx + 1]
+            guard let mode = Self.showcaseMode else { return }
             let core = Showcase.current?.paired.first?.core ?? "showcase"
             let chiefAgent = "chat-team"
             switch mode {
@@ -153,6 +151,33 @@ struct VoiceDuetUpdateWire: Encodable {
             default:
                 break
             }
+        }
+
+        static var showcaseMode: String? {
+            let args = ProcessInfo.processInfo.arguments
+            guard let index = args.firstIndex(of: "-SikemuxShowcaseVoice"), index + 1 < args.count else { return nil }
+            return args[index + 1]
+        }
+
+        /// Quick dictation as it would stand mid-sentence, since the showcase has no microphone and no host.
+        func stageShowcaseQuickDictation(_ target: DictationTarget) -> Bool {
+            guard Showcase.current != nil else { return false }
+            var state = VoiceDictationState(
+                phase: .recording, target: target, startedAt: Date().addingTimeInterval(-12), rmsLevel: 0.55)
+            switch Self.showcaseMode {
+            case "quick-connecting":
+                state.connectingHost = true
+                state.startedAt = Date().addingTimeInterval(-4)
+            case "quick-retry":
+                state.phase = .retryPending(
+                    PendingRetryDictation(
+                        target: target, bufferedBytes: 1_344_000, bufferedDurationMs: 42_000, reason: ""))
+            default:
+                state.partialText =
+                    "Ask someone to look at why refunds are slow since Tuesday, and write up what they find before"
+            }
+            dictation = state
+            return true
         }
 
         /// The composer of the screen the showcase opens on.

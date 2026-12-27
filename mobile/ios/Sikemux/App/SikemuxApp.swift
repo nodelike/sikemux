@@ -8,6 +8,9 @@ struct SikemuxApp: App {
     init() {
         Hub.shared.deviceResolver = ServerRegistry.shared
         CrashReports.shared.start()
+        DictateOpening.open = { core, project in
+            Router.shared.openDictate(core: core, project: project, source: "app_intent")
+        }
     }
 
     var body: some Scene {
@@ -79,6 +82,7 @@ struct RootView: View {
         .sheet(shown: Bindable(VoiceStore.shared).settingsShown, tall: true) {
             VoiceSettingsSheet()
         }
+        .quickDictation(signedIn: signedIn, ready: signedIn && lock.opened && hub.loaded, settled: settled)
         .asksAboutInvites(when: settled && (!signedIn || lock.opened))
         .showsToasts()
         .alert("New device on your account", isPresented: newDeviceShown, presenting: session.newDevice) { device in

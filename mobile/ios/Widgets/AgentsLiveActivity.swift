@@ -22,6 +22,8 @@ struct AgentsLiveActivity: Widget {
                         HStack(spacing: 8) {
                             BrandMark()
                             AgentCounts(glance: glance)
+                            Spacer(minLength: 0)
+                            DictateLink(host: host)
                         }
                         GlanceRows(
                             glance: glance, host: host, hostName: context.attributes.hostName,
@@ -59,6 +61,7 @@ private struct LockCard: View {
                 Spacer(minLength: 0)
                 Text(stale ? "May be out of date" : hostName)
                     .font(Theme.ui(12)).foregroundStyle(palette.tertiary).lineLimit(1)
+                DictateLink(host: host)
             }
             .padding(.bottom, 6)
             if let glance {

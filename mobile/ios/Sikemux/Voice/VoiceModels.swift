@@ -160,6 +160,8 @@ struct DictationTarget: Equatable, Sendable {
             project: project
         )
     }
+
+    var isQuick: Bool { composer.hasPrefix("quick:") }
 }
 
 /// Inline or quick dictation session state.

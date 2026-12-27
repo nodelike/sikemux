@@ -124,6 +124,12 @@ final class BufferedVoiceAudio {
         return pendingUpload.drain()
     }
 
+    /// Queues everything kept so far again, for a host that has heard none of it.
+    func rewind() {
+        attached = false
+        pendingUpload = retained
+    }
+
     func retainedSnapshot() -> [VoiceAudioChunk] { retained.snapshot() }
 
     var retainedStats: VoiceRingBufferStats { retained.stats }

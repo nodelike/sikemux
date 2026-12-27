@@ -283,8 +283,10 @@ targets:
     sources:
       - path: Widgets
         excludes: [Info.plist, SikemuxWidgets.entitlements]
+      - path: Shared/Dictate
       - path: Shared/Glance
       - path: Shared/Notify
+      - path: Shared/Stash/StashShared.swift
       - path: Shared/Keychain.swift
       - path: Shared/ExtensionFonts.swift
       - path: Sikemux/UI/Theme.swift

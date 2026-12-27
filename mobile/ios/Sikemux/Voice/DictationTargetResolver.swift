@@ -72,7 +72,7 @@ enum DictationTargetPrefs {
 }
 
 /// Org-agnostic dictation target candidate built from a host's live view (zero org/repo assumptions).
-struct DictationHostCandidate: Equatable, Sendable {
+struct DictationHostCandidate: Equatable, Sendable, Identifiable {
     let core: String
     let hostName: String
     let projectId: String
@@ -82,10 +82,19 @@ struct DictationHostCandidate: Equatable, Sendable {
     let isSpaceHome: Bool
     let activeAt: Int
 
+    var id: String { "\(core):\(projectId)" }
+
     var hasChief: Bool { !(chiefAgentId ?? "").isEmpty }
 
     func matchesProject(_ key: String) -> Bool {
         projectId == key || projectName.caseInsensitiveCompare(key) == .orderedSame
+    }
+
+    /// Projects with a Chief first, then the most recently active.
+    static func ranked(_ a: Self, _ b: Self) -> Bool {
+        if a.hasChief != b.hasChief { return a.hasChief }
+        if a.activeAt != b.activeAt { return a.activeAt > b.activeAt }
+        return a.projectName.localizedCaseInsensitiveCompare(b.projectName) == .orderedAscending
     }
 
     func resolved(as source: DictationTargetSource) -> ResolvedDictationTarget {
@@ -111,11 +120,7 @@ func resolveDictationTarget(
     pinned: PinnedDictationProject?,
     lastOpen: (core: String, project: String)?
 ) -> ResolvedDictationTarget? {
-    let candidates = unsorted.sorted { a, b in
-        if a.hasChief != b.hasChief { return a.hasChief }
-        if a.activeAt != b.activeAt { return a.activeAt > b.activeAt }
-        return a.projectName.localizedCaseInsensitiveCompare(b.projectName) == .orderedAscending
-    }
+    let candidates = unsorted.sorted(by: DictationHostCandidate.ranked)
     guard !candidates.isEmpty else { return nil }
 
     if let explicit = resolveExplicitCandidate(
@@ -187,6 +192,11 @@ enum DictationPlumbing {
             pinned: DictationTargetPrefs.pinnedProject(),
             lastOpen: ShareExtension.currentLastOpenProject()
         )
+    }
+
+    /// Every project this phone may dictate to, likeliest first.
+    static func projects() -> [DictationHostCandidate] {
+        collectFullAccessCandidates().sorted(by: DictationHostCandidate.ranked)
     }
 
     /// Resolves an existing `@Chief` agent id or creates one via `openChief` / `openSpaceChief`.
