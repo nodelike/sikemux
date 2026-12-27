@@ -5,7 +5,7 @@ use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
 use gpui_kit::base::input::InlineTokenContext;
-use gpui_kit::base::{Button as BaseButton, Popover};
+use gpui_kit::base::{Button as BaseButton, Popover, Selectable};
 use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::menu::DropdownMenu;
@@ -120,7 +120,6 @@ impl Strip {
             && self.asked_by.is_none()
             && self.listening.is_none()
             && self.account.is_none()
-            && self.offline.is_none()
             && self.sync.is_none()
     }
 }
@@ -311,7 +310,7 @@ impl Composer {
     }
 
     pub fn strip(mut self, strip: Option<Strip>) -> Self {
-        self.strip = strip.filter(|strip| !strip.is_empty());
+        self.strip = strip;
         self
     }
 
@@ -531,7 +530,7 @@ impl RenderOnce for Composer {
         .count() as f32;
         let crowd = (f32::from(u8::from(self.snapshot.is_some())) - missing) * CONTROL;
         let (room, labelled) = shape(width.get(), aside_room, crowd);
-        let attach = on_add.map(|on_add| add_button(on_add, self.folders, self.stash, cx));
+        let attach = on_add.map(|on_add| add_button(on_add, self.folders, self.stash));
         let mut bar = div()
             .min_h(px(34.))
             .pt(SPACE_2)
@@ -661,10 +660,11 @@ impl RenderOnce for Composer {
                 .into_any_element(),
             });
         let full_width = self.full_width;
-        let has_strip = self.strip.is_some();
         let offline = self.strip.as_mut().and_then(|strip| strip.offline.take());
+        let strip = self.strip.filter(|strip| dictating || !strip.is_empty());
+        let has_strip = strip.is_some();
         // While words are spoken in, the line under the box says dictation works elsewhere too.
-        let context = self.strip.map(|strip| match dictating {
+        let context = strip.map(|strip| match dictating {
             true => crate::voice::dictation::anywhere(full_width, cx).into_any_element(),
             false => context_line(strip, full_width, cx).into_any_element(),
         });
@@ -1084,12 +1084,7 @@ impl Drawn {
 
 /// The + at the start of the bar: a menu of what can go with the message, or straight to the
 /// system's picker where there is no Stash. New Stash items show as a count on it.
-fn add_button(
-    on_add: Act,
-    folders: bool,
-    stash: Option<(usize, bool, Act)>,
-    cx: &App,
-) -> AnyElement {
+fn add_button(on_add: Act, folders: bool, stash: Option<(usize, bool, Act)>) -> AnyElement {
     let Some((fresh, open, toggle)) = stash else {
         return IconButton::new("composer-attach", Icon::Plus, t!("Add files"))
             .glyph(17.)
@@ -1097,10 +1092,13 @@ fn add_button(
             .on_click(move |_, window, cx| on_add(window, cx))
             .into_any_element();
     };
-    let button = IconButton::new("composer-attach", Icon::Plus, t!("Add"))
-        .glyph(17.)
-        .width(31.)
-        .pressed(open);
+    let button = AddButton {
+        button: IconButton::new("composer-attach", Icon::Plus, t!("Add"))
+            .glyph(17.)
+            .width(31.)
+            .pressed(open),
+        fresh: if open { 0 } else { fresh },
+    };
     let menu = ui::menu_button(
         "composer-add",
         Anchor::BottomLeft,
@@ -1132,20 +1130,45 @@ fn add_button(
                 )
         },
     );
-    div()
-        .relative()
-        .flex_none()
-        .child(menu)
-        .when(fresh > 0 && !open, |add| {
-            add.child(
-                div()
-                    .absolute()
-                    .top(px(-1.))
-                    .right(px(-2.))
-                    .child(fresh_count(fresh, 14., cx)),
-            )
-        })
-        .into_any_element()
+    div().flex_none().child(menu).into_any_element()
+}
+
+/// The + with the count of new Stash items, which moves to the menu's Stash row while that is open.
+#[derive(IntoElement)]
+struct AddButton {
+    button: IconButton,
+    fresh: usize,
+}
+
+impl Selectable for AddButton {
+    fn selected(mut self, selected: bool) -> Self {
+        self.button = self.button.selected(selected);
+        if selected {
+            self.fresh = 0;
+        }
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.button.is_selected()
+    }
+}
+
+impl RenderOnce for AddButton {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        div()
+            .relative()
+            .child(self.button)
+            .when(self.fresh > 0, |add| {
+                add.child(
+                    div()
+                        .absolute()
+                        .top(px(-1.))
+                        .right(px(-2.))
+                        .child(fresh_count(self.fresh, 14., cx)),
+                )
+            })
+    }
 }
 
 /// How many Stash items are new, in an accent pill.

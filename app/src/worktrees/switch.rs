@@ -12,7 +12,7 @@ use gpui_kit::{
 use sikemux_view::workspace::AgentWorktree;
 
 use crate::icons::Icon;
-use crate::theme::{Tokens, TEXT_2XS};
+use crate::theme::{Tokens, TEXT_XS};
 use crate::ui;
 
 /// Where the chat stands with a worktree.
@@ -83,7 +83,7 @@ pub fn toggle(id: impl Into<SharedString>, switch: &Switch, flip: Flip, cx: &App
         .flex()
         .items_center()
         .gap(px(5.))
-        .text_size(crate::theme::ui_text(TEXT_2XS))
+        .text_size(crate::theme::ui_text(TEXT_XS))
         .text_color(match switch {
             Switch::Always => t.accent,
             _ if on => t.text_primary,
@@ -94,7 +94,7 @@ pub fn toggle(id: impl Into<SharedString>, switch: &Switch, flip: Flip, cx: &App
         })
         .tooltip(ui::tooltip(switch.about()))
         .on_click(move |_, window, cx| flip(window, cx))
-        .child(ui::icon(Icon::Git, 12.).text_color(if on { t.accent } else { t.text_tertiary }))
+        .child(ui::icon(Icon::Git, 11.).text_color(if on { t.accent } else { t.text_tertiary }))
         .child(t!("worktree"))
         .into_any_element()
 }
