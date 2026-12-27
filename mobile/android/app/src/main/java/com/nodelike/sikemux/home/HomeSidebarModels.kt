@@ -30,6 +30,7 @@ import com.nodelike.sikemux.core.ProjectOrg
 import com.nodelike.sikemux.core.TurnState
 import com.nodelike.sikemux.core.orgLogo
 import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.PALE_LOGO_TILE
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
 
@@ -43,9 +44,6 @@ private const val ORG_TEXT_LIGHTNESS = 0.68f
 private const val ORG_TEXT_LIGHTNESS_ON_LIGHT = 0.34f
 private const val ENDED_ALPHA = 0.45f
 private val ORG_MARK_RADIUS = 4.dp
-
-/** The ground a near-white logo stands on while the theme is light, as on the Mac. */
-private val PALE_LOGO_TILE = Color(0xFF17171C)
 
 @Immutable
 data class SidebarArtifactRef(

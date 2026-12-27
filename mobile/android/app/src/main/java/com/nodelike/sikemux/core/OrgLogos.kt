@@ -21,11 +21,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import uniffi.sikemux_mobile.ConnectionInterface
 import uniffi.sikemux_mobile.MobileException
-import android.graphics.Color as AndroidColor
-
-private const val CLEAR_ALPHA = 127
-private const val CLEAR_SHARE = 20
-private const val NEAR_WHITE = 200
 
 val LocalOrgLogos = staticCompositionLocalOf<OrgLogos?> { null }
 
@@ -47,6 +42,7 @@ class OrgLogo(val image: ImageBitmap, val pale: Boolean)
 class OrgLogos(
     private val hub: Hub,
     private val scope: CoroutineScope,
+    private val isPale: (Bitmap) -> Boolean,
 ) {
     private val loaded = MutableStateFlow<Map<String, OrgLogo>>(emptyMap())
     val logos: StateFlow<Map<String, OrgLogo>> = loaded.asStateFlow()
@@ -87,20 +83,6 @@ class OrgLogos(
             } ?: return null
         val bytes = runCatching { Base64.decode(picture.data, Base64.DEFAULT) }.getOrNull() ?: return null
         val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-        return OrgLogo(bitmap.asImageBitmap(), bitmap.isPale())
+        return OrgLogo(bitmap.asImageBitmap(), isPale(bitmap))
     }
-}
-
-/** The Mac's rule: over a twentieth as much clear as drawn, and over half of what is drawn near-white. */
-private fun Bitmap.isPale(): Boolean {
-    val pixels = IntArray(width * height)
-    getPixels(pixels, 0, width, 0, 0, width, height)
-    var seen = 0
-    var white = 0
-    for (pixel in pixels) {
-        if (AndroidColor.alpha(pixel) <= CLEAR_ALPHA) continue
-        seen++
-        if (minOf(AndroidColor.red(pixel), AndroidColor.green(pixel), AndroidColor.blue(pixel)) >= NEAR_WHITE) white++
-    }
-    return (pixels.size - seen) * CLEAR_SHARE > seen && white * 2 > seen
 }

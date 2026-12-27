@@ -2,6 +2,7 @@ package com.nodelike.sikemux.app
 
 import android.app.Activity
 import android.content.Context
+import android.graphics.Bitmap
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +42,7 @@ import com.nodelike.sikemux.core.ServerId
 import com.nodelike.sikemux.core.resolveAndroidDeviceName
 import com.nodelike.sikemux.core.resolveAndroidInstallationId
 import com.nodelike.sikemux.design.ToastState
+import com.nodelike.sikemux.design.isPale
 import com.nodelike.sikemux.dictate.WideMicWidget
 import com.nodelike.sikemux.lock.LockStore
 import com.nodelike.sikemux.notify.AnswerFailures
@@ -186,7 +188,7 @@ internal class AppContainer(
 
     val hostForeground = HostForeground(hub, serverRegistry) { _showcaseMode.value }
     val hostFiles = HostFiles(File(context.cacheDir, "host-files"), hub, appScope)
-    val orgLogos = OrgLogos(hub, appScope)
+    val orgLogos = OrgLogos(hub, appScope, Bitmap::isPale)
     val artifactChunkCache = ArtifactChunkCache(File(context.cacheDir, "artifact-chunks"))
     val artifactStore = ArtifactStore(HubArtifactSource(hub), keptView, appScope, artifactChunkCache)
     val callStore =

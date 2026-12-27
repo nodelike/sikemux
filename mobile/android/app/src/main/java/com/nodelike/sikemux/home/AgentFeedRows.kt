@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import com.nodelike.sikemux.core.AgentGroup
 import com.nodelike.sikemux.core.AgentShown
 import com.nodelike.sikemux.core.ProjectInfo
+import com.nodelike.sikemux.core.ProjectPlace
 import com.nodelike.sikemux.core.RecentInfo
 
 internal const val RECENT_INITIAL_LIMIT = 10
@@ -46,7 +47,7 @@ internal sealed interface AgentFeedRow {
         override val key: String,
         val placed: PlacedRow<UnifiedItem>,
         val folds: Boolean,
-        val projectTag: String? = null,
+        val projectTag: ProjectPlace? = null,
     ) : AgentFeedRow {
         override val contentType: String = "tree"
     }
@@ -211,7 +212,7 @@ private fun appendPlacedTreeRows(
                 key = "t:${entry.item.host.core}:${entry.item.id}",
                 placed = entry,
                 folds = true,
-                projectTag = if (showProject && entry.depth == 0) entry.item.projectName else null,
+                projectTag = if (showProject && entry.depth == 0) entry.item.place else null,
             ),
         )
     }

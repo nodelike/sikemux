@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.AgentShown
+import com.nodelike.sikemux.core.ProjectPlace
 import com.nodelike.sikemux.core.RemoteAgent
 import com.nodelike.sikemux.core.TurnPhase
 import com.nodelike.sikemux.design.SikemuxRadius
@@ -46,7 +47,7 @@ fun ChatAgentRow(
     modifier: Modifier = Modifier,
     onHold: (() -> Unit)? = null,
     leadName: String? = null,
-    projectTag: String? = null,
+    projectTag: ProjectPlace? = null,
     foldCount: Int? = null,
     foldOpen: Boolean = false,
     onToggleFold: (() -> Unit)? = null,
@@ -121,7 +122,7 @@ fun TerminalAgentRow(
     onOpen: (() -> Unit)? = null,
     onHold: (() -> Unit)? = null,
     leadName: String? = null,
-    projectTag: String? = null,
+    projectTag: ProjectPlace? = null,
     foldCount: Int? = null,
     foldOpen: Boolean = false,
     onToggleFold: (() -> Unit)? = null,
@@ -179,7 +180,7 @@ fun WorkerAgentRow(
     onOpenChat: (core: String, agentId: String) -> Unit,
     modifier: Modifier = Modifier,
     leadName: String? = null,
-    projectTag: String? = null,
+    projectTag: ProjectPlace? = null,
     foldCount: Int? = null,
     foldOpen: Boolean = false,
     onToggleFold: (() -> Unit)? = null,
@@ -251,7 +252,7 @@ private fun AgentRowFrame(
     mark: @Composable () -> Unit,
     end: @Composable () -> Unit,
     modifier: Modifier = Modifier,
-    place: String? = null,
+    place: ProjectPlace? = null,
     after: (@Composable () -> Unit)? = null,
 ) {
     val palette = SikemuxTheme.palette
@@ -308,13 +309,13 @@ private fun AgentRowFrame(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (place != null) {
-                    Text(
-                        text = place,
+                    PlaceLabel(
+                        place = place,
                         style = typography.ui(11.5f),
                         color = palette.inkFaint,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 72.dp),
+                        glyph = 13.dp,
+                        gap = 4.dp,
+                        modifier = Modifier.widthIn(max = 96.dp),
                     )
                 }
                 if (leadName != null) {

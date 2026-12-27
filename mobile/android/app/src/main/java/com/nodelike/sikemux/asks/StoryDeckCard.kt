@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -35,6 +36,7 @@ import com.nodelike.sikemux.core.CallOption
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.PersonCall
+import com.nodelike.sikemux.core.placeAt
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.PhoneIcons
@@ -93,8 +95,11 @@ internal fun StoryDeckCardBody(
                     onOpenAgent = onOpenAgent,
                 )
             } else {
+                val snapshots by hub.snapshots.collectAsState()
+                val view = snapshots[core]?.view
                 StoryDeckMetaRow(
                     call = call,
+                    place = remember(view, call.project) { view?.placeAt(call.project) },
                     crew = crew,
                     nowMs = nowMs,
                     canSnooze = canAnswer && !call.snoozed,

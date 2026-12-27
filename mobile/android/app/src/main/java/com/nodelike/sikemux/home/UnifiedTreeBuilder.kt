@@ -4,9 +4,11 @@ import androidx.compose.runtime.Immutable
 import com.nodelike.sikemux.core.AgentGroup
 import com.nodelike.sikemux.core.AgentShown
 import com.nodelike.sikemux.core.ProjectInfo
+import com.nodelike.sikemux.core.ProjectPlace
 import com.nodelike.sikemux.core.ProjectStanding
 import com.nodelike.sikemux.core.RemoteAgent
 import com.nodelike.sikemux.core.foldKey
+import com.nodelike.sikemux.core.places
 import com.nodelike.sikemux.core.shownProjects
 
 @Immutable
@@ -15,7 +17,7 @@ data class UnifiedItem(
     val host: UnifiedHostEntry,
     val lead: String? = null,
     val project: String? = null,
-    val projectName: String? = null,
+    val place: ProjectPlace? = null,
     val snoozed: Boolean = false,
     val away: Boolean = false,
     val chiefLed: Boolean = false,
@@ -88,9 +90,9 @@ fun buildUnifiedTeams(hosts: List<UnifiedHostEntry>): UnifiedTreeResult {
     val openProjectsByHost = collectHostIndexes(hosts, chiefs, names)
     val foldedState = foldProjectGroups(hosts, openProjectsByHost)
     val remoteLeads = collectRemoteLeads(hosts, foldedState.copyToGroupKey)
-    val projectNames = collectProjectNames(hosts, foldedState.groups)
+    val places = collectPlaces(hosts, foldedState.groups)
     val allItems =
-        collectAllUnifiedItems(hosts, chiefs, foldedState.copyToGroupKey, projectNames, remoteLeads)
+        collectAllUnifiedItems(hosts, chiefs, foldedState.copyToGroupKey, places, remoteLeads)
 
     return assembleTeamsResult(
         foldedGroups = foldedState.groups,
@@ -223,34 +225,32 @@ private fun collectRemoteLeads(
     return result
 }
 
-private fun collectProjectNames(
+private fun collectPlaces(
     hosts: List<UnifiedHostEntry>,
     groups: List<FoldedGroup>,
-): Map<String, String> {
-    val names = HashMap<String, String>()
-    for (group in groups) {
-        names[group.key] = pickPrimaryCopy(group).project.name
-    }
+): Map<String, ProjectPlace> {
+    val places = HashMap<String, ProjectPlace>()
     for (host in hosts) {
-        val projects = host.view?.workspace?.projects ?: continue
-        for (project in projects) {
-            names.putIfAbsent("${host.core}:${project.id}", project.name)
-        }
+        host.view?.places?.forEach { (project, place) -> places["${host.core}:$project"] = place }
     }
-    return names
+    for (group in groups) {
+        val primary = pickPrimaryCopy(group)
+        places["${primary.host.core}:${primary.project.id}"]?.let { places[group.key] = it }
+    }
+    return places
 }
 
 private fun collectAllUnifiedItems(
     hosts: List<UnifiedHostEntry>,
     chiefs: Set<String>,
     copyToGroupKey: Map<String, String>,
-    projectNames: Map<String, String>,
+    places: Map<String, ProjectPlace>,
     remoteLeads: Map<String, RemoteLeadInfo>,
 ): List<UnifiedItem> {
     val allItems = mutableListOf<UnifiedItem>()
     val seen = HashSet<String>()
-    appendLocalAgents(hosts, chiefs, copyToGroupKey, projectNames, remoteLeads, seen, allItems)
-    appendRemoteAgents(hosts, chiefs, copyToGroupKey, projectNames, seen, allItems)
+    appendLocalAgents(hosts, chiefs, copyToGroupKey, places, remoteLeads, seen, allItems)
+    appendRemoteAgents(hosts, chiefs, copyToGroupKey, places, seen, allItems)
     return allItems
 }
 
@@ -258,7 +258,7 @@ private fun appendLocalAgents(
     hosts: List<UnifiedHostEntry>,
     chiefs: Set<String>,
     copyToGroupKey: Map<String, String>,
-    projectNames: Map<String, String>,
+    places: Map<String, ProjectPlace>,
     remoteLeads: Map<String, RemoteLeadInfo>,
     seen: MutableSet<String>,
     out: MutableList<UnifiedItem>,
@@ -270,17 +270,17 @@ private fun appendLocalAgents(
             val remote = remoteLeads[shown.agentId]
             val rawLead = shown.lead ?: remote?.lead
             val groupKey = shown.project?.let { copyToGroupKey["${host.core}:$it"] } ?: remote?.projectKey
-            val resolvedName =
-                groupKey?.let(projectNames::get)
-                    ?: shown.project?.let { projectNames["${host.core}:$it"] }
-                    ?: shown.projectName
+            val place =
+                groupKey?.let(places::get)
+                    ?: shown.project?.let { places["${host.core}:$it"] }
+                    ?: shown.projectName?.let(::ProjectPlace)
             out.add(
                 UnifiedItem(
                     id = shown.agentId,
                     host = host,
                     lead = rawLead?.takeIf { it !in chiefs },
                     project = groupKey,
-                    projectName = resolvedName,
+                    place = place,
                     snoozed = shown.snoozedUntil != null,
                     away = shown.snoozedUntil != null || shown.settledAt != null,
                     chiefLed = rawLead != null && rawLead in chiefs,
@@ -296,7 +296,7 @@ private fun appendRemoteAgents(
     hosts: List<UnifiedHostEntry>,
     chiefs: Set<String>,
     copyToGroupKey: Map<String, String>,
-    projectNames: Map<String, String>,
+    places: Map<String, ProjectPlace>,
     seen: MutableSet<String>,
     out: MutableList<UnifiedItem>,
 ) {
@@ -306,17 +306,17 @@ private fun appendRemoteAgents(
             if (!worker.reachable || !seen.add(worker.agentId)) continue
             val rawLead = worker.lead
             val groupKey = worker.project?.let { copyToGroupKey["${host.core}:$it"] }
-            val resolvedName =
-                groupKey?.let(projectNames::get)
-                    ?: worker.project?.let { projectNames["${host.core}:$it"] }
-                    ?: worker.projectName
+            val place =
+                groupKey?.let(places::get)
+                    ?: worker.project?.let { places["${host.core}:$it"] }
+                    ?: worker.projectName?.let(::ProjectPlace)
             out.add(
                 UnifiedItem(
                     id = worker.agentId,
                     host = host,
                     lead = rawLead?.takeIf { it !in chiefs },
                     project = groupKey,
-                    projectName = resolvedName,
+                    place = place,
                     snoozed = worker.snoozedUntil != null,
                     away = worker.snoozedUntil != null || worker.settledAt != null,
                     chiefLed = rawLead != null && rawLead in chiefs,
@@ -359,7 +359,7 @@ private fun assembleTeamsResult(
     val distinctProjects = HashSet<String>()
     foldedGroups.forEach { distinctProjects.add(it.key) }
     main.forEach { item ->
-        val key = item.project ?: item.projectName
+        val key = item.project ?: item.place?.name
         if (!key.isNullOrBlank()) distinctProjects.add(key)
     }
 

@@ -6,6 +6,7 @@ import androidx.compose.ui.unit.Dp
 import com.nodelike.sikemux.core.ServerOrg
 import com.nodelike.sikemux.core.orgLogo
 import com.nodelike.sikemux.design.LogoTile
+import com.nodelike.sikemux.design.Picture
 import com.nodelike.sikemux.design.rememberPicture
 
 /** An org's logo, else its server's when that server is the org's alone, else a letter. */
@@ -15,4 +16,7 @@ fun OrgTile(
     ownServer: ServerSummary?,
     size: Dp,
     modifier: Modifier = Modifier,
-) = LogoTile(org.name, orgLogo(org.logo)?.image ?: rememberPicture(ownServer?.iconUrl, size), size, modifier)
+) {
+    val logo = orgLogo(org.logo)?.let { Picture(it.image, it.pale) }
+    LogoTile(org.name, logo ?: rememberPicture(ownServer?.iconUrl, size), size, modifier)
+}

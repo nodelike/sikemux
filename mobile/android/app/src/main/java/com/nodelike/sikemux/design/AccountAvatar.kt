@@ -50,7 +50,7 @@ fun AccountAvatar(
         }
         if (photo != null) {
             Image(
-                bitmap = photo,
+                bitmap = photo.image,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),

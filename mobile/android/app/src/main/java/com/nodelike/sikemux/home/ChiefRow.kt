@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,7 +39,9 @@ import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.OpenChiefParams
 import com.nodelike.sikemux.core.PhoneCall
 import com.nodelike.sikemux.core.ProjectInfo
+import com.nodelike.sikemux.core.ProjectPlace
 import com.nodelike.sikemux.core.TurnPhase
+import com.nodelike.sikemux.core.placeOf
 import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
@@ -79,6 +82,9 @@ fun ChiefRow(
     val home = project.chiefHome
     val awaySince = home?.awaySince
     val fullAccess = (hub.device(core)?.access ?: DeviceAccess.FULL) == DeviceAccess.FULL
+    val snapshots by hub.snapshots.collectAsState()
+    val view = snapshots[core]?.view
+    val place = remember(view, project) { view?.placeOf(project) ?: ProjectPlace(project.name) }
     val subtitle = resolveChiefSubtitle(refused, home, nowMs)
 
     fun requestChief(takeOver: Boolean) {
@@ -138,7 +144,7 @@ fun ChiefRow(
                 AgentFaceMark(provider = shown?.cli ?: "claude", chief = true, size = 20.dp)
             }
             ChiefLabelColumn(
-                projectName = if (mixed) project.name else null,
+                place = if (mixed) place else null,
                 subtitle = subtitle,
                 isError = refused != null,
                 modifier = Modifier.weight(1f),
@@ -204,7 +210,7 @@ private fun dispatchChiefOpen(
 
 @Composable
 private fun ChiefLabelColumn(
-    projectName: String?,
+    place: ProjectPlace?,
     subtitle: String?,
     isError: Boolean,
     modifier: Modifier = Modifier,
@@ -217,19 +223,17 @@ private fun ChiefLabelColumn(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = CHIEF_HANDLE,
+                text = CHIEF_ROLE,
                 style = typography.rowCompact,
                 color = palette.ink,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
-            if (projectName != null) {
-                Text(
-                    text = projectName,
+            Text(text = CHIEF_HANDLE, style = typography.ui(13f), color = palette.tertiary, maxLines = 1)
+            if (place != null) {
+                PlaceLabel(
+                    place = place,
                     style = typography.ui(13f),
-                    color = palette.tertiary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    color = palette.secondary,
                     modifier = Modifier.weight(1f, fill = false),
                 )
             }
