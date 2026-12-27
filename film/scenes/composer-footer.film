@@ -32,6 +32,11 @@ settle 1
 prefer themeId aura-day
 settle 3
 snap composer-footer-here-light
+move "2 scheduled" 1
+settle 2
+snap composer-footer-hover-light
+move 720,400 1
+settle 1
 front Mika
 settle 3
 snap composer-footer-new-light
