@@ -21,7 +21,8 @@
         "policy": {
           "ruleAdding": "every_member",
           "asking": true,
-          "dailyQuestions": 30
+          "dailyQuestions": 30,
+          "a2aEnabled": false
         }
       }
     ]

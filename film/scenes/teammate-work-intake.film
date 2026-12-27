@@ -27,6 +27,10 @@ settle 2
 snap teammate-intake-declined
 core setTeammateAskTrust {"org":"org_acme","member":"mem_maya","allow":true,"name":"Maya","workIntake":"autoTriageChief"}
 core setTeammateAskTrust {"org":"org_northwind","member":"mem_sam","allow":true,"name":"Sam"}
+settle 6
 settings team teammates
 settle 3
 snap teammate-intake-settings
+click 1004,439
+settle 2
+snap teammate-intake-chosen
