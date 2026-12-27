@@ -412,14 +412,14 @@ fn away_row(
                     suggested_local_path: None,
                     ..repo.clone()
                 };
-                bench.get_repos(&project, vec![repo], cx)
+                bench.get_repos(bench.place(), &project, vec![repo], cx)
             })
         };
         let link = {
             let (project, repo) = (project.clone(), repo.clone());
             cx.listener(
                 move |bench, _: &ClickEvent, _, cx| match repo.suggested_local_path {
-                    Some(_) => bench.get_repos(&project, vec![repo.clone()], cx),
+                    Some(_) => bench.get_repos(bench.place(), &project, vec![repo.clone()], cx),
                     None => bench.link_repo_folder(&project, &repo, cx),
                 },
             )
