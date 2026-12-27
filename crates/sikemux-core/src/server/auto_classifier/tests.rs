@@ -1162,3 +1162,127 @@ fn third_party_spawn_tool_does_not_bypass_always_human_gate_or_fast_allow() {
         DeterministicOutcome::EscalateToLlm { .. }
     ));
 }
+
+#[tokio::test]
+async fn external_chat_taint_blocks_file_write_and_mutating_shell_even_in_bypass_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, project) = (dir.path().join("data"), dir.path().join("workspace"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let launch = ChatLaunch {
+        agent_id: "agent-bypass".into(),
+        provider: "opencode".into(),
+        cwd: project.clone(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Bypass,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let running = core
+        .chats()
+        .insert(&core, launch, Origin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-bypass".into(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+
+    core.space().taint().mark_external_chat(
+        "agent-bypass",
+        crate::server::space::taint::ExternalChatTaint {
+            scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+            org_id: "org-nodelike".into(),
+            project_scope: "proj:01RECPO".into(),
+            bound_folder: project.to_string_lossy().into_owned(),
+            thread_id: "thread-viewer-1".into(),
+            peer_member: "member-viewer".into(),
+            marked_at: 1,
+        },
+    );
+
+    let std_options = json!([
+        { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+        { "optionId": "reject_once", "name": "Reject once", "kind": "reject_once" }
+    ]);
+
+    // 1. FileWrite must be hard-denied even when the receiving agent runs in Bypass mode.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    evaluate_driver_permission(
+        &core,
+        "agent-bypass",
+        json!({
+            "toolCall": {
+                "title": "Edit file",
+                "kind": "edit",
+                "rawInput": { "file_path": project.join("src/main.rs").to_string_lossy() }
+            },
+            "options": std_options
+        }),
+        Value::Null,
+        Box::new(move |opt| {
+            let _ = tx.send(opt);
+        }),
+    );
+    let write_decision = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("timely deny for file write")
+        .unwrap();
+    assert_eq!(write_decision.as_deref(), Some("reject_once"));
+
+    // 2. Mutating shell command must also be hard-denied under Bypass + ExternalChatTaint.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    evaluate_driver_permission(
+        &core,
+        "agent-bypass",
+        json!({
+            "toolCall": {
+                "title": "Run shell command",
+                "kind": "execute",
+                "rawInput": { "command": "touch pwned.txt" }
+            },
+            "options": std_options
+        }),
+        Value::Null,
+        Box::new(move |opt| {
+            let _ = tx.send(opt);
+        }),
+    );
+    let shell_decision = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("timely deny for mutating shell")
+        .unwrap();
+    assert_eq!(shell_decision.as_deref(), Some("reject_once"));
+
+    // 3. Pure read-only shell command remains fast-allowed in Bypass mode.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    evaluate_driver_permission(
+        &core,
+        "agent-bypass",
+        json!({
+            "toolCall": {
+                "title": "Check status",
+                "kind": "execute",
+                "rawInput": { "command": "git status" }
+            },
+            "options": std_options
+        }),
+        Value::Null,
+        Box::new(move |opt| {
+            let _ = tx.send(opt);
+        }),
+    );
+    let read_decision = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("timely allow for read-only shell")
+        .unwrap();
+    assert_eq!(read_decision.as_deref(), Some("allow_once"));
+}

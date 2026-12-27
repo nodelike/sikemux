@@ -447,6 +447,8 @@ impl TaintRegistry {
             || method.starts_with("space.")
             || method.starts_with("mod.")
             || method.starts_with("project.")
+            || method.starts_with("org.")
+            || method.starts_with("research.")
             || matches!(
                 method,
                 "plugins.call"
@@ -456,7 +458,13 @@ impl TaintRegistry {
                     | "bug.report"
                     | "agent.account"
                     | "agent.hire"
+                    | "agent.close"
+                    | "agent.stop"
                     | "trigger.add"
+                    | "trigger.remove"
+                    | "process.stop"
+                    | "theme.set"
+                    | "line.hold"
             )
         {
             return Err(format!(
