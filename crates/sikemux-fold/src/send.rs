@@ -229,9 +229,12 @@ fn row_bytes(row: &Row) -> usize {
 }
 
 /// Only the text being written keeps its tree between flushes: the last non-notice
-/// part of the last open assistant row, while it is text or thought.
-fn open_part(transcript: &Transcript, position: usize) -> Option<usize> {
-    if position + 1 != transcript.rows.len() {
+/// part of the last open assistant row (including while out-of-band rows sit after
+/// it mid-turn), while it is text or thought.
+fn open_part(transcript: &Transcript, position: usize, running: bool) -> Option<usize> {
+    let is_last = position + 1 == transcript.rows.len();
+    let trailing_mid_turn = running && transcript.trailing_open_assistant() == Some(position);
+    if !is_last && !trailing_mid_turn {
         return None;
     }
     let row = transcript.rows.get(position)?;
@@ -441,9 +444,10 @@ fn row_changes(
     transcript: &mut Transcript,
     position: usize,
     within: &Option<String>,
+    running: bool,
     out: &mut Vec<ChatChange>,
 ) {
-    let open = open_part(transcript, position);
+    let open = open_part(transcript, position, running);
     let Some(row) = transcript.rows.get_mut(position) else {
         return;
     };
@@ -535,13 +539,14 @@ fn row_changes(
 fn flush_transcript(
     transcript: &mut Transcript,
     within: &Option<String>,
+    running: bool,
     out: &mut Vec<ChatChange>,
 ) {
     let mut first = transcript.rows.len().saturating_sub(2);
     for id in std::mem::take(&mut transcript.touched) {
         if let Some(position) = transcript.position(&id) {
             first = first.min(position);
-            row_changes(transcript, position, within, out);
+            row_changes(transcript, position, within, running, out);
             if let Some(row) = transcript.rows.get_mut(position) {
                 let bytes = row_bytes(row);
                 transcript.bytes = transcript.bytes + bytes - row.bytes;
@@ -549,8 +554,28 @@ fn flush_transcript(
             }
         }
     }
-    let last = transcript.rows.len().checked_sub(1);
-    let open = last.and_then(|last| open_part(transcript, last).map(|part| (last, part)));
+    if !transcript.rows.is_empty() {
+        while first > 0
+            && transcript
+                .rows
+                .get(first - 1)
+                .is_some_and(crate::state::is_out_of_band_row)
+        {
+            first -= 1;
+        }
+        if first > 0
+            && transcript
+                .rows
+                .get(first)
+                .is_some_and(crate::state::is_out_of_band_row)
+        {
+            first -= 1;
+        }
+    }
+    let open = transcript
+        .trailing_open_assistant()
+        .filter(|&pos| pos + 1 == transcript.rows.len() || running)
+        .and_then(|pos| open_part(transcript, pos, running).map(|part| (pos, part)));
     for (position, row) in transcript.rows.iter_mut().enumerate().skip(first) {
         let ended = row.msg.ended_at.is_some();
         for (at, (side, part)) in row.sides.iter_mut().zip(&row.msg.parts).enumerate() {
@@ -596,7 +621,8 @@ impl Fold {
                 follows: None,
             });
         }
-        flush_transcript(&mut self.main, &None, &mut out);
+        let running = self.head.running;
+        flush_transcript(&mut self.main, &None, running, &mut out);
         let mut sessions: Vec<String> = self
             .subs
             .iter()
@@ -606,7 +632,7 @@ impl Fold {
         sessions.sort();
         for session in sessions {
             if let Some(sub) = self.subs.get_mut(&session) {
-                flush_transcript(sub, &Some(session.clone()), &mut out);
+                flush_transcript(sub, &Some(session.clone()), running, &mut out);
             }
         }
         self.trim();
