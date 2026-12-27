@@ -658,3 +658,75 @@ async fn a_chat_handed_off_from_claude_to_acp_stays_live_across_sleep_and_wake()
     chat.until(|chat| chat.text().contains("echo: after wake on acp") && !chat.head().running)
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_to_claude_and_back_to_antigravity_with_explicit_model_round_trips() {
+    let root = tempfile::Builder::new()
+        .prefix("handoff-ag-claude-roundtrip")
+        .tempdir_in("/tmp")
+        .expect("temp dir");
+    let root = sikemux_process::files::real_path(root.path()).expect("canonical");
+    let (project, claude) = (root.join("project"), root.join("claude"));
+    for dir in [root.join("home"), claude.clone(), project.clone()] {
+        std::fs::create_dir_all(dir).expect("dir");
+    }
+    std::fs::write(
+        claude.join("fake-account.json"),
+        json!({ "loggedIn": true, "authMethod": "claude.ai", "email": "qa@example.com", "subscriptionType": "max" }).to_string(),
+    )
+    .expect("claude account");
+    let agy = write_agy(&root);
+    let socket = root.join("core.sock");
+    let _core = start_core(&root, &socket);
+    let (app, _events) = CoreClient::connect(&socket).await.expect("connect");
+    let accounts = json!({ "profiles": [
+        { "id": "first", "name": "First", "provider": "antigravity", "accent": "#4285f4",
+          "executablePath": agy },
+        { "id": "builtin-claude", "name": "Claude", "provider": "claude", "accent": "#d97757",
+          "executablePath": FAKE_CLAUDE, "configPath": claude },
+    ] });
+    app.call("setAgentAccounts", accounts)
+        .await
+        .expect("accounts");
+    app.call(
+        "addProject",
+        json!({ "id": "widget", "name": "widget", "path": project }),
+    )
+    .await
+    .expect("the project");
+
+    let (id, _) = app
+        .start_chat("antigravity:first".into(), "widget".into(), None)
+        .await
+        .expect("antigravity chat");
+    say(&app, &socket, &id, "started on antigravity").await;
+
+    // Switch to Claude with an explicit model picked from the model picker.
+    app.call(
+        "handOff",
+        json!({ "agentId": id, "provider": "claude", "model": "claude-opus-5-6" }),
+    )
+    .await
+    .expect("hand off to claude");
+
+    // Switch back to Antigravity before sending anything on Claude (go_back path).
+    app.call(
+        "handOff",
+        json!({ "agentId": id, "provider": "antigravity", "model": "first-model" }),
+    )
+    .await
+    .expect("hand back to antigravity");
+
+    let state = app.call("workspace", json!({})).await.expect("workspace");
+    let saved = state["agents"]
+        .as_array()
+        .expect("agents")
+        .iter()
+        .find(|agent| agent["id"] == id)
+        .expect("saved agent");
+    assert_eq!(saved["provider"], "antigravity");
+    assert_eq!(saved["profileId"], "first");
+    assert_eq!(saved["model"], "first-model");
+
+    say(&app, &socket, &id, "back on antigravity").await;
+}

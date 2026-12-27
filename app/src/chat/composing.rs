@@ -941,13 +941,17 @@ pub(super) fn composer(
     Some((composer, offering || tray_open))
 }
 
-/// Whether no agent is running the chat: it rests until the person writes, or it ended.
+/// Whether no agent is running the chat: it rests until the person writes, is connecting, or ended.
 fn idle(head: Option<&ChatHead>) -> bool {
     head.is_none_or(|head| {
         !head.running
             && matches!(
                 head.connection,
-                ChatConnection::Connecting | ChatConnection::Stopped | ChatConnection::Error
+                ChatConnection::Connecting
+                    | ChatConnection::Starting
+                    | ChatConnection::Initializing
+                    | ChatConnection::Stopped
+                    | ChatConnection::Error
             )
     })
 }

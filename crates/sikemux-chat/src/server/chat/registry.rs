@@ -700,133 +700,139 @@ impl Chats {
         origin: Origin,
         kept: Option<(Arc<Feed>, TurnProgress)>,
     ) -> CoreResult<Inserted> {
-        let mut chats = self.chats.locked();
-        if chats.contains_key(&launch.agent_id) {
-            return Err("This chat is already running".into());
-        }
-        let (commands, queue) = mpsc::unbounded_channel();
-        // A chat waking from sleep goes on in the feed it slept with, so a client reading
-        // that feed hears it wake, and the history its start replays is already there.
-        let mut replaced = Vec::new();
-        let rested = if kept.is_none() {
-            match self.take_rest_for(&launch.agent_id, launch.resume_id.as_deref()) {
-                TakenRest::Same(rested) => Some(rested),
-                TakenRest::Other(feed) => {
-                    replaced.push(feed);
-                    None
-                }
-                TakenRest::None => None,
-            }
-        } else {
-            None
-        };
-        let history_shown = rested.is_some();
-        let rested_meter = rested.as_ref().map(|rested| rested.meter);
-        let (feed, flags) = kept.unwrap_or_else(|| {
-            let feed = match rested {
-                Some(rested) => {
-                    if rested.provider != launch.provider || launch.resume_id.is_none() {
-                        rested.feed.leave_agent();
-                    }
-                    rested.feed
-                }
-                None => Feed::new(
-                    launch.agent_id.clone(),
-                    launch.permission_mode,
-                    self.history.as_deref(),
-                ),
-            };
-            (feed, TurnProgress::default())
-        });
+        let chief = core.workspaces().is_chief(&launch.agent_id);
+        let capped = chief || core.names().role(&launch.agent_id).is_some();
+        let handoff_shown = self.handoffs.shown(&launch.agent_id);
+        let kept_session = self
+            .sessions
+            .kept(&launch.agent_id)
+            .filter(|kept| capped || kept.relocated);
         let offers_effort = crate::agent_catalog::agent(&launch.provider)
             .and_then(|agent| agent.chat.as_ref())
             .is_some_and(crate::agent_catalog::ChatDriver::offers_effort);
-        if offers_effort {
-            feed.offer_effort();
-        }
-        feed.work_in(launch.cwd.clone());
-        self.know_agents(core, &launch.agent_id, &feed);
-        feed.set_handoff(self.handoffs.shown(&launch.agent_id));
-        (core.chat_above().triggers_seed)(core, &feed, &launch.agent_id);
-        (core.chat_above().messages_seed)(core, &feed, &launch.agent_id);
-        let chief = core.workspaces().is_chief(&launch.agent_id);
-        if chief {
-            feed.seat_chief();
-        }
-        let capped = chief || core.names().role(&launch.agent_id).is_some();
-        let keeper = Keeper::new(self.kept.as_deref(), feed.id());
-        let chat = Arc::new(Chat {
-            generation: self.next_generation.fetch_add(1, Ordering::Relaxed),
-            model_grant: Mutex::default(),
-            commands,
-            task: Mutex::new(None),
-            feed,
-            permissions: Mutex::new(HashMap::new()),
-            readiness: watch::channel(Readiness::Starting).0,
-            turn: Mutex::new(flags),
-            turn_over: tokio::sync::Notify::new(),
-            at_rest: AtomicBool::new(false),
-            releasing: AtomicBool::new(false),
-            offline_failed: AtomicBool::new(false),
-            retry_waits: AtomicBool::new(false),
-            reloadable: AtomicBool::new(true),
-            moving_on: AtomicBool::new(false),
-            needs_sign_in: Mutex::new(None),
-            edits: (core.chat_above().new_edits)(),
-            cli_version: Mutex::new(None),
-            keeper,
-            agent: Mutex::new(None),
-            restarts: Mutex::new(Default::default()),
-            published: Mutex::new(AgentState::Unknown),
-            unstarted: AtomicBool::new(false),
-            message_waiting: AtomicBool::new(false),
-            brief: Mutex::new(None),
-            given_task: Mutex::new(None),
-            meter: Default::default(),
-            chief: AtomicBool::new(capped),
-            persistent: AtomicBool::new(false),
-            rotation: Default::default(),
-            streamed_at: AtomicU64::new(0),
-            seen_mem_rev: AtomicU64::new(0),
-            open_tools: Mutex::default(),
-            #[cfg(test)]
-            network_retry_policy: Mutex::new(None),
-            wanted: tokio::sync::Notify::new(),
-            person_came: tokio::sync::Notify::new(),
-            answering: Mutex::new(None),
-            saved_shown: AtomicBool::new(history_shown),
-            saved_reading: watch::channel(false).0,
-            current: Mutex::new(launch.clone()),
-            launch,
-            origin,
-            core: Arc::downgrade(core),
-        });
-        if let Some(meter) = rested_meter {
-            chat.meter.take_up(meter);
-        }
-        if let Some(kept) = self
-            .sessions
-            .kept(&chat.launch.agent_id)
-            .filter(|kept| capped || kept.relocated)
-        {
-            super::rotation::take_up(&chat, kept);
-        }
-        let held = {
-            let state = chat.turn.locked();
-            (state.turn == Turn::Held).then_some(state.holds)
+
+        let (chat, queue, replaced) = {
+            let mut chats = self.chats.locked();
+            if chats.contains_key(&launch.agent_id) {
+                return Err("This chat is already running".into());
+            }
+            let (commands, queue) = mpsc::unbounded_channel();
+            // A chat waking from sleep goes on in the feed it slept with, so a client reading
+            // that feed hears it wake, and the history its start replays is already there.
+            let mut replaced = Vec::new();
+            let rested = if kept.is_none() {
+                match self.take_rest_for(&launch.agent_id, launch.resume_id.as_deref()) {
+                    TakenRest::Same(rested) => Some(rested),
+                    TakenRest::Other(feed) => {
+                        replaced.push(feed);
+                        None
+                    }
+                    TakenRest::None => None,
+                }
+            } else {
+                None
+            };
+            let history_shown = rested.is_some();
+            let rested_meter = rested.as_ref().map(|rested| rested.meter);
+            let (feed, flags) = kept.unwrap_or_else(|| {
+                let feed = match rested {
+                    Some(rested) => {
+                        if rested.provider != launch.provider || launch.resume_id.is_none() {
+                            rested.feed.leave_agent();
+                        }
+                        rested.feed
+                    }
+                    None => Feed::new(
+                        launch.agent_id.clone(),
+                        launch.permission_mode,
+                        self.history.as_deref(),
+                    ),
+                };
+                (feed, TurnProgress::default())
+            });
+            if offers_effort {
+                feed.offer_effort();
+            }
+            feed.work_in(launch.cwd.clone());
+            feed.set_handoff(handoff_shown);
+            if chief {
+                feed.seat_chief();
+            }
+            let keeper = Keeper::new(self.kept.as_deref(), feed.id());
+            let chat = Arc::new(Chat {
+                generation: self.next_generation.fetch_add(1, Ordering::Relaxed),
+                model_grant: Mutex::default(),
+                commands,
+                task: Mutex::new(None),
+                feed,
+                permissions: Mutex::new(HashMap::new()),
+                readiness: watch::channel(Readiness::Starting).0,
+                turn: Mutex::new(flags),
+                turn_over: tokio::sync::Notify::new(),
+                at_rest: AtomicBool::new(false),
+                releasing: AtomicBool::new(false),
+                offline_failed: AtomicBool::new(false),
+                retry_waits: AtomicBool::new(false),
+                reloadable: AtomicBool::new(true),
+                moving_on: AtomicBool::new(false),
+                needs_sign_in: Mutex::new(None),
+                edits: (core.chat_above().new_edits)(),
+                cli_version: Mutex::new(None),
+                keeper,
+                agent: Mutex::new(None),
+                restarts: Mutex::new(Default::default()),
+                published: Mutex::new(AgentState::Unknown),
+                unstarted: AtomicBool::new(false),
+                message_waiting: AtomicBool::new(false),
+                brief: Mutex::new(None),
+                given_task: Mutex::new(None),
+                meter: Default::default(),
+                chief: AtomicBool::new(capped),
+                persistent: AtomicBool::new(false),
+                rotation: Default::default(),
+                streamed_at: AtomicU64::new(0),
+                seen_mem_rev: AtomicU64::new(0),
+                open_tools: Mutex::default(),
+                #[cfg(test)]
+                network_retry_policy: Mutex::new(None),
+                wanted: tokio::sync::Notify::new(),
+                person_came: tokio::sync::Notify::new(),
+                answering: Mutex::new(None),
+                saved_shown: AtomicBool::new(history_shown),
+                saved_reading: watch::channel(false).0,
+                current: Mutex::new(launch.clone()),
+                launch,
+                origin,
+                core: Arc::downgrade(core),
+            });
+            if let Some(meter) = rested_meter {
+                chat.meter.take_up(meter);
+            }
+            if let Some(kept) = kept_session {
+                super::rotation::take_up(&chat, kept);
+            }
+            let held = {
+                let state = chat.turn.locked();
+                (state.turn == Turn::Held).then_some(state.holds)
+            };
+            if let Some(hold) = held {
+                chat.end_held_after(SUBAGENT_WAIT, hold, true);
+            }
+            let mut resting = self.resting.locked();
+            while let Some(pos) = resting
+                .iter()
+                .position(|item| item.agent_id == chat.agent_id())
+            {
+                replaced.push(resting.remove(pos).feed);
+            }
+            drop(resting);
+            chats.insert(chat.agent_id().to_owned(), chat.clone());
+            (chat, queue, replaced)
         };
-        if let Some(hold) = held {
-            chat.end_held_after(SUBAGENT_WAIT, hold, true);
-        }
-        let mut resting = self.resting.locked();
-        while let Some(pos) = resting
-            .iter()
-            .position(|item| item.agent_id == chat.agent_id())
-        {
-            replaced.push(resting.remove(pos).feed);
-        }
-        drop(resting);
-        chats.insert(chat.agent_id().to_owned(), chat.clone());
+        // Seed feed and wake board after dropping `chats` so we never invert lock order with `Boards::state`.
+        self.know_agents(core, chat.agent_id(), &chat.feed);
+        (core.chat_above().triggers_seed)(core, &chat.feed, chat.agent_id());
+        (core.chat_above().messages_seed)(core, &chat.feed, chat.agent_id());
         // A goal that ended while it slept gets its line in the chat now.
         (core.chat_above().board_wake)(core);
         Ok(Inserted {
