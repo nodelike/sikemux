@@ -496,7 +496,10 @@ impl Fold {
     }
 
     pub(crate) fn push_letter(&mut self, index: u64, at: Option<u64>, mut letter: AgentLetter) {
-        self.close_open_assistant(&None, true);
+        let mid_turn = self.head.running;
+        if !mid_turn {
+            self.close_open_assistant(&None, true);
+        }
         if letter.kind == LetterKind::Answer && !letter.question.is_empty() {
             letter.question_tree = Some(send::read(&letter.question));
         } else {
@@ -504,6 +507,7 @@ impl Fold {
         }
         let mut row = Row::new(self.row_id(index, &None), ChatRole::User, index);
         row.local = true;
+        row.mid_turn = mid_turn;
         row.msg.sent_at = at;
         row.msg.letters = vec![letter];
         let position = self.main.push(row);

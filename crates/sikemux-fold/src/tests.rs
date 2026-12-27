@@ -6905,3 +6905,331 @@ fn settled_multi_stretch_turn_keeps_post_text_work_folded_below_earlier_text() {
     assert_eq!(f2.calls, 1);
     assert!(f2.shown.is_empty());
 }
+
+fn inline_code_spans(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                inline_code_spans(item, out);
+            }
+        }
+        Value::Object(map) => {
+            if map.get("t").and_then(Value::as_str) == Some("code") {
+                if let Some(code) = map.get("v").and_then(Value::as_str) {
+                    out.push(code.to_owned());
+                }
+            }
+            for child in map.values() {
+                inline_code_spans(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Task #3992: a trigger firing mid-stream right after an opening backtick must not split
+/// the streaming assistant markdown row or invert inline code spans for the rest of the reply.
+#[test]
+fn mid_stream_trigger_keeps_streaming_assistant_markdown_intact() {
+    let chunk1 = "3. Once you tap `";
+    let chunk2 = "Research`/`Build`, **your `gotrade` `@Chief` (or Space `@Chief`) wakes up** and can immedi";
+    let chunk3 = "ately forward it straight to your **`sikemux` `@Chief`** via cross-project consult (`agent_send(to: \"chief:sikemux\", ...)`), which already works across all your own projects on your host.";
+    let full = format!("{chunk1}{chunk2}{chunk3}");
+    let trigger = "<agent-message from=\"Trigger\" agent-id=\"trigger\" cli=\"sikemux\" note=\"Sent by trigger 10312 (Watch nightly dispatch 52110097041 (06a7b425)).\">\nWatch nightly dispatch 52110097041 (06a7b425)\n</agent-message>";
+    let expected_codes = [
+        "Research",
+        "Build",
+        "gotrade",
+        "@Chief",
+        "@Chief",
+        "sikemux",
+        "@Chief",
+        "agent_send(to: \"chief:sikemux\", ...)",
+    ];
+
+    // Live incremental streaming path (with flushes between chunks and trigger).
+    let mut live = Chat::new();
+    live.at(10_000)
+        .prompt(json!({ "text": "How does cross-project consult work?", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(chunk(chunk1, "step-45017"));
+    live.flush();
+    assert!(
+        live.fold.main.rows[1].sides[0].doc.is_some(),
+        "streaming assistant row should open a warm markdown doc"
+    );
+
+    live.at(11_016)
+        .prompt(json!({ "text": trigger, "paths": [] }));
+    live.flush();
+    assert!(
+        live.fold.main.rows[1].sides[0].doc.is_some(),
+        "mid-stream trigger must not drop the warm markdown doc of the still-streaming row"
+    );
+
+    live.at(11_211).update(chunk(chunk2, "step-45017"));
+    let mid_changes = live.flush();
+    assert!(
+        live.fold.main.rows[1].sides[0].doc.is_some(),
+        "markdown doc stays warm while continuing past the mid-stream trigger"
+    );
+    let reply_id = live.fold.main.rows[1].msg.id.clone();
+    assert!(
+        mid_changes
+            .iter()
+            .any(|change| matches!(change, ChatChange::Text { row, .. } if row == &reply_id)),
+        "continuing chunk must patch the original assistant row incrementally: {mid_changes:?}"
+    );
+
+    live.at(12_331).update(chunk(chunk3, "step-45017"));
+    live.flush();
+
+    live.at(13_044)
+        .update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "step-45019",
+            "content": { "type": "text", "text": "Nightly dispatch 52110097041 fired; checking run status." }
+        }))
+        .at(13_200)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "gh-run",
+            "title": "gh run list",
+            "kind": "execute",
+            "status": "completed",
+            "rawInput": { "command": "gh run list --limit 1" }
+        }));
+    live.flush();
+    assert!(
+        live.fold.main.rows[1].sides[0].doc.is_none(),
+        "once the post-trigger assistant step opens, the earlier row's warm doc must finalize and drop"
+    );
+
+    live.at(14_000).turn_completed(Some("end_turn"));
+    live.flush();
+
+    let assert_transcript = |rows: &[ChatMessage], label: &str| {
+        assert_eq!(
+            rows.len(),
+            4,
+            "{label}: expected [user, unbroken reply, trigger, post-trigger work], got {rows:?}"
+        );
+        assert_eq!(rows[0].role, ChatRole::User);
+        assert_eq!(rows[1].role, ChatRole::Assistant);
+        assert_eq!(rows[2].role, ChatRole::User);
+        assert_eq!(
+            rows[2].letters.first().map(|letter| letter.kind),
+            Some(LetterKind::Trigger),
+            "{label}: trigger row must sit cleanly after the unbroken assistant reply"
+        );
+        assert_eq!(rows[3].role, ChatRole::Assistant);
+
+        let reply_texts: Vec<(&str, Option<&Value>)> = rows[1]
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                ChatPart::Text { text, md, .. } => {
+                    Some((text.as_str(), md.as_ref().map(|m| &m.blocks)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reply_texts.len(),
+            1,
+            "{label}: assistant reply must stay a single unbroken text part: {reply_texts:?}"
+        );
+        assert_eq!(
+            reply_texts[0].0, full,
+            "{label}: full markdown must remain intact"
+        );
+        let blocks = reply_texts[0]
+            .1
+            .expect("reply text must have parsed markdown AST");
+        let mut codes = Vec::new();
+        inline_code_spans(blocks, &mut codes);
+        assert_eq!(
+            codes, expected_codes,
+            "{label}: inline code spans must not be inverted across the mid-stream trigger"
+        );
+    };
+
+    assert_transcript(&live.rows(), "live");
+
+    // Reloaded/persisted history replay (single batch, no intermediate flushes).
+    let mut replayed = Chat::new();
+    replayed
+        .at(10_000)
+        .prompt(json!({ "text": "How does cross-project consult work?", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(chunk(chunk1, "step-45017"))
+        .at(11_016)
+        .prompt(json!({ "text": trigger, "paths": [] }))
+        .at(11_211)
+        .update(chunk(chunk2, "step-45017"))
+        .at(12_331)
+        .update(chunk(chunk3, "step-45017"))
+        .at(13_044)
+        .update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "step-45019",
+            "content": { "type": "text", "text": "Nightly dispatch 52110097041 fired; checking run status." }
+        }))
+        .at(13_200)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "gh-run",
+            "title": "gh run list",
+            "kind": "execute",
+            "status": "completed",
+            "rawInput": { "command": "gh run list --limit 1" }
+        }))
+        .at(14_000)
+        .turn_completed(Some("end_turn"));
+    replayed.flush();
+
+    assert_transcript(&replayed.rows(), "replayed");
+}
+
+/// Out-of-band triggers, calm agent letters, and notices arriving mid-stream must also keep
+/// messageId-less text streams and mid-stream bullets intact while still splitting real post-text tools.
+#[test]
+fn mid_stream_out_of_band_events_without_message_id_keep_markdown_and_bullets_intact() {
+    let trigger = "<agent-message from=\"Trigger\" agent-id=\"trigger\" cli=\"sikemux\" note=\"Sent by trigger 10312 (Watch nightly).\">\nWatch nightly\n</agent-message>";
+    let calm_letter = update::letter(&AgentLetter {
+        kind: LetterKind::Message,
+        name: "@Iguro".into(),
+        agent_id: "agent-iguro".into(),
+        cli: "claude".into(),
+        text: "PR #683 is green.".into(),
+        tree: None,
+        question: String::new(),
+        question_tree: None,
+        trigger: None,
+        attachments: Vec::new(),
+    });
+
+    // Subcase A: messageId-less streaming across a mid-stream trigger + calm letter, ending on turn_completed.
+    let mut no_id = Chat::new();
+    no_id
+        .at(10_000)
+        .prompt(json!({ "text": "Explain consult", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(say("agent_message_chunk", "3. Once you tap `"))
+        .at(11_050)
+        .prompt(json!({ "text": trigger, "paths": [] }))
+        .at(11_060)
+        .update(calm_letter.clone())
+        .at(11_100)
+        .update(say(
+            "agent_message_chunk",
+            "Research`/`Build`, **your `gotrade` `@Chief`** wakes up.",
+        ))
+        .at(12_000)
+        .turn_completed(Some("end_turn"));
+    no_id.flush();
+
+    let rows = no_id.rows();
+    assert_eq!(
+        rows.len(),
+        4,
+        "expected [user, unbroken reply, trigger, calm letter]: {rows:?}"
+    );
+    assert_eq!(rows[1].role, ChatRole::Assistant);
+    assert_eq!(rows[1].ended_at, Some(12_000));
+    assert!(
+        no_id.fold.main.rows[1].sides[0].doc.is_none(),
+        "turn_completed must drop warm doc on the open assistant row even behind trailing out-of-band rows"
+    );
+    let ChatPart::Text { text, md, .. } = &rows[1].parts[0] else {
+        panic!("expected text part on row 1");
+    };
+    assert_eq!(
+        text,
+        "3. Once you tap `Research`/`Build`, **your `gotrade` `@Chief`** wakes up."
+    );
+    let mut codes = Vec::new();
+    inline_code_spans(&md.as_ref().expect("md").blocks, &mut codes);
+    assert_eq!(codes, ["Research", "Build", "gotrade", "@Chief"]);
+
+    // Subcase B: mid-stream bullet '-' right before a trigger keeps the bullet when ' Item 1' follows.
+    let mut bullet = Chat::new();
+    bullet
+        .at(10_000)
+        .prompt(json!({ "text": "List items", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(say("agent_message_chunk", "-"))
+        .at(11_050)
+        .prompt(json!({ "text": trigger, "paths": [] }))
+        .at(11_100)
+        .update(say("agent_message_chunk", " First item"))
+        .at(12_000)
+        .turn_completed(Some("end_turn"));
+    bullet.flush();
+
+    let rows = bullet.rows();
+    assert_eq!(
+        rows.len(),
+        3,
+        "bullet must not be dropped or split by mid-stream trigger: {rows:?}"
+    );
+    let ChatPart::Text { text, .. } = &rows[1].parts[0] else {
+        panic!("expected text part on row 1");
+    };
+    assert_eq!(text, "- First item");
+
+    // Subcase C: mid-stream trigger + TaskNotice do not split text, while a real post-text tool still splits below (PR #666).
+    let mut with_tool = Chat::new();
+    with_tool
+        .at(10_000)
+        .prompt(json!({ "text": "Ship it", "paths": [] }))
+        .turn_started()
+        .at(11_000)
+        .update(chunk("Checking `main` ", "m1"))
+        .at(11_050)
+        .prompt(json!({ "text": trigger, "paths": [] }))
+        .at(11_060)
+        .update(json!({
+            "sessionUpdate": "task_notice",
+            "taskId": "bg-1",
+            "name": "cargo check",
+            "state": "completed",
+            "summary": "ok"
+        }))
+        .at(11_100)
+        .update(chunk("now.", "m1"))
+        .at(12_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "run-1",
+            "title": "git status",
+            "kind": "execute",
+            "status": "completed",
+            "rawInput": { "command": "git status" }
+        }))
+        .at(13_000)
+        .update(chunk("All clean.", "m1"))
+        .at(14_000)
+        .turn_completed(Some("end_turn"));
+    with_tool.flush();
+
+    let rows = with_tool.rows();
+    let assistant_texts: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.role == ChatRole::Assistant)
+        .flat_map(|row| &row.parts)
+        .filter_map(|part| match part {
+            ChatPart::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        assistant_texts,
+        ["Checking `main` now.", "All clean."],
+        "mid-stream trigger/notice must keep 'Checking `main` now.' intact while post-tool 'All clean.' stays below the tool"
+    );
+}
