@@ -626,29 +626,18 @@ impl Chat {
         was == now || at(was).is_none_or(|was| at(now).is_some_and(|now| now < was))
     }
 
-    /// The work `Quiet` folds away while the turn runs, when it has any: its first row, when
-    /// the agent began it, and a line of its latest thought until a reply is being written.
+    /// The work `Quiet` folds away while the turn runs, when the core says it has any.
     fn live_work(&self, cx: &App) -> Option<working::Live> {
         if detail::current(cx) != sikemux_view::prefs::ChatDetail::Quiet {
             return None;
         }
-        let transcript = self.transcript.read(cx);
-        let rows = transcript.rows();
-        let from = rows::live_from(rows, self.running())?;
-        let live = rows.get(from..).unwrap_or_default();
-        let parts = (live.iter().rev()).flat_map(|row| row.message.parts.iter().rev());
-        let writes = matches!(parts.clone().next(), Some(ChatPart::Text { .. }));
-        parts.clone().find(|part| rows::tucked_while_live(part))?;
-        let thoughts = parts.enumerate().filter_map(|(at, part)| match part {
-            ChatPart::Thought { text, .. } => Some((text.as_str(), at > 0)),
-            _ => None,
-        });
-        let peek = (!writes).then(|| rows::thought_preview(thoughts)).flatten();
-        let first = live.first()?;
+        let work = self.state.as_ref()?.live_work.as_ref()?;
+        let rows = self.transcript.read(cx).rows();
+        let first = rows.get(rows::live_from(rows, &work.from)?)?;
         Some(working::Live {
             from: first.message.id.clone(),
-            began: first.message.sent_at,
-            peek,
+            began: work.began,
+            peek: work.peek.clone().map(SharedString::from),
         })
     }
 

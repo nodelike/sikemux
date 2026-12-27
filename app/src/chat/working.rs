@@ -45,7 +45,7 @@ struct Thought {
 }
 
 /// Whether `next` is the thought `shown` with more of it written.
-pub(super) fn same_thought(shown: &str, next: &str) -> bool {
+fn same_thought(shown: &str, next: &str) -> bool {
     next.starts_with(shown.trim_end_matches('…'))
 }
 
