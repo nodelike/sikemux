@@ -59,7 +59,7 @@ use sikemux_process::command::AsyncCommand;
 use crate::agent_catalog::AgentKind;
 use sikemux_pty::user_shell::login_shell_environment;
 
-pub use claude::claude_project_dir;
+pub use claude::{claude_path_slug, claude_project_dir, MAX_PROJECT_DIR_NAME};
 pub use opencode::opencode_data_dirs;
 pub use pi::pi_session_dir;
 
