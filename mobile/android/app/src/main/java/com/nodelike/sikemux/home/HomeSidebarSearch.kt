@@ -223,7 +223,7 @@ private fun SearchProjectRow(
             Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp)
-                .height(44.dp)
+                .height(SIDEBAR_ROW_HEIGHT)
                 .clip(SEARCH_ROW_SHAPE)
                 .clickable(role = Role.Button, onClick = onClick)
                 .padding(horizontal = 10.dp),
@@ -255,7 +255,7 @@ private fun SearchAgentRow(
             Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp)
-                .height(44.dp)
+                .height(SIDEBAR_ROW_HEIGHT)
                 .clip(SEARCH_ROW_SHAPE)
                 .clickable(role = Role.Button, onClick = onClick)
                 .padding(horizontal = 10.dp),
@@ -309,7 +309,7 @@ private fun SearchRecentRow(
             Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp)
-                .height(44.dp)
+                .height(SIDEBAR_ROW_HEIGHT)
                 .clip(SEARCH_ROW_SHAPE)
                 .clickable(role = Role.Button, onClick = onClick)
                 .padding(horizontal = 10.dp),

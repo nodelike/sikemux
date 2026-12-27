@@ -3,28 +3,30 @@ import SwiftUI
 struct ProjectGlyph: View {
     @Environment(\.palette) private var palette
     let org: ProjectOrg?
-    var plain = false
     let size: CGFloat
 
     var body: some View {
-        if let shared = org?.org, !plain {
+        if let shared = org?.org {
             let hue = Self.orgHue(shared.id)
             let letter = String(shared.name.prefix(1)).uppercased()
             let logo = shared.logo.flatMap { OrgLogos.shared.logos[$0] }
             Group {
                 if let logo {
-                    Image(uiImage: logo)
+                    Image(uiImage: logo.image)
                         .resizable()
                         .scaledToFill()
                         .accessibilityLabel(shared.name)
                 } else {
                     Text(letter)
+                        .accessibilityLabel(shared.name)
                         .font(Theme.ui(size * 0.54, .semibold))
-                        .foregroundStyle(Self.hslColor(hue: hue, saturation: 0.6, lightness: 0.68, alpha: 1))
+                        .foregroundStyle(
+                            Self.hslColor(hue: hue, saturation: 0.6, lightness: palette.isLight ? 0.34 : 0.68, alpha: 1)
+                        )
                 }
             }
             .frame(width: size, height: size)
-            .background(logo == nil ? Self.hslColor(hue: hue, saturation: 0.5, lightness: 0.5, alpha: 0.2) : .clear)
+            .background(ground(under: logo, hue: hue))
             .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
             .task(id: shared.logo) {
                 if let wanted = shared.logo, !wanted.isEmpty { OrgLogos.shared.want(wanted) }
@@ -36,6 +38,14 @@ struct ProjectGlyph: View {
                 .opacity(faded)
         }
     }
+
+    private func ground(under logo: OrgLogo?, hue: Double) -> Color {
+        guard let logo else { return Self.hslColor(hue: hue, saturation: 0.5, lightness: 0.5, alpha: 0.2) }
+        return logo.isPale && palette.isLight ? Self.paleLogoTile : .clear
+    }
+
+    /// The ground a near-white logo stands on while the theme is light, as on the Mac.
+    private static let paleLogoTile = Color(hex: "#17171c")
 
     private var faded: Double { org?.access.isOver == true ? 0.45 : 1 }
 

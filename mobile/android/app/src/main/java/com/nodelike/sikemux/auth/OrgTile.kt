@@ -15,4 +15,4 @@ fun OrgTile(
     ownServer: ServerSummary?,
     size: Dp,
     modifier: Modifier = Modifier,
-) = LogoTile(org.name, orgLogo(org.logo) ?: rememberPicture(ownServer?.iconUrl, size), size, modifier)
+) = LogoTile(org.name, orgLogo(org.logo)?.image ?: rememberPicture(ownServer?.iconUrl, size), size, modifier)
