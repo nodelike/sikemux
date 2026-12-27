@@ -367,6 +367,11 @@ fn project_menu(
                 .is_some_and(crate::rename_project::can_rename)
         })
         .map(|front| (front.place.clone(), front.project.clone()));
+    let terminals = front.as_ref().is_some_and(|front| {
+        bench.runs_there(&front.place, &front.project)
+            && (bench.project_on(&front.place, &front.project))
+                .is_some_and(crate::run_place::has_files)
+    });
     let (joins, merge_into) = front.as_ref().map_or((None, None), |front| {
         crate::merge_projects::merge_menus(bench, &front.place, &front.project, cx)
     });
@@ -409,15 +414,17 @@ fn project_menu(
                             bench.start_chat_on(place, &project, window, cx)
                         }))),
                 )
-                .item(
-                    ui::MenuRow::new(t!("New terminal"))
-                        .icon(Icon::Terminal)
-                        .item(cx)
-                        .on_click(act(Rc::new(move |bench, _, cx| {
-                            let (place, project) = terminal(bench, cx);
-                            bench.new_terminal_in(place, project, cx)
-                        }))),
-                )
+                .when(terminals, |popup| {
+                    popup.item(
+                        ui::MenuRow::new(t!("New terminal"))
+                            .icon(Icon::Terminal)
+                            .item(cx)
+                            .on_click(act(Rc::new(move |bench, _, cx| {
+                                let (place, project) = terminal(bench, cx);
+                                bench.new_terminal_in(place, project, cx)
+                            }))),
+                    )
+                })
                 .item(
                     ui::MenuRow::new(t!("Project Home"))
                         .icon(Icon::Home)

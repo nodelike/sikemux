@@ -85,7 +85,7 @@ pub(super) fn work_landing_group(
         let means = playbook.landing.means.as_ref();
         let history = means.and_then(|m| m.history.as_ref());
 
-        if match_row(query, "who lands agents you") {
+        if match_row(query, who_row(!has_code)) {
             let (this_l, folder_l) = (this.clone(), folder.to_owned());
             let seg = Segmented::words(
                 "home-set-who-lands",
@@ -335,12 +335,27 @@ fn done_chip(lands: Lands, means: Option<Landed>, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// What a search finds the row naming who finishes work by.
+pub(super) fn who_row(without_code: bool) -> &'static str {
+    match without_code {
+        true => "who finishes agents you",
+        false => "who lands agents you",
+    }
+}
+
 fn set_landing(
     bench: &mut Workbench,
     folder: String,
     landing: Landing,
     cx: &mut Context<Workbench>,
 ) {
+    let (refused, changed) = match super::without_code(bench, &folder) {
+        true => (
+            t!("Who finishes was not changed"),
+            t!("Who finishes changed"),
+        ),
+        false => (t!("Who lands was not changed"), t!("Landing changed")),
+    };
     let asked = bench
         .target()
         .request_typed::<call::BoardSettings>(BoardSettingsParams {
@@ -350,8 +365,8 @@ fn set_landing(
         });
     bench.report(
         asked,
-        t!("Who lands was not changed"),
-        |bench, _, cx| bench.notify(toast::success(t!("Landing changed")), cx),
+        refused,
+        move |bench, _, cx| bench.notify(toast::success(changed), cx),
         cx,
     );
 }

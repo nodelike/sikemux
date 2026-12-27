@@ -33,7 +33,20 @@ fn kept(project: &ProjectInfo) -> Option<&OrgProjectLink> {
 }
 
 fn is_host_of(view: &DeviceView, org: &str) -> bool {
-    view.shed.as_ref().is_some_and(|shed| shed.org_id == org)
+    view.shed.as_ref().is_some_and(|shed| shed.is_of(org))
+}
+
+fn takes_work_of(view: &DeviceView, org: &str) -> bool {
+    view.shed
+        .as_ref()
+        .is_some_and(|shed| shed.takes_work_of(org))
+}
+
+/// Whether `project` has files on its host, is getting them, or could get them.
+pub(crate) fn has_files(project: &ProjectInfo) -> bool {
+    !project.local_roots().is_empty()
+        || project.cloning.is_some()
+        || crate::org_projects::elsewhere(project).next().is_some()
 }
 
 impl Workbench {
@@ -42,12 +55,12 @@ impl Workbench {
         (view.workspace.projects.iter()).find(|held| held.id == project)
     }
 
-    /// Whether a host of `org` can be reached from here right now.
-    pub(crate) fn org_host_answers(&self, org: &str) -> bool {
-        (self.feeds.hosts())
-            .filter(|(_, feed)| feed.reached)
-            .filter_map(|(_, feed)| feed.view.as_deref())
-            .any(|view| is_host_of(view, org))
+    /// Whether the organization's host runs `project` and has an agent to run it with.
+    pub(crate) fn org_host_ready(&self, place: &Place, project: &str) -> bool {
+        match self.runs_at(place, project) {
+            RunsAt::OrgHost { host, .. } => !self.launchers_at(&Place::Account(host)).is_empty(),
+            RunsAt::There | RunsAt::Nowhere => false,
+        }
     }
 
     pub(crate) fn runs_at(&self, place: &Place, project: &str) -> RunsAt {
@@ -64,16 +77,50 @@ impl Workbench {
         };
         (self.feeds.hosts())
             .filter(|(_, feed)| feed.reached)
-            .find_map(|(host, feed)| {
+            .filter_map(|(host, feed)| {
                 let view = feed.view.as_deref()?;
-                let held = (is_host_of(view, &link.org_id))
+                let held = (takes_work_of(view, &link.org_id))
                     .then(|| view.workspace.projects.iter().find(same))??;
-                Some(RunsAt::OrgHost {
-                    host: host.clone(),
-                    project: held.id.clone(),
-                })
+                Some((host, held, view.workspace.launchers.is_empty()))
             })
-            .unwrap_or(RunsAt::Nowhere)
+            .min_by_key(|(_, _, no_agents)| *no_agents)
+            .map_or(RunsAt::Nowhere, |(host, held, _)| RunsAt::OrgHost {
+                host: host.clone(),
+                project: held.id.clone(),
+            })
+    }
+
+    /// The core that runs work of `project`, held on the host at `place`, with the project's id
+    /// there. Says why when none will.
+    pub(crate) fn work_target(
+        &self,
+        place: Place,
+        project: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<(Target, String)> {
+        match self.runs_at(&place, project) {
+            RunsAt::There => Some((Target::new(&self.asks, place), project.to_owned())),
+            RunsAt::OrgHost { host, project } => {
+                Some((Target::new(&self.asks, Place::Account(host)), project))
+            }
+            RunsAt::Nowhere => {
+                self.say_kept(&place, project, cx);
+                None
+            }
+        }
+    }
+
+    /// Whether the project in front runs terminals and processes of its own on this host.
+    pub(crate) fn runs_processes(&self) -> bool {
+        self.project()
+            .is_none_or(|project| has_files(project) && self.runs_there(&self.place(), &project.id))
+    }
+
+    /// Why no chat can start in the project in front, when none can.
+    pub(crate) fn no_chat_reason(&self) -> Option<SharedString> {
+        let (place, project) = (self.place(), self.project()?);
+        matches!(self.runs_at(&place, &project.id), RunsAt::Nowhere)
+            .then(|| self.kept_words(&place, project))?
     }
 
     /// Whether new work in `project` starts on the host at `place` itself.
@@ -97,7 +144,7 @@ impl Workbench {
 
     fn is_org_host(&self, host: &str, org: &str) -> bool {
         (self.feeds.host(host).and_then(|feed| feed.view.as_deref()))
-            .is_some_and(|view| is_host_of(view, org))
+            .is_some_and(|view| takes_work_of(view, org))
     }
 
     /// Opens a new chat with `launcher` in `project`, on the organization's host when its work
@@ -113,7 +160,11 @@ impl Workbench {
     ) {
         match self.runs_at(&place, project) {
             RunsAt::There => {
-                Target::new(&self.asks, place).open_new_chat(launcher, project.to_owned(), mode)
+                let (target, project) = (Target::new(&self.asks, place), project.to_owned());
+                match model.0.is_some() {
+                    true => target.start_chat_as(launcher, project, mode, model, None),
+                    false => target.open_new_chat(launcher, project, mode),
+                }
             }
             RunsAt::OrgHost { host, project } => {
                 let provider = launcher.split(':').next().unwrap_or(&launcher).to_owned();

@@ -126,7 +126,7 @@ pub(super) fn repos_group(
         ));
     }
 
-    if project.repos.is_empty() && match_row(query, "repositories git attach") {
+    if project.repos.is_empty() && match_row(query, NO_CODE_ROW) {
         rows.push(setting_row(
             t!("No code attached"),
             None,
@@ -222,6 +222,9 @@ pub(super) fn repos_group(
     })
 }
 
+/// What a search finds the row of a project without repositories by.
+pub(super) const NO_CODE_ROW: &str = "code repositories git attach";
+
 /// All of a project's repositories in one row, for a person who may never need their code.
 fn folded_row(
     project: &ProjectInfo,
@@ -259,7 +262,7 @@ fn folded_row(
         .into_any_element();
     setting_row(
         t!("{count} repositories", count = project.repos.len()),
-        Some(t!("None on this host. The rest still works.").into()),
+        Some(t!("Not on this host yet. Chats and tasks work without it.").into()),
         true,
         narrow,
         controls,

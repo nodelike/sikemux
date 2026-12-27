@@ -1171,6 +1171,10 @@ impl Workbench {
         let Some(project) = self.project_on(&place, project) else {
             return Task::ready(None);
         };
+        if !self.runs_there(&place, &project.id) {
+            self.say_kept(&place, &project.id, cx);
+            return Task::ready(None);
+        }
         let asked = SessionChoice {
             provider,
             session_id,
@@ -1320,11 +1324,14 @@ impl Workbench {
 
     /// Opens the chief of `project`, a project of the core `target`, as [`Self::open_chief`].
     pub fn open_chief_on(&self, target: Target, project: &str, cx: &mut Context<Self>) {
+        let Some((target, project)) = self.work_target(target.place().clone(), project, cx) else {
+            return;
+        };
         let opening =
             target.request_typed::<call::OpenChief>(sikemux_calls::chief::OpenChiefParams {
-                project: project.to_owned(),
+                project: project.clone(),
             });
-        self.show_chief(target, project, opening, cx);
+        self.show_chief(target, &project, opening, cx);
     }
 
     /// Opens the top-level entourage `@Chief` for `space`, creating its managed folder if needed.

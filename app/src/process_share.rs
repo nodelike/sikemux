@@ -459,7 +459,7 @@ impl Workbench {
     fn run_for_share(&self, place: &Place, command: String, cx: &mut Context<Self>) {
         self.take_keys_when_shown(TakesKeys::Terminal, cx);
         let opens = (self.project())
-            .filter(|_| self.place() == *place)
+            .filter(|project| self.place() == *place && self.runs_there(place, &project.id))
             .map(|project| NewTerminal {
                 project: project.id.clone(),
                 terminals: false,

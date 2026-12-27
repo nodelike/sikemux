@@ -133,8 +133,7 @@ fn opens_in_project(bench: &Workbench) -> bool {
 
 /// Whether a new terminal can open in the project in front, whose work may be kept elsewhere.
 fn starts_here(bench: &Workbench) -> bool {
-    !opens_in_project(bench)
-        || (bench.project()).is_none_or(|project| bench.runs_there(&bench.place(), &project.id))
+    !opens_in_project(bench) || bench.runs_processes()
 }
 
 fn nothing(bench: &Workbench, strips: &[Strip], cx: &App) -> AnyElement {
@@ -191,6 +190,17 @@ fn processes(bench: &Workbench) -> Vec<&RunView> {
 
 fn failed(listed: &RunView) -> bool {
     listed.run.status == RunStatus::Failed
+}
+
+/// Whether the Terminals page has anything open to list.
+pub(crate) fn any_listed(bench: &Workbench) -> bool {
+    let is_terminal = |tab: &LayoutTab| {
+        crate::tabs::first_view(&tab.pane).is_some_and(|(kind, _)| kind == PaneKind::Terminal)
+    };
+    bench.rails.all_projects
+        || (bench.strip()).is_some_and(|strip| bench.tabs(&strip).iter().any(is_terminal))
+        || !processes(bench).is_empty()
+        || !chat_terminals(bench).is_empty()
 }
 
 /// Whether a process the Terminals page lists has failed.

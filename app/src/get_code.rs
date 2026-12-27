@@ -77,22 +77,18 @@ fn picked<'a>(
         .collect()
 }
 
-/// What a finished look through a folder has to say about `project` and its neighbours.
-fn found_words(project: &str, root: &str, found: &OrgCatalogScanAndLinkResult) -> String {
-    let fresh = |here: bool| {
-        (found.linked.iter())
-            .filter(|repo| !repo.already_linked && (repo.project_id == project) == here)
-            .count()
-    };
-    match (fresh(true), fresh(false)) {
-        (0, 0) if found.scanned_repos == 0 => t!("No repositories in {folder}.", folder = root),
-        (0, 0) => t!("Nothing new to link in {folder}.", folder = root),
-        (here, 0) => t!("Linked {count} from {folder}.", count = here, folder = root),
-        (0, others) => t!("Linked {count} in your other projects.", count = others),
-        (here, others) => t!(
-            "Linked {here} here and {others} in your other projects.",
-            here = here,
-            others = others
+/// What a finished look through a folder has to say.
+fn found_words(root: &str, found: &OrgCatalogScanAndLinkResult) -> String {
+    let fresh = (found.linked.iter())
+        .filter(|repo| !repo.already_linked)
+        .count();
+    match fresh {
+        0 if found.scanned_repos == 0 => t!("No repositories in {folder}.", folder = root),
+        0 => t!("Nothing new to link in {folder}.", folder = root),
+        count => t!(
+            "Linked {count} from {folder}.",
+            count = count,
+            folder = root
         ),
     }
 }
@@ -193,6 +189,7 @@ impl Workbench {
             let found = target
                 .request_typed::<call::OrgCatalogScanAndLink>(OrgCatalogScanAndLinkParams {
                     root_dir: root.clone(),
+                    project_id: (look == Look::Inside).then(|| project.clone()),
                     org_id: Some(org),
                     max_depth: (look == Look::One).then_some(0),
                     dry_run: look == Look::One,
@@ -266,7 +263,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.refresh_git_repos(cx);
-        let words = found_words(project, folder, found);
+        let words = found_words(folder, found);
         let more = (self.project_on(place, project)).is_some_and(|project| {
             elsewhere(project).any(|repo| {
                 !(found.linked.iter())
@@ -327,9 +324,11 @@ fn repo_row(
     let aside: Option<SharedString> = match (&repo.path, &repo.suggested_local_path) {
         (Some(_), _) => Some(t!("Here already").into()),
         _ if arriving => Some(t!("Arriving…").into()),
-        (None, Some(path)) if main => Some(t!("Main, links {path}", path = short(path)).into()),
+        (None, Some(path)) if main => {
+            Some(t!("Main repository, links {path}", path = short(path)).into())
+        }
         (None, Some(path)) => Some(t!("Links {path}", path = short(path)).into()),
-        (None, None) => main.then(|| t!("Main").into()),
+        (None, None) => main.then(|| t!("Main repository").into()),
     };
     let (this, id) = (cx.entity(), repo.id.clone());
     check_row(
@@ -367,7 +366,9 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
     let busy = matches!(getting.search, Search::Looking(_));
     let danger = Tokens::get(cx).danger;
     let note = match &getting.search {
-        Search::Idle => dialog::fine_print(t!("Keep working while they arrive."), cx),
+        Search::Idle => {
+            dialog::fine_print(t!("You can keep working while the code downloads."), cx)
+        }
         Search::Looking(folder) => {
             div()
                 .text_size(theme::ui_text(TEXT_SM))
@@ -395,7 +396,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
             .child(folder_row(
                 "get-code-scan",
                 Icon::Search,
-                t!("Scan a folder for existing checkouts…"),
+                t!("Find code already on this host…"),
                 busy,
                 Look::Inside,
                 cx,

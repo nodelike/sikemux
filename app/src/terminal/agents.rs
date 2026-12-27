@@ -357,7 +357,7 @@ pub(super) fn quote(
 ) {
     let chat_place = match &to {
         Recipient::Agent(agent) => bench.chat_target(agent).place().clone(),
-        Recipient::NewChat { .. } => bench.place(),
+        Recipient::NewChat { place, .. } => place.clone(),
     };
     // An agent names a terminal by its number, which means another one on another host.
     let known = (chat_place == bench.terminals.place(id)).then_some(id.session);

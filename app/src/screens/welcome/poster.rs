@@ -25,6 +25,7 @@ use crate::workbench::Workbench;
 
 pub(super) fn privacy(
     shares: bool,
+    stage: Stage,
     lit: Option<Stop>,
     room: Room,
     this: &Entity<Workbench>,
@@ -52,7 +53,9 @@ pub(super) fn privacy(
                         .text_color(if on { t.text_primary } else { t.text_secondary })
                         .child(t!("Share usage and crash reports")),
                 )
-                .child(t!("Plan limits are read with each agent's own sign-in.")),
+                .when(stage == Stage::Agents, |words| {
+                    words.child(t!("Plan limits are read with each agent's own sign-in."))
+                }),
         )
         .child(
             div()
@@ -353,9 +356,12 @@ pub(super) fn team_poster(
     let empty = team_projects(bench).is_empty();
     let agent_first = needs_agent(bench, welcome);
     let words = match (empty, welcome.joining) {
-        (true, true) => t!("Getting your team's projects."),
+        (true, true) => "",
         (true, false) if welcome.join_failed => {
             t!("Check your connection and try again, or start with your own folders.")
+        }
+        (true, false) if !welcome.refused.is_empty() => {
+            t!("Ask an admin of your team for access, or start with your own folders.")
         }
         (true, false) => t!("Ask your team to add you to one, or start with your own folders."),
         (false, false) if welcome.join_failed => {
@@ -393,7 +399,10 @@ pub(super) fn team_poster(
     let counted = agent_first && !empty && settled(bench, welcome);
     Poster {
         back: Some(back_link(t!("Back"), lit, room, this, t)),
-        lines: vec![said(words, t.text_secondary, room)],
+        lines: (!words.is_empty())
+            .then(|| said(words, t.text_secondary, room))
+            .into_iter()
+            .collect(),
         extras,
         extras_inline: false,
         primary: Some(primary_button(

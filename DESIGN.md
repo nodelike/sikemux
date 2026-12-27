@@ -183,12 +183,14 @@ made for other apps.
   folder, even in an org's workspace or with its board shared, and its tooltip says which. Code that isn't on this host is a muted line with **Get the code…**,
   never an error, and a project with none of it here opens like any other.
 - Get the code… is one small sheet: the main repository is ticked, the rest are offered, and two
-  quiet rows under them link a folder already here or scan one for checkouts.
+  quiet rows under them link a folder already here or find code already on this host.
 - The first run asks one thing: sign in to your team, or start locally on this host, as two equal
   tiles. A team's projects follow its sign-in, so nobody who joins one is asked for a folder.
 - What the org allows is one 40px line atop the project: read only, put away, no longer shared, or
   kept on the org's own host. It is said once, in secondary ink, and nothing is taken off this
   host for it. Work kept on the org's host hides what only runs here, such as New terminal.
+- A project without files is not a broken one: it opens on "No chats yet" with one New chat button,
+  and leaves out terminals, processes and file buttons rather than showing them empty.
 - Renaming a project changes its name, for everyone when an org holds it, and sits in its menu
   and Settings. Renaming the folder is the pencil beside the path in Settings, nowhere else.
 - When repositories of a project are also projects in the rail, one 35px line under the tiles
