@@ -32,10 +32,6 @@ fn kept(project: &ProjectInfo) -> Option<&OrgProjectLink> {
         .filter(|link| link.execution_policy == Some(ProjectExecutionPolicy::ShedOnly))
 }
 
-fn is_host_of(view: &DeviceView, org: &str) -> bool {
-    view.shed.as_ref().is_some_and(|shed| shed.is_of(org))
-}
-
 fn takes_work_of(view: &DeviceView, org: &str) -> bool {
     view.shed
         .as_ref()
@@ -68,7 +64,7 @@ impl Workbench {
             return RunsAt::There;
         };
         let here = self.feeds.at(place).and_then(|feed| feed.view.as_deref());
-        if here.is_some_and(|view| is_host_of(view, &link.org_id)) {
+        if here.is_some_and(|view| takes_work_of(view, &link.org_id)) {
             return RunsAt::There;
         }
         let same = |held: &&ProjectInfo| {

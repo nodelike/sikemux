@@ -338,10 +338,16 @@ pub(crate) fn kept_elsewhere(core: &Core, cwd: &Path) -> Option<String> {
     let project = core.workspaces().project_by_path_or_id(&project)?;
     let link = (project.org_project.as_ref())
         .filter(|link| link.execution_policy == Some(ProjectExecutionPolicy::ShedOnly))?;
-    if (core.host_mode().shed_meta()).is_some_and(|shed| shed.is_of(&link.org_id)) {
+    let shed = core.host_mode().shed_meta();
+    if (shed.as_ref()).is_some_and(|shed| shed.takes_work_of(&link.org_id)) {
         return None;
     }
     let org = org_display_name(core, &link.org_id).unwrap_or_else(|| "Your team".to_owned());
+    if shed.is_some_and(|shed| shed.is_of(&link.org_id)) {
+        return Some(format!(
+            "This host of {org} isn't taking new work right now, so nothing starts here."
+        ));
+    }
     Some(format!(
         "{org} runs {} only on its own host, so nothing starts here.",
         project.name

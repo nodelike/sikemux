@@ -298,6 +298,9 @@ pub(super) fn begin_start(
     key: &str,
     restart: bool,
 ) -> Result<Begun, String> {
+    if let Some(why) = crate::server::yolo_policy::kept_elsewhere(core, Path::new(project)) {
+        return Err(why);
+    }
     let sibling = sibling_checkout(core, project, params);
     core.harness().change(|state| {
         let (task_id, mut spec) =

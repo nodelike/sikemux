@@ -232,6 +232,9 @@ async fn taken_up(
     gone: &str,
     live_standing: Option<(Vec<ChatContext>, u64)>,
 ) -> CoreResult<String> {
+    if let Some(why) = crate::server::yolo_policy::kept_elsewhere(core, &project.path) {
+        return Err(why.into());
+    }
     core.workspaces().set_chief(&project.id, lead, count + 1)?;
     let identity = project.identity.clone().unwrap_or_default();
     let project_folder = project.path.to_string_lossy().into_owned();
