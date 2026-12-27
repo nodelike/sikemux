@@ -1783,7 +1783,17 @@ mod tests {
     #[test]
     fn bundle_first_open_skips_ssh_clone_and_sets_origin() {
         let tmp = tempfile::tempdir().expect("tmp");
+        let projects_dir = tmp.path().join("projects");
+        std::fs::create_dir_all(&projects_dir).expect("projects dir");
         let core = crate::server::Core::new(Default::default(), Some(tmp.path())).expect("core");
+        core.preferences()
+            .change(sikemux_view::prefs::PreferenceChange::ProjectRoots(vec![
+                sikemux_view::prefs::ProjectRoot {
+                    path: projects_dir.to_string_lossy().into_owned(),
+                    depth: 1,
+                    self_index: false,
+                },
+            ]));
         let code = Code {
             mode: CodeMode::GitBundle,
             project: "private-repo".to_owned(),
@@ -1811,6 +1821,12 @@ mod tests {
         );
         match opened {
             Opened::Needs { into, tips } => {
+                assert!(
+                    into.starts_with(&projects_dir),
+                    "expected claimed repo under temp projects_dir {}, got {}",
+                    projects_dir.display(),
+                    into.display()
+                );
                 assert!(tips.is_empty());
                 assert_eq!(
                     git(&into, &["remote", "get-url", "origin"]),
