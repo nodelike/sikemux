@@ -1,5 +1,6 @@
 import Foundation
 import SikemuxCore
+import UIKit
 
 /// Single source of truth for unified voice on iOS: inline dictation, Live Voice Call, and Voice settings.
 /// Runs zero timers or audio capture while idle.
@@ -8,11 +9,17 @@ final class VoiceStore {
     static let shared = VoiceStore()
 
     private(set) var config: VoiceConfigState
-    var dictation = VoiceDictationState()
-    var call: VoiceCallSessionState?
+    var dictation = VoiceDictationState() {
+        didSet { syncScreenAwake() }
+    }
+    var call: VoiceCallSessionState? {
+        didSet { syncScreenAwake() }
+    }
     var settingsShown = false
 
     let capture = AVAudioCaptureEngine()
+    @ObservationIgnored private var appActive = true
+    @ObservationIgnored private var screenAwake = false
     private var dictationFlushTask: Task<Void, Never>?
     private var dictationUploadChain: Task<Void, Never>?
     private var dictationUploadError: String?
@@ -308,7 +315,21 @@ final class VoiceStore {
         }
     }
 
+    func setAppActive(_ active: Bool) {
+        appActive = active
+        syncScreenAwake()
+    }
+
     func handleBackground() {
+        appActive = false
         if dictation.isActive { cancelDictation() }
+        syncScreenAwake()
+    }
+
+    private func syncScreenAwake() {
+        let awake = appActive && (dictation.phase == .recording || call != nil)
+        guard awake != screenAwake else { return }
+        screenAwake = awake
+        UIApplication.shared.isIdleTimerDisabled = awake
     }
 }

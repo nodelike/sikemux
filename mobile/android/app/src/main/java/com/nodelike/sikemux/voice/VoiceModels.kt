@@ -177,7 +177,10 @@ data class VoiceUiState(
     val notice: VoiceNotice? = null,
     val settingsOpen: Boolean = false,
     val coreVoiceSupported: Boolean = true,
-)
+) {
+    val keepsScreenAwake: Boolean
+        get() = dictation.phase == DictationPhase.LISTENING || call.active
+}
 
 internal fun formatVoiceElapsed(seconds: Int): String {
     val safe = seconds.coerceAtLeast(0)

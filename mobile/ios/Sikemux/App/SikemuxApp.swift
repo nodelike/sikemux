@@ -102,6 +102,7 @@ struct RootView: View {
             if account.state != .loading { lock.follow(signedIn: account.isSignedIn || signedIn) }
         }
         .onChange(of: scene) { _, phase in
+            VoiceStore.shared.setAppActive(phase == .active)
             if phase == .active {
                 registry.foregroundAll()
             } else if phase == .background {

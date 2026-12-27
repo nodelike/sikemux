@@ -14,7 +14,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.nodelike.sikemux.core.LocalOrgLogos
 import com.nodelike.sikemux.design.LocalToast
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -24,6 +26,8 @@ import com.nodelike.sikemux.voice.LocalVoiceStage
 import com.nodelike.sikemux.voice.VoiceUiState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class MainActivity : FragmentActivity() {
@@ -48,6 +52,7 @@ class MainActivity : FragmentActivity() {
         handleIncomingIntent(intent)
         container.startUpdatesIfNeeded()
         observeWindowSecurity()
+        observeWindowKeepScreenOn()
 
         setContent {
             CompositionLocalProvider(
@@ -126,6 +131,27 @@ class MainActivity : FragmentActivity() {
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+        }
+    }
+
+    private fun observeWindowKeepScreenOn() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                try {
+                    container.voiceStore.state
+                        .map { it.keepsScreenAwake }
+                        .distinctUntilChanged()
+                        .collect { awake ->
+                            if (awake) {
+                                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            } else {
+                                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            }
+                        }
+                } finally {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
             }
         }
