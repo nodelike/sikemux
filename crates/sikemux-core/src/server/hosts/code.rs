@@ -158,6 +158,64 @@ pub(crate) fn attached_repo_identity(
         })
 }
 
+/// Returns true when an attached repository has a valid local git checkout on disk.
+pub(crate) fn attached_repo_has_local_checkout(
+    repo: &sikemux_view::workspace::AttachedRepo,
+) -> bool {
+    repo.path
+        .as_deref()
+        .is_some_and(|path| path.is_dir() && crate::git::is_git_repo(path))
+}
+
+/// Finds the workspace project owning `cwd`, matching both `project.path` and any locally
+/// cloned attached repositories (including linked worktrees of those repositories).
+pub(crate) fn project_for_cwd(
+    core: &Core,
+    cwd: &Path,
+) -> Option<sikemux_view::workspace::ProjectInfo> {
+    let real_cwd = files::real_path(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let main =
+        crate::git::main_checkout(&real_cwd).map(|path| files::real_path(&path).unwrap_or(path));
+    let match_len = |candidate: &Path| -> Option<usize> {
+        let real = files::real_path(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+        if real_cwd == real || real_cwd.starts_with(&real) {
+            return Some(real.as_os_str().len());
+        }
+        if let Some(main_path) = main.as_deref() {
+            if main_path == real || main_path.starts_with(&real) {
+                return Some(real.as_os_str().len());
+            }
+        }
+        None
+    };
+    core.workspaces()
+        .projects()
+        .into_iter()
+        .filter_map(|project| {
+            let best = match_len(&project.path)
+                .into_iter()
+                .chain(
+                    project
+                        .local_repos()
+                        .filter_map(|(_, repo_path)| match_len(repo_path)),
+                )
+                .max()?;
+            Some((best, project))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, project)| project)
+}
+
+fn attached_repo_matches(repo: &sikemux_view::workspace::AttachedRepo, req: &str) -> bool {
+    repo.name.eq_ignore_ascii_case(req)
+        || repo.id == req
+        || repo.org_repo_id.as_deref() == Some(req)
+        || repo
+            .repo_slug
+            .as_deref()
+            .is_some_and(|slug| slug.eq_ignore_ascii_case(req))
+}
+
 /// Finds an uncloned attached repo on `project` matching `requested_repo` (or the primary/only
 /// uncloned repo when `requested_repo` is `None`).
 pub(crate) fn find_uncloned_attached_repo<'a>(
@@ -166,17 +224,13 @@ pub(crate) fn find_uncloned_attached_repo<'a>(
 ) -> Option<&'a sikemux_view::workspace::AttachedRepo> {
     if let Some(req) = requested_repo.map(str::trim).filter(|s| !s.is_empty()) {
         return project.repos.iter().find(|repo| {
-            repo.path.is_none()
-                && (repo.name.eq_ignore_ascii_case(req)
-                    || repo.id == req
-                    || repo.org_repo_id.as_deref() == Some(req)
-                    || repo
-                        .repo_slug
-                        .as_deref()
-                        .is_some_and(|slug| slug.eq_ignore_ascii_case(req)))
+            !attached_repo_has_local_checkout(repo) && attached_repo_matches(repo, req)
         });
     }
-    let mut uncloned = project.repos.iter().filter(|repo| repo.path.is_none());
+    let mut uncloned = project
+        .repos
+        .iter()
+        .filter(|repo| !attached_repo_has_local_checkout(repo));
     let first = uncloned.next()?;
     if first.primary {
         return Some(first);
@@ -184,16 +238,32 @@ pub(crate) fn find_uncloned_attached_repo<'a>(
     if let Some(primary) = project
         .repos
         .iter()
-        .find(|repo| repo.path.is_none() && repo.primary)
+        .find(|repo| !attached_repo_has_local_checkout(repo) && repo.primary)
     {
         return Some(primary);
     }
-    // If there is only one uncloned repo (or no local repos at all), default to the first.
-    if uncloned.next().is_none() || project.local_repos().next().is_none() {
+    let has_local_repo = project.repos.iter().any(attached_repo_has_local_checkout);
+    if !has_local_repo {
         Some(first)
     } else {
         None
     }
+}
+
+/// Resolves the target attached repository when it lacks a valid local checkout, including in
+/// mixed multi-repo projects where `cwd` itself is inside another cloned repository.
+pub(crate) fn resolve_uncloned_target_repo<'a>(
+    project: &'a sikemux_view::workspace::ProjectInfo,
+    cwd: &Path,
+    requested_repo: Option<&str>,
+) -> Option<&'a sikemux_view::workspace::AttachedRepo> {
+    if let Some(req) = requested_repo.map(str::trim).filter(|s| !s.is_empty()) {
+        return find_uncloned_attached_repo(project, Some(req));
+    }
+    if crate::git::is_git_repo(cwd) {
+        return None;
+    }
+    find_uncloned_attached_repo(project, None)
 }
 
 /// Packages an uncloned attached repo reference so a peer host holding a local checkout of that
@@ -759,9 +829,12 @@ fn worker_repo(core: &Core, code: &Code) -> Option<PathBuf> {
 /// of.
 fn clone_dir(core: &Core, host: &str, code: &Code) -> PathBuf {
     use sha2::Digest;
-    let key = match &code.remote {
+    let key = match code.remote.as_deref() {
         Some(remote) => crate::git::remote::normalized_remote(remote),
-        None => format!("{host}:{}", code.project),
+        None => code
+            .identity
+            .clone()
+            .unwrap_or_else(|| format!("{host}:{}", code.project)),
     };
     let digest = hex::encode(sha2::Sha256::digest(key.as_bytes()));
     let base = core
@@ -1198,11 +1271,65 @@ pub(crate) fn checkout(
         return workspace_sync::checkout_workspace(core, host, agent_id, code, bundle, branch);
     }
     if code.remote_only {
-        let Some(repo) = worker_repo(core, code) else {
-            let label = code.repo_alias.as_deref().unwrap_or(&code.project);
-            return Err(format!(
-                "this host does not have a local checkout of {label}"
-            ));
+        let repo = if let Some(repo) = worker_repo(core, code) {
+            repo
+        } else {
+            let dir = clone_dir(core, host, code);
+            if dir.join(".git").exists() && Git::quick(&dir).trimmed(&["rev-parse", "HEAD"]).is_ok()
+            {
+                mirror::record_mirror_use(
+                    &dir,
+                    code.identity.clone(),
+                    code.root_commit.clone(),
+                    code.workspace_id.clone(),
+                    host,
+                    false,
+                );
+                dir
+            } else if core.host_mode().is_org_shed() {
+                let Some(url) = code.fetch_url() else {
+                    let label = code.repo_alias.as_deref().unwrap_or(&code.project);
+                    return Err(format!(
+                        "this Org Shed does not have a local checkout of {label} and no remote URL was provided to auto-clone it"
+                    ));
+                };
+                if let Some(parent) = dir.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|error| format!("could not make {}: {error}", parent.display()))?;
+                }
+                if dir.exists() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                let dir_str = dir.to_string_lossy().into_owned();
+                let parent = dir.parent().unwrap_or_else(|| Path::new("."));
+                watched(Git::at(parent), &["clone", "--quiet", url, &dir_str], &dir)?;
+                let cloned_head =
+                    Git::quick(&dir)
+                        .trimmed(&["rev-parse", "HEAD"])
+                        .map_err(|error| {
+                            format!("cloned Org Shed checkout has no HEAD commit: {error}")
+                        })?;
+                let _ = Git::quick(&dir).trimmed(&[
+                    "update-ref",
+                    "refs/sikemux/mirror/latest",
+                    &cloned_head,
+                ]);
+                mirror::record_mirror_use(
+                    &dir,
+                    code.identity.clone(),
+                    code.root_commit.clone(),
+                    code.workspace_id.clone(),
+                    host,
+                    false,
+                );
+                core.hosts().copies.wake.now();
+                dir
+            } else {
+                let label = code.repo_alias.as_deref().unwrap_or(&code.project);
+                return Err(format!(
+                    "this host does not have a local checkout of {label}"
+                ));
+            }
         };
         let head = Git::quick(&repo)
             .trimmed(&["rev-parse", "HEAD"])
@@ -1222,6 +1349,8 @@ pub(crate) fn checkout(
                 workspace_sync: false,
                 zero_commit_git: false,
                 base_manifest: None,
+                remote_only: true,
+                repo_alias: code.repo_alias.clone(),
             }),
             path.join(inside),
         ));
@@ -1301,6 +1430,8 @@ pub(crate) fn checkout(
             workspace_sync: false,
             zero_commit_git: false,
             base_manifest: None,
+            remote_only: false,
+            repo_alias: None,
         }),
         path.join(inside),
     ))
@@ -1421,6 +1552,11 @@ pub(super) async fn land(
         .get(&landing.agent_id)
         .filter(|worker| worker.host == host && worker.role == Role::Worker)
         .ok_or("that worker is not one this host started")?;
+    if worker.remote_only {
+        return Err(Refusal::from(
+            "this worker ran remote-only without a local checkout on this host; keep its branch on the remote host or push/open a PR from there",
+        ));
+    }
     let refused = |why: String| {
         if let Some(lead) = worker.parent.clone() {
             super::route::notice(core, lead, format!("The commits {} on {} sent back did not land in your checkout: {why}. They stay in its checkout there.", worker.name, name_of(core, host)));
@@ -1764,5 +1900,96 @@ mod tests {
         );
         assert_eq!(packed.code.repo_alias.as_deref(), Some("terraform"));
         assert_eq!(packed.code.branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn mixed_multi_repo_uncloned_target_detected_and_zero_repo_preserved() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let runbooks = tmp.path().join("runbooks");
+        std::fs::create_dir_all(&runbooks).expect("mkdir runbooks");
+        init_repo_with_commits(&runbooks, 1);
+
+        let project = sikemux_view::workspace::ProjectInfo {
+            id: "proj-ops".into(),
+            name: "Ops".into(),
+            path: runbooks.clone(),
+            repos: vec![
+                sikemux_view::workspace::AttachedRepo {
+                    id: "repo-runbooks".into(),
+                    path: Some(runbooks.clone()),
+                    name: "runbooks".into(),
+                    primary: true,
+                    identity: Some("github.com/acme/runbooks".into()),
+                    git: None,
+                    code_host: None,
+                    org_repo_id: None,
+                    remote_url: None,
+                    repo_slug: None,
+                    provider: None,
+                    default_branch: None,
+                    suggested_local_path: None,
+                    existing_project: None,
+                },
+                sikemux_view::workspace::AttachedRepo {
+                    id: "repo-tf".into(),
+                    path: None,
+                    name: "terraform".into(),
+                    primary: false,
+                    identity: Some("github.com/acme/terraform".into()),
+                    git: None,
+                    code_host: None,
+                    org_repo_id: Some("org-repo-tf".into()),
+                    remote_url: Some("https://github.com/acme/terraform.git".into()),
+                    repo_slug: Some("acme/terraform".into()),
+                    provider: None,
+                    default_branch: None,
+                    suggested_local_path: None,
+                    existing_project: None,
+                },
+                sikemux_view::workspace::AttachedRepo {
+                    id: "repo-stale".into(),
+                    path: Some(tmp.path().join("deleted-checkout")),
+                    name: "helm".into(),
+                    primary: false,
+                    identity: Some("github.com/acme/helm".into()),
+                    git: None,
+                    code_host: None,
+                    org_repo_id: None,
+                    remote_url: None,
+                    repo_slug: None,
+                    provider: None,
+                    default_branch: None,
+                    suggested_local_path: None,
+                    existing_project: None,
+                },
+            ],
+            ..sikemux_view::workspace::ProjectInfo::default()
+        };
+
+        // Mixed project: explicitly targeting uncloned terraform resolves it even when cwd is a git repo.
+        let tf = resolve_uncloned_target_repo(&project, &runbooks, Some("terraform"))
+            .expect("uncloned terraform must resolve in mixed project");
+        assert_eq!(tf.name, "terraform");
+
+        // Stale non-existent path is also treated as uncloned.
+        let helm = resolve_uncloned_target_repo(&project, &runbooks, Some("helm"))
+            .expect("missing directory path must be treated as uncloned");
+        assert_eq!(helm.name, "helm");
+
+        // Cloned runbooks stays local.
+        assert!(resolve_uncloned_target_repo(&project, &runbooks, Some("runbooks")).is_none());
+
+        // No explicit repo in a mixed project with a local primary repo does not hijack onto uncloned secondary.
+        assert!(resolve_uncloned_target_repo(&project, &runbooks, None).is_none());
+
+        // Zero-repo (non-code) project keeps working seamlessly (Rule #134).
+        let non_code = sikemux_view::workspace::ProjectInfo {
+            id: "proj-gtm".into(),
+            name: "Launch Plan".into(),
+            path: tmp.path().join("gtm"),
+            repos: Vec::new(),
+            ..sikemux_view::workspace::ProjectInfo::default()
+        };
+        assert!(resolve_uncloned_target_repo(&non_code, &non_code.path, None).is_none());
     }
 }

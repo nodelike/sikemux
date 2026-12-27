@@ -1276,6 +1276,7 @@ mod tests {
             active_at: Some(10),
             last_heard: Some(10),
             repo: None,
+            remote_only: false,
             landed: None,
             landed_head: None,
             branch: None,

@@ -212,17 +212,21 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
     let explicit_host = text_param(&request.params, "host", 200)?;
     let requested_repo = text_param(&request.params, "repo", MAX_REPO_BYTES)?.map(str::to_owned);
     let has_connected_peer = super::hosts::place::has_connected_peer(core);
-    let auto_omitted_base = explicit_host.is_none()
+    let has_shed_only_project = core.workspaces().projects().iter().any(|project| {
+        project
+            .org_project
+            .as_ref()
+            .and_then(|link| link.execution_policy)
+            == Some(sikemux_view::org_catalog::ProjectExecutionPolicy::ShedOnly)
+    });
+    let auto_eligible = explicit_host.is_none()
         && text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?.is_none()
         && text_param(&request.params, "mode", 32)? != Some("terminal")
         && text_param(&request.params, "provider", 64)?.is_none()
         && text_param(&request.params, "project", MAX_REPO_BYTES)?.is_none()
-        && has_connected_peer;
-    let can_check_uncloned_repo = auto_omitted_base && requested_repo.is_some();
-    let auto_omitted = auto_omitted_base && requested_repo.is_none();
-    if let Some(host) =
-        explicit_host.or((auto_omitted || can_check_uncloned_repo).then_some("auto"))
-    {
+        && (has_connected_peer || has_shed_only_project);
+    let auto_omitted = auto_eligible && requested_repo.is_none();
+    if let Some(host) = explicit_host.or(auto_eligible.then_some("auto")) {
         if explicit_host.is_some()
             && text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?.is_some()
         {
@@ -232,13 +236,26 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
             .agent_id
             .clone()
             .ok_or("agent_spawn needs the calling agent's id")?;
-        let (plan, cwd, has_git_head, remote_repo_hint) = {
+        struct PlacementLookup {
+            plan: super::role_routing::PlacementPlan,
+            cwd: PathBuf,
+            should_place: bool,
+            project_identity: Option<String>,
+            repo_identity: Option<String>,
+            repo_alias: Option<String>,
+            target_repo_uncloned: bool,
+            target_repo_has_remote_url: bool,
+            execution_policy: Option<sikemux_view::org_catalog::ProjectExecutionPolicy>,
+            org_id: Option<String>,
+        }
+        let lookup = {
             let (core, request, lead_id) = (core.clone(), request.clone(), lead_id.clone());
             let cli_param = text_param(&request.params, "cli", 64)?.map(|cli| cli.to_lowercase());
             let model_param = text_param(&request.params, "model", 128)?.map(str::to_owned);
             let effort_param = text_param(&request.params, "effort", 64)?.map(str::to_owned);
             let role_param = text_param(&request.params, "role", 64)?.map(str::to_owned);
             let requested_repo_clone = requested_repo.clone();
+            let explicit_host_set = explicit_host.is_some();
             blocking(move || {
                 let (lead, cwd) = lead_of(&core, &lead_id, &request.project)?;
                 let project = super::caller::project_of(&core, &request);
@@ -265,42 +282,91 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                         effort_param.as_deref(),
                     )?,
                 };
-                // On a 0-repo/managed project (no local git checkout at `cwd`), resolve any
-                // uncloned attached repo so placement can route to a peer that has it locally.
-                let remote_repo_hint: Option<(String, String)> = if !crate::git::is_git_repo(&cwd) {
-                    core.workspaces()
-                        .projects()
-                        .into_iter()
-                        .find(|p| cwd == p.path || cwd.starts_with(&p.path))
-                        .and_then(|proj| {
-                            let attached = super::hosts::code::find_uncloned_attached_repo(
-                                &proj,
-                                requested_repo_clone.as_deref(),
-                            )?;
-                            let identity = super::hosts::code::attached_repo_identity(attached)?;
-                            Some((identity, attached.name.clone()))
+                let owning_project = super::hosts::code::project_for_cwd(&core, &cwd);
+                let execution_policy = owning_project
+                    .as_ref()
+                    .and_then(|proj| proj.org_project.as_ref())
+                    .and_then(|link| link.execution_policy);
+                let org_id = owning_project
+                    .as_ref()
+                    .and_then(|proj| proj.org_project.as_ref())
+                    .map(|link| link.org_id.clone());
+                let project_identity = owning_project
+                    .as_ref()
+                    .and_then(|proj| proj.identity.clone());
+                // Check target AttachedRepo checkout presence directly (not `!is_git_repo(&cwd)`),
+                // so mixed multi-repo projects (some cloned locally, some uncloned) still route
+                // uncloned targets to warm peers or Org Sheds while leaving 0-repo projects intact.
+                let uncloned_repo = owning_project.as_ref().and_then(|proj| {
+                    super::hosts::code::resolve_uncloned_target_repo(
+                        proj,
+                        &cwd,
+                        requested_repo_clone.as_deref(),
+                    )
+                });
+                let target_repo_uncloned = uncloned_repo.is_some();
+                let target_repo_has_remote_url = uncloned_repo.is_some_and(|repo| {
+                    repo.remote_url
+                        .as_deref()
+                        .is_some_and(|url| !url.trim().is_empty())
+                });
+                let (repo_identity, repo_alias) = if let Some(attached) = uncloned_repo {
+                    (
+                        super::hosts::code::attached_repo_identity(attached),
+                        Some(attached.name.clone()),
+                    )
+                } else if let (Some(proj), Some(req)) =
+                    (owning_project.as_ref(), requested_repo_clone.as_deref())
+                {
+                    proj.resolve_repo(req)
+                        .ok()
+                        .map_or((None, None), |attached| {
+                            (
+                                super::hosts::code::attached_repo_identity(attached),
+                                Some(attached.name.clone()),
+                            )
                         })
                 } else {
-                    None
+                    (None, None)
                 };
-                // If `repo:` was specified without `host:`, only auto-place when it resolved to an
-                // uncloned attached repo; otherwise let local `repo:` handling run normally.
-                let can_auto_place = if can_check_uncloned_repo {
-                    remote_repo_hint.is_some()
+                let is_shed_only = execution_policy
+                    == Some(sikemux_view::org_catalog::ProjectExecutionPolicy::ShedOnly);
+                let is_shed_preferred = execution_policy
+                    == Some(sikemux_view::org_catalog::ProjectExecutionPolicy::ShedPreferred);
+                let should_place = if explicit_host_set || is_shed_only {
+                    true
+                } else if target_repo_uncloned || is_shed_preferred {
+                    has_connected_peer
+                } else if requested_repo_clone.is_some() {
+                    false
                 } else {
-                    !auto_omitted
-                        || remote_repo_hint.is_some()
-                        || (crate::git::is_git_repo(&cwd)
-                            && crate::git::Git::quick(&cwd)
-                                .trimmed(&["rev-parse", "--verify", "HEAD"])
-                                .is_ok())
+                    has_connected_peer
+                        && crate::git::is_git_repo(&cwd)
+                        && crate::git::Git::quick(&cwd)
+                            .trimmed(&["rev-parse", "--verify", "HEAD"])
+                            .is_ok()
                 };
-                Ok((plan, cwd, can_auto_place, remote_repo_hint))
+                Ok(PlacementLookup {
+                    plan,
+                    cwd,
+                    should_place,
+                    project_identity,
+                    repo_identity,
+                    repo_alias,
+                    target_repo_uncloned,
+                    target_repo_has_remote_url,
+                    execution_policy,
+                    org_id,
+                })
             })
             .await
             .map_err(|error| error.to_string())?
         };
-        if has_git_head {
+        if lookup.should_place {
+            let strict_placement = explicit_host.is_some()
+                || lookup.execution_policy
+                    == Some(sikemux_view::org_catalog::ProjectExecutionPolicy::ShedOnly)
+                || lookup.target_repo_uncloned;
             let title = text_param(&request.params, "title", MAX_TITLE_CHARS * 4)?;
             let resolved = {
                 let (core, host, prompt, lead_id) = (
@@ -321,13 +387,18 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                         super::hosts::place::PlaceRequest {
                             host: &host,
                             mode,
-                            plan: &plan,
+                            plan: &lookup.plan,
                             caller_id: Some(&lead_id),
-                            cwd: &cwd,
+                            cwd: &lookup.cwd,
                             prompt: &prompt,
                             title: title.as_deref(),
-                            repo_identity: remote_repo_hint.as_ref().map(|(id, _)| id.as_str()),
-                            repo_alias: remote_repo_hint.as_ref().map(|(_, alias)| alias.as_str()),
+                            project_identity: lookup.project_identity.as_deref(),
+                            repo_identity: lookup.repo_identity.as_deref(),
+                            repo_alias: lookup.repo_alias.as_deref(),
+                            target_repo_uncloned: lookup.target_repo_uncloned,
+                            target_repo_has_remote_url: lookup.target_repo_has_remote_url,
+                            execution_policy: lookup.execution_policy,
+                            org_id: lookup.org_id.as_deref(),
                         },
                     ))
                 })
@@ -361,7 +432,7 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                     placed_local = Some(((!auto_omitted).then_some(placed_because), _guard));
                 }
                 Err(super::hosts::place::PlaceError::NeedsSignIn(needed)) => {
-                    if !auto_omitted {
+                    if strict_placement {
                         if super::sign_in_asks::resolve_harness(&needed.cli).is_some() {
                             let why = if needed.auth_expired {
                                 format!(
@@ -390,7 +461,7 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                     }
                 }
                 Err(super::hosts::place::PlaceError::Other(error)) => {
-                    if !auto_omitted {
+                    if strict_placement {
                         return Err(error);
                     }
                 }

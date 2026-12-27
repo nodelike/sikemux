@@ -735,6 +735,8 @@ mod tests {
             workspace_sync: false,
             zero_commit_git: false,
             base_manifest: None,
+            remote_only: false,
+            repo_alias: None,
         });
 
         prune_mirrors_on_startup(&core);

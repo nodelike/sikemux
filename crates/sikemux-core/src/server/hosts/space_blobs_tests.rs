@@ -35,6 +35,7 @@ fn foreign(
         active_at: None,
         last_heard: None,
         repo: None,
+        remote_only: false,
         landed: None,
         landed_head: None,
         branch: None,
