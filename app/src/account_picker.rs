@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, Context, Image, InteractiveElement, IntoElement,
+    div, px, relative, Anchor, AnyElement, App, Context, Image, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
 use sikemux_calls::agent_accounts::ChatAccounts;
@@ -110,6 +110,7 @@ pub fn picker(
                 .overflow_hidden()
                 .text_ellipsis()
                 .whitespace_nowrap()
+                .line_height(relative(1.5))
                 .child(label),
         )
         .child(ui::icon(Icon::ChevronDown, 10.).text_color(t.text_tertiary));
