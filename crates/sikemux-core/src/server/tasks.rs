@@ -879,6 +879,9 @@ fn install_dependencies(cwd: &Path, install: &str) -> Result<(), String> {
 
 pub(crate) async fn start(core: &Arc<Core>, params: TaskStartParams) -> CoreResult<TaskStarted> {
     let project = PathBuf::from(&params.project);
+    if let Some(why) = super::yolo_policy::kept_elsewhere(core, &project) {
+        return Err(why.into());
+    }
     if !params.force {
         let (core, project, task_id, fixing) = (
             core.clone(),
@@ -912,6 +915,9 @@ pub(crate) async fn rerun_failed(
         .harness()
         .run_of(&params.execution_id)
         .ok_or("That run is gone")?;
+    if let Some(why) = super::yolo_policy::kept_elsewhere(core, Path::new(&run.project)) {
+        return Err(why.into());
+    }
     let failures = core
         .tasks()
         .tests_of(&params.execution_id)

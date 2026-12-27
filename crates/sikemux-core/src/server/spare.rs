@@ -94,10 +94,13 @@ impl Spares {
     }
 }
 
-fn take(core: &Core, project: &str, cwd: &str) -> Option<SessionId> {
+fn take(core: &Core, target: &ShellTarget, cwd: &str) -> Option<SessionId> {
+    if super::yolo_policy::kept_elsewhere(core, Path::new(&target.project_path)).is_some() {
+        return None;
+    }
     let mut held = core.spares().held.locked();
     let spare = held.spare.as_ref()?;
-    let fits = spare.project == project && spare.cwd == cwd && Some(spare.size) == held.size;
+    let fits = spare.project == target.id && spare.cwd == cwd && Some(spare.size) == held.size;
     let spare = held.spare.take().filter(|_| fits)?;
     core.spares().changed(&mut held);
     Some(spare.id)
@@ -442,7 +445,7 @@ fn folder_target(core: &Core, project: &str, folder: PathBuf) -> CoreResult<Shel
 }
 
 async fn shell_in(core: &Arc<Core>, target: ShellTarget) -> CoreResult<SessionId> {
-    if let Some(id) = take(core, &target.id, &target.cwd) {
+    if let Some(id) = take(core, &target, &target.cwd) {
         return Ok(id);
     }
     let size = opening_size(core);
@@ -670,7 +673,7 @@ pub(crate) async fn agent_desk_shell(core: &Arc<Core>, agent_id: &str) -> CoreRe
     if let Some(target) = project {
         let cwd = checkout.unwrap_or_else(|| PathBuf::from(&target.cwd));
         let cwd_str = cwd.to_string_lossy().into_owned();
-        if let Some(id) = take(core, &target.id, &cwd_str) {
+        if let Some(id) = take(core, &target, &cwd_str) {
             return Ok(id);
         }
         let window_id = super::layout::window_id();
