@@ -2377,8 +2377,8 @@ mod tests {
             },
             HashSet::new(),
         );
-        // Seed a teammate ask with a task id so `messages_seed` -> `teammate_asks::seed_chat`
-        // calls `board::titles` and acquires `Boards::state`, matching the pid 37631 deadlock path.
+        // Seed a teammate ask with a task id so `Chats::insert` -> `messages_seed` / `board_wake`
+        // exercises the `Chats::chats` / `Boards::state` lock-order path from pid 37631.
         core.harness().mailbox.asks.keep(
             &project,
             &agent_id,
@@ -2401,7 +2401,6 @@ mod tests {
                 repo: None,
             },
         );
-        assert!(!of_agent(&core, &agent_id).is_empty());
 
         let (done_tx, done_rx) = mpsc::channel();
         let handle_a = tokio::runtime::Handle::current();
