@@ -151,7 +151,6 @@ mod linux {
 
     const DRM_ROOT: &str = "/sys/class/drm";
     const POLL_EVERY: Duration = Duration::from_secs(2);
-    const HYPR_SETTLE: Duration = Duration::from_millis(25);
 
     static AWAKE: AtomicBool = AtomicBool::new(true);
     static WATCHER: OnceLock<watch::Sender<bool>> = OnceLock::new();
@@ -236,7 +235,6 @@ mod linux {
                 Ok(0) | Err(_) => return,
                 Ok(_) => {
                     if let Some(flag) = drm::parse_hyprland_dpms(&line) {
-                        std::thread::sleep(HYPR_SETTLE);
                         let next = drm::read_awake(Path::new(DRM_ROOT)).unwrap_or(flag);
                         set_awake(tx, next);
                     } else if !awake()
