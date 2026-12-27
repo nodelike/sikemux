@@ -10,7 +10,7 @@ chat Senku
 title "Invoice pay button"
 project returns-portal line-shop https://github.com/acme/returns-portal.git
 settle 4
-org-catalog org-projects.json vendor-reviews=viewer org_acme=asks storefront=archived mobile-app=gone
+org-catalog org-projects.json vendor-reviews=viewer org_acme=asks
 settle 6
 click "returns-portal"
 settle 3
@@ -30,6 +30,8 @@ settle 1
 snap org-ask-waiting-light
 prefer themeId aura-noir
 settle 1
+org-catalog org-projects.json vendor-reviews=viewer org_acme=asks storefront=archived mobile-app=gone
+settle 6
 rclick "Storefront"
 settle 1
 snap org-ask-archived-menu
