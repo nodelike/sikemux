@@ -387,6 +387,7 @@ pub struct Group {
     fold: Option<(bool, OnClick)>,
     total: Option<usize>,
     counted: bool,
+    heading_only: bool,
     rows: SmallVec<[AnyElement; 8]>,
 }
 
@@ -401,6 +402,7 @@ impl Group {
             fold: None,
             total: None,
             counted: false,
+            heading_only: false,
             rows: SmallVec::new(),
         }
     }
@@ -436,6 +438,12 @@ impl Group {
     /// How many rows it has in all, when it holds only some of them; folded, it says that.
     pub fn total(mut self, total: Option<usize>) -> Self {
         self.total = total;
+        self
+    }
+
+    /// Only its heading, for a group whose rows are drawn, and folded, apart from it.
+    pub fn heading_only(mut self) -> Self {
+        self.heading_only = true;
         self
     }
 }
@@ -489,7 +497,7 @@ impl RenderOnce for Group {
             .when(!self.first, |group| group.mt(SPACE_4))
             .child(heading)
             .when(!folded, |group| group.children(self.toolbar))
-            .when(empty && !folded, |group| {
+            .when(empty && !folded && !self.heading_only, |group| {
                 group.child(
                     div().p(SPACE_3).child(
                         text(self.empty, TEXT_XS, FontWeight::NORMAL)

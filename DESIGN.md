@@ -75,6 +75,9 @@ made for other apps.
 - The terminal app's rail follows a project's name with its org's first letter on a chip, faint
   once access is over, then how many repositories it has when there are several and there is
   room. The name comes first, and a project no org holds has no chip.
+- RECENT starts folded and sits at the foot of the right rail's chats, just over the page icons,
+  however few or many rows are above it; the rows above scroll under it, never past it. Opened,
+  its heading rises as the chats come in beneath it, and folding sets it back down at the foot.
 - Plan limits live behind the bar-graph icon at the right end of the right rail's footer, never as
   a rail section. The icon wears the page icons' ink and never shows a level or a colour of its
   own. Its popover lists one row per account: the agent, a masked email, then Session and Week as
