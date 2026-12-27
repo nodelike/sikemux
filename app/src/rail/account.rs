@@ -528,19 +528,12 @@ fn face(size: f32, t: &Tokens) -> Div {
         .justify_center()
 }
 
-/// The first letters of the first and last words of the name, else the email's first.
+/// The letters of the name, as every other face has them, else the email's first.
 pub(super) fn initials(name: Option<&str>, email: Option<&str>) -> String {
-    let words: Vec<&str> = name.unwrap_or_default().split_whitespace().collect();
-    let first = |word: &str| {
-        word.chars()
-            .next()
-            .map(|letter| letter.to_uppercase().to_string())
-            .unwrap_or_default()
-    };
-    match words.as_slice() {
-        [] => email.map(first).unwrap_or_default(),
-        [only] => first(only),
-        [head, .., tail] => first(head) + &first(tail),
+    match name.filter(|name| !name.trim().is_empty()) {
+        Some(name) => ui::letters_of(name),
+        None => (email.and_then(|email| email.chars().next()))
+            .map_or_else(String::new, |letter| letter.to_uppercase().to_string()),
     }
 }
 

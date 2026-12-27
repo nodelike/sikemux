@@ -590,12 +590,23 @@ pub(crate) fn plain_line(text: &str) -> String {
 }
 
 /// One-line plain preview of `call`'s question, stripping markdown when the core's headline is
-/// absent.
+/// absent. A request about an org's projects goes by its title, as its sender stands beside it.
 pub(crate) fn plain_headline(call: &PersonCall) -> String {
+    let titled = call.org_project_request.as_ref().and(call.title.as_ref());
+    if let Some(title) = titled {
+        return title.clone();
+    }
     if !call.headline.trim().is_empty() {
         return call.headline.clone();
     }
     plain_line(&call.question)
+}
+
+/// How long ago `call` was asked: for a request from the org's server, when its sender sent it.
+pub(crate) fn age(call: &PersonCall) -> String {
+    let sent = (call.org_project_request.as_ref())
+        .and_then(|request| ui::time::written_ms(request.created_at.as_deref()?));
+    ui::time::age(sent.unwrap_or(call.raised_at))
 }
 
 /// One-line plain name of `call`: its title when set, else its stripped headline.

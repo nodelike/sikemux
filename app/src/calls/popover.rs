@@ -695,7 +695,7 @@ pub(super) fn folded(
                 .text_size(theme::ui_text(11.5))
                 .font_features(theme::tabular())
                 .text_color(t.text_tertiary)
-                .child(ui::time::age(call.raised_at)),
+                .child(prose::age(call)),
         )
         .into_any_element()
 }

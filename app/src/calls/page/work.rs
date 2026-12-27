@@ -76,7 +76,7 @@ pub(super) fn sender(
     t: &Tokens,
     cx: &App,
 ) -> gpui_kit::Div {
-    let age = ui::time::age(call.raised_at);
+    let age = super::super::prose::age(call);
     let under = match under {
         Some(under) => format!("{under} · {age}"),
         None => age,
@@ -416,7 +416,13 @@ pub(super) fn way(
         .when(!tight, |button| {
             button.child(ui::icon(mark, 13.).text_color(mark_ink))
         })
-        .child(div().min_w_0().truncate().child(label))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .line_height(relative(ui::LABEL_LINE))
+                .child(label),
+        )
         .when(!tight, |button| button.children(key))
 }
 

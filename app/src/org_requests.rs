@@ -64,7 +64,7 @@ pub(crate) fn role_name(role: ProjectRole) -> &'static str {
 
 /// Whether the project asked for would be seen by the whole organization.
 pub(crate) fn seen_by_all(request: &OrgProjectRequestCall) -> bool {
-    request.proposed_default_access != Some(ProjectDefaultAccess::AssignedOnly)
+    request.proposed_default_access == Some(ProjectDefaultAccess::AllMembers)
 }
 
 /// Whether this app knows what the request asks for well enough to change it.
@@ -114,6 +114,7 @@ pub struct Reviewing {
     who: String,
     /// What approving does, for a request that brings a project or code.
     becomes: Option<ProjectRequestResolutionKind>,
+    can_create_projects: bool,
     name: Entity<InputState>,
     about: Entity<InputState>,
     access: ProjectDefaultAccess,
@@ -140,12 +141,17 @@ impl Reviewing {
         self.becomes == Some(ProjectRequestResolutionKind::AttachRepo)
     }
 
+    fn coded(&self, cx: &App) -> bool {
+        !self.repos.is_empty() || !typed(&self.link, cx).is_empty()
+    }
+
     /// Whether everything approving needs is there.
     fn ready(&self, cx: &App) -> bool {
-        let coded = !self.repos.is_empty() || !typed(&self.link, cx).is_empty();
         match self.becomes {
             Some(ProjectRequestResolutionKind::CreateProject) => !typed(&self.name, cx).is_empty(),
-            Some(ProjectRequestResolutionKind::AttachRepo) => self.target.is_some() && coded,
+            Some(ProjectRequestResolutionKind::AttachRepo) => {
+                self.target.is_some() && self.coded(cx)
+            }
             None => true,
         }
     }
@@ -188,7 +194,7 @@ impl Reviewing {
             repos: self.becomes.map(|_| self.repos.clone()),
             add_remotes: links.then_some(link).into_iter().collect(),
             role_override: self.role,
-            add_repo_rules: self.trust.then_some(true),
+            add_repo_rules: (self.trust && self.coded(cx)).then_some(true),
             decision_note: self.note(cx),
         }
     }
@@ -257,6 +263,18 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The list of requests knows no ask, though one may stand for the same request.
+        let call = call.or_else(|| {
+            let mut asks = self.views().flat_map(|(_, view)| view.calls.iter());
+            let ask = asks.find(|call| {
+                call.state == CallState::Open
+                    && (call.org_project_request.as_ref()).is_some_and(|held| {
+                        (&held.org_id, &held.request_id) == (&request.org_id, &request.request_id)
+                    })
+            });
+            ask.map(|call| call.id.clone())
+        });
+        let admin = crate::servers::is_org_admin(self, &request.org_id);
         let becomes = match request.kind {
             ProjectRequestKind::CreateProject => Some(ProjectRequestResolutionKind::CreateProject),
             ProjectRequestKind::AttachRepo => Some(ProjectRequestResolutionKind::AttachRepo),
@@ -275,7 +293,7 @@ impl Workbench {
             window,
             cx,
         );
-        let link = input(None, t!("Link to another repository"), window, cx);
+        let link = input(None, t!("Paste a repository link"), window, cx);
         let note = input(None, t!("Optional"), window, cx);
         let forget = |bench: &mut Workbench| {
             if let Some(open) = bench.overlays.reviewing_request.as_mut() {
@@ -290,9 +308,10 @@ impl Workbench {
             call,
             who,
             becomes,
+            can_create_projects: admin,
             name,
             about,
-            access: (request.proposed_default_access).unwrap_or(ProjectDefaultAccess::AllMembers),
+            access: (request.proposed_default_access).unwrap_or(ProjectDefaultAccess::AssignedOnly),
             discoverable: request.proposed_discoverable,
             targets: target.clone().zip(target_name).into_iter().collect(),
             target,
@@ -310,7 +329,6 @@ impl Workbench {
         if becomes.is_none() {
             return;
         }
-        let admin = crate::servers::is_org_admin(self, &request.org_id);
         let asked = Target::new(&self.asks, place).request_typed::<call::OrgCatalogDirectory>(
             OrgCatalogListParams {
                 org_id: request.org_id,
@@ -324,6 +342,7 @@ impl Workbench {
                 let Some(open) = bench.review_of(&note) else {
                     return;
                 };
+                open.can_create_projects = read.can_create_projects;
                 for row in read.projects {
                     let id = SharedString::from(row.id);
                     let known = open.targets.iter().any(|(held, _)| *held == id);
@@ -394,6 +413,7 @@ impl Workbench {
                     (Err(error), Some(open)) => {
                         open.working = None;
                         open.refused = Some(ui::sentence_case(&error).into());
+                        bench.read_requests(cx);
                     }
                     (Err(error), None) => {
                         let title = t!("The request was not answered");
@@ -459,11 +479,24 @@ fn repositories(open: &Reviewing, cx: &mut Context<Workbench>) -> Div {
                 )
         })
         .collect();
-    let trust = open.request.can_add_repo_rules.then(|| {
+    let org = open.request.org_name.as_deref();
+    let trust = (open.request.can_add_repo_rules && open.coded(cx)).then(|| {
         let this = cx.entity();
+        let org = org.unwrap_or(t!("organization"));
+        let several = open.repos.len() + usize::from(!typed(&open.link, cx).is_empty()) > 1;
+        let label = match several {
+            true => t!(
+                "Also allow these repositories for other {org} projects",
+                org = org
+            ),
+            false => t!(
+                "Also allow this repository for other {org} projects",
+                org = org
+            ),
+        };
         Checkbox::new("review-trust")
             .checked(open.trust)
-            .label(t!("Also add to approved sources"))
+            .label(label)
             .on_click(move |on, _, cx| {
                 let on = *on;
                 this.update(cx, |bench, cx| {
@@ -486,7 +519,10 @@ pub fn review_view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<Any
     let org = org.unwrap_or(t!("the organization")).to_owned();
     let first = open.who.split_whitespace().next().unwrap_or(&open.who);
 
-    let becomes = open.becomes.is_some().then(|| {
+    // Only those who may make projects can turn code for one into a new one.
+    let adds_only =
+        open.request.kind == ProjectRequestKind::AttachRepo && !open.can_create_projects;
+    let becomes = (open.becomes.is_some() && !adds_only).then(|| {
         let this = this.clone();
         let words = [t!("New project"), t!("Existing project")];
         let picker = Segmented::words(
@@ -634,17 +670,15 @@ pub fn review_view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<Any
             .disabled(!open.ready(cx) || open.working == Some(Answer::Reject))
             .busy(open.working == Some(Answer::Approve)),
         );
-    let title = match open.request.kind {
-        ProjectRequestKind::AccessProject => {
-            let project = open.request.target_project_name.as_deref();
-            t!(
-                "Let {who} into {project}",
-                who = first,
-                project = project.unwrap_or(t!("the project"))
-            )
-        }
-        _ => t!("{who}'s request in {org}", who = first, org = org),
+    let project = match open.request.kind {
+        ProjectRequestKind::CreateProject => open.request.proposed_name.as_deref(),
+        _ => open.request.target_project_name.as_deref(),
     };
+    let title = t!(
+        "{who}'s request for {project}",
+        who = first,
+        project = project.unwrap_or(t!("a project"))
+    );
     Some(
         dialog::marked_sheet(Icon::FolderPlus, title.into(), body, foot, yes, close, cx)
             .into_any_element(),
@@ -661,7 +695,7 @@ pub struct Asking {
     reason: Entity<InputState>,
     working: bool,
     refused: Option<SharedString>,
-    _typed: Subscription,
+    _typed: Vec<Subscription>,
 }
 
 impl Workbench {
@@ -674,22 +708,23 @@ impl Workbench {
     ) {
         let name = input(None, t!("Project name"), window, cx);
         name.update(cx, |state, cx| state.focus(window, cx));
+        let link = input(None, t!("Optional"), window, cx);
         let forget = |bench: &mut Workbench| {
             if let Some(open) = bench.overlays.asking_for_project.as_mut() {
                 open.refused = None;
             }
         };
-        let typed = redraw_as_typed(&name, forget, cx);
+        let typed = [&name, &link].map(|input| redraw_as_typed(input, forget, cx));
         self.overlays.asking_for_project = Some(Asking {
             place,
             org_id,
             org,
             name,
-            link: input(None, t!("Optional"), window, cx),
+            link,
             reason: input(None, t!("Optional"), window, cx),
             working: false,
             refused: None,
-            _typed: typed,
+            _typed: typed.into(),
         });
         cx.notify();
     }
@@ -728,7 +763,7 @@ impl Workbench {
                             bench.overlays.asking_for_project = None;
                             bench.show_requests(cx);
                         }
-                        let said = t!("Asked {org} for {name}", org = org, name = name);
+                        let said = t!("Requested {name} in {org}", name = name, org = org);
                         bench.notify(toast::success(said), cx);
                     }
                     (Err(error), Some(open)) => {
@@ -765,7 +800,7 @@ pub fn ask_view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyEle
         .child(dialog::field(t!("Reason"), &open.reason, false, cx))
         .child(
             small_note(
-                t!("The people who manage {org}'s projects are asked. Once one approves, it shows up in your projects.", org = open.org),
+                t!("{org}'s project managers will review this. Once approved, it appears in your projects.", org = open.org),
                 &t,
             )
             .mt(SPACE_1),

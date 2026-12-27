@@ -206,7 +206,8 @@ made for other apps.
   buttons, and the last row in view cut in half when the list goes on.
 - What people ask of an org is the second tab of that sheet, **Requests**: what waits first, then
   what was answered with its outcome as a tag. The same request in Asks is one card with
-  **Approve**, **Change & Approve…** and **Reject**, and leaves for everyone once one person answers.
+  **Reject**, **Change & Approve…** and **Approve**, in that order, and leaves for everyone once
+  one person answers. Both name a request by what it is for, such as `Create Gift cards`.
 - Renaming a project changes its name, for everyone when an org holds it, and sits in its menu
   and Settings. Renaming the folder is the pencil beside the path in Settings, nowhere else.
 - When repositories of a project are also projects in the rail, one 35px line under the tiles

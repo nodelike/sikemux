@@ -164,8 +164,12 @@ pub struct RepoAbove {
     pub teammate_work_request_answered:
         for<'a> fn(&'a Arc<Core>, &'a PersonCall, &'a str, Option<String>) -> Doing<'a, ()>,
     /// The person approved or rejected an incoming org project request ask, keyed `key`.
-    pub org_project_request_call_answered:
-        for<'a> fn(&'a Arc<Core>, &'a PersonCall, &'a str, Option<String>) -> Done<'a>,
+    pub org_project_request_call_answered: for<'a> fn(
+        &'a Arc<Core>,
+        &'a PersonCall,
+        &'a str,
+        Option<String>,
+    ) -> Doing<'a, CoreResult<()>>,
     /// Flags narrowly anchored memory entries whose files changed in a landed diff.
     pub memory_land_diff: fn(&Core, &str, &[String], &str),
     /// Delivers a teammate's answer or Send-back action for a forwarded ask back to the sender's host.

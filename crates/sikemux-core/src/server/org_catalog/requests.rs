@@ -17,6 +17,7 @@ use sikemux_repo::server::person_calls::{self, OrgProjectRequestAsk, ORG_PROJECT
 use sikemux_view::calls::{CallResult, PersonCall};
 use sikemux_view::device::OrgRole;
 use sikemux_view::teammates::Teammate;
+use sikemux_wire::protocol::ErrorKind;
 
 use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::WorkspaceParts;
@@ -58,9 +59,20 @@ pub async fn list_org_requests(
     };
     let mut listed: OrgCatalogListOrgRequestsResponse =
         as_host_for_org(core, &params.org_id, Method::GET, &suffix, None).await?;
+    let (server, ..) = resolve_org_server(core, &params.org_id)?;
+    let own = server.remote.owner();
     for request in &mut listed.requests {
-        request.requester =
-            crate::server::peer::org_member(core, &params.org_id, &request.requested_by_member_id);
+        let member = &request.requested_by_member_id;
+        request.requester = crate::server::peer::org_member(core, &params.org_id, member);
+        // The org's members may not be read yet, and the person still has to find their own.
+        if request.requester.is_none() && own.as_ref() == Some(&request.requested_by_user_id) {
+            request.requester = Some(Teammate {
+                member: member.clone(),
+                name: "You".to_owned(),
+                picture: None,
+                you: true,
+            });
+        }
     }
     Ok(listed)
 }
@@ -85,7 +97,9 @@ pub async fn approve_request(
     let body = build_approve_request_body(&params);
     let suffix = format!("/project-requests/{request_id}/approve");
     let response: OrgCatalogApproveRequestResponse =
-        as_host_for_org(core, &params.org_id, Method::POST, &suffix, Some(body)).await?;
+        as_host_for_org(core, &params.org_id, Method::POST, &suffix, Some(body))
+            .await
+            .map_err(|error| answered_elsewhere(core, &canonical_org, &request_id, error))?;
     settle_org_project_request_ask(core, &canonical_org, &request_id, CallResult::Heard);
     sync::wake(core);
     Ok(response)
@@ -116,10 +130,36 @@ pub async fn reject_request(
         &suffix,
         Some(Value::Object(body)),
     )
-    .await?;
+    .await
+    .map_err(|error| answered_elsewhere(core, &canonical_org, &request_id, error))?;
     settle_org_project_request_ask(core, &canonical_org, &request_id, CallResult::Heard);
     sync::wake(core);
     Ok(response)
+}
+
+/// Lets go of the request's ask when `error` says someone else already answered it. Any other
+/// refusal, such as a name already taken, leaves the ask open.
+fn answered_elsewhere(
+    core: &Core,
+    canonical_org: &str,
+    request_id: &str,
+    error: CoreError,
+) -> CoreError {
+    let said = error.to_string().to_ascii_lowercase();
+    let over = [
+        "already approved",
+        "already rejected",
+        "already cancelled",
+        "already decided",
+        "no longer pending",
+        "not pending",
+    ];
+    if !over.iter().any(|words| said.contains(words)) {
+        return error;
+    }
+    settle_org_project_request_ask(core, canonical_org, request_id, CallResult::Withdrawn);
+    sync::wake(core);
+    CoreError::of(ErrorKind::NotPending, error.to_string())
 }
 
 /// `repos` with the repositories `links` point to after them, each under a name of its own.
@@ -544,13 +584,13 @@ pub(crate) async fn org_project_request_call_answered(
     call: &PersonCall,
     key: &str,
     typed: Option<String>,
-) -> Result<(), String> {
+) -> CoreResult<()> {
     let (org_id, request_id) = if let Some(meta) = call.org_project_request.as_ref() {
         (meta.org_id.clone(), meta.request_id.clone())
     } else if let Some((org, req)) = parse_org_project_request_key(key) {
         (org.to_owned(), req.to_owned())
     } else {
-        return Err("missing org project request metadata on ask".to_owned());
+        return Err("missing org project request metadata on ask".into());
     };
 
     let option = call
@@ -558,7 +598,7 @@ pub(crate) async fn org_project_request_call_answered(
         .as_ref()
         .and_then(|answer| answer.option.as_deref());
 
-    let result: CoreResult<()> = match option {
+    match option {
         Some("approve") => approve_request(
             core,
             OrgCatalogApproveRequestParams {
@@ -569,7 +609,7 @@ pub(crate) async fn org_project_request_call_answered(
             },
         )
         .await
-        .map(|_| ()),
+        .map(drop),
         Some("reject") => reject_request(
             core,
             OrgCatalogRejectRequestParams {
@@ -579,27 +619,8 @@ pub(crate) async fn org_project_request_call_answered(
             },
         )
         .await
-        .map(|_| ()),
-        _ => {
-            return Err("Pick Approve or Reject to decide this org project request.".to_owned());
-        }
-    };
-
-    match result {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let text = error.to_string();
-            let lower = text.to_ascii_lowercase();
-            if lower.contains("409")
-                || lower.contains("already decided")
-                || lower.contains("no longer pending")
-                || lower.contains("not pending")
-            {
-                sync::wake(core);
-                return Ok(());
-            }
-            Err(text)
-        }
+        .map(drop),
+        _ => Err("Pick Approve or Reject to decide this org project request.".into()),
     }
 }
 

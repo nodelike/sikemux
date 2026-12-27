@@ -829,7 +829,7 @@ pub(crate) fn who_sees(
     let change = Rc::new(change);
     let words = [
         t!("Everyone in {org}", org = org),
-        t!("People you add").to_owned(),
+        t!("Only people added").to_owned(),
     ];
     let picker = Segmented::words(
         SharedString::from(format!("{id}-access")),

@@ -225,7 +225,7 @@ pub(crate) fn ask_row(
         .text_color(t.text_tertiary)
         .whitespace_nowrap()
         .group_hover(row_group.clone(), |style| style.opacity(0.))
-        .child(ui::time::age(call.raised_at));
+        .child(prose::age(call));
     let snooze = div()
         .absolute()
         .inset_0()

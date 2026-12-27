@@ -94,10 +94,16 @@ pub(super) fn details(
                 who = who
             ),
         }),
-        ProjectRequestKind::AttachRepo => Some(t!(
-            "Approving adds the code to {project} for everyone on it.",
-            project = project
-        )),
+        ProjectRequestKind::AttachRepo => Some(match request.proposed_repos.len() {
+            1 => t!(
+                "Approving adds that repository to {project} for everyone on it.",
+                project = project
+            ),
+            _ => t!(
+                "Approving adds the repositories to {project} for everyone on it.",
+                project = project
+            ),
+        }),
         ProjectRequestKind::AccessProject => Some(t!(
             "Approving adds {who} to {project}.",
             who = who,
@@ -119,7 +125,7 @@ pub(super) fn details(
         .collect()
 }
 
-/// Approve as asked, change it first, or reject it.
+/// Reject it, change it first, or approve it as asked: the way on is last, as in a sheet.
 pub(super) fn ways(
     call: &PersonCall,
     request: &OrgProjectRequestCall,
@@ -128,7 +134,7 @@ pub(super) fn ways(
     bench: &WeakEntity<Workbench>,
     t: &Tokens,
 ) -> Vec<AnyElement> {
-    let mut ways: Vec<AnyElement> = (call.options.iter().enumerate())
+    let mut ways: Vec<AnyElement> = (call.options.iter().enumerate().rev())
         .map(|(ix, option)| {
             let mark = match option.id.as_str() {
                 "approve" => Icon::Check,
