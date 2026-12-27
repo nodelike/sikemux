@@ -1,0 +1,28 @@
+# The order of a running turn: finished work folds above the text it led to, and what the agent
+# does next shows below that text. Then the same turn settled, a turn that only thinks after its
+# text, one that wrote before any work, and one that waits on a question.
+stage 1440 900
+window 1440 900
+replies live-work-order.json
+prefer themeId aura-noir
+project storefront shop
+chat Mira
+title "Fix the login button"
+say "On phones the login button is cut off. Fix the layout."
+settle 9
+snap live-below
+settle 14
+snap settled
+say "Check the signup form for the same problem."
+settle 7
+snap thinking-below
+click "Stop agent"
+settle 3
+say "Now run every test."
+settle 6
+snap text-first
+click "Stop agent"
+settle 3
+say "Should the two forms share one width?"
+settle 8
+snap waiting-below

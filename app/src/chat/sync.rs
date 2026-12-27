@@ -562,7 +562,7 @@ fn rows_by_session(
 mod tests {
     use gpui_kit::{px, size, AppContext, Entity, VisualTestContext};
     use serde_json::json;
-    use sikemux_view::chat::{ChatCapabilities, ChatConnection, ChatHead};
+    use sikemux_view::chat::{ChatCapabilities, ChatConnection, ChatHead, ChatLiveWork};
     use sikemux_view::device::DeviceView;
     use sikemux_view::layout::{Layout, Pane, PaneKind, ProjectLayout, Tab};
     use sikemux_view::prefs::Motion;
@@ -864,6 +864,16 @@ mod tests {
         attach(updates, true, rows, (from > 0).then_some(from), window);
     }
 
+    fn live_work(from: u64, last: u64) -> ChatLiveWork {
+        ChatLiveWork {
+            from: format!("m{from}"),
+            last: format!("m{last}"),
+            began: None,
+            peek: None,
+            calls: 0,
+        }
+    }
+
     /// Hands the chat `rows`, as the core does when it attaches.
     fn attach(
         updates: &mpsc::UnboundedSender<Update>,
@@ -875,6 +885,7 @@ mod tests {
         let head = ChatHead {
             connection: ChatConnection::Ready,
             running,
+            live_work: running.then(|| live_work(0, 2999)),
             ..ChatHead::default()
         };
         updates
@@ -986,6 +997,7 @@ mod tests {
         let changes = json!([
             { "op": "row", "row": asks },
             { "op": "row", "row": worked(3001, 20) },
+            { "op": "head", "set": { "liveWork": live_work(3001, 3001) } },
         ]);
         updates
             .send(Update::Chat(

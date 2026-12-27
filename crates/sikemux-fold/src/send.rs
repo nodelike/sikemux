@@ -709,7 +709,7 @@ impl Fold {
     /// already showed. `None` when no post-text work has started yet (so clients render bare
     /// `Thinking` below the text via `head.activity`).
     fn live_work(&self) -> Option<sikemux_view::chat::ChatLiveWork> {
-        if !self.head.running || !self.head.permissions.is_empty() {
+        if !self.head.running {
             return None;
         }
         let rows = &self.main.rows;
@@ -1406,5 +1406,57 @@ mod tests {
             user_typed.blocks,
             json!([{"t": "p", "c": ["<img src=\"/tmp/a.png\" alt=\"a\">"]}])
         );
+    }
+
+    /// Every line the preview steps through as `text` streams in a letter at a time.
+    fn steps(earlier: Option<&str>, text: &str) -> Vec<String> {
+        let mut steps: Vec<String> = Vec::new();
+        let mut so_far = String::new();
+        for char in text.chars() {
+            so_far.push(char);
+            let thoughts = [(so_far.as_str(), false)].into_iter();
+            let Some(line) = live_thought_peek(thoughts.chain(earlier.map(|text| (text, true))))
+            else {
+                continue;
+            };
+            if (steps.last()).is_some_and(|last| line.starts_with(last.trim_end_matches('…'))) {
+                steps.pop();
+            }
+            steps.push(line);
+        }
+        steps
+    }
+
+    #[test]
+    fn the_preview_moves_on_with_each_finished_sentence() {
+        let text = "Hmm. The button is cut off. **Finding the width**\n\n\
+                    1. Look in `src/auth`, e.g. the form. Then fix it";
+        assert_eq!(
+            steps(None, text),
+            [
+                "Hmm. The button is cut off.",
+                "Finding the width",
+                "1. Look in src/auth, e.g. the form.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_thought_takes_over_once_it_has_a_whole_sentence() {
+        assert_eq!(
+            steps(
+                Some("An earlier thought ended here"),
+                "The next one is written. Now"
+            ),
+            ["An earlier thought ended here", "The next one is written."]
+        );
+    }
+
+    #[test]
+    fn a_long_sentence_is_cut_at_its_end() {
+        let long = format!("The opening line. {}", "Wide words ".repeat(20));
+        let line = live_thought_peek([(long.as_str(), true)].into_iter()).expect("a line");
+        assert!(line.starts_with("Wide words") && line.ends_with('…'));
+        assert!(line.chars().count() <= 88);
     }
 }
