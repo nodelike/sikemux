@@ -350,6 +350,10 @@ pub struct PersonCall {
     /// Optional work identifier this ask is linked to (e.g. `"#7"` or external work ref).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<String>,
+    /// Structured org project-request metadata when this ask surfaces an incoming org
+    /// project request for authorized approvers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_project_request: Option<crate::org_catalog::OrgProjectRequestCall>,
 }
 
 impl PersonCall {
@@ -384,11 +388,17 @@ impl PersonCall {
         matches!(self.work, Some(CallWork::Request { .. }))
     }
 
+    /// Whether this ask surfaces an incoming org project request for approver triage.
+    pub fn is_org_project_request(&self) -> bool {
+        self.org_project_request.is_some()
+    }
+
     pub fn can_forward(&self) -> bool {
         self.state == CallState::Open
             && self.tab.is_none()
             && self.from_person.is_none()
             && self.forwarded.is_none()
+            && self.org_project_request.is_none()
     }
 }
 

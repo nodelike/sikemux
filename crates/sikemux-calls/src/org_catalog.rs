@@ -9,9 +9,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use sikemux_view::device::OrgRole;
 pub use sikemux_view::org_catalog::{
-    BitbucketLocalMode, GitPermission, GitProvider, OrgAffinity, OrgProjectStatus, OrgSyncState,
-    OrgVcsBoundary, ProjectAccessSource, ProjectCreationPolicy, ProjectDefaultAccess,
-    ProjectExecutionPolicy, ProjectRole,
+    BitbucketLocalMode, GitPermission, GitProvider, OrgAffinity, OrgProjectRequestCall,
+    OrgProjectStatus, OrgSyncState, OrgVcsBoundary, ProjectAccessSource, ProjectCreationPolicy,
+    ProjectDefaultAccess, ProjectExecutionPolicy, ProjectRequestKind, ProjectRequestResolutionKind,
+    ProjectRequestStatus, ProjectRole, ProposedProjectRepo,
 };
 use sikemux_view::workspace::ProjectInfo;
 
@@ -461,4 +462,136 @@ pub struct OrgCatalogScanAndLinkResult {
     pub linked: Vec<ScannedLinkedRepo>,
     #[serde(default)]
     pub uncataloged: Vec<ScannedUncatalogedRepo>,
+}
+
+/// One org project request returned by `GET /ee/v1/orgs/:orgId/project-requests` and
+/// approve/reject mutations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgProjectRequest {
+    pub id: String,
+    pub org_id: String,
+    pub kind: ProjectRequestKind,
+    pub status: ProjectRequestStatus,
+    pub requested_by_user_id: String,
+    pub requested_by_member_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_default_access: Option<ProjectDefaultAccess>,
+    #[serde(default)]
+    pub proposed_discoverable: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed_repos: Vec<ProposedProjectRepo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_role: Option<ProjectRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_converted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_project_id: Option<String>,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_decide: Option<bool>,
+}
+
+/// Params for `org_catalog.list_org_requests`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogListOrgRequestsParams {
+    pub org_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ProjectRequestStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ProjectRequestKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mine: Option<bool>,
+}
+
+/// Answer for `org_catalog.list_org_requests` (`GET /ee/v1/orgs/:orgId/project-requests`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogListOrgRequestsResponse {
+    pub org_id: String,
+    #[serde(default)]
+    pub requests: Vec<OrgProjectRequest>,
+}
+
+/// Params for `org_catalog.approve_request`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogApproveRequestParams {
+    pub org_id: String,
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_kind: Option<ProjectRequestResolutionKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_access: Option<ProjectDefaultAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discoverable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repos: Option<Vec<ProposedProjectRepo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_override: Option<ProjectRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_repo_rules: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_note: Option<String>,
+}
+
+/// Answer for `org_catalog.approve_request`
+/// (`POST /ee/v1/orgs/:orgId/project-requests/:requestId/approve`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogApproveRequestResponse {
+    pub request: OrgProjectRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_kind: Option<ProjectRequestKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_repos: Vec<OrgCatalogRepo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<serde_json::Value>,
+}
+
+/// Params for `org_catalog.reject_request`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogRejectRequestParams {
+    pub org_id: String,
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_note: Option<String>,
+}
+
+/// Answer for `org_catalog.reject_request`
+/// (`POST /ee/v1/orgs/:orgId/project-requests/:requestId/reject`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogRejectRequestResponse {
+    pub request: OrgProjectRequest,
 }

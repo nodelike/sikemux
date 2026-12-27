@@ -2263,6 +2263,7 @@ pub(crate) async fn sync_all(
     };
 
     let mut summary = OrgCatalogSyncResult::default();
+    let mut synced_catalogs: Vec<(String, OrgCatalogResponse)> = Vec::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
     let mut absorbed_repos: Vec<AbsorbedRepo> = Vec::new();
     let mut revoked_details: Vec<RevokedOrgProject> = Vec::new();
@@ -2317,6 +2318,8 @@ pub(crate) async fn sync_all(
                 }
             };
 
+        synced_catalogs.push((canonical_org.clone(), catalog.clone()));
+
         let Some(outcome) = reconcile_single_org_in_workspace(
             core,
             &canonical_org,
@@ -2344,6 +2347,7 @@ pub(crate) async fn sync_all(
     let still = core.workspaces().standing_still();
     if only_org.is_none() && still.is_ok() {
         let active_set: HashSet<String> = shown_orgs.into_iter().map(|org| org.id).collect();
+        super::requests::settle_removed_org_project_request_asks(core, &active_set);
         let workspaces = core.workspaces();
         let org_revoked = workspaces.mutate_projects(|projects, _, _| {
             Ok(revoke_removed_orgs_detailed(
@@ -2379,6 +2383,10 @@ pub(crate) async fn sync_all(
         any_changed,
     )
     .await;
+
+    for (canonical_org, catalog) in synced_catalogs {
+        super::requests::sync_org_project_request_asks(core, &canonical_org, &catalog).await;
+    }
 
     Ok(summary)
 }

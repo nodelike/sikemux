@@ -206,3 +206,121 @@ pub struct OrgAffinity {
     #[serde(default)]
     pub can_create_projects: bool,
 }
+
+/// Kind of org project request submitted by a member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectRequestKind {
+    CreateProject,
+    AttachRepo,
+    AccessProject,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ProjectRequestKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CreateProject => "create_project",
+            Self::AttachRepo => "attach_repo",
+            Self::AccessProject => "access_project",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Approver-side resolution override when approving a `create_project` or `attach_repo` request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectRequestResolutionKind {
+    CreateProject,
+    AttachRepo,
+}
+
+impl ProjectRequestResolutionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CreateProject => "create_project",
+            Self::AttachRepo => "attach_repo",
+        }
+    }
+}
+
+/// Lifecycle state of an org project request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectRequestStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Cancelled,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ProjectRequestStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// A repository proposed in an org project request or approver override.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposedProjectRepo {
+    pub alias: String,
+    pub provider: GitProvider,
+    pub remote_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_primary: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_hash: Option<String>,
+}
+
+/// Structured payload attached to an Ask (`PersonCall`) projecting a pending org project request
+/// so approvers can approve/reject in one click or open Change & Approve inline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgProjectRequestCall {
+    pub org_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_name: Option<String>,
+    pub request_id: String,
+    pub kind: ProjectRequestKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_default_access: Option<ProjectDefaultAccess>,
+    #[serde(default)]
+    pub proposed_discoverable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed_repos: Vec<ProposedProjectRepo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_role: Option<ProjectRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester: Option<String>,
+    pub requested_by_user_id: String,
+    pub requested_by_member_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_add_repo_rules: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}

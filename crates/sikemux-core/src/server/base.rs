@@ -714,6 +714,13 @@ pub(super) fn repo_above() -> RepoAbove {
                 core, call, key, typed,
             ))
         },
+        org_project_request_call_answered: |core, call, key, typed| {
+            Box::pin(
+                super::org_catalog::requests::org_project_request_call_answered(
+                    core, call, key, typed,
+                ),
+            )
+        },
         memory_land_diff: memory::on_land_diff,
         peer_reply_forwarded_ask: super::peer_send::reply_forwarded_ask,
         peer_cancel_forwarded_ask: super::peer_send::cancel_forwarded_ask_async,

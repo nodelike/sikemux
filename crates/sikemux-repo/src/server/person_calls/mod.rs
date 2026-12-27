@@ -217,6 +217,7 @@ impl Raise {
             work: None,
             task_id: None,
             work_id: None,
+            org_project_request: None,
         };
         Entry::Raised {
             call: Box::new(call),
@@ -281,6 +282,8 @@ pub const TEAMMATE_TRUST: &str = "teammate-trust:";
 pub const TEAMMATE_SHARE: &str = "teammate-share:";
 /// The start of the key of a call Sikemux raises for a work request from a teammate.
 pub const TEAMMATE_WORK_REQUEST: &str = "teammate-work-request:";
+/// The start of the key of a call Sikemux raises for an incoming org project request.
+pub const ORG_PROJECT_REQUEST: &str = "org-project-request:";
 
 /// The open calls of `project` raised with a key starting `prefix`, by id, with their keys.
 pub fn open_keyed(core: &Core, project: &str, prefix: &str) -> Vec<(String, String)> {
@@ -1742,6 +1745,7 @@ pub fn check_forwardable(core: &Core, peer: &Peer, id: &str) -> CoreResult<Perso
             || key.starts_with(ORG_WAITING)
             || key.starts_with(TEAMMATE_TRUST)
             || key.starts_with(TEAMMATE_SHARE)
+            || key.starts_with(ORG_PROJECT_REQUEST)
             || super::desktop_holds::DesktopHolds::is_key(key)
         {
             return Err("System asks stay local".into());
@@ -1922,6 +1926,7 @@ pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
             work: share.work,
             task_id: None,
             work_id: None,
+            org_project_request: None,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -2072,6 +2077,7 @@ pub fn raise_teammate_work_request(core: &Core, req: TeammateWorkRequest) -> Str
             }),
             task_id: None,
             work_id: None,
+            org_project_request: None,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -2089,6 +2095,140 @@ pub fn raise_teammate_work_request(core: &Core, req: TeammateWorkRequest) -> Str
         .note_if_batched(&newly_raised, taste_today, now);
     calls.changed(core);
     id
+}
+
+/// An incoming org project request surfaced as an Ask for authorized approvers.
+pub struct OrgProjectRequestAsk {
+    pub project: String,
+    pub key: String,
+    pub title: String,
+    pub headline: String,
+    pub question: String,
+    pub context: Option<String>,
+    pub asker_name: String,
+    pub from_person: Option<Teammate>,
+    pub metadata: sikemux_view::org_catalog::OrgProjectRequestCall,
+}
+
+/// Raises an incoming org project request ask, deduplicated by `ask.key`.
+pub fn raise_org_project_request(core: &Core, ask: OrgProjectRequestAsk) -> String {
+    let calls = core.person_calls();
+    let (id, newly_raised) = {
+        let mut book = calls.book.locked();
+        if let Some(existing) = book.iter().find(|kept| {
+            kept.call.state == CallState::Open && kept.key.as_deref() == Some(ask.key.as_str())
+        }) {
+            return existing.call.id.clone();
+        }
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let call = PersonCall {
+            id: id.clone(),
+            project: ask.project,
+            can_hand_back: false,
+            title: Some(ask.title),
+            asker: CallAsker {
+                agent_id: String::new(),
+                name: ask.asker_name,
+                cli: String::new(),
+                chief: false,
+            },
+            joined: Vec::new(),
+            about: None,
+            from_person: ask.from_person,
+            from_note: ask.metadata.reason.clone(),
+            forwarded: None,
+            returned_by: None,
+            page: None,
+            more_pages: Vec::new(),
+            shown_in: Vec::new(),
+            link: None,
+            tab: None,
+            front: None,
+            question: ask.question,
+            headline: ask.headline,
+            context: ask.context,
+            assumption: None,
+            options: vec![
+                CallOption {
+                    id: "approve".to_owned(),
+                    label: "Approve".to_owned(),
+                    detail: Some("Approve this org project request as submitted".to_owned()),
+                    picture: None,
+                },
+                CallOption {
+                    id: "reject".to_owned(),
+                    label: "Reject".to_owned(),
+                    detail: Some("Reject this request".to_owned()),
+                    picture: None,
+                },
+            ],
+            pick: None,
+            against: None,
+            evidence: Vec::new(),
+            opened: Vec::new(),
+            action: None,
+            brief: None,
+            place: None,
+            multi: false,
+            raised_at: epoch_ms(),
+            state: CallState::Open,
+            snoozed_until: None,
+            answer: None,
+            outcome: None,
+            proof: None,
+            lane: AttentionLane::Immediate,
+            deck_release_at: None,
+            outbound_hold: false,
+            work: None,
+            task_id: None,
+            work_id: None,
+            org_project_request: Some(ask.metadata),
+        };
+        let raised = Entry::Raised {
+            call: Box::new(call.clone()),
+            source: Source::Raised,
+            also: Vec::new(),
+            key: Some(ask.key),
+            yes: None,
+        };
+        calls.write(&mut book, raised);
+        (id, call)
+    };
+    let now = epoch_ms();
+    let taste_today = taste_answered_today(core, now);
+    core.attention()
+        .note_if_batched(&newly_raised, taste_today, now);
+    calls.changed(core);
+    id
+}
+
+/// Settles any open org project request ask matching `key` with `result`.
+pub fn settle_org_project_request(core: &Core, key: &str, result: CallResult) -> bool {
+    let calls = core.person_calls();
+    let targets: Vec<String> = {
+        let book = calls.book.locked();
+        book.iter()
+            .filter(|kept| kept.call.state == CallState::Open && kept.key.as_deref() == Some(key))
+            .map(|kept| kept.call.id.clone())
+            .collect()
+    };
+    if targets.is_empty() {
+        return false;
+    }
+    {
+        let mut book = calls.book.locked();
+        for id in targets {
+            calls.write(
+                &mut book,
+                Entry::Came {
+                    id,
+                    outcome: outcome(result),
+                },
+            );
+        }
+    }
+    calls.changed(core);
+    true
 }
 
 /// Raises a call received from a teammate on the receiver's Story Deck.
@@ -2328,6 +2468,7 @@ mod tests {
             work: None,
             task_id: None,
             work_id: None,
+            org_project_request: None,
         }
     }
 

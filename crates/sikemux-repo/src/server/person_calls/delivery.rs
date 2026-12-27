@@ -9,7 +9,7 @@ use sikemux_wire::protocol::ErrorKind;
 
 use super::{
     attached, client_of, gone, kept, key_of, open, AfterStart, Source, ACCOUNT_REFUSED, GONE,
-    NOT_A_CLIENT, ORG_WAITING, TEAMMATE_TRUST, TEAMMATE_WORK_REQUEST,
+    NOT_A_CLIENT, ORG_PROJECT_REQUEST, ORG_WAITING, TEAMMATE_TRUST, TEAMMATE_WORK_REQUEST,
 };
 use crate::server::access::Peer;
 use crate::server::desktop_holds::{self, DesktopHolds};
@@ -284,6 +284,15 @@ pub(super) async fn deliver(
         {
             let key = key_of(core, &call.id).unwrap_or_default();
             (core.repo_above().teammate_work_request_answered)(core, call, &key, typed).await;
+            core.person_calls().settle(&call.id, CallResult::Heard);
+        }
+        Source::Raised
+            if key_of(core, &call.id).is_some_and(|key| key.starts_with(ORG_PROJECT_REQUEST)) =>
+        {
+            let key = key_of(core, &call.id).unwrap_or_default();
+            (core.repo_above().org_project_request_call_answered)(core, call, &key, typed)
+                .await
+                .map_err(crate::server::CoreError::from)?;
             core.person_calls().settle(&call.id, CallResult::Heard);
         }
         Source::Raised if key_of(core, &call.id).is_some_and(|key| DesktopHolds::is_key(&key)) => {
