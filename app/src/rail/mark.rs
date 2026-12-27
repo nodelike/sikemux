@@ -17,7 +17,7 @@ pub(crate) fn project_glyph(size: f32, cx: &App) -> gpui_kit::Svg {
     ui::icon(Icon::Folder, size).text_color(Tokens::get(cx).live)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum PlaceMark {
     Org {
         name: String,

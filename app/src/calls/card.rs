@@ -446,6 +446,7 @@ pub(super) fn card(
     let who = who(
         call,
         through,
+        None,
         tail.map(|pill| div().ml_auto().child(pill).into_any_element()),
         cx,
     );
@@ -791,10 +792,12 @@ pub(super) fn card(
 
 pub(super) const SPACE_3_PX: gpui_kit::Pixels = theme::SPACE_3;
 
-/// Who asks `call`, how long ago, and whom it is about, with `tail` at the end of the line.
+/// Who asks `call`, from `place` when nothing near it says so, how long ago, and whom it is about,
+/// with `tail` at the end of the line.
 pub(super) fn who(
     call: &PersonCall,
     through: Through,
+    place: Option<&super::popover::CallPlace>,
     tail: Option<AnyElement>,
     cx: &mut App,
 ) -> gpui_kit::Div {
@@ -842,8 +845,12 @@ pub(super) fn who(
                 cx,
             ))
         })
+        .when_some(place, |who, place| {
+            who.child(div().text_color(t.text_disabled).child("·"))
+                .child(place.tag(12., cx).text_color(t.text_secondary))
+        })
         .child(div().text_color(t.text_disabled).child("·"))
-        .child(prose::age(call))
+        .child(div().flex_none().child(prose::age(call)))
         .when_some(call.about.as_ref(), |who, about| {
             who.child(div().text_color(t.text_disabled).child("·"))
                 .child(t!("about"))

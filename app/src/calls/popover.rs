@@ -702,25 +702,26 @@ pub(super) fn folded(
         .into_any_element()
 }
 
-/// Where a call waits: its project's name, and its host's when that is not this one.
+/// Where a call waits: its project or the workspace whose chief asks, and its host when that is not this one.
 #[derive(Clone, PartialEq)]
 pub(super) struct CallPlace {
-    pub(super) project: String,
+    pub(super) project: SharedString,
+    pub(super) mark: crate::rail::PlaceMark,
     pub(super) host: Option<String>,
     pub(super) host_kind: sikemux_view::device::HostKind,
 }
 
 impl CallPlace {
     /// The place in `size` text, each name after the mark its rail row carries.
-    fn tag(&self, size: f32, cx: &App) -> gpui_kit::Div {
-        let named = |glyph: gpui_kit::Svg, name: &str| {
+    pub(super) fn tag(&self, size: f32, cx: &App) -> gpui_kit::Div {
+        let named = |glyph: AnyElement, name: SharedString| {
             div()
                 .min_w_0()
                 .flex()
                 .items_center()
                 .gap(px(4.))
                 .child(glyph)
-                .child(div().min_w_0().truncate().child(name.to_owned()))
+                .child(div().min_w_0().truncate().child(name))
         };
         div()
             .min_w_0()
@@ -729,11 +730,11 @@ impl CallPlace {
             .gap(px(8.))
             .text_size(theme::ui_text(size))
             .text_color(Tokens::get(cx).text_tertiary)
-            .child(named(crate::rail::project_glyph(size, cx), &self.project))
-            .children((self.host.as_deref()).map(|host| {
+            .child(named(self.mark.draw(size + 1., cx), self.project.clone()))
+            .children(self.host.clone().map(|host| {
                 named(
-                    crate::hosts::host_glyph(size, self.host_kind, true, cx),
-                    host,
+                    crate::hosts::host_glyph(size, self.host_kind, true, cx).into_any_element(),
+                    host.into(),
                 )
             }))
     }
