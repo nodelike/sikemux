@@ -46,7 +46,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
 const RUNDECK: &str = "sikemux.rundeck";
 const DATABASE: &str = "sikemux.database";
 const GITHUB: &str = "sikemux.github";
-const REMOTE_MCP_MGMT: &str = "sikemux.remote_mcp";
+const REMOTE_MCP_MGMT: &str = "sikemux.remote-mcp";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Category {

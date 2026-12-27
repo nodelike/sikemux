@@ -9,6 +9,33 @@ fn every_built_in_manifest_parses() {
     }
 }
 
+#[test]
+fn every_vault_book_plugin_id_matches_accounts_schema() {
+    let data = tempfile::tempdir().expect("tempdir");
+    let host = PluginHost::with_builtins(data.path()).expect("plugin runtime starts");
+    let books = host.vault_books();
+    assert!(
+        books
+            .iter()
+            .any(|(id, _, _)| id == crate::remote_mcp::MANAGEMENT_PLUGIN_ID),
+        "remote MCP vault book must be registered"
+    );
+    for (id, _, _) in &books {
+        // Matches server/protocol/schema/vault.json#/$defs/PluginId
+        // and server/api/migrations/0016_vault.sql: ^sikemux\.[a-z0-9-]{1,48}$
+        let suffix = id
+            .strip_prefix("sikemux.")
+            .unwrap_or_else(|| panic!("vault book plugin id `{id}` must start with `sikemux.`"));
+        assert!(
+            (1..=48).contains(&suffix.len())
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            "vault book plugin id `{id}` violates ^sikemux\\.[a-z0-9-]{{1,48}}$"
+        );
+    }
+}
+
 struct Echo(String);
 
 static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
