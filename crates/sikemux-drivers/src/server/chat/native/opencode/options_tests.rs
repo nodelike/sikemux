@@ -77,7 +77,7 @@ async fn cold_start_waits_for_models_even_when_plugins_are_already_ready() {
         "test-password".to_owned(),
         Path::new("/tmp"),
     );
-    let catalog = Catalog::read(&client).await.unwrap();
+    let catalog = Catalog::read(&client, None, false).await.unwrap();
     server.abort();
 
     assert_eq!(catalog.model(None), "opencode/gpt-5-free");
@@ -154,7 +154,7 @@ async fn cold_start_retries_transient_transport_error_on_model_probe() {
         "test-password".to_owned(),
         Path::new("/tmp"),
     );
-    let catalog = Catalog::read(&client).await.unwrap();
+    let catalog = Catalog::read(&client, None, false).await.unwrap();
     server.abort();
 
     assert_eq!(catalog.model(None), "opencode/gpt-5-free");
@@ -221,8 +221,119 @@ async fn cold_start_waits_past_a_brief_list_of_every_known_model() {
         "test-password".to_owned(),
         Path::new("/tmp"),
     );
-    let catalog = Catalog::read(&client).await.unwrap();
+    let catalog = Catalog::read(&client, None, false).await.unwrap();
     server.abort();
 
     assert_eq!(catalog.model(None), "ollama/qwen3:30b");
+}
+
+#[tokio::test]
+async fn cold_start_waits_for_wanted_routed_model_past_identical_builtin_snapshots() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    let served_calls = model_calls.clone();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let calls = served_calls.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(read) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(buf.get(..read).unwrap_or_default());
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    // Three identical built-in snapshots before ConfigProviderPlugin finishes
+                    // registering sikemux-omlx/qwen4-abliterated.
+                    "/api/model" if calls.fetch_add(1, Ordering::SeqCst) < 3 => json!({
+                        "data": [{
+                            "id": "claude-opus-5-6",
+                            "providerID": "anthropic",
+                            "name": "Claude Opus 5.6",
+                            "enabled": true,
+                        }]
+                    }),
+                    "/api/model" => json!({
+                        "data": [
+                            {
+                                "id": "claude-opus-5-6",
+                                "providerID": "anthropic",
+                                "name": "Claude Opus 5.6",
+                                "enabled": true,
+                            },
+                            {
+                                "id": "qwen4-abliterated",
+                                "providerID": "sikemux-omlx",
+                                "name": "qwen4-abliterated",
+                                "enabled": true,
+                            },
+                        ]
+                    }),
+                    "/api/model/default" => json!({
+                        "data": {
+                            "id": "claude-opus-5-6",
+                            "providerID": "anthropic",
+                            "enabled": true,
+                        }
+                    }),
+                    _ => json!({ "data": [] }),
+                }
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let client = Client::new(
+        format!("http://{addr}"),
+        "test-password".to_owned(),
+        Path::new("/tmp"),
+    );
+    let catalog = Catalog::read(&client, Some("sikemux-omlx/qwen4-abliterated"), true)
+        .await
+        .unwrap();
+    server.abort();
+
+    assert_eq!(
+        catalog
+            .require_model("sikemux-omlx/qwen4-abliterated")
+            .unwrap(),
+        "sikemux-omlx/qwen4-abliterated"
+    );
+    assert!(model_calls.load(Ordering::SeqCst) >= 5);
+}
+
+#[test]
+fn require_model_refuses_silent_fallback_to_another_provider() {
+    let catalog = Catalog {
+        listed: vec![Listed {
+            id: "claude-opus-5-6".to_owned(),
+            provider_id: "anthropic".to_owned(),
+            name: Some("Claude Opus 5.6".to_owned()),
+            enabled: true,
+            variants: Vec::new(),
+            limit: Limit::default(),
+        }],
+        default: Some("anthropic/claude-opus-5-6".to_owned()),
+        modes: Vec::new(),
+    };
+    let error = catalog
+        .require_model("sikemux-omlx/qwen4-abliterated")
+        .unwrap_err();
+    assert!(error.contains("sikemux-omlx/qwen4-abliterated"), "{error}");
 }

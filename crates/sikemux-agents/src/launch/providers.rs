@@ -1653,6 +1653,49 @@ mod tests {
     }
 
     #[test]
+    fn opencode_route_chat_pins_main_and_auxiliary_agents_to_routed_model() {
+        let omlx = Custom {
+            id: "omlx".to_owned(),
+            label: "oMLX".to_owned(),
+            base_url: "http://127.0.0.1:8000/v1".to_owned(),
+            keyed: false,
+            responses: true,
+            anthropic: Some("http://127.0.0.1:8000".to_owned()),
+        }
+        .provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ext = dir.path().join("omp.ts");
+        let feed = Snapshot::default();
+        let wired = omlx
+            .wiring(
+                "opencode",
+                Some("qwen4-abliterated"),
+                &ext,
+                &feed,
+                Wiring::default(),
+            )
+            .expect("opencode wiring for omlx");
+        assert_eq!(
+            wired.env.get(MODEL_TOKEN_ENV).map(String::as_str),
+            Some(MODEL_TOKEN_SLOT)
+        );
+        let config: serde_json::Value = serde_json::from_str(
+            wired
+                .env
+                .get("OPENCODE_CONFIG_CONTENT")
+                .expect("OPENCODE_CONFIG_CONTENT"),
+        )
+        .expect("json");
+        assert_eq!(config["model"], "sikemux-omlx/qwen4-abliterated");
+        for agent in ["title", "compaction", "summary"] {
+            assert_eq!(
+                config["agents"][agent]["model"], "sikemux-omlx/qwen4-abliterated",
+                "auxiliary agent {agent} must stay pinned to routed model"
+            );
+        }
+    }
+
+    #[test]
     fn list_connected_and_coding_model_expose_cached_local_runners_without_key() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Providers::new(dir.path());

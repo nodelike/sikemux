@@ -1119,7 +1119,9 @@ pub(super) fn note_wake_failed(core: &Arc<Core>, agent_id: &str, reason: &str) -
     }
     if auth_expired {
         if let Some(agent) = core.workspaces().agent(agent_id) {
-            crate::server::hosts::machine::mark_local_auth_expired(core, &agent.provider, None);
+            if agent.model_provider.is_none() {
+                crate::server::hosts::machine::mark_local_auth_expired(core, &agent.provider, None);
+            }
         }
     }
     let fatal = missing_session || auth_expired;

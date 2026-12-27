@@ -11,6 +11,7 @@ use crate::acp::pickers;
 use crate::sessions::opencode_server::{start_gate, Client, Refused, Server};
 
 const PLUGIN_WAIT: Duration = Duration::from_secs(30);
+const WANTED_WAIT: Duration = Duration::from_secs(3);
 const PLUGIN_POLL: Duration = Duration::from_millis(100);
 
 /// What OpenCode runs a model at when no effort is picked: the provider's own default.
@@ -117,18 +118,34 @@ impl Catalog {
         Ok(listed)
     }
 
-    /// OpenCode activates built-in plugins (including the free OpenCode provider) asynchronously
-    /// after opening its HTTP socket, so `/api/model` on a cold start can transiently fail, arrive
-    /// empty, or briefly list every known model before its configured ones.
-    async fn wait_for_models(client: &Client) -> Result<Vec<Listed>, String> {
+    /// OpenCode activates built-in plugins (including the free OpenCode provider) and its
+    /// `OPENCODE_CONFIG_CONTENT` provider plugin asynchronously after opening its HTTP socket, so
+    /// `/api/model` on a cold start can transiently fail, arrive empty, or briefly stabilize on
+    /// built-in models before configured providers finish loading.
+    async fn wait_for_models(
+        client: &Client,
+        wanted: Option<&str>,
+        require_wanted: bool,
+    ) -> Result<Vec<Listed>, String> {
         let deadline = Instant::now() + PLUGIN_WAIT;
+        let mut wanted_deadline: Option<Instant> = None;
         let mut last: Option<Vec<String>> = None;
         loop {
             match Self::read_models(client).await {
                 Ok(listed) if !listed.is_empty() => {
                     let values: Vec<String> = listed.iter().map(Listed::value).collect();
-                    if last.as_ref() == Some(&values) || Instant::now() >= deadline {
+                    let has_wanted =
+                        wanted.is_none_or(|model| values.iter().any(|entry| entry == model));
+                    let settled = last.as_ref() == Some(&values);
+                    let now = Instant::now();
+                    if now >= deadline || (settled && has_wanted) {
                         return Ok(listed);
+                    }
+                    if settled && !require_wanted {
+                        let until = *wanted_deadline.get_or_insert(now + WANTED_WAIT);
+                        if now >= until {
+                            return Ok(listed);
+                        }
                     }
                     last = Some(values);
                     tokio::time::sleep(PLUGIN_POLL).await;
@@ -142,8 +159,12 @@ impl Catalog {
         }
     }
 
-    pub async fn read(client: &Client) -> Result<Self, String> {
-        let mut listed = Self::wait_for_models(client).await?;
+    pub async fn read(
+        client: &Client,
+        wanted: Option<&str>,
+        require_wanted: bool,
+    ) -> Result<Self, String> {
+        let mut listed = Self::wait_for_models(client, wanted, require_wanted).await?;
         if listed.is_empty() {
             return Err("OpenCode has no models it can run".to_owned());
         }
@@ -172,6 +193,18 @@ impl Catalog {
             .or_else(|| self.default.clone())
             .or_else(|| self.listed.first().map(Listed::value))
             .unwrap_or_default()
+    }
+
+    /// `wanted` when OpenCode has it, else an error so a routed provider never silently falls back
+    /// to another provider's model.
+    pub fn require_model(&self, wanted: &str) -> Result<String, String> {
+        if self.find(wanted).is_some() {
+            Ok(wanted.to_owned())
+        } else {
+            Err(format!(
+                "OpenCode did not load the requested model {wanted}"
+            ))
+        }
     }
 
     /// `wanted` when `model` takes it.
@@ -278,7 +311,7 @@ pub async fn read_options(
     drop(gate);
     let client = (*server).clone();
     let catalog = tokio::select! {
-        catalog = Catalog::read(&client) => catalog,
+        catalog = Catalog::read(&client, model, false) => catalog,
         exited = server.exited() => Err(exited),
     };
     server.close().await;

@@ -396,14 +396,16 @@ impl SinkPort for ChatSink {
                     payload.get("stopReason") == Some(&json!(StopReason::Cancelled)),
                 );
                 chat.finish_turn(payload);
-                if let Some(core) = chat.core.upgrade() {
-                    let account = self.account.as_deref();
-                    (core.chat_above().agent_accounts_turn_ended)(
-                        &core,
-                        chat.provider(),
-                        account,
-                        None,
-                    );
+                if chat.launch.model_provider.is_none() {
+                    if let Some(core) = chat.core.upgrade() {
+                        let account = self.account.as_deref();
+                        (core.chat_above().agent_accounts_turn_ended)(
+                            &core,
+                            chat.provider(),
+                            account,
+                            None,
+                        );
+                    }
                 }
             }
             TurnEnd::Failed { failure, response } if failure.kind != FailureKind::Other => {
@@ -1578,13 +1580,15 @@ impl<B: Backend> Running<'_, B> {
             self.chat.finish_turn(response);
         }
         self.chat.fail_turn(payload);
-        if let Some(core) = self.chat.core.upgrade() {
-            (core.chat_above().agent_accounts_turn_ended)(
-                &core,
-                self.provider,
-                current.as_deref(),
-                Some(&failure),
-            );
+        if self.launch.model_provider.is_none() {
+            if let Some(core) = self.chat.core.upgrade() {
+                (core.chat_above().agent_accounts_turn_ended)(
+                    &core,
+                    self.provider,
+                    current.as_deref(),
+                    Some(&failure),
+                );
+            }
         }
         if self.state.failed_prompt.is_some() {
             self.chat.offline_failed.store(true, Ordering::Release);
@@ -1885,13 +1889,15 @@ impl<B: Backend> Running<'_, B> {
             chat.finish_turn(response);
         }
         chat.fail_turn(failure);
-        if let Some(core) = chat.core.upgrade() {
-            (core.chat_above().agent_accounts_turn_ended)(
-                &core,
-                self.provider,
-                current.as_deref(),
-                Some(&failed.failure),
-            );
+        if self.launch.model_provider.is_none() {
+            if let Some(core) = chat.core.upgrade() {
+                (core.chat_above().agent_accounts_turn_ended)(
+                    &core,
+                    self.provider,
+                    current.as_deref(),
+                    Some(&failed.failure),
+                );
+            }
         }
         if failed.failure.kind == FailureKind::Network && state.failed_prompt.is_some() {
             chat.offline_failed.store(true, Ordering::Release);

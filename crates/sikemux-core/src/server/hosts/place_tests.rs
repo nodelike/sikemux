@@ -914,6 +914,67 @@ fn host_summaries_surface_auth_expired_instead_of_ok() {
     assert!(!status_here(&core).is_cli_auth_expired("claude"));
 }
 
+#[tokio::test]
+async fn custom_model_provider_auth_error_does_not_poison_host_cli_auth_expired() {
+    use crate::server::activity::{Activity, ActivityCore};
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::ServerCore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    let project = crate::server::workspace::add_project(
+        &core,
+        AddProjectParams::at(project_dir.path().to_owned()),
+    )
+    .await
+    .expect("add project");
+
+    let routed = serde_json::json!({
+        "id": "agent-omlx",
+        "provider": "opencode",
+        "modelProvider": "omlx",
+        "model": "sikemux-omlx/qwen4-abliterated",
+        "project": project.id,
+        "cwd": project.path,
+        "title": "omlx worker",
+        "permissionMode": "auto",
+    })
+    .as_object()
+    .cloned()
+    .expect("routed agent");
+    core.workspaces()
+        .put_agent_draft(routed)
+        .expect("put routed");
+
+    core.note_activity("agent-omlx", Activity::Problem("OAuth token has expired"));
+    assert!(
+        !status_here(&core).is_cli_auth_expired("opencode"),
+        "routed custom-provider auth error must not poison host opencode:auth-expired"
+    );
+
+    let native = serde_json::json!({
+        "id": "agent-native",
+        "provider": "opencode",
+        "project": project.id,
+        "cwd": project.path,
+        "title": "native worker",
+        "permissionMode": "auto",
+    })
+    .as_object()
+    .cloned()
+    .expect("native agent");
+    core.workspaces()
+        .put_agent_draft(native)
+        .expect("put native");
+
+    core.note_activity("agent-native", Activity::Problem("OAuth token has expired"));
+    assert!(
+        status_here(&core).is_cli_auth_expired("opencode"),
+        "native opencode auth error still marks host opencode:auth-expired"
+    );
+}
+
 #[test]
 fn select_host_returns_needs_sign_in_only_when_matching_peer_lacks_auth() {
     let local_mac = host_status("macos", 10, 32, 0, &[("claude", 100)], &["cargo"]);
