@@ -318,14 +318,11 @@ impl Teammates {
 
     pub(crate) fn work_intake(&self, org: &str, member: &str) -> WorkIntakeMode {
         let kept = self.kept.locked();
-        let record = kept
-            .postures
-            .get(&trust_key(org, member))
-            .or_else(|| {
-                kept.postures.values().find(|record| {
-                    record.member == member && (record.scope_id == org || record.org == org)
-                })
-            });
+        let record = kept.postures.get(&trust_key(org, member)).or_else(|| {
+            kept.postures.values().find(|record| {
+                record.member == member && (record.scope_id == org || record.org == org)
+            })
+        });
         record
             .filter(|record| matches!(record.state, A2ATrustPosture::Allowed { .. }))
             .map_or(WorkIntakeMode::AskFirst, |record| record.work_intake)
