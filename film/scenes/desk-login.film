@@ -16,7 +16,7 @@ snap desk-login-rest-dark
 login-offer localhost "Storefront admin" mira@fjordlabs.com harbour-lantern-41
 settle 1
 snap desk-login-save-dark
-click "Save"
+click "Save to Vault"
 settle 2
 snap desk-login-saved-dark
 login-offer localhost "Storefront admin" mira@fjordlabs.com harbour-lantern-42
