@@ -366,6 +366,39 @@ pub(crate) fn evaluate_driver_permission(
     handle.spawn(async move {
         let mode = chat.feed.permission_mode();
         if mode != PermissionMode::Auto {
+            if core.space().taint().external_chat(&agent_id).is_some() {
+                let policy = yolo_policy::resolve_for_agent(&core, &agent_id);
+                let taint = core.space().taint().state(&agent_id);
+                let auth_snapshot = capture_auth_snapshot(&core, &agent_id, mode, policy.as_ref());
+                let workspace_root = Some(chat.launch.cwd.clone());
+                let candidate = ActionCandidate::from_driver_permission(
+                    &agent_id,
+                    None,
+                    workspace_root.as_deref(),
+                    &request,
+                    &taint,
+                    auth_snapshot,
+                );
+                match evaluate_deterministic(&candidate, policy.as_ref(), workspace_root.as_deref())
+                {
+                    DeterministicOutcome::HardDeny { .. } => {
+                        let reject_id = permission::rejection(&request);
+                        respond(reject_id);
+                        return;
+                    }
+                    DeterministicOutcome::FastAllow { .. } if mode == PermissionMode::Bypass => {
+                        if let Some(option_id) = permission::approval(&request) {
+                            respond(Some(option_id));
+                            return;
+                        }
+                    }
+                    DeterministicOutcome::FastAllow { .. }
+                    | DeterministicOutcome::AlwaysHuman { .. }
+                    | DeterministicOutcome::EscalateToLlm { .. } => {}
+                }
+                hold_for_human(&chat, request, kept, respond);
+                return;
+            }
             if mode == PermissionMode::Bypass {
                 if let Some(option_id) = permission::approval(&request) {
                     respond(Some(option_id));

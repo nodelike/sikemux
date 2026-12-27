@@ -203,7 +203,11 @@ impl Kept {
                         picture: legacy.picture,
                         state,
                         updated_at: legacy.updated_at,
-                        first_message_preview: legacy.first_question,
+                        first_message_preview: if matches!(state, A2ATrustPosture::Revoked) {
+                            None
+                        } else {
+                            legacy.first_question
+                        },
                         work_intake: if matches!(state, A2ATrustPosture::Allowed { .. }) {
                             legacy.work_intake
                         } else {
