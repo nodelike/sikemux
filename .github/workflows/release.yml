@@ -4,7 +4,7 @@ run-name: Release ${{ github.event_name == 'workflow_dispatch' && format('nightl
 # A stable release starts from a v* tag, which only the owner may push, and publishes a candidate
 # that only the staff feed serves; the Ship workflow makes it stable once it soaked there. A
 # nightly is a commit of main that passed CI, which the Nightly workflow starts here at most every
-# 3 hours (or on demand); it goes to the staff feed at once and to nightly after a soak.
+# 50 minutes (or on demand); it goes to the staff feed at once and to nightly after a soak.
 on:
   push:
     tags: ["v*"]
@@ -622,22 +622,62 @@ jobs:
       # sikemux-sim compiles idb against Xcode 26's Simulator private frameworks, and
       # FluidAudio uses MLMultiArrayDataType.int8 from the macOS 26 CoreML SDK.
       - name: Select Xcode 26
+        id: xcode
         run: |
           xcode="$(printf '%s\n' /Applications/Xcode_26*.app | grep -vi beta | sort -V | tail -n 1)"
           [[ -d "$xcode" ]] || { echo "::error::The runner has no Xcode 26"; exit 1; }
           sudo xcode-select -s "$xcode"
           xcodebuild -version | sed -n 1p >>"$GITHUB_STEP_SUMMARY"
+          key="$({
+            xcodebuild -version
+            git rev-parse \
+              HEAD:helpers/voice \
+              HEAD:helpers/sim \
+              HEAD:helpers/desktop \
+              HEAD:scripts/build-voice-helper.mjs \
+              HEAD:scripts/build-sim-helper.mjs \
+              HEAD:scripts/build-desktop-helper.mjs \
+              HEAD:scripts/lib/build.mjs \
+              HEAD:scripts/release-shape.sh \
+              HEAD:rust-toolchain.toml \
+              HEAD:Cargo.toml \
+              HEAD:Cargo.lock
+          } | shasum -a 256 | awk '{print $1}')"
+          echo "helper_cache_key=$key" >>"$GITHUB_OUTPUT"
+
+      - name: Cache unsigned helpers
+        id: helpers-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/helpers-cache/helpers.tar
+          key: helpers-unsigned-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.helper_cache_key }}
 
       - name: Build the voice and simulator helpers
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           CHANNEL: ${{ needs.plan.outputs.channel }}
+          CACHE_HIT: ${{ steps.helpers-cache.outputs.cache-hit }}
         run: |
+          source scripts/release-shape.sh
+          cached="$RUNNER_TEMP/helpers-cache/helpers.tar"
+          if [[ "$CACHE_HIT" == "true" && -f "$cached" ]]; then
+            ok=1
+            entries="$(tar -tf "$cached" 2>/dev/null || true)"
+            for f in "${PUBLISHED_HELPER_FILES[@]}"; do
+              grep -Fxq "$f" <<<"$entries" || { ok=0; break; }
+            done
+            if (( ok )); then
+              cp "$cached" "$RUNNER_TEMP/helpers.tar"
+              echo "Reused cached unsigned helpers (unchanged sources)" >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
           flags=(--stage helpers)
           [[ "$CHANNEL" == "nightly" ]] && flags+=(--nightly)
           ./scripts/release.sh "$VERSION" "$(cat RELEASE_NOTES.md)" "${flags[@]}"
-          source scripts/release-shape.sh
           (cd packaging/binaries && COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -cf "$RUNNER_TEMP/helpers.tar" "${PUBLISHED_HELPER_FILES[@]}")
+          mkdir -p "$RUNNER_TEMP/helpers-cache"
+          cp "$RUNNER_TEMP/helpers.tar" "$cached"
 
       - &sccache_stats
         name: Show sccache stats
@@ -818,6 +858,29 @@ jobs:
           name: mac-symbols-app
           if-no-files-found: error
           path: ${{ runner.temp }}/symbols/*.app.dSYM.zip
+
+      - name: Compute notch helper cache key
+        id: notch-cache-key
+        run: |
+          key="$({
+            xcodebuild -version
+            git rev-parse \
+              HEAD:helpers/notch \
+              HEAD:crates/sikemux-wire \
+              HEAD:scripts/build-notch-helper.mjs \
+              HEAD:scripts/generate-wire-types.mjs \
+              HEAD:scripts/generate-notch-icons.mjs \
+              HEAD:scripts/generate-notch-sources.mjs
+          } | shasum -a 256 | awk '{print $1}')"
+          echo "key=$key" >>"$GITHUB_OUTPUT"
+
+      - name: Cache notch helper build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: helpers/notch/.build
+          key: notch-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.notch-cache-key.outputs.key }}
+          restore-keys: |
+            notch-build-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Pack the app around the core and the signed helpers
         env:
