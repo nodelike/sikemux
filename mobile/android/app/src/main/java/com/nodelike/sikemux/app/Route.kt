@@ -3,6 +3,8 @@ package com.nodelike.sikemux.app
 import android.net.Uri
 import androidx.compose.runtime.Immutable
 import com.nodelike.sikemux.core.FoundLine
+import com.nodelike.sikemux.core.OrgJoinParseResult
+import com.nodelike.sikemux.core.OrgJoinUri
 import com.nodelike.sikemux.core.ServerInvite
 import com.nodelike.sikemux.core.ServerInviteUri
 import com.nodelike.sikemux.home.HomeTab
@@ -82,6 +84,10 @@ internal sealed interface DeepLinkTarget {
     data class OpenDictate(
         val request: DictateRequest,
     ) : DeepLinkTarget
+
+    data class JoinOrg(
+        val result: OrgJoinParseResult,
+    ) : DeepLinkTarget
 }
 
 internal object DeepLinkParser {
@@ -125,6 +131,7 @@ internal object DeepLinkParser {
                     ),
                 )
             "server" -> ServerInviteUri.parse(uri.toString())?.let(DeepLinkTarget::OpenServerInvite)
+            "join" -> OrgJoinUri.parse(uri.toString())?.let(DeepLinkTarget::JoinOrg)
             "host-sign-in" ->
                 DeepLinkTarget.OpenRoute(
                     Route.HostSignIn(

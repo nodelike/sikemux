@@ -1,5 +1,6 @@
 {
   "calls": [
+    "accountJoinOrg",
     "addTrigger",
     "agentCatalog",
     "agentSessions",
