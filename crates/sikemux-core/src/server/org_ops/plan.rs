@@ -12,6 +12,14 @@ use super::http::{mask_email, OrgHttp};
 
 pub(crate) const MAX_OPS_PER_PLAN: usize = 32;
 pub(crate) const BULK_MEMBER_THRESHOLD: usize = 5;
+const SHED_ENROLL_MIN_TTL_SECS: u64 = 60;
+const SHED_ENROLL_MAX_TTL_SECS: u64 = 3_600;
+const LEASE_MIN_TTL_MS: u64 = 5_000;
+const LEASE_MAX_TTL_MS: u64 = 300_000;
+const FED_MIN_TTL_SECS: u64 = 60;
+const FED_MAX_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+const FED_MIN_DAILY_WAKES: u64 = 1;
+const FED_MAX_DAILY_WAKES: u64 = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum PlanTier {
@@ -55,7 +63,7 @@ pub(crate) struct RawOrgOp {
     pub group_id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "userId")]
     pub member_id: Option<String>,
     #[serde(default, alias = "members")]
     pub member_ids: Vec<String>,
@@ -103,6 +111,38 @@ pub(crate) struct RawOrgOp {
     pub add_repo_rules: Option<bool>,
     #[serde(default)]
     pub resolution_kind: Option<String>,
+    #[serde(default)]
+    pub shed_id: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub project_identity: Option<String>,
+    #[serde(default)]
+    pub holder_host: Option<String>,
+    #[serde(default)]
+    pub holder_name: Option<String>,
+    #[serde(default)]
+    pub active_runs: Option<u64>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    #[serde(default)]
+    pub connection_id: Option<String>,
+    #[serde(default)]
+    pub federation_id: Option<String>,
+    #[serde(default)]
+    pub invite_token: Option<String>,
+    #[serde(default)]
+    pub project_binding: Option<Value>,
+    #[serde(default)]
+    pub allowed_caps: Vec<String>,
+    #[serde(default)]
+    pub max_daily_wakes: Option<u64>,
 }
 
 impl RawOrgOp {
@@ -136,6 +176,13 @@ pub(crate) struct SnapshotScope {
     pub include_invites: bool,
     pub include_project_requests: bool,
     pub include_repo_requests: bool,
+    pub include_sheds: bool,
+    pub include_leases: bool,
+    pub include_pending_devices: bool,
+    pub include_repo_rules: bool,
+    pub include_org_policy: bool,
+    pub include_git_connections: bool,
+    pub include_federations: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -143,6 +190,7 @@ pub(crate) struct OrgSnapshot {
     pub org_role: String,
     pub seats_held: u64,
     pub seats_limit: u64,
+    pub org_policy_rule_adding: Option<String>,
     pub teams: BTreeMap<String, TeamInfo>,
     pub members: BTreeMap<String, MemberInfo>,
     pub projects: BTreeMap<String, ProjectInfo>,
@@ -150,6 +198,12 @@ pub(crate) struct OrgSnapshot {
     pub invites: BTreeMap<String, InviteInfo>,
     pub project_requests: BTreeMap<String, ProjectRequestInfo>,
     pub repo_requests: BTreeMap<String, RepoRequestInfo>,
+    pub sheds: BTreeMap<String, ShedInfo>,
+    pub leases: BTreeMap<String, LeaseInfo>,
+    pub pending_devices: BTreeMap<String, PendingDeviceInfo>,
+    pub repo_rules: BTreeMap<String, RepoRuleInfo>,
+    pub git_connections: BTreeMap<String, GitConnectionInfo>,
+    pub federations: BTreeMap<String, FederationInfo>,
     pub state_revision: String,
 }
 
@@ -216,6 +270,59 @@ pub(crate) struct RepoRequestInfo {
     pub status: String,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct ShedInfo {
+    pub shed_id: String,
+    pub name: String,
+    pub status: String,
+    pub active_runs: u64,
+    pub min_revocation_epoch: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct LeaseInfo {
+    pub project_identity: String,
+    pub holder_host: String,
+    pub holder_name: String,
+    pub fencing_epoch: u64,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct PendingDeviceInfo {
+    pub id: String,
+    pub label: String,
+    pub user_id: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct RepoRuleInfo {
+    pub id: String,
+    pub kind: String,
+    pub host: String,
+    pub owner: String,
+    pub repo: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct GitConnectionInfo {
+    pub id: String,
+    pub provider: String,
+    pub label: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct FederationInfo {
+    pub id: String,
+    pub status: String,
+    pub label: String,
+    pub initiator_org_id: String,
+    pub acceptor_org_id: Option<String>,
+    pub revocation_epoch: u64,
+}
+
 pub(crate) struct PlanEvaluation {
     pub tier: PlanTier,
     pub ops: Vec<PlannedOp>,
@@ -247,6 +354,9 @@ pub(crate) fn is_tier_c_op(op: &str) -> bool {
             | "license_reload"
             | "git_connection_create"
             | "audit_delete"
+            | "audit_clear"
+            | "audit_modify"
+            | "idp_config"
     ) || op.starts_with("org_")
         || op.starts_with("billing_")
         || op.starts_with("domain_")
@@ -283,6 +393,28 @@ pub(crate) fn scope_for_ops(ops: &[RawOrgOp], fixed_project_id: Option<&str>) ->
             }
             "repo_request_approve" | "repo_request_deny" => {
                 scope.include_repo_requests = true;
+            }
+            "shed_enroll_token_create" | "shed_revoke" | "shed_revoke_member" => {
+                scope.include_sheds = true;
+            }
+            "lease_takeover" => {
+                scope.include_leases = true;
+            }
+            "device_approve" | "device_reject" | "device_revoke" => {
+                scope.include_pending_devices = true;
+            }
+            "repo_rule_add" => {
+                scope.include_repo_rules = true;
+                scope.include_org_policy = true;
+            }
+            "repo_rule_remove" => {
+                scope.include_repo_rules = true;
+            }
+            "git_connection_delete" => {
+                scope.include_git_connections = true;
+            }
+            "federation_create" | "federation_accept" | "federation_revoke" => {
+                scope.include_federations = true;
             }
             _ => {}
         }
@@ -572,6 +704,284 @@ pub(crate) async fn fetch_snapshot(
         }
     }
 
+    let sheds_path = http.ee_org_path("/sheds");
+    let leases_path = http.ee_org_path("/leases");
+    let devices_path = http.ee_org_path("/devices/pending");
+    let repos_path = http.v1_org_path("/repos");
+    let policy_path = http.v1_org_path("/policy");
+    let git_path = http.ee_org_path("/git-connections");
+    let fed_path = http.ee_org_path("/federations");
+
+    let (sheds_res, leases_res, devices_res, repos_res, policy_res, git_res, fed_res) = tokio::join!(
+        async {
+            if scope.include_sheds {
+                http.get(&sheds_path).await.ok()
+            } else {
+                None
+            }
+        },
+        async {
+            if scope.include_leases {
+                http.get(&leases_path).await.ok()
+            } else {
+                None
+            }
+        },
+        async {
+            if scope.include_pending_devices && is_org_admin_role(&snap.org_role) {
+                http.get(&devices_path).await.ok()
+            } else {
+                None
+            }
+        },
+        async {
+            if scope.include_repo_rules {
+                http.get(&repos_path).await.ok()
+            } else {
+                None
+            }
+        },
+        async {
+            if scope.include_org_policy {
+                http.get(&policy_path).await.ok()
+            } else {
+                None
+            }
+        },
+        async {
+            if scope.include_git_connections && is_org_admin_role(&snap.org_role) {
+                http.get(&git_path).await.ok()
+            } else {
+                None
+            }
+        },
+        async {
+            if scope.include_federations {
+                http.get(&fed_path).await.ok()
+            } else {
+                None
+            }
+        },
+    );
+
+    if let Some(resp) = sheds_res {
+        if let Some(sheds) = resp.get("sheds").and_then(Value::as_array) {
+            for shed in sheds {
+                let Some(id) = shed.get("shedId").and_then(Value::as_str) else {
+                    continue;
+                };
+                snap.sheds.insert(
+                    id.to_owned(),
+                    ShedInfo {
+                        shed_id: id.to_owned(),
+                        name: shed
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(id)
+                            .to_owned(),
+                        status: shed
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("active")
+                            .to_owned(),
+                        active_runs: shed.get("activeRuns").and_then(Value::as_u64).unwrap_or(0),
+                        min_revocation_epoch: shed
+                            .get("minRevocationEpoch")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    },
+                );
+            }
+        }
+    }
+
+    if let Some(resp) = leases_res {
+        if let Some(leases) = resp.get("leases").and_then(Value::as_array) {
+            for lease in leases {
+                let Some(identity) = lease.get("projectIdentity").and_then(Value::as_str) else {
+                    continue;
+                };
+                let holder_host = lease
+                    .get("holderHost")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                snap.leases.insert(
+                    identity.to_owned(),
+                    LeaseInfo {
+                        project_identity: identity.to_owned(),
+                        holder_name: lease
+                            .get("holderName")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&holder_host)
+                            .to_owned(),
+                        holder_host,
+                        fencing_epoch: lease
+                            .get("fencingEpoch")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        expires_at_ms: lease
+                            .get("expiresAtMs")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    },
+                );
+            }
+        }
+    }
+
+    if let Some(resp) = devices_res {
+        if let Some(devices) = resp.get("devices").and_then(Value::as_array) {
+            for device in devices {
+                let Some(id) = device
+                    .get("id")
+                    .or_else(|| device.get("deviceId"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let label = device
+                    .get("name")
+                    .or_else(|| device.get("deviceName"))
+                    .or_else(|| device.get("label"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(id)
+                    .to_owned();
+                snap.pending_devices.insert(
+                    id.to_owned(),
+                    PendingDeviceInfo {
+                        id: id.to_owned(),
+                        label,
+                        user_id: device
+                            .get("userId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        status: device
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending")
+                            .to_owned(),
+                    },
+                );
+            }
+        }
+    }
+
+    if let Some(resp) = repos_res {
+        if let Some(rules) = resp.get("rules").and_then(Value::as_array) {
+            for rule in rules {
+                let Some(id) = rule.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                snap.repo_rules.insert(
+                    id.to_owned(),
+                    RepoRuleInfo {
+                        id: id.to_owned(),
+                        kind: rule
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        host: rule
+                            .get("host")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        owner: rule
+                            .get("owner")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        repo: rule.get("repo").and_then(Value::as_str).map(str::to_owned),
+                    },
+                );
+            }
+        }
+    }
+
+    if let Some(resp) = policy_res {
+        snap.org_policy_rule_adding = resp
+            .get("ruleAdding")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+
+    if let Some(resp) = git_res {
+        if let Some(connections) = resp.get("connections").and_then(Value::as_array) {
+            for conn in connections {
+                let Some(id) = conn.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let label = conn
+                    .get("label")
+                    .or_else(|| conn.get("name"))
+                    .or_else(|| conn.get("accountLogin"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(id)
+                    .to_owned();
+                snap.git_connections.insert(
+                    id.to_owned(),
+                    GitConnectionInfo {
+                        id: id.to_owned(),
+                        provider: conn
+                            .get("provider")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_owned(),
+                        label,
+                        status: conn
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("active")
+                            .to_owned(),
+                    },
+                );
+            }
+        }
+    }
+
+    if let Some(resp) = fed_res {
+        if let Some(feds) = resp.get("federations").and_then(Value::as_array) {
+            for fed in feds {
+                let Some(id) = fed.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let label = fed
+                    .pointer("/initiator/label")
+                    .or_else(|| fed.pointer("/acceptor/label"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(id)
+                    .to_owned();
+                snap.federations.insert(
+                    id.to_owned(),
+                    FederationInfo {
+                        id: id.to_owned(),
+                        status: fed
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending")
+                            .to_owned(),
+                        label,
+                        initiator_org_id: fed
+                            .pointer("/initiator/orgId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        acceptor_org_id: fed
+                            .pointer("/acceptor/orgId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        revocation_epoch: fed
+                            .get("revocationEpoch")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    },
+                );
+            }
+        }
+    }
+
     snap.state_revision = compute_state_revision(&snap);
     Ok(snap)
 }
@@ -581,6 +991,7 @@ pub(crate) fn compute_state_revision(snap: &OrgSnapshot) -> String {
         "orgRole": snap.org_role,
         "seatsHeld": snap.seats_held,
         "seatsLimit": snap.seats_limit,
+        "orgPolicyRuleAdding": snap.org_policy_rule_adding,
         "teams": snap.teams,
         "members": snap.members,
         "projects": snap.projects,
@@ -588,11 +999,75 @@ pub(crate) fn compute_state_revision(snap: &OrgSnapshot) -> String {
         "invites": snap.invites,
         "projectRequests": snap.project_requests,
         "repoRequests": snap.repo_requests,
+        "sheds": snap.sheds,
+        "leases": snap.leases,
+        "pendingDevices": snap.pending_devices,
+        "repoRules": snap.repo_rules,
+        "gitConnections": snap.git_connections,
+        "federations": snap.federations,
     });
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let digest = Sha256::digest(&bytes);
     let prefix = digest.get(..12).unwrap_or(digest.as_slice());
     format!("orgrev_{}", hex::encode(prefix))
+}
+
+fn validate_project_binding(raw: Option<&Value>) -> Result<(String, String), String> {
+    let Some(obj) = raw.and_then(Value::as_object) else {
+        return Err("`projectBinding` must be an object with `kind` and `value`.".to_owned());
+    };
+    let kind = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let value = obj
+        .get("value")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    match kind {
+        "repoHash" => {
+            let valid_hex = value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+            if !valid_hex {
+                return Err(
+                    "`projectBinding.value` for `repoHash` must be a 64-character lowercase hex SHA-256 hash."
+                        .to_owned(),
+                );
+            }
+            Ok((kind.to_owned(), value.to_owned()))
+        }
+        "projectUid" => {
+            if value.is_empty() || value.len() > 256 {
+                return Err(
+                    "`projectBinding.value` for `projectUid` must be 1..=256 characters."
+                        .to_owned(),
+                );
+            }
+            Ok((kind.to_owned(), value.to_owned()))
+        }
+        _ => Err("`projectBinding.kind` must be `repoHash` or `projectUid`.".to_owned()),
+    }
+}
+
+fn validate_federation_caps(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for cap in raw {
+        let trimmed = cap.trim();
+        if !matches!(trimmed, "read" | "ask" | "a2a") {
+            return Err(format!(
+                "Unsupported federation capability `{trimmed}` (allowed: `read`, `ask`, `a2a`)."
+            ));
+        }
+        if seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn evaluate_plan(
@@ -1550,6 +2025,592 @@ pub(crate) fn evaluate_plan(
                     raw,
                 });
             }
+            "shed_enroll_token_create" => {
+                if !is_admin {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "insufficient_permission",
+                        reason:
+                            "Generating shed enrollment tokens requires org admin or owner role."
+                                .to_owned(),
+                    });
+                    continue;
+                }
+                if let Some(ttl) = raw.ttl_secs {
+                    if !(SHED_ENROLL_MIN_TTL_SECS..=SHED_ENROLL_MAX_TTL_SECS).contains(&ttl) {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason: format!(
+                                "`ttlSecs` must be between {SHED_ENROLL_MIN_TTL_SECS} and {SHED_ENROLL_MAX_TTL_SECS} seconds."
+                            ),
+                        });
+                        continue;
+                    }
+                }
+                if let Some(lbl) = raw.label.as_deref().map(str::trim) {
+                    if lbl.len() > 120 {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason: "`label` must be at most 120 characters.".to_owned(),
+                        });
+                        continue;
+                    }
+                }
+                tier = PlanTier::B;
+                warnings.push(
+                    "Generates a single-use `SMXSHED1_` enrollment token allowing a new Org Shed to join this org until expiry."
+                        .to_owned(),
+                );
+                let label_note = raw
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|l| format!(" \"{l}\""))
+                    .unwrap_or_default();
+                let ttl_note = raw
+                    .ttl_secs
+                    .map(|s| format!(" (TTL {s}s)"))
+                    .unwrap_or_default();
+                let desc = format!("Generate shed enrollment token{label_note}{ttl_note}");
+                diff.push(desc.clone());
+                planned.push(PlannedOp {
+                    index: idx,
+                    op: raw.op.clone(),
+                    tier: PlanTier::B,
+                    description: desc,
+                    raw,
+                });
+            }
+            "shed_revoke" => {
+                if !is_admin {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "insufficient_permission",
+                        reason: "Revoking org sheds requires org admin or owner role.".to_owned(),
+                    });
+                    continue;
+                }
+                let sid = raw.shed_id.as_deref().map(str::trim).unwrap_or_default();
+                let Some(shed) = snap.sheds.get(sid) else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_found",
+                        reason: format!("Org shed `{sid}` not found."),
+                    });
+                    continue;
+                };
+                if shed.status == "revoked" {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "invalid_state",
+                        reason: format!("Org shed \"{}\" (`{sid}`) is already revoked.", shed.name),
+                    });
+                    continue;
+                }
+                tier = PlanTier::B;
+                if shed.active_runs > 0 {
+                    warnings.push(format!(
+                        "Shed \"{}\" (`{sid}`) reports {} active run(s); revoking immediately invalidates its control-plane auth.",
+                        shed.name, shed.active_runs
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "Revoking shed \"{}\" (`{sid}`) immediately invalidates its credentials and requires re-enrollment.",
+                        shed.name
+                    ));
+                }
+                let desc = format!(
+                    "Revoke shed \"{}\" (`{sid}`; {} active run(s))",
+                    shed.name, shed.active_runs
+                );
+                diff.push(desc.clone());
+                planned.push(PlannedOp {
+                    index: idx,
+                    op: raw.op.clone(),
+                    tier: PlanTier::B,
+                    description: desc,
+                    raw,
+                });
+            }
+            "shed_revoke_member" => {
+                if !is_admin {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "insufficient_permission",
+                        reason: "Revoking member shed tickets requires org admin or owner role."
+                            .to_owned(),
+                    });
+                    continue;
+                }
+                let target_member = raw
+                    .member_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(mid) = target_member {
+                    if !snap.members.contains_key(mid) {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "member_not_found",
+                            reason: format!("Org member `{mid}` not found."),
+                        });
+                        continue;
+                    }
+                }
+                tier = PlanTier::B;
+                warnings.push(
+                    "Bumps org/shed `minRevocationEpoch`, immediately invalidating existing ShedAccessTickets across enrolled sheds."
+                        .to_owned(),
+                );
+                let desc = match target_member {
+                    Some(mid) => {
+                        let name = snap
+                            .members
+                            .get(mid)
+                            .map(|m| m.name.as_str())
+                            .unwrap_or(mid);
+                        format!(
+                            "Revoke shed tickets for {name} (`{mid}`) (bumps minRevocationEpoch)"
+                        )
+                    }
+                    None => "Revoke all org shed tickets (bumps org minRevocationEpoch)".to_owned(),
+                };
+                diff.push(desc.clone());
+                planned.push(PlannedOp {
+                    index: idx,
+                    op: raw.op.clone(),
+                    tier: PlanTier::B,
+                    description: desc,
+                    raw,
+                });
+            }
+            "lease_takeover" => {
+                let project_identity = raw
+                    .project_identity
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let holder_host = raw
+                    .holder_host
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if project_identity.is_empty() || holder_host.is_empty() {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "invalid_argument",
+                        reason:
+                            "`lease_takeover` requires non-empty `projectIdentity` and `holderHost`."
+                                .to_owned(),
+                    });
+                    continue;
+                }
+                if let Some(ttl_ms) = raw.ttl_ms {
+                    if !(LEASE_MIN_TTL_MS..=LEASE_MAX_TTL_MS).contains(&ttl_ms) {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason: format!(
+                                "`ttlMs` must be between {LEASE_MIN_TTL_MS} and {LEASE_MAX_TTL_MS} ms."
+                            ),
+                        });
+                        continue;
+                    }
+                }
+                tier = PlanTier::B;
+                if let Some(existing) = snap.leases.get(project_identity) {
+                    warnings.push(format!(
+                        "Force-taking lease for `{project_identity}` from `{}` (`{}`, fencingEpoch {}); may interrupt in-flight runs on the previous holder.",
+                        existing.holder_name, existing.holder_host, existing.fencing_epoch
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "Force-takeover bumps the lease fencing epoch for `{project_identity}`."
+                    ));
+                }
+                let desc = format!(
+                    "Force-takeover execution lease `{project_identity}` to host `{holder_host}`"
+                );
+                diff.push(desc.clone());
+                planned.push(PlannedOp {
+                    index: idx,
+                    op: raw.op.clone(),
+                    tier: PlanTier::B,
+                    description: desc,
+                    raw,
+                });
+            }
+            "device_approve" | "device_reject" | "device_revoke" => {
+                if !is_admin {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "insufficient_permission",
+                        reason: "Managing org device approvals requires org admin or owner role."
+                            .to_owned(),
+                    });
+                    continue;
+                }
+                let did = raw.device_id.as_deref().map(str::trim).unwrap_or_default();
+                if did.is_empty() {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "invalid_argument",
+                        reason: format!("`{op_name}` requires a non-empty `deviceId`."),
+                    });
+                    continue;
+                }
+                let pending = snap.pending_devices.get(did);
+                if matches!(op_name, "device_approve" | "device_reject") && pending.is_none() {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_found",
+                        reason: format!("Pending device `{did}` not found."),
+                    });
+                    continue;
+                }
+                tier = PlanTier::B;
+                match op_name {
+                    "device_approve" => warnings.push(format!(
+                        "Approving device `{did}` grants it org-scoped host credentials."
+                    )),
+                    "device_revoke" => warnings.push(format!(
+                        "Revoking device `{did}` invalidates its active org sessions immediately."
+                    )),
+                    _ => {}
+                }
+                let verb = match op_name {
+                    "device_approve" => "Approve",
+                    "device_reject" => "Reject",
+                    _ => "Revoke",
+                };
+                let label_note = pending
+                    .filter(|d| d.label != d.id)
+                    .map(|d| format!(" \"{}\"", d.label))
+                    .unwrap_or_default();
+                let desc = format!("{verb} device{label_note} (`{did}`)");
+                diff.push(desc.clone());
+                planned.push(PlannedOp {
+                    index: idx,
+                    op: raw.op.clone(),
+                    tier: PlanTier::B,
+                    description: desc,
+                    raw,
+                });
+            }
+            "repo_rule_add" => {
+                let can_add =
+                    is_admin || snap.org_policy_rule_adding.as_deref() == Some("every_member");
+                if !can_add {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "insufficient_permission",
+                        reason: "Adding org repo rules requires org admin or owner role under current org policy."
+                            .to_owned(),
+                    });
+                    continue;
+                }
+                let target = raw.target.as_deref().map(str::trim).unwrap_or_default();
+                if target.is_empty() || target.len() > 256 {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "invalid_argument",
+                        reason: "`repo_rule_add` requires a non-empty `target` (e.g. `github.com/org` or `github.com/org/repo`)."
+                            .to_owned(),
+                    });
+                    continue;
+                }
+                tier = PlanTier::B;
+                let desc = format!("Add org repo rule `{target}`");
+                diff.push(desc.clone());
+                planned.push(PlannedOp {
+                    index: idx,
+                    op: raw.op.clone(),
+                    tier: PlanTier::B,
+                    description: desc,
+                    raw,
+                });
+            }
+            "repo_rule_remove" => {
+                if !is_admin {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "insufficient_permission",
+                        reason: "Removing org repo rules requires org admin or owner role."
+                            .to_owned(),
+                    });
+                    continue;
+                }
+                let rid = raw.rule_id.as_deref().map(str::trim).unwrap_or_default();
+                let Some(rule) = snap.repo_rules.get(rid) else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_found",
+                        reason: format!("Org repo rule `{rid}` not found."),
+                    });
+                    continue;
+                };
+                tier = PlanTier::B;
+                let target_desc = match rule.repo.as_deref() {
+                    Some(r) if !r.is_empty() => format!("{}/{}/{}", rule.host, rule.owner, r),
+                    _ => format!("{}/{}", rule.host, rule.owner),
+                };
+                let desc = format!("Remove org repo rule `{rid}` (`{target_desc}`)");
+                diff.push(desc.clone());
+                planned.push(PlannedOp {
+                    index: idx,
+                    op: raw.op.clone(),
+                    tier: PlanTier::B,
+                    description: desc,
+                    raw,
+                });
+            }
+            "git_connection_delete" => {
+                if !is_admin {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "insufficient_permission",
+                        reason: "Disconnecting Git connections requires org admin or owner role."
+                            .to_owned(),
+                    });
+                    continue;
+                }
+                let cid = raw
+                    .connection_id
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let Some(conn) = snap.git_connections.get(cid) else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_found",
+                        reason: format!("Git connection `{cid}` not found."),
+                    });
+                    continue;
+                };
+                tier = PlanTier::B;
+                warnings.push(format!(
+                    "Disconnecting Git connection \"{}\" (`{cid}`, provider `{}`) revokes brokered git credentials for projects using it.",
+                    conn.label, conn.provider
+                ));
+                let desc = format!(
+                    "Disconnect Git connection \"{}\" (`{cid}`, provider `{}`)",
+                    conn.label, conn.provider
+                );
+                diff.push(desc.clone());
+                planned.push(PlannedOp {
+                    index: idx,
+                    op: raw.op.clone(),
+                    tier: PlanTier::B,
+                    description: desc,
+                    raw,
+                });
+            }
+            "federation_create" => {
+                if !is_admin {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "insufficient_permission",
+                        reason: "Creating org federation invites requires org admin or owner role."
+                            .to_owned(),
+                    });
+                    continue;
+                }
+                let (bind_kind, bind_val) =
+                    match validate_project_binding(raw.project_binding.as_ref()) {
+                        Ok(v) => v,
+                        Err(reason) => {
+                            refusals.push(PlanRefusal {
+                                op_index: Some(idx),
+                                code: "invalid_argument",
+                                reason,
+                            });
+                            continue;
+                        }
+                    };
+                let label = raw.label.as_deref().map(str::trim).unwrap_or_default();
+                if label.is_empty() || label.len() > 128 {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "invalid_argument",
+                        reason: "`federation_create` requires `label` (1..=128 characters)."
+                            .to_owned(),
+                    });
+                    continue;
+                }
+                let caps = match validate_federation_caps(&raw.allowed_caps) {
+                    Ok(c) => c,
+                    Err(reason) => {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason,
+                        });
+                        continue;
+                    }
+                };
+                if let Some(wakes) = raw.max_daily_wakes {
+                    if !(FED_MIN_DAILY_WAKES..=FED_MAX_DAILY_WAKES).contains(&wakes) {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason: format!(
+                                "`maxDailyWakes` must be between {FED_MIN_DAILY_WAKES} and {FED_MAX_DAILY_WAKES}."
+                            ),
+                        });
+                        continue;
+                    }
+                }
+                if let Some(ttl) = raw.ttl_secs {
+                    if !(FED_MIN_TTL_SECS..=FED_MAX_TTL_SECS).contains(&ttl) {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason: format!(
+                                "`ttlSecs` must be between {FED_MIN_TTL_SECS} and {FED_MAX_TTL_SECS} seconds."
+                            ),
+                        });
+                        continue;
+                    }
+                }
+                tier = PlanTier::B;
+                warnings.push(
+                    "Creates a cross-org federation invite token; share only with the intended partner org admin."
+                        .to_owned(),
+                );
+                let caps_note = if caps.is_empty() {
+                    "default caps".to_owned()
+                } else {
+                    format!("caps: [{}]", caps.join(", "))
+                };
+                let desc = format!(
+                    "Create org federation invite \"{label}\" (`{bind_kind}:{bind_val}`, {caps_note})"
+                );
+                diff.push(desc.clone());
+                planned.push(PlannedOp {
+                    index: idx,
+                    op: raw.op.clone(),
+                    tier: PlanTier::B,
+                    description: desc,
+                    raw,
+                });
+            }
+            "federation_accept" => {
+                if !is_admin {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "insufficient_permission",
+                        reason:
+                            "Accepting org federation invites requires org admin or owner role."
+                                .to_owned(),
+                    });
+                    continue;
+                }
+                let token = raw
+                    .invite_token
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if token.is_empty() {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "invalid_argument",
+                        reason: "`federation_accept` requires a non-empty `inviteToken`."
+                            .to_owned(),
+                    });
+                    continue;
+                }
+                let (bind_kind, bind_val) =
+                    match validate_project_binding(raw.project_binding.as_ref()) {
+                        Ok(v) => v,
+                        Err(reason) => {
+                            refusals.push(PlanRefusal {
+                                op_index: Some(idx),
+                                code: "invalid_argument",
+                                reason,
+                            });
+                            continue;
+                        }
+                    };
+                let label = raw.label.as_deref().map(str::trim).unwrap_or_default();
+                if label.is_empty() || label.len() > 128 {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "invalid_argument",
+                        reason: "`federation_accept` requires `label` (1..=128 characters)."
+                            .to_owned(),
+                    });
+                    continue;
+                }
+                tier = PlanTier::B;
+                warnings.push(
+                    "Accepting a cross-org federation invite enables peer communication with an external organization."
+                        .to_owned(),
+                );
+                // Never include the raw inviteToken in diff/warnings/approval cards.
+                let desc = format!(
+                    "Accept org federation invite for \"{label}\" (`{bind_kind}:{bind_val}`, token redacted)"
+                );
+                diff.push(desc.clone());
+                planned.push(PlannedOp {
+                    index: idx,
+                    op: raw.op.clone(),
+                    tier: PlanTier::B,
+                    description: desc,
+                    raw,
+                });
+            }
+            "federation_revoke" => {
+                if !is_admin {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "insufficient_permission",
+                        reason: "Revoking org federations requires org admin or owner role."
+                            .to_owned(),
+                    });
+                    continue;
+                }
+                let fid = raw
+                    .federation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let Some(fed) = snap.federations.get(fid) else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_found",
+                        reason: format!("Org federation `{fid}` not found."),
+                    });
+                    continue;
+                };
+                if fed.status == "revoked" {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "invalid_state",
+                        reason: format!("Org federation `{fid}` is already revoked."),
+                    });
+                    continue;
+                }
+                tier = PlanTier::B;
+                warnings.push(format!(
+                    "Revoking federation \"{}\" (`{fid}`) immediately terminates cross-org peer access and purges queued dead drops.",
+                    fed.label
+                ));
+                let desc = format!(
+                    "Revoke org federation \"{}\" (`{fid}`, status `{}`)",
+                    fed.label, fed.status
+                );
+                diff.push(desc.clone());
+                planned.push(PlannedOp {
+                    index: idx,
+                    op: raw.op.clone(),
+                    tier: PlanTier::B,
+                    description: desc,
+                    raw,
+                });
+            }
             unknown => {
                 refusals.push(PlanRefusal {
                     op_index: Some(idx),
@@ -1845,6 +2906,183 @@ pub(crate) async fn execute_ops(http: &OrgHttp, ops: &[PlannedOp]) -> Result<Vec
                 let path = http.ee_org_path(&format!("/projects/{pid}/break-glass"));
                 http.post(&path, Some(json!({ "reason": reason }))).await?
             }
+            "shed_enroll_token_create" => {
+                let mut body = serde_json::Map::new();
+                if let Some(label) = raw
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    body.insert("label".into(), json!(label));
+                }
+                if let Some(ttl_secs) = raw.ttl_secs {
+                    body.insert("ttlSecs".into(), json!(ttl_secs));
+                }
+                let path = http.ee_org_path("/sheds/enroll-tokens");
+                http.post(&path, Some(Value::Object(body))).await?
+            }
+            "shed_revoke" => {
+                let sid = OrgHttp::segment("shedId", raw.shed_id.as_deref().unwrap_or_default())?;
+                let mut body = serde_json::Map::new();
+                if let Some(reason) = raw
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    body.insert("reason".into(), json!(reason));
+                }
+                let path = http.ee_org_path(&format!("/sheds/{sid}/revoke"));
+                http.post(&path, Some(Value::Object(body))).await?
+            }
+            "shed_revoke_member" => {
+                let mut body = serde_json::Map::new();
+                if let Some(mid) = raw
+                    .member_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    body.insert("userId".into(), json!(mid));
+                }
+                let path = http.ee_org_path("/sheds/revoke-member");
+                http.post(&path, Some(Value::Object(body))).await?
+            }
+            "lease_takeover" => {
+                let mut body = serde_json::Map::new();
+                body.insert(
+                    "projectIdentity".into(),
+                    json!(raw.project_identity.as_deref().unwrap_or_default().trim()),
+                );
+                body.insert(
+                    "holderHost".into(),
+                    json!(raw.holder_host.as_deref().unwrap_or_default().trim()),
+                );
+                if let Some(holder_name) = raw
+                    .holder_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    body.insert("holderName".into(), json!(holder_name));
+                }
+                if let Some(ttl_ms) = raw.ttl_ms {
+                    body.insert("ttlMs".into(), json!(ttl_ms));
+                }
+                if let Some(active_runs) = raw.active_runs {
+                    body.insert("activeRuns".into(), json!(active_runs));
+                }
+                let path = http.ee_org_path("/leases/takeover");
+                http.post(&path, Some(Value::Object(body))).await?
+            }
+            "device_approve" | "device_reject" | "device_revoke" => {
+                let did =
+                    OrgHttp::segment("deviceId", raw.device_id.as_deref().unwrap_or_default())?;
+                let action = match raw.op.as_str() {
+                    "device_approve" => "approve",
+                    "device_reject" => "reject",
+                    _ => "revoke",
+                };
+                let mut body = serde_json::Map::new();
+                if let Some(reason) = raw
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    body.insert("reason".into(), json!(reason));
+                }
+                let path = http.ee_org_path(&format!("/devices/{did}/{action}"));
+                http.post(&path, Some(Value::Object(body))).await?
+            }
+            "repo_rule_add" => {
+                let target = raw.target.as_deref().unwrap_or_default().trim();
+                let path = http.v1_org_path("/repos");
+                http.post(&path, Some(json!({ "target": target }))).await?
+            }
+            "repo_rule_remove" => {
+                let rid = OrgHttp::segment("ruleId", raw.rule_id.as_deref().unwrap_or_default())?;
+                let path = http.v1_org_path(&format!("/repos/{rid}"));
+                http.delete(&path, None).await?
+            }
+            "git_connection_delete" => {
+                let cid = OrgHttp::segment(
+                    "connectionId",
+                    raw.connection_id.as_deref().unwrap_or_default(),
+                )?;
+                let path = http.ee_org_path(&format!("/git-connections/{cid}"));
+                http.delete(&path, None).await?
+            }
+            "federation_create" => {
+                let mut body = serde_json::Map::new();
+                if let Some(binding) = raw.project_binding.clone() {
+                    body.insert("projectBinding".into(), binding);
+                }
+                body.insert(
+                    "label".into(),
+                    json!(raw.label.as_deref().unwrap_or_default().trim()),
+                );
+                if !raw.allowed_caps.is_empty() {
+                    body.insert("allowedCaps".into(), json!(raw.allowed_caps));
+                }
+                if let Some(wakes) = raw.max_daily_wakes {
+                    body.insert("maxDailyWakes".into(), json!(wakes));
+                }
+                if let Some(ttl_secs) = raw.ttl_secs {
+                    body.insert("ttlSecs".into(), json!(ttl_secs));
+                }
+                if let Some(pid) = raw
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    body.insert("projectId".into(), json!(pid));
+                }
+                let member_ids = raw.resolved_member_ids();
+                if !member_ids.is_empty() {
+                    body.insert("memberIds".into(), json!(member_ids));
+                }
+                let path = http.ee_org_path("/federations/invites");
+                http.post(&path, Some(Value::Object(body))).await?
+            }
+            "federation_accept" => {
+                let mut body = serde_json::Map::new();
+                body.insert(
+                    "inviteToken".into(),
+                    json!(raw.invite_token.as_deref().unwrap_or_default().trim()),
+                );
+                if let Some(binding) = raw.project_binding.clone() {
+                    body.insert("projectBinding".into(), binding);
+                }
+                body.insert(
+                    "label".into(),
+                    json!(raw.label.as_deref().unwrap_or_default().trim()),
+                );
+                if let Some(pid) = raw
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    body.insert("projectId".into(), json!(pid));
+                }
+                let member_ids = raw.resolved_member_ids();
+                if !member_ids.is_empty() {
+                    body.insert("memberIds".into(), json!(member_ids));
+                }
+                let path = http.ee_org_path("/federations/accept");
+                http.post(&path, Some(Value::Object(body))).await?
+            }
+            "federation_revoke" => {
+                let fid = OrgHttp::segment(
+                    "federationId",
+                    raw.federation_id.as_deref().unwrap_or_default(),
+                )?;
+                let path = http.ee_org_path(&format!("/federations/{fid}/revoke"));
+                http.post(&path, Some(json!({}))).await?
+            }
             other => return Err(format!("Unsupported org operation `{other}`.")),
         };
         results.push(json!({
@@ -1855,4 +3093,279 @@ pub(crate) async fn execute_ops(http: &OrgHttp, ops: &[PlannedOp]) -> Result<Vec
         }));
     }
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn admin_snapshot() -> OrgSnapshot {
+        let mut snap = OrgSnapshot {
+            org_role: "admin".to_owned(),
+            seats_held: 4,
+            seats_limit: 10,
+            org_policy_rule_adding: Some("admins_approve".to_owned()),
+            ..OrgSnapshot::default()
+        };
+        snap.members.insert(
+            "mem-1".to_owned(),
+            MemberInfo {
+                id: "mem-1".to_owned(),
+                name: "Alice".to_owned(),
+                role: "member".to_owned(),
+                you: false,
+            },
+        );
+        snap.sheds.insert(
+            "shed-1".to_owned(),
+            ShedInfo {
+                shed_id: "shed-1".to_owned(),
+                name: "us-east-shed".to_owned(),
+                status: "active".to_owned(),
+                active_runs: 3,
+                min_revocation_epoch: 1,
+            },
+        );
+        snap.sheds.insert(
+            "shed-revoked".to_owned(),
+            ShedInfo {
+                shed_id: "shed-revoked".to_owned(),
+                name: "old-shed".to_owned(),
+                status: "revoked".to_owned(),
+                active_runs: 0,
+                min_revocation_epoch: 1,
+            },
+        );
+        snap.leases.insert(
+            "orgproj:org-1:proj-1".to_owned(),
+            LeaseInfo {
+                project_identity: "orgproj:org-1:proj-1".to_owned(),
+                holder_host: "host-a".to_owned(),
+                holder_name: "laptop-a".to_owned(),
+                fencing_epoch: 7,
+                expires_at_ms: 9_999_999,
+            },
+        );
+        snap.pending_devices.insert(
+            "dev-pending".to_owned(),
+            PendingDeviceInfo {
+                id: "dev-pending".to_owned(),
+                label: "MacBook Pro".to_owned(),
+                user_id: "mem-1".to_owned(),
+                status: "pending".to_owned(),
+            },
+        );
+        snap.repo_rules.insert(
+            "rule-1".to_owned(),
+            RepoRuleInfo {
+                id: "rule-1".to_owned(),
+                kind: "owner".to_owned(),
+                host: "github.com".to_owned(),
+                owner: "acme".to_owned(),
+                repo: None,
+            },
+        );
+        snap.repo_requests.insert(
+            "rreq-1".to_owned(),
+            RepoRequestInfo {
+                id: "rreq-1".to_owned(),
+                target: "github.com/acme/web".to_owned(),
+                status: "pending".to_owned(),
+            },
+        );
+        snap.git_connections.insert(
+            "git-1".to_owned(),
+            GitConnectionInfo {
+                id: "git-1".to_owned(),
+                provider: "github".to_owned(),
+                label: "acme-app".to_owned(),
+                status: "active".to_owned(),
+            },
+        );
+        snap.federations.insert(
+            "fed-1".to_owned(),
+            FederationInfo {
+                id: "fed-1".to_owned(),
+                status: "active".to_owned(),
+                label: "Partner Sync".to_owned(),
+                initiator_org_id: "org-1".to_owned(),
+                acceptor_org_id: Some("org-2".to_owned()),
+                revocation_epoch: 2,
+            },
+        );
+        snap.state_revision = compute_state_revision(&snap);
+        snap
+    }
+
+    #[test]
+    fn fleet_ops_classify_as_tier_b_and_validate_bounds_and_blast_radius() {
+        let snap = admin_snapshot();
+        let ops: Vec<RawOrgOp> = serde_json::from_value(json!([
+            { "op": "shed_enroll_token_create", "label": "ci-runner", "ttlSecs": 600 },
+            { "op": "shed_revoke", "shedId": "shed-1", "reason": "compromised" },
+            { "op": "shed_revoke_member", "userId": "mem-1" },
+            {
+                "op": "lease_takeover",
+                "projectIdentity": "orgproj:org-1:proj-1",
+                "holderHost": "shed-2",
+                "ttlMs": 30000
+            },
+            { "op": "device_approve", "deviceId": "dev-pending" },
+            { "op": "device_revoke", "deviceId": "dev-already-active" }
+        ]))
+        .expect("valid fleet ops");
+
+        let scope = scope_for_ops(&ops, None);
+        assert!(scope.include_sheds);
+        assert!(scope.include_leases);
+        assert!(scope.include_pending_devices);
+
+        let eval = evaluate_plan(ops, &snap, scope, None);
+        assert!(eval.refusals.is_empty(), "refusals: {:?}", eval.refusals);
+        assert_eq!(eval.tier, PlanTier::B);
+        assert_eq!(eval.ops.len(), 6);
+        assert!(eval.ops.iter().all(|o| o.tier == PlanTier::B));
+        assert!(eval.warnings.iter().any(|w| w.contains("3 active run(s)")));
+        assert!(eval.warnings.iter().any(|w| w.contains("fencingEpoch 7")));
+
+        // Out-of-bounds TTL, already-revoked shed, and missing pending device are refused.
+        let bad_ops: Vec<RawOrgOp> = serde_json::from_value(json!([
+            { "op": "shed_enroll_token_create", "ttlSecs": 10 },
+            { "op": "shed_revoke", "shedId": "shed-revoked" },
+            { "op": "lease_takeover", "projectIdentity": "p", "holderHost": "h", "ttlMs": 100 },
+            { "op": "device_reject", "deviceId": "dev-missing" }
+        ]))
+        .expect("bad fleet ops");
+        let bad_eval = evaluate_plan(bad_ops, &snap, SnapshotScope::default(), None);
+        assert_eq!(bad_eval.refusals.len(), 4);
+    }
+
+    #[test]
+    fn policies_repo_git_and_federation_ops_gate_tier_b_and_redact_invite_token() {
+        let snap = admin_snapshot();
+        let secret_token = "skx_fedinv_super_secret_token_never_leak";
+        let repo_hash = "a".repeat(64);
+        let ops: Vec<RawOrgOp> = serde_json::from_value(json!([
+            { "op": "repo_rule_add", "target": "github.com/acme/api" },
+            { "op": "repo_rule_remove", "ruleId": "rule-1" },
+            { "op": "repo_request_approve", "requestId": "rreq-1" },
+            { "op": "git_connection_delete", "connectionId": "git-1" },
+            {
+                "op": "federation_create",
+                "label": "Partner API",
+                "projectBinding": { "kind": "repoHash", "value": repo_hash },
+                "allowedCaps": ["read", "ask"],
+                "maxDailyWakes": 25,
+                "ttlSecs": 3600
+            },
+            {
+                "op": "federation_accept",
+                "inviteToken": secret_token,
+                "label": "Partner Accept",
+                "projectBinding": { "kind": "projectUid", "value": "proj:1234" }
+            },
+            { "op": "federation_revoke", "federationId": "fed-1" }
+        ]))
+        .expect("valid policy/repo/fed ops");
+
+        let scope = scope_for_ops(&ops, None);
+        assert!(scope.include_repo_rules);
+        assert!(scope.include_org_policy);
+        assert!(scope.include_repo_requests);
+        assert!(scope.include_git_connections);
+        assert!(scope.include_federations);
+
+        let eval = evaluate_plan(ops, &snap, scope, None);
+        assert!(eval.refusals.is_empty(), "refusals: {:?}", eval.refusals);
+        assert_eq!(eval.tier, PlanTier::B);
+        assert_eq!(eval.ops.len(), 7);
+        assert!(eval.ops.iter().all(|o| o.tier == PlanTier::B));
+        for line in eval.diff.iter().chain(eval.warnings.iter()) {
+            assert!(
+                !line.contains(secret_token),
+                "federation inviteToken leaked into plan output: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn tier_c_and_project_chief_isolation_refuse_disallowed_ops() {
+        let snap = admin_snapshot();
+        let tier_c_ops: Vec<RawOrgOp> = serde_json::from_value(json!([
+            { "op": "git_connection_create" },
+            { "op": "audit_delete" },
+            { "op": "idp_config" },
+            { "op": "org_delete" },
+            { "op": "billing_update" }
+        ]))
+        .expect("tier c ops");
+        let eval = evaluate_plan(tier_c_ops, &snap, SnapshotScope::default(), None);
+        assert_eq!(eval.refusals.len(), 5);
+        assert!(eval.refusals.iter().all(|r| r.code == "tier_c_human_only"));
+
+        // Project @Chief cannot plan Phase 2 org-wide fleet/repo/federation ops.
+        let scoped_ops: Vec<RawOrgOp> = serde_json::from_value(json!([
+            { "op": "shed_revoke", "shedId": "shed-1" },
+            { "op": "repo_rule_add", "target": "github.com/acme/api" },
+            { "op": "federation_revoke", "federationId": "fed-1" }
+        ]))
+        .expect("scoped ops");
+        let scoped_eval =
+            evaluate_plan(scoped_ops, &snap, SnapshotScope::default(), Some("proj-1"));
+        assert_eq!(scoped_eval.refusals.len(), 3);
+        assert!(scoped_eval
+            .refusals
+            .iter()
+            .all(|r| r.code == "project_scope_only"));
+    }
+
+    #[test]
+    fn state_revision_detects_phase2_toctou_mutations() {
+        let base = admin_snapshot();
+        let mut shed_changed = base.clone();
+        if let Some(shed) = shed_changed.sheds.get_mut("shed-1") {
+            shed.active_runs = 4;
+        }
+        assert_ne!(
+            compute_state_revision(&base),
+            compute_state_revision(&shed_changed)
+        );
+
+        let mut fed_changed = base.clone();
+        if let Some(fed) = fed_changed.federations.get_mut("fed-1") {
+            fed.status = "revoked".to_owned();
+        }
+        assert_ne!(
+            compute_state_revision(&base),
+            compute_state_revision(&fed_changed)
+        );
+
+        let mut git_changed = base.clone();
+        git_changed.git_connections.remove("git-1");
+        assert_ne!(
+            compute_state_revision(&base),
+            compute_state_revision(&git_changed)
+        );
+    }
+
+    #[test]
+    fn non_admin_member_repo_rule_add_respects_org_policy() {
+        let mut snap = admin_snapshot();
+        snap.org_role = "member".to_owned();
+        let ops: Vec<RawOrgOp> = serde_json::from_value(
+            json!([{ "op": "repo_rule_add", "target": "github.com/acme/x" }]),
+        )
+        .expect("repo rule add");
+        let denied = evaluate_plan(ops.clone(), &snap, SnapshotScope::default(), None);
+        assert_eq!(denied.refusals.len(), 1);
+        assert_eq!(
+            denied.refusals.first().map(|r| r.code),
+            Some("insufficient_permission")
+        );
+
+        snap.org_policy_rule_adding = Some("every_member".to_owned());
+        let allowed = evaluate_plan(ops, &snap, SnapshotScope::default(), None);
+        assert!(allowed.refusals.is_empty());
+        assert_eq!(allowed.tier, PlanTier::B);
+    }
 }

@@ -1307,6 +1307,39 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "org_audit",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "board",
+            target: &["org audit log"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "org_fleet",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "terminal",
+            target: &["{section}", "org fleet"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "org_policies",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "check",
+            target: &["{section}", "org policies"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "org_plan",
         Spec {
             verb: "plan",
