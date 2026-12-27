@@ -19,12 +19,22 @@
     };
 
     const seenPasswords = new WeakSet();
+    const trustedPasswords = new WeakSet();
     const markBlind = (el) => {
         if (!el || typeof el !== "object") return;
         seenPasswords.add(el);
         if (typeof window.__sikemuxMarkBlind === "function") {
             window.__sikemuxMarkBlind(el);
         }
+        try {
+            if (
+                window.top &&
+                window.top !== window &&
+                typeof window.top.__sikemuxMarkBlind === "function"
+            ) {
+                window.top.__sikemuxMarkBlind(el);
+            }
+        } catch {}
     };
 
     const attrLower = (el, name) =>
@@ -221,6 +231,7 @@
     document.addEventListener(
         "focusin",
         (event) => {
+            if (!event.isTrusted) return;
             const el = targetOf(event);
             if (isPasswordInput(el)) handlePasswordTyping(el);
         },
@@ -230,8 +241,12 @@
     document.addEventListener(
         "input",
         (event) => {
+            if (!event.isTrusted) return;
             const el = targetOf(event);
-            if (isPasswordInput(el)) handlePasswordTyping(el);
+            if (isPasswordInput(el)) {
+                trustedPasswords.add(el);
+                handlePasswordTyping(el);
+            }
         },
         { capture: true, passive: true },
     );
@@ -239,8 +254,27 @@
     document.addEventListener(
         "change",
         (event) => {
+            if (!event.isTrusted) return;
             const el = targetOf(event);
-            if (isPasswordInput(el)) handlePasswordTyping(el);
+            if (isPasswordInput(el)) {
+                trustedPasswords.add(el);
+                handlePasswordTyping(el);
+            }
+        },
+        { capture: true, passive: true },
+    );
+
+    document.addEventListener(
+        "paste",
+        (event) => {
+            if (!event.isTrusted) return;
+            const el = targetOf(event);
+            if (isPasswordInput(el)) {
+                trustedPasswords.add(el);
+                const run = () => handlePasswordTyping(el);
+                if (typeof queueMicrotask === "function") queueMicrotask(run);
+                else setTimeout(run, 0);
+            }
         },
         { capture: true, passive: true },
     );
@@ -248,6 +282,7 @@
     document.addEventListener(
         "focusout",
         (event) => {
+            if (!event.isTrusted) return;
             const el = targetOf(event);
             if (isPasswordInput(el)) {
                 post({
@@ -288,8 +323,10 @@
             const form = event.target && event.target.tagName === "FORM" ? event.target : null;
             const pw = findActivePassword(form);
             if (pw) {
-                postSubmit("form", pw, form);
-            } else {
+                if (event.isTrusted || trustedPasswords.has(pw)) {
+                    postSubmit("form", pw, form);
+                }
+            } else if (event.isTrusted) {
                 postUsernameStep(form);
             }
         },
@@ -299,11 +336,12 @@
     document.addEventListener(
         "keydown",
         (event) => {
-            if (event.key !== "Enter") return;
+            if (!event.isTrusted || event.key !== "Enter") return;
             const el = targetOf(event);
             if (!el) return;
             const scope = el.form || null;
             if (isPasswordInput(el) && el.value) {
+                trustedPasswords.add(el);
                 postSubmit("enter", el, scope);
                 return;
             }
@@ -320,6 +358,7 @@
     document.addEventListener(
         "click",
         (event) => {
+            if (!event.isTrusted) return;
             const raw = targetOf(event);
             const btn =
                 raw && raw.closest

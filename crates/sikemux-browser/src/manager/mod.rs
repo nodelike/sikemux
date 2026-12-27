@@ -247,9 +247,12 @@ pub(crate) struct TabFacts {
     pub(crate) load_seq: u64,
     pub(crate) next_staged_upload: u64,
     pub(crate) staged_uploads: Vec<RetainedStagedUpload>,
-    /// Sensitive strings blind-filled from Vault or typed into password inputs in this tab;
-    /// scrubbed from all agent readbacks and zeroized on drop.
+    /// Sensitive strings blind-filled from Vault or finalized submitted passwords in this tab
+    /// (pre-expanded, sorted longest-first); scrubbed from agent readbacks and zeroized on drop.
     pub(crate) blind_secrets: Vec<zeroize::Zeroizing<String>>,
+    /// Single live password currently being typed in this tab (replaced on each keystroke,
+    /// cleared on blur/submit/navigation); prevents incremental prefix pollution.
+    pub(crate) active_typing_secret: Option<zeroize::Zeroizing<String>>,
 }
 
 pub struct BrowserManager {
@@ -351,6 +354,8 @@ impl BrowserManager {
         no_tabs && self.takeover_pins.locked().is_empty() && !self.streams.has_active()
     }
 
+    /// Stores already-expanded redaction tokens (e.g. from Vault's `redaction_tokens`) without
+    /// double-encoding them.
     pub(crate) fn record_blind_secrets(&self, tab_id: &str, tokens: &[String]) {
         if tokens.is_empty() {
             return;
@@ -358,7 +363,29 @@ impl BrowserManager {
         let mut tabs = self.tabs.locked();
         let secrets = &mut tabs.entry(tab_id.to_owned()).or_default().blind_secrets;
         for token in tokens {
-            for variant in crate::tools::expand_secret_variants(token) {
+            if token.is_empty() {
+                continue;
+            }
+            if !secrets.iter().any(|existing| existing.as_str() == token) {
+                secrets.push(zeroize::Zeroizing::new(token.clone()));
+            }
+        }
+        secrets.sort_by(|a, b| {
+            b.len()
+                .cmp(&a.len())
+                .then_with(|| a.as_str().cmp(b.as_str()))
+        });
+    }
+
+    /// Expands raw secret values once and records their encoded variants into `blind_secrets`.
+    pub(crate) fn record_raw_blind_secrets(&self, tab_id: &str, raw_secrets: &[String]) {
+        if raw_secrets.is_empty() {
+            return;
+        }
+        let mut tabs = self.tabs.locked();
+        let secrets = &mut tabs.entry(tab_id.to_owned()).or_default().blind_secrets;
+        for raw in raw_secrets {
+            for variant in crate::tools::expand_secret_variants(raw) {
                 if !secrets.iter().any(|existing| existing.as_str() == variant) {
                     secrets.push(zeroize::Zeroizing::new(variant));
                 }
@@ -391,6 +418,35 @@ impl BrowserManager {
         });
     }
 
+    pub(crate) fn set_active_typing_secret(
+        &self,
+        tab_id: &str,
+        secret: Option<zeroize::Zeroizing<String>>,
+    ) {
+        let mut tabs = self.tabs.locked();
+        match secret {
+            Some(value) => {
+                tabs.entry(tab_id.to_owned())
+                    .or_default()
+                    .active_typing_secret = Some(value);
+            }
+            None => {
+                if let Some(facts) = tabs.get_mut(tab_id) {
+                    facts.active_typing_secret = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn is_tab_agent_acting(&self, tab_id: &str) -> bool {
+        self.agents
+            .locked()
+            .values()
+            .any(|agent| agent.strip.acting.contains_key(tab_id))
+    }
+
+    /// Returns pre-expanded, longest-first deduplicated redaction tokens for `tab_id` (or all
+    /// tabs on `agent_id`'s desk when `tab_id` is `None`).
     pub(crate) fn blind_secrets_for(&self, agent_id: &str, tab_id: Option<&str>) -> Vec<String> {
         let mut out = Vec::new();
         let mut tab_ids: Vec<String> = match tab_id {
@@ -417,10 +473,12 @@ impl BrowserManager {
         for id in tab_ids {
             if let Some(facts) = tabs.get(&id) {
                 out.extend(facts.blind_secrets.iter().map(|s| s.as_str().to_owned()));
+                if let Some(active) = facts.active_typing_secret.as_ref() {
+                    out.extend(crate::tools::expand_secret_variants(active.as_str()));
+                }
             }
         }
-        out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        out.dedup();
+        sikemux_base::redact::sort_and_dedup(&mut out);
         out
     }
 
@@ -500,9 +558,14 @@ impl BrowserManager {
             is_private,
         };
         let last_human_key = crate::person::last_typed_at(tab_id);
-        let actions =
-            self.login
-                .handle_message(&ctx, payload, last_human_key, std::time::Instant::now());
+        let agent_acting = self.is_tab_agent_acting(tab_id);
+        let actions = self.login.handle_message(
+            &ctx,
+            payload,
+            last_human_key,
+            agent_acting,
+            std::time::Instant::now(),
+        );
         self.apply_login_actions(tab_id, actions);
     }
 
@@ -538,6 +601,9 @@ impl BrowserManager {
     }
 
     fn apply_login_actions(&self, tab_id: &str, actions: crate::login::LoginActions) {
+        if let Some(active_secret) = actions.active_typing_secret {
+            self.set_active_typing_secret(tab_id, active_secret);
+        }
         if !actions.blind_secrets.is_empty() {
             self.record_blind_secrets_zeroized(tab_id, &actions.blind_secrets);
         }

@@ -284,20 +284,38 @@
         return inner.length === 1 ? inner[0] : element;
     };
     const blindElements = window.__sikemuxBlindElements || (window.__sikemuxBlindElements = new WeakSet());
+    const observedPasswordRoots = new WeakSet();
+    const hookedPasswordFrames = new WeakSet();
     const markBlind = (element) => {
         if (element && typeof element === "object") blindElements.add(element);
     };
     window.__sikemuxMarkBlind = markBlind;
+    const PASSWORD_ATTR_SEGMENT_RE = /^(?:password|passwd|passphrase|pwd)$/i;
+    const NON_PASSWORD_ATTR_RE = /(?:hint|question|email|mail|search|query|toggle|show|reveal)/i;
+    const attrIndicatesPassword = (raw) => {
+        if (!raw || NON_PASSWORD_ATTR_RE.test(raw)) return false;
+        const parts = raw
+            .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+            .split(/[^a-zA-Z0-9]+/)
+            .filter(Boolean);
+        return parts.some((part) => PASSWORD_ATTR_SEGMENT_RE.test(part));
+    };
     const isPasswordLike = (element) => {
         if (!element || element.tagName !== "INPUT") return false;
         if (element.type === "password") return true;
-        const rawType = (element.getAttribute && element.getAttribute("type")) || "";
-        if (rawType.toLowerCase() === "password") return true;
+        const rawType = ((element.getAttribute && element.getAttribute("type")) || "").toLowerCase();
+        if (rawType === "password") return true;
         const ac = ((element.getAttribute && element.getAttribute("autocomplete")) || "").toLowerCase();
-        return /\b(?:current|new)-password\b/.test(ac);
+        if (/\b(?:current|new)-password\b/.test(ac)) return true;
+        if (rawType === "" || rawType === "text") {
+            const name = (element.getAttribute && element.getAttribute("name")) || "";
+            const id = (element.getAttribute && element.getAttribute("id")) || element.id || "";
+            if (attrIndicatesPassword(name) || attrIndicatesPassword(id)) return true;
+        }
+        return false;
     };
     // Once a field has been a password field, keep it masked forever even if the
-    // site's "Show password" button toggles it to type="text".
+    // site's "Show password" button toggles it to type="text" or remounts it.
     const isMasked = (element) => {
         if (!element) return false;
         if (isPasswordLike(element)) {
@@ -306,43 +324,101 @@
         }
         return blindElements.has(element);
     };
-    const trackPasswordElements = (root) => {
-        if (!root) return;
-        if (root.nodeType === 1 && isPasswordLike(root)) blindElements.add(root);
-        if (typeof root.querySelectorAll === "function") {
-            for (const el of root.querySelectorAll('input[type="password"], input[autocomplete*="password"]')) {
-                blindElements.add(el);
+    const observePasswordRoot = (root) => {
+        if (!root || typeof root !== "object" || observedPasswordRoots.has(root)) return;
+        observedPasswordRoots.add(root);
+        if (typeof root.addEventListener === "function") {
+            for (const evt of ["focusin", "input", "change"]) {
+                root.addEventListener(
+                    evt,
+                    (event) => {
+                        const target = event.composedPath ? event.composedPath()[0] : event.target;
+                        if (isPasswordLike(target)) blindElements.add(target);
+                    },
+                    { capture: true, passive: true },
+                );
             }
         }
-    };
-    trackPasswordElements(document);
-    for (const evt of ["focusin", "input", "change"]) {
-        document.addEventListener(
-            evt,
-            (event) => {
-                const target = event.composedPath ? event.composedPath()[0] : event.target;
-                if (isPasswordLike(target)) blindElements.add(target);
-            },
-            { capture: true, passive: true },
-        );
-    }
-    try {
-        const pwObserver = new MutationObserver((records) => {
-            for (const record of records) {
-                if (record.type === "attributes") {
-                    if (isPasswordLike(record.target)) blindElements.add(record.target);
-                } else {
-                    for (const node of record.addedNodes) trackPasswordElements(node);
+        try {
+            const pwObserver = new MutationObserver((records) => {
+                for (const record of records) {
+                    if (record.type === "attributes") {
+                        if (isPasswordLike(record.target)) blindElements.add(record.target);
+                    } else {
+                        for (const node of record.addedNodes) trackPasswordElements(node);
+                    }
                 }
+            });
+            pwObserver.observe(root, {
+                subtree: true,
+                childList: true,
+                attributes: true,
+                attributeFilter: ["type", "autocomplete", "name", "id"],
+            });
+        } catch {}
+    };
+    const trackPasswordElements = (root) => {
+        if (!root) return;
+        if (root.nodeType === 9 || root.nodeType === 11) observePasswordRoot(root);
+        if (root.nodeType === 1) {
+            if (isPasswordLike(root)) blindElements.add(root);
+            if (root.shadowRoot) {
+                observePasswordRoot(root.shadowRoot);
+                trackPasswordElements(root.shadowRoot);
             }
-        });
-        pwObserver.observe(document, {
-            subtree: true,
-            childList: true,
-            attributes: true,
-            attributeFilter: ["type", "autocomplete"],
-        });
-    } catch {}
+            if (isFrame(root)) {
+                if (!hookedPasswordFrames.has(root) && typeof root.addEventListener === "function") {
+                    hookedPasswordFrames.add(root);
+                    root.addEventListener(
+                        "load",
+                        () => {
+                            const inner = frameDocument(root);
+                            if (inner) trackPasswordElements(inner);
+                        },
+                        { passive: true },
+                    );
+                }
+                const inner = frameDocument(root);
+                if (inner) trackPasswordElements(inner);
+            }
+        }
+        if (typeof root.querySelectorAll === "function") {
+            for (const el of root.querySelectorAll("input")) {
+                if (isPasswordLike(el)) blindElements.add(el);
+            }
+        }
+        const doc = root.ownerDocument || root;
+        const start = root === doc ? doc.documentElement : root;
+        if (start && doc && typeof doc.createTreeWalker === "function") {
+            try {
+                const walker = doc.createTreeWalker(start, NodeFilter.SHOW_ELEMENT);
+                for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+                    if (isPasswordLike(el)) blindElements.add(el);
+                    if (el.shadowRoot) {
+                        observePasswordRoot(el.shadowRoot);
+                        trackPasswordElements(el.shadowRoot);
+                    }
+                    if (isFrame(el)) {
+                        if (!hookedPasswordFrames.has(el) && typeof el.addEventListener === "function") {
+                            hookedPasswordFrames.add(el);
+                            el.addEventListener(
+                                "load",
+                                () => {
+                                    const inner = frameDocument(el);
+                                    if (inner) trackPasswordElements(inner);
+                                },
+                                { passive: true },
+                            );
+                        }
+                        const inner = frameDocument(el);
+                        if (inner) trackPasswordElements(inner);
+                    }
+                }
+            } catch {}
+        }
+    };
+    observePasswordRoot(document);
+    trackPasswordElements(document);
     // What a field holds now, cut short; passwords and blind-filled fields never leave the page.
     const currentValue = (element) => {
         if (element.tagName === "SELECT") return compact(element.selectedOptions && element.selectedOptions[0] ? element.selectedOptions[0].textContent : element.value).slice(0, 80) || null;
@@ -425,11 +501,20 @@
         const controlSet = new Set(controls);
         for (const element of merged) {
             if (controlSet.has(element)) out.push(element);
-            if (element.shadowRoot) interactive(element.shadowRoot, out);
+            if (element.shadowRoot) {
+                observePasswordRoot(element.shadowRoot);
+                trackPasswordElements(element.shadowRoot);
+                interactive(element.shadowRoot, out);
+            }
             if (isFrame(element)) {
                 const inner = frameDocument(element);
-                if (inner) interactive(inner, out);
-                else out.push(element);
+                if (inner) {
+                    observePasswordRoot(inner);
+                    trackPasswordElements(inner);
+                    interactive(inner, out);
+                } else {
+                    out.push(element);
+                }
             }
         }
         return out;
@@ -500,10 +585,18 @@
                 throw new Error(`"${selector}" is not a valid CSS selector`);
             }
             for (const element of nestedRoots(root)) {
-                if (element.shadowRoot) search(element.shadowRoot);
+                if (element.shadowRoot) {
+                    observePasswordRoot(element.shadowRoot);
+                    trackPasswordElements(element.shadowRoot);
+                    search(element.shadowRoot);
+                }
                 if (isFrame(element)) {
                     const inner = frameDocument(element);
-                    if (inner) search(inner);
+                    if (inner) {
+                        observePasswordRoot(inner);
+                        trackPasswordElements(inner);
+                        search(inner);
+                    }
                 }
             }
         };

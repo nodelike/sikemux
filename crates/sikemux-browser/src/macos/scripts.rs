@@ -198,7 +198,7 @@ define_class!(
                 let is_private = !webview.configuration().websiteDataStore().isPersistent();
                 (
                     webview,
-                    payload.to_string(),
+                    zeroize::Zeroizing::new(payload.to_string()),
                     frame_url,
                     is_main_frame,
                     is_private,

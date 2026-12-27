@@ -562,6 +562,7 @@ pub(crate) fn target_tab(
     tab_id: Option<&str>,
 ) -> Result<(String, Tab), String> {
     let (tab_id, view) = resolve_tab(manager, agent_id, tab_id)?;
+    manager.guard_signing_in(&tab_id)?;
     if let Some(stall) = manager.stalled(&tab_id) {
         return Err(stall.message().into());
     }

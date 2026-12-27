@@ -438,7 +438,7 @@ impl VaultStore {
         if params.category == VaultCategory::Documents && document.is_none() {
             return Err("a Documents vault entry requires a document attachment".to_owned());
         }
-        let domains = normalize_domains(params.domains);
+        let domains = normalize_domains(params.domains)?;
         let delivery_mode = params.delivery_mode.unwrap_or(match params.category {
             VaultCategory::Documents => VaultDeliveryMode::PrivateTempFile,
             _ => VaultDeliveryMode::BlindFill,
@@ -554,7 +554,7 @@ impl VaultStore {
         if params.category == VaultCategory::Documents && document.is_none() {
             return Err("a Documents vault entry requires a document attachment".to_owned());
         }
-        let domains = normalize_domains(params.domains);
+        let domains = normalize_domains(params.domains)?;
         let delivery_mode = params.delivery_mode.unwrap_or(match params.category {
             VaultCategory::Documents => VaultDeliveryMode::PrivateTempFile,
             _ => VaultDeliveryMode::BlindFill,
@@ -1138,15 +1138,21 @@ fn sanitize_field_key(raw: &str) -> Result<String, String> {
     Ok(key.to_owned())
 }
 
-fn normalize_domains(domains: Vec<String>) -> Vec<String> {
+fn normalize_domains(domains: Vec<String>) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for raw in domains {
+        if raw.trim().is_empty() {
+            continue;
+        }
         let normalized = normalize_domain(&raw);
-        if !normalized.is_empty() && !out.contains(&normalized) {
+        if normalized.is_empty() {
+            return Err(format!("invalid domain '{raw}'"));
+        }
+        if !out.contains(&normalized) {
             out.push(normalized);
         }
     }
-    out
+    Ok(out)
 }
 
 fn read_document_input(

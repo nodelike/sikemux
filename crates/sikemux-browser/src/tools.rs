@@ -67,8 +67,9 @@ use page_ops::*;
 pub(crate) use page_ops::{active, call, eval, screenshot, wait_page_helper};
 use preview_audit::*;
 pub use vault::{
-    expand_secret_variants, is_vault_ref, redact_text, redact_value, AgentProfileInfo,
-    ResolveProfile, ResolveVault, ResolvedAgentProfile, VaultResolved,
+    expand_secret_variants, is_vault_ref, redact_text, redact_text_preexpanded, redact_value,
+    redact_value_preexpanded, AgentProfileInfo, ResolveProfile, ResolveVault, ResolvedAgentProfile,
+    VaultResolved,
 };
 
 use crate::manager::{remove_staged_file, StagedFilesGuard};
@@ -195,12 +196,40 @@ pub fn execute_with_host(
             map.entry("downloads").or_insert(json!(saved));
         }
     }
-    let secrets = manager.blind_secrets_for(agent_id, None);
+    let scope_tab = redaction_scope_tab(manager, agent_id, &request.method, req_tab, &result);
+    let secrets = manager.blind_secrets_for(agent_id, scope_tab.as_deref());
     match &mut result {
-        Ok(val) => redact_value(val, &secrets),
-        Err(err) => *err = redact_text(err, &secrets),
+        Ok(val) => redact_value_preexpanded(val, &secrets),
+        Err(err) => *err = redact_text_preexpanded(err, &secrets),
     }
     result
+}
+
+pub(crate) fn redaction_scope_tab(
+    manager: &BrowserManager,
+    agent_id: &str,
+    method: &str,
+    req_tab: Option<&str>,
+    result: &Result<Value, String>,
+) -> Option<String> {
+    if matches!(method, "browser.handoff" | "browser.drive") {
+        return None;
+    }
+    if let Ok(Value::Object(map)) = result {
+        if map.contains_key("tabs") || map.contains_key("openedTabs") {
+            return None;
+        }
+        if let Some(id) = map
+            .get("tabId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            return Some(id.to_owned());
+        }
+    }
+    req_tab
+        .map(str::to_owned)
+        .or_else(|| manager.active_tab_id(agent_id))
 }
 
 fn requested_tab(params: &Value) -> Option<&str> {
@@ -318,6 +347,7 @@ async fn run(
                     Some(id) => id.to_owned(),
                     None => resolve_tab(manager, agent_id, None)?.0,
                 };
+                manager.guard_signing_in(&id)?;
                 if !release_lock {
                     crate::person::leave_be(&id)?;
                 } else {
@@ -364,6 +394,7 @@ async fn run(
                         )
                     })?,
                 };
+                manager.guard_signing_in(&id)?;
                 if !release_lock {
                     crate::person::leave_be(&id)?;
                 } else {
@@ -397,6 +428,7 @@ async fn run(
                     Some(id) => id.to_owned(),
                     None => resolve_tab(manager, agent_id, None)?.0,
                 };
+                manager.guard_signing_in(&id)?;
                 manager.release_person_lock(&id);
                 let page = manager.page(agent_id, &id);
                 return Ok(json!({
@@ -438,6 +470,7 @@ async fn run(
                 Some(id) => id.to_owned(),
                 None => resolve_tab(manager, agent_id, None)?.0,
             };
+            manager.guard_signing_in(&id)?;
             let closed = manager.close_tab(agent_id, &id).is_ok();
             let mut result = tabs(manager, agent_id);
             if !closed {
@@ -1246,6 +1279,7 @@ async fn run(
                 }
                 return Err("no dialog is open in this tab".into());
             };
+            manager.guard_signing_in(&tab_id)?;
             manager.drop_login_capture_for_agent_action(&tab_id);
             if let Some(auth) = dialog.auth {
                 let mut blind_refs: Vec<String> = Vec::new();
@@ -1362,7 +1396,7 @@ async fn run(
                         if !password.is_empty() {
                             let encoded = base64::engine::general_purpose::STANDARD
                                 .encode(format!("{username}:{password}"));
-                            manager.record_blind_secrets(&tab_id, &[password.clone(), encoded]);
+                            manager.record_raw_blind_secrets(&tab_id, &[password.clone(), encoded]);
                         }
                         Some((username, password))
                     } else {
@@ -1673,6 +1707,7 @@ async fn run(
                 if let Some(dialog) = manager.dialog(&tab_id) {
                     return Err(native::dialog_blocked_error(&dialog));
                 }
+                manager.guard_signing_in(&tab_id)?;
                 let mut result = report(manager, agent_id, &tab_id, params, false).await?;
                 put(&mut result, "note", json!("a fixed wait; a condition such as text, selector, url, networkIdle, script or stable waits only as long as it takes"));
                 return Ok(result);
@@ -1693,6 +1728,7 @@ async fn run(
             if limit < asked && waited.get("met").and_then(Value::as_bool) == Some(false) {
                 put(&mut waited, "cappedAtMs", json!(limit));
             }
+            manager.guard_signing_in(&tab_id)?;
             merge(
                 waited,
                 report(manager, agent_id, &tab_id, params, false).await?,

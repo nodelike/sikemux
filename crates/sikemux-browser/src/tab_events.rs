@@ -373,7 +373,7 @@ impl TabEvents for TabListener {
         frame_url: String,
         is_main_frame: bool,
         is_private: bool,
-        payload_json: String,
+        payload_json: zeroize::Zeroizing<String>,
     ) {
         let Some(manager) = self.manager.upgrade() else {
             return;
@@ -385,7 +385,7 @@ impl TabEvents for TabListener {
             frame_url,
             is_main_frame,
             is_private,
-            &payload_json,
+            payload_json.as_str(),
         );
     }
 }
