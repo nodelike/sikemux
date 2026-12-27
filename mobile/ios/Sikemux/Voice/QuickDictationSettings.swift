@@ -95,7 +95,7 @@ struct QuickDictationSettings: View {
     }
 
     private static var tips: [Tip] {
-        var action = String(localized: "In iOS Settings, Action Button, choose Shortcut, then Dictate to Chief.")
+        var action = String(localized: "In iOS Settings, Action Button, choose Shortcut, then Dictate to @Chief.")
         var lockScreen = String(localized: "Hold the Lock Screen, tap Customize, then add the Dictate widget.")
         if #available(iOS 18.0, *) {
             action = String(localized: "In iOS Settings, Action Button, choose Controls, then Dictate.")
@@ -109,7 +109,7 @@ struct QuickDictationSettings: View {
                 name: String(localized: "Back Tap"),
                 how: String(
                     localized:
-                        "Add Dictate to Chief in the Shortcuts app. Then in iOS Settings, Accessibility, Touch, Back Tap, choose it."
+                        "Add Dictate to @Chief in the Shortcuts app. Then in iOS Settings, Accessibility, Touch, Back Tap, choose it."
                 )),
             Tip(name: String(localized: "Siri"), how: String(localized: "Say “Dictate to Sikemux”.")),
         ]

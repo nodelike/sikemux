@@ -56,9 +56,9 @@ enum DictateOpening {
 
 /// Opens Sikemux and routes directly into quick voice dictation for the chosen (or default) project's `@Chief`.
 struct DictateToChiefIntent: AppIntent {
-    static let title: LocalizedStringResource = "Dictate to Chief"
+    static let title: LocalizedStringResource = "Dictate to @Chief"
     static let description = IntentDescription(
-        "Open Sikemux and start dictating a draft for your project Chief."
+        "Open Sikemux and start dictating a draft for a project's @Chief."
     )
     static let openAppWhenRun: Bool = true
 
