@@ -3,6 +3,7 @@ package com.nodelike.sikemux.app
 import android.net.Uri
 import com.nodelike.sikemux.chat.composer.NewChatStarted
 import com.nodelike.sikemux.core.ActiveHostSelection
+import com.nodelike.sikemux.core.OrgJoinParseResult
 import com.nodelike.sikemux.core.ServerInvite
 import com.nodelike.sikemux.home.HomeTab
 import com.nodelike.sikemux.voice.DictateRequest
@@ -16,6 +17,7 @@ import java.util.concurrent.ConcurrentHashMap
 internal class Router(
     private val selectHost: (ActiveHostSelection) -> Unit = {},
     private val onServerInvite: (ServerInvite) -> Unit = {},
+    private val onOrgJoin: (OrgJoinParseResult) -> Unit = {},
 ) {
     private val _stack = MutableStateFlow<List<Route>>(listOf(Route.Home))
     val stack: StateFlow<List<Route>> = _stack.asStateFlow()
@@ -233,6 +235,7 @@ internal class Router(
                 closeSheets()
                 _activeDictateRequest.value = target.request
             }
+            is DeepLinkTarget.JoinOrg -> onOrgJoin(target.result)
             is DeepLinkTarget.OpenRoute -> {
                 closeSheets()
                 target.selectCore?.let { selectHost(ActiveHostSelection.Single(it)) }

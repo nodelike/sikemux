@@ -130,3 +130,81 @@ enum ServerInviteLink {
         return ServerId.canonicalOrigin(raw)
     }
 }
+
+struct OrgJoinInvite: Equatable, Sendable {
+    let token: String
+    /// Canonical origin of the target self-hosted server, or `nil` for Sikemux Cloud.
+    let serverOrigin: String?
+    let serverId: ServerId
+}
+
+enum OrgJoinLinkResult: Equatable, Sendable {
+    case valid(OrgJoinInvite)
+    case invalidServer
+    case invalidToken
+}
+
+enum OrgJoinLink {
+    private static let allowedSchemes: Set<String> = ["sikemux", "sikemux-dev"]
+    private static let tokenLength = 43
+
+    /// Parses `sikemux://join[?server=<encoded-origin>]#<token>` (or `?token=<token>`).
+    /// Returns `nil` when `url` is not a join link; returns `.invalidServer` whenever `?server=` is
+    /// present but malformed/insecure/conflicting so a self-hosted invite never silently falls back to Cloud.
+    static func parse(_ raw: String, defaultCloudOrigin: String = ServerId.cloudOrigin) -> OrgJoinLinkResult? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = URL(string: trimmed) else { return nil }
+        return parse(url, defaultCloudOrigin: defaultCloudOrigin)
+    }
+
+    static func parse(_ url: URL, defaultCloudOrigin: String = ServerId.cloudOrigin) -> OrgJoinLinkResult? {
+        guard let scheme = url.scheme?.lowercased(), allowedSchemes.contains(scheme) else { return nil }
+        guard url.host?.lowercased() == "join" else { return nil }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return .invalidToken }
+
+        let items = components.queryItems ?? []
+        var canonicalServer: String?
+        for item in items where item.name == "server" {
+            guard let raw = item.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !raw.isEmpty,
+                let canonical = ServerId.canonicalOrigin(raw)
+            else { return .invalidServer }
+            if let existing = canonicalServer, existing != canonical {
+                return .invalidServer
+            }
+            canonicalServer = canonical
+        }
+
+        let fragmentToken = components.fragment?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let queryToken = items.first(where: { $0.name == "token" })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = (fragmentToken?.isEmpty == false ? fragmentToken : nil) ?? queryToken
+        guard let token = candidate, isValidInviteToken(token) else { return .invalidToken }
+
+        let serverId: ServerId
+        let serverOrigin: String?
+        if let canonicalServer {
+            guard let resolved = ServerId.fromOrigin(canonicalServer, defaultCloudOrigin: defaultCloudOrigin) else {
+                return .invalidServer
+            }
+            serverId = resolved
+            serverOrigin = resolved.isCloud ? nil : canonicalServer
+        } else {
+            serverId = .cloud
+            serverOrigin = nil
+        }
+
+        return .valid(OrgJoinInvite(token: token, serverOrigin: serverOrigin, serverId: serverId))
+    }
+
+    static func isValidInviteToken(_ token: String) -> Bool {
+        guard token.utf8.count == tokenLength else { return false }
+        return token.utf8.allSatisfy { byte in
+            (byte >= 0x30 && byte <= 0x39)
+                || (byte >= 0x41 && byte <= 0x5A)
+                || (byte >= 0x61 && byte <= 0x7A)
+                || byte == 0x2D
+                || byte == 0x5F
+        }
+    }
+}

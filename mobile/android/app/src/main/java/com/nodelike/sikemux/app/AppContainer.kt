@@ -255,7 +255,7 @@ internal class AppContainer(
         )
 
     val accountActions = AccountActions(accountStore, identityStore, pushTokens)
-    val router = Router(selectHost = hub::selectHost, onServerInvite = serverRegistry::onInviteUri)
+    val router = createAppRouter()
 
     private val _showcaseMode = MutableStateFlow(false)
     val showcaseMode: StateFlow<Boolean> = _showcaseMode.asStateFlow()

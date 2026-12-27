@@ -1,3 +1,4 @@
+import SikemuxCore
 import SwiftUI
 
 extension DiscoveredServer {
@@ -77,6 +78,110 @@ extension ServerRegistry {
         guard let server = summary(id), server.isSignedIn else { return false }
         Toasts.shared.show(String(localized: "You're already signed in to \(server.displayName)"))
         return true
+    }
+
+    /// Handles a `sikemux://join[?server=<origin>]#<token>` link, routing strictly to a host on the matching server.
+    func handleOrgJoin(_ result: OrgJoinLinkResult) {
+        switch result {
+        case .invalidServer:
+            Haptics.warning()
+            Toasts.shared.show(
+                String(localized: "That organization invite points to an invalid server URL."),
+                done: false
+            )
+        case .invalidToken:
+            Haptics.warning()
+            Toasts.shared.show(
+                String(localized: "That organization invite link is missing a valid token."),
+                done: false
+            )
+        case .valid(let invite):
+            Task { @MainActor in
+                await joinOrg(invite)
+            }
+        }
+    }
+
+    private func matchingPlane(for invite: OrgJoinInvite) -> ServerPlane? {
+        if let exact = planes.first(where: { $0.serverId == invite.serverId }) {
+            return exact
+        }
+        guard let origin = invite.serverOrigin else { return nil }
+        return planes.first { plane in
+            plane.authConfig?.appOrigin.flatMap(ServerId.canonicalOrigin) == origin
+        }
+    }
+
+    private func joinOrg(_ invite: OrgJoinInvite) async {
+        let matchedPlane = matchingPlane(for: invite)
+        let targetServerId = matchedPlane?.serverId ?? invite.serverId
+        let matchingHosts = Hub.shared.devices.filter { $0.owningServerId == targetServerId }
+        let chosen =
+            matchingHosts.first(where: { Hub.shared.hosts[$0.core]?.connection != nil })
+            ?? matchingHosts.first
+
+        guard let host = chosen else {
+            if !targetServerId.isCloud, let origin = invite.serverOrigin {
+                let signedIn = matchedPlane?.isSignedIn ?? false
+                if !signedIn {
+                    onInvite(ServerInvite(origin: origin, serverId: targetServerId, suggestedName: nil))
+                    Toasts.shared.show(
+                        String(
+                            localized:
+                                "Sign in to \(ServerId.host(of: origin)) and connect a host to join this organization."
+                        ),
+                        done: false
+                    )
+                } else {
+                    let name = matchedPlane?.displayName ?? ServerId.host(of: origin)
+                    Toasts.shared.show(
+                        String(localized: "Connect a host on \(name) to join this organization."),
+                        done: false
+                    )
+                }
+            } else {
+                Toasts.shared.show(
+                    String(localized: "Connect a Sikemux host to join this organization."),
+                    done: false
+                )
+            }
+            return
+        }
+
+        let watch = Hub.shared.watch(host.core)
+        defer { watch.cancel() }
+
+        guard let connection = await waitForHostConnection(core: host.core) else {
+            Haptics.warning()
+            Toasts.shared.show(
+                String(localized: "Couldn't reach \(host.displayName) to join this organization."),
+                done: false
+            )
+            return
+        }
+
+        do {
+            let joined = try await connection.call(
+                PhoneCall.AccountJoinOrg.self,
+                JoinOrgParams(token: invite.token, server: invite.serverOrigin)
+            )
+            Haptics.success()
+            Toasts.shared.show(String(localized: "Joined \(joined.name)"))
+        } catch {
+            Haptics.warning()
+            Toasts.shared.show(problem(error), done: false)
+        }
+    }
+
+    private func waitForHostConnection(core: String) async -> Connection? {
+        let live = Hub.shared.live(core)
+        let deadline = ContinuousClock.now + .seconds(8)
+        while ContinuousClock.now < deadline {
+            if let connection = live.connection { return connection }
+            if live.settled { return nil }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return live.connection
     }
 }
 
