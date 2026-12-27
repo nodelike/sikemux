@@ -280,6 +280,8 @@ impl ServerContext {
 
     /// Keychain account slot for this server's saved browser sign-in metadata.
     /// Cloud preserves the legacy `"default"` / `"dev"` slot so existing installs never re-auth.
+    /// Non-Cloud servers use `"{base}-{server_id}"` (`-` instead of `/`, matching `sikemux-keychain`'s
+    /// safe account character set and `org_vaults_keychain_item` / `host_key::Keeper`).
     pub fn keychain_account(&self) -> String {
         let base = if cfg!(debug_assertions) {
             "dev"
@@ -289,7 +291,7 @@ impl ServerContext {
         if self.server_id.is_cloud() {
             base.to_owned()
         } else {
-            format!("{base}/{}", self.server_id)
+            format!("{base}-{}", self.server_id)
         }
     }
 
