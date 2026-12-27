@@ -552,7 +552,7 @@ impl Teammates {
                 .map(|(existing_key, _)| existing_key.clone())
                 .collect();
 
-            if !matching_keys.is_empty() {
+            if let Some(first_key) = matching_keys.first() {
                 let any_revoked = matching_keys.iter().any(|k| {
                     kept.postures
                         .get(k)
@@ -573,7 +573,7 @@ impl Teammates {
                                 .is_some_and(|r| r.state == A2ATrustPosture::Revoked)
                     })
                     .or_else(|| matching_keys.iter().find(|k| **k == exact_key))
-                    .unwrap_or(&matching_keys[0])
+                    .unwrap_or(first_key)
                     .clone();
                 let mut changed = false;
                 if let Some(record) = kept.postures.get_mut(&chosen_key) {
