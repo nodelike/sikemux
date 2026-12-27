@@ -17,14 +17,23 @@
     "steps": [
       { "think": "Same check for the signup form: look for a fixed width in its stylesheet.", "perSecond": 200 },
       { "tool": "Read", "input": { "file_path": "src/auth/SignupForm.css" }, "result": ".signup { width: 480px; }", "ms": 400 },
-      { "say": "The signup form has the same fixed width, so it is cut off on phones too.", "perSecond": 200, "after": 600000 }
+      { "say": "The signup form has the same fixed width, so it is cut off on phones too.", "perSecond": 200, "after": 14000 }
     ]
   },
   {
     "when": "run every test",
     "steps": [
       { "say": "Running the whole suite now.", "perSecond": 200 },
-      { "tool": "Bash", "input": { "command": "pnpm test" }, "result": "", "ms": 600000 }
+      { "tool": "Bash", "input": { "command": "pnpm test" }, "result": " 214 passed", "ms": 14000 },
+      { "say": "Every test passes.", "perSecond": 200 }
+    ]
+  },
+  {
+    "when": "the build too",
+    "steps": [
+      { "think": "The build also checks types, so it would catch a bad import.", "perSecond": 200 },
+      { "tool": "Bash", "input": { "command": "pnpm build" }, "result": "Built in 13.2s", "ms": 14000 },
+      { "say": "The build passes too.", "perSecond": 200 }
     ]
   },
   {
