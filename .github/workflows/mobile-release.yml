@@ -584,7 +584,7 @@ jobs:
             -derivedDataPath build/derived -archivePath "$archive" "${settings[@]}" CODE_SIGNING_ALLOWED=NO archive
           entitlements="$RUNNER_TEMP/entitlements"
           xcodebuild -project Sikemux.xcodeproj -alltargets -configuration Release -sdk iphoneos \
-            -derivedDataPath build/derived "${settings[@]}" -showBuildSettings -json >"$RUNNER_TEMP/settings.json"
+            "${settings[@]}" -showBuildSettings -json >"$RUNNER_TEMP/settings.json"
           node scripts/entitlements.mjs "$RUNNER_TEMP/settings.json" "$entitlements"
           app="$archive/Products/Applications/Sikemux.app"
           [[ -f "$entitlements/Sikemux.app.plist" ]] || { echo "::error::The app has no entitlements"; exit 1; }

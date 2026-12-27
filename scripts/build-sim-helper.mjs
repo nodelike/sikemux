@@ -121,8 +121,6 @@ function buildFBControlCore() {
       "Release",
       "-sdk",
       "macosx",
-      "-derivedDataPath",
-      join(xcode, "derived"),
       "-quiet",
       "-skipMacroValidation",
       "ARCHS=arm64",
