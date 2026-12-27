@@ -448,7 +448,7 @@ calls! { core, client, method, params;
         super::memory::mirror::wipe_server(&core, primary_id.as_str());
     },
     "accountBringSeat" = AccountBringSeat: Owner => super::account::start_seat_fold(&core).await?,
-    "accountJoinOrg" = AccountJoinOrg: Owner => super::account::join_org(&core, params.token).await?,
+    "accountJoinOrg" = AccountJoinOrg: Owner => super::account::join_org(&core, params.token, params.server).await?,
     "sshHosts" = SshHosts: Watch, any_program => {
         let reading = core.clone();
         blocking(move || Ok(super::ssh::hosts(&reading))).await?

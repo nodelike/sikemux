@@ -129,6 +129,95 @@ pub fn validate_discovered_origin(raw: &str) -> Result<String, String> {
     }
 }
 
+/// Parsed `sikemux://join[?server=<origin>]#<token>` deep link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinDeepLink {
+    pub token: String,
+    pub server: Option<String>,
+}
+
+/// Reason a `sikemux://join` deep link was rejected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JoinDeepLinkError {
+    InvalidToken,
+    InvalidServer(String),
+}
+
+impl std::fmt::Display for JoinDeepLinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidToken => f.write_str("Org invite link has an invalid invite token."),
+            Self::InvalidServer(detail) => {
+                write!(f, "Org invite link has an invalid server URL: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for JoinDeepLinkError {}
+
+/// Whether `token` matches Sikemux's 43-char base64url org invite token format.
+pub fn valid_invite_token(token: &str) -> bool {
+    token.len() == 43
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Parses and validates a `sikemux://join[?server=<origin>]#<token>` (or `?token=`) deep link.
+///
+/// Returns `Ok(None)` when `uri` is not a `sikemux://join` (or `sikemux-dev://join`) link.
+/// Rejects malformed or insecure `?server=` parameters with `Err` rather than silently dropping
+/// them and falling back to Sikemux Cloud.
+pub fn parse_join_deep_link(uri: &str) -> Result<Option<JoinDeepLink>, JoinDeepLinkError> {
+    let Ok(parsed) = Url::parse(uri.trim()) else {
+        return Ok(None);
+    };
+    let scheme_ok = parsed.scheme().eq_ignore_ascii_case("sikemux")
+        || parsed.scheme().eq_ignore_ascii_case("sikemux-dev");
+    let host_ok = parsed
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("join"));
+    if !scheme_ok || !host_ok {
+        return Ok(None);
+    }
+
+    let mut server: Option<String> = None;
+    let mut query_token: Option<String> = None;
+    for (key, value) in parsed.query_pairs() {
+        if key == "server" {
+            let canonical = canonical_origin(&value)
+                .map_err(|err| JoinDeepLinkError::InvalidServer(err.to_string()))?;
+            if let Some(existing) = &server {
+                if *existing != canonical {
+                    return Err(JoinDeepLinkError::InvalidServer(
+                        "conflicting server parameters".to_owned(),
+                    ));
+                }
+            } else {
+                server = Some(canonical);
+            }
+        } else if key == "token" && query_token.is_none() {
+            query_token = Some(value.into_owned());
+        }
+    }
+
+    let raw_token = parsed
+        .fragment()
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .or(query_token)
+        .ok_or(JoinDeepLinkError::InvalidToken)?;
+    if !valid_invite_token(&raw_token) {
+        return Err(JoinDeepLinkError::InvalidToken);
+    }
+
+    Ok(Some(JoinDeepLink {
+        token: raw_token,
+        server,
+    }))
+}
+
 /// Parses and validates a `sikemux://server?url=<percent-encoded-origin>` deep link.
 /// Never auto-adds the server; callers must display a confirmation preview first.
 pub fn parse_server_deep_link(uri: &str) -> Result<String, String> {
@@ -591,6 +680,81 @@ mod tests {
         assert!(parse_server_deep_link("https://sikemux.fernhill.example").is_err());
         assert!(parse_server_deep_link("sikemux://other?url=https%3A%2F%2Fa.example").is_err());
         assert!(parse_server_deep_link("sikemux://server?url=http%3A%2F%2Fevil.example").is_err());
+    }
+
+    #[test]
+    fn parses_join_deep_links_and_validates_server_origin_strictly() {
+        let token = "a".repeat(43);
+
+        // Cloud / legacy link without ?server=
+        let cloud = parse_join_deep_link(&format!("sikemux://join#{token}"))
+            .unwrap()
+            .expect("join link");
+        assert_eq!(cloud.token, token);
+        assert_eq!(cloud.server, None);
+
+        // Self-hosted HTTPS with normalization (case, default port, trailing slash)
+        let ee = parse_join_deep_link(&format!(
+            "sikemux://join?server=HTTPS%3A%2F%2FAPP.SIKEMUX.SWISHX.COM%3A443%2F#{token}"
+        ))
+        .unwrap()
+        .expect("self-hosted join link");
+        assert_eq!(ee.token, token);
+        assert_eq!(ee.server.as_deref(), Some("https://app.sikemux.swishx.com"));
+
+        // Loopback dev server via sikemux-dev:// and ?token=
+        let local = parse_join_deep_link(&format!(
+            "sikemux-dev://join?server=http%3A%2F%2F127.0.0.1%3A8787&token={token}"
+        ))
+        .unwrap()
+        .expect("local join link");
+        assert_eq!(local.token, token);
+        assert_eq!(local.server.as_deref(), Some("http://127.0.0.1:8787"));
+
+        // Non-join links return Ok(None)
+        assert_eq!(
+            parse_join_deep_link("sikemux://server?url=https%3A%2F%2Fapp.sikemux.swishx.com")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_join_deep_link(&format!("https://app.sikemux.swishx.com/join#{token}")).unwrap(),
+            None
+        );
+
+        // Malicious or invalid ?server= MUST error, never fall back to server=None
+        for bad_server in [
+            "http%3A%2F%2Fapp.sikemux.swishx.com",
+            "javascript%3Aalert(1)",
+            "file%3A%2F%2F%2Fetc%2Fpasswd",
+            "https%3A%2F%2Fuser%3Apass%40app.sikemux.swishx.com",
+            "https%3A%2F%2Fapp.sikemux.swishx.com%2Fv1%2Forgs",
+            "https%3A%2F%2Fapp.sikemux.swishx.com%3Ffoo%3Dbar",
+            "",
+        ] {
+            let link = format!("sikemux://join?server={bad_server}#{token}");
+            assert!(
+                matches!(
+                    parse_join_deep_link(&link),
+                    Err(JoinDeepLinkError::InvalidServer(_))
+                ),
+                "expected InvalidServer for {link}"
+            );
+        }
+
+        // Conflicting duplicate ?server= params rejected
+        assert!(matches!(
+            parse_join_deep_link(&format!(
+                "sikemux://join?server=https%3A%2F%2Fa.example&server=https%3A%2F%2Fb.example#{token}"
+            )),
+            Err(JoinDeepLinkError::InvalidServer(_))
+        ));
+
+        // Invalid token rejected
+        assert!(matches!(
+            parse_join_deep_link("sikemux://join#short"),
+            Err(JoinDeepLinkError::InvalidToken)
+        ));
     }
 
     #[test]
