@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, uniform_list, AnyElement, Context, Div, FontWeight, IntoElement, ParentElement,
-    SharedString, Styled, Window,
+    div, px, relative, uniform_list, AnyElement, Context, Div, FontWeight, IntoElement,
+    ParentElement, SharedString, Styled, Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::org_catalog::{
@@ -408,6 +408,7 @@ fn request_row(
                 .child(
                     div()
                         .truncate()
+                        .line_height(relative(ui::LABEL_LINE))
                         .text_size(theme::ui_text(TEXT_SM))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text_primary)
@@ -416,6 +417,7 @@ fn request_row(
                 .child(
                     div()
                         .truncate()
+                        .line_height(relative(ui::LABEL_LINE))
                         .text_size(theme::ui_text(TEXT_2XS_H))
                         .text_color(t.text_tertiary)
                         .child(about.join(" · ")),

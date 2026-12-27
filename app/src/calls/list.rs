@@ -2,8 +2,8 @@ use std::rc::Rc;
 
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Styled, WeakEntity,
+    div, px, relative, Anchor, AnyElement, App, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, Styled, WeakEntity,
 };
 use sikemux_view::calls::{CallFront, PersonCall};
 
@@ -267,6 +267,7 @@ pub(crate) fn ask_row(
                     div()
                         .min_w_0()
                         .truncate()
+                        .line_height(relative(ui::LABEL_LINE))
                         .text_size(theme::ui_text(13.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text_primary)
@@ -373,6 +374,7 @@ pub(crate) fn snoozed_ask_row(
                     div()
                         .min_w_0()
                         .truncate()
+                        .line_height(relative(ui::LABEL_LINE))
                         .text_size(theme::ui_text(13.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text_primary)

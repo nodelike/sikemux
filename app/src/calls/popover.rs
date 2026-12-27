@@ -3,7 +3,7 @@
 use gpui_kit::base::{Button as BaseButton, Popover};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, Context, Entity, InteractiveElement, IntoElement,
+    div, px, relative, Anchor, AnyElement, App, Context, Entity, InteractiveElement, IntoElement,
     ParentElement, SharedString, Styled, Subscription, WeakEntity, Window,
 };
 use sikemux_view::calls::PersonCall;
@@ -611,6 +611,7 @@ pub(super) fn snoozed_row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .line_height(relative(ui::LABEL_LINE))
                 .child(prose::plain_headline(call)),
         )
         .children(elsewhere.map(|named| named.tag(11., cx).flex_none().max_w(px(120.))))
@@ -682,6 +683,7 @@ pub(super) fn folded(
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .line_height(relative(ui::LABEL_LINE))
                 .child(prose::plain_headline(call)),
         )
         .children(page::work_tag(call, false, t))

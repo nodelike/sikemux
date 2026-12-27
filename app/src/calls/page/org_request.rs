@@ -70,7 +70,13 @@ pub(super) fn details(
                     ui::icon(org_requests::provider_mark(repo.provider), 13.)
                         .text_color(t.text_secondary),
                 )
-                .child(div().min_w_0().truncate().child(repo.alias.clone()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .line_height(relative(ui::LABEL_LINE))
+                        .child(repo.alias.clone()),
+                )
                 .tooltip(ui::tooltip(repo.remote_url.clone()))
         });
         let chips = div().flex().flex_wrap().gap(px(6.)).children(chips);
