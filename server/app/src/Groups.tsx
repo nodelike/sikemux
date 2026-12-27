@@ -212,6 +212,8 @@ export function GroupPage({
   );
   const close = () => setDialog(undefined);
   const { source } = notes;
+  const locked = group && notes.locked?.(group.id);
+  const fills = editable && !locked;
   const extra = useGroupTabs(part, group);
   const [, id = ""] = part.under;
   const { tabs, body } = withTabs({
@@ -319,7 +321,7 @@ export function GroupPage({
         <Toolbar>
           <SearchBar label="Find a member" value={query} onChange={setQuery} />
           <span className="grow" />
-          {group && editable ? addPeople : null}
+          {group && fills ? addPeople : null}
         </Toolbar>
       )}
       <Problem>{problem}</Problem>
@@ -364,11 +366,11 @@ export function GroupPage({
                 <Td from="mid">
                   <Badge>{ROLE_WORDS[member.role]}</Badge>
                 </Td>
-                {came ? <Td from="mid">{came.from}</Td> : null}
+                {came ? <Td from="mid">{came}</Td> : null}
                 <Td from="wide">{formatDay(member.joinedAt, "short")}</Td>
                 <Td end>
-                  {came?.held ? (
-                    <Held why={came.held} />
+                  {locked ? (
+                    <Held why={locked} />
                   ) : editable ? (
                     <Btn
                       quiet
@@ -389,15 +391,15 @@ export function GroupPage({
           ) : (
             <EmptyState
               title="Nobody here yet"
-              actions={editable ? addPeople : undefined}
+              actions={fills ? addPeople : undefined}
             >
-              Add people from {org.name}.
+              {locked ?? `Add people from ${org.name}.`}
             </EmptyState>
           )}
         </DataTable>
       )}
 
-      {!group || !editable ? null : dialog === "add" ? (
+      {!group || !editable ? null : dialog === "add" && !locked ? (
         <Picker
           title={`Add members to ${group.name}`}
           find="Find a person"

@@ -109,6 +109,8 @@ export function RequestRow({
   const client = useClient();
   const action = useAction();
   const [settling, setSettling] = useState<"approve" | "reject">();
+  const [host = "", ...path] = request.target.split("/");
+  const name = path.join("/") || host;
   const settle = (how: "approve" | "reject") => {
     setSettling(how);
     void action.run(
@@ -117,9 +119,7 @@ export function RequestRow({
         if (how === "approve")
           await api.approveOrgRepoRequest(org.id, request.id);
         else await api.denyOrgRepoRequest(org.id, request.id);
-        onChanged(
-          `${how === "approve" ? "Approved" : "Rejected"} ${request.target}`,
-        );
+        onChanged(`${how === "approve" ? "Approved" : "Rejected"} ${name}`);
       },
       (error) => `${problemText(error)} Nothing changed.`,
     );
@@ -128,12 +128,12 @@ export function RequestRow({
   return (
     <Row
       wrap
-      lead={<ForgeTile host={request.target.split("/")[0] ?? ""} />}
-      name={request.target}
+      lead={<ForgeTile host={host} />}
+      name={name}
       detail={
         manager
-          ? `${request.requestedBy ?? "A member"} asked to connect it, ${when}.`
-          : `You asked ${when}.`
+          ? `${request.requestedBy ?? "A member"} asked to connect it from ${host}, ${when}.`
+          : `You asked to connect it from ${host}, ${when}.`
       }
       end={
         manager && open ? (

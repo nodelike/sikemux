@@ -109,7 +109,10 @@ export function MemberPage({
     follow,
   });
   const others = member
-    ? (groups ?? []).filter((group) => !group.members.includes(member.id))
+    ? (groups ?? []).filter(
+        ({ id, members }) =>
+          !members.includes(member.id) && !notes.locked?.(id),
+      )
     : [];
 
   const ask = (next: typeof dialog) => {
@@ -272,6 +275,7 @@ export function MemberPage({
           {shown.map((group) => {
             const to = orgPath(org.id, "people", "groups", group.id);
             const came = source?.(group.id, member.id);
+            const locked = notes.locked?.(group.id);
             return (
               <Tr key={group.id}>
                 <Td>
@@ -288,11 +292,11 @@ export function MemberPage({
                     }
                   />
                 </Td>
-                {came ? <Td from="mid">{came.from}</Td> : null}
+                {came ? <Td from="mid">{came}</Td> : null}
                 <Td from="mid">{group.members.length}</Td>
                 <Td end>
-                  {came?.held ? (
-                    <Held why={came.held} />
+                  {locked ? (
+                    <Held why={locked} />
                   ) : editable ? (
                     <Btn
                       quiet

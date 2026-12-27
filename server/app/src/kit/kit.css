@@ -70,7 +70,7 @@ svg.s {
   margin: 0 auto;
   padding: 36px var(--gutter) 72px;
 }
-.page.narrow :is(.section, .card, .notice, .toolbar) {
+.page.narrow :is(.page-head, .section, .card, .notice, .toolbar) {
   max-width: 820px;
 }
 .page-head {
@@ -772,6 +772,10 @@ input[type="search"]::-webkit-search-cancel-button {
   box-shadow: none;
   color: var(--text-secondary);
 }
+/* At the end of a line, the words meet its edge and not the padding around them. */
+:is(.cap, .cap > .aside, .row > .end, .td.end) > .btn.quiet.small:last-child {
+  margin-right: -10px;
+}
 .btn.quiet:hover {
   background: var(--surface-hover);
   color: var(--text-primary);
@@ -1019,7 +1023,7 @@ textarea.field {
   content: "";
   position: absolute;
   left: 14px;
-  top: 12px;
+  top: 10px;
   box-sizing: border-box;
   width: 18px;
   height: 18px;
@@ -1483,6 +1487,10 @@ dialog {
   }
   .notice {
     flex-wrap: wrap;
+  }
+  .modal footer {
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
   }
   .drawer:not(.left) {
     width: 100%;

@@ -132,8 +132,10 @@ export type GroupNotes = {
   badge?: (group: string) => ReactNode;
   /** Said over the group's page. */
   notice?: (group: string) => ReactNode;
-  /** How someone came to be in a group, and why they can't be taken out here when they can't. */
-  source?: (group: string, member: string) => { from: string; held?: string };
+  /** Why nobody can be added to a group or taken out of it here, when they can't. */
+  locked?: (group: string) => string | undefined;
+  /** How someone came to be in a group. */
+  source?: (group: string, member: string) => string;
   /** What else deleting it does. */
   deleting?: (group: string) => ReactNode;
 };
