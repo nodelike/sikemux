@@ -1299,6 +1299,7 @@
             "additionalProperties": false,
             "properties": {
               "label": {"type": "string", "minLength": 1, "maxLength": 200},
+              "detail": {"description": "1-line effect or tradeoff", "type": "string", "minLength": 1, "maxLength": 400},
               "picture": {"description": "Choice screenshot or mockup", "type": "string", "minLength": 1, "maxLength": 4096}
             },
             "required": ["label"]

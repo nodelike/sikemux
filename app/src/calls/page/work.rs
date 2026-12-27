@@ -11,7 +11,7 @@ use sikemux_view::teammates::Teammate;
 use super::super::prose::{self, Prose};
 use super::super::*;
 use super::actions::{accent_deck_button, later_button};
-use super::{kbd_chip, org_request, Page};
+use super::{org_request, Page};
 
 /// Under this width Later and the ways to answer a request do not fit in one row.
 const ROOMY: f32 = 460.;
@@ -379,7 +379,6 @@ pub(super) struct Row {
 pub(super) fn way(
     id: String,
     (mark, label): (Icon, SharedString),
-    key: Option<&str>,
     armed: bool,
     row: Row,
     t: &Tokens,
@@ -388,10 +387,6 @@ pub(super) fn way(
     let lit = t.accent.opacity(0.9);
     let ink = if armed { t.on_accent } else { t.text_primary };
     let mark_ink = if armed { t.on_accent } else { t.text_secondary };
-    let key = match armed {
-        true => Some(kbd_chip("⏎", true, t)),
-        false => key.map(|key| kbd_chip(key, false, t)),
-    };
     let Row { sending, tight } = row;
     BaseButton::new(SharedString::from(id))
         .h(px(30.))
@@ -431,13 +426,12 @@ pub(super) fn way(
                 .line_height(relative(ui::LABEL_LINE))
                 .child(label),
         )
-        .when(!tight, |button| button.children(key))
 }
 
-/// The way that answers with `option`, the `ix`th.
+/// The way that answers with `option`.
 pub(super) fn option_way(
     call: &PersonCall,
-    (ix, option): (usize, &CallOption),
+    option: &CallOption,
     mark: Icon,
     armed: Option<&str>,
     row: Row,
@@ -448,7 +442,6 @@ pub(super) fn option_way(
     way(
         format!("call-work-{}-{}", option.id, call.id),
         (mark, option.label.clone().into()),
-        Some(&(ix + 1).to_string()),
         armed == Some(option.id.as_str()),
         row,
         t,
@@ -498,10 +491,10 @@ pub(super) fn actions(
     let ways: Vec<AnyElement> = if let Some(request) = org_request {
         org_request::ways(call, request, armed, row, through.bench, t)
     } else if request {
-        (call.options.iter().enumerate())
-            .map(|(ix, option)| {
+        (call.options.iter())
+            .map(|option| {
                 let mark = option_mark(option);
-                option_way(call, (ix, option), mark, armed, row, through.bench, t)
+                option_way(call, option, mark, armed, row, through.bench, t)
             })
             .collect()
     } else {
@@ -509,7 +502,6 @@ pub(super) fn actions(
         vec![accent_deck_button(
             SharedString::from(format!("call-work-seen-{}", call.id)),
             t!("Got it").to_owned(),
-            Some("⏎"),
             sending,
             t,
         )

@@ -20,7 +20,7 @@ pub use doc::{diff, Doc, MdChange, MdOp, Patch};
 pub const MATH: &str = "math";
 pub use mentions::prefix_bare_names;
 pub use reference::name as reference;
-pub use sentences::unsourced;
+pub use sentences::{first_sentence_end, unsourced};
 pub use url::{artifact_link_urls, downgrade_artifact_links};
 
 use pulldown_cmark::{

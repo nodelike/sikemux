@@ -1897,7 +1897,7 @@ pub(crate) async fn handle_forward_ask(
         agent_cli: Some(ask.call.asker.cli.clone()),
     };
     if let Err(reason) =
-        teammate_asks::check_peer_send_trust(core, &asker, &trust_project, &ask.call.question)
+        teammate_asks::check_peer_send_trust(core, &asker, &trust_project, &ask.call.whole_text())
     {
         return PeerHear::Ack {
             id,

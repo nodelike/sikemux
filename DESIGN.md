@@ -25,9 +25,12 @@ made for other apps.
   wears it; those are chips.
 - A page or list with nothing in it shows `ui::EmptyState`: a small framed icon, what is so, one
   line on why, and the one thing to do. A search with no match and a loading line stay one line.
-- An ask's options are bordered boxes that show their whole reason under the label. The chosen one
-  takes an accent edge and wash, the asker's own wears the `Pick` tag, and Space opens only what
-  the options do not say.
+- An ask reads top to bottom: who, the question, what is attached, the context and the case
+  against, then the choices. Its options are bordered boxes that show their whole reason under the
+  label. Only the filled radio marks the chosen one, and the asker's own wears the `Pick` tag. No
+  ask shows its keys.
+- Once something is written, an ask's composer holds an outlined `Ask in chat`, which leaves the
+  ask open, and a filled `Answer`, and the buttons over it fold away.
 - One dimmer, `theme::scrim()`, lies over the window. A dialog opened over another takes its
   place, and closing it brings the first one back; the window never darkens twice.
 - There are no tabs over the workbench. The top bar is 36 tall: the window buttons, back and

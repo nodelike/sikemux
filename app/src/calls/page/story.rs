@@ -6,7 +6,7 @@ use super::super::prose::{self, Prose};
 use super::super::*;
 use super::actions::tiles;
 use super::opened::opened_by;
-use super::{kbd_chip, Page, HERO_PREVIEW_HEIGHT};
+use super::HERO_PREVIEW_HEIGHT;
 use crate::ui::selectable;
 
 /// The chat whose desk holds the page, and whether it is drawn beside it.
@@ -16,12 +16,9 @@ pub(super) struct Chat<'a> {
     pub beside: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn story_card(
     call: &PersonCall,
-    why_open: bool,
     chat: Chat<'_>,
-    page: &WeakEntity<Page>,
     through: Through,
     prose: &Prose<'_>,
     window: &mut Window,
@@ -96,9 +93,7 @@ pub(super) fn story_card(
             .mt(px(12.))
             .child(tiles(call, &chosen, sending, through, &t))
     });
-    let why = why_strip_and_drawer(
-        call, has_tiles, why_open, page, through, prose, window, &t, cx,
-    );
+    let context = context_block(call, has_tiles, through, prose, window, &t, cx);
     let banner = forwarded_ask_banner(call, through, &t, cx);
 
     div()
@@ -111,8 +106,8 @@ pub(super) fn story_card(
         .child(question)
         .children(hero)
         .children(link)
+        .children(context)
         .children(tiles)
-        .children(why)
 }
 
 fn forwarded_ask_banner(
@@ -449,138 +444,59 @@ fn hero_preview(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn why_strip_and_drawer(
+/// What led to the call, the case against it, and what it rests on, for reading before a choice.
+fn context_block(
     call: &PersonCall,
-    body_in_drawer: bool,
-    why_open: bool,
-    page: &WeakEntity<Page>,
+    body_apart: bool,
     through: Through,
     prose: &Prose<'_>,
     window: &mut Window,
     t: &Tokens,
     cx: &mut App,
 ) -> Option<gpui_kit::Div> {
-    let body_moved = body_in_drawer && prose.rendered.body.is_some();
-    let summary_text = (call.context.as_deref())
-        .or(call.against.as_deref())
-        .or_else(|| call.evidence.first().map(|e| e.what.as_str()));
-    let has_drawer =
-        summary_text.is_some() || body_moved || !call.opened.is_empty() || call.action.is_some();
-    if !has_drawer {
-        return None;
-    }
-    let preview_line = summary_text
-        .map(|s| s.lines().next().unwrap_or(s).trim().to_owned())
-        .unwrap_or_else(|| t!("See context and details").to_owned());
-    let ink = t.text_secondary;
-    let page_toggle = page.clone();
-    let strip = BaseButton::new(SharedString::from(format!("call-why-strip-{}", call.id)))
-        .w_full()
-        .h(px(30.))
-        .mt(px(6.))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .text_color(t.text_tertiary)
-        .hover(move |s| s.text_color(ink))
-        .on_click(move |_, _, cx| {
-            let _ = page_toggle.update(cx, |page, cx| page.toggle_why(cx));
-        })
-        .child(
-            div()
-                .flex_none()
-                .text_size(theme::ui_text(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.live)
-                .child(t!("WHY")),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(theme::ui_text(12.))
-                .child(preview_line),
-        )
-        .child(kbd_chip("Space", false, t));
-
-    let drawer = why_open.then(|| {
-        let label = |words: &str| {
-            div()
-                .text_size(theme::ui_text(11.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.text_tertiary)
-                .child(words.to_owned())
-        };
-        let body = body_in_drawer
-            .then(|| prose.body("call-page", &call.id, window, cx))
-            .flatten();
-        let against = prose.rendered.against.as_ref().map(|against| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(label(t!("AGAINST")))
-                .child(prose.pen.markdown_with(
-                    &prose.styles.against,
-                    SharedString::from(format!("call-page-against-{}", call.id)),
-                    against,
-                    window,
-                    cx,
-                ))
-        });
-        let context = prose.rendered.context.as_ref().map(|context| {
-            prose::block(prose.pen.markdown(
-                SharedString::from(format!("call-page-context-{}", call.id)),
-                context,
+    let body = body_apart
+        .then(|| prose.body("call-page", &call.id, window, cx))
+        .flatten();
+    let context = prose.rendered.context.as_ref().map(|context| {
+        prose::block(prose.pen.markdown(
+            SharedString::from(format!("call-page-context-{}", call.id)),
+            context,
+            window,
+            cx,
+        ))
+    });
+    let against = prose.against_row(
+        SharedString::from(format!("call-page-against-{}", call.id)),
+        window,
+        cx,
+    );
+    let evidence: Vec<_> = (prose.rendered.evidence.iter().enumerate())
+        .map(|(ix, evidence)| {
+            prose::block(prose.pen.markdown_with(
+                &prose.styles.evidence,
+                SharedString::from(format!("call-page-evidence-{ix}-{}", call.id)),
+                evidence,
                 window,
                 cx,
             ))
-        });
-        let evidence = prose
-            .rendered
-            .evidence
-            .iter()
-            .enumerate()
-            .map(|(ix, evidence)| {
-                prose::block(prose.pen.markdown_with(
-                    &prose.styles.evidence,
-                    SharedString::from(format!("call-page-evidence-{ix}-{}", call.id)),
-                    evidence,
-                    window,
-                    cx,
-                ))
-            });
-        let blocks: Vec<gpui_kit::Div> = body
-            .into_iter()
-            .chain(context)
-            .chain(against)
-            .chain(evidence)
-            .collect();
-        let reading = (!blocks.is_empty())
-            .then(|| prose.selectable(div().flex().flex_col().gap(px(8.)).children(blocks)));
-        let runs = call.action.as_deref().map(|action| runs(call, action, t));
-        let opened = opened_by(call, through, t, cx);
+        })
+        .collect();
+    let selectable = |block| prose.selectable(block);
+    let blocks: Vec<AnyElement> = (body.into_iter().chain(context).map(selectable))
+        .chain(against)
+        .chain(evidence.into_iter().map(selectable))
+        .chain(call.action.as_deref().map(|action| runs(call, action, t)))
+        .map(IntoElement::into_any_element)
+        .chain(opened_by(call, through, t, cx))
+        .collect();
+    (!blocks.is_empty()).then(|| {
         div()
-            .mb(px(4.))
-            .px(px(12.))
-            .py(px(9.))
-            .rounded(px(8.))
-            .border(theme::border())
-            .border_color(t.line)
-            .bg(t.surface_composer)
+            .mt(px(12.))
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .text_size(theme::ui_text(12.5))
-            .text_color(t.text_secondary)
-            .children(reading)
-            .children(runs)
-            .children(opened)
-    });
-
-    Some(div().flex().flex_col().child(strip).children(drawer))
+            .gap(px(8.))
+            .children(blocks)
+    })
 }
 
 fn link_tile(call: &PersonCall, link: &CallLink, through: Through, t: &Tokens) -> AnyElement {

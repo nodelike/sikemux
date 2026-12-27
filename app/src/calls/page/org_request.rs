@@ -140,13 +140,13 @@ pub(super) fn ways(
     bench: &WeakEntity<Workbench>,
     t: &Tokens,
 ) -> Vec<AnyElement> {
-    let mut ways: Vec<AnyElement> = (call.options.iter().enumerate().rev())
-        .map(|(ix, option)| {
+    let mut ways: Vec<AnyElement> = (call.options.iter().rev())
+        .map(|option| {
             let mark = match option.id.as_str() {
                 "approve" => Icon::Check,
                 _ => Icon::Close,
             };
-            option_way(call, (ix, option), mark, armed, row, bench, t)
+            option_way(call, option, mark, armed, row, bench, t)
         })
         .collect();
     if org_requests::can_change(request) {
@@ -159,7 +159,6 @@ pub(super) fn ways(
         let change = way(
             format!("call-work-change-{}", call.id),
             (Icon::Pencil, words.into()),
-            None,
             false,
             row,
             t,

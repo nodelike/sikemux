@@ -362,6 +362,20 @@ impl PersonCall {
             .unwrap_or(&self.headline)
     }
 
+    /// The question with what led to it and the case against, for readers that show no parts.
+    pub fn whole_text(&self) -> String {
+        [
+            Some(&self.question),
+            self.context.as_ref(),
+            self.against.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+    }
+
     pub fn desk(&self) -> &str {
         (self.shown_in.first()).unwrap_or(&self.asker.agent_id)
     }

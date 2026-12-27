@@ -488,6 +488,7 @@ pub(super) fn card(
                 cx,
             )))
             .when(prose.rendered.body.is_some(), |box_| box_.mt(SPACE_1))
+            .when(page.is_some() || files.is_some(), |box_| box_.mt(SPACE_2))
     });
     let evidence_lines: Vec<gpui_kit::Div> = prose
         .rendered
@@ -773,10 +774,11 @@ pub(super) fn card(
         .children(stands)
         .children(tab_row)
         .children(front_row)
-        .children(context)
         .children(page)
         .children(files)
+        .children(context)
         .children(evidence_lines)
+        .children(against.map(|against| div().mt(SPACE_2).child(against)))
         .map(|card| match pictures {
             Some(pictures) => card
                 .child(div().mt(SPACE_3_PX).child(pictures))
@@ -784,7 +786,6 @@ pub(super) fn card(
             None => card.child(div().h(SPACE_3_PX)),
         })
         .children(block)
-        .children(against.map(|against| div().mt(SPACE_3_PX).child(against)))
         .children(runs)
         .child(foot)
         .into_any_element()
@@ -923,10 +924,7 @@ pub(super) fn option_row(
         .text_size(theme::ui_text(13.))
         .text_color(t.text_primary)
         .disabled(sending)
-        .map(|row| match on {
-            true => row.bg(t.surface_chosen),
-            false => row.hover(move |style| style.bg(hover)),
-        })
+        .hover(move |style| style.bg(hover))
         .on_click(move |click, window, cx| {
             cx.stop_propagation();
             if selectable::selected_by(click, window, cx) {

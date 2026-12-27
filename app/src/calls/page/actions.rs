@@ -1,11 +1,11 @@
 use sikemux_view::calls::CallOption;
 
 use super::super::*;
-use super::{kbd_chip, Page};
+use super::Page;
 use crate::theme::{TEXT_SM, TEXT_XS};
 use crate::ui::selectable;
 
-/// The height of an option's first line, which its mark, tag and key centre on.
+/// The height of an option's first line, which its mark and tag centre on.
 const LINE: f32 = 20.;
 
 pub(super) fn format_option_label(ix: usize, label: &str) -> String {
@@ -40,7 +40,6 @@ fn tile(
 ) -> AnyElement {
     let Through { cards, .. } = through;
     let picked = call.pick.as_ref() == Some(&option.id);
-    let num_key = (ix < 9).then(|| kbd_chip(&(ix + 1).to_string(), false, t));
     let (cards, held, id) = (cards.clone(), call.clone(), option.id.clone());
     let hover = t.surface_hover;
     let title = div()
@@ -72,8 +71,7 @@ fn tile(
                 .items_center()
                 .gap(px(8.))
                 .h(theme::ui_text(LINE))
-                .children(picked.then(|| pick_tag(t)))
-                .children(num_key),
+                .children(picked.then(|| pick_tag(t))),
         );
     let reason = option.detail.as_ref().map(|detail| {
         div()
@@ -97,11 +95,9 @@ fn tile(
         .rounded(radius_2())
         .border(theme::border())
         .disabled(sending)
-        .map(|tile| match on {
-            true => tile.bg(t.accent.opacity(0.12)).border_color(t.accent),
-            false => (tile.bg(t.surface_composer).border_color(t.line))
-                .hover(move |style| style.bg(hover)),
-        })
+        .bg(t.surface_composer)
+        .border_color(t.line)
+        .hover(move |style| style.bg(hover))
         .on_click(move |click, window, cx| {
             if selectable::selected_by(click, window, cx) {
                 return;
@@ -124,9 +120,13 @@ pub(super) fn deck_actions(
     page: &WeakEntity<Page>,
     through: Through,
     cx: &App,
-) -> gpui_kit::Div {
+) -> Option<gpui_kit::Div> {
     let t = Tokens::get(cx);
     let bench = through.bench;
+    // While an answer is being written, the composer's own buttons are the ones to press.
+    if (bench.upgrade()).is_some_and(|bench| bench.read(cx).composer_busy(&call.id, cx)) {
+        return None;
+    }
     let (chosen, sending, active_opt) = {
         let cards = through.cards.read(cx);
         (
@@ -135,9 +135,6 @@ pub(super) fn deck_actions(
             cards.effective_pick(call).cloned(),
         )
     };
-    let composer_busy = bench
-        .upgrade()
-        .is_some_and(|b| b.read(cx).composer_busy(&call.id, cx));
     let takeover_state = call.tab.as_ref().and_then(|tab| {
         bench
             .upgrade()
@@ -145,122 +142,98 @@ pub(super) fn deck_actions(
     });
     let later = later_button(call, page, sending, t);
 
-    let main_btn: Option<AnyElement> = if composer_busy {
-        let (bench_send, owner) = (bench.clone(), reply::owner(&call.id));
-        let label = if let Some(opt) = chosen
-            .first()
-            .and_then(|id| call.options.iter().find(|o| &o.id == id))
-        {
-            t!("Send with {label}", label = short_option_label(opt))
+    let main_btn: Option<AnyElement> =
+        if let (Some(tab), true) = (call.tab.as_ref(), chosen.is_empty()) {
+            match takeover_state {
+                Some(TabTakeoverState::Projected) => {
+                    let (bench_done, id_done, owner_done, tab_done) = (
+                        bench.clone(),
+                        call.id.clone(),
+                        tab.agent_id.clone(),
+                        tab.tab_id.clone(),
+                    );
+                    Some(
+                        accent_deck_button(
+                            SharedString::from(format!("call-deck-done-{}", call.id)),
+                            t!("Done, hand back to @{name}", name = call.asker.name),
+                            sending,
+                            t,
+                        )
+                        .on_click(move |_, _, cx| {
+                            let _ = bench_done.update(cx, |bench, cx| {
+                                bench.finish_takeover(Some(&id_done), &owner_done, &tab_done, cx)
+                            });
+                        })
+                        .into_any_element(),
+                    )
+                }
+                _ => {
+                    let (bench_take, id_take) = (bench.clone(), call.id.clone());
+                    Some(
+                        accent_deck_button(
+                            SharedString::from(format!("call-deck-take-{}", call.id)),
+                            t!("Take over live").to_owned(),
+                            sending,
+                            t,
+                        )
+                        .on_click(move |_, _, cx| {
+                            let _ = bench_take
+                                .update(cx, |bench, cx| bench.take_over_call_tab(&id_take, cx));
+                        })
+                        .into_any_element(),
+                    )
+                }
+            }
+        } else if names_simulator(call) && chosen.is_empty() {
+            let (bench_open, id_open) = (bench.clone(), call.id.clone());
+            Some(
+                accent_deck_button(
+                    SharedString::from(format!("call-deck-simulator-{}", call.id)),
+                    t!("Open simulator").to_owned(),
+                    sending,
+                    t,
+                )
+                .on_click(move |_, _, cx| {
+                    let _ = bench_open.update(cx, |bench, cx| bench.open_call_front(&id_open, cx));
+                })
+                .into_any_element(),
+            )
+        } else if let Some(opt) = active_opt.as_ref() {
+            let short = short_option_label(opt);
+            let (bench_go, id_go) = (bench.clone(), call.id.clone());
+            let label = t!("Go with {label}", label = short);
+            Some(
+                accent_deck_button(
+                    SharedString::from(format!("call-deck-go-{}", call.id)),
+                    label,
+                    sending,
+                    t,
+                )
+                .on_click(move |_, _, cx| {
+                    let _ = bench_go.update(cx, |bench, cx| {
+                        bench.commit_deck_pick(&id_go, cx);
+                    });
+                })
+                .into_any_element(),
+            )
         } else {
-            t!("Send reply").to_owned()
+            None
         };
-        Some(
-            accent_deck_button(
-                SharedString::from(format!("call-deck-send-{}", call.id)),
-                label,
-                Some("⏎"),
-                sending,
-                t,
-            )
-            .on_click(move |_, window, cx| {
-                let _ = bench_send.update(cx, |bench, cx| bench.send(&owner, false, window, cx));
-            })
-            .into_any_element(),
-        )
-    } else if let (Some(tab), true) = (call.tab.as_ref(), chosen.is_empty()) {
-        match takeover_state {
-            Some(TabTakeoverState::Projected) => {
-                let (bench_done, id_done, owner_done, tab_done) = (
-                    bench.clone(),
-                    call.id.clone(),
-                    tab.agent_id.clone(),
-                    tab.tab_id.clone(),
-                );
-                Some(
-                    accent_deck_button(
-                        SharedString::from(format!("call-deck-done-{}", call.id)),
-                        t!("Done, hand back to @{name}", name = call.asker.name),
-                        Some("⏎"),
-                        sending,
-                        t,
-                    )
-                    .on_click(move |_, _, cx| {
-                        let _ = bench_done.update(cx, |bench, cx| {
-                            bench.finish_takeover(Some(&id_done), &owner_done, &tab_done, cx)
-                        });
-                    })
-                    .into_any_element(),
-                )
-            }
-            _ => {
-                let (bench_take, id_take) = (bench.clone(), call.id.clone());
-                Some(
-                    accent_deck_button(
-                        SharedString::from(format!("call-deck-take-{}", call.id)),
-                        t!("Take over live").to_owned(),
-                        Some("⏎"),
-                        sending,
-                        t,
-                    )
-                    .on_click(move |_, _, cx| {
-                        let _ = bench_take
-                            .update(cx, |bench, cx| bench.take_over_call_tab(&id_take, cx));
-                    })
-                    .into_any_element(),
-                )
-            }
-        }
-    } else if names_simulator(call) && chosen.is_empty() {
-        let (bench_open, id_open) = (bench.clone(), call.id.clone());
-        Some(
-            accent_deck_button(
-                SharedString::from(format!("call-deck-simulator-{}", call.id)),
-                t!("Open simulator").to_owned(),
-                Some("⏎"),
-                sending,
-                t,
-            )
-            .on_click(move |_, _, cx| {
-                let _ = bench_open.update(cx, |bench, cx| bench.open_call_front(&id_open, cx));
-            })
-            .into_any_element(),
-        )
-    } else if let Some(opt) = active_opt.as_ref() {
-        let short = short_option_label(opt);
-        let (bench_go, id_go) = (bench.clone(), call.id.clone());
-        let label = t!("Go with {label}", label = short);
-        Some(
-            accent_deck_button(
-                SharedString::from(format!("call-deck-go-{}", call.id)),
-                label,
-                Some("⏎"),
-                sending,
-                t,
-            )
-            .on_click(move |_, _, cx| {
-                let _ = bench_go.update(cx, |bench, cx| {
-                    bench.commit_deck_pick(&id_go, cx);
-                });
-            })
-            .into_any_element(),
-        )
-    } else {
-        None
-    };
 
-    div()
-        .flex_none()
-        .w_full()
-        .min_w_0()
-        .pt(px(10.))
-        .pb(px(10.))
-        .flex()
-        .items_center()
-        .justify_end()
-        .gap(px(8.))
-        .children(later)
-        .children(main_btn)
+    Some(
+        div()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .pt(px(10.))
+            .pb(px(10.))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.))
+            .children(later)
+            .children(main_btn),
+    )
 }
 
 /// Puts the call off to the next deck; a snoozed call has none.
@@ -293,7 +266,6 @@ pub(super) fn later_button(
                 let _ = page.update(cx, |page, cx| page.snooze_to_next_deck(&id, cx));
             })
             .child(t!("Later"))
-            .child(kbd_chip("S", false, t))
             .into_any_element(),
     )
 }
@@ -308,7 +280,6 @@ pub(super) fn names_simulator(call: &PersonCall) -> bool {
 pub(super) fn accent_deck_button(
     id: SharedString,
     label: String,
-    kbd: Option<&str>,
     disabled: bool,
     t: &Tokens,
 ) -> BaseButton {
@@ -328,7 +299,6 @@ pub(super) fn accent_deck_button(
         .disabled(disabled)
         .when(!disabled, |b| b.hover(move |s| s.bg(hover)))
         .child(div().min_w_0().truncate().child(label))
-        .children(kbd.map(|k| kbd_chip(k, true, t)))
 }
 
 #[cfg(test)]

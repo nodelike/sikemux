@@ -406,6 +406,8 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
         Entry::Edited { call: edited, .. } => {
             call.title = edited.title;
             call.question = edited.question;
+            call.context = edited.context;
+            call.against = edited.against;
             call.options = edited.options;
             call.pick = edited.pick;
             call.page = edited.page;
@@ -473,6 +475,8 @@ fn edited(call: &PersonCall, now: &PersonCall) -> bool {
     (
         &call.title,
         &call.question,
+        &call.context,
+        &call.against,
         &call.options,
         &call.pick,
         &call.page,
@@ -482,6 +486,8 @@ fn edited(call: &PersonCall, now: &PersonCall) -> bool {
     ) != (
         &now.title,
         &now.question,
+        &now.context,
+        &now.against,
         &now.options,
         &now.pick,
         &now.page,

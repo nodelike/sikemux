@@ -23,6 +23,31 @@ enum Piece {
     Marked,
 }
 
+/// Where the first sentence of `line` ends when another sentence follows it, outside inline code.
+pub fn first_sentence_end(line: &str) -> Option<usize> {
+    let mut in_code = false;
+    for (at, ch) in line.char_indices() {
+        match ch {
+            '`' => in_code = !in_code,
+            '.' | '?' | '!' if !in_code => {
+                let end = at + ch.len_utf8();
+                let after = line.get(end..).unwrap_or_default();
+                let next = after.trim_start();
+                let spaced = after.len() > next.len();
+                let starts_sentence = next.chars().next().is_some_and(|first| {
+                    !first.is_lowercase() && first.is_alphanumeric()
+                        || matches!(first, '*' | '`' | '@' | '[')
+                });
+                if spaced && starts_sentence {
+                    return Some(end);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// What to leave out of `text`, each a byte range and how many sentences it holds: in each
 /// paragraph or list item that holds a source `sources` found (it answers `None` for a link that is
 /// no source, and whether what a source names was found), every sentence of plain words with no
