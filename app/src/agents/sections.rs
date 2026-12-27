@@ -383,8 +383,8 @@ impl Element for Glides {
 }
 
 /// Scrolls the list so a section just opened at `bounds` shows its heading and first rows,
-/// heading at the top, when they are out of view; answers whether they show or the list
-/// scrolls no further. The sections glide there unless motion is reduced.
+/// heading at the top, when they are out of view; answers whether they show, or, with motion
+/// reduced, the list scrolls no further. The sections glide there unless motion is reduced.
 fn reveal(
     handle: &ScrollHandle,
     bounds: Bounds<Pixels>,
@@ -395,15 +395,15 @@ fn reveal(
     let view = handle.bounds();
     let top = f32::from(bounds.top() - view.top()) - EDGE_FADE;
     let room = f32::from(view.size.height) - 2. * EDGE_FADE;
-    let wanted = REVEAL.min(room).min(bounds.size.height.into());
-    if top >= 0. && top + wanted <= room {
+    if top >= 0. && top + REVEAL.min(room) <= room {
         return true;
     }
     let offset = handle.offset();
     let lowest = -f32::from(handle.max_offset().y);
     let y = (f32::from(offset.y) - top).clamp(lowest.min(0.), 0.);
+    // Still, the rows are laid out whole, so a list that scrolls no further never will.
     if (y - f32::from(offset.y)).abs() < LANDS_WITHIN {
-        return true;
+        return still;
     }
     handle.set_offset(point(offset.x, px(y)));
     if !still {
