@@ -792,7 +792,7 @@ pub(crate) async fn restart_untracked(
         super::yolo_policy::enforce_launch(core, &launch.cwd, plan.permission_mode);
     launch.permission_mode = clamped_mode;
     core.chats().resets.cancel(&plan.agent_id);
-    core.chats().stop(&plan.agent_id);
+    core.chats().stop_and_wait(&plan.agent_id).await;
     let origin = chat::Origin {
         started_by: plan.started_by,
         launcher,
@@ -819,7 +819,7 @@ pub(crate) async fn restart_untracked(
 pub(crate) async fn start_asked(core: &Arc<Core>, params: StartParams) -> CoreResult<()> {
     let waiting = (core.chats().running(&params.agent_id)).is_ok_and(|chat| chat.unstarted());
     if params.again && waiting {
-        core.chats().stop(&params.agent_id);
+        core.chats().stop_and_wait(&params.agent_id).await;
     }
     start_saved(core, &params.agent_id, params.waits_for_person).await
 }
@@ -885,7 +885,7 @@ pub(crate) async fn wake_chat(core: &Arc<Core>, agent_id: String) -> CoreResult<
             let _ = core
                 .workspaces()
                 .edit_agent(&agent_id, |agent| agent.resume_id = None);
-            core.chats().stop(&agent_id);
+            core.chats().stop_and_wait(&agent_id).await;
             wake_chat_once(core, &agent_id).await
         }
         Err(error) => Err(error),

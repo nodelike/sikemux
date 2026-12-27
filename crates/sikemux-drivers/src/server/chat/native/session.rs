@@ -339,6 +339,12 @@ pub trait Backend: Sized + Send {
         None
     }
 
+    /// Stops the agent process and waits until it has exited, releasing any session locks
+    /// before another process opens the same thread.
+    fn stop(self) -> impl std::future::Future<Output = ()> + Send {
+        async {}
+    }
+
     /// Lets go of the agent without stopping it, answering with what a core
     /// that takes it up needs: this side's state as plain data, and the
     /// agent's process. On failure the agent is stopped.

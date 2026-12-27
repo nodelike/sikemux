@@ -2762,3 +2762,199 @@ fn pre_turn_radar_runs_only_on_raw_user_messages() {
     assert!(!is_raw_user_message(&make(true, "/compact")));
     assert!(!is_raw_user_message(&make(true, "   ")));
 }
+
+static ACTIVE_WRITER_HELD: AtomicBool = AtomicBool::new(false);
+static ACTIVE_WRITER_STOP_AWAITED: AtomicBool = AtomicBool::new(false);
+
+struct ActiveWriterRebindBackend {
+    sink: Sink,
+    owns_lock: bool,
+}
+
+impl Backend for ActiveWriterRebindBackend {
+    type Reply = Value;
+
+    async fn start(
+        launch: &ChatLaunch,
+        _brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let session_id = launch
+            .resume_id
+            .clone()
+            .unwrap_or_else(|| "01a2b48b-fb60-79f3-8aa0-98e5e04a29c5".to_owned());
+        if ACTIVE_WRITER_HELD
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(format!("thread {session_id} already has an active writer"));
+        }
+        Ok((
+            Self {
+                sink,
+                owns_lock: true,
+            },
+            Opened {
+                session_id,
+                capabilities: json!({}),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, _turn: u64, _prompt: Prompt) -> Result<(), String> {
+        self.sink.broke("transport closed".to_owned());
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn stop(mut self) {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        if self.owns_lock {
+            self.owns_lock = false;
+            ACTIVE_WRITER_HELD.store(false, Ordering::Release);
+            ACTIVE_WRITER_STOP_AWAITED.store(true, Ordering::Release);
+        }
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn rebind_awaits_backend_stop_before_resuming_same_thread() {
+    ACTIVE_WRITER_HELD.store(false, Ordering::Release);
+    ACTIVE_WRITER_STOP_AWAITED.store(false, Ordering::Release);
+
+    let thread_id = "01a2b48b-fb60-79f3-8aa0-98e5e04a29c5";
+    let launch = ChatLaunch {
+        agent_id: "agent-codex-rebind".to_owned(),
+        provider: "codex".to_owned(),
+        program: std::path::PathBuf::from("codex"),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        cwd: std::path::PathBuf::from("/tmp"),
+        permission_mode: PermissionMode::Bypass,
+        model: None,
+        model_provider: None,
+        effort: None,
+        resume_id: Some(thread_id.to_owned()),
+        mcp_servers: Vec::new(),
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+
+    let tx = chat.clone();
+    tokio::spawn(async move {
+        let _ = tx.send(ChatCommand::Prompt {
+            message_id: Some("m1".to_owned()),
+            text: "trigger broken transport".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::of(true),
+        });
+    });
+
+    let outcome = run::<ActiveWriterRebindBackend>(
+        chat.clone(),
+        launch,
+        &mut rx,
+        Begin::Start {
+            rebind: None,
+            notice: None,
+        },
+    )
+    .await
+    .expect("first run should finish with Outcome::Rebind");
+
+    let rebind = match outcome {
+        Outcome::Rebind(rebind) => rebind,
+        _ => panic!("expected Outcome::Rebind when transport breaks"),
+    };
+    assert_eq!(rebind.launch.resume_id.as_deref(), Some(thread_id));
+    assert!(
+        ACTIVE_WRITER_STOP_AWAITED.load(Ordering::Acquire),
+        "session::run must await Backend::stop before returning Outcome::Rebind"
+    );
+    assert!(
+        !ACTIVE_WRITER_HELD.load(Ordering::Acquire),
+        "writer lock must already be released before the replacement starts"
+    );
+
+    // Immediately starting the replacement on the same thread succeeds cleanly.
+    let next_launch = rebind.launch.clone();
+    drop(chat);
+    let (chat2, mut rx2) = Chat::for_test(next_launch.clone(), true);
+    let task = tokio::spawn(async move {
+        run::<ActiveWriterRebindBackend>(
+            chat2,
+            next_launch,
+            &mut rx2,
+            Begin::Start {
+                rebind: Some(rebind),
+                notice: None,
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !ACTIVE_WRITER_HELD.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("replacement backend should acquire the thread writer lock immediately");
+    task.abort();
+    let _ = task.await;
+    ACTIVE_WRITER_HELD.store(false, Ordering::Release);
+}

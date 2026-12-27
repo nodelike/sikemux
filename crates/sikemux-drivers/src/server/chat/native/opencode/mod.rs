@@ -837,6 +837,25 @@ impl Backend for Opencode {
         self.process.pid()
     }
 
+    async fn stop(self) {
+        let Self {
+            process,
+            reading,
+            driver,
+            events,
+            catalog: _,
+            model: _,
+            effort: _,
+            mode: _,
+            commands: _,
+            permission_mode: _,
+        } = self;
+        drop(events);
+        drop(reading);
+        drop(driver);
+        process.stop().await;
+    }
+
     async fn release(self) -> Result<(Value, Released), String> {
         let Self {
             process,

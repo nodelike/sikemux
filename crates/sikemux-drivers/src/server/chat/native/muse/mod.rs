@@ -927,6 +927,23 @@ impl Backend for Muse {
         self.host.process.pid()
     }
 
+    async fn stop(self) {
+        let Self {
+            host,
+            launch: _,
+            kept: _,
+        } = self;
+        let Host {
+            process,
+            driver,
+            reading,
+            session_tools: _,
+        } = host;
+        drop(reading);
+        drop(driver);
+        process.stop().await;
+    }
+
     async fn release(self) -> Result<(Value, Released), String> {
         let Self {
             host,

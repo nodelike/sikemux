@@ -1225,6 +1225,28 @@ impl Backend for Claude {
         self.running.process.pid()
     }
 
+    async fn stop(self) {
+        let Self {
+            running,
+            launch: _,
+            shared: _,
+            kept: _,
+            sink: _,
+            note_asked: _,
+        } = self;
+        let Running {
+            process,
+            control,
+            asking: _,
+            apps: _,
+            reading,
+            task_stops: _,
+        } = running;
+        drop(reading);
+        drop(control);
+        process.stop().await;
+    }
+
     async fn release(self) -> Result<(Value, Released), String> {
         let Self {
             launch: _,

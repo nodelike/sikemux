@@ -620,19 +620,34 @@ impl Chats {
             .retain(|resting| resting.agent_id != agent_id);
     }
 
-    /// Whether the agent had a chat to stop. Its feed rests, so the clients reading it hear the
-    /// chat when it starts again on its session.
-    pub fn stop(&self, agent_id: &str) -> bool {
+    fn stop_task(&self, agent_id: &str) -> Option<Option<tokio::task::JoinHandle<()>>> {
         let chat = {
             let mut chats = self.chats.locked();
-            let Some(chat) = chats.remove(agent_id) else {
-                return false;
-            };
+            let chat = chats.remove(agent_id)?;
             self.push_resting(&chat);
             chat
         };
-        Self::halt(&chat);
+        let task = Self::halt(&chat);
         self.shelve(&chat);
+        Some(task)
+    }
+
+    /// Whether the agent had a chat to stop. Its feed rests, so the clients reading it hear the
+    /// chat when it starts again on its session.
+    pub fn stop(&self, agent_id: &str) -> bool {
+        self.stop_task(agent_id).is_some()
+    }
+
+    /// Stops the chat and waits briefly for its aborted task to finish tearing down the old agent
+    /// process before a replacement starts on the same session.
+    pub async fn stop_and_wait(&self, agent_id: &str) -> bool {
+        const STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+        let Some(task) = self.stop_task(agent_id) else {
+            return false;
+        };
+        if let Some(task) = task {
+            let _ = tokio::time::timeout(STOP_SETTLE, task).await;
+        }
         true
     }
 

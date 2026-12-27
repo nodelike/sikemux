@@ -922,7 +922,7 @@ async fn restart(
     if let Some(chat) = core.chats().get(&agent_id) {
         core.workspaces()
             .note_stopping(chat.agent_id(), chat.current_now());
-        core.chats().stop(&agent_id);
+        core.chats().stop_and_wait(&agent_id).await;
     }
     crate::server::workspace::update_agent(
         core,
