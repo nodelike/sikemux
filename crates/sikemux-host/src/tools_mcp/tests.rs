@@ -2215,7 +2215,7 @@ fn gateway_declarations_mark_antigravity_always_load_and_parse_json_string_argum
 
 #[test]
 fn gateway_list_does_not_block_on_core_ipc_and_resolves_simulator_lazily() {
-    let offer = Offer::new(None, None, None, false, true, true, true);
+    let offer = Offer::new(None, None, None, None, false, true, true, true);
     let fail_on_ipc = |method: &str, _params: &Value| -> Result<Value, String> {
         panic!("gateway tools/list must not block on core IPC ({method})");
     };

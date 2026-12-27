@@ -1012,6 +1012,116 @@ pub(crate) fn propose_project_apply(
     ))
 }
 
+/// Blocking human approval card for Tier B `org.apply` and `org.project.access` plans.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn propose_org_apply(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    method: &str,
+    agent_tool: &str,
+    scope_badge: &str,
+    summary: &str,
+    seat_delta: i64,
+    diff_lines: &[String],
+    warnings: &[String],
+    arguments: Value,
+    caller: Caller,
+) -> Result<Value, String> {
+    let agent_id = request
+        .agent_id
+        .clone()
+        .ok_or("this tool needs the calling agent's id")?;
+    let args_hash = hash_arguments(&arguments);
+    let dedup_key = ApprovalDedupKey {
+        agent_id: agent_id.clone(),
+        plugin: "org".to_owned(),
+        method: method.to_owned(),
+        args_hash: args_hash.clone(),
+    };
+    if has_duplicate_open_approval(core, &dedup_key) {
+        return Ok(json!(
+            "An identical org plan approval request is already open for the person. Stop here and end your turn without retrying: their decision comes to you as a message."
+        ));
+    }
+
+    let mut lines = vec![
+        format!("Scope: {scope_badge}"),
+        "Risk: Tier B — Org Governance Approval".to_owned(),
+        format!(
+            "Summary: {}",
+            crate::text::clipped(&crate::text::one_line(summary), 180)
+        ),
+    ];
+    if seat_delta != 0 {
+        let sign = if seat_delta > 0 { "+" } else { "" };
+        lines.push(format!("Seat impact: {sign}{seat_delta} seat(s)"));
+    }
+    for warning in warnings.iter().take(6) {
+        lines.push(format!(
+            "Warning: {}",
+            crate::text::clipped(&crate::text::one_line(warning), 180)
+        ));
+    }
+    for (idx, line) in diff_lines.iter().take(12).enumerate() {
+        lines.push(format!(
+            "{}. {}",
+            idx + 1,
+            crate::text::clipped(&crate::text::one_line(line), 180)
+        ));
+    }
+    if diff_lines.len() > 12 {
+        lines.push(format!(
+            "... and {} more operation(s).",
+            diff_lines.len() - 12
+        ));
+    }
+
+    let header = format!("Approve org change plan ({})", diff_lines.len());
+    let text = lines.join("\n");
+    let choices = vec![
+        QuestionChoice {
+            label: "Apply plan".into(),
+            detail: Some("Apply these organization changes now".into()),
+            picture: None,
+            recommended: false,
+        },
+        QuestionChoice {
+            label: "Refuse".into(),
+            detail: Some("Do not apply any changes".into()),
+            picture: None,
+            recommended: false,
+        },
+    ];
+
+    let exact_call_token =
+        issue_exact_call_token(core, &agent_id, "org", method, Some(agent_tool), &arguments)?;
+    let approval = Approval {
+        plugin: "org".to_owned(),
+        method: method.to_owned(),
+        direct: false,
+        agent_tool: Some(agent_tool.to_owned()),
+        agent_id: Some(agent_id.clone()),
+        args_hash: Some(args_hash),
+        budget: None,
+        exact_call_token: Some(exact_call_token),
+        does: vec![Does::Approve, Does::Decline],
+        held: Some(Arc::new(Held { arguments, caller })),
+    };
+    questions::put_to_person(
+        core,
+        &agent_id,
+        &request.project,
+        header,
+        text,
+        choices,
+        approval,
+    )?;
+    core.changed(What::View);
+    Ok(json!(
+        "This org change plan requires the person's confirmation (Tier B) and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
+    ))
+}
+
 /// A push or land waiting on the person: the call, and the commit its card showed.
 #[derive(Serialize, Deserialize)]
 struct HeldPush {
@@ -1524,6 +1634,24 @@ pub(crate) async fn settle(
                 as_caller(
                     held.caller.clone(),
                     super::project_mgmt::execute_approved_apply(core, agent_id, &held.arguments),
+                )
+                .await?
+            } else if plugin == "org" && method == "org.apply" {
+                let agent_id = approval.agent_id.as_deref().unwrap_or_default();
+                as_caller(
+                    held.caller.clone(),
+                    super::org_ops::execute_approved_apply(core, agent_id, &held.arguments),
+                )
+                .await?
+            } else if plugin == "org" && method == "org.project.access" {
+                let agent_id = approval.agent_id.as_deref().unwrap_or_default();
+                as_caller(
+                    held.caller.clone(),
+                    super::org_ops::execute_approved_project_access_apply(
+                        core,
+                        agent_id,
+                        &held.arguments,
+                    ),
                 )
                 .await?
             } else if plugin == "agent" && method == "agent.spawn" {

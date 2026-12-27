@@ -113,6 +113,7 @@ mod left_behind;
 mod lifecycle;
 mod line;
 mod long_watch;
+pub(crate) mod org_ops;
 pub(crate) mod project_mgmt;
 pub use sikemux_chat::server::mcp_apps;
 pub(crate) use sikemux_repo::server::listed;
@@ -669,6 +670,7 @@ impl ServerCore for Core {
                     exact_call_auth: sikemux_trust::ExactCallAuthGate::new(),
                     mcp_discovery: mcp_discovery::McpDiscoveryIndex::default(),
                     org_catalog_sync: org_catalog::sync::CatalogSync::default(),
+                    org_ops: org_ops::OrgOps::default(),
                     project_mgmt: project_mgmt::ProjectMgmt::default(),
                     work_graph: work_graph::WorkGraph::new(data_dir),
                 }) as sikemux_kernel::Parts,

@@ -116,4 +116,12 @@ pub const HARNESS_METHODS: &[&str] = &[
     "project.plan",
     "project.apply",
     "project.undo",
+    "org.roster",
+    "org.groups",
+    "org.members",
+    "org.grants",
+    "org.requests",
+    "org.plan",
+    "org.apply",
+    "org.project.access",
 ];

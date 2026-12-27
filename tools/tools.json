@@ -22,7 +22,8 @@
     {"name": "bug", "description": "Sikemux diagnostics; report only when asked."},
     {"name": "mod", "description": "Read or atomically edit project Mod collections with undo."},
     {"name": "theme", "description": "Inspect or restyle Sikemux's own UI when asked."},
-    {"name": "project", "description": "Plan-first Space/Org project management (Space @Chief only)."}
+    {"name": "project", "description": "Plan-first Space/Org project management (Space @Chief only)."},
+    {"name": "org", "description": "Org governance: groups, members, grants, requests, plan/apply."}
   ],
   "tools": [
     {
@@ -2192,6 +2193,123 @@
         "batchUndoToken": {"type": "string", "minLength": 1, "maxLength": 128}
       },
       "required": ["batchUndoToken"]
+    },
+    {
+      "name": "org_roster",
+      "row": {"verb": "list", "kind": "read", "icon": "briefcase", "target": ["org roster"]},
+      "method": "org.roster",
+      "offered": "org_space_chief",
+      "description": "Org summary, role, seats, counts, capabilities.",
+      "properties": {},
+      "required": []
+    },
+    {
+      "name": "org_groups",
+      "row": {"verb": "list", "kind": "read", "icon": "agents", "target": ["{groupId}", "org groups"]},
+      "method": "org.groups",
+      "offered": "org_space_chief",
+      "description": "List org groups or inspect one by groupId.",
+      "properties": {
+        "groupId": {"type": "string", "minLength": 1, "maxLength": 128}
+      },
+      "required": []
+    },
+    {
+      "name": "org_members",
+      "row": {"verb": "list", "kind": "read", "icon": "user", "target": ["org members"]},
+      "method": "org.members",
+      "offered": "org_space_chief",
+      "description": "List org members and optional pending invites.",
+      "properties": {
+        "includeInvites": {"type": "boolean"}
+      },
+      "required": []
+    },
+    {
+      "name": "org_grants",
+      "row": {"verb": "list", "kind": "read", "icon": "check", "target": ["{projectId}", "{groupId}", "{memberId}", "org grants"]},
+      "method": "org.grants",
+      "offered": "org_space_chief",
+      "description": "List grants by projectId, groupId, or memberId.",
+      "properties": {
+        "projectId": {"type": "string", "minLength": 1, "maxLength": 128},
+        "groupId": {"type": "string", "minLength": 1, "maxLength": 128},
+        "memberId": {"type": "string", "minLength": 1, "maxLength": 128}
+      },
+      "required": []
+    },
+    {
+      "name": "org_requests",
+      "row": {"verb": "list", "kind": "read", "icon": "board", "target": ["{status}", "org requests"]},
+      "method": "org.requests",
+      "offered": "org_space_chief",
+      "description": "List project and repo requests.",
+      "properties": {
+        "status": {"type": "string", "enum": ["pending", "approved", "rejected", "denied", "cancelled", "all"]},
+        "kind": {"type": "string", "enum": ["all", "project", "repo", "create_project", "attach_repo", "access_project"]},
+        "mine": {"type": "boolean"}
+      },
+      "required": []
+    },
+    {
+      "name": "org_plan",
+      "row": {"verb": "plan", "kind": "read", "icon": "briefcase", "target": ["{summary}", "org changes"]},
+      "method": "org.plan",
+      "offered": "org_space_chief",
+      "description": "Validate ops, tier, blast radius, and diff before apply.",
+      "properties": {
+        "summary": {"type": "string", "maxLength": 200},
+        "ops": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "description": "Org ops (group_*, grant_*, *_request_*, invite_*, member_*, project_break_glass)",
+          "items": {"type": "object"}
+        }
+      },
+      "required": ["ops"]
+    },
+    {
+      "name": "org_apply",
+      "row": {"verb": "apply", "kind": "edit", "icon": "briefcase", "target": ["{planId}", "org plan"]},
+      "method": "org.apply",
+      "offered": "org_space_chief",
+      "description": "Execute planId (Tier B blocks on human approval).",
+      "properties": {
+        "planId": {"type": "string", "minLength": 1, "maxLength": 128},
+        "stateRevision": {"type": "string", "minLength": 1, "maxLength": 128}
+      },
+      "required": ["planId", "stateRevision"]
+    },
+    {
+      "name": "org_project_access",
+      "row": {"verb": "manage", "kind": "edit", "icon": "briefcase", "target": ["{op}", "project org access"]},
+      "method": "org.project.access",
+      "offered": "org_project_chief",
+      "gatewayOnly": true,
+      "description": "Org-linked project access: directory lookup, own grants/requests/sheds, request filing, own-project grant plan/apply.",
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": ["directory", "grants", "requests", "sheds", "request_access", "request_repo", "plan", "apply"]
+        },
+        "query": {"type": "string", "maxLength": 120},
+        "kind": {"type": "string", "enum": ["groups", "members", "both", "all", "project", "repo", "create_project", "attach_repo", "access_project"]},
+        "status": {"type": "string", "enum": ["pending", "approved", "rejected", "denied", "cancelled", "all"]},
+        "target": {"type": "string", "maxLength": 256},
+        "requestedRole": {"type": "string", "enum": ["viewer", "contributor", "lead"]},
+        "reason": {"type": "string", "maxLength": 500},
+        "summary": {"type": "string", "maxLength": 200},
+        "ops": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {"type": "object"}
+        },
+        "planId": {"type": "string", "minLength": 1, "maxLength": 128},
+        "stateRevision": {"type": "string", "minLength": 1, "maxLength": 128}
+      },
+      "required": ["op"]
     }
   ]
 }

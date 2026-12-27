@@ -161,13 +161,13 @@ impl AutoClassifier {
                 {
                     self.breaker.reset(&candidate.agent_id);
                     (
-                            ClassifierTier::CircuitBreaker,
-                            ClassifierDecision::Escalate,
-                            "circuit_breaker".to_owned(),
-                            format!(
-                                "3 consecutive blocked actions ({category}); pausing and escalating to human."
-                            ),
-                        )
+                        ClassifierTier::CircuitBreaker,
+                        ClassifierDecision::Escalate,
+                        "circuit_breaker".to_owned(),
+                        format!(
+                            "3 consecutive blocked actions ({category}); pausing and escalating to human."
+                        ),
+                    )
                 } else {
                     (
                         ClassifierTier::Tier0Deterministic,
@@ -554,7 +554,15 @@ pub(crate) async fn gate_harness_call(
 }
 
 fn has_builtin_human_approval(core: &Core, request: &HarnessRequest) -> bool {
-    if request.method == "mail.send" || request.method == "project.apply" {
+    if request.method == "mail.send"
+        || request.method == "project.apply"
+        || request.method == "org.apply"
+        || (request.method == "org.project.access"
+            && matches!(
+                request.params.get("op").and_then(Value::as_str),
+                Some("apply")
+            ))
+    {
         return true;
     }
     if request.method == "plugins.call" {

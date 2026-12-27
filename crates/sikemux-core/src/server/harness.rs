@@ -25,9 +25,9 @@ use tokio::time::Instant;
 use crate::cli::protocol::{
     validate_harness, HarnessRequest, ADVISOR_OFFERED_METHOD, COMMIT_FOOTER_METHOD,
     COMMIT_MADE_METHOD, CORE_REPLY_TIMEOUT, GH_MERGE_METHOD, GH_RUN_METHOD, GIT_CREDENTIAL_METHOD,
-    GIT_GUARD_METHOD, GIT_OUTBOX_METHOD, OUTSIDE_CALL_METHOD, OUTSIDE_SIGN_IN_METHOD,
-    OUTSIDE_SIGN_IN_WAIT_METHOD, PLUGINS_CHANGED_METHOD, PROJECT_OFFERED_METHOD,
-    TOOLS_MANIFEST_METHOD,
+    GIT_GUARD_METHOD, GIT_OUTBOX_METHOD, ORG_OFFERED_METHOD, OUTSIDE_CALL_METHOD,
+    OUTSIDE_SIGN_IN_METHOD, OUTSIDE_SIGN_IN_WAIT_METHOD, PLUGINS_CHANGED_METHOD,
+    PROJECT_OFFERED_METHOD, TOOLS_MANIFEST_METHOD,
 };
 use crate::harness::command::{command_cwd, command_label, command_task_id, COMMAND_TASK_PREFIX};
 #[cfg(unix)]
@@ -159,9 +159,13 @@ impl State {
                     return Ok(run.execution_id.clone());
                 }
                 if self.journals.mentions_task(project, task_id) {
-                    return Err(format!("Process {task_id} was started earlier, but its run is gone: it ended a while ago or was stopped with Quit and Stop Everything. Start it again with process_start."));
+                    return Err(format!(
+                        "Process {task_id} was started earlier, but its run is gone: it ended a while ago or was stopped with Quit and Stop Everything. Start it again with process_start."
+                    ));
                 }
-                Err(format!("Process {task_id} has not been started; call workspace_inspect to see the runs Sikemux knows about, or start it with process_start"))
+                Err(format!(
+                    "Process {task_id} has not been started; call workspace_inspect to see the runs Sikemux knows about, or start it with process_start"
+                ))
             }
         }
     }
@@ -171,7 +175,9 @@ impl State {
             return Ok(spec.clone());
         }
         if self.journals.mentions_task(project, task_id) {
-            return Err(format!("Process {task_id} was started earlier, but its run and command are gone; start it again with command"));
+            return Err(format!(
+                "Process {task_id} was started earlier, but its run and command are gone; start it again with command"
+            ));
         }
         Err(format!(
             "Process {task_id} has not been started; start it with command"
@@ -1204,6 +1210,31 @@ async fn dispatch(
         "project.undo" => DispatchOutcome::Pending(Box::pin(async move {
             super::project_mgmt::tool_undo(core, &request).await
         })),
+        ORG_OFFERED_METHOD => DispatchOutcome::Ready(super::org_ops::tool_offered(core, &request)),
+        "org.roster" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_roster(core, &request).await
+        })),
+        "org.groups" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_groups(core, &request).await
+        })),
+        "org.members" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_members(core, &request).await
+        })),
+        "org.grants" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_grants(core, &request).await
+        })),
+        "org.requests" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_requests(core, &request).await
+        })),
+        "org.plan" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_plan(core, &request).await
+        })),
+        "org.apply" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_apply(core, &request).await
+        })),
+        "org.project.access" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_project_access(core, &request).await
+        })),
         "sikemux.drive" => {
             DispatchOutcome::Pending(Box::pin(
                 async move { code_mode::run(core, &request).await },
@@ -1484,7 +1515,20 @@ fn check_egress_taint(
         "mail.send" => {
             core.space().taint().check_egress(agent_id, "mail_send")?;
         }
-        "project.apply" | "project.undo" if core.space().taint().state(agent_id).read_untrusted => {
+        "project.apply" | "project.undo" | "org.apply"
+            if core.space().taint().state(agent_id).read_untrusted =>
+        {
+            return Err(format!(
+                "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `{method}`."
+            ));
+        }
+        "org.project.access"
+            if core.space().taint().state(agent_id).read_untrusted
+                && matches!(
+                    params.get("op").and_then(Value::as_str),
+                    Some("request_access" | "request_repo" | "apply")
+                ) =>
+        {
             return Err(format!(
                 "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `{method}`."
             ));
