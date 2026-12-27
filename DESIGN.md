@@ -63,11 +63,12 @@ made for other apps.
 - The left rail is Thoughts, then PROJECTS. Hosts live only in the top bar's Devices gauge: a dot
   under strain, no count, faded with one healthy device. Its popover is a glance card,
   one-line device rows and Open Devices, never load tables.
-- A phone signed in to more than one org groups the rail's projects under quiet org headings:
-  the org's logo and name, no hairline, and rows keep their plain folder. A server that can't
-  be reached stays in the list with a hollow ring, one line on what brings it back and its last
-  sync dimmed, never an alarm colour. One org shows no headings. A project the org has put away
-  or stopped sharing keeps its place and its org, with its mark faded, and the row says "View
+- A phone's drawer lists every project once, in the Mac rail's own order and never grouped by
+  org: an org's project wears the org's logo or letter where a personal one has its folder. Rows
+  are 38 points and tree rows 34, touching, so the whole width takes a tap. When a project's
+  server can't be reached the row stays with a hollow ring and a dimmed name, and one line under
+  the list says what brings it back, never an alarm colour. A project the org has put away or
+  stopped sharing keeps its place and its org, with its mark faded, and the row says "View
   only", "Archived" or "Not shared any more" once in tertiary ink.
 - The terminal app's rail follows a project's name with its org's first letter on a chip, faint
   once access is over, then how many repositories it has when there are several and there is

@@ -1,5 +1,8 @@
 package com.nodelike.sikemux.home
 
+import com.nodelike.sikemux.auth.ServerReach
+import com.nodelike.sikemux.auth.ServerSummary
+import com.nodelike.sikemux.auth.reach
 import com.nodelike.sikemux.core.AgentGroup
 import com.nodelike.sikemux.core.AgentShown
 import com.nodelike.sikemux.core.DeviceView
@@ -25,6 +28,18 @@ fun buildSidebarProjects(
         return singleHostSidebarProjects(activeEntry, artifactRefs)
     }
     return unifiedSidebarProjects(hostEntries, artifactRefs)
+}
+
+/** Marks the projects whose every host is on a company server that can't be reached. */
+internal fun List<SidebarProject>.markLastSynced(
+    hostEntries: List<UnifiedHostEntry>,
+    servers: List<ServerSummary>,
+): List<SidebarProject> {
+    val unreachable =
+        servers.filter { !it.isCloud && it.reach == ServerReach.Unreachable }.mapTo(HashSet(), ServerSummary::id)
+    if (unreachable.isEmpty()) return this
+    val cut = hostEntries.filter { it.device.owningServerId in unreachable }.mapTo(HashSet(), UnifiedHostEntry::core)
+    return map { if (cut.containsAll(it.pathsByCore.keys)) it.copy(lastSynced = true) else it }
 }
 
 private fun singleHostSidebarProjects(
@@ -68,12 +83,9 @@ private data class FoldedSidebarGroup(
     val key: String,
     var name: String,
     var org: ProjectOrg?,
-    var primaryRank: Int,
     var primaryChiefCount: Long,
     var hasPrimaryOwner: Boolean,
     var primaryProject: ProjectInfo,
-    val firstHostIndex: Int,
-    val firstProjectIndex: Int,
     val pathsByCore: MutableMap<String, MutableSet<String>>,
     val projectIdsByCore: MutableMap<String, MutableSet<String>>,
     val openAgentIds: MutableSet<String>,
@@ -83,6 +95,7 @@ private data class FoldedSidebarGroup(
     var hasWorking: Boolean,
 )
 
+/** Each host's projects in the order its core sent them, one host after another, as the Mac's rail lists them. */
 private fun unifiedSidebarProjects(
     hosts: List<UnifiedHostEntry>,
     artifactRefs: List<SidebarArtifactRef>,
@@ -90,17 +103,15 @@ private fun unifiedSidebarProjects(
     val groups = mutableListOf<FoldedSidebarGroup>()
     val byFoldKey = HashMap<String, FoldedSidebarGroup>()
 
-    hosts.forEachIndexed { hostIndex, host ->
-        val view = host.view ?: return@forEachIndexed
+    hosts.forEach { host ->
+        val view = host.view ?: return@forEach
         val openByProject = openAgentsByProject(view)
-        view.workspace.shownProjects.forEachIndexed { projectIndex, project ->
+        view.workspace.shownProjects.forEach { project ->
             val projectAgents = openByProject[project.id].orEmpty()
             mergeUnifiedProject(
                 groups = groups,
                 byFoldKey = byFoldKey,
                 hostCore = host.core,
-                hostIndex = hostIndex,
-                projectIndex = projectIndex,
                 project = project,
                 org = view.workspace.orgOf(project),
                 projectAgents = projectAgents,
@@ -108,7 +119,6 @@ private fun unifiedSidebarProjects(
         }
     }
 
-    groups.sortWith(compareBy<FoldedSidebarGroup>({ it.primaryRank }, { it.firstHostIndex }, { it.firstProjectIndex }))
     return groups.map { group -> buildUnifiedSidebarProject(group, hosts, artifactRefs) }
 }
 
@@ -116,22 +126,18 @@ private fun mergeUnifiedProject(
     groups: MutableList<FoldedSidebarGroup>,
     byFoldKey: HashMap<String, FoldedSidebarGroup>,
     hostCore: String,
-    hostIndex: Int,
-    projectIndex: Int,
     project: ProjectInfo,
     org: ProjectOrg?,
     projectAgents: List<AgentShown>,
 ) {
     val foldKey = project.foldKey
     val existing = foldKey?.let(byFoldKey::get)
-    val projectRank = projectStandingRank(project)
     val isOwner = project.chief != null && project.chiefHome == null
     val chiefCount = project.chiefCount ?: 0L
     val needsYou = project.standing == ProjectStanding.NEEDS_YOU
     val working = project.standing == ProjectStanding.AT_WORK
 
     if (existing != null) {
-        if (projectRank < existing.primaryRank) existing.primaryRank = projectRank
         if (isOwner && (!existing.hasPrimaryOwner || chiefCount > existing.primaryChiefCount)) {
             existing.name = project.name
             existing.primaryProject = project
@@ -153,12 +159,9 @@ private fun mergeUnifiedProject(
                 key = key,
                 name = project.name,
                 org = org,
-                primaryRank = projectRank,
                 primaryChiefCount = chiefCount,
                 hasPrimaryOwner = isOwner,
                 primaryProject = project,
-                firstHostIndex = hostIndex,
-                firstProjectIndex = projectIndex,
                 pathsByCore = mutableMapOf(hostCore to linkedSetOf(project.path)),
                 projectIdsByCore = mutableMapOf(hostCore to linkedSetOf(project.id)),
                 openAgentIds = projectAgents.mapTo(LinkedHashSet()) { it.agentId },

@@ -124,7 +124,7 @@ struct HomeSidebarSearchView: View {
                 SidebarProjectTrailing(project: project)
             }
             .padding(.horizontal, 10)
-            .frame(height: 44)
+            .frame(height: HomeSidebarMetrics.rowHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(RowPressStyle())
@@ -162,7 +162,7 @@ struct HomeSidebarSearchView: View {
                 TurnMark(turn: agent.turn, now: now)
             }
             .padding(.horizontal, 10)
-            .frame(height: 44)
+            .frame(height: HomeSidebarMetrics.rowHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(RowPressStyle())
@@ -196,7 +196,7 @@ struct HomeSidebarSearchView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 44)
+            .frame(height: HomeSidebarMetrics.rowHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(RowPressStyle())

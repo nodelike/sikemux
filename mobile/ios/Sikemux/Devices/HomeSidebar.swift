@@ -50,6 +50,8 @@ struct SidebarProject: Identifiable, Hashable {
     let pathsByCore: [String: Set<String>]
     let projectIdsByCore: [String: Set<String>]
     let primaryProject: ProjectInfo?
+    /// Its server can't be reached, so this is how it last stood.
+    var lastSynced = false
 
     var id: String { key }
 }
@@ -99,6 +101,10 @@ struct HomeSidebarData {
 @MainActor
 enum HomeSidebarBuilder {
     static func projects(devices: [PairedDevice], activeCore: String?) -> [SidebarProject] {
+        LastSynced.mark(listed(devices: devices, activeCore: activeCore))
+    }
+
+    private static func listed(devices: [PairedDevice], activeCore: String?) -> [SidebarProject] {
         if let activeCore {
             guard let view = Hub.shared.live(activeCore).view else { return [] }
             let calls = HostCalls.of(activeCore)
@@ -374,25 +380,15 @@ enum HomeSidebarBuilder {
         return .quiet
     }
 
-    private static func standingRank(_ project: ProjectInfo) -> Int {
-        switch project.standing {
-        case .needsYou: 0
-        case .atWork: 1
-        case .atRest, .unknown, nil: 2
-        }
-    }
-
+    /// Each host's projects in the order its core sent them, one host after another, as the Mac's rail lists them.
     private static func unifiedProjects(devices: [PairedDevice]) -> [SidebarProject] {
         struct Group {
             let key: String
             var name: String
             var org: ProjectOrg?
-            var rank: Int
             var chiefCount: Int
             var hasOwner: Bool
             var primaryProject: ProjectInfo
-            let firstHostIndex: Int
-            let firstProjectIndex: Int
             var pathsByCore: [String: Set<String>]
             var projectIdsByCore: [String: Set<String>]
             var openAgentIds: Set<String>
@@ -405,7 +401,7 @@ enum HomeSidebarBuilder {
         var groups: [Group] = []
         var byFoldKey: [String: Int] = [:]
 
-        for (hostIndex, device) in devices.enumerated() {
+        for device in devices {
             guard let view = Hub.shared.live(device.core).view else { continue }
             var openAgentsByProject: [String: [AgentShown]] = [:]
             for agent in view.inbox.agents {
@@ -414,10 +410,9 @@ enum HomeSidebarBuilder {
                 else { continue }
                 openAgentsByProject[projectId, default: []].append(agent)
             }
-            for (projectIndex, project) in view.workspace.shownProjects.enumerated() {
+            for project in view.workspace.shownProjects {
                 let foldKey = project.foldKey
                 let org = view.workspace.org(of: project)
-                let rank = standingRank(project)
                 let projectAgents = openAgentsByProject[project.id] ?? []
                 let openIds = Set(projectAgents.map(\.agentId))
                 let isOwner = project.chief != nil && project.chiefHome == nil
@@ -426,7 +421,6 @@ enum HomeSidebarBuilder {
                 let working = project.standing == .atWork
 
                 if let foldKey, let existingIdx = byFoldKey[foldKey] {
-                    if rank < groups[existingIdx].rank { groups[existingIdx].rank = rank }
                     if isOwner && (!groups[existingIdx].hasOwner || chiefCount > groups[existingIdx].chiefCount) {
                         groups[existingIdx].name = project.name
                         groups[existingIdx].primaryProject = project
@@ -447,12 +441,9 @@ enum HomeSidebarBuilder {
                         key: key,
                         name: project.name,
                         org: org,
-                        rank: rank,
                         chiefCount: chiefCount,
                         hasOwner: isOwner,
                         primaryProject: project,
-                        firstHostIndex: hostIndex,
-                        firstProjectIndex: projectIndex,
                         pathsByCore: [device.core: [project.path]],
                         projectIdsByCore: [device.core: [project.id]],
                         openAgentIds: openIds,
@@ -467,9 +458,6 @@ enum HomeSidebarBuilder {
             }
         }
 
-        groups.sort {
-            ($0.rank, $0.firstHostIndex, $0.firstProjectIndex) < ($1.rank, $1.firstHostIndex, $1.firstProjectIndex)
-        }
         let asksTargets = asksDevices(devices)
         return groups.map { group in
             let asksCount = asksTargets.reduce(0) { sum, device in
@@ -608,7 +596,10 @@ struct SidebarProjectTrailing: View {
                     }
                 }
             }
-            if project.standing != .quiet || !project.crew.isEmpty {
+            if project.lastSynced, project.standing != .quiet {
+                LastSyncedRing().frame(width: 16, height: 16)
+            }
+            if project.standing != .quiet || !project.crew.isEmpty || project.lastSynced {
                 standingMark
                     .frame(minWidth: 22, alignment: .trailing)
             }
@@ -634,12 +625,17 @@ struct SidebarProjectTrailing: View {
             Dot(color: palette.accent, size: 7)
                 .frame(width: 16, height: 16)
         case .quiet:
-            EmptyView()
+            if project.lastSynced {
+                LastSyncedRing().frame(width: 16, height: 16)
+            }
         }
     }
 }
 
-private enum HomeSidebarMetrics {
+enum HomeSidebarMetrics {
+    /// Rows touch, so each is as tall as its tap target.
+    static let rowHeight: CGFloat = 38
+    static let treeChildRowHeight: CGFloat = 34
     static let glide: Animation = .timingCurve(0.22, 0.9, 0.24, 1, duration: 0.34)
     static let maxDrawerWidth: CGFloat = 340
     static let edgeWidth: CGFloat = 28
@@ -897,9 +893,9 @@ struct HomeSidebarOverlay<Content: View>: View {
                     )
                 }
 
-                SidebarOrgs(projects: data.projects) { project, underHeading in
+                ForEach(data.projects) { project in
                     let selected = data.selectedProjectKey == project.key
-                    projectRow(project, selected: selected, plain: underHeading)
+                    projectRow(project, selected: selected)
                     if selected {
                         treeChildren(
                             agentsCount: project.agentCount,
@@ -908,6 +904,7 @@ struct HomeSidebarOverlay<Content: View>: View {
                         )
                     }
                 }
+                if data.projects.contains(where: \.lastSynced) { LastSyncedNote() }
 
                 if !data.hosts.isEmpty {
                     hostsHeader
@@ -944,7 +941,7 @@ struct HomeSidebarOverlay<Content: View>: View {
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 44)
+            .frame(height: HomeSidebarMetrics.rowHeight)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(selected ? palette.active : .clear)
@@ -957,7 +954,7 @@ struct HomeSidebarOverlay<Content: View>: View {
         .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
     }
 
-    private func projectRow(_ project: SidebarProject, selected: Bool, plain: Bool) -> some View {
+    private func projectRow(_ project: SidebarProject, selected: Bool) -> some View {
         Button {
             Haptics.select()
             if selected {
@@ -967,14 +964,17 @@ struct HomeSidebarOverlay<Content: View>: View {
             }
         } label: {
             HStack(spacing: 12) {
-                ProjectGlyph(org: project.org, plain: plain, size: 17)
-                SidebarProjectName(name: project.name)
+                ProjectGlyph(org: project.org, size: 17)
+                Text(verbatim: project.name)
+                    .font(Theme.ui(14.5, .medium))
+                    .tracking(-0.15)
+                    .foregroundStyle(project.lastSynced ? palette.secondary : palette.ink)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 SidebarProjectTrailing(project: project)
             }
             .padding(.horizontal, 10)
-            .frame(height: 44)
+            .frame(height: HomeSidebarMetrics.rowHeight)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(selected ? palette.active : .clear)
@@ -1027,7 +1027,7 @@ struct HomeSidebarOverlay<Content: View>: View {
             }
             .padding(.leading, 10)
             .padding(.trailing, 10)
-            .frame(height: 44)
+            .frame(height: HomeSidebarMetrics.treeChildRowHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(RowPressStyle())
@@ -1111,7 +1111,7 @@ struct HomeSidebarOverlay<Content: View>: View {
                     .frame(width: 16, height: 16)
             }
             .padding(.horizontal, 10)
-            .frame(height: 44)
+            .frame(height: HomeSidebarMetrics.rowHeight)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(highlighted ? palette.active : .clear)
