@@ -710,12 +710,6 @@ fn disc(person: &Teammate, size: f32, read: &Workbench, cx: &App) -> AnyElement 
         true => ((0.12, 0.18, 1.), (0.26, 0.76)),
         false => ((0.5, 0.5, 0.2), (0.6, 0.34)),
     };
-    let parts: Vec<&str> = person.name.split_whitespace().collect();
-    let letters: String = match parts.as_slice() {
-        [] => "?".into(),
-        [only] => only.chars().take(1).collect(),
-        [first, .., last] => first.chars().take(1).chain(last.chars().take(1)).collect(),
-    };
     div()
         .size(px(size))
         .flex()
@@ -726,7 +720,7 @@ fn disc(person: &Teammate, size: f32, read: &Workbench, cx: &App) -> AnyElement 
         .text_color(gpui_kit::hsla(hue, ink.0, ink.1, 1.))
         .text_size(px((size * 0.44).round()))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(letters.to_uppercase())
+        .child(ui::letters_of(&person.name))
         .into_any_element()
 }
 
