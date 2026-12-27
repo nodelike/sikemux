@@ -280,6 +280,8 @@ made for other apps.
   one quiet line saying where the audio stands, then Discard beside a filled Stop & Review.
   The pill opens its projects in place of the words and listening goes on. While the sheet
   holds speech only its own buttons close it, and its words land in the composer unsent.
+  It closes any sheet already open, and the app lock covers it. Opening the chat can be
+  cancelled; the words stay in the sheet.
 - Outside the app, dictation is one filled microphone: a widget, a control, and a 28 circle at
   the end of the Live Activity's header, never a row of its own.
 - The composer's primary control (Send, Stop, Speak) is `--text-primary` with dark ink, never

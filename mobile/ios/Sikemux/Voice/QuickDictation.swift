@@ -15,9 +15,9 @@ final class QuickDictation {
         /// A composer's recording still waits for its host; starting now would lose it.
         case blocked
         case speaking
-        case landing
-        /// Heard, but its chat could not be opened.
-        case held(text: String, problem: String)
+        case landing(text: String)
+        /// Heard, but its chat was not opened: what went wrong, or nil when the person stopped waiting.
+        case held(text: String, problem: String?)
         /// The app left the screen while it listened.
         case stopped
     }
@@ -45,6 +45,7 @@ final class QuickDictation {
     }
 
     func open(_ request: DictateRequest) {
+        Covers.dismiss()
         if shown, holdsWords {
             if request.project != nil || request.core != nil,
                 let next = DictationPlumbing.resolveTarget(request: request), next.source == .explicit
@@ -75,6 +76,13 @@ final class QuickDictation {
 
     func land() {
         if case .held(let text, _) = stage { land(text) }
+    }
+
+    /// Stops waiting for the chat; what was said stays in the sheet.
+    func keepWords() {
+        guard case .landing(let text) = stage else { return }
+        work?.cancel()
+        stage = .held(text: text, problem: nil)
     }
 
     /// Throws away whatever is held and closes.
@@ -168,6 +176,7 @@ final class QuickDictation {
         }
         stage = .speaking
         #if DEBUG
+            if VoiceStore.showcaseMode == "quick-landed" { return land(VoiceStore.showcaseWords) }
             if voice.stageShowcaseQuickDictation(target.toDictationTarget()) { return }
         #endif
         voice.startQuickDictation(target.toDictationTarget()) { [weak self] text in self?.land(text) }
@@ -175,7 +184,7 @@ final class QuickDictation {
 
     private func land(_ text: String) {
         guard shown, let target else { return }
-        stage = .landing
+        stage = .landing(text: text)
         work?.cancel()
         work = Task { [weak self] in
             do {
@@ -189,7 +198,7 @@ final class QuickDictation {
                     core: now.core, agentId: agent, project: now.projectId, text: text)
             } catch {
                 guard let self, shown, !Task.isCancelled else { return }
-                stage = .held(text: text, problem: error.localizedDescription)
+                stage = .held(text: text, problem: Sikemux.problem(error))
             }
         }
     }

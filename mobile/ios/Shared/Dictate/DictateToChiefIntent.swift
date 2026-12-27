@@ -38,10 +38,6 @@ struct DictateProjectQuery: EntityQuery, Sendable {
         allProjects()
     }
 
-    func defaultResult() async -> DictateProjectEntity? {
-        allProjects().first
-    }
-
     private func allProjects() -> [DictateProjectEntity] {
         guard let snapshot = StashShared.read(), !snapshot.locked else { return [] }
         return snapshot.chiefs.map(DictateProjectEntity.init(chief:))
@@ -51,7 +47,19 @@ struct DictateProjectQuery: EntityQuery, Sendable {
 /// Where the intent leads once iOS has brought the app forward; the app sets it, the widgets never do.
 @MainActor
 enum DictateOpening {
-    static var open: ((_ core: String?, _ project: String?) -> Void)?
+    static var open: ((_ core: String?, _ project: String?) -> Void)? {
+        didSet {
+            guard let open, let early else { return }
+            self.early = nil
+            open(early.core, early.project)
+        }
+    }
+    /// Asked for before the app had finished starting.
+    private static var early: (core: String?, project: String?)?
+
+    static func ask(core: String?, project: String?) {
+        if let open { open(core, project) } else { early = (core, project) }
+    }
 }
 
 /// Opens Sikemux and routes directly into quick voice dictation for the chosen (or default) project's `@Chief`.
@@ -67,7 +75,7 @@ struct DictateToChiefIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        DictateOpening.open?(project?.host, project?.projectId)
+        DictateOpening.ask(core: project?.host, project: project?.projectId)
         return .result()
     }
 }
