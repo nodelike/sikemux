@@ -308,9 +308,11 @@ pub(crate) fn strip(
         let this = this.clone();
         let button = Button::new(id, label, variant);
         let button = match variant {
-            Variant::Outline => {
-                button.solid(t.text_primary.opacity(0.09), t.text_primary.opacity(0.14))
-            }
+            // Opaque, so the backdrop's dots do not run through the label.
+            Variant::Outline => button.solid(
+                t.surface.blend(t.text_primary.opacity(0.1)),
+                t.surface.blend(t.text_primary.opacity(0.16)),
+            ),
             _ => button,
         };
         button

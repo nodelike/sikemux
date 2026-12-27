@@ -32,8 +32,8 @@ use crate::workbench::Workbench;
 
 /// The core refuses a shorter reason, since the audit log keeps it.
 const SHORTEST_REASON: usize = 5;
-/// Cuts the last row in half, so a longer list shows that it scrolls.
-const LIST_HEIGHT: f32 = 320.;
+/// Six rows and half of the next, so a longer list shows that it scrolls.
+const LIST_HEIGHT: f32 = 358.;
 
 /// What the list is open for.
 #[derive(Clone, PartialEq)]
