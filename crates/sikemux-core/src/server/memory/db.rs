@@ -17,7 +17,7 @@ use super::Held;
 use crate::server::kept;
 
 const DATABASE: &str = "memory.sqlite3";
-pub(super) const SCHEMA_VERSION: i64 = 4;
+pub(super) const SCHEMA_VERSION: i64 = 5;
 const WAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 const RECEIPT: &str = "receipt";
 
@@ -642,7 +642,35 @@ impl Db {
                 params![old, new],
             )
             .map_err(|error| format!("failed to rekey detector_rules: {error}"))?;
-        if rule_cand_moved + edges_moved + preimages_moved + runs_moved + detectors_moved > 0 {
+        let cursors_moved = tx
+            .execute(
+                "UPDATE OR IGNORE saas_sync_cursors SET scope_key = ?2 WHERE scope_key = ?1",
+                params![old, new],
+            )
+            .map_err(|error| format!("failed to rekey saas_sync_cursors: {error}"))?;
+        let _ = tx.execute("DELETE FROM saas_sync_cursors WHERE scope_key = ?1", [old]);
+        let saas_items_moved = tx
+            .execute(
+                "UPDATE saas_ingested_items SET store_key = ?2 WHERE store_key = ?1",
+                params![old, new],
+            )
+            .map_err(|error| format!("failed to rekey saas_ingested_items: {error}"))?;
+        let acls_moved = tx
+            .execute(
+                "UPDATE research_acls SET store_key = ?2 WHERE store_key = ?1",
+                params![old, new],
+            )
+            .map_err(|error| format!("failed to rekey research_acls: {error}"))?;
+        if rule_cand_moved
+            + edges_moved
+            + preimages_moved
+            + runs_moved
+            + detectors_moved
+            + cursors_moved
+            + saas_items_moved
+            + acls_moved
+            > 0
+        {
             changed = true;
         }
 
@@ -679,7 +707,28 @@ impl Db {
                 params![space_key, old_org, new_org],
             )
             .map_err(|error| format!("failed to rekey space source_chunks org_id: {error}"))?;
-        if src_updated + chunk_updated > 0 {
+        let saas_cursor_updated = tx
+            .execute(
+                "UPDATE saas_sync_cursors SET org_id = ?3 WHERE scope_key = ?1 AND org_id IS ?2",
+                params![space_key, old_org, new_org],
+            )
+            .map_err(|error| format!("failed to rekey space saas_sync_cursors org_id: {error}"))?;
+        let saas_items_updated = tx
+            .execute(
+                "UPDATE saas_ingested_items SET org_id = ?3 WHERE store_key = ?1 AND org_id IS ?2",
+                params![space_key, old_org, new_org],
+            )
+            .map_err(|error| {
+                format!("failed to rekey space saas_ingested_items org_id: {error}")
+            })?;
+        let acls_updated = tx
+            .execute(
+                "UPDATE research_acls SET org_id = ?3 WHERE store_key = ?1 AND org_id IS ?2",
+                params![space_key, old_org, new_org],
+            )
+            .map_err(|error| format!("failed to rekey space research_acls org_id: {error}"))?;
+        if src_updated + chunk_updated + saas_cursor_updated + saas_items_updated + acls_updated > 0
+        {
             changed = true;
         }
 
@@ -1486,6 +1535,63 @@ pub(super) fn create_schema(connection: &Connection) -> rusqlite::Result<()> {
         connection.execute_batch(&format!(
             "BEGIN;
              {alter_sql}
+             PRAGMA user_version = 4;
+             COMMIT;"
+        ))?;
+    }
+    if version < 5 {
+        connection.execute_batch(&format!(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS saas_sync_cursors (
+                connector TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                scope_key TEXT NOT NULL,
+                org_id TEXT,
+                cursor TEXT,
+                last_sync_at INTEGER,
+                last_success_at INTEGER,
+                next_allowed_at INTEGER NOT NULL DEFAULT 0,
+                consecutive_errors INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                items_ingested INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (connector, account_id, scope_key)
+             );
+             CREATE INDEX IF NOT EXISTS idx_saas_sync_cursors_next
+                ON saas_sync_cursors(next_allowed_at);
+
+             CREATE TABLE IF NOT EXISTS saas_ingested_items (
+                connector TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                source_id TEXT NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE,
+                store_key TEXT NOT NULL,
+                org_id TEXT,
+                content_sha256 TEXT NOT NULL,
+                external_updated_at INTEGER,
+                canonical_url TEXT,
+                acl_scope TEXT NOT NULL CHECK (acl_scope IN ('personal','project','org')),
+                acl_principals_json TEXT NOT NULL DEFAULT '[]',
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (connector, account_id, external_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_saas_ingested_items_source
+                ON saas_ingested_items(source_id);
+             CREATE INDEX IF NOT EXISTS idx_saas_ingested_items_store
+                ON saas_ingested_items(store_key, org_id);
+
+             CREATE TABLE IF NOT EXISTS research_acls (
+                resource_kind TEXT NOT NULL CHECK (resource_kind IN ('source','topic_card')),
+                resource_id TEXT NOT NULL,
+                store_key TEXT NOT NULL,
+                org_id TEXT,
+                scope TEXT NOT NULL CHECK (scope IN ('personal','project','org')),
+                principals_json TEXT NOT NULL DEFAULT '[]',
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (resource_kind, resource_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_research_acls_scope
+                ON research_acls(store_key, org_id, scope);
+
              PRAGMA user_version = {SCHEMA_VERSION};
              COMMIT;"
         ))?;

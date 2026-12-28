@@ -925,6 +925,217 @@ pub(crate) fn ingest_source_conn(
     })
 }
 
+/// Atomically updates an existing `source_id` in place (used by incremental SaaS ingestion when an
+/// external item changes under the same `(connector, account_id, external_id)`), rebuilding its
+/// chunks and FTS5 entries without minting a duplicate `source_id`.
+pub(crate) fn update_source_in_place_conn(
+    conn: &mut Connection,
+    source_id: &str,
+    req: &IngestSourceRequest,
+    now_ms: u64,
+) -> Result<IngestSourceResult, String> {
+    let store_key = req.store_key.trim();
+    check_store_org_consistency(store_key, req.org_id.as_deref())?;
+    let title = req.title.trim();
+    if title.is_empty() {
+        return Err("source title is required".to_owned());
+    }
+    let canonical = canonicalize_utf8(&req.raw_text);
+    if canonical.trim().is_empty() {
+        return Err("source raw_text is empty".to_owned());
+    }
+    let raw_bytes = canonical.len();
+    if raw_bytes > MAX_SOURCE_RAW_BYTES {
+        return Err(format!(
+            "source raw_text exceeds {MAX_SOURCE_RAW_BYTES}-byte limit"
+        ));
+    }
+
+    let content_sha256 = sha256_hex(canonical.as_bytes());
+    let kind = normalize_kind(&req.kind);
+    let author = req
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let canonical_url = req
+        .canonical_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let trust_class = req.trust_class.unwrap_or(TrustClass::ExternalUntrusted);
+    let topics = normalize_topics(&req.topics);
+    let metadata = if req.metadata.is_null() {
+        json!({})
+    } else {
+        req.metadata.clone()
+    };
+    let metadata_json =
+        serde_json::to_string(&metadata).map_err(|e| format!("invalid source metadata: {e}"))?;
+    let topics_json =
+        serde_json::to_string(&topics).map_err(|e| format!("invalid source topics: {e}"))?;
+    let raw_text_zstd = compress_text(&canonical)?;
+    let raw_chars = canonical.chars().count();
+
+    let chunks = chunk_source_text(&canonical, &kind, title, author.as_deref(), &topics);
+
+    // If another live source in the same store already carries this exact content hash, reuse it
+    // cleanly rather than failing the UNIQUE(store_key, content_sha256) constraint.
+    let collision_sql = format!(
+        "SELECT {SOURCE_SUMMARY_COLUMNS}
+         FROM sources
+         WHERE store_key = ?1 AND content_sha256 = ?2 AND source_id != ?3 AND archived_at IS NULL
+         LIMIT 1"
+    );
+    if let Some(existing) = conn
+        .query_row(
+            &collision_sql,
+            params![store_key, &content_sha256, source_id],
+            row_to_summary,
+        )
+        .optional()
+        .map_err(|e| format!("failed to check source hash collision: {e}"))?
+    {
+        if existing.org_id.as_deref() != req.org_id.as_deref() {
+            return Err(format!(
+                "org boundary violation: colliding source in `{store_key}` belongs to a different org"
+            ));
+        }
+        let chunk_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM source_chunks WHERE source_id = ?1",
+                [&existing.source_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        return Ok(IngestSourceResult {
+            source: existing,
+            deduplicated: true,
+            chunk_count: chunk_count.max(0) as usize,
+        });
+    }
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("failed to start source update tx: {e}"))?;
+    let updated = tx
+        .execute(
+            "UPDATE sources
+             SET store_key = ?2,
+                 org_id = ?3,
+                 kind = ?4,
+                 title = ?5,
+                 author = ?6,
+                 canonical_url = ?7,
+                 published_at = ?8,
+                 ingested_at = ?9,
+                 content_sha256 = ?10,
+                 trust_class = ?11,
+                 raw_text_zstd = ?12,
+                 raw_chars = ?13,
+                 raw_bytes = ?14,
+                 metadata_json = ?15,
+                 topics_json = ?16,
+                 distill_status = 'pending',
+                 archived_at = NULL
+             WHERE source_id = ?1",
+            params![
+                source_id,
+                store_key,
+                req.org_id,
+                kind,
+                title,
+                author,
+                canonical_url,
+                req.published_at.map(|v| v as i64),
+                now_ms as i64,
+                content_sha256,
+                trust_class.as_str(),
+                raw_text_zstd,
+                raw_chars as i64,
+                raw_bytes as i64,
+                metadata_json,
+                topics_json,
+            ],
+        )
+        .map_err(|e| format!("failed to update source `{source_id}`: {e}"))?;
+    if updated == 0 {
+        return Err(format!("source `{source_id}` not found for update"));
+    }
+
+    tx.execute(
+        "DELETE FROM source_chunks_fts WHERE rowid IN (SELECT rowid FROM source_chunks WHERE source_id = ?1)",
+        [source_id],
+    )
+    .map_err(|e| format!("failed to clear source_chunks_fts for `{source_id}`: {e}"))?;
+    tx.execute(
+        "DELETE FROM source_chunks WHERE source_id = ?1",
+        [source_id],
+    )
+    .map_err(|e| format!("failed to clear source_chunks for `{source_id}`: {e}"))?;
+
+    for chunk in &chunks {
+        let chunk_id = format!("chk-{}", Uuid::now_v7());
+        let rowid: i64 = tx
+            .query_row(
+                "INSERT INTO source_chunks (
+                    chunk_id, source_id, store_key, org_id, chunk_index,
+                    char_start, char_end, anchor_label, context_header, body
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 RETURNING rowid",
+                params![
+                    chunk_id,
+                    source_id,
+                    store_key,
+                    req.org_id,
+                    chunk.chunk_index as i64,
+                    chunk.char_start as i64,
+                    chunk.char_end as i64,
+                    chunk.anchor_label,
+                    chunk.context_header,
+                    chunk.body,
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("failed to insert updated source chunk: {e}"))?;
+        tx.execute(
+            "INSERT INTO source_chunks_fts (rowid, context_header, body) VALUES (?1, ?2, ?3)",
+            params![rowid, chunk.context_header, chunk.body],
+        )
+        .map_err(|e| format!("failed to index updated source chunk in FTS5: {e}"))?;
+    }
+
+    tx.commit()
+        .map_err(|e| format!("failed to commit source update: {e}"))?;
+
+    Ok(IngestSourceResult {
+        source: SourceSummary {
+            source_id: source_id.to_owned(),
+            store_key: store_key.to_owned(),
+            org_id: req.org_id.clone(),
+            kind,
+            title: title.to_owned(),
+            author,
+            canonical_url,
+            published_at: req.published_at,
+            ingested_at: now_ms,
+            content_sha256,
+            trust_class,
+            raw_chars,
+            raw_bytes,
+            metadata,
+            topics,
+            distill_status: DistillStatus::Pending,
+            last_mined_at: None,
+            archived_at: None,
+        },
+        deduplicated: false,
+        chunk_count: chunks.len(),
+    })
+}
+
 pub(crate) fn list_sources_conn(
     conn: &Connection,
     store_key: &str,

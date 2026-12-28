@@ -1235,6 +1235,71 @@ calls! { core, client, method, params;
         .await?;
         answer(report)
     },
+    "mcpExportTokenMint": Owner, signs("Mint a scoped read-only MCP export token.") => {
+        let p: super::mcp_export::MintExportTokenRequest = parse(params)?;
+        let minted = core
+            .mcp_export()
+            .mint_token(p)
+            .map_err(CoreError::from)?;
+        answer(minted)
+    },
+    "mcpExportTokenList": Owner => {
+        let tokens = core.mcp_export().list_tokens();
+        answer(json!({ "tokens": tokens }))
+    },
+    "mcpExportTokenRevoke": Owner, signs("Revoke an MCP export token.") => {
+        let p: McpExportTokenRevokeParams = parse(params)?;
+        let revoked = core
+            .mcp_export()
+            .revoke_token(&p.id)
+            .map_err(CoreError::from)?;
+        answer(revoked)
+    },
+    "saasIngestStatus": Watch, any_program => {
+        answer(core.saas_ingest().status(&core))
+    },
+    "saasIngestConfigSet": Owner, signs("Configure passive SaaS research ingestion.") => {
+        let p: super::saas_ingest::types::SaasIngestConfig = parse(params)?;
+        let saved = core
+            .saas_ingest()
+            .set_config(p)
+            .map_err(CoreError::from)?;
+        answer(saved)
+    },
+    "saasIngestSync": Owner => {
+        let p: SaasIngestSyncParams =
+            parse(if params.is_null() { json!({}) } else { params })?;
+        let connector = match p.connector.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(
+                super::saas_ingest::types::SaasConnectorKind::parse(raw).ok_or_else(|| {
+                    CoreError::from(format!("unknown SaaS connector `{raw}`"))
+                })?,
+            ),
+            _ => None,
+        };
+        let reports = core
+            .saas_ingest()
+            .sync_all(&core, connector, p.account_id.as_deref(), p.force)
+            .await;
+        answer(json!({ "reports": reports }))
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpExportTokenRevokeParams {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaasIngestSyncParams {
+    #[serde(default)]
+    connector: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Deserialize)]
