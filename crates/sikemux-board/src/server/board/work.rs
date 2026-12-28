@@ -650,6 +650,9 @@ fn fold_card(
                     last_checked_at: None,
                     trigger_id: None,
                     source_hint,
+                    external_party: None,
+                    domain: None,
+                    icon_key: None,
                 });
             }
             if let Some(pending_owner) = barrier_pending_owner_label(barrier) {
