@@ -8,6 +8,7 @@ use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::types::ValueRef;
 use rusqlite::{Batch, Connection, InterruptHandle, OpenFlags};
 
+use super::Unfinished;
 use crate::error::{DatabaseError, DatabaseResult};
 use crate::schema::{quote_identifier, ColumnInfo, ForeignKey, Index, Table, TableInfo, TableKind};
 use crate::values::{self, Column, ResultSet};
@@ -18,6 +19,7 @@ pub struct Session {
     /// Reaches a running statement from another thread, since the connection itself stays locked while it runs.
     interrupt: Arc<InterruptHandle>,
     alive: Arc<AtomicBool>,
+    read_only: bool,
 }
 
 impl Session {
@@ -46,6 +48,7 @@ impl Session {
                 interrupt: Arc::new(connection.get_interrupt_handle()),
                 connection: Arc::new(Mutex::new(connection)),
                 alive: Arc::new(AtomicBool::new(true)),
+                read_only,
             })
         })
         .await
@@ -118,6 +121,39 @@ impl Session {
             .await
     }
 
+    /// Runs one read-only statement under `PRAGMA query_only = ON`, so even a writable SQLite
+    /// connection refuses writes and cannot flip `query_only` off via a multi-statement script.
+    pub async fn query_guarded(&self, sql: String, limit: usize) -> DatabaseResult<Vec<ResultSet>> {
+        let connection = Arc::clone(&self.connection);
+        let alive = Arc::clone(&self.alive);
+        let opened_read_only = self.read_only;
+        tokio::task::spawn_blocking(move || {
+            let connection = connection
+                .lock()
+                .map_err(|_| DatabaseError::Query("sqlite: an earlier query crashed".into()))?;
+            let unfinished = Unfinished::new(&alive);
+            connection
+                .execute_batch("pragma query_only = on")
+                .map_err(|error| DatabaseError::Query(format!("sqlite: {error}")))?;
+            let outcome = run_guarded(&connection, &sql, limit);
+            let reset = if opened_read_only {
+                Ok(())
+            } else {
+                connection
+                    .execute_batch("pragma query_only = off")
+                    .map_err(|error| DatabaseError::Query(format!("sqlite: {error}")))
+            };
+            if reset.is_ok() {
+                unfinished.finish();
+            }
+            let results = outcome?;
+            reset?;
+            Ok(results)
+        })
+        .await
+        .map_err(|error| DatabaseError::Query(error.to_string()))?
+    }
+
     pub async fn describe(&self, schema: String, table: String) -> DatabaseResult<TableInfo> {
         let wanted = format!("{schema}.{table}");
         let found = self
@@ -139,54 +175,88 @@ fn cell(value: ValueRef<'_>) -> serde_json::Value {
     }
 }
 
+fn run_statement(
+    mut statement: rusqlite::Statement<'_>,
+    limit: usize,
+) -> rusqlite::Result<ResultSet> {
+    let mut columns: Vec<Column> = statement
+        .columns()
+        .map(|column| {
+            let type_name = column.decl_type().unwrap_or_default().to_string();
+            Column {
+                name: column.name().to_string(),
+                numeric: values::is_numeric_type(&type_name),
+                type_name,
+            }
+        })
+        .collect();
+    if columns.is_empty() {
+        let affected = statement.execute([])?;
+        return Ok(ResultSet {
+            affected: u64::try_from(affected).ok(),
+            ..ResultSet::default()
+        });
+    }
+    let width = columns.len();
+    let mut rows = Vec::new();
+    let mut truncated = false;
+    let mut cursor = statement.query([])?;
+    while let Some(row) = cursor.next()? {
+        if rows.len() == limit {
+            truncated = true;
+            break;
+        }
+        rows.push(
+            (0..width)
+                .map(|index| row.get_ref(index).map(cell))
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+    }
+    values::infer_numeric(&mut columns, &rows);
+    Ok(ResultSet {
+        columns,
+        rows,
+        truncated,
+        affected: None,
+    })
+}
+
 /// Runs every statement in the text, one after another, keeping at most `limit` rows from each.
 fn run(connection: &Connection, sql: &str, limit: usize) -> rusqlite::Result<Vec<ResultSet>> {
     let mut batch = Batch::new(connection, sql);
     let mut results = Vec::new();
-    while let Some(mut statement) = batch.next()? {
-        let mut columns: Vec<Column> = statement
-            .columns()
-            .map(|column| {
-                let type_name = column.decl_type().unwrap_or_default().to_string();
-                Column {
-                    name: column.name().to_string(),
-                    numeric: values::is_numeric_type(&type_name),
-                    type_name,
-                }
-            })
-            .collect();
-        if columns.is_empty() {
-            let affected = statement.execute([])?;
-            results.push(ResultSet {
-                affected: u64::try_from(affected).ok(),
-                ..ResultSet::default()
-            });
-            continue;
-        }
-        let width = columns.len();
-        let mut rows = Vec::new();
-        let mut truncated = false;
-        let mut cursor = statement.query([])?;
-        while let Some(row) = cursor.next()? {
-            if rows.len() == limit {
-                truncated = true;
-                break;
-            }
-            rows.push(
-                (0..width)
-                    .map(|index| row.get_ref(index).map(cell))
-                    .collect::<rusqlite::Result<Vec<_>>>()?,
-            );
-        }
-        values::infer_numeric(&mut columns, &rows);
-        results.push(ResultSet {
-            columns,
-            rows,
-            truncated,
-            affected: None,
-        });
+    while let Some(statement) = batch.next()? {
+        results.push(run_statement(statement, limit)?);
     }
     Ok(results)
+}
+
+/// Runs at most one read-only statement so a guarded SQLite call cannot mutate or toggle pragmas.
+fn run_guarded(connection: &Connection, sql: &str, limit: usize) -> DatabaseResult<Vec<ResultSet>> {
+    let mut batch = Batch::new(connection, sql);
+    let Some(statement) = batch
+        .next()
+        .map_err(|error| DatabaseError::Query(format!("sqlite: {error}")))?
+    else {
+        return Ok(Vec::new());
+    };
+    if !statement.readonly() {
+        return Err(DatabaseError::Query(
+            "sqlite: attempt to write a readonly database".into(),
+        ));
+    }
+    let result = run_statement(statement, limit)
+        .map_err(|error| DatabaseError::Query(format!("sqlite: {error}")))?;
+    if batch
+        .next()
+        .map_err(|error| DatabaseError::Query(format!("sqlite: {error}")))?
+        .is_some()
+    {
+        return Err(DatabaseError::Query(
+            "on a read-only connection an agent runs one statement at a time".into(),
+        ));
+    }
+    Ok(vec![result])
 }
 
 fn describe(

@@ -801,6 +801,11 @@ async fn dispatch(
         ));
     }
     core.harness().renumbered_once(&request)?;
+    if request.method.starts_with("browser.") {
+        if let Value::Object(map) = &mut request.params {
+            map.remove("_navPolicy");
+        }
+    }
     if let Some(agent_id) = request.agent_id.as_deref() {
         if let Some(ext_taint) = core.space().taint().external_chat(agent_id) {
             let verified_same_org_consult =
@@ -829,7 +834,20 @@ async fn dispatch(
                 },
             )?;
         }
-        check_egress_taint(core, agent_id, &request.method, &request.params)?;
+        check_egress_taint_in_project(
+            core,
+            agent_id,
+            Some(&request.project),
+            &request.method,
+            &request.params,
+        )?;
+        if request.method == "browser.navigate" {
+            if let Some(url) = request.params.get("url").and_then(Value::as_str) {
+                if let Some(nav_policy) = build_browser_nav_policy(core, agent_id, url) {
+                    set_param(&mut request.params, "_navPolicy", nav_policy);
+                }
+            }
+        }
     }
     super::evidence_gate::check_harness_gate(
         core,
@@ -1542,9 +1560,125 @@ fn record_visual_verification_receipt(
     board::verifier::record(core, project, new);
 }
 
+/// Resolves fail-closed Vault navigation domains + secret tokens for `agent_id` under taint.
+///
+/// Fails closed (`vault_domains = Vec::new()`) whenever:
+/// - `read_personal_vault && read_untrusted` is active (Vault secrets already read under taint),
+/// - `read_orgs` spans more than one org (mixed-org taint),
+/// - the workspace's org boundary disagrees with `taint.read_orgs`, or
+/// - a Home workspace (`boundary_org.is_none()`) has non-empty `taint.read_orgs`.
+pub(crate) fn resolve_vault_navigation_context(
+    core: &Core,
+    agent_id: &str,
+    project_hint: Option<&str>,
+    taint: &super::space::taint::TaintState,
+) -> (Vec<String>, Vec<String>) {
+    if !taint.is_lethal_trifecta() {
+        return (Vec::new(), Vec::new());
+    }
+    let vault_secret_tokens = core.agent_vault().sensitive_secret_tokens();
+    if taint.read_personal_vault && taint.read_untrusted {
+        return (Vec::new(), vault_secret_tokens);
+    }
+    if taint.read_orgs.len() > 1 {
+        return (Vec::new(), vault_secret_tokens);
+    }
+    let workspace_folder = core
+        .chats()
+        .get(agent_id)
+        .map(|chat| chat.launch.cwd.to_string_lossy().into_owned())
+        .or_else(|| {
+            core.workspaces()
+                .agent(agent_id)
+                .map(|agent| agent.cwd.to_string_lossy().into_owned())
+        })
+        .or_else(|| {
+            project_hint
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+        });
+    let boundary_org = workspace_folder
+        .as_deref()
+        .and_then(|folder| super::shares::boundary_org_id(core, folder));
+
+    if let Some(ref org_id) = boundary_org {
+        if taint.read_orgs.iter().any(|read| read != org_id) {
+            return (Vec::new(), vault_secret_tokens);
+        }
+    } else if !taint.read_orgs.is_empty() {
+        // Home workspace read Org data: fail closed instead of shedding into Personal or Org Vault.
+        return (Vec::new(), vault_secret_tokens);
+    }
+
+    let org_shed = core.host_mode().is_org_shed() || boundary_org.is_some();
+    let vault_domains = core
+        .agent_vault()
+        .saved_navigation_domains(org_shed, boundary_org.as_deref());
+    (vault_domains, vault_secret_tokens)
+}
+
+/// Builds an internal `_navPolicy` descriptor enforced inside `sikemux-browser`'s `may_load`
+/// navigation delegate so HTTP 3xx / meta-refresh / JS redirects cannot bounce tainted or
+/// policy-restricted tabs to attacker origins, HTTP downgrades, or SSRF/IMDS hosts.
+pub(crate) fn build_browser_nav_policy(
+    core: &Core,
+    agent_id: &str,
+    raw_url: &str,
+) -> Option<Value> {
+    let org_policy = super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
+    let taint = core.space().taint().state(agent_id);
+    if taint.is_lethal_trifecta() || taint.external_chat.is_some() {
+        let parsed = url::Url::parse(raw_url.trim()).ok();
+        let host = parsed
+            .as_ref()
+            .and_then(|u| match u.host() {
+                Some(url::Host::Domain(domain)) => {
+                    Some(domain.trim_end_matches('.').to_ascii_lowercase())
+                }
+                _ => None,
+            })
+            .filter(|h| !h.is_empty());
+        let allowed_hosts: Vec<String> = host.into_iter().collect();
+        return Some(json!({
+            "httpsOnly": true,
+            "blockAllExternal": allowed_hosts.is_empty(),
+            "allowedHosts": allowed_hosts,
+            "blockPrivateIps": true,
+            "maxQueryOrFragmentLen": 256,
+        }));
+    }
+    match org_policy.egress_mode {
+        sikemux_drivers::policy::EgressMode::Offline => Some(json!({
+            "httpsOnly": false,
+            "blockAllExternal": true,
+            "allowedHosts": [],
+            "blockPrivateIps": true,
+        })),
+        sikemux_drivers::policy::EgressMode::AllowlistOnly => Some(json!({
+            "httpsOnly": false,
+            "blockAllExternal": false,
+            "allowedHosts": org_policy.allowed_egress_domains,
+            "blockPrivateIps": true,
+        })),
+        sikemux_drivers::policy::EgressMode::Standard => None,
+    }
+}
+
+#[cfg(test)]
 fn check_egress_taint(
     core: &Core,
     agent_id: &str,
+    method: &str,
+    params: &Value,
+) -> Result<(), String> {
+    check_egress_taint_in_project(core, agent_id, None, method, params)
+}
+
+fn check_egress_taint_in_project(
+    core: &Core,
+    agent_id: &str,
+    project_hint: Option<&str>,
     method: &str,
     params: &Value,
 ) -> Result<(), String> {
@@ -1554,33 +1688,8 @@ fn check_egress_taint(
                 let org_policy =
                     super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
                 let taint = core.space().taint().state(agent_id);
-                let (vault_domains, vault_secret_tokens) = if taint.is_lethal_trifecta() {
-                    let allowed_org_id = core
-                        .chats()
-                        .get(agent_id)
-                        .map(|chat| chat.launch.cwd.to_string_lossy().into_owned())
-                        .or_else(|| {
-                            core.workspaces()
-                                .agent(agent_id)
-                                .map(|agent| agent.cwd.to_string_lossy().into_owned())
-                        })
-                        .and_then(|folder| super::shares::boundary_org_id(core, &folder))
-                        .or_else(|| {
-                            (taint.read_orgs.len() == 1)
-                                .then(|| taint.read_orgs.first().cloned())
-                                .flatten()
-                        });
-                    let org_shed = core.host_mode().is_org_shed()
-                        || !taint.read_orgs.is_empty()
-                        || allowed_org_id.is_some();
-                    (
-                        core.agent_vault()
-                            .saved_navigation_domains(org_shed, allowed_org_id.as_deref()),
-                        core.agent_vault().sensitive_secret_tokens(),
-                    )
-                } else {
-                    (Vec::new(), Vec::new())
-                };
+                let (vault_domains, vault_secret_tokens) =
+                    resolve_vault_navigation_context(core, agent_id, project_hint, &taint);
                 super::egress_proxy::check_browser_url_policy_with_vault(
                     url,
                     &org_policy,
@@ -1625,6 +1734,17 @@ fn check_egress_taint(
                 "mail_send",
                 params,
                 &vault_secrets,
+                true,
+            )?;
+        }
+        "mail.draft" => {
+            let vault_secrets = core.agent_vault().sensitive_secret_tokens();
+            core.space().taint().check_mail_egress(
+                agent_id,
+                "mail_draft",
+                params,
+                &vault_secrets,
+                false,
             )?;
         }
         "mail.draft" => {

@@ -1085,16 +1085,41 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
 
     if want_decisions {
         let mut seen_ids = std::collections::HashSet::new();
-        let mut scoped_decisions: Vec<(Store, sikemux_view::slice::Decision)> =
+        let mut scoped_decisions: Vec<(Store, sikemux_view::slice::Decision)> = if a2a_project_only
+        {
+            super::spec::own_standing_decisions(core, &project)
+                .into_iter()
+                .filter(|d| {
+                    crate::server::space::taint::detect_secret_category(&d.text).is_none()
+                        && d.why.as_deref().is_none_or(|why| {
+                            crate::server::space::taint::detect_secret_category(why).is_none()
+                        })
+                })
+                .inspect(|d| {
+                    seen_ids.insert(d.id);
+                })
+                .map(|d| (Store::Project, d))
+                .collect()
+        } else {
             super::spec::standing_decisions_with_scope(core, &project)
                 .into_iter()
                 .filter(|(store, _)| matches_scope(*store))
                 .inspect(|(_, d)| {
                     seen_ids.insert(d.id);
                 })
-                .collect();
+                .collect()
+        };
         if matches_scope(Store::Project) {
             for decision in goal::standing(core, &project) {
+                if a2a_project_only
+                    && (crate::server::space::taint::detect_secret_category(&decision.text)
+                        .is_some()
+                        || decision.why.as_deref().is_some_and(|why| {
+                            crate::server::space::taint::detect_secret_category(why).is_some()
+                        }))
+                {
+                    continue;
+                }
                 if seen_ids.insert(decision.id) {
                     scoped_decisions.push((Store::Project, decision));
                 }
@@ -1184,9 +1209,20 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
     }
 
     if want_goal {
-        if let Some(goal) = board::goal_of(core, &agent) {
+        if let Some(goal) = board::goal_of(core, &agent).filter(|goal| {
+            external_chat.as_ref().is_none_or(|ext_taint| {
+                crate::server::space::taint::is_folder_within(
+                    &goal.project,
+                    &ext_taint.bound_folder,
+                )
+            })
+        }) {
             let mut rules: Vec<Value> = goal::rules(core, &goal)
                 .into_iter()
+                .filter(|rule| {
+                    !a2a_project_only
+                        || crate::server::space::taint::detect_secret_category(&rule.text).is_none()
+                })
                 .filter(|rule| target_id.is_none_or(|wanted_id| rule.id == wanted_id))
                 .filter(|rule| matches_query(query_ref, &[&rule.text]))
                 .map(|rule| {

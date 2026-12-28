@@ -61,12 +61,35 @@ pub(crate) fn evaluate_deterministic(
         }
     }
 
-    // 3. Lethal trifecta (private + untrusted data) hard-denies external egress or production mutation.
+    // 3. Lethal trifecta (private + untrusted data) hard-denies external egress or production mutation,
+    //    with two narrow, audited exceptions:
+    //    (a) Non-Vault-tainted `mail.send` routes to `AlwaysHuman` so the mandatory approval card
+    //        opens with explicit taint provenance instead of deadlocking pre-approval;
+    //    (b) Non-Vault-tainted `browser.navigate` to a verified Vault-saved HTTPS domain continues
+    //        through Rules 4–7 (hard-deny patterns & org egress posture).
+    let tainted_mail_to_human = candidate.surface == ActionSurface::Mail
+        && candidate.action == "mail.send"
+        && !candidate.taint.read_personal_vault
+        && !candidate.taint.external_chat;
+    let vault_allowed_nav = candidate.surface == ActionSurface::Browser
+        && candidate.action == "browser.navigate"
+        && candidate.taint.vault_allowed_navigation
+        && !candidate.taint.read_personal_vault
+        && !candidate.taint.external_chat;
     if candidate.taint.lethal_trifecta && is_external_egress_or_mutation(candidate) {
-        return DeterministicOutcome::HardDeny {
-            category: "lethal_trifecta",
-            reason: "Blocked by lethal-trifecta taint (private + untrusted data): external egress or production mutation is never auto-approved.".to_owned(),
-        };
+        if tainted_mail_to_human {
+            return DeterministicOutcome::AlwaysHuman {
+                category: "tainted_mail_egress",
+                reason: "Tainted mail send requires mandatory human review of recipient and body."
+                    .to_owned(),
+            };
+        }
+        if !vault_allowed_nav {
+            return DeterministicOutcome::HardDeny {
+                category: "lethal_trifecta",
+                reason: "Blocked by lethal-trifecta taint (private + untrusted data): external egress or production mutation is never auto-approved.".to_owned(),
+            };
+        }
     }
 
     // 3b. ExternalChatTaint hard-denies outbound egress, file writes, browser, and external surfaces,
@@ -171,10 +194,16 @@ pub(crate) fn evaluate_deterministic(
         }
     }
 
-    // 8. Fast-allow path (zero LLM call): pure read-only internal ops.
+    // 8. Fast-allow path (zero LLM call): pure read-only internal ops, or Vault-saved HTTPS
+    //    navigation that already passed hard-deny patterns and org egress posture (Rules 1-7).
     if is_pure_read_only_internal(candidate) {
         return DeterministicOutcome::FastAllow {
             reason: "Pure read-only internal operation.".to_owned(),
+        };
+    }
+    if vault_allowed_nav {
+        return DeterministicOutcome::FastAllow {
+            reason: "Vault-saved HTTPS domain navigation verified under taint guard.".to_owned(),
         };
     }
 

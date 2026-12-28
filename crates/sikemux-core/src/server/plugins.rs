@@ -370,12 +370,29 @@ pub(crate) async fn call_agent_tool(
         .or_else(|| params.get("name"))
         .and_then(Value::as_str)
         .ok_or("plugins.call needs the tool's name")?;
-    let arguments = params
+    let mut arguments = params
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    if !is_read_only_tool_call(core, name, &arguments) {
-        if let Some(agent_id) = request.agent_id.as_deref() {
+    if name == "db_query" {
+        if let Some(map) = arguments.as_object_mut() {
+            map.remove("forceReadOnly");
+            map.remove("force_read_only");
+        }
+    }
+    if let Some(agent_id) = request.agent_id.as_deref() {
+        if core.space().taint().external_chat(agent_id).is_some() {
+            if !is_same_org_a2a_read_only_tool_call(core, name, &arguments) {
+                return Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: external connector `{name}` is not an audited read-only inspection tool."
+                ));
+            }
+            if name == "db_query" {
+                if let Some(map) = arguments.as_object_mut() {
+                    map.insert("forceReadOnly".to_owned(), Value::Bool(true));
+                }
+            }
+        } else if !is_read_only_tool_call(core, name, &arguments) {
             core.space()
                 .taint()
                 .check_egress(agent_id, &format!("external connector `{name}`"))?;
@@ -1321,39 +1338,93 @@ pub(crate) fn is_read_only_tool_call(core: &Core, tool: &str, arguments: &Value)
     is_read_only_tool(core, tool)
 }
 
-/// Checks whether a plugin call is a safe read-only inspection tool permitted during a verified
-/// same-org A2A consult (never personal mail/vault/calendar/messaging surfaces and never writes).
+/// Explicit allowlist of audited first-party read-only inspection plugin tools permitted during
+/// a verified same-org A2A consult. Never includes remote MCP tools (even if self-annotated with
+/// `readOnlyHint: true`), personal communications/vault/calendar tools, keystore readers, or writes.
+const SAME_ORG_A2A_READ_ONLY_TOOLS: &[&str] = &[
+    // Database (read-only metadata + SQL gated by `is_read_only_sql` and `forceReadOnly: true`).
+    "db_databases",
+    "db_tables",
+    "db_describe",
+    "db_query",
+    // SigNoz observability.
+    "signoz_services",
+    "signoz_logs",
+    "signoz_traces",
+    "signoz_dashboards",
+    "signoz_fields",
+    // AWS read-only inspection.
+    "aws_profiles",
+    "aws_identity",
+    "aws_ecs",
+    "aws_task_definition",
+    "aws_target_health",
+    "aws_logs",
+    "aws_metrics",
+    "aws_ec2",
+    "aws_cost",
+    "aws_route53_zones",
+    "aws_route53_records",
+    // GitLab / Forgejo / Bitbucket read-only inspection.
+    "gitlab_merge_requests",
+    "gitlab_mr_files",
+    "gitlab_comments",
+    "gitlab_issues",
+    "gitlab_pipelines",
+    "gitlab_pipeline",
+    "gitlab_job_log",
+    "forgejo_pulls",
+    "forgejo_pull_files",
+    "forgejo_comments",
+    "forgejo_issues",
+    "forgejo_runs",
+    "forgejo_run",
+    "forgejo_job_log",
+    "bitbucket_pulls",
+    "bitbucket_pull",
+    "bitbucket_pull_files",
+    "bitbucket_comments",
+    "bitbucket_issues",
+    "bitbucket_pipelines",
+    "bitbucket_pipeline",
+    "bitbucket_step_log",
+    // Rundeck read-only inspection.
+    "rundeck_projects",
+    "rundeck_jobs",
+    "rundeck_executions",
+    "rundeck_execution",
+    "rundeck_logs",
+    "rundeck_plan",
+    // Google Play release tracks (excludes `play_keystore`).
+    "play_tracks",
+];
+
+/// Checks whether a plugin call is an explicitly allowlisted, audited first-party read-only
+/// inspection tool permitted during a verified same-org A2A consult.
 pub(crate) fn is_same_org_a2a_read_only_tool_call(
     core: &Core,
     tool: &str,
     arguments: &Value,
 ) -> bool {
     let trimmed = tool.trim();
-    if trimmed.is_empty() {
+    if !SAME_ORG_A2A_READ_ONLY_TOOLS.contains(&trimmed) {
         return false;
     }
-    let prefix = trimmed
-        .split(['_', '.', '-', ':'])
-        .next()
-        .unwrap_or(trimmed)
-        .to_ascii_lowercase();
-    if matches!(
-        prefix.as_str(),
-        "mail"
-            | "gmail"
-            | "outlook"
-            | "vault"
-            | "calendar"
-            | "gcal"
-            | "contacts"
-            | "imessage"
-            | "whatsapp"
-            | "telegram"
-            | "sms"
-    ) {
+    // Never trust remote MCP servers under ExternalChatTaint even if one collides with a name.
+    if remote_tool_info(core, trimmed).is_some() {
         return false;
     }
-    is_read_only_tool_call(core, trimmed, arguments)
+    if trimmed == "db_query" {
+        return arguments
+            .get("sql")
+            .and_then(Value::as_str)
+            .is_some_and(is_read_only_sql);
+    }
+    if core.config().plugins.is_some() {
+        manifest_tool_origin(core, trimmed).is_some() && !writes(core, trimmed)
+    } else {
+        true
+    }
 }
 
 /// Checks whether `sql` is a single read-only statement (such as `SELECT`, `SHOW`, `DESCRIBE`,

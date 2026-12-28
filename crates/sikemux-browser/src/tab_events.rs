@@ -107,7 +107,14 @@ impl TabEvents for TabListener {
             self.hand_quote(words);
             return false;
         }
-        Url::parse(url).is_ok_and(|url| tab_may_load(&url))
+        let Ok(parsed) = Url::parse(url) else {
+            return false;
+        };
+        if let Some(manager) = self.manager.upgrade() {
+            manager.tab_may_load_url(&self.tab_id, &parsed)
+        } else {
+            tab_may_load(&parsed)
+        }
     }
 
     fn loaded(&self, load: PageLoad) {
@@ -201,11 +208,17 @@ impl TabEvents for TabListener {
         } else {
             url
         };
+        let manager = self.manager.upgrade()?;
+        if manager.tab_redirect_policy(&self.tab_id).is_some()
+            && url != BLANK_URL
+            && !self.may_load(&url)
+        {
+            return None;
+        }
         let opened_by = OpenedBy {
             tab_id: self.tab_id.clone(),
             opener,
         };
-        let manager = self.manager.upgrade()?;
         let owner = self.current_owner(&manager);
         let projected_to = manager.projected_to(&self.tab_id);
         let fixed = manager.viewport(&owner, &self.tab_id);

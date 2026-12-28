@@ -291,16 +291,21 @@ pub(crate) async fn tool_request_local(
             category,
             fields,
             source,
-        })) => Ok(json!({
-            "status": "saved",
-            "entryId": entry_id,
-            "reference": format!("vault:{entry_id}"),
-            "title": title,
-            "category": category.as_str(),
-            "source": source,
-            "fields": fields,
-            "note": "Saved directly to Vault by the host. Use vault:<id>.<field> with vault_fill or browser_type; entered values are never exposed."
-        })),
+        })) => {
+            core.space()
+                .taint()
+                .mark_private(&agent_id, &format!("vault:{entry_id}"));
+            Ok(json!({
+                "status": "saved",
+                "entryId": entry_id,
+                "reference": format!("vault:{entry_id}"),
+                "title": title,
+                "category": category.as_str(),
+                "source": source,
+                "fields": fields,
+                "note": "Saved directly to Vault by the host. Use vault:<id>.<field> with vault_fill or browser_type; entered values are never exposed."
+            }))
+        }
         Some(Ok(RequestResolution::Cancelled { reason })) => Ok(json!({
             "status": "declined",
             "requestId": id,
@@ -465,6 +470,11 @@ pub(crate) async fn tool_fill_local(
         .ok_or_else(|| format!("vault entry '{}' was not found", parsed.entry_id))?;
     if core.host_mode().is_org_shed() && matches!(entry.scope, VaultScope::Personal) {
         core.host_mode().forbid_personal_scope("vault")?;
+    }
+    if let Some(agent_id) = request.agent_id.as_deref() {
+        core.space()
+            .taint()
+            .mark_private(agent_id, &format!("vault:{}", entry.id));
     }
 
     let mut forwarded_params = serde_json::Map::new();

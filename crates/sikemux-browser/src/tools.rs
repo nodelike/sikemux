@@ -576,6 +576,9 @@ async fn run(
                     note = Some("your tab on this site was used rather than opening another; close tabs you are done with");
                 }
             }
+            let redirect_policy = params
+                .get("_navPolicy")
+                .and_then(crate::manager::TabRedirectPolicy::from_internal_param);
             let mut acting = ActingGuard::new(manager, agent_id);
             let mut closed = None;
             let mut tabs_changed = false;
@@ -593,13 +596,14 @@ async fn run(
                     .map(|resolved| resolved.tab_profile.clone())
                     .unwrap_or_default();
                 let tab_id = manager
-                    .open_tab_in_profile(
+                    .open_tab_in_profile_with_policy(
                         agent_id,
                         Some(&url),
                         Viewport::preset("desktop"),
                         activate,
                         background,
                         tab_profile,
+                        redirect_policy,
                     )
                     .await
                     .map_err(|error| error.to_string())?;
@@ -607,6 +611,7 @@ async fn run(
                 tab_id
             } else {
                 let tab_id = target_id.unwrap_or_default();
+                manager.set_tab_redirect_policy(&tab_id, redirect_policy);
                 if explicit_bg == Some(false)
                     && manager.active_tab_id(agent_id).as_deref() != Some(tab_id.as_str())
                 {

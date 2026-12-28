@@ -745,6 +745,16 @@ async fn tool_thread(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
 
 async fn tool_draft(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let account = resolve_account(core, str_param(&request.params, "account"))?;
+    if let Some(agent_id) = request.agent_id.as_deref() {
+        let vault_secrets = core.agent_vault().sensitive_secret_tokens();
+        core.space().taint().check_mail_egress(
+            agent_id,
+            &format!("mail_draft ({})", account.alias),
+            &request.params,
+            &vault_secrets,
+            false,
+        )?;
+    }
     check_account_space_boundary(core, request.agent_id.as_deref(), &account)?;
     if let Some(agent_id) = request.agent_id.as_deref() {
         core.space()
@@ -947,6 +957,7 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
         &format!("mail_send ({})", account.alias),
         &request.params,
         &vault_secrets,
+        true,
     )?;
 
     // 2. Home/Work and cross-Org Space boundary guard.
@@ -962,6 +973,20 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
     let body = str_param(&request.params, "body").unwrap_or("");
     let html = str_param(&request.params, "html");
     let has_content = !body.trim().is_empty() || html.is_some();
+    if draft_id.is_some()
+        && matches!(&account.backend, MailBackend::Gmail { .. })
+        && (!to.is_empty()
+            || !cc.is_empty()
+            || !bcc.is_empty()
+            || !subject.trim().is_empty()
+            || !body.trim().is_empty()
+            || html.is_some())
+    {
+        return Err(
+            "mail_send accepts either `draftId` or inline `to`/`cc`/`bcc`/`subject`/`body`/`html`, not both"
+                .to_owned(),
+        );
+    }
     if draft_id.is_none() && (to.is_empty() || subject.trim().is_empty() || !has_content) {
         return Err(
             "mail_send needs either `draftId` or `to`, `subject`, and `body`/`html` (recommended: create a draft first with mail_draft)"

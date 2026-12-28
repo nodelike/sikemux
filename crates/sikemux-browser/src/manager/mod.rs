@@ -234,6 +234,194 @@ pub(crate) struct UploadOffer {
     pub(crate) cross_origin_frame: bool,
 }
 
+/// Per-tab navigation and redirect policy enforced synchronously inside `TabListener::may_load`
+/// (macOS WebKit `decidePolicyForNavigationAction`, Linux WebKitGTK, Windows WebView2) and
+/// `TabListener::new_window`. Prevents tainted tabs from being bounced via HTTP 3xx, meta-refresh,
+/// or JS redirects to attacker hosts, HTTP downgrades, or cloud metadata / private IP SSRF targets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TabRedirectPolicy {
+    pub(crate) https_only: bool,
+    pub(crate) block_all_external: bool,
+    pub(crate) allowed_hosts: Vec<String>,
+    pub(crate) block_private_ips: bool,
+    pub(crate) max_query_or_fragment_len: Option<usize>,
+}
+
+impl TabRedirectPolicy {
+    pub(crate) fn from_internal_param(value: &serde_json::Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let https_only = obj
+            .get("httpsOnly")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let block_all_external = obj
+            .get("blockAllExternal")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let allowed_hosts = obj
+            .get("allowedHosts")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let block_private_ips = obj
+            .get("blockPrivateIps")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let max_query_or_fragment_len = obj
+            .get("maxQueryOrFragmentLen")
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| n as usize);
+        Some(Self {
+            https_only,
+            block_all_external,
+            allowed_hosts,
+            block_private_ips,
+            max_query_or_fragment_len,
+        })
+    }
+
+    pub(crate) fn allows(&self, url: &Url) -> bool {
+        match url.scheme() {
+            "about" => return matches!(url.path(), "blank" | "srcdoc"),
+            "blob" => {
+                return Url::parse(url.path()).is_ok_and(|inner| self.allows(&inner));
+            }
+            "data" => return !self.https_only,
+            "http" | "https" => {}
+            _ => return false,
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return false;
+        }
+        let Some(host_str) = url.host_str() else {
+            return false;
+        };
+        let host = host_str.trim().trim_end_matches('.').to_ascii_lowercase();
+        if is_cloud_metadata_host(&host) {
+            return false;
+        }
+        let is_plain_loopback = host == "localhost"
+            || host.ends_with(".localhost")
+            || host == "127.0.0.1"
+            || host == "::1";
+        if self.block_private_ips && !is_plain_loopback && is_blocked_private_or_special_host(url) {
+            return false;
+        }
+        if self.block_all_external && !is_plain_loopback {
+            return false;
+        }
+        if self.https_only {
+            if url.scheme() != "https" || url.port().is_some_and(|port| port != 443) {
+                return false;
+            }
+            if !matches!(url.host(), Some(url::Host::Domain(_))) {
+                return false;
+            }
+        }
+        if !self.allowed_hosts.is_empty() && !is_plain_loopback {
+            let matched = self
+                .allowed_hosts
+                .iter()
+                .any(|allowed| redirect_host_matches(allowed, &host));
+            if !matched {
+                return false;
+            }
+        }
+        if let Some(max_len) = self.max_query_or_fragment_len {
+            if url.query().is_some_and(|q| q.len() > max_len)
+                || url.fragment().is_some_and(|f| f.len() > max_len)
+            {
+                return false;
+            }
+            if url.query_pairs().any(|(_, v)| {
+                let lower = v.trim().to_ascii_lowercase();
+                lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || lower.starts_with("//")
+                    || lower.contains("://")
+            }) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn redirect_host_matches(allowed: &str, target: &str) -> bool {
+    let allowed = allowed.trim().trim_end_matches('.').to_ascii_lowercase();
+    let target = target.trim().trim_end_matches('.').to_ascii_lowercase();
+    if allowed.is_empty() || target.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = allowed.strip_prefix("*.") {
+        return !suffix.is_empty() && (target == suffix || target.ends_with(&format!(".{suffix}")));
+    }
+    let bare = allowed
+        .strip_prefix("www.")
+        .filter(|tail| tail.contains('.'))
+        .unwrap_or(&allowed);
+    target == bare || target.strip_prefix("www.").is_some_and(|rest| rest == bare)
+}
+
+pub(crate) fn is_cloud_metadata_host(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "169.254.169.254"
+            | "169.254.170.2"
+            | "100.100.100.200"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata"
+            | "fd00:ec2::254"
+    )
+}
+
+fn is_blocked_private_or_special_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64)
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+            } else {
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || (ip.segments()[0] & 0xfe00) == 0xfc00
+                    || (ip.segments()[0] & 0xffc0) == 0xfe80
+            }
+        }
+        Some(url::Host::Domain(domain)) => is_cloud_metadata_host(domain),
+        None => true,
+    }
+}
+
 /// What the engine has told about one tab, which goes when the tab closes.
 #[derive(Default)]
 pub(crate) struct TabFacts {
@@ -256,6 +444,8 @@ pub(crate) struct TabFacts {
     /// The mark of the latest agent call that can change this tab's fields. A call that only
     /// watches the page (a plain `browser.wait`) leaves it empty.
     pub(crate) agent_input: Option<u64>,
+    /// Optional redirect/navigation policy enforced inside `TabListener::may_load` and `new_window`.
+    pub(crate) redirect_policy: Option<TabRedirectPolicy>,
 }
 
 pub struct BrowserManager {
@@ -824,6 +1014,9 @@ pub(crate) fn validate_url(url: &str) -> BrowserResult<()> {
 /// `about:srcdoc`, `blob:` and `data:` documents, which take the page's origin
 /// or none at all, never the app's.
 pub(crate) fn tab_may_load(url: &Url) -> bool {
+    if url.host_str().is_some_and(is_cloud_metadata_host) {
+        return false;
+    }
     match url.scheme() {
         "http" | "https" | "data" => true,
         "about" => matches!(url.path(), "blank" | "srcdoc"),
@@ -831,6 +1024,30 @@ pub(crate) fn tab_may_load(url: &Url) -> bool {
             Url::parse(url.path()).is_ok_and(|inner| matches!(inner.scheme(), "http" | "https"))
         }
         _ => false,
+    }
+}
+
+impl BrowserManager {
+    pub(crate) fn set_tab_redirect_policy(&self, tab_id: &str, policy: Option<TabRedirectPolicy>) {
+        let mut tabs = self.tabs.locked();
+        tabs.entry(tab_id.to_owned()).or_default().redirect_policy = policy;
+    }
+
+    pub(crate) fn tab_redirect_policy(&self, tab_id: &str) -> Option<TabRedirectPolicy> {
+        self.tabs
+            .locked()
+            .get(tab_id)
+            .and_then(|facts| facts.redirect_policy.clone())
+    }
+
+    pub(crate) fn tab_may_load_url(&self, tab_id: &str, url: &Url) -> bool {
+        if !tab_may_load(url) {
+            return false;
+        }
+        if let Some(policy) = self.tab_redirect_policy(tab_id) {
+            return policy.allows(url);
+        }
+        true
     }
 }
 

@@ -64,6 +64,9 @@ pub struct AgentQueryRequest {
     pub sql: String,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Internal flag injected by core when an agent session is restricted to read-only SQL.
+    #[serde(default, rename = "forceReadOnly")]
+    pub force_read_only: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -178,6 +181,7 @@ pub async fn query(
         id,
         sql: request.sql,
         limit: Some(limit),
+        force_read_only: request.force_read_only,
     };
     let mut outcome = queries::run(pool, data_dir, request).await?;
     let cut = values::fit(
