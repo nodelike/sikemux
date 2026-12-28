@@ -543,6 +543,7 @@ fn enrich_verify_url_routes_bare_authuser_through_account_chooser_for_account_em
 
 #[tokio::test]
 async fn google_names_only_the_account_it_was_asked_about() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
