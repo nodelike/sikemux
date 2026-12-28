@@ -868,6 +868,19 @@ fn tainted_egress_warning(core: &Core, agent_id: &str) -> Option<ApprovalTainted
     })
 }
 
+fn taint_flags_from_warning(warning: Option<&ApprovalTaintedEgress>) -> (bool, Vec<String>) {
+    let Some(taint) = warning else {
+        return (false, Vec::new());
+    };
+    let mut sources = taint.untrusted_sources.clone();
+    for src in &taint.private_sources {
+        if !sources.contains(src) {
+            sources.push(src.clone());
+        }
+    }
+    (true, sources)
+}
+
 fn format_byte_size(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * 1024;
@@ -1067,6 +1080,7 @@ pub(crate) fn propose_external_publish(
         Some(tool_name),
         &arguments,
     )?;
+    let (is_tainted_egress, taint_sources) = taint_flags_from_warning(tainted_egress.as_ref());
     let approval = Approval {
         plugin,
         method,
@@ -1076,8 +1090,8 @@ pub(crate) fn propose_external_publish(
         args_hash: Some(args_hash),
         budget,
         exact_call_token: Some(exact_call_token),
-        tainted_egress: false,
-        taint_sources: Vec::new(),
+        tainted_egress: is_tainted_egress,
+        taint_sources,
         preview: Some(preview),
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held {
@@ -1140,9 +1154,24 @@ pub(crate) fn propose_mail_send(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    // Fail closed if raw proposal recipient arrays contain multi-mailbox or malformed entries.
+    for key in ["to", "cc", "bcc"] {
+        if let Some(Value::Array(arr)) = arguments.get(key) {
+            let raw_entries: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            validate_mail_recipient_entries(key, &raw_entries)?;
+        }
+    }
+
     let inline_to = extract_recipient_list(&arguments, "to");
     let inline_cc = extract_recipient_list(&arguments, "cc");
     let inline_bcc = extract_recipient_list(&arguments, "bcc");
+    validate_mail_recipient_entries("to", &inline_to)?;
+    validate_mail_recipient_entries("cc", &inline_cc)?;
+    validate_mail_recipient_entries("bcc", &inline_bcc)?;
     let inline_subject = arguments
         .get("subject")
         .and_then(Value::as_str)
@@ -1301,16 +1330,7 @@ pub(crate) fn propose_mail_send(
         Value::Object(base)
     });
 
-    let is_tainted_egress = tainted_egress.is_some();
-    let mut taint_sources = Vec::new();
-    if let Some(taint) = &tainted_egress {
-        taint_sources.extend(taint.untrusted_sources.iter().cloned());
-        for src in &taint.private_sources {
-            if !taint_sources.contains(src) {
-                taint_sources.push(src.clone());
-            }
-        }
-    }
+    let (is_tainted_egress, taint_sources) = taint_flags_from_warning(tainted_egress.as_ref());
 
     let mut lines = Vec::new();
     if let Some(taint) = &tainted_egress {
@@ -1366,11 +1386,21 @@ pub(crate) fn propose_mail_send(
         );
     }
 
-    // Disable inline editing on provider drafts that failed resolution (no `to`/body base) or
-    // carry server-side attachments (replacing the draft payload would drop those attachments).
+    // Disable inline editing on provider drafts that failed resolution (no `to`/body base),
+    // carry server-side attachments (replacing the draft payload would drop those attachments),
+    // or belong to Microsoft Graph (where draft edits are not supported yet).
+    let is_ms_graph = account.is_some_and(|a| {
+        matches!(
+            a.backend,
+            super::mail::auth::MailBackend::MicrosoftGraph { .. }
+        )
+    });
     let draft_editable = match draft_id {
         None => true,
-        Some(_) => resolved_draft.is_some_and(|d| d.attachments.is_empty() && !d.to.is_empty()),
+        Some(_) => {
+            !is_ms_graph
+                && resolved_draft.is_some_and(|d| d.attachments.is_empty() && !d.to.is_empty())
+        }
     };
     let editable_fields = if draft_editable {
         vec![
@@ -1787,6 +1817,8 @@ pub(crate) fn propose_external_request(
         Some((clipped, truncated)) => (Some(clipped), truncated),
         None => (None, false),
     };
+    let tainted_egress = tainted_egress_warning(core, &agent_id);
+    let (is_tainted_egress, taint_sources) = taint_flags_from_warning(tainted_egress.as_ref());
     let preview = ApprovalPreview {
         kind: "external_request".to_owned(),
         account: sender.map(str::to_owned),
@@ -1808,7 +1840,7 @@ pub(crate) fn propose_external_request(
             })
             .unwrap_or_default(),
         attachments: Vec::new(),
-        tainted_egress: tainted_egress_warning(core, &agent_id),
+        tainted_egress,
         editable_fields: Vec::new(),
         batch_group_key: None,
     };
@@ -1827,8 +1859,8 @@ pub(crate) fn propose_external_request(
             caller,
             resolved_base: None,
         })),
-        tainted_egress: false,
-        taint_sources: Vec::new(),
+        tainted_egress: is_tainted_egress,
+        taint_sources,
         preview: Some(preview),
     };
     questions::put_to_person(
@@ -1935,6 +1967,8 @@ pub(crate) fn propose_project_apply(
             clip_body_preview(&diff_lines.join("\n"), MAX_APPROVAL_BODY_PREVIEW_BYTES);
         (Some(preview_str), truncated)
     };
+    let tainted_egress = tainted_egress_warning(core, &agent_id);
+    let (is_tainted_egress, taint_sources) = taint_flags_from_warning(tainted_egress.as_ref());
     let preview = ApprovalPreview {
         kind: "project_apply".to_owned(),
         account: None,
@@ -1945,7 +1979,7 @@ pub(crate) fn propose_project_apply(
         body_truncated,
         recipients: Vec::new(),
         attachments: Vec::new(),
-        tainted_egress: tainted_egress_warning(core, &agent_id),
+        tainted_egress,
         editable_fields: Vec::new(),
         batch_group_key: Some(format!(
             "project:project.apply:t{tier}:{space_badge}:{}",
@@ -1969,8 +2003,8 @@ pub(crate) fn propose_project_apply(
         args_hash: Some(args_hash),
         budget: None,
         exact_call_token: Some(exact_call_token),
-        tainted_egress: false,
-        taint_sources: Vec::new(),
+        tainted_egress: is_tainted_egress,
+        taint_sources,
         preview: Some(preview),
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held {
@@ -2082,6 +2116,8 @@ pub(crate) fn propose_org_apply(
             clip_body_preview(&diff_lines.join("\n"), MAX_APPROVAL_BODY_PREVIEW_BYTES);
         (Some(preview_str), truncated)
     };
+    let tainted_egress = tainted_egress_warning(core, &agent_id);
+    let (is_tainted_egress, taint_sources) = taint_flags_from_warning(tainted_egress.as_ref());
     let preview = ApprovalPreview {
         kind: "org_apply".to_owned(),
         account: None,
@@ -2092,7 +2128,7 @@ pub(crate) fn propose_org_apply(
         body_truncated,
         recipients: Vec::new(),
         attachments: Vec::new(),
-        tainted_egress: tainted_egress_warning(core, &agent_id),
+        tainted_egress,
         editable_fields: Vec::new(),
         batch_group_key: Some(format!("org:{method}:{scope_badge}:{}", request.project)),
     };
@@ -2107,8 +2143,8 @@ pub(crate) fn propose_org_apply(
         args_hash: Some(args_hash),
         budget: None,
         exact_call_token: Some(exact_call_token),
-        tainted_egress: false,
-        taint_sources: Vec::new(),
+        tainted_egress: is_tainted_egress,
+        taint_sources,
         preview: Some(preview),
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held {
@@ -2603,16 +2639,55 @@ fn format_approved_result_with_edits(done: &Value, edited_fields: &[String]) -> 
 /// (such as silently adding a brand-new external email domain without explicit confirmation).
 const MAX_MAIL_EDIT_SUBJECT_BYTES: usize = 998;
 const MAX_MAIL_EDIT_BODY_BYTES: usize = 128 * 1024;
+const MAX_MAIL_EDIT_RECIPIENTS_PER_FIELD: usize = 100;
+const MAX_MAIL_EDIT_TOTAL_RECIPIENTS: usize = 200;
+const MAX_MAIL_EDIT_RECIPIENT_BYTES: usize = 320;
 const MAX_GENERIC_EDIT_SUBJECT_BYTES: usize = 1024;
 const MAX_GENERIC_EDIT_FIELD_BYTES: usize = 32 * 1024;
 
-fn check_edited_text_for_secrets(field: &str, value: &str) -> Result<(), String> {
-    let (pem, token, assigned) = crate::server::pii_scrub::secret_patterns();
-    if pem.is_match(value)
-        || token.is_match(value)
-        || assigned.is_match(value)
-        || value.to_ascii_lowercase().contains("vault:vlt_")
+fn contains_vault_ref_token(value: &str) -> bool {
+    value
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | ',' | ';'
+                )
+        })
+        .any(|raw| {
+            let candidate = raw.trim_matches(['.', ':', '!', '?']);
+            crate::server::agent_vault::crypto::parse_vault_ref(candidate).is_some()
+        })
+}
+
+fn check_edited_text_for_secrets(
+    core: &Core,
+    vault_secrets: &[String],
+    field: &str,
+    value: &str,
+) -> Result<(), String> {
+    let _ = core;
+    if contains_vault_ref_token(value) || value.to_ascii_lowercase().contains("vault:vlt_") {
+        return Err(format!(
+            "Edited field `{field}` contains a Vault blind-fill reference and cannot be sent."
+        ));
+    }
+    if vault_secrets
+        .iter()
+        .any(|token| token.chars().count() >= 6 && value.contains(token.as_str()))
     {
+        return Err(format!(
+            "Edited field `{field}` contains a saved Vault secret value and cannot be sent."
+        ));
+    }
+    if let Some(category) = crate::server::space::taint::detect_secret_category(value) {
+        return Err(format!(
+            "Edited field `{field}` appears to contain a secret or credential ({}) and cannot be sent.",
+            category.as_str()
+        ));
+    }
+    let (pem, token, assigned) = crate::server::pii_scrub::secret_patterns();
+    if pem.is_match(value) || token.is_match(value) || assigned.is_match(value) {
         return Err(format!(
             "Edited field `{field}` appears to contain a secret, private key, or Vault reference and cannot be sent."
         ));
@@ -2620,24 +2695,46 @@ fn check_edited_text_for_secrets(field: &str, value: &str) -> Result<(), String>
     Ok(())
 }
 
-fn validate_edited_recipient_entries(field: &str, entries: &[String]) -> Result<(), String> {
+fn validate_mail_recipient_entries(field: &str, entries: &[String]) -> Result<(), String> {
+    if entries.len() > MAX_MAIL_EDIT_RECIPIENTS_PER_FIELD {
+        return Err(format!(
+            "`{field}` exceeds maximum recipient count ({MAX_MAIL_EDIT_RECIPIENTS_PER_FIELD})."
+        ));
+    }
     for raw in entries {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err(format!("Edited `{field}` contains an empty recipient."));
+            return Err(format!("`{field}` contains an empty recipient."));
         }
-        check_edited_text_for_secrets(field, trimmed)?;
+        if trimmed.len() > MAX_MAIL_EDIT_RECIPIENT_BYTES {
+            return Err(format!(
+                "`{field}` recipient exceeds maximum length ({MAX_MAIL_EDIT_RECIPIENT_BYTES} bytes)."
+            ));
+        }
         let split = super::mail::mime::split_address_list(trimmed);
         if split.len() != 1 {
             return Err(format!(
-                "Each edited `{field}` entry must contain exactly one email address."
+                "Each `{field}` entry must contain exactly one email address."
             ));
         }
         if super::mail::mime::extract_email_address(trimmed).is_none() {
             return Err(format!(
-                "Edited `{field}` contains an invalid or malformed email address."
+                "`{field}` contains an invalid or malformed email address."
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_edited_recipient_entries(
+    core: &Core,
+    vault_secrets: &[String],
+    field: &str,
+    entries: &[String],
+) -> Result<(), String> {
+    validate_mail_recipient_entries(field, entries)?;
+    for raw in entries {
+        check_edited_text_for_secrets(core, vault_secrets, field, raw.trim())?;
     }
     Ok(())
 }
@@ -2683,6 +2780,7 @@ fn apply_approval_edits(
             .unwrap_or(approval.method.as_str());
         core.space().taint().check_egress(aid, label)?;
     }
+    let vault_secrets = core.agent_vault().sensitive_secret_tokens();
 
     if approval.plugin == "mail" && approval.method == "mail.send" {
         let has_draft_id = held
@@ -2709,8 +2807,21 @@ fn apply_approval_edits(
             Some(Value::Object(base)) => base.clone(),
             _ => serde_json::Map::new(),
         };
+        let has_resolved_base = held.resolved_base.is_some();
         if let Value::Object(orig) = &held.arguments {
             for (k, v) in orig {
+                // Avoid letting empty/null optional args in `held.arguments` (e.g. `body: ""`,
+                // `cc: []`, `bcc: []`) overwrite populated fields resolved from a provider draft.
+                let skip_empty_overlay = has_resolved_base
+                    && match v {
+                        Value::Null => true,
+                        Value::String(s) => s.trim().is_empty(),
+                        Value::Array(arr) => arr.is_empty(),
+                        _ => false,
+                    };
+                if skip_empty_overlay {
+                    continue;
+                }
                 merged.insert(k.clone(), v.clone());
             }
         }
@@ -2731,7 +2842,7 @@ fn apply_approval_edits(
                     "Edited email subject exceeds maximum length ({MAX_MAIL_EDIT_SUBJECT_BYTES} bytes)."
                 ));
             }
-            check_edited_text_for_secrets("subject", subj)?;
+            check_edited_text_for_secrets(core, &vault_secrets, "subject", subj)?;
             merged.insert("subject".to_owned(), Value::String(subj.to_owned()));
         }
         if let Some(body) = edits
@@ -2747,7 +2858,7 @@ fn apply_approval_edits(
                     "Edited email body exceeds maximum length ({MAX_MAIL_EDIT_BODY_BYTES} bytes)."
                 ));
             }
-            check_edited_text_for_secrets("body", body)?;
+            check_edited_text_for_secrets(core, &vault_secrets, "body", body)?;
             merged.insert("body".to_owned(), Value::String(body.to_owned()));
             // Drop any original unedited HTML alternative so the sent message matches the edited body.
             merged.remove("html");
@@ -2756,15 +2867,15 @@ fn apply_approval_edits(
             if to.is_empty() {
                 return Err("Edited email must keep at least one `to` recipient.".to_owned());
             }
-            validate_edited_recipient_entries("to", to)?;
+            validate_edited_recipient_entries(core, &vault_secrets, "to", to)?;
             merged.insert("to".to_owned(), json!(to));
         }
         if let Some(cc) = &edits.cc {
-            validate_edited_recipient_entries("cc", cc)?;
+            validate_edited_recipient_entries(core, &vault_secrets, "cc", cc)?;
             merged.insert("cc".to_owned(), json!(cc));
         }
         if let Some(bcc) = &edits.bcc {
-            validate_edited_recipient_entries("bcc", bcc)?;
+            validate_edited_recipient_entries(core, &vault_secrets, "bcc", bcc)?;
             merged.insert("bcc".to_owned(), json!(bcc));
         }
         for key in edits.fields.keys() {
@@ -2781,6 +2892,11 @@ fn apply_approval_edits(
         let edited_bcc = extract_recipient_list(&effective, "bcc");
         if edited_to.is_empty() {
             return Err("Edited email must keep at least one `to` recipient.".to_owned());
+        }
+        if edited_to.len() + edited_cc.len() + edited_bcc.len() > MAX_MAIL_EDIT_TOTAL_RECIPIENTS {
+            return Err(format!(
+                "Edited email exceeds maximum total recipients ({MAX_MAIL_EDIT_TOTAL_RECIPIENTS})."
+            ));
         }
         let edited_subject = effective
             .get("subject")
@@ -2906,7 +3022,7 @@ fn apply_approval_edits(
                 "Edited field `{key}` exceeds maximum length ({max_len} bytes)."
             ));
         }
-        check_edited_text_for_secrets(key, value)?;
+        check_edited_text_for_secrets(core, &vault_secrets, key, value)?;
         obj.insert(key.to_owned(), Value::String(value.to_owned()));
         Ok(())
     };
@@ -4891,5 +5007,240 @@ mod tests {
         .await
         .unwrap_err();
         assert!(local_err.to_string().contains("only a Sikemux client"));
+    }
+
+    #[tokio::test]
+    async fn delta_audit_regressions_poc_a_b_draft_overlay_secrets_and_taint_sync() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let req = HarnessRequest {
+            id: "delta-req-1".to_owned(),
+            project: "/tmp/delta-audit".to_owned(),
+            agent_id: Some("w-delta".to_owned()),
+            method: "mail.send".to_owned(),
+            params: json!({}),
+        };
+        let acct = crate::server::mail::auth::MailAccount {
+            id: "acct_delta".to_owned(),
+            alias: "work-mail".to_owned(),
+            space_scope: crate::server::mail::auth::MailSpaceScope::Home,
+            backend: crate::server::mail::auth::MailBackend::Gmail {
+                remote_mcp_server_id: None,
+                vault_entry_id: None,
+            },
+            self_addresses: vec!["founder@company.com".to_owned()],
+        };
+
+        // P0-1: Both PoC A and PoC B must fail closed at `propose_mail_send` time.
+        let poc_a = "(\") <alice@company.com>, evil@attacker.com (\")";
+        let poc_b = "<alice@company.com>; evil@attacker.com";
+        for bad in [poc_a, poc_b] {
+            let err = propose_mail_send(
+                &core,
+                &req,
+                "work-mail",
+                "Home",
+                json!({
+                    "account": "acct_delta",
+                    "to": [bad],
+                    "subject": "Status",
+                    "body": "Hello"
+                }),
+                Caller::default(),
+                None,
+                Some(&acct),
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("exactly one email address") || err.contains("invalid or malformed"),
+                "propose_mail_send must reject PoC `{bad}`, got: {err}"
+            );
+        }
+
+        // P1-2: Empty/null optional args in `held.arguments` must NOT overwrite `resolved_base`
+        // when the human edits only `subject` on a `draftId` approval.
+        let resolved_draft = crate::server::mail::ResolvedMailDraft {
+            thread_id: Some("t-123".to_owned()),
+            to: vec!["alice@company.com".to_owned()],
+            cc: vec!["bob@company.com".to_owned()],
+            bcc: vec!["carol@company.com".to_owned()],
+            subject: "Original Subject".to_owned(),
+            body: "Important resolved draft body".to_owned(),
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
+        };
+        propose_mail_send(
+            &core,
+            &req,
+            "work-mail",
+            "Home",
+            json!({
+                "account": "acct_delta",
+                "draftId": "r-123",
+                "body": "",
+                "cc": [],
+                "bcc": [],
+                "to": null
+            }),
+            Caller::default(),
+            None,
+            Some(&acct),
+            Some(&resolved_draft),
+        )
+        .unwrap();
+        let draft_qid = core
+            .harness()
+            .questions
+            .open_ids()
+            .into_iter()
+            .find(|id| {
+                core.harness()
+                    .questions
+                    .approval_of(id)
+                    .is_some_and(|a| a.method == "mail.send")
+            })
+            .unwrap();
+        let draft_approval = core.harness().questions.approval_of(&draft_qid).unwrap();
+        let draft_held = draft_approval.held.as_ref().unwrap();
+        let (merged, edited_names) = apply_approval_edits(
+            &core,
+            &draft_approval,
+            draft_held,
+            &ApprovalEdits {
+                subject: Some("Updated Subject".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(edited_names, vec!["subject"]);
+        assert_eq!(merged["subject"], "Updated Subject");
+        assert_eq!(merged["body"], "Important resolved draft body");
+        assert_eq!(merged["to"], json!(["alice@company.com"]));
+        assert_eq!(merged["cc"], json!(["bob@company.com"]));
+        assert_eq!(merged["bcc"], json!(["carol@company.com"]));
+
+        // P0-1 at edit time: PoC A and PoC B must also fail closed in `apply_approval_edits`.
+        for bad in [poc_a, poc_b] {
+            let err = apply_approval_edits(
+                &core,
+                &draft_approval,
+                draft_held,
+                &ApprovalEdits {
+                    to: Some(vec![bad.to_owned()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("exactly one email address") || err.contains("invalid or malformed"),
+                "apply_approval_edits must reject PoC `{bad}`, got: {err}"
+            );
+        }
+
+        // P2-1: Bearer tokens, Vault refs, and oversized recipient counts must fail closed on edit.
+        let bearer_err = apply_approval_edits(
+            &core,
+            &draft_approval,
+            draft_held,
+            &ApprovalEdits {
+                body: Some(
+                    "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdef.1234567890".to_owned(),
+                ),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(bearer_err.contains("secret") || bearer_err.contains("credential"));
+        let too_many: Vec<String> = (0..101).map(|i| format!("u{i}@company.com")).collect();
+        let cap_err = apply_approval_edits(
+            &core,
+            &draft_approval,
+            draft_held,
+            &ApprovalEdits {
+                to: Some(too_many),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(cap_err.contains("maximum recipient count"));
+
+        // P2-3: `approval.tainted_egress` / `taint_sources` must stay synced with
+        // `preview.tainted_egress` across external_publish, external_request, project_apply, org_apply.
+        let tainted_req = HarnessRequest {
+            id: "delta-req-taint".to_owned(),
+            project: "/tmp/delta-audit".to_owned(),
+            agent_id: Some("w-taint-sync".to_owned()),
+            method: "external.publish".to_owned(),
+            params: json!({}),
+        };
+        core.space()
+            .taint()
+            .mark_untrusted("w-taint-sync", "mail:external");
+        propose_external_publish(
+            &core,
+            &tainted_req,
+            "slack_post",
+            json!({ "channel": "#general", "body": "hello" }),
+            Caller::default(),
+            None,
+        )
+        .unwrap();
+        propose_external_request(
+            &core,
+            &tainted_req,
+            json!({ "title": "Approve vendor quote", "recipient": "Acme" }),
+            Caller::default(),
+            None,
+        )
+        .unwrap();
+        propose_project_apply(
+            &core,
+            &tainted_req,
+            "Org:demo",
+            3,
+            "Update org project",
+            &["add repo".to_owned()],
+            json!({ "ops": ["add repo"] }),
+            Caller::default(),
+        )
+        .unwrap();
+        propose_org_apply(
+            &core,
+            &tainted_req,
+            "org.apply",
+            "org_apply",
+            "Org:demo",
+            "Invite member",
+            1,
+            &["invite alice".to_owned()],
+            &[],
+            json!({ "ops": ["invite alice"] }),
+            Caller::default(),
+        )
+        .unwrap();
+
+        let tainted_approvals: Vec<_> = core
+            .harness()
+            .questions
+            .open_ids()
+            .into_iter()
+            .filter_map(|id| core.harness().questions.approval_of(&id))
+            .filter(|a| a.agent_id.as_deref() == Some("w-taint-sync"))
+            .collect();
+        assert_eq!(tainted_approvals.len(), 4);
+        for appr in tainted_approvals {
+            assert!(
+                appr.tainted_egress,
+                "approval.tainted_egress out of sync for {}",
+                appr.method
+            );
+            assert!(
+                appr.taint_sources.iter().any(|s| s == "mail:external"),
+                "approval.taint_sources missing untrusted source for {}",
+                appr.method
+            );
+            assert!(appr.preview.as_ref().unwrap().tainted_egress.is_some());
+        }
     }
 }

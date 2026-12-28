@@ -475,18 +475,28 @@ pub struct WorkWith {
 /// -> `inbox`).
 pub fn canonical_external_icon_key_for_domain(domain: &str) -> Option<&'static str> {
     let raw = domain.trim().to_ascii_lowercase();
-    let trimmed = raw
+    let authority = raw
         .trim_start_matches("https://")
         .trim_start_matches("http://")
+        .trim_start_matches("wss://")
+        .trim_start_matches("ws://")
         .split(['/', '?', '#'])
         .next()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if authority.contains('@') {
+        return None;
+    }
+    let trimmed = authority
         .split(':')
         .next()
         .unwrap_or_default()
         .trim_start_matches("www.")
         .trim_end_matches('.');
-    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
         return None;
     }
     match trimmed {
@@ -1555,6 +1565,19 @@ mod tests {
         assert_eq!(
             canonical_external_icon_key("Stripe payment webhook"),
             Some("stripe")
+        );
+        // P2-5: Reject `@` userinfo spoofing in URLs/domains.
+        assert_eq!(
+            canonical_external_icon_key_for_domain("https://evil.com@sub.stripe.com"),
+            None
+        );
+        assert_eq!(
+            canonical_external_icon_key("https://evil.com@sub.stripe.com"),
+            None
+        );
+        assert_eq!(
+            canonical_external_icon_key_for_domain("evil.com@stripe.com"),
+            None
         );
     }
 }
