@@ -3715,6 +3715,7 @@
   "{count} tokens": "токенов: {count}",
   "{count} tokens have no price": "токенов без цены: {count}",
   "{count} tool calls": "вызовов инструментов: {count}",
+  "{count} triggers": "Триггеры: {count}",
   "{count} triggers paused until it is opened again": "триггеров приостановлено, пока его снова не откроют: {count}",
   "{count} uncommitted changes in {path} will be lost.": "Незакоммиченные изменения в {path} ({count}) будут потеряны.",
   "{count} unsaved files are lost.": "Несохранённые файлы ({count}) будут потеряны.",

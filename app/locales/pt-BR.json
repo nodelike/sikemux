@@ -3715,6 +3715,7 @@
   "{count} tokens": "{count} tokens",
   "{count} tokens have no price": "{count} tokens sem preço",
   "{count} tool calls": "{count} chamadas de ferramentas",
+  "{count} triggers": "{count} gatilhos",
   "{count} triggers paused until it is opened again": "{count} gatilhos pausados até ser aberto novamente",
   "{count} uncommitted changes in {path} will be lost.": "{count} alterações sem commit em {path} serão perdidas.",
   "{count} unsaved files are lost.": "{count} arquivos não salvos são perdidos.",

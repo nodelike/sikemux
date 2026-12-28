@@ -868,8 +868,9 @@ fn offline_line(words: SharedString, cx: &App) -> gpui_kit::Div {
         .child(words)
 }
 
-/// Where the chat runs, quietly under the box: its host, project and branch on the left,
-/// active triggers and its account at the right, on a row of their own when both don't fit.
+/// Where the chat runs, quietly under the box and always on one row: its host, project and
+/// branch on the left, active triggers and its account at the right. When both don't fit the
+/// names shorten, the branch first, and the counts and marks stay whole.
 fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
     let mut t = Tokens::get(cx).clone();
     let sync = strip.sync.map(|sync| host_sync(sync, &t, cx));
@@ -972,12 +973,7 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
             )
             .into_any_element()
     });
-    let mut places = div()
-        .min_w_0()
-        .max_w_full()
-        .flex()
-        .items_center()
-        .gap(SPACE_1H);
+    let mut places = div().min_w_0().flex().items_center().gap(SPACE_1H);
     let named = [sync.or(host), project, branch].into_iter().flatten();
     for (at, part) in named.enumerate() {
         places = places
@@ -994,7 +990,6 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
         .pl(px(19.))
         .pr(SPACE_3)
         .flex()
-        .flex_wrap()
         .items_center()
         .gap_x(SPACE_4)
         .child(places)
@@ -1004,10 +999,7 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
             div()
                 .ml_auto()
                 .min_w_0()
-                .max_w_full()
                 .flex()
-                .flex_wrap()
-                .justify_end()
                 .items_center()
                 .gap_x(SPACE_4)
                 .children(strip.team)
@@ -1019,7 +1011,8 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
                         .child(ui::caps(t!("Smart pick"), cx))
                         .tooltip(ui::tooltip(why))
                 }))
-                .children(strip.account),
+                // The picker's own frame keeps its full width, so this one lets its name shorten.
+                .children(strip.account.map(|account| div().min_w_0().child(account))),
         )
         .on_children_prepainted(|bounds, _, cx| {
             let strip = bounds.iter().map(|part| f32::from(part.size.width)).sum();
