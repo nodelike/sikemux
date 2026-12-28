@@ -164,6 +164,14 @@ fn a_fence_opened_on_a_list_item_holds_the_code_written_at_the_margin() {
 }
 
 #[test]
+fn a_masked_address_is_not_a_link() {
+    assert_eq!(
+        chat("edo•••a@gmail.com is out of usage"),
+        json!([{"t": "p", "c": ["edo•••a@gmail.com is out of usage"]}])
+    );
+}
+
+#[test]
 fn bare_addresses_become_links_without_the_punctuation_after_them() {
     assert_eq!(
         chat("See https://a.dev/x?y=1. Or www.b.dev, (see https://en.wikipedia.org/wiki/Foo_(bar)) and dev@example.com! http://localhost:3000/a"),
