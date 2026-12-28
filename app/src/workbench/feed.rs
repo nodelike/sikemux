@@ -1132,13 +1132,7 @@ impl Workbench {
                             }
                         }
                         None => {
-                            if let Some(delay) = logos.retry_later(&logo) {
-                                cx.spawn(async move |this, cx| {
-                                    cx.background_executor().timer(delay).await;
-                                    let _ = this.update(cx, |bench, cx| bench.watch_picture(cx));
-                                })
-                                .detach();
-                            }
+                            let _ = logos.retry_later(&logo);
                         }
                     }
                 });
