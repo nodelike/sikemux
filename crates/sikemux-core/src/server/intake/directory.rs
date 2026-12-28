@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 use sikemux_process::sync::Locked;
-use sikemux_view::calls::CallState;
 use sikemux_view::intake::{
     ThoughtScopeLock, ThoughtScopeOption, ThoughtTargetKind, ThoughtTargetOption, ThoughtTrustTier,
 };
@@ -656,7 +655,7 @@ impl RoutingDirectoryCache {
         let ws_projects = core.workspaces().projects();
         let open_asks: Vec<_> = person_calls::shown(core)
             .into_iter()
-            .filter(|call| call.state == CallState::Open && !call.snoozed())
+            .filter(|call| call.waits_on_person())
             .collect();
         let seated = chief::seated(core);
         let org_names: HashMap<String, String> = core

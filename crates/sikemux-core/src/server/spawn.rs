@@ -162,6 +162,37 @@ pub(crate) fn held_work(core: &Core, agent_id: &str) -> Option<&'static str> {
 }
 
 pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
+    let updating_ask = match text_param(&request.params, "ask", 128)? {
+        Some(ask) => Some(super::questions::check_open_ask_for_update(core, ask)?),
+        None => None,
+    };
+    let answer = spawn_inner(core, request).await?;
+    if let Some(ask_id) = updating_ask {
+        if let Some(agent_id) = answer.get("agentId").and_then(Value::as_str) {
+            let mut updater = super::questions::asker_for_agent(core, agent_id);
+            if let Some(name) = answer
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|name| name.trim().trim_start_matches('@'))
+                .filter(|name| !name.is_empty())
+            {
+                updater.name = name.to_owned();
+            }
+            if let Some(cli) = answer
+                .get("cli")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|cli| !cli.is_empty())
+            {
+                updater.cli = cli.to_owned();
+            }
+            let _ = super::questions::mark_updating(core, &ask_id, updater);
+        }
+    }
+    Ok(answer)
+}
+
+async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let prompt = match request.params.get("prompt") {
         Some(Value::String(prompt)) if !prompt.trim().is_empty() && prompt.len() <= MAX_PROMPT_BYTES => {
             prompt.clone()

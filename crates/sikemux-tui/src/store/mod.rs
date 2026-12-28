@@ -460,7 +460,7 @@ impl AppState {
         let calls = view
             .calls
             .iter()
-            .filter(|c| c.state == CallState::Open && !c.snoozed() && c.project == project_id)
+            .filter(|c| c.waits_on_person() && c.project == project_id)
             .count();
         let perms = view
             .attentions
@@ -539,8 +539,7 @@ impl AppState {
                 .calls
                 .iter()
                 .filter(|c| {
-                    c.state == CallState::Open
-                        && !c.snoozed()
+                    c.waits_on_person()
                         && (c.asker.agent_id == agent_id
                             || c.shown_in.iter().any(|s| s == agent_id))
                 })
@@ -652,11 +651,7 @@ impl AppState {
         let Some(view) = self.device_view() else {
             return 0;
         };
-        let calls = view
-            .calls
-            .iter()
-            .filter(|c| c.state == CallState::Open && !c.snoozed())
-            .count();
+        let calls = view.calls.iter().filter(|c| c.waits_on_person()).count();
         calls.saturating_add(view.attentions.len())
     }
 

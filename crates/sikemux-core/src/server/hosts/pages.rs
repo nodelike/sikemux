@@ -282,9 +282,24 @@ pub(super) async fn keep_here(
     let core_store = core.clone();
     let expected = params.id.clone();
     blocking(move || {
+        let existed = crate::pages::page_file(&dir, &expected).is_some();
         let meta = unpack_page_from_path(&dir, body.path(), Some(&expected))
             .map_err(crate::server::CoreError::from)?;
         store_unpacked(&core_store, &meta, true);
+        if existed && meta.archived_for.is_none() {
+            let version = core_store
+                .harness()
+                .page_index
+                .version_info(&meta.id)
+                .map(|info| info.versions);
+            crate::server::questions::note_page_updated(
+                &core_store,
+                &meta.id,
+                &meta.title,
+                version,
+                (!meta.agent.is_empty()).then_some(meta.agent.as_str()),
+            );
+        }
         Ok(())
     })
     .await

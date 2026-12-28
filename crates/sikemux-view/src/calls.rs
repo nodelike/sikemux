@@ -44,6 +44,33 @@ pub struct CallEvidence {
 pub struct CallPage {
     pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CallUpdateState {
+    Replied,
+    Updating,
+    Updated,
+    StoppedWithoutUpdate,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallUpdating {
+    pub state: CallUpdateState,
+    pub agent: CallAsker,
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_title: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -550,6 +577,12 @@ pub struct PersonCall {
     /// recipients, attachments, optional tainted-egress warning, editable fields, and batch key).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_preview: Option<ApprovalPreview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updating: Option<CallUpdating>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replied_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
 }
 
 impl PersonCall {
@@ -587,6 +620,24 @@ impl PersonCall {
 
     pub fn is_forwarded(&self) -> bool {
         self.state == CallState::Open && self.forwarded.is_some()
+    }
+
+    pub fn is_updating(&self) -> bool {
+        self.state == CallState::Open
+            && matches!(
+                self.updating,
+                Some(CallUpdating {
+                    state: CallUpdateState::Updating,
+                    ..
+                })
+            )
+    }
+
+    pub fn waits_on_person(&self) -> bool {
+        self.state == CallState::Open
+            && !self.snoozed()
+            && !self.is_forwarded()
+            && !self.is_updating()
     }
 
     pub fn is_from_teammate(&self) -> bool {
@@ -809,5 +860,90 @@ mod tests {
         .unwrap();
         assert_eq!(batch.ids, vec!["c1", "c2"]);
         assert_eq!(batch.decision, BatchApprovalDecision::Approve);
+    }
+
+    #[test]
+    fn person_call_updating_fields_are_backward_compatible_and_roundtrip() {
+        let legacy = serde_json::json!({
+            "id": "call-legacy-updating",
+            "project": "/repo",
+            "asker": { "agentId": "chief", "name": "Chief", "cli": "claude", "chief": true },
+            "page": { "id": "0123456789abcdef0123456789abcdef", "title": "Spec" },
+            "question": "Ship this?",
+            "options": [{ "id": "1", "label": "Ship" }],
+            "canHandBack": false,
+            "raisedAt": 1700000000000u64,
+            "state": "open"
+        });
+        let call: PersonCall = serde_json::from_value(legacy).unwrap();
+        assert_eq!(call.updating, None);
+        assert_eq!(call.replied_version, None);
+        assert_eq!(call.updated_at, None);
+        assert_eq!(call.page.as_ref().unwrap().version, None);
+        assert_eq!(call.page.as_ref().unwrap().updated_at, None);
+        assert!(!call.is_updating());
+        assert!(call.waits_on_person());
+
+        let encoded = serde_json::to_string(&call).unwrap();
+        assert!(!encoded.contains("\"updating\""));
+        assert!(!encoded.contains("\"repliedVersion\""));
+        assert!(!encoded.contains("\"updatedAt\""));
+        assert!(!encoded.contains("\"version\""));
+
+        let future: PersonCall = serde_json::from_value(serde_json::json!({
+            "id": "call-future-updating",
+            "project": "/repo",
+            "asker": { "agentId": "chief", "name": "Chief", "cli": "claude" },
+            "question": "Ship?",
+            "options": [],
+            "canHandBack": false,
+            "raisedAt": 1700000000000u64,
+            "state": "open",
+            "updating": {
+                "state": "futureUnknownState",
+                "agent": { "agentId": "w1", "name": "Mina", "cli": "claude" },
+                "at": 1700000005000u64
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            future.updating.as_ref().map(|u| u.state),
+            Some(CallUpdateState::Unknown)
+        );
+        assert!(!future.is_updating());
+        assert!(future.waits_on_person());
+
+        for (state, expected_updating, expected_waits) in [
+            (CallUpdateState::Replied, false, true),
+            (CallUpdateState::Updating, true, false),
+            (CallUpdateState::Updated, false, true),
+            (CallUpdateState::StoppedWithoutUpdate, false, true),
+        ] {
+            let mut c = call.clone();
+            c.replied_version = Some(1);
+            c.updated_at = (state == CallUpdateState::Updated).then_some(1700000010000);
+            if let Some(page) = c.page.as_mut() {
+                page.version = Some(2);
+                page.updated_at = Some(1700000010000);
+            }
+            c.updating = Some(CallUpdating {
+                state,
+                agent: CallAsker {
+                    agent_id: "worker-1".into(),
+                    name: "Mina".into(),
+                    cli: "claude".into(),
+                    chief: false,
+                },
+                at: 1700000009000,
+                page_id: Some("0123456789abcdef0123456789abcdef".into()),
+                page_title: Some("Spec".into()),
+            });
+            assert_eq!(c.is_updating(), expected_updating);
+            assert_eq!(c.waits_on_person(), expected_waits);
+
+            let roundtrip: PersonCall =
+                serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+            assert_eq!(roundtrip, c);
+        }
     }
 }

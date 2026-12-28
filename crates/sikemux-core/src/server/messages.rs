@@ -343,6 +343,7 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         Some(_) => return Err("answers must be the id of the question this answers".into()),
     };
     let run_on = super::caller::text_param(&request.params, "runOn", MAX_SWITCH_BYTES)?;
+    let updating_ask = super::caller::text_param(&request.params, "ask", 128)?.map(str::to_owned);
     let switching = run_on.is_some();
     if switching && (to.contains(',') || to.trim().eq_ignore_ascii_case(TEAM)) {
         return Err("runOn switches one agent at a time".into());
@@ -350,6 +351,9 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     if to.trim().eq_ignore_ascii_case(TEAM) {
         if answers.is_some() {
             return Err("answers goes to one agent, not the team".into());
+        }
+        if updating_ask.is_some() {
+            return Err("ask goes to one agent, not the team".into());
         }
         return Box::pin(send_team(core, request, &from)).await;
     }
@@ -363,6 +367,9 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         if answers.is_some() {
             return Err("answers goes to one agent, not several".into());
         }
+        if updating_ask.is_some() {
+            return Err("ask goes to one agent, not several".into());
+        }
         if several.iter().any(|name| name.eq_ignore_ascii_case(TEAM)) {
             return Err("team goes alone in to, not among other names".into());
         }
@@ -372,6 +379,10 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             .collect();
         return Ok(send_each(core, request, named).await);
     }
+    let updating_ask = match updating_ask {
+        Some(ask) => Some(super::questions::check_open_ask_for_update(core, &ask)?),
+        None => None,
+    };
     if let Some(result) = try_send_peer_a2a(
         core,
         request,
@@ -519,8 +530,20 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         Found::ClosedElsewhere(name) if calls_off(&message_text(core, &request.params)?) => {
             return Ok(called_off(&name, &name));
         }
-        Found::Closed(name, ran) => return reopen(core, request, &name, ran).await,
-        Found::ClosedElsewhere(name) => return reopen_elsewhere(core, request, &name).await,
+        Found::Closed(name, ran) => {
+            let opened = reopen(core, request, &name, ran).await?;
+            if let Some(ask_id) = updating_ask {
+                mark_updating_from_response(core, &ask_id, &opened);
+            }
+            return Ok(opened);
+        }
+        Found::ClosedElsewhere(name) => {
+            let opened = reopen_elsewhere(core, request, &name).await?;
+            if let Some(ask_id) = updating_ask {
+                mark_updating_from_response(core, &ask_id, &opened);
+            }
+            return Ok(opened);
+        }
         Found::UnseatedChief(target_project) => {
             let chief_id = super::chief::seat_project(core, &target_project)
                 .await
@@ -547,7 +570,11 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         }
     }
     if target.reach == Reach::Remote {
-        return carry(core, &target, letter, answers, run_on.map(str::to_owned)).await;
+        let sent = carry(core, &target, letter, answers, run_on.map(str::to_owned)).await?;
+        if let Some(ask_id) = updating_ask {
+            mark_updating_for_target(core, &ask_id, &target);
+        }
+        return Ok(sent);
     }
     let mut target = target;
     let switched = match run_on {
@@ -586,7 +613,38 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             }
         }
     }
+    if let Some(ask_id) = updating_ask {
+        mark_updating_for_target(core, &ask_id, &target);
+    }
     Ok(sent)
+}
+
+fn mark_updating_for_target(core: &Core, ask_id: &str, target: &Listed) {
+    let mut updater = super::questions::asker_for_agent(core, &target.agent_id);
+    if let Some(name) = target.name.as_deref().filter(|name| !name.is_empty()) {
+        updater.name = name.to_owned();
+    }
+    if !target.cli.trim().is_empty() {
+        updater.cli = target.cli.clone();
+    }
+    let _ = super::questions::mark_updating(core, ask_id, updater);
+}
+
+fn mark_updating_from_response(core: &Core, ask_id: &str, response: &Value) {
+    let Some(agent_id) = response.get("agentId").and_then(Value::as_str) else {
+        return;
+    };
+    let mut updater = super::questions::asker_for_agent(core, agent_id);
+    if let Some(name) = response
+        .get("to")
+        .or_else(|| response.get("name"))
+        .and_then(Value::as_str)
+        .map(|name| name.trim().trim_start_matches('@'))
+        .filter(|name| !name.is_empty())
+    {
+        updater.name = name.to_owned();
+    }
+    let _ = super::questions::mark_updating(core, ask_id, updater);
 }
 
 fn peer_first_word(name: &str) -> &str {

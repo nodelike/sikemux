@@ -1073,6 +1073,7 @@
         "to": {"description": "Name/id (comma-separated), team, or teammate#@Chief for active A2A", "type": "string", "minLength": 1, "maxLength": 2000},
         "text": {"type": "string", "minLength": 1, "maxLength": 65536},
         "answers": {"description": "Question id that agent asked you", "type": "string", "minLength": 1, "maxLength": 200},
+        "ask": {"description": "Open ask id this agent is updating", "type": "string", "minLength": 1, "maxLength": 128},
         "why": {"description": "Decision log reason", "type": "string", "minLength": 1, "maxLength": 8192},
         "runOn": {"type": "string", "minLength": 1, "maxLength": 200}
       },
@@ -1091,6 +1092,7 @@
       "description": "Start an agent.",
       "properties": {
         "task": {"description": "Task #", "type": "integer", "minimum": 1},
+        "ask": {"description": "Open ask id this worker is updating", "type": "string", "minLength": 1, "maxLength": 128},
         "work": {"description": "true: start work asked this turn", "type": "boolean"},
         "cli": {"description": "claude, codex; omit for helper", "type": "string", "minLength": 1, "maxLength": 64},
         "role": {
@@ -1381,6 +1383,7 @@
           "items": {"type": "string", "minLength": 32, "maxLength": 32}
         },
         "edit": {"description": "Open questionId to edit", "type": "string", "minLength": 1, "maxLength": 64},
+        "updating": {"description": "With edit: hold open ask while revising it yourself", "type": "boolean"},
         "withdraw": {"description": "With edit: cancel call", "type": "boolean"},
         "task": {"description": "Task # to attach (required for @Chief / multi-task asks)", "type": "integer", "minimum": 1},
         "workId": {"description": "Work id (e.g. #7) to attach", "type": "string", "minLength": 1, "maxLength": 64}

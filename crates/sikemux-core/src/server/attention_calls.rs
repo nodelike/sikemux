@@ -11,7 +11,7 @@ use sikemux_repo::server::repo_state::RepoParts;
 use sikemux_view::attention::{
     AttentionLane, AttentionPolicy, AttentionSnapshot, AttentionStateView,
 };
-use sikemux_view::calls::{AnswerCallParams, CallState, PersonCall};
+use sikemux_view::calls::{AnswerCallParams, PersonCall};
 
 use crate::server::changed::{ChangedCore, What};
 use crate::server::connection::blocking;
@@ -95,8 +95,7 @@ pub(crate) async fn flush_deck(
     let deck_calls: Vec<PersonCall> = calls
         .into_iter()
         .filter(|call| {
-            call.state == CallState::Open
-                && call.snoozed_until.is_none()
+            call.waits_on_person()
                 && call.lane == AttentionLane::DecisionDeck
                 && params
                     .project
@@ -288,11 +287,7 @@ fn build_state(core: &Core) -> AttentionStateView {
     let outbound = core.attention().outbound_summary(now);
     let deck_calls = calls
         .into_iter()
-        .filter(|call| {
-            call.state == CallState::Open
-                && call.snoozed_until.is_none()
-                && call.lane == AttentionLane::DecisionDeck
-        })
+        .filter(|call| call.waits_on_person() && call.lane == AttentionLane::DecisionDeck)
         .collect();
     AttentionStateView {
         snapshot: snap,

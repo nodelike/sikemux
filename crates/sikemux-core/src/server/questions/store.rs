@@ -204,6 +204,9 @@ impl Question {
                 .approval
                 .as_ref()
                 .and_then(|approval| approval.preview().cloned()),
+            updating: None,
+            replied_version: None,
+            updated_at: None,
         }
     }
 

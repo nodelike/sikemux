@@ -574,11 +574,7 @@ pub(super) fn tell_phones(core: &Core) {
         state.shown_devices = shown;
         let now: HashMap<String, Asking> = (state.open.iter())
             .filter(|question| question.listed_for_devices())
-            .filter(|question| {
-                core.person_calls()
-                    .question_snoozed_until(&question.id)
-                    .is_none()
-            })
+            .filter(|question| core.person_calls().question_waits_on_person(&question.id))
             .map(|question| {
                 let asking = Asking::new(
                     &question.agent_id,

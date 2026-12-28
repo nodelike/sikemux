@@ -817,11 +817,7 @@ fn activate_left_row(state: &mut AppState, actions: &mpsc::UnboundedSender<Clien
                     let ask_agent = state.device_view().and_then(|v| {
                         v.calls
                             .iter()
-                            .find(|c| {
-                                c.state == sikemux_view::calls::CallState::Open
-                                    && !c.snoozed()
-                                    && c.project == project_id
-                            })
+                            .find(|c| c.waits_on_person() && c.project == project_id)
                             .map(|c| c.asker.agent_id.clone())
                             .or_else(|| {
                                 v.attentions.iter().find_map(|attn| {

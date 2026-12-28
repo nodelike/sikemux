@@ -88,6 +88,7 @@ impl ActivityCore for Core {
                 );
                 self.came_to_rest(agent_id);
                 super::questions::turn_ended(self, agent_id);
+                super::questions::updating_turn_ended(self, agent_id, false);
                 super::pins::turn_ended(self, agent_id, !cancelled);
                 super::board::on_agent_turn_ended(self, agent_id, cancelled.then_some("Stopped"));
                 super::hosts::copies::chief_rested(self, agent_id);
@@ -151,6 +152,7 @@ impl ActivityCore for Core {
                 super::settling::needs_person(self, agent_id);
                 self.came_to_rest(agent_id);
                 super::questions::turn_ended(self, agent_id);
+                super::questions::updating_turn_ended(self, agent_id, false);
                 super::pins::turn_ended(self, agent_id, false);
                 super::board::on_agent_turn_ended(self, agent_id, Some(message));
                 self.seen().wants_a_look(agent_id);
@@ -183,6 +185,7 @@ impl ActivityCore for Core {
 
     fn note_linked_turn_ended(&self, agent_id: &str) {
         super::questions::turn_ended(self, agent_id);
+        super::questions::updating_turn_ended(self, agent_id, false);
         if self.harness().mailbox.remote_lead_ended(agent_id) {
             super::finished::moved(self);
         }
@@ -190,6 +193,7 @@ impl ActivityCore for Core {
 
     fn note_agent_gone(&self, agent_id: &str) {
         self.journal_agent(agent_id, Happened::Gone);
+        super::questions::updating_turn_ended(self, agent_id, true);
         super::swarm_safety::forget_agent(self, agent_id);
         super::messages::recheck_calm_for_child(self, agent_id);
         super::pictures::tidy(self, true);
@@ -204,6 +208,7 @@ impl ActivityCore for Core {
 
     fn note_agent_asleep(&self, agent_id: &str) {
         self.journal_here(agent_id, Happened::Gone);
+        super::questions::updating_turn_ended(self, agent_id, true);
         super::swarm_safety::recheck(self);
         super::worktree::build_output::slept(self, agent_id);
         super::hosts::route::asleep(self, agent_id);

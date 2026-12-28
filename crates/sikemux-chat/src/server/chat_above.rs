@@ -108,6 +108,9 @@ pub struct ChatAbove {
     /// block with no call in it is done with; written to another agent, its chief's next digest
     /// reads that chat.
     pub chief_person_wrote: fn(&Core, &str),
+    /// The person sent a prompt with `context` to `agent_id`; notifies any open ask referenced by
+    /// `sikemux://call/<id>` that the agent has their reply.
+    pub person_calls_replied: fn(&Core, &str, &[ChatContext]),
     /// Something the agents here show changed: the hosts their teammates run on hear each row
     /// that differs from what they were last told.
     pub hosts_rows_moved: fn(&Core),
