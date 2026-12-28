@@ -1558,8 +1558,8 @@ fn check_egress_taint(
                     .check_egress(agent_id, &format!("external connector `{tool}`"))?;
             }
         }
-        "mail.send" => {
-            core.space().taint().check_egress(agent_id, "mail_send")?;
+        "mail.send" | "mail.draft" => {
+            core.space().taint().check_egress(agent_id, method)?;
         }
         "request.create" => {
             core.space()
@@ -1707,7 +1707,7 @@ fn record_taint_with_tool(
             }
             core.space().taint().mark_untrusted(agent_id, method);
         }
-        "mail.search" | "mail.thread" | "mail.message" => {
+        "mail.search" | "mail.thread" | "mail.message" | "mail.attachment" => {
             core.space().taint().mark_untrusted(agent_id, method);
         }
         // Another computer wrote what a terminal over SSH shows.
