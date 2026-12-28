@@ -1,7 +1,7 @@
 //! A document macOS draws itself: a PDF in PDFKit's view, which pinches and
 //! scrolls; office, iWork and other files, videos and sound in Quick Look's.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
 use gpui::Window;
@@ -10,7 +10,7 @@ use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject};
 use objc2::{msg_send, MainThreadMarker, Message};
 use objc2_app_kit::NSView;
-use objc2_foundation::{NSRect, NSString, NSURL};
+use objc2_foundation::{NSPoint, NSRect, NSString, NSURL};
 use objc2_quick_look_ui::{QLPreviewView, QLPreviewViewStyle};
 
 use crate::{Frame, OwnedView, Surface};
@@ -23,6 +23,10 @@ pub struct Document {
     view: Viewer,
     owned: OwnedView,
     path: RefCell<PathBuf>,
+    placed: Cell<bool>,
+    /// A PDF waiting for the view's first non-empty frame before `setDocument:`, so PDFKit
+    /// lays out and auto-scales against real bounds instead of `0x0`.
+    pending_pdf: RefCell<Option<Option<Retained<AnyObject>>>>,
 }
 
 enum Viewer {
@@ -33,6 +37,12 @@ enum Viewer {
 impl Document {
     /// Shows the file at `path`, out of sight until an element places it.
     pub fn new(path: &Path, window: &Window) -> Option<Self> {
+        let parent = crate::window_view(window)?;
+        Self::in_view(path, &parent)
+    }
+
+    /// Shows the file at `path` inside `parent`, out of sight until an element places it.
+    pub fn in_view(path: &Path, parent: &NSView) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
         let (view, shown): (Viewer, Retained<NSView>) = if is_pdf(path) {
             let view = pdf_view()?;
@@ -53,8 +63,10 @@ impl Document {
         unregister_dragged_types(&shown);
         let document = Self {
             view,
-            owned: OwnedView::new(shown, window)?,
+            owned: OwnedView::in_view(shown, parent)?,
             path: RefCell::new(PathBuf::new()),
+            placed: Cell::new(false),
+            pending_pdf: RefCell::new(None),
         };
         document.open(path);
         Some(document)
@@ -91,9 +103,12 @@ impl Document {
         match &self.view {
             Viewer::Pdf(view) => {
                 let document = url.and_then(pdf_document);
-                // SAFETY: PDFView's `setDocument:` takes a PDFDocument or nil.
-                let _: () = unsafe { msg_send![&**view, setDocument: document.as_deref()] };
-                unregister_dragged_types(view);
+                if url.is_some() && !self.placed.get() {
+                    *self.pending_pdf.borrow_mut() = Some(document);
+                    return;
+                }
+                *self.pending_pdf.borrow_mut() = None;
+                apply_pdf_document(view, document.as_deref());
             }
             Viewer::QuickLook(view) => {
                 // SAFETY: main thread, and an NSURL is a Quick Look item.
@@ -156,6 +171,16 @@ pub fn is_pdf(path: &Path) -> bool {
 impl Surface for Document {
     fn place(&self, frame: Option<Frame>) {
         self.owned.place(frame);
+        let size = self.owned.view().frame().size;
+        let placed = self.owned.is_visible() && size.width > 0.0 && size.height > 0.0;
+        self.placed.set(placed);
+        if placed {
+            if let Viewer::Pdf(view) = &self.view {
+                if let Some(document) = self.pending_pdf.borrow_mut().take() {
+                    apply_pdf_document(view, document.as_deref());
+                }
+            }
+        }
     }
 
     fn responder(&self) -> Option<Retained<NSView>> {
@@ -186,6 +211,37 @@ fn pdf_view() -> Option<Retained<NSView>> {
         let _: () = msg_send![&*view, setBackgroundColor: &*clear];
         Some(view)
     }
+}
+
+fn apply_pdf_document(view: &NSView, document: Option<&AnyObject>) {
+    // SAFETY: PDFView's `setDocument:` takes a PDFDocument or nil.
+    let _: () = unsafe { msg_send![view, setDocument: document] };
+    unregister_dragged_types(view);
+    if document.is_some() {
+        scroll_pdf_to_top(view);
+    }
+}
+
+/// Positions a newly opened PDF at the top of page 1 after PDFKit computes `autoScales`.
+fn scroll_pdf_to_top(view: &NSView) {
+    view.layoutSubtreeIfNeeded();
+    // SAFETY: PDFView's `goToFirstPage:` takes a nullable sender, and `documentView`
+    // returns the inner scrollable NSView (or nil before a document is laid out).
+    let document_view: Option<Retained<NSView>> = unsafe {
+        let _: () = msg_send![view, goToFirstPage: std::ptr::null::<AnyObject>()];
+        msg_send![view, documentView]
+    };
+    let Some(document_view) = document_view else {
+        return;
+    };
+    let bounds = document_view.bounds();
+    let visible = document_view.visibleRect();
+    let y = if document_view.isFlipped() {
+        bounds.origin.y
+    } else {
+        (bounds.origin.y + bounds.size.height - visible.size.height).max(bounds.origin.y)
+    };
+    document_view.scrollPoint(NSPoint::new(bounds.origin.x, y));
 }
 
 fn pdf_document(url: &NSURL) -> Option<Retained<AnyObject>> {
