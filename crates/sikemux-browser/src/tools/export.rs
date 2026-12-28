@@ -265,19 +265,21 @@ impl BrowserManager {
         let user_agent = fixed.user_agent().unwrap_or_else(crate::user_agent);
         let size = (f64::from(fixed.width), f64::from(fixed.height));
         let mut guard = slot.lock().await;
-        let view = match guard.as_mut() {
-            Some(view) => {
+        // Take ownership out of the slot across `.await` so future cancellation drops `view`
+        // (closing any active or hung preview) instead of stranding it unparked in the slot.
+        let mut view = match guard.take() {
+            Some(mut view) => {
                 view.load(url, size, user_agent);
                 view
             }
-            None => guard.insert(crate::preview::Preview::open(
+            None => crate::preview::Preview::open(
                 self.host(),
                 agent_id,
                 url,
                 size,
                 user_agent,
                 private,
-            )?),
+            )?,
         };
         let taken = async {
             view.loaded(LOAD_TIMEOUT).await?;
@@ -299,7 +301,7 @@ impl BrowserManager {
         }
         .await;
         if taken.is_ok() {
-            let stamp = slot.park_idle(view);
+            let stamp = slot.return_idle(&mut guard, view);
             drop(guard);
             if let Some(manager) = self.this() {
                 crate::spawn(async move {
@@ -312,7 +314,8 @@ impl BrowserManager {
                 });
             }
         } else {
-            drop(guard.take());
+            drop(view);
+            drop(guard);
         }
         taken
     }

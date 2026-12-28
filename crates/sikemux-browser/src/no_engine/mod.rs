@@ -67,7 +67,15 @@ impl Tab {
         match self.0 {}
     }
 
-    pub(crate) fn navigate_after(&self, _url: &str, _before: impl FnOnce() + Send + 'static) {
+    pub(crate) fn navigate_after(
+        &self,
+        _url: &str,
+        _on_started: impl FnOnce(Option<usize>) + Send + 'static,
+    ) {
+        match self.0 {}
+    }
+
+    pub(crate) fn set_user_agent(&self, _agent: &'static str) {
         match self.0 {}
     }
 

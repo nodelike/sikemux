@@ -2,7 +2,7 @@
 //! it without a tab opening on its desk. The view goes away with the `Preview`.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,12 +39,22 @@ impl PicturerSlot {
 
     pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, Option<Preview>> {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        self.view.lock().await
+        let guard = self.view.lock().await;
+        // Bump after acquiring too so a queued waiter invalidates a reap stamp produced by the
+        // holder that just parked its view.
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        guard
     }
 
-    /// Parks a healthy view on `about:blank` and returns the generation stamp for idle reaping.
-    pub(crate) fn park_idle(&self, view: &Preview) -> u64 {
+    /// Parks a healthy view on `about:blank`, returns it to the slot, and reports the
+    /// generation stamp for idle reaping.
+    pub(crate) fn return_idle(
+        &self,
+        guard: &mut tokio::sync::MutexGuard<'_, Option<Preview>>,
+        view: Preview,
+    ) -> u64 {
         view.park_idle();
+        **guard = Some(view);
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
@@ -86,10 +96,13 @@ impl CardPool {
 
     pub(crate) async fn acquire(&self) -> Result<tokio::sync::SemaphorePermit<'_>, String> {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        self.permits
+        let permit = self
+            .permits
             .acquire()
             .await
-            .map_err(|_| "the browser has stopped".to_owned())
+            .map_err(|_| "the browser has stopped".to_owned())?;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        Ok(permit)
     }
 
     pub(crate) fn pop_idle(&self) -> Option<Preview> {
@@ -194,7 +207,8 @@ impl Preview {
         let events = Arc::new(PreviewEvents {
             load: sender,
             nav_policy,
-            ignoring_load: AtomicBool::new(false),
+            gate: Mutex::new(LoadGate::Initial),
+            seq: AtomicU64::new(0),
         });
         let view = Tab::open(
             parent,
@@ -229,8 +243,7 @@ impl Preview {
 
     /// Loads `url` again at `size`, introducing itself as `user_agent`, in the same view.
     pub(crate) fn load(&mut self, url: &str, size: (f64, f64), user_agent: &'static str) {
-        self.events.ignoring_load.store(true, Ordering::Release);
-        self.events.load.send_replace(None);
+        let seq = self.events.begin_load(url);
         if self.size != size {
             self.size = size;
             crate::manager::place(
@@ -245,19 +258,18 @@ impl Preview {
         if self.user_agent != user_agent {
             self.user_agent.clear();
             self.user_agent.push_str(user_agent);
-            self.view
-                .run(move |webview| crate::manager::introduce_as(webview, user_agent));
+            self.view.set_user_agent(user_agent);
         }
         let events = self.events.clone();
-        self.view.navigate_after(url, move || {
-            events.ignoring_load.store(false, Ordering::Release);
+        self.view.navigate_after(url, move |nav_id| {
+            events.note_navigation(seq, nav_id);
         });
     }
 
     /// Hides the view and navigates to `about:blank` so the previous document's timers,
     /// animation frames, and DOM stop running while the view lingers in an idle pool.
     pub(crate) fn park_idle(&self) {
-        self.events.ignoring_load.store(true, Ordering::Release);
+        self.events.park_idle();
         self.view.hide();
         self.view.navigate(crate::BLANK_URL);
     }
@@ -281,18 +293,86 @@ impl Drop for Preview {
     }
 }
 
+fn is_blank_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case(crate::BLANK_URL)
+}
+
+#[derive(Debug)]
+enum LoadGate {
+    /// Fresh `Preview::open` before any `park_idle` or `load` reuse.
+    Initial,
+    /// Parked on `about:blank` while idle in a pool; ignore all load callbacks.
+    Parked,
+    /// Reusing the view for a new navigation via `Preview::load`.
+    Loading {
+        seq: u64,
+        target_is_blank: bool,
+        /// Exact `WKNavigation` id returned by macOS `loadRequest`, once started on the UI thread.
+        expected_nav: Option<usize>,
+        /// Active navigation id observed via `DocumentEvent::Started` (handles Windows
+        /// `NavigationId` and client-side redirects after the target navigation starts).
+        active_nav: Option<usize>,
+        /// True once a matching (or non-`about:blank`) `DocumentEvent::Started` has arrived.
+        started: bool,
+    },
+}
+
 struct PreviewEvents {
     load: watch::Sender<Option<Result<(), String>>>,
     nav_policy: PreviewNavigationPolicy,
-    ignoring_load: AtomicBool,
+    gate: Mutex<LoadGate>,
+    seq: AtomicU64,
 }
 
 impl PreviewEvents {
-    /// A failed load may still report its end, which must not hide the failure.
-    fn finished(&self) {
-        if self.ignoring_load.load(Ordering::Acquire) {
+    fn begin_load(&self, url: &str) -> u64 {
+        let mut gate = self.gate.locked();
+        let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        *gate = LoadGate::Loading {
+            seq,
+            target_is_blank: is_blank_url(url),
+            expected_nav: None,
+            active_nav: None,
+            started: false,
+        };
+        self.load.send_replace(None);
+        seq
+    }
+
+    fn note_navigation(&self, seq: u64, nav_id: Option<usize>) {
+        let mut gate = self.gate.locked();
+        let LoadGate::Loading {
+            seq: current_seq,
+            expected_nav,
+            active_nav,
+            started,
+            ..
+        } = &mut *gate
+        else {
+            return;
+        };
+        if *current_seq != seq {
             return;
         }
+        *expected_nav = nav_id;
+        if let Some(id) = nav_id {
+            if *active_nav != Some(id) {
+                *active_nav = None;
+                *started = false;
+                self.load.send_replace(None);
+            }
+        }
+    }
+
+    fn park_idle(&self) {
+        let mut gate = self.gate.locked();
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        *gate = LoadGate::Parked;
+    }
+
+    /// A failed load may still report its end, which must not hide the failure.
+    fn resolve_ok(&self) {
         self.load
             .send_if_modified(|load| load.is_none() && load.replace(Ok(())).is_none());
     }
@@ -304,8 +384,28 @@ impl TabEvents for PreviewEvents {
     }
 
     fn loaded(&self, load: PageLoad) {
-        if !load.started {
-            self.finished();
+        if load.started {
+            return;
+        }
+        let gate = self.gate.locked();
+        let allow = match &*gate {
+            LoadGate::Initial => true,
+            LoadGate::Parked => false,
+            LoadGate::Loading {
+                target_is_blank,
+                expected_nav,
+                active_nav,
+                started,
+                ..
+            } => {
+                *started
+                    && expected_nav.is_none()
+                    && active_nav.is_none()
+                    && (*target_is_blank || !is_blank_url(&load.url))
+            }
+        };
+        if allow {
+            self.resolve_ok();
         }
     }
 
@@ -332,18 +432,76 @@ impl TabEvents for PreviewEvents {
     }
 
     fn document(&self, event: DocumentEvent) {
-        if self.ignoring_load.load(Ordering::Acquire) {
-            return;
-        }
+        let mut gate = self.gate.locked();
         match event {
-            DocumentEvent::Finished { .. } => self.finished(),
-            DocumentEvent::Failed { error, .. } => {
-                self.load
-                    .send_replace(Some(Err(format!("the page failed to load: {error}"))));
+            DocumentEvent::Started { navigation, url } => {
+                if let LoadGate::Loading {
+                    target_is_blank,
+                    expected_nav,
+                    active_nav,
+                    started,
+                    ..
+                } = &mut *gate
+                {
+                    let matches = match *expected_nav {
+                        Some(expected) if !*started => navigation == expected,
+                        // Once the expected navigation started, allow a follow-on redirect
+                        // navigation to become active if it is not a stale `about:blank`.
+                        Some(_) | None => *target_is_blank || !is_blank_url(&url),
+                    };
+                    if matches {
+                        *started = true;
+                        if navigation != 0 {
+                            *active_nav = Some(navigation);
+                            if expected_nav.is_some() {
+                                *expected_nav = Some(navigation);
+                            }
+                        }
+                    }
+                }
             }
-            DocumentEvent::Started { .. }
-            | DocumentEvent::Responded { .. }
-            | DocumentEvent::Ready => {}
+            DocumentEvent::Finished { navigation } => {
+                let allow = match &*gate {
+                    LoadGate::Initial => true,
+                    LoadGate::Parked => false,
+                    LoadGate::Loading {
+                        expected_nav,
+                        active_nav,
+                        started,
+                        ..
+                    } => match (*expected_nav, *active_nav) {
+                        (Some(expected), _) => navigation == expected,
+                        (None, Some(active)) => *started && navigation == active,
+                        (None, None) => *started,
+                    },
+                };
+                if allow {
+                    self.resolve_ok();
+                }
+            }
+            DocumentEvent::Failed {
+                navigation, error, ..
+            } => {
+                let allow = match &*gate {
+                    LoadGate::Initial => true,
+                    LoadGate::Parked => false,
+                    LoadGate::Loading {
+                        expected_nav,
+                        active_nav,
+                        started,
+                        ..
+                    } => match (*expected_nav, *active_nav) {
+                        (Some(expected), _) => navigation == expected,
+                        (None, Some(active)) => *started && navigation == active,
+                        (None, None) => *started,
+                    },
+                };
+                if allow {
+                    self.load
+                        .send_replace(Some(Err(format!("the page failed to load: {error}"))));
+                }
+            }
+            DocumentEvent::Responded { .. } | DocumentEvent::Ready => {}
         }
     }
 
@@ -358,25 +516,159 @@ impl TabEvents for PreviewEvents {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parked_preview_ignores_about_blank_load_completions() {
+    fn test_events() -> (PreviewEvents, watch::Receiver<Option<Result<(), String>>>) {
         let (sender, receiver) = watch::channel(None);
         let events = PreviewEvents {
             load: sender,
             nav_policy: PreviewNavigationPolicy::Standard,
-            ignoring_load: AtomicBool::new(true),
+            gate: Mutex::new(LoadGate::Initial),
+            seq: AtomicU64::new(0),
         };
-        events.loaded(PageLoad {
+        (events, receiver)
+    }
+
+    fn blank_load_done() -> PageLoad {
+        PageLoad {
             started: false,
             url: crate::BLANK_URL.to_owned(),
             can_go_back: false,
             can_go_forward: false,
-        });
+        }
+    }
+
+    #[test]
+    fn parked_preview_ignores_about_blank_load_completions() {
+        let (events, receiver) = test_events();
+        events.park_idle();
+
+        events.loaded(blank_load_done());
         events.document(DocumentEvent::Finished { navigation: 1 });
+        events.document(DocumentEvent::Failed {
+            navigation: 1,
+            url: Some(crate::BLANK_URL.to_owned()),
+            error: "cancelled".to_owned(),
+            provisional: true,
+        });
+        assert!(receiver.borrow().is_none());
+    }
+
+    #[test]
+    fn macos_reused_preview_ignores_stale_blank_finish_and_cancelled_after_load_arms() {
+        let (events, receiver) = test_events();
+        events.park_idle();
+
+        let seq = events.begin_load("http://127.0.0.1:4321/card.html");
+        events.note_navigation(seq, Some(200));
+
+        // Queued callbacks from the parked `about:blank` navigation (nav 100) arrive after
+        // `load()` armed nav 200.
+        events.document(DocumentEvent::Started {
+            navigation: 100,
+            url: crate::BLANK_URL.to_owned(),
+        });
+        events.document(DocumentEvent::Finished { navigation: 100 });
+        events.loaded(blank_load_done());
+        events.document(DocumentEvent::Failed {
+            navigation: 100,
+            url: Some(crate::BLANK_URL.to_owned()),
+            error: "cancelled".to_owned(),
+            provisional: true,
+        });
         assert!(receiver.borrow().is_none());
 
-        events.ignoring_load.store(false, Ordering::Release);
-        events.document(DocumentEvent::Finished { navigation: 2 });
+        // Real target navigation starts and finishes.
+        events.document(DocumentEvent::Started {
+            navigation: 200,
+            url: "http://127.0.0.1:4321/card.html".to_owned(),
+        });
+        events.document(DocumentEvent::Finished { navigation: 200 });
+        assert_eq!(*receiver.borrow(), Some(Ok(())));
+
+        // Target provisional failure before `Started` (e.g. policy cancel) still resolves Err.
+        let seq = events.begin_load("http://127.0.0.1:4321/blocked.html");
+        events.note_navigation(seq, Some(300));
+        events.document(DocumentEvent::Failed {
+            navigation: 300,
+            url: Some("http://127.0.0.1:4321/blocked.html".to_owned()),
+            error: "frame load interrupted".to_owned(),
+            provisional: true,
+        });
+        assert_eq!(
+            *receiver.borrow(),
+            Some(Err("the page failed to load: frame load interrupted".into()))
+        );
+
+        // Client-side redirect after target starts transfers active navigation and ignores the
+        // cancelled original navigation.
+        let seq = events.begin_load("http://127.0.0.1:4321/start.html");
+        events.note_navigation(seq, Some(400));
+        events.document(DocumentEvent::Started {
+            navigation: 400,
+            url: "http://127.0.0.1:4321/start.html".to_owned(),
+        });
+        events.document(DocumentEvent::Started {
+            navigation: 401,
+            url: "http://127.0.0.1:4321/final.html".to_owned(),
+        });
+        events.document(DocumentEvent::Failed {
+            navigation: 400,
+            url: Some("http://127.0.0.1:4321/start.html".to_owned()),
+            error: "cancelled".to_owned(),
+            provisional: false,
+        });
+        assert!(receiver.borrow().is_none());
+        events.document(DocumentEvent::Finished { navigation: 401 });
+        assert_eq!(*receiver.borrow(), Some(Ok(())));
+    }
+
+    #[test]
+    fn cross_platform_reused_preview_requires_target_start_before_completing() {
+        let (events, receiver) = test_events();
+        events.park_idle();
+
+        // Linux path: `expected_nav` is None and `navigation == 0`.
+        let seq = events.begin_load("http://127.0.0.1:4321/card.html");
+        events.note_navigation(seq, None);
+
+        events.document(DocumentEvent::Started {
+            navigation: 0,
+            url: crate::BLANK_URL.to_owned(),
+        });
+        events.document(DocumentEvent::Finished { navigation: 0 });
+        events.loaded(blank_load_done());
+        events.document(DocumentEvent::Failed {
+            navigation: 0,
+            url: Some(crate::BLANK_URL.to_owned()),
+            error: "Load request cancelled".to_owned(),
+            provisional: true,
+        });
+        assert!(receiver.borrow().is_none());
+
+        events.document(DocumentEvent::Started {
+            navigation: 0,
+            url: "http://127.0.0.1:4321/card.html".to_owned(),
+        });
+        events.document(DocumentEvent::Finished { navigation: 0 });
+        assert_eq!(*receiver.borrow(), Some(Ok(())));
+
+        // Windows path: `expected_nav` is None, NavigationId becomes known at `Started`.
+        let seq = events.begin_load("http://127.0.0.1:4321/win.html");
+        events.note_navigation(seq, None);
+        events.document(DocumentEvent::Started {
+            navigation: 11,
+            url: "http://127.0.0.1:4321/win.html".to_owned(),
+        });
+        // Late stale completion from `about:blank` (nav 10) arrives after nav 11 started.
+        events.document(DocumentEvent::Failed {
+            navigation: 10,
+            url: Some(crate::BLANK_URL.to_owned()),
+            error: "the page did not load (WebView2 error 14)".to_owned(),
+            provisional: true,
+        });
+        events.loaded(blank_load_done());
+        assert!(receiver.borrow().is_none());
+
+        events.document(DocumentEvent::Finished { navigation: 11 });
         assert_eq!(*receiver.borrow(), Some(Ok(())));
     }
 }

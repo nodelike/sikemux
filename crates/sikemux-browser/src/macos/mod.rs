@@ -823,17 +823,22 @@ pub fn load(webview: &WKWebView, url: &str) {
     });
 }
 
-pub(crate) fn load_after(webview: &WKWebView, url: &str, before: impl FnOnce() + 'static) {
+pub(crate) fn load_after(
+    webview: &WKWebView,
+    url: &str,
+    on_started: impl FnOnce(Option<usize>) + 'static,
+) {
     let Some(address) = NSURL::URLWithString(&NSString::from_str(url)) else {
-        before();
+        on_started(None);
         return;
     };
     out_of_fullscreen(webview, move |webview| {
         // SAFETY: main thread, where `Tab` runs every call, and `webview` is alive.
         unsafe {
             webview.stopLoading();
-            before();
-            let _ = webview.loadRequest(&NSURLRequest::requestWithURL(&address));
+            let navigation = webview.loadRequest(&NSURLRequest::requestWithURL(&address));
+            let nav_id = delegates::navigation_id(navigation.as_deref());
+            on_started((nav_id != 0).then_some(nav_id));
         }
     });
 }
@@ -983,11 +988,12 @@ pub fn close_tab(webview: &WKWebView, tab_id: &str) {
 }
 
 fn close_tab_now(webview: &WKWebView, tab_id: &str) {
-    // SAFETY: main thread; detach delegates before dropping `NativeTab` or killing WebContent.
+    // SAFETY: main thread; detach delegates before stopping loads, dropping `NativeTab`, or
+    // killing WebContent so teardown never fires `didFail*("cancelled")` callbacks.
     unsafe {
-        webview.stopLoading();
         webview.setUIDelegate(None);
         webview.setNavigationDelegate(None);
+        webview.stopLoading();
     }
     dialogs::forget(tab_id);
     let key = view_key(webview);
@@ -1125,20 +1131,29 @@ pub fn history(webview: &WKWebView, delta: i32) {
     });
 }
 
-/// Send `agent` as the tab's agent string, reloading so the site sees the change.
-pub fn introduce_as(webview: &WKWebView, agent: &str) {
-    let webview = webview.retain();
-    // SAFETY: main thread (where `Tab` runs every call), and `webview` is retained.
+/// Updates the tab's agent string without reloading the current document. Returns `true` if
+/// the value changed.
+pub(crate) fn set_user_agent(webview: &WKWebView, agent: &str) -> bool {
+    // SAFETY: main thread (where `Tab` runs every call), and `webview` is alive.
     unsafe {
         if webview
             .customUserAgent()
             .is_some_and(|current| current.to_string() == agent)
         {
-            return;
+            return false;
         }
         webview.setCustomUserAgent(Some(&NSString::from_str(agent)));
+        true
     }
-    // SAFETY: as above.
+}
+
+/// Send `agent` as the tab's agent string, reloading so the site sees the change.
+pub fn introduce_as(webview: &WKWebView, agent: &str) {
+    let webview = webview.retain();
+    if !set_user_agent(&webview, agent) {
+        return;
+    }
+    // SAFETY: main thread (where `Tab` runs every call), and `webview` is retained.
     out_of_fullscreen(&webview, |webview| unsafe {
         let _ = webview.reload();
     });

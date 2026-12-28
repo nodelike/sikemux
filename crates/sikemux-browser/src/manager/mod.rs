@@ -29,7 +29,6 @@ use crate::{
     documents, downloads, favicon, history, local_files, viewport, BrowserBounds, PageDialog,
     ParentView, Tab, TabStall, WindowKey, BLANK_URL,
 };
-pub(crate) use page::introduce_as;
 
 mod artifacts;
 mod layout;
