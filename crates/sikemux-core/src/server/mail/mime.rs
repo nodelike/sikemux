@@ -11,12 +11,26 @@ use super::sanitize::{sanitize_html_to_text, sanitize_plain_text, strip_invisibl
 
 const MAX_MIME_DEPTH: usize = 8;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AttachmentMeta {
+    pub(crate) id: String,
     pub(crate) filename: String,
-    pub(crate) content_type: String,
-    pub(crate) size_bytes: usize,
+    pub(crate) mime_type: String,
+    pub(crate) size: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedAttachment {
+    pub(crate) meta: AttachmentMeta,
+    pub(crate) data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OutboundAttachment {
+    pub(crate) filename: String,
+    pub(crate) mime_type: String,
+    pub(crate) data: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -57,6 +71,7 @@ pub(crate) struct ParsedMessage {
     pub(crate) date: Option<String>,
     pub(crate) body_text: String,
     pub(crate) attachments: Vec<AttachmentMeta>,
+    pub(crate) attachment_parts: Vec<ParsedAttachment>,
 }
 
 /// Parses an RFC 5322 raw header block into unfolded `(name, decoded_value)` pairs.
@@ -87,14 +102,14 @@ pub(crate) fn parse_headers(raw_headers: &str) -> ParsedHeaders {
 }
 
 /// Parses a full raw RFC 5322 / MIME email into headers, sanitized plain-text body, and
-/// attachment metadata.
+/// attachments (metadata + decoded bytes).
 pub(crate) fn parse_raw_message(raw: &[u8]) -> ParsedMessage {
     let text = String::from_utf8_lossy(raw);
     let (header_part, body_part) = split_header_and_body(&text);
     let headers = parse_headers(header_part);
     let mut plain_parts: Vec<String> = Vec::new();
     let mut html_parts: Vec<String> = Vec::new();
-    let mut attachments: Vec<AttachmentMeta> = Vec::new();
+    let mut attachment_parts: Vec<ParsedAttachment> = Vec::new();
 
     extract_mime_entity(
         &headers,
@@ -102,7 +117,7 @@ pub(crate) fn parse_raw_message(raw: &[u8]) -> ParsedMessage {
         0,
         &mut plain_parts,
         &mut html_parts,
-        &mut attachments,
+        &mut attachment_parts,
     );
 
     let body_text = if !plain_parts.is_empty() {
@@ -113,6 +128,8 @@ pub(crate) fn parse_raw_message(raw: &[u8]) -> ParsedMessage {
         String::new()
     };
 
+    let attachments = attachment_parts.iter().map(|p| p.meta.clone()).collect();
+
     ParsedMessage {
         message_id: headers.first("Message-ID").map(normalize_message_id),
         from: strip_invisible_unicode(headers.first("From").unwrap_or("")),
@@ -122,6 +139,7 @@ pub(crate) fn parse_raw_message(raw: &[u8]) -> ParsedMessage {
         headers,
         body_text,
         attachments,
+        attachment_parts,
     }
 }
 
@@ -178,7 +196,7 @@ fn extract_mime_entity(
     depth: usize,
     plain_parts: &mut Vec<String>,
     html_parts: &mut Vec<String>,
-    attachments: &mut Vec<AttachmentMeta>,
+    attachment_parts: &mut Vec<ParsedAttachment>,
 ) {
     if depth > MAX_MIME_DEPTH {
         return;
@@ -192,10 +210,8 @@ fn extract_mime_entity(
         .unwrap_or("text/plain")
         .trim()
         .to_ascii_lowercase();
-    let disposition = headers
-        .first("Content-Disposition")
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let raw_disposition = headers.first("Content-Disposition").unwrap_or("");
+    let disposition = raw_disposition.trim().to_ascii_lowercase();
     let encoding = headers
         .first("Content-Transfer-Encoding")
         .unwrap_or("7bit")
@@ -218,49 +234,86 @@ fn extract_mime_entity(
                     depth + 1,
                     plain_parts,
                     html_parts,
-                    attachments,
+                    attachment_parts,
                 );
             }
             return;
         }
     }
 
-    let is_attachment = disposition.starts_with("attachment")
-        || extract_param(
-            headers.first("Content-Disposition").unwrap_or(""),
-            "filename",
-        )
-        .is_some();
-    if is_attachment && mime_type != "text/plain" && mime_type != "text/html" {
-        let filename = extract_param(
-            headers.first("Content-Disposition").unwrap_or(""),
-            "filename",
-        )
-        .or_else(|| extract_param(content_type, "name"))
-        .unwrap_or_else(|| "attachment".to_owned());
-        let decoded_len = decode_transfer_bytes(body, &encoding).len();
-        attachments.push(AttachmentMeta {
+    let explicit_attachment = disposition.starts_with("attachment");
+    let header_filename =
+        extract_filename_param(raw_disposition).or_else(|| extract_param(content_type, "name"));
+    let is_attachment = explicit_attachment
+        || (header_filename.is_some() && mime_type != "text/plain" && mime_type != "text/html");
+    if is_attachment {
+        let filename = header_filename.unwrap_or_else(|| "attachment".to_owned());
+        let decoded = decode_transfer_bytes(body, &encoding);
+        let id = format!("att-{}", attachment_parts.len() + 1);
+        let meta = AttachmentMeta {
+            id,
             filename: strip_invisible_unicode(&decode_rfc2047(&filename)),
-            content_type: mime_type,
-            size_bytes: decoded_len,
+            mime_type,
+            size: decoded.len(),
+        };
+        attachment_parts.push(ParsedAttachment {
+            meta,
+            data: decoded,
         });
         return;
     }
 
     let decoded_bytes = decode_transfer_bytes(body, &encoding);
-    let text = String::from_utf8_lossy(&decoded_bytes).into_owned();
     if mime_type == "text/html" {
-        html_parts.push(text);
+        html_parts.push(String::from_utf8_lossy(&decoded_bytes).into_owned());
     } else if mime_type.starts_with("text/") {
-        plain_parts.push(text);
+        plain_parts.push(String::from_utf8_lossy(&decoded_bytes).into_owned());
     } else if !decoded_bytes.is_empty() {
-        let filename = extract_param(content_type, "name").unwrap_or_else(|| "part".to_owned());
-        attachments.push(AttachmentMeta {
+        let filename = header_filename.unwrap_or_else(|| "part".to_owned());
+        let id = format!("att-{}", attachment_parts.len() + 1);
+        let meta = AttachmentMeta {
+            id,
             filename: strip_invisible_unicode(&decode_rfc2047(&filename)),
-            content_type: mime_type,
-            size_bytes: decoded_bytes.len(),
+            mime_type,
+            size: decoded_bytes.len(),
+        };
+        attachment_parts.push(ParsedAttachment {
+            meta,
+            data: decoded_bytes,
         });
     }
+}
+
+pub(crate) fn extract_filename_param(header: &str) -> Option<String> {
+    if let Some(ext) = extract_param(header, "filename*") {
+        if let Some((_, encoded)) = ext.split_once("''") {
+            let decoded = percent_decode_utf8(encoded);
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    extract_param(header, "filename")
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            if let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2)) {
+                if let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo)) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn extract_param(header: &str, key: &str) -> Option<String> {
@@ -380,18 +433,36 @@ pub(crate) struct OutboundMessage<'a> {
     pub(crate) from: Option<&'a str>,
     pub(crate) to: &'a [String],
     pub(crate) cc: &'a [String],
+    pub(crate) bcc: &'a [String],
     pub(crate) subject: &'a str,
     pub(crate) body: &'a str,
+    pub(crate) html: Option<&'a str>,
+    pub(crate) attachments: &'a [OutboundAttachment],
     pub(crate) in_reply_to: Option<&'a str>,
     pub(crate) references: Option<&'a str>,
 }
 
-/// Builds a clean UTF-8 RFC 5322 email message, rejecting CRLF header injection.
+/// Builds a clean UTF-8 RFC 5322 / MIME email message (including `Bcc:` header for drafts / Gmail
+/// API), supporting optional HTML (`multipart/alternative`) and attachments (`multipart/mixed`),
+/// and rejecting CRLF header injection.
 pub(crate) fn build_rfc5322_message(msg: &OutboundMessage<'_>) -> Result<String, String> {
+    build_rfc5322_message_with_options(msg, true)
+}
+
+/// Builds a clean UTF-8 RFC 5322 / MIME message for SMTP `DATA` (omitting `Bcc:` header so blind
+/// recipients are never leaked to `To:`/`Cc:` recipients).
+pub(crate) fn build_rfc5322_message_for_smtp(msg: &OutboundMessage<'_>) -> Result<String, String> {
+    build_rfc5322_message_with_options(msg, false)
+}
+
+fn build_rfc5322_message_with_options(
+    msg: &OutboundMessage<'_>,
+    include_bcc_header: bool,
+) -> Result<String, String> {
     if msg.to.is_empty() {
         return Err("at least one recipient in `to` is required".to_owned());
     }
-    for addr in msg.to.iter().chain(msg.cc.iter()) {
+    for addr in msg.to.iter().chain(msg.cc.iter()).chain(msg.bcc.iter()) {
         validate_header_value("recipient", addr)?;
         if !addr.contains('@') {
             return Err(format!("invalid email recipient: `{addr}`"));
@@ -407,6 +478,12 @@ pub(crate) fn build_rfc5322_message(msg: &OutboundMessage<'_>) -> Result<String,
     if let Some(refs) = msg.references {
         validate_header_value("references", refs)?;
     }
+    for att in msg.attachments {
+        validate_header_value("attachment mimeType", &att.mime_type)?;
+        if att.mime_type.contains(';') || !att.mime_type.contains('/') {
+            return Err(format!("invalid attachment MIME type: `{}`", att.mime_type));
+        }
+    }
 
     let date = OffsetDateTime::now_utc()
         .format(&Rfc2822)
@@ -421,6 +498,9 @@ pub(crate) fn build_rfc5322_message(msg: &OutboundMessage<'_>) -> Result<String,
     if !msg.cc.is_empty() {
         raw.push_str(&format!("Cc: {}\r\n", msg.cc.join(", ")));
     }
+    if include_bcc_header && !msg.bcc.is_empty() {
+        raw.push_str(&format!("Bcc: {}\r\n", msg.bcc.join(", ")));
+    }
     raw.push_str(&format!(
         "Subject: {}\r\n",
         encode_header_if_non_ascii(msg.subject)
@@ -434,11 +514,187 @@ pub(crate) fn build_rfc5322_message(msg: &OutboundMessage<'_>) -> Result<String,
         raw.push_str(&format!("References: {refs}\r\n"));
     }
     raw.push_str("MIME-Version: 1.0\r\n");
-    raw.push_str("Content-Type: text/plain; charset=\"utf-8\"\r\n");
-    raw.push_str("Content-Transfer-Encoding: 8bit\r\n");
-    raw.push_str("\r\n");
-    raw.push_str(&msg.body.replace("\r\n", "\n").replace('\n', "\r\n"));
+
+    let html = msg.html.filter(|h| !h.trim().is_empty());
+    let plain_fallback = if !msg.body.is_empty() {
+        msg.body.to_owned()
+    } else if let Some(html_body) = html {
+        sanitize_html_to_text(html_body)
+    } else {
+        String::new()
+    };
+
+    if msg.attachments.is_empty() {
+        match html {
+            None => {
+                write_plain_part(&mut raw, &plain_fallback);
+            }
+            Some(html_body) => {
+                let alt_boundary = format!("smx-alt-{}", Uuid::new_v4().simple());
+                write_alternative_part(&mut raw, &alt_boundary, &plain_fallback, html_body);
+            }
+        }
+    } else {
+        let mix_boundary = format!("smx-mix-{}", Uuid::new_v4().simple());
+        raw.push_str(&format!(
+            "Content-Type: multipart/mixed; boundary=\"{mix_boundary}\"\r\n\r\n"
+        ));
+        raw.push_str(&format!("--{mix_boundary}\r\n"));
+        match html {
+            None => {
+                write_plain_part(&mut raw, &plain_fallback);
+            }
+            Some(html_body) => {
+                let alt_boundary = format!("smx-alt-{}", Uuid::new_v4().simple());
+                write_alternative_part(&mut raw, &alt_boundary, &plain_fallback, html_body);
+            }
+        }
+        raw.push_str("\r\n");
+        for att in msg.attachments {
+            let safe_name = sanitize_attachment_filename(&att.filename);
+            let encoded_name = encode_mime_param_filename(&safe_name);
+            raw.push_str(&format!("--{mix_boundary}\r\n"));
+            raw.push_str(&format!(
+                "Content-Type: {}; name=\"{encoded_name}\"\r\n",
+                att.mime_type
+            ));
+            raw.push_str(&format!(
+                "Content-Disposition: attachment; filename=\"{encoded_name}\"\r\n"
+            ));
+            raw.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+            push_base64_mime_lines(&mut raw, &att.data);
+            raw.push_str("\r\n");
+        }
+        raw.push_str(&format!("--{mix_boundary}--\r\n"));
+    }
+
     Ok(raw)
+}
+
+fn write_plain_part(out: &mut String, text: &str) {
+    out.push_str("Content-Type: text/plain; charset=\"utf-8\"\r\n");
+    out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
+    out.push_str(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
+}
+
+fn write_alternative_part(out: &mut String, boundary: &str, plain: &str, html: &str) {
+    out.push_str(&format!(
+        "Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n"
+    ));
+    out.push_str(&format!("--{boundary}\r\n"));
+    write_plain_part(out, plain);
+    out.push_str(&format!("\r\n--{boundary}\r\n"));
+    out.push_str("Content-Type: text/html; charset=\"utf-8\"\r\n");
+    out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+    push_base64_mime_lines(out, html.as_bytes());
+    out.push_str(&format!("\r\n--{boundary}--\r\n"));
+}
+
+fn push_base64_mime_lines(out: &mut String, bytes: &[u8]) {
+    let encoded = BASE64_STANDARD.encode(bytes);
+    for (idx, chunk) in encoded.as_bytes().chunks(76).enumerate() {
+        if idx > 0 {
+            out.push_str("\r\n");
+        }
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            out.push_str(line);
+        }
+    }
+}
+
+fn encode_mime_param_filename(safe_name: &str) -> String {
+    let cleaned = safe_name.replace(['"', '\\', '\r', '\n', '\0'], "_");
+    if cleaned.is_ascii() {
+        cleaned
+    } else {
+        format!("=?UTF-8?B?{}?=", BASE64_STANDARD.encode(cleaned.as_bytes()))
+    }
+}
+
+/// Strictly sanitizes an untrusted attachment filename into a safe single path component.
+/// Strips directory traversal (`../`, `..\`), leading dots, control chars, and invisible Unicode.
+pub(crate) fn sanitize_attachment_filename(raw: &str) -> String {
+    let stripped = strip_invisible_unicode(raw);
+    let base = stripped
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('.');
+
+    let mut cleaned = String::with_capacity(base.len().min(120));
+    let mut prev_underscore = false;
+    for ch in base.chars() {
+        if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            if !prev_underscore && !cleaned.is_empty() {
+                cleaned.push('_');
+                prev_underscore = true;
+            }
+        } else if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ') {
+            cleaned.push(ch);
+            prev_underscore = ch == '_';
+        } else if !ch.is_whitespace() && !ch.is_control() && !prev_underscore && !cleaned.is_empty()
+        {
+            cleaned.push('_');
+            prev_underscore = true;
+        }
+    }
+
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "attachment.bin".to_owned();
+    }
+
+    // Cap length to 120 ASCII chars while preserving a short extension.
+    if trimmed.len() <= 120 {
+        return trimmed.to_owned();
+    }
+    if let Some((stem, ext)) = trimmed.rsplit_once('.') {
+        if !ext.is_empty() && ext.len() <= 16 && !stem.is_empty() {
+            let max_stem = 120usize.saturating_sub(ext.len() + 1);
+            let mut prefix = String::new();
+            for ch in stem.chars() {
+                if prefix.len() + ch.len_utf8() > max_stem {
+                    break;
+                }
+                prefix.push(ch);
+            }
+            let prefix = prefix.trim_end_matches(['.', ' ', '_']);
+            if !prefix.is_empty() {
+                return format!("{prefix}.{ext}");
+            }
+        }
+    }
+    trimmed.chars().take(120).collect()
+}
+
+pub(crate) fn guess_mime_type(path: &std::path::Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("pdf") => "application/pdf",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("csv") => "text/csv",
+        Some("txt" | "md" | "log") => "text/plain",
+        Some("html" | "htm") => "text/html",
+        Some("json") => "application/json",
+        Some("xml") => "application/xml",
+        Some("zip") => "application/zip",
+        Some("gz" | "gzip") => "application/gzip",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        Some("doc") => "application/msword",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        _ => "application/octet-stream",
+    }
 }
 
 fn validate_header_value(field: &str, value: &str) -> Result<(), String> {

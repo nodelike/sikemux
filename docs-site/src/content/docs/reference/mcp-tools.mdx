@@ -249,10 +249,11 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `mail accounts` | List accounts. |
 | `mail search` | Search mail. |
 | `mail thread` | Read thread. |
-| `mail message` | Read message. |
-| `mail draft` | Save draft. |
+| `mail message` | Read message and list attachment metadata. |
+| `mail attachment` | Download an inbound message attachment into a sandboxed path (marks taint). |
+| `mail draft` | Save draft (supports optional HTML and workspace attachments). |
 | `mail label` | Edit labels. |
-| `mail send` | Send (approval). |
+| `mail send` | Send (approval; supports optional HTML and workspace attachments). |
 
 ## external
 

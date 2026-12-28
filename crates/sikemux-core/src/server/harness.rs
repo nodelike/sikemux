@@ -1062,7 +1062,7 @@ async fn dispatch(
         "trigger.remove" => {
             DispatchOutcome::Ready(super::triggers::remove_by_agent(core, &request))
         }
-        "mail.accounts" | "mail.search" | "mail.thread" | "mail.message" => {
+        "mail.accounts" | "mail.search" | "mail.thread" | "mail.message" | "mail.attachment" => {
             DispatchOutcome::Pending(Box::pin(mail_dispatch(core, request)))
         }
         "mail.draft" | "mail.label" | "mail.send" => {
