@@ -1373,11 +1373,11 @@ fn include_account_usage(has_accounts: bool, has_usage: bool) -> bool {
 /// Who the agent says the account is, asked of its own files when its sign-in was not checked yet.
 fn signed_in_as(provider: &str, agent: &str, config_path: Option<&str>) -> Identity {
     if let Some((checked, _)) = status::known(provider, config_path) {
-        if let Some(Ok(status)) = checked.account {
-            return Identity::new(agent.to_owned(), Some(&status));
-        }
         if checked.status.is_signed_out() {
             return Identity::new(agent.to_owned(), None);
+        }
+        if let Some(Ok(status)) = checked.account {
+            return Identity::new(agent.to_owned(), Some(&status));
         }
     }
     let (name, email) = status::person(provider, config_path);
@@ -2258,6 +2258,38 @@ mod tests {
         let signed_out = signed_in_as("antigravity", "Antigravity", Some(&path));
         assert_eq!(signed_out.email, None);
         assert_eq!(signed_out.name, None);
+
+        // Remembered sign-out after a prior checked identity must clear and never leak it.
+        let generation = status::generation();
+        status::keep(
+            "antigravity",
+            Some(&path),
+            &status::Checked {
+                status: status::AgentStatus::Ready { account: None },
+                account: Some(Ok(status::AccountStatus {
+                    signed_in: true,
+                    name: Some("Alex Mercer".into()),
+                    email: Some("member@example.com".into()),
+                    ..Default::default()
+                })),
+            },
+            generation,
+        );
+        let checked = signed_in_as("antigravity", "Antigravity", Some(&path));
+        assert_eq!(checked.name.as_deref(), Some("Alex Mercer"));
+        assert_eq!(checked.email.as_deref(), Some("member@example.com"));
+
+        status::remember(
+            "antigravity",
+            Some(&path),
+            status::AgentStatus::signed_out(),
+        );
+        let after_sign_out = signed_in_as("antigravity", "Antigravity", Some(&path));
+        assert_eq!(after_sign_out.email, None);
+        assert_eq!(after_sign_out.name, None);
+        let (known_checked, _) = status::known("antigravity", Some(&path)).expect("known");
+        assert!(known_checked.status.is_signed_out());
+        assert!(known_checked.account.is_none());
 
         status::forget(Some("antigravity"), Some(&path));
     }
