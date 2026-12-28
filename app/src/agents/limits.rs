@@ -52,10 +52,14 @@ const FRESH_FOR: Duration = Duration::from_secs(20);
 const WIDTH: f32 = 404.;
 const HEAD: f32 = 38.;
 const FOOT: f32 = 34.;
-/// The columns every meter in the list shares, so all of them start and end together.
-const LABEL: f32 = 154.;
-const PERCENT: f32 = 32.;
-const WHEN: f32 = 48.;
+/// The popover's margin on both sides.
+const SIDE: f32 = 14.;
+/// The widest a limit's name may stand, in ems of its own size; a longer one is cut.
+const LABEL_MOST: f32 = 10.8;
+/// What parts a limit's name, its meter, its percent and its time.
+const AFTER_LABEL: f32 = 12.;
+const BEFORE_PERCENT: f32 = 6.;
+const BEFORE_WHEN: f32 = 10.;
 const METER: f32 = 8.;
 /// How far a page slides as the popover turns to it.
 const TURN: f32 = 14.;
@@ -338,11 +342,11 @@ impl<'a> Agent<'a> {
             let usage = bench.usage_of(&launcher.id);
             let signed_out = launcher.status.as_deref() == Some("signedOut");
             let mut who = Identity::new(name.to_owned(), None);
-            who.name = usage.and_then(|usage| usage.name.clone());
+            who.name_or(usage.and_then(|usage| usage.name.as_deref()));
             who.email = usage.and_then(|usage| usage.email.clone());
             vec![Shown {
                 profile: None,
-                who,
+                who: who.by_first_name(),
                 usage,
                 signed_out,
                 checking: launcher.status.is_none(),
@@ -354,7 +358,7 @@ impl<'a> Agent<'a> {
                     let status = asked.and_then(|status| status.as_ref().ok());
                     Shown {
                         profile: Some(profile),
-                        who: crate::accounts::who(bench, &Place::This, profile),
+                        who: crate::accounts::who(bench, &Place::This, profile).by_first_name(),
                         usage: crate::accounts::usage(bench, profile),
                         signed_out: status.is_some_and(|status| !status.signed_in),
                         checking: asked.is_none(),
@@ -775,7 +779,7 @@ fn rail_metered(
         (true, None) => vec![div(), main],
         (false, _) => vec![main],
     };
-    let figures = (figures.into_iter()).map(|figure| column(RAIL_PERCENT, figure, cx));
+    let figures = (figures.into_iter()).map(|figure| cell(scaled(RAIL_PERCENT, cx), figure));
     let open_here = view.reveal.shown && view.reveal.opened.as_ref() == Some(&key);
     row.role(Role::Button)
         .aria_label(says.join(", "))
@@ -877,7 +881,7 @@ fn popover(
     bench: &Workbench,
     this: WeakEntity<Workbench>,
     dismiss: Dismiss,
-    window: &Window,
+    window: &mut Window,
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx);
@@ -896,8 +900,8 @@ fn popover(
             .find(|(agent, shown)| shown.has_limits() && shown.key(agent.provider) == key)
     });
     let page = match opened {
-        Some((agent, shown)) => sheet(&view, &agents, agent, shown, room, cx),
-        None => list(&view, &agents, room, cx),
+        Some((agent, shown)) => sheet(&view, &agents, agent, shown, room, window, cx),
+        None => list(&view, &agents, room, window, cx),
     };
     let page = match view.reveal.turned.filter(|_| !cx.reduce_motion()) {
         Some(from) => page
@@ -939,12 +943,12 @@ fn caps(text: &'static str, cx: &App) -> Div {
         .text_color(Tokens::get(cx).text_tertiary)
 }
 
-fn header(cx: &App) -> Div {
+fn header(columns: Columns, cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .flex_none()
         .h(px(HEAD))
-        .px(px(14.))
+        .px(px(SIDE))
         .flex()
         .items_center()
         .gap(SPACE_2)
@@ -954,12 +958,18 @@ fn header(cx: &App) -> Div {
                 .min_w_0()
                 .text_color(t.text_primary),
         )
-        .child(column(PERCENT, caps(t!("USED"), cx), cx))
-        .child(column(WHEN, div(), cx))
+        .child(cell(columns.percent, caps(t!("USED"), cx)))
+        .child(cell(columns.when, div()))
 }
 
 /// Every account, and the way into each.
-fn list(view: &View, agents: &[Agent], room: gpui_kit::Pixels, cx: &App) -> Div {
+fn list(
+    view: &View,
+    agents: &[Agent],
+    room: gpui_kit::Pixels,
+    window: &mut Window,
+    cx: &App,
+) -> Div {
     let t = Tokens::get(cx);
     let (rows, rest): (Vec<_>, Vec<_>) = (agents.iter())
         .flat_map(|agent| agent.accounts.iter().map(move |shown| (agent, shown)))
@@ -967,6 +977,8 @@ fn list(view: &View, agents: &[Agent], room: gpui_kit::Pixels, cx: &App) -> Div 
     let bare = rows.is_empty();
     // With no limits to draw, the accounts say why without a press.
     let more = view.reveal.more || bare;
+    let shown: Vec<_> = rows.iter().map(|(_, shown)| *shown).collect();
+    let columns = Columns::of(&shown, LimitLine::Listed, view.now, window, cx);
     let list = div()
         .id("plan-limits-list")
         .max_h(room)
@@ -978,7 +990,7 @@ fn list(view: &View, agents: &[Agent], room: gpui_kit::Pixels, cx: &App) -> Div 
         .gap(px(1.))
         .children(
             rows.iter()
-                .map(|(agent, shown)| account(view, agent, shown, cx)),
+                .map(|(agent, shown)| account(view, agent, shown, columns, cx)),
         )
         .when(more, |list| {
             list.when(!bare, |list| {
@@ -1000,7 +1012,7 @@ fn list(view: &View, agents: &[Agent], room: gpui_kit::Pixels, cx: &App) -> Div 
     div()
         .flex()
         .flex_col()
-        .child(header(cx))
+        .child(header(columns, cx))
         .child(list)
         .child(footer(view, agents, rest.len(), bare, cx))
 }
@@ -1052,13 +1064,13 @@ fn mark(
 }
 
 /// A cell of `width`, its words against the right edge.
-fn column(width: f32, cell: impl IntoElement, cx: &App) -> Div {
+fn cell(width: f32, words: impl IntoElement) -> Div {
     div()
         .flex_none()
-        .w(px(scaled(width, cx)))
+        .w(px(width))
         .flex()
         .justify_end()
-        .child(cell)
+        .child(words)
 }
 
 fn percent(used: Option<f64>, size: f32, weight: FontWeight, cx: &App) -> Div {
@@ -1101,6 +1113,54 @@ fn limit_name(name: &str, size: f32, ink: Hsla) -> Div {
         })
 }
 
+/// The columns the popover's lines share, so that every meter is the same length and starts and
+/// ends in the same places. Names, percents and times take what they need; the meter has the rest.
+#[derive(Clone, Copy)]
+struct Columns {
+    label: f32,
+    percent: f32,
+    when: f32,
+}
+
+impl Columns {
+    fn of(accounts: &[&Shown], line: LimitLine, now: u64, window: &mut Window, cx: &App) -> Self {
+        let (_, size) = line.sizes();
+        let mut wide = |text: String, size, weight| {
+            // Figures are tabular, so each is as wide as a nought.
+            let text = text.replace(|letter: char| letter.is_ascii_digit(), "0");
+            f32::from(ui::text_width(&text.into(), size, weight, window, cx)).ceil()
+        };
+        let percent = wide("100%".into(), size.max(TEXT_2XS), FontWeight::MEDIUM) + BEFORE_PERCENT;
+        let mut label = 0_f32;
+        let mut when = wide("0h 00m".into(), size, FontWeight::NORMAL);
+        for shown in accounts {
+            for (name, limit) in shown.limits() {
+                label = label.max(wide(name, size, FontWeight::NORMAL));
+                if let Reading::Used(_, Some(time)) | Reading::Old(time) = shown.reading(limit, now)
+                {
+                    when = when.max(wide(time, size, FontWeight::NORMAL));
+                }
+            }
+            let resets = match line {
+                LimitLine::Listed => count_resets(shown.resets_left()),
+                LimitLine::Page => None,
+            };
+            label = label.max(resets.map_or(0., |count| wide(count, size, FontWeight::MEDIUM)));
+        }
+        let when = when + BEFORE_WHEN;
+        let label = label.min(scaled(LABEL_MOST * size, cx)) + AFTER_LABEL;
+        let room = scaled(WIDTH, cx) - 2. * f32::from(theme::border()) - 2. * SIDE;
+        let rest = room - percent - when;
+        // Whole ticks, and half a pixel over so that rounding never costs a meter its last.
+        let meter = ((rest - label - 0.5) / 4.).floor() * 4. + 0.5;
+        Self {
+            label: rest - meter,
+            percent,
+            when,
+        }
+    }
+}
+
 /// Where a limit's line is drawn, which sets how tall it stands.
 #[derive(Clone, Copy)]
 enum LimitLine {
@@ -1110,6 +1170,16 @@ enum LimitLine {
     Page,
 }
 
+impl LimitLine {
+    /// The line's height and its text's size.
+    fn sizes(self) -> (f32, f32) {
+        match self {
+            Self::Listed => (20., TEXT_3XS_H),
+            Self::Page => (29., TEXT_2XS_H),
+        }
+    }
+}
+
 /// One limit on one line: its name, its meter, how much is used, and the time to its refill.
 fn metered(
     id: String,
@@ -1117,15 +1187,16 @@ fn metered(
     window: &UsageWindow,
     shown: &Shown,
     now: u64,
-    line: LimitLine,
+    (line, columns): (LimitLine, Columns),
     cx: &App,
 ) -> impl IntoElement {
     let t = Tokens::get(cx);
     let reading = shown.reading(window, now);
     let used = reading.used();
-    let (height, size, ink) = match line {
-        LimitLine::Listed => (20., TEXT_3XS_H, t.text_secondary),
-        LimitLine::Page => (29., TEXT_2XS_H, t.text_primary),
+    let (height, size) = line.sizes();
+    let ink = match line {
+        LimitLine::Listed => t.text_secondary,
+        LimitLine::Page => t.text_primary,
     };
     let quiet = |text: String| {
         ui::text(text, size, FontWeight::NORMAL)
@@ -1143,20 +1214,20 @@ fn metered(
         .h(px(scaled(height, cx)))
         .flex()
         .items_center()
-        .gap(SPACE_2)
         .tooltip(ui::tooltip(says))
         .child(
-            limit_name(&name, size, ink)
+            div()
                 .flex_none()
-                .w(px(scaled(LABEL, cx))),
+                .w(px(columns.label))
+                .pr(px(AFTER_LABEL))
+                .child(limit_name(&name, size, ink)),
         )
         .child(meter(used, t))
-        .child(column(
-            PERCENT,
+        .child(cell(
+            columns.percent,
             percent(used, size.max(TEXT_2XS), FontWeight::MEDIUM, cx),
-            cx,
         ))
-        .child(column(WHEN, when, cx))
+        .child(cell(columns.when, when))
 }
 
 /// The kinds of reset the account holds, as "Weekly ×1 · Fable ×1".
@@ -1175,7 +1246,7 @@ fn reset_kinds(shown: &Shown) -> String {
 }
 
 /// How many resets the account holds, of which kinds, and the last day of the first to run out.
-fn resets_left(id: String, shown: &Shown, now: u64, cx: &App) -> Option<Div> {
+fn resets_left(id: String, label: f32, shown: &Shown, now: u64, cx: &App) -> Option<Div> {
     let t = Tokens::get(cx);
     let resets = shown.resets();
     let left = shown.resets_left();
@@ -1184,6 +1255,7 @@ fn resets_left(id: String, shown: &Shown, now: u64, cx: &App) -> Option<Div> {
     let until = first.zip(day(first)).map(|(use_by, day)| {
         ui::text(t!("until {day}", day = day), TEXT_3XS_H, FontWeight::NORMAL)
             .flex_none()
+            .pl(SPACE_2)
             .text_color(expiry_ink(use_by, now, t))
             .id(SharedString::from(id))
             .tooltip(ui::tooltip(match left {
@@ -1196,11 +1268,10 @@ fn resets_left(id: String, shown: &Shown, now: u64, cx: &App) -> Option<Div> {
             .h(px(scaled(20., cx)))
             .flex()
             .items_center()
-            .gap(SPACE_2)
             .child(
                 ui::text(count, TEXT_3XS_H, FontWeight::MEDIUM)
                     .flex_none()
-                    .min_w(px(scaled(LABEL, cx)))
+                    .min_w(px(label))
                     .text_color(t.text_primary),
             )
             .child(
@@ -1216,7 +1287,7 @@ fn resets_left(id: String, shown: &Shown, now: u64, cx: &App) -> Option<Div> {
 
 /// An account's row: whose it is over a meter for each limit and the resets it holds. Pressing it
 /// turns the popover to the account.
-fn account(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> AnyElement {
+fn account(view: &View, agent: &Agent, shown: &Shown, columns: Columns, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     let key = shown.key(agent.provider);
     let id = |part: &str| format!("plan-limits-{part}-{key}");
@@ -1261,7 +1332,7 @@ fn account(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> AnyElement {
                 window,
                 shown,
                 view.now,
-                LimitLine::Listed,
+                (LimitLine::Listed, columns),
                 cx,
             )
         });
@@ -1269,7 +1340,13 @@ fn account(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> AnyElement {
         .flex()
         .flex_col()
         .children(limits)
-        .children(resets_left(id("resets-until"), shown, view.now, cx));
+        .children(resets_left(
+            id("resets-until"),
+            columns.label,
+            shown,
+            view.now,
+            cx,
+        ));
     let open = {
         let key = key.clone();
         view.set(move |reveal: &mut Reveal| {
@@ -1322,6 +1399,7 @@ fn sheet(
     agent: &Agent,
     shown: &Shown,
     room: gpui_kit::Pixels,
+    window: &mut Window,
     cx: &App,
 ) -> Div {
     let t = Tokens::get(cx);
@@ -1365,7 +1443,7 @@ fn sheet(
             .flex()
             .flex_col()
             .child(identity(view, agent, shown, cx))
-            .child(limits(view, shown, cx))
+            .child(limits(view, shown, window, cx))
             .children(resets(view, agent, shown, cx)),
     )
 }
@@ -1416,7 +1494,7 @@ fn identity(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> Div {
         .flex()
         .items_center()
         .gap(px(10.))
-        .px(px(14.))
+        .px(px(SIDE))
         .pt(px(14.))
         .pb(px(4.))
         .child(mark(agent, shown, 22., None, cx))
@@ -1465,10 +1543,11 @@ fn new_chats(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> Div {
 }
 
 /// Every limit the account has, a line each.
-fn limits(view: &View, shown: &Shown, cx: &App) -> Div {
+fn limits(view: &View, shown: &Shown, window: &mut Window, cx: &App) -> Div {
+    let columns = Columns::of(&[shown], LimitLine::Page, view.now, window, cx);
     div()
         .flex_none()
-        .px(px(14.))
+        .px(px(SIDE))
         .pt(px(12.))
         .pb(px(8.))
         .flex()
@@ -1479,7 +1558,15 @@ fn limits(view: &View, shown: &Shown, cx: &App) -> Div {
                 .enumerate()
                 .map(|(at, (name, window))| {
                     let id = format!("plan-limit-{at}");
-                    metered(id, name, window, shown, view.now, LimitLine::Page, cx)
+                    metered(
+                        id,
+                        name,
+                        window,
+                        shown,
+                        view.now,
+                        (LimitLine::Page, columns),
+                        cx,
+                    )
                 }),
         )
 }
@@ -1710,7 +1797,7 @@ fn resets(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> Option<Div> {
     let gone = done.filter(|done| resets.iter().all(|kind| reset_key(shown, kind) != done.key));
     let band = div()
         .flex_none()
-        .px(px(14.))
+        .px(px(SIDE))
         .pt(px(10.))
         .pb(px(9.))
         .bg(t.surface_sunken)

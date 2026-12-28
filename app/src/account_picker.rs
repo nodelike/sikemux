@@ -75,7 +75,7 @@ pub fn picker(
                 .cloned()
         },
     );
-    let who = |profile: &Profile| accounts::who(bench, &Place::This, profile);
+    let who = |profile: &Profile| accounts::who(bench, &Place::This, profile).by_first_name();
     let others: Vec<Identity> = (profiles.iter())
         .filter(|profile| profile.id != current.id)
         .map(|profile| who(profile))

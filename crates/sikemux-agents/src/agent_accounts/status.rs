@@ -651,12 +651,13 @@ fn parse_codex_status(result: &Value) -> AccountStatus {
         "chatgpt" => "subscription".to_owned(),
         _ => kind,
     });
+    let workspace = text_of("workspaceName").and_then(|name| advertised_name(&name));
     AccountStatus {
         signed_in: account.is_some(),
-        name: text_of("workspaceName").and_then(|name| advertised_name(&name)),
+        name: workspace.clone(),
         email: text_of("email"),
         plan: text_of("planType"),
-        organization: None,
+        organization: workspace,
         method,
         sessions: None,
     }

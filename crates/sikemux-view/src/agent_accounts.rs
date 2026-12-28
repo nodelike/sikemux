@@ -110,6 +110,8 @@ pub struct Identity {
     /// The person, team or plan the agent names the account by; never an email or the agent itself.
     pub name: Option<String>,
     pub email: Option<String>,
+    /// The name is a team's or a plan's, so its first word alone would not say which.
+    whole: bool,
 }
 
 impl Identity {
@@ -148,13 +150,34 @@ impl Identity {
                 .find(|text| text.contains('@') && !text.contains(char::is_whitespace))
         };
         let email = given(&status.email).or_else(named_by_email);
+        let whole = name.is_none() || name == organization();
         // A plan tells no two accounts apart, so it stands in only when there is no email either.
         let plan = || email.is_none().then(plan).flatten();
         Self {
             name: name.or_else(organization).or_else(plan),
             email,
             agent,
+            whole,
         }
+    }
+
+    /// Takes `name` as the person's when the sign-in gave none.
+    pub fn name_or(&mut self, name: Option<&str>) {
+        if let (None, Some(name)) = (&self.name, name) {
+            self.name = Some(name.to_owned());
+            self.whole = false;
+        }
+    }
+
+    /// The same account by its person's first name, for where a surname would crowd out the email.
+    #[must_use]
+    pub fn by_first_name(mut self) -> Self {
+        if !self.whole {
+            self.name = (self.name.as_deref())
+                .and_then(|name| name.split_whitespace().next())
+                .map(str::to_owned);
+        }
+        self
     }
 
     pub fn masked_email(&self) -> Option<String> {

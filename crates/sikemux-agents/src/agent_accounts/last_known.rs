@@ -16,6 +16,7 @@ use super::key;
 struct Person {
     name: Option<String>,
     email: Option<String>,
+    organization: Option<String>,
 }
 
 #[derive(Default)]
@@ -66,8 +67,9 @@ pub(super) fn heard(provider: &str, config_path: Option<&str>, status: &AccountS
         return;
     }
     let person = Person {
-        name: (status.name.clone()).or_else(|| status.organization_name().map(str::to_owned)),
+        name: status.name.clone(),
         email: status.email.clone(),
+        organization: status.organization_name().map(str::to_owned),
     };
     if person == Person::default() {
         return forget(provider, config_path);
@@ -89,6 +91,7 @@ pub fn fill(provider: &str, config_path: Option<&str>, status: &mut AccountStatu
     if let Some(person) = people.by_account.get(&key(provider, config_path)) {
         status.name.clone_from(&person.name);
         status.email.clone_from(&person.email);
+        status.organization.clone_from(&person.organization);
     }
 }
 

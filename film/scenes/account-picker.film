@@ -4,7 +4,7 @@ window 1760 900
 prefer themeId aura-noir
 prefer paneImage null
 project storefront shop
-account "edon Studio" 46 2 studio@acme.dev "Acme Studio"
+account "edon Studio" 46 2 lena.fischer@acme.dev "Lena Fischer"
 chat Mira
 title "Order emails"
 settle 6
