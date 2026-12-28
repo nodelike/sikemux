@@ -1013,7 +1013,8 @@ pub(crate) fn ended(core: &Core, pty_id: SessionId) {
     if lines.is_none() && !tests {
         return;
     }
-    tokio::task::spawn_blocking(move || {
+    let spawn_core = core.clone();
+    spawn_core.spawn_blocking(move || {
         if let Some(lines) = lines {
             build_errors::publish(&core, &run.project, Path::new(&cwd), &lines);
         }

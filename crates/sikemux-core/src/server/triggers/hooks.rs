@@ -141,7 +141,7 @@ pub(crate) fn in_use_freed(
         "{label} is free for you now. Call hold with \"{name}\" to take it: Sikemux keeps it for you {} s, then hands it to the next in line.",
         super::super::line::ROOM_KEPT_MS / 1000
     );
-    tokio::spawn(fire(
+    core.spawn(fire(
         core.clone(),
         Firing {
             trigger,
@@ -165,7 +165,7 @@ pub(crate) fn line_turn_came(core: &Arc<Core>, agent_id: &str, cwd: &str, comman
         "Your turn for `{command}` came on this host. Run it again now, in {cwd}: the host keeps room for it for {} s, then gives the room to the next in line.",
         super::super::line::ROOM_KEPT_MS / 1000
     );
-    tokio::spawn(fire(
+    core.spawn(fire(
         core.clone(),
         Firing {
             trigger,

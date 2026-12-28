@@ -305,7 +305,8 @@ pub(crate) fn terminal_exited(
         session: pty,
         note: format!("— Resuming {label} —"),
     };
-    tokio::spawn(async move {
+    let spawn_core = core.clone();
+    spawn_core.spawn(async move {
         if let Err(error) = launching::start_terminal(
             &core,
             &agent_id,
