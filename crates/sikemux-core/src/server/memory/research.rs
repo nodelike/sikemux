@@ -1112,8 +1112,8 @@ pub(crate) fn save_topic_card_conn(
     let (fts_text, fts_about, fts_why) = card_fts_fields(&card);
 
     let tx = conn
-        .transaction()
-        .map_err(|e| format!("failed to open topic card tx: {e}"))?;
+        .savepoint()
+        .map_err(|e| format!("failed to open topic card savepoint: {e}"))?;
 
     tx.execute(
         "INSERT INTO stores (key, meta)
@@ -1692,8 +1692,14 @@ pub(crate) fn search_topic_cards_scoped_conn(
     if keys.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    let scope_map: HashMap<&str, Option<&str>> = keys.iter().copied().collect();
-    let places = vec!["?"; keys.len()].join(", ");
+    let allowed_pairs: HashSet<(&str, Option<&str>)> = keys.iter().copied().collect();
+    let mut unique_store_keys: Vec<&str> = Vec::with_capacity(keys.len());
+    for (sk, _) in &keys {
+        if !unique_store_keys.contains(sk) {
+            unique_store_keys.push(*sk);
+        }
+    }
+    let places = vec!["?"; unique_store_keys.len()].join(", ");
     let sql = format!(
         "SELECT e.key, e.body, -bm25(entries_fts, 1.0, 2.0, 0.6) AS score
          FROM entries_fts
@@ -1705,10 +1711,10 @@ pub(crate) fn search_topic_cards_scoped_conn(
          ORDER BY score DESC
          LIMIT ?"
     );
-    let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(3 + keys.len());
+    let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(3 + unique_store_keys.len());
     values.push(fts.into());
     values.push(TOPIC_CARD_KIND.to_owned().into());
-    for (sk, _) in &keys {
+    for sk in &unique_store_keys {
         values.push((*sk).to_owned().into());
     }
     values.push((limit.clamp(1, 50) as i64).into());
@@ -1737,8 +1743,7 @@ pub(crate) fn search_topic_cards_scoped_conn(
         if card.deleted_at_ms.is_some() {
             continue;
         }
-        let expected_org = scope_map.get(store_key.as_str()).copied().flatten();
-        if card.org_id.as_deref() != expected_org {
+        if !allowed_pairs.contains(&(store_key.as_str(), card.org_id.as_deref())) {
             continue;
         }
         if seen_ids.insert(card.card_id.clone()) {
@@ -1939,6 +1944,7 @@ pub(crate) async fn tool_ingest(
                 trust_class: Some(input.trust_class.unwrap_or(TrustClass::ExternalUntrusted)),
                 topics: Vec::new(),
                 metadata: Value::Object(metadata),
+                acl_fingerprint: None,
                 agent_id: Some(agent),
                 caller_space_id,
                 caller_org_id,

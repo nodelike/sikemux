@@ -1,15 +1,20 @@
 //! Notion passive cited ingestion adapter (pages & databases).
 //!
-//! Security & ACL invariant:
-//! - Private pages (`is_private == true`, `visibility == "private"`, or `parent.type == "user_id"`)
-//!   remain strictly `AclScope::Personal` with `[owner_principal]` (never leaked into org scope).
-//! - Workspace/teamspace/database-shared pages map to `AclScope::Org` when an org is bound
-//!   (otherwise `AclScope::Personal`).
+//! Security & ACL invariant (fail-closed):
+//! - The Notion REST API (`2022-06-28`) returns `parent.type == "workspace"` or `"page_id"` for
+//!   BOTH private and shared pages, with no reliable server-side visibility bit.
+//! - Therefore, ALL Notion objects FAIL CLOSED to `AclScope::Personal` (`[owner_principal]`)
+//!   UNLESS explicitly proven org-shared via either an owner-configured `allowed_shared_ids`
+//!   allowlist matching the object ID or its parent page/database/teamspace ID, or an explicit
+//!   `public_url`.
+//! - Any object carrying explicit private markers (`is_private == true`, `visibility == "private"`,
+//!   `parent.type == "user_id"`, or `parent.private == true`) ALWAYS stays `AclScope::Personal`.
 
 use std::future::Future;
 use std::pin::Pin;
 
-use serde::Deserialize;
+use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{
@@ -25,12 +30,39 @@ const NOTION_VERSION: &str = "2022-06-28";
 
 pub(crate) struct NotionAdapter;
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NotionCursor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    watermark_iso: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_high_water_iso: Option<String>,
+}
+
+fn parse_notion_cursor(raw: Option<&str>) -> NotionCursor {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return NotionCursor::default();
+    };
+    if let Ok(cur) = serde_json::from_str::<NotionCursor>(text) {
+        return cur;
+    }
+    NotionCursor {
+        watermark_iso: Some(text.to_owned()),
+        next_cursor: None,
+        pending_high_water_iso: None,
+    }
+}
+
 #[derive(Deserialize)]
 struct NotionSearchResp {
     #[serde(default)]
     results: Vec<NotionObject>,
     #[serde(default)]
     has_more: bool,
+    #[serde(default)]
+    next_cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -131,7 +163,15 @@ fn extract_blocks_plain_text(blocks: &[Value]) -> String {
     lines.join("\n")
 }
 
-fn is_notion_private(obj: &NotionObject) -> bool {
+fn normalize_notion_id(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_notion_explicitly_private(obj: &NotionObject) -> bool {
     if obj.is_private == Some(true) {
         return true;
     }
@@ -150,11 +190,49 @@ fn is_notion_private(obj: &NotionObject) -> bool {
     if parent_type == "user_id" {
         return true;
     }
-    // Fail-closed: a top-level workspace page explicitly flagged private stays personal.
     if obj.parent.get("private").and_then(Value::as_bool) == Some(true) {
         return true;
     }
     false
+}
+
+/// Fail-closed check whether a Notion object is proven org-shared.
+/// Arbitrary `workspace`/`page_id`/`database_id` objects NEVER auto-promote to `AclScope::Org`.
+fn is_notion_proven_shared(ctx: &SyncContext, obj: &NotionObject) -> bool {
+    if is_notion_explicitly_private(obj) {
+        return false;
+    }
+    if obj
+        .public_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|u| !u.is_empty())
+    {
+        return true;
+    }
+    if ctx.allowed_shared_ids.is_empty() {
+        return false;
+    }
+    let obj_id = normalize_notion_id(&obj.id);
+    let parent_type = obj
+        .parent
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let parent_id = obj
+        .parent
+        .get(parent_type)
+        .and_then(Value::as_str)
+        .map(normalize_notion_id)
+        .filter(|s| !s.is_empty());
+
+    ctx.allowed_shared_ids.iter().any(|raw| {
+        let allowed = normalize_notion_id(raw);
+        if allowed.is_empty() {
+            return false;
+        }
+        allowed == obj_id || parent_id.as_deref() == Some(allowed.as_str())
+    })
 }
 
 pub(crate) fn normalize_notion_object(
@@ -188,32 +266,34 @@ pub(crate) fn normalize_notion_object(
         .and_then(parse_rfc3339_ms)
         .unwrap_or(0);
 
-    let private = is_notion_private(obj);
-    let (acl, org_id, target_store_key, visibility) = if private {
-        (
-            AclPolicy::personal(ctx.owner_principal.clone()),
-            None,
-            Some("personal".to_owned()),
-            "private",
-        )
-    } else if let Some(org) = ctx
-        .default_org_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        (
-            AclPolicy::org(org, [ctx.owner_principal.clone()]),
-            Some(org.to_owned()),
-            None,
-            "workspace",
-        )
+    let proven_shared = is_notion_proven_shared(ctx, obj);
+    let (acl, org_id, target_store_key, visibility) = if proven_shared {
+        if let Some(org) = ctx
+            .default_org_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            (
+                AclPolicy::org(org, [ctx.owner_principal.clone()]),
+                Some(org.to_owned()),
+                None,
+                "workspace",
+            )
+        } else {
+            (
+                AclPolicy::personal(ctx.owner_principal.clone()),
+                None,
+                Some("personal".to_owned()),
+                "personal",
+            )
+        }
     } else {
         (
             AclPolicy::personal(ctx.owner_principal.clone()),
             None,
             Some("personal".to_owned()),
-            "personal",
+            "private",
         )
     };
 
@@ -281,22 +361,26 @@ impl SaasIngestionAdapter for NotionAdapter {
         ctx: &'a SyncContext,
     ) -> Pin<Box<dyn Future<Output = Result<SyncBatch, AdapterError>> + Send + 'a>> {
         Box::pin(async move {
-            let base = ctx
-                .api_base_override
-                .as_deref()
-                .unwrap_or(NOTION_API_BASE)
-                .trim_end_matches('/');
+            let base = ctx.api_base(NOTION_API_BASE);
             let token = ctx.credential.expose();
             let max_items = ctx.max_items.clamp(1, 50);
+            let mut state = parse_notion_cursor(ctx.cursor.as_deref());
+
+            let mut body = json!({
+                "sort": { "direction": "descending", "timestamp": "last_edited_time" },
+                "page_size": max_items,
+            });
+            if let Some(ref start_cursor) = state.next_cursor {
+                if let Some(map) = body.as_object_mut() {
+                    map.insert("start_cursor".to_owned(), json!(start_cursor));
+                }
+            }
 
             let resp = http
                 .post(format!("{base}/search"))
                 .bearer_auth(token)
                 .header("Notion-Version", NOTION_VERSION)
-                .json(&json!({
-                    "sort": { "direction": "descending", "timestamp": "last_edited_time" },
-                    "page_size": max_items,
-                }))
+                .json(&body)
                 .send()
                 .await
                 .map_err(|e| AdapterError::Transient(format!("Notion search failed: {e}")))?;
@@ -304,14 +388,21 @@ impl SaasIngestionAdapter for NotionAdapter {
             let parsed: NotionSearchResp =
                 read_bounded_json(resp, "Notion search", MAX_API_JSON_BYTES).await?;
 
-            let cursor_ms = ctx
-                .cursor
+            let watermark_ms = state
+                .watermark_iso
                 .as_deref()
                 .and_then(parse_rfc3339_ms)
                 .unwrap_or(0);
-            let mut newest_iso = ctx.cursor.clone();
-            let mut newest_ms = cursor_ms;
+            let mut high_water_iso = state
+                .pending_high_water_iso
+                .clone()
+                .or_else(|| state.watermark_iso.clone());
+            let mut high_water_ms = high_water_iso
+                .as_deref()
+                .and_then(parse_rfc3339_ms)
+                .unwrap_or(watermark_ms);
             let mut records = Vec::new();
+            let mut reached_watermark = false;
 
             for obj in parsed.results {
                 let item_ms = obj
@@ -319,7 +410,10 @@ impl SaasIngestionAdapter for NotionAdapter {
                     .as_deref()
                     .and_then(parse_rfc3339_ms)
                     .unwrap_or(0);
-                if cursor_ms > 0 && item_ms > 0 && item_ms <= cursor_ms {
+                // Strictly `<` so same-timestamp edits across page boundaries are never skipped
+                // (dedup in persistence prevents duplicate writes).
+                if watermark_ms > 0 && item_ms > 0 && item_ms < watermark_ms {
+                    reached_watermark = true;
                     break;
                 }
 
@@ -330,37 +424,64 @@ impl SaasIngestionAdapter for NotionAdapter {
                         .header("Notion-Version", NOTION_VERSION)
                         .query(&[("page_size", "50")])
                         .send()
-                        .await;
-                    match b_resp {
-                        Ok(r) if r.status().is_success() => read_bounded_json::<NotionBlocksResp>(
-                            r,
-                            "Notion blocks.children",
-                            MAX_API_JSON_BYTES,
-                        )
                         .await
-                        .map(|b| b.results)
-                        .unwrap_or_default(),
-                        _ => Vec::new(),
+                        .map_err(|e| {
+                            AdapterError::Transient(format!("Notion blocks.children failed: {e}"))
+                        })?;
+                    if b_resp.status() == StatusCode::NOT_FOUND {
+                        continue;
                     }
+                    let b_resp = check_http_status(b_resp, "Notion blocks.children").await?;
+                    read_bounded_json::<NotionBlocksResp>(
+                        b_resp,
+                        "Notion blocks.children",
+                        MAX_API_JSON_BYTES,
+                    )
+                    .await?
+                    .results
                 } else {
                     Vec::new()
                 };
 
                 if let Some(rec) = normalize_notion_object(ctx, &obj, &blocks) {
-                    if item_ms >= newest_ms {
-                        newest_ms = item_ms;
+                    if item_ms >= high_water_ms {
+                        high_water_ms = item_ms;
                         if let Some(iso) = obj.last_edited_time.clone() {
-                            newest_iso = Some(iso);
+                            high_water_iso = Some(iso);
                         }
                     }
                     records.push(rec);
                 }
             }
 
+            let more_pages = parsed.has_more
+                && !reached_watermark
+                && parsed
+                    .next_cursor
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+
+            if more_pages {
+                // Descending pagination still in progress: checkpoint page cursor & high-water
+                // mark without advancing `watermark_iso` until the chain completes.
+                state.next_cursor = parsed.next_cursor;
+                state.pending_high_water_iso = high_water_iso;
+            } else {
+                state.watermark_iso = high_water_iso;
+                state.next_cursor = None;
+                state.pending_high_water_iso = None;
+            }
+
+            let next_cursor = if state.watermark_iso.is_some() || state.next_cursor.is_some() {
+                serde_json::to_string(&state).ok()
+            } else {
+                ctx.cursor.clone()
+            };
+
             Ok(SyncBatch {
                 records,
-                next_cursor: newest_iso,
-                has_more: parsed.has_more,
+                next_cursor,
+                has_more: more_pages,
             })
         })
     }

@@ -1,16 +1,20 @@
 //! Google Drive v3 passive cited ingestion adapter (files/docs metadata + plain-text export).
 //!
-//! Security & ACL invariant:
+//! Security & ACL invariant (fail-closed):
 //! - Private files (`shared == false`, or permissions restricted to owner/specific users without
-//!   org domain or shared-drive grant) ALWAYS remain `AclScope::Personal` (`org_id = None`,
-//!   `store_key = "personal"`). Private Drive files NEVER enter org scope!
-//! - Shared Drive files (`drive_id.is_some()`) or domain/anyone-shared files map to
-//!   `AclScope::Org` when an org is bound.
+//!   a verified org-domain or allowlisted Shared Drive grant) ALWAYS remain `AclScope::Personal`
+//!   (`org_id = None`, `store_key = "personal"`).
+//! - `domain` permissions fail closed unless `workspace_domain` is explicitly configured AND
+//!   matches the permission's domain (never promote external partner domains to `AclScope::Org`).
+//! - Shared Drive files (`drive_id.is_some()`) only promote to `AclScope::Org` when their
+//!   `drive_id` is explicitly allowlisted in `allowed_shared_ids` OR they carry a matching
+//!   org-domain / `anyone` permission.
 
 use std::future::Future;
 use std::pin::Pin;
 
-use serde::Deserialize;
+use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{
@@ -26,6 +30,31 @@ const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
 const FILE_FIELDS: &str = "nextPageToken,files(id,name,mimeType,modifiedTime,webViewLink,shared,driveId,description,owners(displayName),permissions(type,role,emailAddress,domain))";
 
 pub(crate) struct GoogleDriveAdapter;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveCursor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modified_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_modified_time: Option<String>,
+}
+
+fn parse_drive_cursor(raw: Option<&str>) -> DriveCursor {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DriveCursor::default();
+    };
+    if let Ok(cur) = serde_json::from_str::<DriveCursor>(text) {
+        return cur;
+    }
+    DriveCursor {
+        modified_time: Some(text.to_owned()),
+        page_token: None,
+        pending_modified_time: None,
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -105,7 +134,17 @@ pub(crate) fn derive_drive_acl(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let has_org_wide_perm = file.drive_id.is_some()
+    let allowlisted_shared_drive = file
+        .drive_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|did| {
+            ctx.allowed_shared_ids
+                .iter()
+                .any(|allowed| allowed.trim().eq_ignore_ascii_case(did))
+        });
+    let has_org_wide_perm = allowlisted_shared_drive
         || (file.shared
             && file.permissions.iter().any(|p| {
                 if p.role.eq_ignore_ascii_case("none") {
@@ -115,13 +154,14 @@ pub(crate) fn derive_drive_acl(
                     return true;
                 }
                 if p.kind == "domain" {
+                    // Fail closed when `workspace_domain` is unset so external partner domain
+                    // shares NEVER promote into org scope.
                     return match (
                         workspace_domain,
                         p.domain.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                     ) {
                         (Some(want), Some(actual)) => actual.eq_ignore_ascii_case(want),
-                        (None, _) => true,
-                        (Some(_), None) => false,
+                        (None, _) | (Some(_), None) => false,
                     };
                 }
                 false
@@ -269,51 +309,55 @@ impl SaasIngestionAdapter for GoogleDriveAdapter {
         ctx: &'a SyncContext,
     ) -> Pin<Box<dyn Future<Output = Result<SyncBatch, AdapterError>> + Send + 'a>> {
         Box::pin(async move {
-            let base = ctx
-                .api_base_override
-                .as_deref()
-                .unwrap_or(DRIVE_API_BASE)
-                .trim_end_matches('/');
+            let base = ctx.api_base(DRIVE_API_BASE);
             let token = ctx.credential.expose();
             let max_items = ctx.max_items.clamp(1, 50);
+            let mut state = parse_drive_cursor(ctx.cursor.as_deref());
 
-            let query = match ctx
-                .cursor
+            let query = match state
+                .modified_time
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
                 Some(ts) => {
                     let safe_ts = ts.replace('\'', "");
-                    format!("trashed = false and modifiedTime > '{safe_ts}'")
+                    // Use `>=` (with downstream dedup) so same-second uploads across page
+                    // boundaries are never dropped.
+                    format!("trashed = false and modifiedTime >= '{safe_ts}'")
                 }
                 None => "trashed = false".to_owned(),
             };
 
-            let resp = http
+            let page_size_str = max_items.to_string();
+            let mut list_req = http
                 .get(format!("{base}/files"))
                 .bearer_auth(token)
                 .query(&[
                     ("q", query.as_str()),
                     ("fields", FILE_FIELDS),
                     ("orderBy", "modifiedTime asc"),
-                    ("pageSize", &max_items.to_string()),
+                    ("pageSize", page_size_str.as_str()),
                     ("supportsAllDrives", "true"),
                     ("includeItemsFromAllDrives", "true"),
-                ])
-                .send()
-                .await
-                .map_err(|e| {
-                    AdapterError::Transient(format!("Google Drive files.list failed: {e}"))
-                })?;
+                ]);
+            if let Some(ref pt) = state.page_token {
+                list_req = list_req.query(&[("pageToken", pt.as_str())]);
+            }
+
+            let resp = list_req.send().await.map_err(|e| {
+                AdapterError::Transient(format!("Google Drive files.list failed: {e}"))
+            })?;
             let resp = check_http_status(resp, "Google Drive files.list").await?;
             let parsed: DriveFilesListResp =
                 read_bounded_json(resp, "Google Drive files.list", MAX_API_JSON_BYTES).await?;
 
             let mut records = Vec::new();
-            let mut newest_iso = ctx.cursor.clone();
-            let mut newest_ms = ctx
-                .cursor
+            let mut newest_iso = state
+                .pending_modified_time
+                .clone()
+                .or_else(|| state.modified_time.clone());
+            let mut newest_ms = newest_iso
                 .as_deref()
                 .and_then(parse_rfc3339_ms)
                 .unwrap_or(0);
@@ -325,15 +369,21 @@ impl SaasIngestionAdapter for GoogleDriveAdapter {
                         .bearer_auth(token)
                         .query(&[("mimeType", export_mime)])
                         .send()
-                        .await;
-                    match exp_resp {
-                        Ok(r) if r.status().is_success() => {
-                            read_bounded_bytes(r, MAX_EXPORT_TEXT_BYTES)
-                                .await
-                                .ok()
-                                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                        }
-                        _ => None,
+                        .await
+                        .map_err(|e| {
+                            AdapterError::Transient(format!("Google Drive export failed: {e}"))
+                        })?;
+                    if exp_resp.status() == StatusCode::NOT_FOUND {
+                        continue;
+                    }
+                    if exp_resp.status() == StatusCode::FORBIDDEN {
+                        // Export-restricted or >10MB Google Doc: keep metadata safely.
+                        None
+                    } else {
+                        let exp_resp =
+                            check_http_status(exp_resp, "Google Drive files.export").await?;
+                        let bytes = read_bounded_bytes(exp_resp, MAX_EXPORT_TEXT_BYTES).await?;
+                        Some(String::from_utf8_lossy(&bytes).into_owned())
                     }
                 } else if is_direct_text_mime(&file.mime_type) {
                     let media_resp = http
@@ -341,15 +391,20 @@ impl SaasIngestionAdapter for GoogleDriveAdapter {
                         .bearer_auth(token)
                         .query(&[("alt", "media")])
                         .send()
-                        .await;
-                    match media_resp {
-                        Ok(r) if r.status().is_success() => {
-                            read_bounded_bytes(r, MAX_EXPORT_TEXT_BYTES)
-                                .await
-                                .ok()
-                                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                        }
-                        _ => None,
+                        .await
+                        .map_err(|e| {
+                            AdapterError::Transient(format!("Google Drive media fetch failed: {e}"))
+                        })?;
+                    if media_resp.status() == StatusCode::NOT_FOUND {
+                        continue;
+                    }
+                    if media_resp.status() == StatusCode::FORBIDDEN {
+                        None
+                    } else {
+                        let media_resp =
+                            check_http_status(media_resp, "Google Drive files.get").await?;
+                        let bytes = read_bounded_bytes(media_resp, MAX_EXPORT_TEXT_BYTES).await?;
+                        Some(String::from_utf8_lossy(&bytes).into_owned())
                     }
                 } else {
                     None
@@ -366,10 +421,30 @@ impl SaasIngestionAdapter for GoogleDriveAdapter {
                 }
             }
 
+            let next_pt = parsed
+                .next_page_token
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let has_more = next_pt.is_some();
+            if has_more {
+                state.page_token = next_pt;
+                state.pending_modified_time = newest_iso;
+            } else {
+                state.modified_time = newest_iso;
+                state.page_token = None;
+                state.pending_modified_time = None;
+            }
+
+            let next_cursor = if state.modified_time.is_some() || state.page_token.is_some() {
+                serde_json::to_string(&state).ok()
+            } else {
+                ctx.cursor.clone()
+            };
+
             Ok(SyncBatch {
                 records,
-                next_cursor: newest_iso,
-                has_more: parsed.next_page_token.is_some(),
+                next_cursor,
+                has_more,
             })
         })
     }

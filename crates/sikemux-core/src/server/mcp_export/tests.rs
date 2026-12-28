@@ -633,6 +633,10 @@ fn fail_closed_acl_isolation_and_taint_preservation_on_external_mcp_export() {
     );
     assert_eq!(hit["trustClass"], "external_untrusted");
     assert_eq!(hit["untrusted"], true);
+    // P1 #5: untrusted source title MUST also be wrapped with randomized taint delimiters.
+    let hit_title = hit["title"].as_str().unwrap();
+    assert!(hit_title.starts_with("<source-excerpt-"));
+    assert!(hit_title.contains("untrusted=\"true\""));
     let excerpt = hit["excerpt"].as_str().unwrap();
     assert!(excerpt.starts_with("<source-excerpt-"));
     assert!(excerpt.contains("untrusted=\"true\""));
@@ -654,6 +658,10 @@ fn fail_closed_acl_isolation_and_taint_preservation_on_external_mcp_export() {
     assert!(!err);
     assert_eq!(read_src["trustClass"], "external_untrusted");
     assert_eq!(read_src["untrusted"], true);
+    assert!(read_src["title"]
+        .as_str()
+        .unwrap()
+        .starts_with("<source-excerpt-"));
     assert_eq!(
         read_src["canonicalUrl"],
         "https://mail.google.com/mail/u/0/#all/thr-a1"
@@ -670,6 +678,19 @@ fn fail_closed_acl_isolation_and_taint_preservation_on_external_mcp_export() {
     );
     assert!(!err);
     assert_eq!(read_card["cardId"], alice_gmail_card);
+    // P1 #5: Topic Cards linked to ExternalUntrusted sources MUST propagate taint onto card + claims!
+    assert_eq!(read_card["trustClass"], "external_untrusted");
+    assert_eq!(read_card["untrusted"], true);
+    assert!(read_card["title"]
+        .as_str()
+        .unwrap()
+        .starts_with("<source-excerpt-"));
+    assert_eq!(read_card["claims"][0]["trustClass"], "external_untrusted");
+    assert_eq!(read_card["claims"][0]["untrusted"], true);
+    assert!(read_card["claims"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("<source-excerpt-"));
     assert_eq!(
         read_card["citations"][0]["canonicalUrl"],
         "https://mail.google.com/mail/u/0/#all/thr-a1"
@@ -678,6 +699,10 @@ fn fail_closed_acl_isolation_and_taint_preservation_on_external_mcp_export() {
         read_card["citations"][0]["trustClass"],
         "external_untrusted"
     );
+    assert!(read_card["citations"][0]["title"]
+        .as_str()
+        .unwrap()
+        .starts_with("<source-excerpt-"));
 
     // 5. CFO token (org:acme + org:acme:billing) CAN see Stripe billing + Acme public Slack,
     //    and CANNOT see Alice's or Bob's personal sources!
@@ -709,4 +734,215 @@ fn fail_closed_acl_isolation_and_taint_preservation_on_external_mcp_export() {
     );
     assert!(!err);
     assert_eq!(cfo_alice["totalSources"], 0);
+
+    // P1 #3: Stripe billing record stored in `org:acme:billing` MUST be excluded from general
+    // local mirror discovery (`$SIKEMUX_RESEARCH_DIR`) so non-billing org agents cannot read it.
+    let mirror_scopes = crate::server::memory::mirror::discover_scopes_in_db(&conn);
+    assert!(
+        !mirror_scopes.contains_key("org:acme:billing"),
+        "org:acme:billing must never be mirrored to general research dir"
+    );
+}
+
+#[test]
+fn fts_limit_starvation_cannot_hide_authorized_sources_or_cards() {
+    let mut conn = test_connection();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tokens = McpExportTokens::new(Some(dir.path()));
+    let now = 1_735_500_000_000u64;
+
+    // Insert 30 high-scoring unauthorized Bob records matching `starvecanary`.
+    for i in 0..30u64 {
+        seed_record(
+            &mut conn,
+            SaasConnectorKind::Gmail,
+            "gmail-bob",
+            "personal",
+            None,
+            NormalizedSaasRecord {
+                citation: SaasCitation {
+                    connector: SaasConnectorKind::Gmail,
+                    account_id: "gmail-bob".to_owned(),
+                    external_id: format!("bob-thr-{i}:msg-{i}"),
+                    canonical_url: format!("https://mail.google.com/mail/u/0/#all/bob-{i}"),
+                    title: format!("Bob starvecanary #{i}"),
+                    author: Some("Bob".to_owned()),
+                    updated_at_ms: now + i,
+                },
+                kind: "gmail_message".to_owned(),
+                body_text: "starvecanary starvecanary starvecanary bob private high bm25"
+                    .to_owned(),
+                acl: AclPolicy::personal("user:bob"),
+                target_store_key: Some("personal".to_owned()),
+                org_id: None,
+                topic_key: format!("bob-starve-{i}"),
+                topic_title: format!("Bob starvecanary {i}"),
+                triggers: vec!["starvecanary".to_owned()],
+                summary_claim: Some(format!("Bob starvecanary claim {i}")),
+                extra_metadata: json!({}),
+            },
+            now + i,
+        );
+    }
+
+    // Insert 1 authorized Alice record matching `starvecanary`.
+    let (alice_src, alice_card) = seed_record(
+        &mut conn,
+        SaasConnectorKind::Gmail,
+        "gmail-alice",
+        "personal",
+        None,
+        NormalizedSaasRecord {
+            citation: SaasCitation {
+                connector: SaasConnectorKind::Gmail,
+                account_id: "gmail-alice".to_owned(),
+                external_id: "alice-thr:msg-1".to_owned(),
+                canonical_url: "https://mail.google.com/mail/u/0/#all/alice-1".to_owned(),
+                title: "Alice Authorized Doc".to_owned(),
+                author: Some("Alice".to_owned()),
+                updated_at_ms: now + 100,
+            },
+            kind: "gmail_message".to_owned(),
+            body_text: "Authorized document mentioning starvecanary once.".to_owned(),
+            acl: AclPolicy::personal("user:alice"),
+            target_store_key: Some("personal".to_owned()),
+            org_id: None,
+            topic_key: "alice-starve".to_owned(),
+            topic_title: "Alice Authorized".to_owned(),
+            triggers: vec!["starvecanary".to_owned()],
+            summary_claim: Some("Alice starvecanary".to_owned()),
+            extra_metadata: json!({}),
+        },
+        now + 100,
+    );
+
+    let alice_tok = tokens
+        .mint(MintExportTokenRequest {
+            name: "Alice".to_owned(),
+            principal: "user:alice".to_owned(),
+            extra_principals: vec![],
+            allowed_scopes: vec![AclScope::Personal],
+            allowed_org_ids: vec![],
+            allowed_project_keys: vec![],
+            ttl_secs: None,
+        })
+        .unwrap();
+    let alice = tokens.authenticate(&alice_tok.token).unwrap();
+
+    // Even with a tiny limit=3, SQL-pushed ACL filtering MUST return Alice's authorized hit!
+    let (err, res) = call_tool(
+        &conn,
+        &alice,
+        "research_search",
+        json!({ "query": "starvecanary", "limit": 3 }),
+    );
+    assert!(!err);
+    assert_eq!(res["totalSources"], 1);
+    assert_eq!(res["sources"][0]["sourceId"], alice_src);
+    assert_eq!(res["totalCards"], 1);
+    assert_eq!(res["cards"][0]["cardId"], alice_card);
+}
+
+#[test]
+fn project_scope_with_mixed_org_ids_returns_both_topic_cards() {
+    let mut conn = test_connection();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tokens = McpExportTokens::new(Some(dir.path()));
+    let now = 1_735_510_000_000u64;
+
+    // Card 1: project `proj-alpha` with org_id = None.
+    let (_src1, card_local) = seed_record(
+        &mut conn,
+        SaasConnectorKind::Gmail,
+        "gmail-local",
+        "proj-alpha",
+        None,
+        NormalizedSaasRecord {
+            citation: SaasCitation {
+                connector: SaasConnectorKind::Gmail,
+                account_id: "gmail-local".to_owned(),
+                external_id: "local-1".to_owned(),
+                canonical_url: "https://mail.google.com/mail/u/0/#all/local-1".to_owned(),
+                title: "Local MixedOrg Note".to_owned(),
+                author: Some("Alice".to_owned()),
+                updated_at_ms: now,
+            },
+            kind: "gmail_message".to_owned(),
+            body_text: "mixedorgterm local project note".to_owned(),
+            acl: AclPolicy::new(AclScope::Project, ["user:alice".to_owned()]),
+            target_store_key: Some("proj-alpha".to_owned()),
+            org_id: None,
+            topic_key: "mixed-local".to_owned(),
+            topic_title: "Mixed Local".to_owned(),
+            triggers: vec!["mixedorgterm".to_owned()],
+            summary_claim: Some("mixedorgterm local".to_owned()),
+            extra_metadata: json!({}),
+        },
+        now,
+    );
+
+    // Card 2: SAME project `proj-alpha` with org_id = Some("acme").
+    let (_src2, card_org) = seed_record(
+        &mut conn,
+        SaasConnectorKind::Slack,
+        "slack-org",
+        "proj-alpha",
+        Some("acme"),
+        NormalizedSaasRecord {
+            citation: SaasCitation {
+                connector: SaasConnectorKind::Slack,
+                account_id: "slack-org".to_owned(),
+                external_id: "org-1".to_owned(),
+                canonical_url: "https://acme.slack.com/archives/C1/p1".to_owned(),
+                title: "Org MixedOrg Note".to_owned(),
+                author: Some("Alice".to_owned()),
+                updated_at_ms: now + 1000,
+            },
+            kind: "slack_thread".to_owned(),
+            body_text: "mixedorgterm org project thread".to_owned(),
+            acl: AclPolicy::new(AclScope::Project, ["user:alice".to_owned()]),
+            target_store_key: Some("proj-alpha".to_owned()),
+            org_id: Some("acme".to_owned()),
+            topic_key: "mixed-org".to_owned(),
+            topic_title: "Mixed Org".to_owned(),
+            triggers: vec!["mixedorgterm".to_owned()],
+            summary_claim: Some("mixedorgterm org".to_owned()),
+            extra_metadata: json!({}),
+        },
+        now + 1000,
+    );
+
+    let tok = tokens
+        .mint(MintExportTokenRequest {
+            name: "Alice Project".to_owned(),
+            principal: "user:alice".to_owned(),
+            extra_principals: vec!["org:acme".to_owned()],
+            allowed_scopes: vec![AclScope::Project],
+            allowed_org_ids: vec!["acme".to_owned()],
+            allowed_project_keys: vec!["proj-alpha".to_owned()],
+            ttl_secs: None,
+        })
+        .unwrap();
+    let caller = tokens.authenticate(&tok.token).unwrap();
+
+    let (err, search_res) = call_tool(
+        &conn,
+        &caller,
+        "research_search",
+        json!({ "query": "mixedorgterm", "limit": 10 }),
+    );
+    assert!(!err);
+    assert_eq!(search_res["totalCards"], 2);
+    let ids: Vec<&str> = search_res["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["cardId"].as_str())
+        .collect();
+    assert!(ids.contains(&card_local.as_str()));
+    assert!(ids.contains(&card_org.as_str()));
+
+    let (err, list_res) = call_tool(&conn, &caller, "research_list_cards", json!({}));
+    assert!(!err);
+    assert_eq!(list_res["total"], 2);
 }

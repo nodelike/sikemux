@@ -219,10 +219,27 @@ pub struct SyncContext {
     pub allow_project_binding: bool,
     pub cursor: Option<String>,
     pub max_items: usize,
-    /// Optional API base URL override for self-hosted proxies or deterministic local tests.
+    /// Optional API base URL override strictly for deterministic local tests (never compiled in
+    /// production builds so untrusted config cannot redirect bearer credentials).
+    #[cfg(test)]
     pub api_base_override: Option<String>,
-    /// Optional workspace domain (e.g., `acme.slack.com`) for canonical URL construction.
+    /// Optional workspace domain (e.g., `acme.com` or `acme.slack.com`) for canonical URL and
+    /// Google Drive org-domain permission verification.
     pub workspace_domain: Option<String>,
+    /// Explicitly allowlisted shared container IDs eligible for `AclScope::Org` promotion
+    /// (Notion shared root page/database/teamspace IDs; Google Drive Shared Drive IDs).
+    /// Empty by default (fail-closed to `AclScope::Personal`).
+    pub allowed_shared_ids: Vec<String>,
+}
+
+impl SyncContext {
+    pub(crate) fn api_base<'a>(&'a self, default_base: &'a str) -> &'a str {
+        #[cfg(test)]
+        if let Some(ref ov) = self.api_base_override {
+            return ov.trim_end_matches('/');
+        }
+        default_base.trim_end_matches('/')
+    }
 }
 
 /// Result of one incremental adapter poll.
@@ -301,6 +318,9 @@ pub struct SaasAccountConfig {
     pub vault_entry_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_shared_ids: Vec<String>,
+    #[cfg(test)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_base_override: Option<String>,
 }

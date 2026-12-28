@@ -13,7 +13,7 @@ use std::pin::Pin;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use reqwest::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{check_http_status, read_bounded_json, slug_token, MAX_API_JSON_BYTES};
@@ -29,6 +29,42 @@ const DEFAULT_SEED_QUERY: &str =
 
 pub(crate) struct GmailAdapter;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GmailCursorMode {
+    #[default]
+    Seed,
+    History,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GmailCursor {
+    #[serde(default)]
+    mode: GmailCursorMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_history_id: Option<String>,
+}
+
+fn parse_gmail_cursor(raw: Option<&str>) -> GmailCursor {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return GmailCursor::default();
+    };
+    if let Ok(cur) = serde_json::from_str::<GmailCursor>(text) {
+        return cur;
+    }
+    GmailCursor {
+        mode: GmailCursorMode::History,
+        history_id: Some(text.to_owned()),
+        page_token: None,
+        pending_history_id: None,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProfileResp {
@@ -42,6 +78,8 @@ struct HistoryResp {
     history: Vec<HistoryEntry>,
     #[serde(default)]
     history_id: Option<String>,
+    #[serde(default)]
+    next_page_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -318,87 +356,128 @@ impl SaasIngestionAdapter for GmailAdapter {
         ctx: &'a SyncContext,
     ) -> Pin<Box<dyn Future<Output = Result<SyncBatch, AdapterError>> + Send + 'a>> {
         Box::pin(async move {
-            let base = ctx
-                .api_base_override
-                .as_deref()
-                .unwrap_or(GMAIL_API_BASE)
-                .trim_end_matches('/');
+            let base = ctx.api_base(GMAIL_API_BASE);
             let token = ctx.credential.expose();
             let max_items = ctx.max_items.clamp(1, 50);
+            let mut state = parse_gmail_cursor(ctx.cursor.as_deref());
 
             let mut msg_ids: Vec<String> = Vec::new();
-            let mut next_cursor = ctx.cursor.clone();
             let mut has_more = false;
-            let mut need_seed_list = ctx.cursor.is_none();
+            let mut need_seed_list =
+                state.mode == GmailCursorMode::Seed || state.history_id.is_none();
 
-            if let Some(start_hid) = ctx
-                .cursor
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let resp = http
-                    .get(format!("{base}/history"))
-                    .bearer_auth(token)
-                    .query(&[
-                        ("startHistoryId", start_hid),
-                        ("historyTypes", "messageAdded"),
-                        ("maxResults", &max_items.to_string()),
-                    ])
-                    .send()
-                    .await
-                    .map_err(|e| AdapterError::Transient(format!("Gmail history failed: {e}")))?;
-                if resp.status() == StatusCode::NOT_FOUND {
-                    need_seed_list = true;
-                } else {
-                    let resp = check_http_status(resp, "Gmail history").await?;
-                    let parsed: HistoryResp =
-                        read_bounded_json(resp, "Gmail history", MAX_API_JSON_BYTES).await?;
-                    if let Some(hid) = parsed.history_id {
-                        next_cursor = Some(hid);
+            if !need_seed_list {
+                if let Some(start_hid) = state
+                    .history_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                {
+                    let max_res = max_items.to_string();
+                    let mut req = http
+                        .get(format!("{base}/history"))
+                        .bearer_auth(token)
+                        .query(&[
+                            ("startHistoryId", start_hid.as_str()),
+                            ("historyTypes", "messageAdded"),
+                            ("maxResults", max_res.as_str()),
+                        ]);
+                    if let Some(ref pt) = state.page_token {
+                        req = req.query(&[("pageToken", pt.as_str())]);
                     }
-                    for entry in parsed.history {
-                        for added in entry.messages_added {
-                            if !msg_ids.contains(&added.message.id) {
-                                msg_ids.push(added.message.id);
+                    let resp = req.send().await.map_err(|e| {
+                        AdapterError::Transient(format!("Gmail history failed: {e}"))
+                    })?;
+                    if resp.status() == StatusCode::NOT_FOUND {
+                        // History ID expired: reset cleanly into Seed mode.
+                        state = GmailCursor::default();
+                        need_seed_list = true;
+                    } else {
+                        let resp = check_http_status(resp, "Gmail history").await?;
+                        let parsed: HistoryResp =
+                            read_bounded_json(resp, "Gmail history", MAX_API_JSON_BYTES).await?;
+                        for entry in parsed.history {
+                            for added in entry.messages_added {
+                                if !msg_ids.contains(&added.message.id) {
+                                    msg_ids.push(added.message.id);
+                                }
                             }
+                        }
+                        let next_pt = parsed
+                            .next_page_token
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty());
+                        let candidate_hid = parsed
+                            .history_id
+                            .or_else(|| state.pending_history_id.clone());
+                        // Never advance `history_id` when more history pages remain or if the
+                        // single page exceeded `max_items` and had to be truncated.
+                        let truncated = msg_ids.len() > max_items;
+                        if next_pt.is_some() || truncated {
+                            has_more = true;
+                            state.page_token = next_pt.or(state.page_token);
+                            state.pending_history_id = candidate_hid;
+                        } else {
+                            state.mode = GmailCursorMode::History;
+                            if let Some(hid) = candidate_hid {
+                                state.history_id = Some(hid);
+                            }
+                            state.page_token = None;
+                            state.pending_history_id = None;
                         }
                     }
                 }
             }
 
             if need_seed_list {
-                let profile_resp = http
-                    .get(format!("{base}/profile"))
-                    .bearer_auth(token)
-                    .send()
-                    .await
-                    .map_err(|e| AdapterError::Transient(format!("Gmail profile failed: {e}")))?;
-                let profile_resp = check_http_status(profile_resp, "Gmail profile").await?;
-                let profile: ProfileResp =
-                    read_bounded_json(profile_resp, "Gmail profile", MAX_API_JSON_BYTES).await?;
-                next_cursor = Some(profile.history_id);
+                if state.pending_history_id.is_none() {
+                    let profile_resp = http
+                        .get(format!("{base}/profile"))
+                        .bearer_auth(token)
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            AdapterError::Transient(format!("Gmail profile failed: {e}"))
+                        })?;
+                    let profile_resp = check_http_status(profile_resp, "Gmail profile").await?;
+                    let profile: ProfileResp =
+                        read_bounded_json(profile_resp, "Gmail profile", MAX_API_JSON_BYTES)
+                            .await?;
+                    state.pending_history_id = Some(profile.history_id);
+                }
 
-                let list_resp = http
+                let max_res = max_items.to_string();
+                let mut list_req = http
                     .get(format!("{base}/messages"))
                     .bearer_auth(token)
-                    .query(&[
-                        ("q", DEFAULT_SEED_QUERY),
-                        ("maxResults", &max_items.to_string()),
-                    ])
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        AdapterError::Transient(format!("Gmail messages.list failed: {e}"))
-                    })?;
+                    .query(&[("q", DEFAULT_SEED_QUERY), ("maxResults", max_res.as_str())]);
+                if let Some(ref pt) = state.page_token {
+                    list_req = list_req.query(&[("pageToken", pt.as_str())]);
+                }
+                let list_resp = list_req.send().await.map_err(|e| {
+                    AdapterError::Transient(format!("Gmail messages.list failed: {e}"))
+                })?;
                 let list_resp = check_http_status(list_resp, "Gmail messages.list").await?;
                 let listed: MessageListResp =
                     read_bounded_json(list_resp, "Gmail messages.list", MAX_API_JSON_BYTES).await?;
-                has_more = listed.next_page_token.is_some();
                 for m in listed.messages {
                     if !msg_ids.contains(&m.id) {
                         msg_ids.push(m.id);
                     }
+                }
+                let next_pt = listed
+                    .next_page_token
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                if next_pt.is_some() {
+                    has_more = true;
+                    state.mode = GmailCursorMode::Seed;
+                    state.page_token = next_pt;
+                } else {
+                    state.mode = GmailCursorMode::History;
+                    state.history_id = state.pending_history_id.take();
+                    state.page_token = None;
                 }
             }
 
@@ -413,6 +492,10 @@ impl SaasIngestionAdapter for GmailAdapter {
                     .map_err(|e| {
                         AdapterError::Transient(format!("Gmail messages.get failed: {e}"))
                     })?;
+                // Skip deleted messages (HTTP 404) cleanly instead of aborting the batch.
+                if resp.status() == StatusCode::NOT_FOUND {
+                    continue;
+                }
                 let resp = check_http_status(resp, "Gmail messages.get").await?;
                 let raw: RawGmailMsg =
                     read_bounded_json(resp, "Gmail messages.get", MAX_API_JSON_BYTES).await?;
@@ -420,6 +503,15 @@ impl SaasIngestionAdapter for GmailAdapter {
                     records.push(rec);
                 }
             }
+
+            let next_cursor = if state.history_id.is_some()
+                || state.page_token.is_some()
+                || state.pending_history_id.is_some()
+            {
+                serde_json::to_string(&state).ok()
+            } else {
+                ctx.cursor.clone()
+            };
 
             Ok(SyncBatch {
                 records,

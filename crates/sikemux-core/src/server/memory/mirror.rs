@@ -496,7 +496,50 @@ fn is_org_scope(store_key: &str, org_id: Option<&str>) -> bool {
     org_id.is_some() || store_key.starts_with("org:")
 }
 
+/// Restricted non-wide org stores (such as Stripe `org:<org>:billing`) MUST NEVER be mirrored
+/// into general agent `$SIKEMUX_RESEARCH_DIR` workspaces.
+pub(crate) fn is_restricted_billing_store_key(store_key: &str) -> bool {
+    store_key.starts_with("org:") && store_key.ends_with(":billing")
+}
+
+/// Returns true if `resource_id` carries a `research_acls` entry that restricts access below the
+/// general org-wide visibility of an `org:` store (e.g., billing-only or subset-principal ACL).
+pub(crate) fn is_restricted_for_general_org_surface(
+    conn: &Connection,
+    resource_kind: &str,
+    resource_id: &str,
+    store_key: &str,
+    org_id: Option<&str>,
+) -> bool {
+    if is_restricted_billing_store_key(store_key) {
+        return true;
+    }
+    let Some(acl) =
+        crate::server::saas_ingest::store::load_resource_acl_conn(conn, resource_kind, resource_id)
+            .ok()
+            .flatten()
+    else {
+        return false;
+    };
+    if store_key.starts_with("org:") {
+        let Some(org) = org_id.or_else(|| {
+            store_key
+                .strip_prefix("org:")
+                .and_then(|rest| rest.split(':').next())
+        }) else {
+            return true;
+        };
+        let canon = crate::server::space::taint::canonical_org_key(org);
+        let wide_principal = format!("org:{canon}");
+        return !acl.policy.principals.contains(&wide_principal);
+    }
+    false
+}
+
 fn load_active_topic_cards(conn: &Connection, store_key: &str) -> Result<Vec<TopicCard>, String> {
+    if is_restricted_billing_store_key(store_key) {
+        return Ok(Vec::new());
+    }
     let mut stmt = conn
         .prepare(
             "SELECT body FROM entries
@@ -513,7 +556,15 @@ fn load_active_topic_cards(conn: &Connection, store_key: &str) -> Result<Vec<Top
     for row in rows {
         let body = row.map_err(|e| format!("failed to read mirror topic row: {e}"))?;
         if let Ok(card) = serde_json::from_str::<TopicCard>(&body) {
-            if card.deleted_at_ms.is_none() {
+            if card.deleted_at_ms.is_none()
+                && !is_restricted_for_general_org_surface(
+                    conn,
+                    "topic_card",
+                    &card.card_id,
+                    store_key,
+                    card.org_id.as_deref(),
+                )
+            {
                 cards.push(card);
             }
         }
@@ -884,6 +935,11 @@ pub(crate) fn sync_scope_in_with_egress(
     org_id: Option<&str>,
     summary_only: bool,
 ) -> Result<PathBuf, String> {
+    if is_restricted_billing_store_key(store_key) {
+        return Err(format!(
+            "refusing to mirror restricted billing store `{store_key}` into agent workspace"
+        ));
+    }
     let salt = load_or_create_host_salt(conn)?;
     let root = mirrors_root_in(cache_base);
     let server_dir = server_dir_in(cache_base, &salt, server_id);
@@ -906,7 +962,19 @@ pub(crate) fn sync_scope_in_with_egress(
     let cards = load_active_topic_cards(conn, store_key)?;
     let allocated_topics = allocate_topic_filenames(&cards);
 
-    let sources = list_sources_conn(conn, store_key, org_id, None, false, MAX_SOURCES_CATALOG)?;
+    let sources: Vec<SourceSummary> =
+        list_sources_conn(conn, store_key, org_id, None, false, MAX_SOURCES_CATALOG)?
+            .into_iter()
+            .filter(|src| {
+                !is_restricted_for_general_org_surface(
+                    conn,
+                    "source",
+                    &src.source_id,
+                    store_key,
+                    src.org_id.as_deref(),
+                )
+            })
+            .collect();
 
     let index_md = render_index_md(&allocated_topics, redactor.as_ref());
     write_mirror_file_atomic(
@@ -982,6 +1050,11 @@ pub(crate) fn sync_topic_card_in(
     org_id: Option<&str>,
     card_id: &str,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
+    if is_restricted_billing_store_key(store_key) {
+        return Err(format!(
+            "refusing to mirror restricted billing store `{store_key}` into agent workspace"
+        ));
+    }
     let salt = load_or_create_host_salt(conn)?;
     let root = mirrors_root_in(cache_base);
     let server_dir = server_dir_in(cache_base, &salt, server_id);
@@ -1015,7 +1088,19 @@ pub(crate) fn sync_topic_card_in(
     )?;
 
     if !scope_dir.join("SOURCES.md").exists() {
-        let sources = list_sources_conn(conn, store_key, org_id, None, false, MAX_SOURCES_CATALOG)?;
+        let sources: Vec<SourceSummary> =
+            list_sources_conn(conn, store_key, org_id, None, false, MAX_SOURCES_CATALOG)?
+                .into_iter()
+                .filter(|src| {
+                    !is_restricted_for_general_org_surface(
+                        conn,
+                        "source",
+                        &src.source_id,
+                        store_key,
+                        src.org_id.as_deref(),
+                    )
+                })
+                .collect();
         let sources_md = render_sources_md(&sources, redactor.as_ref());
         write_mirror_file_atomic(
             &root,
@@ -1051,6 +1136,9 @@ pub(crate) fn sync_topic_card_for_core(
     org_id: Option<&str>,
     card_id: &str,
 ) -> Option<PathBuf> {
+    if is_restricted_billing_store_key(store_key) {
+        return None;
+    }
     let server_id = server_id_for_scope(core, org_id);
     let cache_base = sikemux_process::paths::cache_dir()
         .unwrap_or_else(|| std::env::temp_dir().join("sikemux-cache"));
@@ -1077,6 +1165,9 @@ pub(crate) fn sync_scope_for_core(
     store_key: &str,
     org_id: Option<&str>,
 ) -> Option<PathBuf> {
+    if is_restricted_billing_store_key(store_key) {
+        return None;
+    }
     let server_id = server_id_for_scope(core, org_id);
     let cache_base = sikemux_process::paths::cache_dir()
         .unwrap_or_else(|| std::env::temp_dir().join("sikemux-cache"));
@@ -1205,7 +1296,7 @@ pub(crate) fn ensure_permitted_scope_dirs_for_project(core: &Core, project: &str
     dirs
 }
 
-fn discover_scopes_in_db(conn: &Connection) -> BTreeMap<String, Option<String>> {
+pub(crate) fn discover_scopes_in_db(conn: &Connection) -> BTreeMap<String, Option<String>> {
     let mut scopes: BTreeMap<String, Option<String>> = BTreeMap::new();
     scopes.insert(PERSONAL.to_owned(), None);
 
@@ -1214,7 +1305,7 @@ fn discover_scopes_in_db(conn: &Connection) -> BTreeMap<String, Option<String>> 
     {
         if let Ok(rows) = stmt.query_map(params![TOPIC_CARD_KIND], |row| row.get::<_, String>(0)) {
             for key in rows.flatten() {
-                if key == MIRROR_HOST_SALT_KEY {
+                if key == MIRROR_HOST_SALT_KEY || is_restricted_billing_store_key(&key) {
                     continue;
                 }
                 let org = org_id_from_store_key(&key);
@@ -1230,7 +1321,8 @@ fn discover_scopes_in_db(conn: &Connection) -> BTreeMap<String, Option<String>> 
             Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
         }) {
             for (store_key, org_id) in rows.flatten() {
-                if store_key == MIRROR_HOST_SALT_KEY {
+                if store_key == MIRROR_HOST_SALT_KEY || is_restricted_billing_store_key(&store_key)
+                {
                     continue;
                 }
                 scopes.insert(store_key, org_id);
@@ -1687,6 +1779,7 @@ mod tests {
                 published_at: None,
                 trust_class: Some(TrustClass::ExternalUntrusted),
                 metadata: json!({}),
+                acl_fingerprint: None,
                 topics: vec!["mirror".to_owned()],
                 agent_id: None,
                 caller_space_id: None,
@@ -1709,6 +1802,7 @@ mod tests {
                 published_at: None,
                 trust_class: Some(TrustClass::InternalAuthored),
                 metadata: json!({}),
+                acl_fingerprint: None,
                 topics: vec!["mirror".to_owned()],
                 agent_id: None,
                 caller_space_id: None,
@@ -1731,6 +1825,7 @@ mod tests {
                 published_at: None,
                 trust_class: Some(TrustClass::HumanCurated),
                 metadata: json!({}),
+                acl_fingerprint: None,
                 topics: vec!["mirror".to_owned()],
                 agent_id: None,
                 caller_space_id: None,

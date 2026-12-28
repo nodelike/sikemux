@@ -373,12 +373,15 @@ async fn answer(core: Weak<Core>, port: u16, request: Request<Incoming>) -> Resp
 }
 
 fn unauthorized(base: &str, presented: bool) -> Response<Body> {
+    unauthorized_resource(base, "/.well-known/oauth-protected-resource", presented)
+}
+
+fn unauthorized_resource(base: &str, metadata_path: &str, presented: bool) -> Response<Body> {
     let mut response = json_reply(
         StatusCode::UNAUTHORIZED,
         &json!({ "error": "invalid_token" }),
     );
-    let mut challenge =
-        format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\"");
+    let mut challenge = format!("Bearer resource_metadata=\"{base}{metadata_path}\"");
     if presented {
         challenge.push_str(", error=\"invalid_token\"");
     }
@@ -511,7 +514,11 @@ async fn mcp_research_with_token(
         .as_deref()
         .and_then(|tok| core.mcp_export().authenticate(tok))
     else {
-        return unauthorized(base, token.is_some());
+        return unauthorized_resource(
+            base,
+            "/.well-known/oauth-protected-resource/mcp/research",
+            token.is_some(),
+        );
     };
     let Some(body) = read_body(request.into_body()).await else {
         return reply(StatusCode::PAYLOAD_TOO_LARGE, "text/plain", "");

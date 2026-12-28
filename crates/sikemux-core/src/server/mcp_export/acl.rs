@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::server::memory::research::{TopicCard, TOPIC_CARD_KIND};
-use crate::server::memory::sources::{SourceSummary, TrustClass};
+use crate::server::memory::sources::{format_untrusted_excerpt, SourceSummary, TrustClass};
 use crate::server::saas_ingest::store::load_resource_acl_conn;
 use crate::server::saas_ingest::types::{AclPolicy, AclScope};
 
@@ -57,6 +57,33 @@ pub(crate) fn candidate_scopes_for_caller(
                         }
                     }
                 }
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT DISTINCT json_extract(body, '$.orgId')
+                     FROM entries
+                     WHERE key = ?1 AND kind = ?2 AND deleted_at_ms IS NULL
+                       AND json_extract(body, '$.orgId') IS NOT NULL",
+                ) {
+                    if let Ok(rows) =
+                        stmt.query_map(params![pk, TOPIC_CARD_KIND], |row| row.get::<_, String>(0))
+                    {
+                        for org in rows.flatten() {
+                            if caller.allows_org(&org) {
+                                push(pk.clone(), Some(org));
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT DISTINCT org_id FROM research_acls WHERE store_key = ?1 AND org_id IS NOT NULL",
+                ) {
+                    if let Ok(rows) = stmt.query_map([pk], |row| row.get::<_, String>(0)) {
+                        for org in rows.flatten() {
+                            if caller.allows_org(&org) {
+                                push(pk.clone(), Some(org));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -64,6 +91,7 @@ pub(crate) fn candidate_scopes_for_caller(
     if caller.allows_scope(AclScope::Org) {
         for canon_org in &caller.allowed_org_ids {
             push(format!("org:{canon_org}:wide"), Some(canon_org.clone()));
+            push(format!("org:{canon_org}:billing"), Some(canon_org.clone()));
         }
         if let Ok(mut stmt) = conn.prepare(
             "SELECT DISTINCT store_key, org_id FROM sources WHERE org_id IS NOT NULL AND archived_at IS NULL",
@@ -73,6 +101,19 @@ pub(crate) fn candidate_scopes_for_caller(
             {
                 for (sk, org) in rows.flatten() {
                     if sk.starts_with("org:") && caller.allows_org(&org) {
+                        push(sk, Some(org));
+                    }
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT DISTINCT store_key, org_id FROM research_acls WHERE org_id IS NOT NULL AND store_key LIKE 'org:%'",
+        ) {
+            if let Ok(rows) =
+                stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            {
+                for (sk, org) in rows.flatten() {
+                    if caller.allows_org(&org) {
                         push(sk, Some(org));
                     }
                 }
@@ -94,6 +135,110 @@ pub(crate) fn candidate_scopes_for_caller(
     }
 
     out
+}
+
+/// Builds a fail-closed SQLite ACL predicate over column expressions (`scope`, `store_key`,
+/// `org_id`, `principals_json`) so FTS5 and `ORDER BY ... LIMIT` queries filter unauthorized rows
+/// inside SQLite before `LIMIT` is applied.
+pub(crate) fn build_acl_sql_predicate(
+    caller: &AuthenticatedExportCaller,
+    allowed_raw_org_ids: &BTreeSet<String>,
+    scope_filter: Option<AclScope>,
+    scope_expr: &str,
+    store_key_expr: &str,
+    org_id_expr: &str,
+    principals_expr: &str,
+) -> Option<(String, Vec<rusqlite::types::Value>)> {
+    if caller.principals.is_empty() {
+        return None;
+    }
+
+    let personal_principals: Vec<&str> = caller
+        .principals
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !p.starts_with("org:"))
+        .collect();
+    let all_principals: Vec<&str> = caller.principals.iter().map(String::as_str).collect();
+
+    let mut org_candidates: BTreeSet<&str> =
+        caller.allowed_org_ids.iter().map(String::as_str).collect();
+    for raw in allowed_raw_org_ids {
+        org_candidates.insert(raw.as_str());
+    }
+    let org_list: Vec<&str> = org_candidates.into_iter().collect();
+
+    let mut branches: Vec<String> = Vec::new();
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+
+    if caller.allows_scope(AclScope::Personal)
+        && scope_filter.is_none_or(|s| s == AclScope::Personal)
+        && !personal_principals.is_empty()
+    {
+        let p_places = vec!["?"; personal_principals.len()].join(", ");
+        branches.push(format!(
+            "({scope_expr} = 'personal' AND {store_key_expr} = 'personal' AND {org_id_expr} IS NULL \
+             AND EXISTS (SELECT 1 FROM json_each({principals_expr}) je WHERE lower(trim(je.value)) IN ({p_places})))"
+        ));
+        for p in &personal_principals {
+            values.push((*p).to_owned().into());
+        }
+    }
+
+    if caller.allows_scope(AclScope::Project)
+        && scope_filter.is_none_or(|s| s == AclScope::Project)
+        && !caller.allowed_project_keys.is_empty()
+    {
+        let pk_list: Vec<&str> = caller
+            .allowed_project_keys
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let pk_places = vec!["?"; pk_list.len()].join(", ");
+        let p_places = vec!["?"; all_principals.len()].join(", ");
+        let org_clause = if org_list.is_empty() {
+            format!("{org_id_expr} IS NULL")
+        } else {
+            let o_places = vec!["?"; org_list.len()].join(", ");
+            format!("({org_id_expr} IS NULL OR {org_id_expr} IN ({o_places}))")
+        };
+        branches.push(format!(
+            "({scope_expr} = 'project' AND {store_key_expr} IN ({pk_places}) AND {org_clause} \
+             AND EXISTS (SELECT 1 FROM json_each({principals_expr}) je WHERE lower(trim(je.value)) IN ({p_places})))"
+        ));
+        for pk in &pk_list {
+            values.push((*pk).to_owned().into());
+        }
+        for org in &org_list {
+            values.push((*org).to_owned().into());
+        }
+        for p in &all_principals {
+            values.push((*p).to_owned().into());
+        }
+    }
+
+    if caller.allows_scope(AclScope::Org)
+        && scope_filter.is_none_or(|s| s == AclScope::Org)
+        && !org_list.is_empty()
+    {
+        let o_places = vec!["?"; org_list.len()].join(", ");
+        let p_places = vec!["?"; all_principals.len()].join(", ");
+        branches.push(format!(
+            "({scope_expr} = 'org' AND {org_id_expr} IS NOT NULL AND {org_id_expr} IN ({o_places}) \
+             AND EXISTS (SELECT 1 FROM json_each({principals_expr}) je WHERE lower(trim(je.value)) IN ({p_places})))"
+        ));
+        for org in &org_list {
+            values.push((*org).to_owned().into());
+        }
+        for p in &all_principals {
+            values.push((*p).to_owned().into());
+        }
+    }
+
+    if branches.is_empty() {
+        return None;
+    }
+    Some((format!("({})", branches.join(" OR ")), values))
 }
 
 /// Core fail-closed authorization check for an `AclPolicy` on a resource in `(store_key, org_id)`.
@@ -149,21 +294,26 @@ pub(crate) fn authorize_acl_policy(
     }
 }
 
-/// Loads the effective ACL for a source (fail-closed: returns `None` if missing or invalid).
+/// Loads the effective ACL for a source (fail-closed: returns `None` if missing, invalid, or on DB error).
 pub(crate) fn effective_source_acl_conn(
     conn: &Connection,
     source: &SourceSummary,
 ) -> Option<AclPolicy> {
-    if let Ok(Some(rec)) = load_resource_acl_conn(conn, "source", &source.source_id) {
-        if rec.store_key != source.store_key || rec.org_id != source.org_id {
-            return None;
+    match load_resource_acl_conn(conn, "source", &source.source_id) {
+        Ok(Some(rec)) => {
+            if rec.store_key != source.store_key || rec.org_id != source.org_id {
+                return None;
+            }
+            return Some(rec.policy);
         }
-        return Some(rec.policy);
+        Ok(None) => {}
+        Err(_) => return None,
     }
     source
         .metadata
         .get("acl")
         .and_then(|v| serde_json::from_value::<AclPolicy>(v.clone()).ok())
+        .map(|raw| AclPolicy::new(raw.scope, raw.principals))
 }
 
 /// Fail-closed check whether `caller` may see or read `source`.
@@ -253,24 +403,6 @@ pub(crate) fn authorize_card_conn(
     authorize_acl_policy(caller, &card.store_key, card.org_id.as_deref(), &rec.policy)
 }
 
-/// Filters `src:<source_id>[@anchor]` citations down to those whose underlying source is
-/// authorized for `caller`, preventing cards from leaking unauthorized source IDs.
-pub(crate) fn filter_authorized_source_refs_conn(
-    conn: &Connection,
-    caller: &AuthenticatedExportCaller,
-    refs: &[String],
-) -> Vec<String> {
-    refs.iter()
-        .filter(|raw| {
-            let Some((source_id, _)) = parse_source_ref(raw) else {
-                return false;
-            };
-            load_authorized_source_summary_conn(conn, caller, source_id).is_some()
-        })
-        .cloned()
-        .collect()
-}
-
 /// Parses `src:<source_id>[@anchor]` or raw `src-<uuid>[@anchor]` into `(source_id, anchor)`.
 pub(crate) fn parse_source_ref(raw: &str) -> Option<(&str, Option<&str>)> {
     let trimmed = raw.trim();
@@ -283,6 +415,15 @@ pub(crate) fn parse_source_ref(raw: &str) -> Option<(&str, Option<&str>)> {
         None => (body.trim(), None),
     };
     (!id.is_empty()).then_some((id, anchor))
+}
+
+/// Renders a source title, wrapping untrusted titles with randomized taint delimiters.
+pub(crate) fn render_source_title(source: &SourceSummary) -> String {
+    if source.trust_class.is_untrusted() {
+        format_untrusted_excerpt(&format!("src:{}:title", source.source_id), &source.title)
+    } else {
+        source.title.clone()
+    }
 }
 
 /// Builds a standardized citation JSON object from a `SourceSummary`.
@@ -301,7 +442,7 @@ pub(crate) fn source_citation_json(source: &SourceSummary) -> Value {
         .unwrap_or(source.ingested_at);
     json!({
         "sourceId": source.source_id,
-        "title": source.title,
+        "title": render_source_title(source),
         "kind": source.kind,
         "connector": connector,
         "externalId": external_id,
