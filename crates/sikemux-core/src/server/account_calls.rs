@@ -598,11 +598,8 @@ mod tests {
         let core = Core::new(Default::default(), None).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let folder = crate::server::workspace::AddProjectParams::at(dir.path().to_owned());
-        let project = (crate::server::workspace::add_project(&core, folder).await)
-            .expect("the project")
-            .path
-            .to_string_lossy()
-            .into_owned();
+        let added = (crate::server::workspace::add_project(&core, folder).await).unwrap();
+        let project = added.path.to_string_lossy().into_owned();
         let profiles = ["first", "second"].map(|id| {
             serde_json::from_value(json!({
                 "id": id, "name": "", "provider": "antigravity", "accent": "#d97757",
@@ -617,8 +614,8 @@ mod tests {
             })
             .unwrap();
         let draft = json!({
-            "id": "stopped", "provider": "antigravity", "project": project, "cwd": project,
-            "title": "Stopped", "profileId": "first",
+            "id": "stopped", "provider": "antigravity", "project": added.id, "cwd": added.path,
+            "title": "Stopped", "profileId": "first", "permissionMode": "auto",
         });
         (core.workspaces())
             .put_agent_draft(draft.as_object().cloned().unwrap())
