@@ -407,6 +407,155 @@ describe("R2Client SigV4 region, STS, KMS, and IAM credentials", () => {
     });
     expect(await cache()).toBeNull();
   });
+
+  it("coalesces concurrent ExpiredToken retries into a single IAM refresh with zero failures", async () => {
+    const deferred = () => {
+      let resolve = () => {};
+      const promise = new Promise<undefined>((res) => {
+        resolve = () => res(undefined);
+      });
+      return { promise, resolve };
+    };
+    let ecsCalls = 0;
+    const refreshStarted = deferred();
+    const refreshGate = deferred();
+    const laggingS3Gate = deferred();
+    const env = {
+      AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: "/v2/credentials/task-race",
+    };
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (url === "http://169.254.170.2/v2/credentials/task-race") {
+        expect(init?.redirect).toBe("error");
+        ecsCalls += 1;
+        const callNum = ecsCalls;
+        if (callNum === 2) {
+          refreshStarted.resolve();
+          await refreshGate.promise;
+        }
+        return new Response(
+          JSON.stringify({
+            AccessKeyId: `ASIA_RACE_${callNum}`,
+            SecretAccessKey: `secret_${callNum}`,
+            Token: `tok_${callNum}`,
+            Expiration: "2099-01-01T00:00:00Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.startsWith("https://s3.ap-south-1.amazonaws.com/")) {
+        const tok = headers["x-amz-security-token"] ?? "";
+        if (tok === "tok_1") {
+          if (url.endsWith("/pages/asset-lagging")) {
+            await laggingS3Gate.promise;
+          }
+          return new Response(
+            "<Error><Code>ExpiredToken</Code><Message>expired</Message></Error>",
+            { status: 400 },
+          );
+        }
+        expect(tok).toBe("tok_2");
+        return new Response(`ok:${url.split("/").pop()}`, {
+          status: 206,
+          headers: { "content-range": "bytes 0-9/100" },
+        });
+      }
+      return new Response("unexpected", { status: 404 });
+    };
+
+    const client = await createR2Client(
+      {
+        endpoint: "https://s3.ap-south-1.amazonaws.com",
+        bucket: "swishx-artifacts",
+        region: "ap-south-1",
+        accessKeyId: "",
+        secretAccessKey: "",
+        sessionToken: null,
+        publicOrigin: null,
+        useIamCredentials: true,
+      },
+      { env, fetchImpl: mockFetch, now: fixedNow },
+    );
+    expect(client).not.toBeNull();
+    if (!client) throw new Error("expected R2Client");
+    expect(ecsCalls).toBe(1);
+
+    const concurrent = Array.from({ length: 6 }, (_, i) =>
+      client.get(`pages/asset-${i}`, { start: 0, end: 9 }),
+    );
+    const lagging = client.get("pages/asset-lagging", { start: 0, end: 9 });
+
+    // Wait until the single forced refresh is in-flight while all 6 concurrent requests
+    // have hit ExpiredToken, then let it resolve.
+    await refreshStarted.promise;
+    await Promise.resolve();
+    refreshGate.resolve();
+
+    const results = await Promise.all(concurrent);
+    expect(results).toHaveLength(6);
+    for (const [i, obj] of results.entries()) {
+      expect(obj?.status).toBe(206);
+      const text = await new Response(obj?.body).text();
+      expect(text).toBe(`ok:asset-${i}`);
+    }
+
+    // Now release the lagging request whose stale tok_1 ExpiredToken arrives AFTER
+    // tok_2 is already active: it must retry with tok_2 without triggering a 3rd ECS fetch.
+    laggingS3Gate.resolve();
+    const laggingObj = await lagging;
+    expect(laggingObj?.status).toBe(206);
+    expect(await new Response(laggingObj?.body).text()).toBe(
+      "ok:asset-lagging",
+    );
+    expect(ecsCalls).toBe(2);
+  });
+
+  it("keeps createAwsCredentialCache deduplication intact when invalidated mid-flight", async () => {
+    let calls = 0;
+    const resolvers: Array<() => void> = [];
+    const cache = createAwsCredentialCache({
+      provider: () => {
+        calls += 1;
+        const call = calls;
+        return new Promise((resolve) => {
+          resolvers.push(() =>
+            resolve({
+              accessKeyId: `ASIA_${call}`,
+              secretAccessKey: `sec_${call}`,
+              sessionToken: `tok_${call}`,
+              expiresAtMs: Date.now() + 3_600_000,
+              source: "ecs",
+            }),
+          );
+        });
+      },
+    });
+
+    const first = cache();
+    expect(calls).toBe(1);
+
+    cache.invalidate();
+    const second = cache();
+    const third = cache();
+    expect(calls).toBe(2);
+
+    // First (invalidated) fetch finishes before the second fetch:
+    // it must await the newer in-flight fetch and must not clear its inflight slot.
+    resolvers[0]?.();
+    await Promise.resolve();
+
+    const fourth = cache();
+    expect(calls).toBe(2);
+
+    resolvers[1]?.();
+    const [r1, r2, r3, r4] = await Promise.all([first, second, third, fourth]);
+    expect(r1?.sessionToken).toBe("tok_2");
+    expect(r2?.sessionToken).toBe("tok_2");
+    expect(r3?.sessionToken).toBe("tok_2");
+    expect(r4?.sessionToken).toBe("tok_2");
+  });
 });
 
 describe("isTelemetryDisabled", () => {

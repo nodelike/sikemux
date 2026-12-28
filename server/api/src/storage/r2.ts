@@ -347,6 +347,8 @@ export class R2Client {
   private accessKeyId: string;
   private secretAccessKey: string;
   private sessionToken: string | null;
+  private credentialVersion = 0;
+  private forcedRefresh: Promise<boolean> | null = null;
   private readonly credentialsProvider: AwsCredentialCache | null;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
@@ -383,15 +385,64 @@ export class R2Client {
     return this.credentialsProvider !== null;
   }
 
-  async refreshCredentials(force = false): Promise<boolean> {
-    if (!this.credentialsProvider) return false;
-    if (force) this.credentialsProvider.invalidate();
-    const creds = await this.credentialsProvider();
-    if (!creds) return false;
+  private applyCredentials(
+    creds: {
+      accessKeyId: string;
+      secretAccessKey: string;
+      sessionToken?: string | null;
+    },
+    bumpVersion: boolean,
+  ): void {
+    const nextToken = creds.sessionToken ?? null;
+    const changed =
+      this.accessKeyId !== creds.accessKeyId ||
+      this.secretAccessKey !== creds.secretAccessKey ||
+      this.sessionToken !== nextToken;
     this.accessKeyId = creds.accessKeyId;
     this.secretAccessKey = creds.secretAccessKey;
-    this.sessionToken = creds.sessionToken ?? null;
+    this.sessionToken = nextToken;
+    if (changed || bumpVersion) this.credentialVersion += 1;
+  }
+
+  async refreshCredentials(force = false): Promise<boolean> {
+    const provider = this.credentialsProvider;
+    if (!provider) return false;
+    if (force) {
+      if (!this.forcedRefresh) {
+        const pending = (async () => {
+          provider.invalidate();
+          const creds = await provider();
+          if (!creds) return false;
+          this.applyCredentials(creds, true);
+          return true;
+        })().finally(() => {
+          if (this.forcedRefresh === pending) this.forcedRefresh = null;
+        });
+        this.forcedRefresh = pending;
+      }
+      return this.forcedRefresh;
+    }
+    if (this.forcedRefresh) return this.forcedRefresh;
+    const creds = await provider();
+    if (!creds) return false;
+    this.applyCredentials(creds, false);
     return true;
+  }
+
+  private async refreshExpiredCredentials(
+    staleVersion: number,
+    staleKey: string,
+    staleToken: string | null,
+  ): Promise<boolean> {
+    if (this.forcedRefresh) return this.forcedRefresh;
+    if (
+      this.credentialVersion !== staleVersion ||
+      this.accessKeyId !== staleKey ||
+      this.sessionToken !== staleToken
+    ) {
+      return this.refreshCredentials(false);
+    }
+    return this.refreshCredentials(true);
   }
 
   private canonicalUri(key?: string): string {
@@ -484,7 +535,13 @@ export class R2Client {
     const uri = this.canonicalUri(key);
     const query = canonicalQuery(queryParams);
     const payloadHash = body ? sha256Hex(body) : sha256Hex("");
+    let usedVersion = this.credentialVersion;
+    let usedKey = this.accessKeyId;
+    let usedToken = this.sessionToken;
     const send = () => {
+      usedVersion = this.credentialVersion;
+      usedKey = this.accessKeyId;
+      usedToken = this.sessionToken;
       const signed = this.signedHeaders(
         method,
         uri,
@@ -511,7 +568,11 @@ export class R2Client {
         .catch(() => "");
       if (EXPIRED_TOKEN_RE.test(detail)) {
         await response.body?.cancel().catch(() => {});
-        const refreshed = await this.refreshCredentials(true);
+        const refreshed = await this.refreshExpiredCredentials(
+          usedVersion,
+          usedKey,
+          usedToken,
+        );
         if (!refreshed) {
           throw new Error(
             "AWS IAM credentials for S3 expired and could not be refreshed.",

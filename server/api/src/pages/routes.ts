@@ -200,7 +200,12 @@ function verifyAssetDownloadToken(
   if (parts.length !== 3) return null;
   const [storedAs, rawExp, mac] = parts;
   if (!storedAs || !rawExp || !mac) return null;
-  if (!PAGE_ID.test(storedAs) || !/^\d+$/.test(rawExp)) return null;
+  if (
+    !PAGE_ID.test(storedAs) ||
+    !/^\d+$/.test(rawExp) ||
+    !/^[A-Za-z0-9_-]{43}$/.test(mac)
+  )
+    return null;
   const expiresAt = Number(rawExp);
   if (!Number.isSafeInteger(expiresAt) || Date.now() >= expiresAt) return null;
   const expected = createHmac("sha256", key)
