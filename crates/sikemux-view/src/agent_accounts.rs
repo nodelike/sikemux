@@ -102,7 +102,7 @@ impl Profile {
     }
 }
 
-/// Who an account is, in its agent's own words. Its email is whole here, so draw only
+/// Who an account is, or was when it was last signed in, in its agent's own words. Its email is whole here, so draw only
 /// what `label`, `short` or [`masked`] make of it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Identity {
@@ -114,7 +114,7 @@ pub struct Identity {
 
 impl Identity {
     pub fn new(agent: String, status: Option<&AccountStatus>) -> Self {
-        let Some(status) = status.filter(|status| status.signed_in) else {
+        let Some(status) = status else {
             return Self {
                 agent,
                 ..Self::default()
@@ -136,7 +136,7 @@ impl Identity {
         };
         let plan = || {
             given(&status.plan)
-                .filter(|plan| plan != "unknown")
+                .filter(|plan| status.signed_in && plan != "unknown")
                 .map(|plan| plan_words(&plan))
                 .and_then(names)
         };
@@ -161,7 +161,7 @@ impl Identity {
         self.email.as_deref().map(masked_email)
     }
 
-    /// `Vikas · vik•••s@gmail.com`, or the half the agent gives, else the agent's own name.
+    /// `Vikas · vik…s@gmail.com`, or the half the agent gives, else the agent's own name.
     pub fn label(&self) -> String {
         match (&self.name, self.masked_email()) {
             (Some(name), Some(email)) => format!("{name} · {email}"),
@@ -211,7 +211,21 @@ pub fn masked(mail: &str) -> (String, String) {
 /// `masked` as one text.
 pub fn masked_email(mail: &str) -> String {
     let (start, end) = masked(mail);
-    format!("{start}•••{end}")
+    format!("{start}…{end}")
+}
+
+/// An email in at most `letters`: hidden as `masked` does, and when still too long cut once in the
+/// middle, as `mar…traders.com`.
+pub fn masked_within(mail: &str, letters: usize) -> String {
+    let whole = masked_email(mail);
+    if whole.chars().count() <= letters {
+        return whole;
+    }
+    let (start, end) = masked(mail);
+    let room = letters.saturating_sub(start.chars().count() + 1);
+    let end: Vec<char> = end.chars().collect();
+    let tail: String = end[end.len().saturating_sub(room)..].iter().collect();
+    format!("{start}…{}", tail.trim_start_matches(['.', '-', '@']))
 }
 
 /// Every profile, and which one each agent starts on, by provider.
@@ -769,24 +783,24 @@ mod identity_tests {
                 "claude",
                 Some("Sam"),
                 Some("max"),
-                "Sam · som•••e@example.com",
+                "Sam · som…e@example.com",
             ),
             (
                 "codex",
                 Some("Acme"),
                 Some("team"),
-                "Acme · som•••e@example.com",
+                "Acme · som…e@example.com",
             ),
-            ("codex", None, Some("pro"), "som•••e@example.com"),
-            ("grok", Some("Sam"), None, "Sam · som•••e@example.com"),
-            ("antigravity", None, None, "som•••e@example.com"),
+            ("codex", None, Some("pro"), "som…e@example.com"),
+            ("grok", Some("Sam"), None, "Sam · som…e@example.com"),
+            ("antigravity", None, None, "som…e@example.com"),
             (
                 "antigravity",
                 Some("Antigravity"),
                 None,
-                "som•••e@example.com",
+                "som…e@example.com",
             ),
-            ("opencode", None, None, "som•••e@example.com"),
+            ("opencode", None, None, "som…e@example.com"),
         ] {
             assert_eq!(label(provider, account(name, mail, plan)), shown);
         }
@@ -799,7 +813,7 @@ mod identity_tests {
     fn an_email_given_as_a_name_is_never_shown_whole() {
         for provider in ["claude", "codex", "antigravity", "opencode", "grok"] {
             let given = label(provider, account(Some("someone@example.com"), None, None));
-            assert_eq!(given, "som•••e@example.com");
+            assert_eq!(given, "som…e@example.com");
         }
         let status = AccountStatus {
             organization: Some("someone@example.com's Organization".into()),
@@ -816,10 +830,10 @@ mod identity_tests {
         let two = who(Some("Sam"), Some("another@example.com"));
         let other = who(Some("Kim"), Some("kimberly@example.com"));
         assert_eq!(one.short([&other]), "Sam");
-        assert_eq!(one.short([&two, &other]), "som•••e@example.com");
+        assert_eq!(one.short([&two, &other]), "som…e@example.com");
         let hidden =
             profile("antigravity").identity(Some(&account(None, one.email.as_deref(), None)));
-        assert_eq!(hidden.short([]), "som•••e@example.com");
+        assert_eq!(hidden.short([]), "som…e@example.com");
     }
 
     #[test]

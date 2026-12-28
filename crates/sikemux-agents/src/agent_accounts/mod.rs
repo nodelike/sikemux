@@ -9,6 +9,7 @@ pub mod antigravity;
 mod claude_resets;
 pub mod defaults;
 pub mod folders;
+pub mod last_known;
 pub mod plan_limits;
 pub mod sign_in;
 pub mod status;

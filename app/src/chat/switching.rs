@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn a_failed_chat_moves_until_its_turn_runs_again() {
-        let mut moving = Switching::new("b", "vik•••s@gmail.com", false, true);
+        let mut moving = Switching::new("b", "vik…s@gmail.com", false, true);
         assert!(moving.works);
         assert!(!moving.over(C::Ready, false));
         moving.taken = true;

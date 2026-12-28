@@ -29,9 +29,10 @@ fn may_follow(text: &str, at: usize) -> bool {
     }
 }
 
-/// The end of an address hidden as `ab•••c@d.dev`, which nobody can write to.
+/// The end of an address hidden as `ab…c@d.dev` or `ab•••c@d.dev`, which nobody can write to.
 fn is_masked(text: &str, at: usize) -> bool {
-    text.get(..at).is_some_and(|before| before.ends_with("••"))
+    text.get(..at)
+        .is_some_and(|before| before.ends_with("••") || before.ends_with('…'))
 }
 
 fn next_boundary(text: &str, at: usize) -> usize {

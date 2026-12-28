@@ -95,28 +95,33 @@ made for other apps.
   scroll under them, never past them. Folding glides a heading down to the foot as its rows
   close; opening lifts it back up as its rows come in. A filter opens every section that matches.
 - Plan limits sit at the foot of the right rail's chats, over the page icons, as a folding LIMITS
-  section for the agents the rail lists. A row is the agent's icon, the account and the resets it
-  holds, over its session's tick meter with its week's thinner one under it and both percents at
-  the end. A model's own limits are in the row's tooltip. Folded, the heading counts the accounts
-  and says how many resets they hold between them. Past two fifths of the rail its rows scroll.
+  section for the agents the rail lists. Every account is one line of the same shape: the agent's
+  icon and the masked email, then its session's tick meter with the week's thinner one under it and
+  both percents, or, with no limits to draw, the reason at the end: Past due, Sign in, No plan
+  limits. The meters share one start, set by the longest email, and a long email is cut once, in
+  its middle. Under 270px the week's percent goes and its thin meter stays. A red dot after the
+  meter says a model's own limit is nearly used. Names, models' limits and resets are in the row's
+  tooltip and the popover, never the row. Past two fifths of the rail its rows scroll.
 - The bar-graph icon at the right end of the rail's footer opens every account's limits, on every
   rail page; pressing a row in the section opens the same popover on that account. The icon wears
   the page icons' ink and never shows a level or a colour of its own.
   Its popover lists one row per account: the agent's icon, the account with a quiet chevron,
   its plan, then a line for every limit it has: its name, a tick meter, the percent used and the
-  time to its refill. Meters are quiet ink, amber from 70% and red from 90%, and share one set of
-  columns. An account that holds resets says how many are left under its meters, with their kinds
-  and the first one's last day. Header, rows and footer share one margin on both sides. Accounts
-  without limits wait behind a plain "N more accounts".
-- An account goes by the name its agent gives for it and a masked email, "Sam · sam•••e@acme.com",
+  time left to its refill, with the hour it refills in the line's tooltip. Meters are quiet ink,
+  amber from 70% and red from 90%, and share one set of columns. An account that holds resets says
+  how many are left under its meters, with their kinds and the first one's last day. Header, rows
+  and footer share one margin on both sides. Accounts without limits wait behind a plain "N more
+  accounts".
+- An account goes by the name its agent gives for it and a masked email, "Sam · sam…e@acme.com",
   beside the agent's own icon and never a face. With no such name the masked email stands alone;
-  the agent's name shows only when neither is known. Percents beside an account are of the limit
+  the agent's name shows only when neither is known. A signed-out account keeps the name and email
+  it last had, so it says which one to sign in to. Percents beside an account are of the limit
   the chat's own model spends, and say "used" or "left".
 - Pressing a row turns the popover to that account, with "All accounts" as the way back: its
-  plan and whether new chats start there, every limit over its meter with the hour it refills,
-  then on a sunken ground at the foot the resets it holds. Timed windows refill; a reset refills
-  one now. A used reset holds for five seconds beside its Undo before it is sent, even with the
-  popover closed.
+  plan and whether new chats start there, every limit on the same one line, a little taller, then
+  on a sunken ground at the foot the resets it holds, one line each. Timed windows refill; a reset
+  refills one now. A used reset holds for five seconds beside its Undo before it is sent, even with
+  the popover closed.
 - Terminals live on the right rail's Terminals page, its icon dotted red when something
   failed: New terminal, Connect…, then PROCESSES (failed first), SHELLS and IN CHATS as one-line
   rows. IN CHATS is there only while a chat's Desk holds a terminal: the command it runs (else its

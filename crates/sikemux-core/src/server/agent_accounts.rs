@@ -244,7 +244,10 @@ pub(super) async fn remove(core: &Arc<Core>, removing: Removing) -> CoreResult<B
         .filter(|profile| by_hand(&profile.provider))
         .and_then(|profile| profile.config_path.clone());
     let (Some(folder), Some(profile)) = (folder, book.profile(&removing.id).cloned()) else {
-        return change(core, |book| book.remove(&removing.id)).await;
+        let gone = book.profile(&removing.id).cloned();
+        let book = change(core, |book| book.remove(&removing.id)).await?;
+        forget_person(&book, gone.as_ref());
+        return Ok(book);
     };
     let in_use = || {
         (core.chats().all().iter()).any(|chat| {
@@ -257,6 +260,7 @@ pub(super) async fn remove(core: &Arc<Core>, removing: Removing) -> CoreResult<B
     if in_use() {
         return Err(IN_USE.into());
     }
+    let gone = profile.clone();
     let account = agent_sign_in::Account {
         agent: sikemux_view::agent_catalog::AgentKind::Antigravity,
         executable_path: None,
@@ -289,7 +293,20 @@ pub(super) async fn remove(core: &Arc<Core>, removing: Removing) -> CoreResult<B
     }
     let removed = tokio::task::spawn_blocking(move || antigravity::remove(&folder)).await;
     removed.map_err(|error| error.to_string())??;
+    forget_person(&book, Some(&gone));
     Ok(book)
+}
+
+/// Lets go of who a removed account was, unless another in `book` is the same sign-in.
+fn forget_person(book: &Book, gone: Option<&Profile>) {
+    let Some(gone) = gone else {
+        return;
+    };
+    let shared = (book.profiles.iter())
+        .any(|kept| kept.provider == gone.provider && kept.config_path == gone.config_path);
+    if !shared {
+        crate::agent_accounts::last_known::forget(&gone.provider, gone.config_path.as_deref());
+    }
 }
 
 pub(super) async fn select(core: &Arc<Core>, choosing: Choosing) -> CoreResult<Book> {
@@ -955,6 +972,11 @@ pub(super) async fn account_status(
     let (provider, config_path) = (&account.provider, account.config_path.as_deref());
     let mut known = checked(core, provider, config_path, &program).await;
     if known.account.is_none() {
+        // Its agent may still think it is signed in, so it is not asked again here.
+        if known.status.is_signed_out() {
+            let whose = crate::agent_accounts::last_known::signed_out(provider, config_path);
+            return Ok(whose);
+        }
         known = recheck(core.clone(), provider.clone(), account.config_path, program).await;
     }
     Ok(known
@@ -1381,12 +1403,13 @@ fn signed_in_as(provider: &str, agent: &str, config_path: Option<&str>) -> Ident
         }
     }
     let (name, email) = status::person(provider, config_path);
-    let status = status::AccountStatus {
+    let mut status = status::AccountStatus {
         signed_in: true,
         name,
         email,
         ..Default::default()
     };
+    crate::agent_accounts::last_known::fill(provider, config_path, &mut status);
     Identity::new(agent.to_owned(), Some(&status))
 }
 
