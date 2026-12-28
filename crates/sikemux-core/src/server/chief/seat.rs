@@ -156,6 +156,7 @@ async fn make(core: &Arc<Core>, project: &ProjectInfo, chief: String) -> CoreRes
         .name_chief(&chief, &core.workspaces().project_of(&project.path));
     let chosen = Launch {
         agent_id: chief,
+        project: Some(project.id.clone()),
         launcher,
         cwd: project.path.clone(),
         permission_mode: None,

@@ -151,7 +151,13 @@ pub(crate) async fn terminal_agent(
     };
     spawn.env.extend(launch.env);
     let cwd = PathBuf::from(spawn.cwd.clone().unwrap_or_default());
-    super::yolo_policy::enforce_terminal_args(core, &cwd, &mut command.args);
+    let project_key = (!context.session_id.is_empty()).then_some(context.session_id.as_str());
+    super::yolo_policy::enforce_terminal_args_for_project(
+        core,
+        project_key,
+        &cwd,
+        &mut command.args,
+    );
     let mirror_dirs = super::memory::mirror::ensure_permitted_scope_dirs_for_project(
         core,
         &cwd.to_string_lossy(),
@@ -258,8 +264,12 @@ async fn launch_terminal(
     if let Some(reason) = super::yolo_policy::refuses_agent(core, &agent.cwd, &agent.provider) {
         return Err(CoreError::from(reason));
     }
-    let (permission_mode, _) =
-        super::yolo_policy::enforce_launch(core, &agent.cwd, agent.permission_mode);
+    let (permission_mode, _) = super::yolo_policy::enforce_launch_for_project(
+        core,
+        Some(&agent.project),
+        &agent.cwd,
+        agent.permission_mode,
+    );
     let run = TerminalRun {
         resume_id: agent.resume_id.as_deref(),
         permission_mode,
@@ -284,7 +294,12 @@ async fn launch_terminal(
     .await;
     let replace_stale = continues.is_none();
     let mut args = terminal::args(&agent.provider, &run);
-    super::yolo_policy::enforce_terminal_args(core, &agent.cwd, &mut args);
+    super::yolo_policy::enforce_terminal_args_for_project(
+        core,
+        Some(&agent.project),
+        &agent.cwd,
+        &mut args,
+    );
     let spawn = TerminalSpawn {
         cols,
         rows,
@@ -454,6 +469,7 @@ pub(crate) async fn own_home(core: &Core, launch: &mut ChatLaunch) -> bool {
 
 pub(crate) struct Launch {
     pub agent_id: String,
+    pub project: Option<String>,
     pub launcher: String,
     pub cwd: PathBuf,
     pub permission_mode: Option<PermissionMode>,
@@ -524,9 +540,10 @@ pub(crate) async fn start(
         .workspaces()
         .agent(&launch.agent_id)
         .map(|agent| agent.project);
+    let project_key = chosen.project.as_deref().or(agent_project.as_deref());
     let (clamped_mode, yolo_denied) = super::yolo_policy::enforce_launch_for_project(
         core,
-        agent_project.as_deref(),
+        project_key,
         &launch.cwd,
         launch.permission_mode,
     );
@@ -572,6 +589,7 @@ pub(crate) async fn smart_pick(
     let kind = LauncherId::parse(&params.launcher).kind.to_owned();
     let mut chosen = Launch {
         agent_id: String::new(),
+        project: Some(params.project.clone()),
         launcher: params.launcher,
         cwd: core.workspaces().project_path(&params.project)?,
         permission_mode: None,
@@ -701,18 +719,32 @@ pub(crate) async fn start_agent(
     let Some(kept) = core.workspaces().kept_launch(agent_id) else {
         // Untracked remote `host-projects` workers rest with their saved launch and session id;
         // resume them in place without inserting a workspace record.
-        let (launch, origin, _) = core
+        let (mut launch, origin, _) = core
             .chats()
             .resting_snapshot(agent_id)
             .ok_or_else(|| CoreError::from("that agent is no longer on this host"))?;
-        let starting = chat::Starting {
-            waits_for_person,
-            briefed: true,
-            notice: None,
-        };
         if let Some(why) = super::yolo_policy::kept_elsewhere(core, &launch.cwd) {
             return Err(why.into());
         }
+        let (clamped_mode, yolo_denied) = super::yolo_policy::enforce_launch_for_project(
+            core,
+            None,
+            &launch.cwd,
+            launch.permission_mode,
+        );
+        launch.permission_mode = clamped_mode;
+        let notice = yolo_denied.as_deref().map(|reason| {
+            let subtitle = match clamped_mode {
+                PermissionMode::Auto => "Running in Auto approval mode.",
+                _ => "Running in standard approval mode.",
+            };
+            sikemux_fold::update::notice("warning", reason, Some(subtitle))
+        });
+        let starting = chat::Starting {
+            waits_for_person,
+            briefed: true,
+            notice,
+        };
         let started = chat::start(core, launch, origin, None, starting)?;
         core.changed(What::Event(&Event::ChatBegun {
             chat: Box::new(started.info()),
@@ -724,6 +756,7 @@ pub(crate) async fn start_agent(
     let agent = kept.agent;
     let chosen = Launch {
         agent_id: agent.id.clone(),
+        project: Some(agent.project.clone()),
         launcher: launcher_of(&agent),
         cwd: agent.cwd,
         permission_mode: Some(agent.permission_mode),
@@ -805,9 +838,24 @@ pub(crate) async fn restart_untracked(
     launch.resume_id = plan
         .resume_id
         .filter(|id| crate::sessions::is_session_id(kind, id));
-    let (clamped_mode, _) =
-        super::yolo_policy::enforce_launch(core, &launch.cwd, plan.permission_mode);
+    let project_key = core
+        .workspaces()
+        .agent(&plan.agent_id)
+        .map(|agent| agent.project);
+    let (clamped_mode, yolo_denied) = super::yolo_policy::enforce_launch_for_project(
+        core,
+        project_key.as_deref(),
+        &launch.cwd,
+        launch.permission_mode,
+    );
     launch.permission_mode = clamped_mode;
+    let notice = yolo_denied.as_deref().map(|reason| {
+        let subtitle = match clamped_mode {
+            PermissionMode::Auto => "Running in Auto approval mode.",
+            _ => "Running in standard approval mode.",
+        };
+        sikemux_fold::update::notice("warning", reason, Some(subtitle))
+    });
     core.chats().resets.cancel(&plan.agent_id);
     core.chats().stop_and_wait(&plan.agent_id).await;
     let origin = chat::Origin {
@@ -817,7 +865,7 @@ pub(crate) async fn restart_untracked(
     let starting = chat::Starting {
         waits_for_person: plan.waits_for_person,
         briefed: true,
-        notice: None,
+        notice,
     };
     let started = chat::start(core, launch, origin, None, starting)?;
     core.changed(What::Event(&Event::ChatBegun {
@@ -1078,8 +1126,9 @@ pub(crate) async fn start_new(
             .flatten()
     });
     if let Some(launcher) = terminal {
-        let (terminal_mode, _) = super::yolo_policy::enforce_launch(
+        let (terminal_mode, _) = super::yolo_policy::enforce_launch_for_project(
             core,
+            Some(&choice.project),
             &cwd,
             choice.permission_mode.unwrap_or(launcher.permission_mode),
         );
@@ -1118,6 +1167,7 @@ pub(crate) async fn start_new(
     };
     let chosen = Launch {
         agent_id: agent_id.clone(),
+        project: Some(choice.project.clone()),
         launcher: choice.launcher,
         cwd,
         permission_mode: choice.permission_mode,

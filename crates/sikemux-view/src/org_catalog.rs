@@ -147,6 +147,15 @@ impl<'de> Deserialize<'de> for OrgProjectLink {
     where
         D: serde::Deserializer<'de>,
     {
+        fn deserialize_present_opt_bool<'de, D>(
+            deserializer: D,
+        ) -> Result<Option<Option<bool>>, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            Ok(Some(Option::<bool>::deserialize(deserializer)?))
+        }
+
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Raw {
@@ -158,8 +167,8 @@ impl<'de> Deserialize<'de> for OrgProjectLink {
             org_project_id: String,
             slug: String,
             role: ProjectRole,
-            #[serde(default)]
-            can_write: Option<bool>,
+            #[serde(default, deserialize_with = "deserialize_present_opt_bool")]
+            can_write: Option<Option<bool>>,
             #[serde(default)]
             can_manage: bool,
             #[serde(default)]
@@ -187,10 +196,13 @@ impl<'de> Deserialize<'de> for OrgProjectLink {
         let raw = Raw::deserialize(deserializer)?;
         let is_active = raw.org_sync_state == OrgSyncState::Active;
         // Legacy persisted links predating `can_write` omit the key; infer write
-        // access for active non-viewer/manageable links while honoring explicit `false`.
-        let can_write = raw
-            .can_write
-            .unwrap_or_else(|| is_active && (raw.role != ProjectRole::Viewer || raw.can_manage));
+        // access only for active non-viewer links, and fail closed on explicit `null`,
+        // `Viewer`, or inactive links even if `canWrite: true` was present.
+        let can_write = match raw.can_write {
+            Some(Some(explicit)) => is_active && explicit && raw.role != ProjectRole::Viewer,
+            Some(None) => false,
+            None => is_active && raw.role != ProjectRole::Viewer,
+        };
         Ok(Self {
             org_id: raw.org_id,
             org_name: raw.org_name,
@@ -476,5 +488,52 @@ mod tests {
         .unwrap();
         assert!(!legacy_archived.is_active());
         assert!(!legacy_archived.can_write);
+
+        // Viewer with canManage: true and omitted canWrite must stay read-only.
+        let viewer_with_manage: OrgProjectLink = serde_json::from_str(
+            r#"{
+                "orgId": "org_1",
+                "orgProjectId": "op_7",
+                "slug": "viewer-manage",
+                "role": "viewer",
+                "canManage": true,
+                "orgSyncState": "active"
+            }"#,
+        )
+        .unwrap();
+        assert!(!viewer_with_manage.can_write);
+        assert!(viewer_with_manage.is_viewer());
+
+        // Revoked link with explicit canWrite: true must still fail closed.
+        let revoked_with_write: OrgProjectLink = serde_json::from_str(
+            r#"{
+                "orgId": "org_1",
+                "orgProjectId": "op_8",
+                "slug": "revoked-write",
+                "role": "lead",
+                "canWrite": true,
+                "orgSyncState": "revoked"
+            }"#,
+        )
+        .unwrap();
+        assert!(!revoked_with_write.is_active());
+        assert!(!revoked_with_write.can_write);
+        assert!(revoked_with_write.is_viewer());
+
+        // Lead with explicit `"canWrite": null` fails closed (distinct from omitted key).
+        let explicit_null: OrgProjectLink = serde_json::from_str(
+            r#"{
+                "orgId": "org_1",
+                "orgProjectId": "op_9",
+                "slug": "null-write",
+                "role": "lead",
+                "canWrite": null,
+                "orgSyncState": "active"
+            }"#,
+        )
+        .unwrap();
+        assert!(explicit_null.is_active());
+        assert!(!explicit_null.can_write);
+        assert!(explicit_null.is_viewer());
     }
 }

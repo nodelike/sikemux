@@ -59,16 +59,25 @@ pub(crate) async fn reopen(
         None => find(core, &closed.host)?,
     };
     let reports = !matches!(request.params.get("report"), Some(Value::Bool(false)));
-    let lead = {
+    let (lead, lead_cwd) = {
         let (core, lead_id, project) = (core.clone(), lead_id.clone(), request.project.clone());
-        blocking(move || {
-            local::lead_of(&core, &lead_id, &project)
-                .map(|(lead, _)| lead)
-                .map_err(Into::into)
-        })
-        .await
-        .map_err(|error| error.to_string())?
+        blocking(move || local::lead_of(&core, &lead_id, &project).map_err(Into::into))
+            .await
+            .map_err(|error| error.to_string())?
     };
+    let mut wanted_mode = core.workspaces().worker_permission_mode(&lead, &closed.cli);
+    if let Some(previous) = closed.permission_mode {
+        wanted_mode = previous.min(wanted_mode);
+    }
+    let target_project = (!closed.project.is_empty())
+        .then_some(closed.project.as_str())
+        .or((!request.project.is_empty()).then_some(request.project.as_str()));
+    let (clamped_mode, _) = crate::server::yolo_policy::enforce_launch_for_project(
+        core,
+        target_project,
+        &lead_cwd,
+        wanted_mode,
+    );
     let named = core.names().adopt(
         Adopted {
             agent_id: &closed.agent_id,
@@ -91,6 +100,7 @@ pub(crate) async fn reopen(
         last_heard: Some(now),
         landed: None,
         pending: Some(id.clone()),
+        permission_mode: Some(clamped_mode),
         ..closed.clone()
     });
     pin(core);
@@ -117,7 +127,7 @@ pub(crate) async fn reopen(
             agent_id: lead_id.clone(),
             name: core.names().name_or_id(&lead_id),
             cli: lead.provider.clone(),
-            mode: lead.permission_mode.map(|mode| mode.as_str().to_owned()),
+            mode: Some(clamped_mode.as_str().to_owned()),
         },
         reports,
         prompt,

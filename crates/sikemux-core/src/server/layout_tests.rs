@@ -201,6 +201,7 @@ async fn opening_remote_worker_tab_keeps_tab_in_lead_project_and_closing_tab_kee
         landed_head: None,
         branch: None,
         pending: None,
+        permission_mode: None,
     };
     core.hosts().team.add(worker.clone());
 

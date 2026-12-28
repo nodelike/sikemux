@@ -1598,6 +1598,10 @@ mod tests {
         chat.set_permission_mode(PermissionMode::Bypass);
 
         assert_eq!(
+            chat.current_launch().permission_mode,
+            PermissionMode::Bypass
+        );
+        assert_eq!(
             core.workspaces().agent(agent_id).unwrap().permission_mode,
             PermissionMode::Bypass
         );
@@ -1622,13 +1626,182 @@ mod tests {
         let (lead, _) = lead_of(&core, agent_id, &project.path.to_string_lossy()).unwrap();
         assert_eq!(lead.permission_mode, Some(PermissionMode::Bypass));
 
-        // Switching the live chat back to Auto updates both `lead_of` and `run_of`.
+        // Switching the live chat back to Auto updates `current_launch`, `lead_of`, and `run_of`.
         inserted.chat.set_permission_mode(PermissionMode::Auto);
+        assert_eq!(
+            inserted.chat.current_launch().permission_mode,
+            PermissionMode::Auto
+        );
         assert_eq!(
             core.workspaces().run_of(agent_id).unwrap().permission_mode,
             PermissionMode::Auto
         );
         let (lead_after, _) = lead_of(&core, agent_id, &project.path.to_string_lossy()).unwrap();
         assert_eq!(lead_after.permission_mode, Some(PermissionMode::Auto));
+    }
+
+    #[tokio::test]
+    async fn start_for_host_fail_closes_invalid_or_untracked_legacy_mode_and_clamps_provider_caps()
+    {
+        use sikemux_wire::protocol::PermissionMode;
+
+        use crate::server::ServerCore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        let mut antigravity = core
+            .workspaces()
+            .offered()
+            .into_iter()
+            .find(|launcher| launcher.agent.provider == "antigravity")
+            .expect("antigravity launcher");
+        antigravity.program = Some(PathBuf::from("/usr/bin/true"));
+        core.workspaces().set_launchers(vec![antigravity]);
+
+        let untracked_cwd = dir.path().join("host-projects").join("mirror-1");
+        std::fs::create_dir_all(&untracked_cwd).unwrap();
+
+        let make_plan = |agent_id: &str, mode: Option<&str>| ForHost {
+            agent_id: agent_id.into(),
+            name: "Worker".into(),
+            lead_id: "lead-remote".into(),
+            lead_name: "Lead on mac".into(),
+            lead_cli: "claude".into(),
+            mode: mode.map(str::to_owned),
+            provider: "antigravity".into(),
+            model: None,
+            effort: None,
+            title: None,
+            reports: true,
+            cwd: untracked_cwd.clone(),
+            prompt: "check".into(),
+            launcher: None,
+            resume: None,
+            dynamic_tail: None,
+        };
+
+        // Invalid mode string must fail closed with an error instead of falling back to Bypass.
+        assert!(
+            start_for_host(&core, make_plan("ag-bad-mode", Some("not-a-mode"))).is_err(),
+            "unrecognized permission mode must fail closed"
+        );
+
+        // Legacy peer with mode: None targeting an untracked host mirror must fail closed to Safe.
+        start_for_host(&core, make_plan("ag-legacy-untracked", None))
+            .expect("legacy untracked start_for_host");
+        let legacy_chat = core
+            .chats()
+            .get("ag-legacy-untracked")
+            .expect("legacy chat started");
+        assert_eq!(
+            legacy_chat.current_launch().permission_mode,
+            PermissionMode::WorkspaceWrite
+        );
+
+        // Cross-CLI Auto mode from a Claude lead targeting Antigravity (auto = false) must clamp.
+        start_for_host(&core, make_plan("ag-auto-clamp", Some("auto")))
+            .expect("auto cross-cli start_for_host");
+        let auto_chat = core
+            .chats()
+            .get("ag-auto-clamp")
+            .expect("auto chat started");
+        assert_eq!(
+            auto_chat.current_launch().permission_mode,
+            PermissionMode::WorkspaceWrite
+        );
+    }
+
+    #[tokio::test]
+    async fn project_key_enforces_viewer_clamping_for_worktree_terminal_bypass_and_board() {
+        use sikemux_drivers::policy::ActionScope;
+        use sikemux_view::org_catalog::OrgProjectLink;
+        use sikemux_wire::protocol::PermissionMode;
+
+        use crate::server::board_state::BoardParts;
+        use crate::server::workspace::{
+            add_project, new_agent, AddProjectParams, AddProjectParamsExt,
+        };
+        use crate::server::{yolo_policy, ServerCore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        let viewer_dir = dir.path().join("viewer-proj");
+        let worktree_dir = dir.path().join("external-worktree");
+        std::fs::create_dir_all(&viewer_dir).unwrap();
+        std::fs::create_dir_all(&worktree_dir).unwrap();
+
+        let viewer = add_project(&core, AddProjectParams::at(viewer_dir))
+            .await
+            .unwrap();
+        let viewer_link: OrgProjectLink = serde_json::from_str(
+            r#"{
+                "orgId": "org_1",
+                "orgProjectId": "op_viewer",
+                "slug": "viewer-proj",
+                "role": "viewer",
+                "orgSyncState": "active"
+            }"#,
+        )
+        .unwrap();
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == viewer.id) {
+                    p.org_project = Some(viewer_link.clone());
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Register an agent belonging to the Viewer project whose cwd is an external worktree.
+        core.workspaces()
+            .put_agent(new_agent(
+                "ag-wt-viewer".into(),
+                "claude".into(),
+                viewer.id.clone(),
+                worktree_dir.clone(),
+                PermissionMode::Bypass,
+            ))
+            .unwrap();
+
+        // Launch clamping via project_key must fire even though cwd is outside viewer.path.
+        let (clamped, reason) = yolo_policy::enforce_launch_for_project(
+            &core,
+            Some(&viewer.id),
+            &worktree_dir,
+            PermissionMode::Bypass,
+        );
+        assert_eq!(clamped, PermissionMode::WorkspaceWrite);
+        assert!(reason.is_some());
+
+        // Terminal bypass arg stripping via project_key must strip flags in external worktrees.
+        let mut args = vec![
+            "--dangerously-skip-permissions".to_owned(),
+            "--model".to_owned(),
+            "opus".to_owned(),
+        ];
+        assert!(yolo_policy::enforce_terminal_args_for_project(
+            &core,
+            Some(&viewer.id),
+            &worktree_dir,
+            &mut args
+        )
+        .is_some());
+        assert_eq!(args, vec!["--model", "opus"]);
+
+        // Runtime bypass approval gate must deny Viewer agents even from external worktrees.
+        assert!(
+            !yolo_policy::check_agent_bypass(&core, "ag-wt-viewer", ActionScope::Internal)
+                .is_allowed()
+        );
+
+        // Board launch hook must also clamp Viewer projects and return a warning notice.
+        let (board_mode, board_notice) = (core.board_above().enforce_launch_mode)(
+            &core,
+            Some(&viewer.id),
+            &worktree_dir,
+            PermissionMode::Bypass,
+        );
+        assert_eq!(board_mode, PermissionMode::WorkspaceWrite);
+        assert!(board_notice.is_some());
     }
 }

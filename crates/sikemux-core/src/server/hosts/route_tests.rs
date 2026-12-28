@@ -101,6 +101,7 @@ fn worker() -> Foreign {
         landed_head: None,
         branch: None,
         pending: None,
+        permission_mode: None,
     }
 }
 
@@ -223,6 +224,7 @@ fn foreign_entry(
         landed_head: None,
         branch: None,
         pending: None,
+        permission_mode: None,
     }
 }
 

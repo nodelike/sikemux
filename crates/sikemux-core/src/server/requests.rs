@@ -361,8 +361,16 @@ pub(super) async fn run(
                     super::yolo_policy::refuses_agent(&core, &launch.cwd, &launch.provider);
                 let refused = cli_refused
                     .or_else(|| super::org_routes::refused(&core, &launch.cwd, provider, model));
-                let (clamped_mode, _) =
-                    super::yolo_policy::enforce_launch(&core, &launch.cwd, launch.permission_mode);
+                let project_key = core
+                    .workspaces()
+                    .agent(&launch.agent_id)
+                    .map(|agent| agent.project);
+                let (clamped_mode, _) = super::yolo_policy::enforce_launch_for_project(
+                    &core,
+                    project_key.as_deref(),
+                    &launch.cwd,
+                    launch.permission_mode,
+                );
                 launch.permission_mode = clamped_mode;
                 match refused.map_or_else(
                     || chat::begin(&core, *launch, Some(&client), None, false, false),

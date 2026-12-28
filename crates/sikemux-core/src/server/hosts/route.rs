@@ -1165,6 +1165,7 @@ pub(super) fn hire_here(core: &Core, host: &str, params: HireParams) -> CoreResu
         landed_head: None,
         branch: None,
         pending: None,
+        permission_mode: None,
     });
     pin(core);
     super::changed(core);

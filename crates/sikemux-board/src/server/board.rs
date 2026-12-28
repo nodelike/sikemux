@@ -36,16 +36,19 @@ use super::wake::{sooner, Wake};
 use super::Core;
 use sikemux_view::inbox::InboxRecording;
 use sikemux_view::slice::SliceState;
-use sikemux_wire::protocol::ChatLaunch;
+use sikemux_wire::protocol::{ChatLaunch, PermissionMode};
 
 /// How the board starts an agent of its own, as `board_launch` says, on the agent's own model
 /// when the org's key it names may not run in `cwd`, with what its chat then says.
+#[allow(clippy::too_many_arguments)]
 fn launch_own(
     core: &Core,
+    project_key: Option<&str>,
     launcher: Option<&str>,
     cwd: &Path,
     provider: Option<&str>,
     model: Option<String>,
+    permission_mode: Option<PermissionMode>,
     picked_in: &str,
 ) -> Result<(ChatLaunch, String, Option<Value>), String> {
     let moved = (core.board_above().org_moved)(core, cwd, provider, model.as_deref());
@@ -53,9 +56,15 @@ fn launch_own(
         Some(_) => (None, None),
         None => (provider, model),
     };
-    let (launch, launcher) =
+    let (mut launch, launcher) =
         (core.workspaces()).board_launch(launcher, cwd, provider, model, picked_in)?;
-    Ok((launch, launcher, moved))
+    if let Some(mode) = permission_mode {
+        launch.permission_mode = mode;
+    }
+    let (clamped_mode, clamp_notice) =
+        (core.board_above().enforce_launch_mode)(core, project_key, cwd, launch.permission_mode);
+    launch.permission_mode = clamped_mode;
+    Ok((launch, launcher, clamp_notice.or(moved)))
 }
 
 mod archive;

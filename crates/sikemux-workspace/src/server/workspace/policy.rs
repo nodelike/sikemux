@@ -35,7 +35,7 @@ impl Lead {
 }
 
 /// Clamps `mode` to what `provider`'s agent definition supports.
-pub(super) fn clamp_for_provider(provider: &str, mode: PermissionMode) -> PermissionMode {
+pub fn clamp_for_provider(provider: &str, mode: PermissionMode) -> PermissionMode {
     let Some(def) = crate::agent_catalog::agent(provider) else {
         return PermissionMode::WorkspaceWrite;
     };
@@ -75,6 +75,15 @@ impl Workspaces {
         clamp_for_provider(provider, wanted)
     }
 
+    /// Resolves a worker's permission mode from `lead` (falling back to the Settings default
+    /// for `provider`), clamped to what `provider` supports.
+    pub fn worker_permission_mode(&self, lead: &Lead, provider: &str) -> PermissionMode {
+        clamp_for_provider(
+            provider,
+            lead.worker_mode(self.default_permission_mode(provider)),
+        )
+    }
+
     /// How to start an agent of `provider` for `lead` in `cwd`: on the lead's
     /// account and in its permission mode, paid as `paid` says. The lead may
     /// pick the model.
@@ -107,7 +116,10 @@ impl Workspaces {
             let mut launch = own.clone();
             launch.cwd = cwd.to_path_buf();
             launch.resume_id = None;
-            launch.permission_mode = lead.worker_mode(self.default_permission_mode(provider));
+            launch.permission_mode = clamp_for_provider(
+                provider,
+                lead.permission_mode.unwrap_or(own.permission_mode),
+            );
             launch.model = model.or(launch.model);
             launch.effort = None;
             return Ok((launch, lead.launcher.clone()));
@@ -168,7 +180,8 @@ impl Workspaces {
             route.as_deref(),
             model,
         )?;
-        launch.permission_mode = lead.worker_mode(launcher.permission_mode);
+        launch.permission_mode =
+            clamp_for_provider(provider, lead.worker_mode(launcher.permission_mode));
         if let Some(own) = lead_own {
             launch.account = own.account.clone();
             launch.fallbacks = own.fallbacks.clone();
@@ -316,7 +329,8 @@ mod tests {
             .expect("safe worker launch");
         assert_eq!(safe_worker.permission_mode, PermissionMode::WorkspaceWrite);
 
-        // Same-CLI own-launch path with lead.permission_mode = None also uses Settings default.
+        // Same-CLI own-launch path with lead.permission_mode = None preserves own.permission_mode
+        // (falling back to default_permission_mode only when lead.launch is None).
         let own_launch = ChatLaunch {
             agent_id: "lead-ag".into(),
             provider: "antigravity".into(),
@@ -348,6 +362,80 @@ mod tests {
                 Paid::AsLead,
             )
             .expect("own worker launch");
-        assert_eq!(own_worker.permission_mode, PermissionMode::Bypass);
+        assert_eq!(own_worker.permission_mode, PermissionMode::WorkspaceWrite);
+
+        // Cross-CLI spawn: a Claude lead in Auto mode spawning Antigravity (auto = false)
+        // must clamp to WorkspaceWrite in both worker_launch and worker_permission_mode.
+        let claude_auto_lead = Lead {
+            provider: "claude".into(),
+            launch: None,
+            launcher: Some("claude".into()),
+            permission_mode: Some(PermissionMode::Auto),
+        };
+        assert_eq!(
+            workspaces.worker_permission_mode(&claude_auto_lead, "antigravity"),
+            PermissionMode::WorkspaceWrite
+        );
+        let (cross_cli_worker, _) = workspaces
+            .worker_launch(
+                &claude_auto_lead,
+                "antigravity",
+                Path::new("/tmp/worker"),
+                None,
+                Paid::By(None),
+            )
+            .expect("cross-cli worker launch");
+        assert_eq!(
+            cross_cli_worker.permission_mode,
+            PermissionMode::WorkspaceWrite
+        );
+    }
+
+    #[test]
+    fn note_begun_syncs_clamped_permission_mode_into_workspace_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let workspaces = Workspaces::new(None, None);
+        let project = workspaces
+            .add_project(proj.clone(), None, None, None)
+            .unwrap();
+
+        let agent_id = "agent-wake-clamp";
+        workspaces
+            .put_agent(new_agent(
+                agent_id.into(),
+                "antigravity".into(),
+                project.id.clone(),
+                project.path.clone(),
+                PermissionMode::Bypass,
+            ))
+            .unwrap();
+        assert_eq!(
+            workspaces.agent(agent_id).unwrap().permission_mode,
+            PermissionMode::Bypass
+        );
+
+        let clamped_launch = ChatLaunch {
+            agent_id: agent_id.into(),
+            provider: "antigravity".into(),
+            program: PathBuf::from("/usr/bin/true"),
+            cwd: project.path.clone(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        workspaces.note_begun(&clamped_launch, None, Some("antigravity"));
+        assert_eq!(
+            workspaces.agent(agent_id).unwrap().permission_mode,
+            PermissionMode::WorkspaceWrite
+        );
     }
 }
