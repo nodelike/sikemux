@@ -2,15 +2,18 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{c_void, CStr};
 use std::ptr::NonNull;
 use std::rc::{self, Rc};
+use std::sync::OnceLock;
 
 use block2::RcBlock;
 use futures::channel::mpsc;
 use futures::StreamExt;
 use gpui::{App, Bounds, FocusHandle, Pixels, Subscription, WeakFocusHandle, Window};
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{define_class, DefinedClass, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSView, NSWindow, NSWindowOrderingMode};
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+use objc2::{define_class, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowOrderingMode,
+};
 use objc2_foundation::{
     ns_string, NSDictionary, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSObject,
     NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
@@ -267,7 +270,179 @@ pub(crate) fn keep_cursor_rects_off_native_views() {
 type AddCursorRect =
     unsafe extern "C-unwind" fn(&NSView, objc2::runtime::Sel, NSRect, *mut AnyObject);
 
-static ADD_CURSOR_RECT: std::sync::OnceLock<objc2::runtime::Imp> = std::sync::OnceLock::new();
+static ADD_CURSOR_RECT: OnceLock<Imp> = OnceLock::new();
+
+type PerformKeyEquivalent = unsafe extern "C-unwind" fn(&NSView, Sel, *mut AnyObject) -> Bool;
+type KeyEvent = unsafe extern "C-unwind" fn(&NSView, Sel, *mut AnyObject);
+type DoCommand = unsafe extern "C-unwind" fn(&NSView, Sel, Sel);
+
+static ORIGINAL_PERFORM_KEY_EQUIVALENT: OnceLock<Imp> = OnceLock::new();
+static ORIGINAL_KEY_DOWN: OnceLock<Imp> = OnceLock::new();
+static ORIGINAL_KEY_UP: OnceLock<Imp> = OnceLock::new();
+static ORIGINAL_DO_COMMAND: OnceLock<Imp> = OnceLock::new();
+
+/// Keeps GPUI from intercepting keys meant for a focused native subview (such as a `WKWebView`).
+/// macOS routes arrow and function keys through `performKeyEquivalent:` before `keyDown:` because
+/// they carry `NSEventModifierFlags::Function`, and `GPUIView` does not check first responder:
+/// running its `NSTextInputContext` there injects `U+001C..U+001F` into the active web view and
+/// dispatches arrow keys to GPUI. Unhandled `keyDown:`/`keyUp:`/`doCommandBySelector:` calls also
+/// bubble up the responder chain from native subviews to `GPUIView`.
+pub(crate) fn keep_keys_with_native_views() {
+    let Some(gpui_class) = AnyClass::get(c"GPUIView") else {
+        return;
+    };
+    install_key_guards_on(gpui_class);
+}
+
+#[doc(hidden)]
+pub fn install_key_guards_on_class(class: &AnyClass) {
+    install_key_guards_on(class);
+}
+
+fn install_key_guards_on(class: &AnyClass) {
+    if let Some(method) = class.instance_method(sel!(performKeyEquivalent:)) {
+        if ORIGINAL_PERFORM_KEY_EQUIVALENT
+            .set(method.implementation())
+            .is_ok()
+        {
+            let replacement: PerformKeyEquivalent = guard_perform_key_equivalent;
+            // SAFETY: `replacement` matches `-[NSView performKeyEquivalent:]` and forwards to
+            // the original implementation stored above.
+            unsafe {
+                method.set_implementation(std::mem::transmute::<PerformKeyEquivalent, Imp>(
+                    replacement,
+                ));
+            }
+        }
+    }
+    for (selector, replacement, slot) in [
+        (
+            sel!(keyDown:),
+            guard_key_down as KeyEvent,
+            &ORIGINAL_KEY_DOWN,
+        ),
+        (sel!(keyUp:), guard_key_up as KeyEvent, &ORIGINAL_KEY_UP),
+    ] {
+        if let Some(method) = class.instance_method(selector) {
+            if slot.set(method.implementation()).is_ok() {
+                // SAFETY: `replacement` matches `-[NSResponder keyDown:]` / `keyUp:` and forwards
+                // to the original implementation stored above.
+                unsafe {
+                    method.set_implementation(std::mem::transmute::<KeyEvent, Imp>(replacement));
+                }
+            }
+        }
+    }
+    if let Some(method) = class.instance_method(sel!(doCommandBySelector:)) {
+        if ORIGINAL_DO_COMMAND.set(method.implementation()).is_ok() {
+            let replacement: DoCommand = guard_do_command_by_selector;
+            // SAFETY: `replacement` matches `-[NSResponder doCommandBySelector:]` and forwards
+            // to the original implementation stored above.
+            unsafe {
+                method.set_implementation(std::mem::transmute::<DoCommand, Imp>(replacement));
+            }
+        }
+    }
+}
+
+/// Whether a native subview inside `gpui_view` currently holds the window's keyboard.
+fn native_holds_keyboard(gpui_view: &NSView) -> bool {
+    let Some(responder) = first_responder(gpui_view) else {
+        return false;
+    };
+    !std::ptr::eq(&*responder, gpui_view)
+        && responder.isDescendantOf(gpui_view)
+        && drawn_by_gpui(responder).is_none()
+}
+
+/// Mac hardware key codes for arrow, Home/End, and delete keys used in text editing.
+fn is_text_navigation_or_delete_key(key_code: u16) -> bool {
+    matches!(key_code, 51 | 115 | 117 | 119 | 123 | 124 | 125 | 126)
+}
+
+/// Whether `performKeyEquivalent:` may reach GPUI while a native subview holds the keyboard.
+/// Only app shortcut chords (`Command` or `Control`) pass; bare/Shift/Option/Function keys
+/// (including arrows) and plain `Command` text-navigation/delete chords stay with the native view.
+fn forwards_key_equivalent_from_native(flags: NSEventModifierFlags, key_code: u16) -> bool {
+    let command = flags.contains(NSEventModifierFlags::Command);
+    let control = flags.contains(NSEventModifierFlags::Control);
+    let option = flags.contains(NSEventModifierFlags::Option);
+    if !command && !control {
+        return false;
+    }
+    if command && !option && !control && is_text_navigation_or_delete_key(key_code) {
+        return false;
+    }
+    true
+}
+
+// SAFETY: Objective-C runtime calls this with `-[NSView performKeyEquivalent:]`'s arguments.
+unsafe extern "C-unwind" fn guard_perform_key_equivalent(
+    view: &NSView,
+    selector: Sel,
+    raw_event: *mut AnyObject,
+) -> Bool {
+    if native_holds_keyboard(view) {
+        // SAFETY: AppKit passes a live `NSEvent` to `performKeyEquivalent:`.
+        let forward = unsafe { raw_event.cast::<NSEvent>().as_ref() }.is_some_and(|event| {
+            forwards_key_equivalent_from_native(event.modifierFlags(), event.keyCode())
+        });
+        if !forward {
+            return Bool::NO;
+        }
+    }
+    let Some(original) = ORIGINAL_PERFORM_KEY_EQUIVALENT.get() else {
+        return Bool::NO;
+    };
+    // SAFETY: `original` is the replaced `performKeyEquivalent:` implementation.
+    unsafe {
+        std::mem::transmute::<Imp, PerformKeyEquivalent>(*original)(view, selector, raw_event)
+    }
+}
+
+// SAFETY: Objective-C runtime calls this with `-[NSResponder keyDown:]`'s arguments.
+unsafe extern "C-unwind" fn guard_key_down(
+    view: &NSView,
+    selector: Sel,
+    raw_event: *mut AnyObject,
+) {
+    if native_holds_keyboard(view) {
+        return;
+    }
+    let Some(original) = ORIGINAL_KEY_DOWN.get() else {
+        return;
+    };
+    // SAFETY: `original` is the replaced `keyDown:` implementation.
+    unsafe { std::mem::transmute::<Imp, KeyEvent>(*original)(view, selector, raw_event) };
+}
+
+// SAFETY: Objective-C runtime calls this with `-[NSResponder keyUp:]`'s arguments.
+unsafe extern "C-unwind" fn guard_key_up(view: &NSView, selector: Sel, raw_event: *mut AnyObject) {
+    if native_holds_keyboard(view) {
+        return;
+    }
+    let Some(original) = ORIGINAL_KEY_UP.get() else {
+        return;
+    };
+    // SAFETY: `original` is the replaced `keyUp:` implementation.
+    unsafe { std::mem::transmute::<Imp, KeyEvent>(*original)(view, selector, raw_event) };
+}
+
+// SAFETY: Objective-C runtime calls this with `-[NSResponder doCommandBySelector:]`'s arguments.
+unsafe extern "C-unwind" fn guard_do_command_by_selector(
+    view: &NSView,
+    selector: Sel,
+    command: Sel,
+) {
+    if native_holds_keyboard(view) {
+        return;
+    }
+    let Some(original) = ORIGINAL_DO_COMMAND.get() else {
+        return;
+    };
+    // SAFETY: `original` is the replaced `doCommandBySelector:` implementation.
+    unsafe { std::mem::transmute::<Imp, DoCommand>(*original)(view, selector, command) };
+}
 
 unsafe extern "C-unwind" fn add_cursor_rect_around_native_views(
     view: &NSView,
@@ -546,5 +721,108 @@ impl FirstResponderObserver {
         let observer = mtm.alloc::<Self>().set_ivars(changed);
         // SAFETY: NSObject's `init` takes nothing and returns the object it was sent to.
         unsafe { objc2::msg_send![super(observer), init] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_keeps_arrow_function_and_text_edit_keys() {
+        let arrow_flags = NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad;
+        for key_code in [123, 124, 125, 126] {
+            assert!(!forwards_key_equivalent_from_native(
+                NSEventModifierFlags::empty(),
+                key_code
+            ));
+            assert!(!forwards_key_equivalent_from_native(arrow_flags, key_code));
+            assert!(!forwards_key_equivalent_from_native(
+                arrow_flags | NSEventModifierFlags::Shift,
+                key_code
+            ));
+            assert!(!forwards_key_equivalent_from_native(
+                arrow_flags | NSEventModifierFlags::Option,
+                key_code
+            ));
+            assert!(!forwards_key_equivalent_from_native(
+                arrow_flags | NSEventModifierFlags::Option | NSEventModifierFlags::Shift,
+                key_code
+            ));
+            assert!(!forwards_key_equivalent_from_native(
+                arrow_flags | NSEventModifierFlags::Command,
+                key_code
+            ));
+            assert!(!forwards_key_equivalent_from_native(
+                arrow_flags | NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+                key_code
+            ));
+        }
+
+        // Backspace, Home, ForwardDelete, End (bare, Function, and plain Command).
+        for key_code in [51, 115, 117, 119] {
+            assert!(!forwards_key_equivalent_from_native(
+                NSEventModifierFlags::Function,
+                key_code
+            ));
+            assert!(!forwards_key_equivalent_from_native(
+                NSEventModifierFlags::Command,
+                key_code
+            ));
+            assert!(!forwards_key_equivalent_from_native(
+                NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+                key_code
+            ));
+        }
+
+        // Function keys (F5, F6) carry NSEventModifierFlags::Function without Cmd/Ctrl.
+        for key_code in [96, 97] {
+            assert!(!forwards_key_equivalent_from_native(
+                NSEventModifierFlags::Function,
+                key_code
+            ));
+            assert!(!forwards_key_equivalent_from_native(
+                NSEventModifierFlags::Function | NSEventModifierFlags::Shift,
+                key_code
+            ));
+        }
+    }
+
+    #[test]
+    fn app_shortcut_chords_still_forward_from_native() {
+        let arrow_flags = NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad;
+        // Cmd+Option+Arrow (pane focus) and Cmd+Ctrl+Arrow (pane resize).
+        for key_code in [123, 124, 125, 126] {
+            assert!(forwards_key_equivalent_from_native(
+                arrow_flags | NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+                key_code
+            ));
+            assert!(forwards_key_equivalent_from_native(
+                arrow_flags | NSEventModifierFlags::Command | NSEventModifierFlags::Control,
+                key_code
+            ));
+        }
+
+        // Cmd+K, Cmd+Shift+P, Cmd+1, Ctrl+Tab, Ctrl+`.
+        assert!(forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Command,
+            40
+        ));
+        assert!(forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            35
+        ));
+        assert!(forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Command,
+            18
+        ));
+        assert!(forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Control,
+            48
+        ));
+        assert!(forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Control,
+            50
+        ));
     }
 }
