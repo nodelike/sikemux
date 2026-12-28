@@ -1506,6 +1506,8 @@
   "New tag": "新建标签",
   "New terminal": "新建终端",
   "New terminal here": "在此新建终端",
+  "New terminal on the desk": "在工作台新建终端",
+  "New terminal on the desk {keys}": "在工作台新建终端 {keys}",
   "New trigger": "新建触发器",
   "New versions": "新版本",
   "New window": "新建窗口",

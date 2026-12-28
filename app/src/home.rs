@@ -26,7 +26,7 @@ use crate::agents::rows::AgentRow;
 use crate::panes::DrawnTab;
 use crate::workbench::{Strip, Workbench};
 use crate::{chat, terminal};
-use sikemux_view::layout::{PaneKind, Tab};
+use sikemux_view::layout::PaneKind;
 use sikemux_view::workspace::ProjectInfo;
 
 /// The calendar's metrics, in the order its buttons show.
@@ -99,7 +99,7 @@ pub fn agent_view(
     let header = agent
         .as_ref()
         .zip(project)
-        .map(|(agent, project)| pane_header(bench, project, agent, drawn.tab, view, cx));
+        .map(|(agent, project)| pane_header(bench, project, agent, drawn, view, cx));
     let glow = welcoming(bench, agent.as_ref(), cx);
     let shown = agent_shown(bench, project, agent.as_ref(), cx);
     under_header(
@@ -374,14 +374,17 @@ fn pane_header(
     bench: &Workbench,
     project: &ProjectInfo,
     agent: &AgentRow,
-    tab: &Tab,
+    drawn: DrawnTab<'_>,
     view: &str,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
-    let desk_open = crate::panes::views(&tab.pane)
+    let desk_open = crate::panes::views(&drawn.tab.pane)
         .find(|v| v.kind == PaneKind::Desk && v.target == &agent.id)
         .is_some_and(|desk| !bench.panes.shutting(desk.id));
-    let (tab, view, agent_id) = (tab.id.clone(), view.to_owned(), agent.id.clone());
+    let terminal = bench
+        .runs_processes_of(drawn.place, project)
+        .then(|| crate::desk::terminal_button("agent-terminal", bench, &agent.id, cx).compact());
+    let (tab, view, agent_id) = (drawn.tab.id.clone(), view.to_owned(), agent.id.clone());
     let shown = view.clone();
     let ask = bench.opened_on(&agent.id).map(|opened| {
         let outside = (bench.chats.open.get(&agent.id)).is_some_and(|chat| chat.outside);
@@ -402,6 +405,7 @@ fn pane_header(
     });
     agent_header(bench, project, agent, &shown, cx)
         .when_some(ask, PaneHeader::controls)
+        .when_some(terminal, PaneHeader::action)
         .side(
             IconButton::new(
                 "agent-desk",

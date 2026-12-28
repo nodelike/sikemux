@@ -45,10 +45,14 @@ made for other apps.
   live in another window wears a small grey window icon on its rail row.
 - A window opened on one project or workspace names it in a small chip after back and forward,
   whose ✕ shows everything again. With one plain window none of this is drawn.
-- A chat's header is 44 tall: its title and `@handle`, then Share, `⋯` and Desk, the same
-  in a split. The title opens the recent chats and leads with the project only when both
+- A chat's header is 44 tall: its title and `@handle`, then Share, `⋯`, Terminal and Desk, the
+  same in a split. The title opens the recent chats and leads with the project only when both
   rails are shut; it gives way first, then the handle, never the buttons. Everything about the
-  chat that is not Share or Desk sits in `⋯`, Switch to TUI first.
+  chat that is not Share, Terminal or Desk sits in `⋯`, Switch to TUI first.
+- Terminal in a chat's header opens one on that chat's Desk, as ⌘T does for the chat in front,
+  the only one whose tooltip names the key. While the Desk is shown alone the header is out of
+  sight, so the button stands on the Desk's strip, left of Show desk alone. It is left out
+  wherever the project runs no terminal of its own on this host.
 - `@Chief`'s header reads its S, "Chief of staff", `@Chief`, then the mark and name of what it is
   the chief of, marked as the rail marks it: the org's logo or letter, the green folder, or the
   workspace's icon. Short of room the role goes first and whole. With both rails shut the name
@@ -65,7 +69,8 @@ made for other apps.
 - A chat dragged from the rail over the stage shows one accent-tinted zone that says what letting
   go does: open on the left or right, open here, or swap in here. Over the composer it goes in
   the draft instead. Two chats is the most a split takes, so Desk in a split takes the place of the
-  other chat, with Undo.
+  other chat, with Undo. A terminal opened there brings the Desk the same way, holding the
+  terminal alone.
 - A project's row shows three agents' faces at most, then `+N`. An agent's row says one thing about
   how it stands: on a live call, making sound, its turn's mark, asleep until a time, or what it
   runs in the background, the first that holds. Its hover card says the rest, such as how long it
@@ -118,7 +123,8 @@ made for other apps.
 - Amber on a link means the internet can open it, and nothing else. While any is open the top bar
   wears an amber `Public` chip, whose popover ends it in one click.
 - ⌘T opens a terminal on the Desk of the chat in front, else in the project; New terminal always
-  means the project, so it drops its ⌘T hint while a chat is in front.
+  means the project, so it drops its ⌘T hint while a chat is in front. Terminal in a Desk's + and
+  in an empty Desk's list names ⌘T.
 - A terminal pane is the terminal alone. Two quiet things may float on it: Ask on a failed
   line, and `reading ×` while an agent may read it.
 - A command an agent suggests for a terminal is a card with one button: Run here, Paste over
