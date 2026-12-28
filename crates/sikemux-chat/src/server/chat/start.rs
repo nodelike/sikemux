@@ -232,6 +232,7 @@ pub fn begin_worker(
     launch_spec: ChatLaunch,
     lead: &str,
     launcher: Option<String>,
+    notice: Option<Value>,
 ) -> CoreResult<Arc<Chat>> {
     let origin = Origin {
         started_by: Some(lead.to_owned()),
@@ -240,7 +241,7 @@ pub fn begin_worker(
     let starting = Starting {
         waits_for_person: false,
         briefed: true,
-        notice: None,
+        notice,
     };
     start(core, launch_spec, origin, None, starting)
 }

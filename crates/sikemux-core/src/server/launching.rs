@@ -520,8 +520,16 @@ pub(crate) async fn start(
     if let Some(mode) = chosen.permission_mode {
         launch.permission_mode = mode;
     }
-    let (clamped_mode, yolo_denied) =
-        super::yolo_policy::enforce_launch(core, &launch.cwd, launch.permission_mode);
+    let agent_project = core
+        .workspaces()
+        .agent(&launch.agent_id)
+        .map(|agent| agent.project);
+    let (clamped_mode, yolo_denied) = super::yolo_policy::enforce_launch_for_project(
+        core,
+        agent_project.as_deref(),
+        &launch.cwd,
+        launch.permission_mode,
+    );
     launch.permission_mode = clamped_mode;
     let notice = yolo_denied
         .as_deref()
