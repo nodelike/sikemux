@@ -1746,9 +1746,7 @@ fn check_egress_taint_in_project(
                 &vault_secrets,
                 false,
             )?;
-        }
-        "mail.draft" => {
-            core.space().taint().check_egress(agent_id, method)?;
+            core.space().taint().check_egress(agent_id, "mail.draft")?;
         }
         "request.create" => {
             core.space()

@@ -983,7 +983,7 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
             || html.is_some())
     {
         return Err(
-            "mail_send accepts either `draftId` or inline `to`/`cc`/`bcc`/`subject`/`body`/`html`, not both"
+            "mail_send cannot combine `draftId` with inline `to`/`cc`/`bcc`/`subject`/`body`/`html`; update the draft with `mail_draft` first or omit `draftId`"
                 .to_owned(),
         );
     }
@@ -1157,12 +1157,17 @@ pub(crate) async fn execute_approved_send(
 ) -> Result<Value, String> {
     let account = resolve_account(core, str_param(arguments, "account"))?;
 
-    // Re-check Space boundary and Lethal-Trifecta egress taint at execution time (post-approval).
+    // Re-check Space boundary and hard mail egress blocks at execution time (post-approval).
     check_account_space_boundary(core, agent_id, &account)?;
     if let Some(aid) = agent_id {
-        core.space()
-            .taint()
-            .check_egress(aid, &format!("mail_send ({})", account.alias))?;
+        let vault_secrets = core.agent_vault().sensitive_secret_tokens();
+        core.space().taint().check_mail_egress(
+            aid,
+            &format!("mail_send ({})", account.alias),
+            arguments,
+            &vault_secrets,
+            true,
+        )?;
     }
 
     let draft_id = str_param(arguments, "draftId");
@@ -1414,9 +1419,20 @@ fn enforce_outbound_attachment_taint(
             core.space().taint().mark_org(aid, org_id);
         }
         check_account_space_boundary(core, Some(aid), account)?;
-        core.space()
-            .taint()
-            .check_egress(aid, &format!("{tool_name} ({})", account.alias))?;
+        if tool_name == "mail_send" {
+            let vault_secrets = core.agent_vault().sensitive_secret_tokens();
+            core.space().taint().check_mail_egress(
+                aid,
+                &format!("{tool_name} ({})", account.alias),
+                &json!({}),
+                &vault_secrets,
+                true,
+            )?;
+        } else {
+            core.space()
+                .taint()
+                .check_egress(aid, &format!("{tool_name} ({})", account.alias))?;
+        }
     } else if !loaded.touched_tainted_orgs.is_empty() {
         match &account.space_scope {
             MailSpaceScope::Home => {
