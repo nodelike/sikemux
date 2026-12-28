@@ -28,6 +28,10 @@
 //!                               scene with a host step and none of these signs in first
 //!   signed-out                  signs Antigravity out; its sign-in in a terminal asks for a
 //!                               code: 4821 signs it in, 0000 ends well but leaves it signed out
+//!   worked-in "NAME" CHATS MINUTES
+//!                               a repository Claude ran CHATS chats in before Sikemux came, the
+//!                               last one MINUTES ago
+//!   installer waits|fails       has the next agent's installer stay at its download, or stop
 //!   account "NAME" USED DAYS [EMAIL "ADVERTISED"]
 //!                               signs in one more Claude account called NAME with USED percent
 //!                               of its week gone, ending in DAYS, as EMAIL and going by ADVERTISED
@@ -291,16 +295,7 @@ fn main() -> anyhow::Result<()> {
             Account::start(&args.work, account)
         })
         .transpose()?;
-    let signs_in_at_step = steps.iter().any(|step| step.verb == "signed-in");
-    let mut world = World::start(
-        &args,
-        replies,
-        team,
-        asks,
-        &clock,
-        account,
-        signs_in_at_step,
-    )?;
+    let mut world = World::start(&args, replies, team, asks, &clock, account, &steps)?;
     if let Some(origin) = header("origin") {
         world.origin = Some(origin.text(0)?.to_owned());
     }
