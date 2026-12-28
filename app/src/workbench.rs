@@ -952,7 +952,7 @@ impl Workbench {
                 self.optimistic_front = None;
             } else {
                 self.pin_strip(self.chosen_host(), strip, tab);
-                self.set_optimistic_front(wanted, cx);
+                self.set_optimistic_front(wanted);
             }
         }
         if (known && !already_shown) || force_front {
