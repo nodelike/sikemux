@@ -1907,6 +1907,7 @@ async fn cloud_triggers_enforce_revocation_epochs_and_inactive_org_projects() {
                     last_synced_at: Some(1),
                     paused: false,
                     discoverable: false,
+                    pending_server_move: None,
                 });
             }
             Ok(())

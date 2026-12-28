@@ -34,6 +34,7 @@ fn make_org_link(org_id: &str, op_id: &str, state: OrgSyncState) -> OrgProjectLi
         last_synced_at: Some(100),
         paused: false,
         discoverable: false,
+        pending_server_move: None,
     }
 }
 

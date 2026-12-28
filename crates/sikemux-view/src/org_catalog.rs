@@ -108,6 +108,16 @@ fn default_git_permission() -> GitPermission {
     GitPermission::Read
 }
 
+/// View-only hint populated when a project's previous server access is `Revoked` while the user is
+/// signed into another dedicated server with no organization membership yet (org server move).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingOrgServerMove {
+    pub server_name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_approval: bool,
+}
+
 /// Link tying a local `ProjectInfo` to an authoritative org catalog project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -140,6 +150,10 @@ pub struct OrgProjectLink {
     pub discoverable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    /// Transient view hint set by Core when `org_sync_state` is `Revoked` and the user is signed
+    /// into a dedicated server without an organization yet. Always `None` on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_server_move: Option<PendingOrgServerMove>,
 }
 
 impl<'de> Deserialize<'de> for OrgProjectLink {
@@ -191,6 +205,8 @@ impl<'de> Deserialize<'de> for OrgProjectLink {
             discoverable: bool,
             #[serde(default)]
             paused: bool,
+            #[serde(default)]
+            pending_server_move: Option<PendingOrgServerMove>,
         }
 
         let raw = Raw::deserialize(deserializer)?;
@@ -222,6 +238,7 @@ impl<'de> Deserialize<'de> for OrgProjectLink {
             last_synced_at: raw.last_synced_at,
             discoverable: raw.discoverable,
             paused: raw.paused,
+            pending_server_move: raw.pending_server_move,
         })
     }
 }
@@ -233,6 +250,10 @@ impl OrgProjectLink {
 
     pub fn is_viewer(&self) -> bool {
         self.role == ProjectRole::Viewer || !self.can_write
+    }
+
+    pub fn is_pending_server_move(&self) -> bool {
+        self.org_sync_state == OrgSyncState::Revoked && self.pending_server_move.is_some()
     }
 
     pub fn is_explicit(&self) -> bool {

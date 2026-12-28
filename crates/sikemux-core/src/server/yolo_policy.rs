@@ -327,6 +327,21 @@ fn agent_project_and_cwd(core: &Core, agent_id: &str) -> Option<(Option<String>,
     agent.map(|a| (Some(a.project), a.cwd))
 }
 
+fn format_pending_server_list(
+    servers: &[sikemux_view::org_catalog::PendingOrgServerMove],
+) -> String {
+    match servers {
+        [] => String::new(),
+        [only] => only.server_name.clone(),
+        [first, second] => format!("{} or {}", first.server_name, second.server_name),
+        many => {
+            let mut names: Vec<&str> = many.iter().map(|s| s.server_name.as_str()).collect();
+            let last = names.pop().unwrap_or_default();
+            format!("{}, or {last}", names.join(", "))
+        }
+    }
+}
+
 /// Returns the reason an org-linked project must clamp autonomous modes to `WorkspaceWrite`
 /// (true Viewer role, explicit `can_write == false`, or revoked/archived link), or `None` for
 /// active Contributor/Lead and non-org projects.
@@ -343,6 +358,29 @@ pub(crate) fn org_project_clamp_reason(
         })?;
     let link = project.org_project.as_ref()?;
     if !link.is_active() {
+        if link.org_sync_state == OrgSyncState::Revoked {
+            let pending_servers =
+                super::org_catalog::sync::pending_server_moves_for_org(core, &link.org_id);
+            if !pending_servers.is_empty() {
+                let servers = format_pending_server_list(&pending_servers);
+                let needs_approval = pending_servers.iter().all(|s| s.pending_approval);
+                return Some(if needs_approval {
+                    format!(
+                        "Organization project \"{}\" is held to Safe because access on its previous server is revoked and your host is awaiting approval and organization membership on {servers}. Ask an admin to approve your host and add you on {servers} — your projects will reconnect automatically.",
+                        project.name
+                    )
+                } else {
+                    format!(
+                        "Organization project \"{}\" is held to Safe because access on its previous server is revoked and you are not in an organization on {servers} yet. Ask an admin to add you on {servers} — your projects will reconnect automatically.",
+                        project.name
+                    )
+                });
+            }
+            return Some(format!(
+                "Organization project \"{}\" access is revoked; agents are held to Safe. Ask an org admin to restore access or use \"Keep as my own\" to work locally.",
+                project.name
+            ));
+        }
         let state = match link.org_sync_state {
             OrgSyncState::Revoked => "revoked",
             OrgSyncState::Archived => "archived",

@@ -3921,6 +3921,7 @@ mod tests {
             last_synced_at: None,
             paused: false,
             discoverable: false,
+            pending_server_move: None,
         };
         assert!(viewer_link.is_viewer());
         core.workspaces()
@@ -5132,6 +5133,7 @@ mod tests {
             last_synced_at: None,
             paused: false,
             discoverable: true,
+            pending_server_move: None,
         };
         core.workspaces()
             .mutate_projects(|projects, _, _| {
