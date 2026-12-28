@@ -197,6 +197,7 @@ export function createApp(services: Services) {
         "authorization",
         "content-type",
         "if-none-match",
+        "range",
         "sentry-trace",
         "baggage",
         "x-page-proof",
@@ -204,7 +205,13 @@ export function createApp(services: Services) {
         "x-sikemux-auth",
         ...(services.extension?.extraCorsHeaders ?? []),
       ],
-      exposeHeaders: ["etag", "x-request-id"],
+      exposeHeaders: [
+        "accept-ranges",
+        "content-length",
+        "content-range",
+        "etag",
+        "x-request-id",
+      ],
       maxAge: 600,
     }),
   );

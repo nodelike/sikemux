@@ -899,7 +899,7 @@ export async function respondExternalRequest(
         throw badRequest("upload.sha256 does not match decoded contentBase64.");
       }
       let storedAs: string | null = null;
-      if (stash) {
+      if (stash?.hasKey) {
         const blobId = newId();
         await stash.write(
           blobId,

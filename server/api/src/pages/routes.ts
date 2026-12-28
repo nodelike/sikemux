@@ -1,3 +1,4 @@
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { Context } from "hono";
 import { Hono } from "hono";
 
@@ -162,9 +163,62 @@ function matchesEtag(header: string | undefined, etag: string): boolean {
     );
 }
 
+function parseByteRange(
+  header: string | undefined,
+): { start: number; end?: number } | "invalid" | undefined {
+  if (!header) return undefined;
+  const match = /^bytes=(\d+)-(\d*)$/i.exec(header.trim());
+  if (!match) return "invalid";
+  const start = Number(match[1]);
+  const end = match[2] ? Number(match[2]) : undefined;
+  if (!Number.isSafeInteger(start) || start < 0) return "invalid";
+  if (end !== undefined && (!Number.isSafeInteger(end) || end < start))
+    return "invalid";
+  return end !== undefined ? { start, end } : { start };
+}
+
+function signAssetDownloadToken(
+  key: Buffer,
+  pageId: string,
+  storedAs: string,
+  assetId: string,
+  expiresAt: number,
+): string {
+  const mac = createHmac("sha256", key)
+    .update(`${pageId}.${storedAs}.${assetId}.${expiresAt}`)
+    .digest("base64url");
+  return `${storedAs}.${expiresAt}.${mac}`;
+}
+
+function verifyAssetDownloadToken(
+  key: Buffer,
+  token: string,
+  pageId: string,
+  assetId: string,
+): { storedAs: string } | null {
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  const [storedAs, rawExp, mac] = parts;
+  if (!storedAs || !rawExp || !mac) return null;
+  if (!PAGE_ID.test(storedAs) || !/^\d+$/.test(rawExp)) return null;
+  const expiresAt = Number(rawExp);
+  if (!Number.isSafeInteger(expiresAt) || Date.now() >= expiresAt) return null;
+  const expected = createHmac("sha256", key)
+    .update(`${pageId}.${storedAs}.${assetId}.${rawExp}`)
+    .digest();
+  const provided = Buffer.from(mac, "base64url");
+  if (
+    provided.length !== expected.length ||
+    !timingSafeEqual(provided, expected)
+  )
+    return null;
+  return { storedAs };
+}
+
 /**
- * Pages hosts share: each one sealed with the key in its link, kept in the stash's encrypted file
- * store until the host stops it or it expires. A viewer proves it holds the link to read it.
+ * Pages hosts share: each one sealed with the key in its link, kept in object storage or the
+ * stash's encrypted file store until the host stops it or it expires. A viewer proves it holds the
+ * link to read it.
  */
 export function pageRoutes({
   database: { db },
@@ -172,6 +226,8 @@ export function pageRoutes({
   limiter,
   stash,
   log,
+  apiOrigin,
+  join,
   pageViews: providedViews,
   pagePreviewEnabled = true,
 }: Pick<
@@ -181,10 +237,16 @@ export function pageRoutes({
   | "limiter"
   | "stash"
   | "log"
+  | "apiOrigin"
+  | "join"
   | "pageViews"
   | "pagePreviewEnabled"
 >) {
   const views = providedViews ?? new PageViewBatcher(db, log, 0);
+  const assetTokenKey = createHash("sha256")
+    .update("sikemux-page-asset-download|v1|")
+    .update(join.privateKey.export({ format: "der", type: "pkcs8" }))
+    .digest();
   const asHost = requireIdentity(verifier, db, { accept: ["host"] });
   const asUploadingHost = requireIdentity(verifier, db, {
     accept: ["host"],
@@ -297,20 +359,93 @@ export function pageRoutes({
       async (c) => {
         const id = pageId(c);
         const asset = assetId(c);
+        const download = c.req.query("download");
+        if (download !== undefined) {
+          const verified = verifyAssetDownloadToken(
+            assetTokenKey,
+            download,
+            id,
+            asset,
+          );
+          if (!verified)
+            throw new ApiFailure(
+              403,
+              "forbidden",
+              "That asset download URL is invalid or expired.",
+            );
+          const row = await db
+            .selectFrom("pages")
+            .select("stored_as")
+            .where("id", "=", id)
+            .where("ended_at", "is", null)
+            .executeTakeFirst();
+          if (!row?.stored_as || row.stored_as !== verified.storedAs)
+            throw notFound("No page asset is shared under that link.");
+          const parsedRange = parseByteRange(c.req.header("range"));
+          if (parsedRange === "invalid")
+            return c.body(null, 416, { "cache-control": "private, no-store" });
+          const obj = await stored().readPageAsset(
+            row.stored_as,
+            asset,
+            parsedRange,
+            c.req.raw.signal,
+          );
+          if (c.req.raw.signal.aborted) {
+            await obj?.body.cancel().catch(() => {});
+            return new Response(null, { status: 499 });
+          }
+          if (!obj) throw notFound("No page asset is shared under that link.");
+          if (obj.status === 416) {
+            await obj.body.cancel().catch(() => {});
+            return c.body(null, 416, {
+              ...(obj.contentRange
+                ? { "content-range": obj.contentRange }
+                : {}),
+              "cache-control": "private, no-store",
+            });
+          }
+          const status = obj.status === 206 ? 206 : 200;
+          return c.body(obj.body, status, {
+            "content-type": "application/octet-stream",
+            "accept-ranges": "bytes",
+            ...(obj.size !== null
+              ? { "content-length": String(obj.size) }
+              : {}),
+            ...(obj.contentRange ? { "content-range": obj.contentRange } : {}),
+            "x-content-type-options": "nosniff",
+            "content-security-policy": "sandbox; default-src 'none'",
+            "cache-control": "private, no-store",
+          });
+        }
+
         const proof = c.req.header(PAGE_HEADERS.proof) ?? "";
         if (!HEX_64.test(proof))
           throw notFound("No page is shared under that link.");
         const page = await shownPage(db, id, proof);
-        const url = stored().presignPageAssetGet(
-          page.storedAs,
-          asset,
-          ASSET_GET_PRESIGN_SECONDS,
-        );
+        const store = stored();
+        if (!store.hasR2)
+          throw notFound("No page asset is shared under that link.");
+        const expiresAt = Date.now() + ASSET_GET_PRESIGN_SECONDS * 1000;
+        const url = store.hasDirectBrowserReads
+          ? store.presignPageAssetGet(
+              page.storedAs,
+              asset,
+              ASSET_GET_PRESIGN_SECONDS,
+            )
+          : `${apiOrigin}/v1/pages/${id}/assets/${encodeURIComponent(asset)}?download=${encodeURIComponent(
+              signAssetDownloadToken(
+                assetTokenKey,
+                id,
+                page.storedAs,
+                asset,
+                expiresAt,
+              ),
+            )}`;
         if (!url) throw notFound("No page asset is shared under that link.");
         return c.json(
           {
             url,
-            expiresAt: Date.now() + ASSET_GET_PRESIGN_SECONDS * 1000,
+            expiresAt,
           },
           200,
           {
@@ -355,7 +490,7 @@ export function pageRoutes({
             "cache-control": "private, no-store",
           });
         }
-        const stream = await stored().read(
+        const stream = await stored().readSealedPage(
           page.storedAs,
           c.get("log"),
           c.req.raw.signal,

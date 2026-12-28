@@ -38,7 +38,7 @@ import { Pusher } from "./push/send.ts";
 import { RelayAccess } from "./relay/access.ts";
 import { attachShares } from "./share/server.ts";
 import { StashFiles } from "./stash/files.ts";
-import { R2Client } from "./storage/r2.ts";
+import { createR2Client } from "./storage/r2.ts";
 import {
   dispatchDuePushReminders,
   purgePushReminders,
@@ -193,10 +193,21 @@ export async function startServer(
     log.warn(
       "RELAY_ACCESS_TOKEN is not set: the relay is refused every device it asks about",
     );
-  const r2 = config.r2 ? new R2Client(config.r2) : null;
+  const r2 = config.r2
+    ? await createR2Client(config.r2, {
+        required: config.featureStash,
+        onWarn: (message) => log.warn(message),
+      })
+    : null;
   if (r2)
     log.info(
-      { bucket: r2.bucket, region: r2.region, publicOrigin: r2.publicOrigin },
+      {
+        bucket: r2.bucket,
+        region: r2.region,
+        publicOrigin: r2.publicOrigin,
+        directBrowserReads: r2.directBrowserReads,
+        kms: r2.kmsKeyId !== null,
+      },
       "storing large blobs and update assets in S3-compatible object storage",
     );
   if (config.stash?.dir)
@@ -207,6 +218,14 @@ export async function startServer(
     log.warn(
       "STASH_DIR (or R2_*) and STASH_KEY are not set: the stash answers unavailable",
     );
+  const stash =
+    config.stash || r2
+      ? new StashFiles({
+          dir: config.stash?.dir ?? null,
+          key: config.stash?.key ?? null,
+          r2,
+        })
+      : null;
   if (!config.stashPreviewEnabled)
     log.info("STASH_PREVIEW_ENABLED is off: stash link previews are disabled");
   if (!config.featureHooks)
@@ -290,7 +309,7 @@ export async function startServer(
     join: config.join,
     places,
     relayAccessToken: config.relayAccessToken,
-    stash: config.stash ? new StashFiles({ ...config.stash, r2 }) : null,
+    stash,
     previews: openPreviews(log),
     pageViews,
     hookHosts,
@@ -355,6 +374,18 @@ export async function startServer(
       purgeTakenSignatures(database.db, log).catch((error: unknown) =>
         log.error({ err: error }, "purging expired auth signatures failed"),
       ),
+      ...(r2?.hasDynamicCredentials
+        ? [
+            r2
+              .refreshCredentials(false)
+              .catch((error: unknown) =>
+                log.error(
+                  { err: error },
+                  "proactive S3 IAM credential refresh failed",
+                ),
+              ),
+          ]
+        : []),
       sweepCloudState(database.db, r2, log).catch((error: unknown) =>
         log.error({ err: error }, "cloud state background sweep failed"),
       ),

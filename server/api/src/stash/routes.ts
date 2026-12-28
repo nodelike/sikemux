@@ -132,7 +132,7 @@ export function stashRoutes({
   const previewOptions = { previewEnabled: stashPreviewEnabled };
 
   const stored = (): StashFiles => {
-    if (!files)
+    if (!files || !files.hasKey)
       throw new ApiFailure(
         503,
         "unavailable",

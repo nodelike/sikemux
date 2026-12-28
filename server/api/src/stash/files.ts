@@ -192,25 +192,37 @@ function decryptedWebStream(
 export class StashFiles implements StashTarget {
   readonly dir: string | null;
   readonly r2: R2Client | null;
-  private readonly key: Buffer;
+  private readonly key: Buffer | null;
 
   constructor({
     dir = null,
-    key,
+    key = null,
     r2 = null,
   }: {
     dir?: string | null;
-    key: Buffer;
+    key?: Buffer | null;
     r2?: R2Client | null;
   }) {
     if (!dir && !r2)
       throw new Error("StashFiles needs a local directory or an R2 client");
+    if (dir && !key)
+      throw new Error("StashFiles needs a key when using a local directory");
     this.dir = dir;
     this.r2 = r2;
     this.key = key;
   }
 
+  get hasKey(): boolean {
+    return this.key !== null;
+  }
+
+  get hasDirectBrowserReads(): boolean {
+    return Boolean(this.r2?.directBrowserReads);
+  }
+
   private keyFor(id: string): Buffer {
+    if (!this.key)
+      throw new Error("No STASH_KEY is configured for server-encrypted files");
     return Buffer.from(
       hkdfSync("sha256", this.key, "", `sikemux-stash|${id}`, 32),
     );
@@ -423,15 +435,15 @@ export class StashFiles implements StashTarget {
   }
 
   /**
-   * Returns a short-lived R2 presigned GET URL for a client-sealed page stored in R2, or null when
-   * R2 is not configured or the page is a pre-migration encrypted copy still on local disk.
+   * Returns a short-lived presigned GET URL for a client-sealed page when the bucket supports
+   * direct browser fetches (e.g. Cloudflare R2 with CORS), or null to stream through the API.
    */
   async sealedPageUrl(
     id: string,
     expiresSeconds = PAGE_PRESIGN_SECONDS,
   ): Promise<string | null> {
     assertItemId(id);
-    if (!this.r2) return null;
+    if (!this.r2 || !this.r2.directBrowserReads) return null;
     if (this.dir) {
       const local = await stat(pathOf(this.dir, id)).catch(() => null);
       if (local?.isFile()) return null;
@@ -439,7 +451,7 @@ export class StashFiles implements StashTarget {
     return this.r2.presignGet(pageObjectKey(id), { expiresSeconds });
   }
 
-  /** Reads a client-sealed page stream directly from R2 if present, else falls back to `read`. */
+  /** Reads a client-sealed page stream directly from object storage if present, else falls back to `read`. */
   async readSealedPage(
     id: string,
     log: Logger,
@@ -456,7 +468,24 @@ export class StashFiles implements StashTarget {
         throw error;
       }
     }
+    if (!this.key) return null;
     return this.read(id, log, signal);
+  }
+
+  /** Streams a chunked-AEAD page asset object from S3/R2, with optional byte-range support. */
+  async readPageAsset(
+    id: string,
+    assetId: string,
+    range?: { start: number; end?: number },
+    signal?: AbortSignal,
+  ): Promise<R2Object | null> {
+    if (!this.r2 || signal?.aborted) return null;
+    try {
+      return await this.r2.get(pageAssetObjectKey(id, assetId), range, signal);
+    } catch (error) {
+      if (signal?.aborted) return null;
+      throw error;
+    }
   }
 
   /** The item's file, decrypted as it is read; null when there is none. A tampered file fails the stream at its end. */
