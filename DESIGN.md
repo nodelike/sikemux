@@ -96,18 +96,21 @@ made for other apps.
   close; opening lifts it back up as its rows come in. A filter opens every section that matches.
 - Plan limits live behind the bar-graph icon at the right end of the right rail's footer, never as
   a rail section. The icon wears the page icons' ink and never shows a level or a colour of its
-  own. Its popover lists one row per account: the agent's icon, then the account, then Session
-  and Week as a percent over the time to its refill, with no meters or bars. A model's own limit
-  shows there only as a red dot before the week from 90%. Header, rows and footer share one
-  margin on both sides. Accounts without limits wait behind a plain "N more accounts".
+  own. Its popover lists one row per account: the agent's icon, the account and its plan, then a
+  line for every limit it has: its name, a tick meter, the percent used and the time to its
+  refill. Meters are quiet ink, amber from 70% and red from 90%, and share one set of columns.
+  An account that holds resets says how many are left under its meters, with their kinds and the
+  first one's last day. Header, rows and footer share one margin on both sides. Accounts without
+  limits wait behind a plain "N more accounts".
 - An account goes by the name its agent gives for it and a masked email, "Sam · sam•••e@acme.com",
   beside the agent's own icon and never a face. With no such name the masked email stands alone;
   the agent's name shows only when neither is known. Percents beside an account are of the limit
   the chat's own model spends, and say "used" or "left".
 - Pressing a row turns the popover to that account, with "All accounts" as the way back: its
-  plan and whether new chats start there, every limit with the hour it refills, then on a sunken
-  ground at the foot the resets it holds. Timed windows refill; a reset refills one now. A used
-  reset holds for five seconds beside its Undo before it is sent, even with the popover closed.
+  plan and whether new chats start there, every limit over its meter with the hour it refills,
+  then on a sunken ground at the foot the resets it holds. Timed windows refill; a reset refills
+  one now. A used reset holds for five seconds beside its Undo before it is sent, even with the
+  popover closed.
 - Terminals live on the right rail's Terminals page, its icon dotted red when something
   failed: New terminal, Connect…, then PROCESSES (failed first), SHELLS and IN CHATS as one-line
   rows. IN CHATS is there only while a chat's Desk holds a terminal: the command it runs (else its

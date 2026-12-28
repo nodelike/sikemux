@@ -33,6 +33,14 @@
         { "scope": "Claude and GPT", "lasts": "7d", "used": 100, "refillsInMinutes": 6060 }
       ]
     },
-    { "provider": "codex", "name": "Codex", "advertised": "Edon Berisha", "email": "edon.berisha@acme.dev", "picked": true, "reason": "This account did not report subscription limits." }
+    { "provider": "codex", "name": "Codex", "advertised": "Edon Berisha", "email": "edon.berisha@acme.dev", "picked": true, "reason": "This account did not report subscription limits." },
+    {
+      "provider": "codex", "name": "Codex Studio", "advertised": "Acme Studio", "email": "studio@acme.dev", "tier": "Pro",
+      "windows": [
+        { "lasts": "5h", "used": 74, "refillsInMinutes": 96 },
+        { "lasts": "7d", "used": 41, "refillsInMinutes": 5400 }
+      ],
+      "resets": [{ "label": "Reset", "left": 3, "useByMinutes": 36000 }]
+    }
   ]
 }
