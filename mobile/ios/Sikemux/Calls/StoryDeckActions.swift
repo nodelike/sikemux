@@ -149,7 +149,7 @@ final class StoryDeckSession {
                 )
                 draft.sending = false
                 let handle = call.asker.name.replacingOccurrences(of: "@", with: "")
-                AwayNote.shown.offer(AwayNote(text: String(localized: "Sent to @\(handle), ask stays open")))
+                AwayNote.shown.offer(AwayNote(text: String(localized: "Sent to @\(handle)'s chat")))
                 Haptics.success()
                 onDone()
             } catch {

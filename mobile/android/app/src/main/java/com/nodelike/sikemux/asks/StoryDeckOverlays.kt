@@ -1,7 +1,6 @@
 package com.nodelike.sikemux.asks
 
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.platform.LocalUriHandler
 import com.nodelike.sikemux.browser.BrowserTakeoverSheet
 import com.nodelike.sikemux.browser.HandBack
 import com.nodelike.sikemux.core.AnswerCallParams
@@ -15,37 +14,13 @@ internal fun StoryDeckOverlays(
     store: CallStore,
     core: String,
     call: PersonCall,
-    crew: AskCrew,
-    whyOpen: Boolean,
     snoozeOpen: Boolean,
     takeoverOpen: Boolean,
     frontTab: CallFront.Tab?,
-    onDismissWhy: () -> Unit,
     onDismissSnooze: () -> Unit,
     onDismissTakeover: () -> Unit,
     onDismissFrontTab: () -> Unit,
-    onOpenChat: (core: String, agentId: String) -> Unit,
-    onOpenArtifact: (core: String, pageId: String, title: String) -> Unit,
 ) {
-    val uriHandler = LocalUriHandler.current
-    if (whyOpen) {
-        StoryWhySheet(
-            call = call,
-            crew = crew,
-            onOpenLink = { url ->
-                openAskLink(url, uriHandler) { pageId ->
-                    onDismissWhy()
-                    onOpenArtifact(core, pageId, "")
-                }
-            },
-            onOpenAgent = { agentId ->
-                onDismissWhy()
-                onOpenChat(core, agentId)
-            },
-            onOpenArtifact = { pageId, title -> onOpenArtifact(core, pageId, title) },
-            onDismiss = onDismissWhy,
-        )
-    }
     if (snoozeOpen) {
         AskSnoozeSheet(
             store = store,

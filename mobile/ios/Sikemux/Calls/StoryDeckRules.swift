@@ -1,11 +1,5 @@
 import Foundation
 
-enum DeckComposerMode: Equatable {
-    case withPick
-    case offerPick
-    case plainNoteOnly
-}
-
 struct DeckDecisionRecord: Identifiable, Equatable {
     let id: String
     let core: String
@@ -21,6 +15,14 @@ struct StoryDeckQuestion: Equatable {
     let inlinePick: String?
     let inlineAgainst: String?
     let extraLines: [String]
+}
+
+/// What an ask says between its question and its choices.
+struct StoryDeckContext: Equatable {
+    let lines: [String]
+    let against: [String]
+
+    var isEmpty: Bool { lines.isEmpty && against.isEmpty }
 }
 
 enum StoryDeckRules {
@@ -53,34 +55,45 @@ enum StoryDeckRules {
         return short.map { String(localized: "Go with \($0)") } ?? CallWords.goWithThis
     }
 
-    static func composerMode(_ call: PersonCall, explicitChoice: [String]) -> DeckComposerMode {
-        if !explicitChoice.isEmpty { return .withPick }
-        if pickOption(call) != nil { return .offerPick }
-        return .plainNoteOnly
-    }
-
-    static func composerHint(_ call: PersonCall, mode: DeckComposerMode) -> String {
+    static func composerHint(_ call: PersonCall) -> String {
         let handle = call.asker.name.replacingOccurrences(of: "@", with: "")
-        switch mode {
-        case .withPick: return String(localized: "Add a note for @\(handle)…")
-        case .offerPick, .plainNoteOnly: return String(localized: "Write your own answer or note…")
-        }
+        return String(localized: "Answer @\(handle), or ask in chat…")
     }
 
-    static func composerFooterNote(_ mode: DeckComposerMode, hasText: Bool, hasFiles: Bool) -> String {
-        switch mode {
-        case .withPick:
-            return (hasText || hasFiles)
-                ? String(localized: "Sends your pick and note")
-                : String(localized: "Sends your pick")
-        case .offerPick, .plainNoteOnly:
-            return String(localized: "Note only, approves nothing")
-        }
+    /// The evidence whose picture stands in for an artifact at the top of the card.
+    static func leadEvidence(_ call: PersonCall) -> CallEvidence? {
+        guard CallWords.pages(call).isEmpty, !call.options.contains(where: { $0.picture != nil }) else { return nil }
+        return (call.evidence ?? []).first { $0.picture != nil }
+    }
+
+    /// What led to the ask and the case against it. A host that leaves these in the question has them read out of it.
+    static func context(_ call: PersonCall, parsed: StoryDeckQuestion) -> StoryDeckContext {
+        var lines: [String] = []
+        if parsed.heading != nil, let body = parsed.body { lines.append(body) }
+        lines += parsed.extraLines
+        if pickOption(call) == nil, let why = parsed.inlinePick { lines.append(why) }
+        if let context = call.context { lines.append(context) }
+        if let brief = call.brief { lines += [brief.tried, brief.shows, brief.cannotUndo] }
+        let lead = leadEvidence(call)
+        lines += (call.evidence ?? []).filter { $0.what != lead?.what }.map(\.what)
+        let against = [parsed.inlineAgainst, call.against].compactMap { $0 }
+        return StoryDeckContext(lines: paragraphs(lines), against: paragraphs(against))
+    }
+
+    /// The line under a choice: its own, else the reason the question gave for the pick.
+    static func detail(_ option: CallOption, in call: PersonCall, parsed: StoryDeckQuestion) -> String? {
+        let own = option.detail.flatMap { paragraphs([$0]).first }
+        return own ?? (call.pick == option.id ? parsed.inlinePick.flatMap { paragraphs([$0]).first } : nil)
+    }
+
+    private static func paragraphs(_ blocks: [String]) -> [String] {
+        var seen = Set<String>()
+        return blocks.flatMap { $0.split(whereSeparator: \.isNewline) }
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
     private static let shortHeadingMaxChars = 85
-    private static let truncatedBodyHintChars = 120
-    private static let longOptionLabelChars = 52
     private static let headingPrefix = "^#{1,6}\\s+"
     private static let inlinePickPrefix =
         "^(?:\\*{1,2}|#{1,6}\\s*)?(?:why this pick|pick|why|recommendation)\\s*[:.\\-—–]\\s*(?:\\*{1,2}\\s*)?"
@@ -152,36 +165,6 @@ enum StoryDeckRules {
             inlineAgainst: againstLines.isEmpty ? nil : againstLines.joined(separator: "\n"),
             extraLines: extraLines
         )
-    }
-
-    static func whyPreview(_ call: PersonCall, parsed: StoryDeckQuestion? = nil) -> String? {
-        let info = parsed ?? parseQuestion(call)
-        let pickDetail = pickOption(call)?.detail?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil
-        let candidate =
-            pickDetail
-            ?? info.inlinePick
-            ?? call.context?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil
-            ?? call.brief?.shows.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil
-            ?? info.inlineAgainst
-            ?? call.against?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil
-            ?? info.extraLines.first
-        return candidate.map(plainText)?.nonEmptyOrNil
-    }
-
-    static func hasWhyContent(_ call: PersonCall, parsed: StoryDeckQuestion? = nil) -> Bool {
-        let info = parsed ?? parseQuestion(call)
-        if let context = call.context, !context.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
-        if let against = call.against, !against.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
-        if let action = call.action, !action.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
-        if call.brief != nil { return true }
-        if !(call.evidence ?? []).isEmpty { return true }
-        if info.inlinePick != nil || info.inlineAgainst != nil || !info.extraLines.isEmpty { return true }
-        if let body = info.body, plainText(body).count > truncatedBodyHintChars { return true }
-        if info.heading != nil, info.body != nil, !call.options.isEmpty { return true }
-        return call.options.contains { option in
-            !(option.detail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                || option.label.count > longOptionLabelChars
-        }
     }
 
     static func optionLetter(_ index: Int) -> String {

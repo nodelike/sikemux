@@ -17,7 +17,6 @@ struct StoryDeckView: View {
 
     @State private var currentIndex = 0
     @State private var jumpedToInitial = false
-    @State private var whyOpen = false
     @State private var snoozeOpen = false
     @State private var takeoverOpen = false
     @State private var frontTab: CallFront.Tab?
@@ -42,6 +41,7 @@ struct StoryDeckView: View {
         let deck = StoryDeckSession.shared
         VStack(spacing: 0) {
             AwayNoteView()
+                .padding(.horizontal, 16)
             if let item = currentItem {
                 let core = item.core
                 let call = item.call
@@ -138,19 +138,12 @@ struct StoryDeckView: View {
             }
         }
         .onChange(of: currentItem?.id) { _, _ in
-            whyOpen = false
             snoozeOpen = false
             takeoverOpen = false
             frontTab = nil
         }
         .onDisappear {
             StoryDeckSession.shared.flushPending()
-        }
-        .sheet(shown: $whyOpen) {
-            if let item = currentItem {
-                StoryWhySheet(core: item.core, call: item.call) { whyOpen = false }
-                    .opensCallLinks(core: item.core, leaving: { whyOpen = false }, failed: { failure = $0 })
-            }
         }
         .sheet(shown: $snoozeOpen) {
             if let item = currentItem {
@@ -258,18 +251,33 @@ struct StoryDeckView: View {
                             },
                             onSnooze: { snoozeOpen = true }
                         )
-                        StoryDeckHero(
-                            core: core, call: call, explicitChoice: draft.explicitChosen, canAnswer: canAnswer,
-                            onTakeOverTab: { takeoverOpen = true }, onOpenFrontTab: { tab in frontTab = tab },
-                            onSelectOption: { optionId in
-                                Haptics.select()
-                                draft.chooseExplicit(optionId, in: call)
-                            }
-                        )
-                        let hasTiles = !call.options.isEmpty
-                        questionSection(parsed: parsed, callCrew: callCrew, headlineOnly: hasTiles)
-                        if hasTiles { optionsGroup(call: call, draft: draft, canAnswer: canAnswer) }
-                        if StoryDeckRules.hasWhyContent(call, parsed: parsed) { whyRow(call: call, parsed: parsed) }
+                        questionSection(parsed: parsed, callCrew: callCrew).padding(.top, -2)
+                        if StoryDeckHero.shows(call) {
+                            StoryDeckHero(
+                                core: core, call: call, explicitChoice: draft.explicitChosen, canAnswer: canAnswer,
+                                onTakeOverTab: { takeoverOpen = true }, onOpenFrontTab: { tab in frontTab = tab },
+                                onSelectOption: { optionId in
+                                    Haptics.select()
+                                    draft.chooseExplicit(optionId, in: call)
+                                }
+                            )
+                        }
+                        let context = StoryDeckRules.context(call, parsed: parsed)
+                        let action = call.action?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !context.isEmpty || action?.isEmpty == false {
+                            StoryDeckContextBlock(
+                                context: context, action: action?.isEmpty == false ? action : nil, crew: callCrew
+                            )
+                            .padding(.top, 2)
+                        }
+                        if !call.options.isEmpty {
+                            StoryDeckChoices(
+                                call: call, parsed: parsed, chosen: draft.explicitChosen,
+                                enabled: canAnswer && !draft.sending, crew: callCrew,
+                                onChoose: { draft.chooseExplicit($0, in: call) }
+                            )
+                            .padding(.top, 2)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -285,131 +293,13 @@ struct StoryDeckView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func questionSection(parsed: StoryDeckQuestion, callCrew: Crew?, headlineOnly: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if let heading = parsed.heading {
-                CallMarksText(
-                    line: heading,
-                    strong: palette.ink,
-                    size: 17.5,
-                    weight: .semibold,
-                    tracking: -0.25,
-                    lineSpacing: 2,
-                    color: palette.ink,
-                    crew: callCrew,
-                    maxLines: 2
-                )
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if let body = parsed.body, !(headlineOnly && parsed.heading != nil) {
-                let hasHeading = parsed.heading != nil
-                CallMarksText(
-                    line: body,
-                    strong: palette.ink,
-                    size: hasHeading ? 13.5 : 15.5,
-                    weight: hasHeading ? .regular : .semibold,
-                    tracking: hasHeading ? 0 : -0.15,
-                    lineSpacing: 2,
-                    color: hasHeading ? palette.secondary : palette.ink,
-                    crew: callCrew,
-                    maxLines: hasHeading ? 2 : 3
-                )
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
+    private func questionSection(parsed: StoryDeckQuestion, callCrew: Crew?) -> some View {
+        let asked = parsed.heading ?? parsed.body ?? ""
+        return CallMarksText(
+            line: asked, strong: palette.ink, size: 17.5, weight: .semibold, tracking: -0.25, lineSpacing: 2,
+            color: palette.ink, crew: callCrew
+        )
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func optionsGroup(call: PersonCall, draft: CallDraft, canAnswer: Bool) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        return VStack(spacing: 0) {
-            ForEach(Array(call.options.enumerated()), id: \.element.id) { index, option in
-                if index > 0 {
-                    Rectangle().fill(palette.border).frame(height: 1)
-                }
-                optionRow(index: index, option: option, call: call, draft: draft, canAnswer: canAnswer)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .background(shape.fill(palette.composer))
-        .clipShape(shape)
-        .overlay(shape.strokeBorder(palette.border, lineWidth: 1))
-    }
-
-    private func optionRow(
-        index: Int,
-        option: CallOption,
-        call: PersonCall,
-        draft: CallDraft,
-        canAnswer: Bool
-    ) -> some View {
-        let on = draft.explicitChosen.contains(option.id)
-        return Button {
-            Haptics.select()
-            draft.chooseExplicit(option.id, in: call)
-        } label: {
-            HStack(spacing: 11) {
-                CallChoiceMark(on: on)
-                Text(
-                    "\(StoryDeckRules.optionLetter(index)) · \(option.label.trimmingCharacters(in: .whitespacesAndNewlines))"
-                )
-                .font(Theme.ui(14.5))
-                .foregroundStyle(palette.ink)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                if call.pick == option.id {
-                    HStack(spacing: 4) {
-                        ChiefMark(size: 11, color: palette.accent)
-                        Text(CallWords.pick)
-                    }
-                    .font(Theme.ui(11.5, .medium))
-                    .foregroundStyle(palette.accent)
-                    .fixedSize()
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(palette.accentSoft))
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .background(on ? palette.active : Color.clear)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!canAnswer || draft.sending)
-    }
-
-    private func whyRow(call: PersonCall, parsed: StoryDeckQuestion) -> some View {
-        let preview = StoryDeckRules.whyPreview(call, parsed: parsed)
-        let isPick = parsed.inlinePick != nil || call.pick != nil
-        let fallback =
-            (call.against != nil || parsed.inlineAgainst != nil) ? "Why and against" : "Why it came up"
-        return Button {
-            Haptics.select()
-            whyOpen = true
-        } label: {
-            HStack(spacing: 8) {
-                Text(isPick ? "PICK" : "WHY")
-                    .font(Theme.ui(11.5, .semibold))
-                    .foregroundStyle(palette.live)
-                    .fixedSize()
-                Text(preview ?? fallback)
-                    .font(Theme.ui(13))
-                    .foregroundStyle(palette.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                IconView(icon: Icons.chevron, size: 12)
-                    .foregroundStyle(palette.tertiary)
-                    .fixedSize()
-            }
-            .padding(.horizontal, 4)
-            .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PressFade())
     }
 
     private func commitPrimary(

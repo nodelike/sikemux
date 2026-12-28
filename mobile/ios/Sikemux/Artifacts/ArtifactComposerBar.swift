@@ -86,8 +86,9 @@ struct ArtifactComposerBar: View {
                     problem: activeProblem ?? (isOpen ? nil : CallWords.notConnected),
                     busy: sending,
                     enabled: isOpen,
-                    topStrip: AnyView(
-                        artifactContextChip(hasLinkedCall: target.linkedCall != nil, olderVersion: olderVersion))
+                    topStrip: olderVersion.map {
+                        AnyView(olderVersionChip($0, hasLinkedCall: target.linkedCall != nil))
+                    }
                 )
             }
             .background(palette.ground)
@@ -103,36 +104,24 @@ struct ArtifactComposerBar: View {
         }
     }
 
-    private func artifactContextChip(hasLinkedCall: Bool, olderVersion: Int?) -> some View {
+    private func olderVersionChip(_ version: Int, hasLinkedCall: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        let isOlder = olderVersion != nil
-        let label: String =
-            if let olderVersion {
-                hasLinkedCall
-                    ? String(localized: "Commenting on v\(olderVersion), ask stays open")
-                    : String(localized: "Commenting on v\(olderVersion)")
-            } else {
-                hasLinkedCall
-                    ? String(localized: "On this artifact, ask stays open")
-                    : String(localized: "On this artifact")
-            }
-        let ink = isOlder ? palette.warn : palette.secondary
-        let fill = isOlder ? palette.warn.opacity(0.14) : palette.raised
-        let stroke = isOlder ? palette.warn.opacity(0.32) : palette.border
+        let label =
+            hasLinkedCall
+            ? String(localized: "Commenting on v\(version), ask stays open")
+            : String(localized: "Commenting on v\(version)")
         return HStack {
             HStack(spacing: 5) {
-                if isOlder {
-                    IconView(icon: Icons.history, size: 12)
-                }
+                IconView(icon: Icons.history, size: 12)
                 Text(label)
                     .font(Theme.ui(11.5, .medium))
                     .monospacedDigit()
             }
-            .foregroundStyle(ink)
+            .foregroundStyle(palette.warn)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(shape.fill(fill))
-            .overlay(shape.strokeBorder(stroke, lineWidth: 1))
+            .background(shape.fill(palette.warn.opacity(0.14)))
+            .overlay(shape.strokeBorder(palette.warn.opacity(0.32), lineWidth: 1))
             Spacer(minLength: 4)
         }
         .padding(.horizontal, 4)

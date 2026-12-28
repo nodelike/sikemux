@@ -1,29 +1,13 @@
 package com.nodelike.sikemux.asks
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.chat.composer.AskInChat
 import com.nodelike.sikemux.chat.composer.ComposerDraft
 import com.nodelike.sikemux.chat.composer.ComposerFocus
 import com.nodelike.sikemux.chat.composer.DraftReplyComposer
@@ -31,11 +15,6 @@ import com.nodelike.sikemux.chat.composer.ephemeralComposerDraft
 import com.nodelike.sikemux.core.AnswerCallParams
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.PersonCall
-import com.nodelike.sikemux.design.BrandMark
-import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.SikemuxRadius
-import com.nodelike.sikemux.design.SikemuxSpace
-import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
 import com.nodelike.sikemux.voice.DictationTarget
 
@@ -50,8 +29,7 @@ internal fun StoryDeckComposer(
     onEngagedChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    val mode = remember(call, draft.explicitChosen) { StoryDeckRules.composerMode(call, draft.explicitChosen) }
-    val hint = remember(call, mode) { StoryDeckRules.composerHint(call, mode) }
+    val hint = remember(call) { StoryDeckRules.composerHint(call) }
 
     val scope = rememberCoroutineScope()
     val composerDraft = remember(call.id) { ephemeralComposerDraft(scope).also { it.write(draft.typed) } }
@@ -65,11 +43,9 @@ internal fun StoryDeckComposer(
 
     val hasText = composerDraft.text.isNotBlank()
     val hasFiles = composerDraft.attachments.isNotEmpty()
-    val hasWordsOrPick = composerCanSubmit(mode, hasText)
-    val canSend = canAnswer && !draft.sending && hasWordsOrPick
-    val footerNote = remember(mode, hasText, hasFiles) { StoryDeckRules.composerFooterNote(mode, hasText, hasFiles) }
-
-    var engaged by remember(call.id) { mutableStateOf(false) }
+    val hasWordsOrPick = hasText || draft.explicitChosen.isNotEmpty()
+    val open = canAnswer && !draft.sending
+    val canSend = open && hasWordsOrPick
 
     DraftReplyComposer(
         draft = composerDraft,
@@ -83,7 +59,6 @@ internal fun StoryDeckComposer(
                 core = core,
                 call = call,
                 draft = draft,
-                mode = mode,
                 canAnswer = canAnswer,
                 hasWordsOrPick = hasWordsOrPick,
                 composerDraft = composerDraft,
@@ -96,47 +71,32 @@ internal fun StoryDeckComposer(
         enabled = canAnswer,
         allowSendTapWhenDim = hasFiles && !canSend && canAnswer,
         hostFiles = hostFiles,
-        footerNote = footerNote,
-        onEngagedChange = {
-            engaged = it
-            onEngagedChange(it)
-        },
+        onEngagedChange = onEngagedChange,
         onDictationKept = { store.edit(call.id) { it.copy(typed = composerDraft.text) } },
-        topStrip = {
-            StoryComposerBindingStrip(
-                call = call,
-                mode = mode,
-                offersPick = engaged,
-                explicitChoice = draft.explicitChosen,
-                onBindPick = { optionId ->
-                    Haptics.select()
-                    store.edit(call.id) { it.chooseExplicit(optionId, call) }
-                },
-                onDropPick = {
-                    Haptics.select()
-                    store.edit(call.id) { it.clearExplicit() }
-                },
-            )
-        },
+        askInChat =
+            AskInChat(enabled = open && (hasText || hasFiles)) {
+                // Puts the words in the asker's chat and leaves the ask open.
+                store.deck.sendNoteWithoutApproving(
+                    core = core,
+                    call = call,
+                    text = composerDraft.text,
+                    attachments = composerDraft.attachments,
+                    onDone = {
+                        composerDraft.clear()
+                        focus.clear()
+                    },
+                    onError = {},
+                )
+            },
         modifier = modifier,
     )
 }
-
-private fun composerCanSubmit(
-    mode: DeckComposerMode,
-    hasText: Boolean,
-): Boolean =
-    when (mode) {
-        DeckComposerMode.WithPick -> true
-        else -> hasText
-    }
 
 private fun dispatchDeckSend(
     store: CallStore,
     core: String,
     call: PersonCall,
     draft: CallDraft,
-    mode: DeckComposerMode,
     canAnswer: Boolean,
     hasWordsOrPick: Boolean,
     composerDraft: ComposerDraft,
@@ -154,132 +114,26 @@ private fun dispatchDeckSend(
         Haptics.errorReject()
         return
     }
-    when (mode) {
-        DeckComposerMode.WithPick -> {
-            val chosen = draft.explicitChosen
-            val params =
-                if (call.multi == true) {
-                    AnswerCallParams(id = call.id, options = chosen, note = trimmed.ifEmpty { null })
-                } else {
-                    AnswerCallParams(id = call.id, option = chosen.firstOrNull(), note = trimmed.ifEmpty { null })
-                }
-            val chosenLabel =
-                chosen.firstOrNull()?.let { id -> call.options.firstOrNull { it.id == id }?.label } ?: "Answered"
-            val summary = "Picked: $chosenLabel"
-            composerDraft.clear()
-            focus.clear()
-            if (StoryDeckRules.answersWithUndo(call)) {
-                store.deck.commitWithUndo(core, call, params, summary, files)
-            } else {
-                store.deck.recordImmediateDecision(core, call, summary)
-                store.answer(core, call, params, files)
-            }
-        }
-        DeckComposerMode.OfferPick, DeckComposerMode.PlainNoteOnly -> {
-            val params = AnswerCallParams(id = call.id, words = trimmed)
-            composerDraft.clear()
-            focus.clear()
-            store.deck.commitWithUndo(core, call, params, "Sent note", files)
-        }
+    composerDraft.clear()
+    focus.clear()
+    val chosen = draft.explicitChosen
+    if (chosen.isEmpty()) {
+        val summary = "Sent your answer to @${call.asker.name.removePrefix("@")}"
+        store.deck.commitWithUndo(core, call, AnswerCallParams(id = call.id, words = trimmed), summary, files)
+        return
     }
-}
-
-@Composable
-private fun StoryComposerBindingStrip(
-    call: PersonCall,
-    mode: DeckComposerMode,
-    offersPick: Boolean,
-    explicitChoice: List<String>,
-    onBindPick: (String) -> Unit,
-    onDropPick: () -> Unit,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val shape = RoundedCornerShape(SikemuxRadius.chip)
-    when (mode) {
-        DeckComposerMode.WithPick -> {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = SikemuxSpace.s1, vertical = SikemuxSpace.s0),
-            ) {
-                BoundPickChip(
-                    call = call,
-                    explicitChoice = explicitChoice,
-                    onDropPick = onDropPick,
-                )
-            }
+    val params =
+        if (call.multi == true) {
+            AnswerCallParams(id = call.id, options = chosen, note = trimmed.ifEmpty { null })
+        } else {
+            AnswerCallParams(id = call.id, option = chosen.firstOrNull(), note = trimmed.ifEmpty { null })
         }
-        DeckComposerMode.OfferPick -> {
-            val pick = StoryDeckRules.pickOption(call)?.takeIf { offersPick } ?: return
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = SikemuxSpace.s1, vertical = SikemuxSpace.s0),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
-                    modifier =
-                        Modifier
-                            .clip(shape)
-                            .background(palette.raised)
-                            .border(1.dp, palette.borderStrong, shape)
-                            .clickable(role = Role.Button) { onBindPick(pick.id) }
-                            .padding(horizontal = SikemuxSpace.s2, vertical = 4.dp),
-                ) {
-                    BrandMark(vector = PhoneIcons.Plus, size = 11.dp, tint = palette.secondary)
-                    Text(
-                        text = "Add pick: ${StoryDeckRules.shortLabel(pick)}",
-                        style = typography.ui(12f, FontWeight.Medium),
-                        color = palette.secondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-        DeckComposerMode.PlainNoteOnly -> Unit
-    }
-}
-
-@Composable
-private fun BoundPickChip(
-    call: PersonCall,
-    explicitChoice: List<String>,
-    onDropPick: () -> Unit,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val shape = RoundedCornerShape(SikemuxRadius.chip)
-    val label =
-        explicitChoice
-            .mapNotNull { id -> call.options.firstOrNull { it.id == id }?.let(StoryDeckRules::shortLabel) }
-            .joinToString(", ")
-            .ifEmpty { "Selected" }
-    val text = "With pick: $label"
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
-        modifier =
-            Modifier
-                .clip(shape)
-                .background(palette.accentSoft)
-                .border(1.dp, palette.accent.copy(alpha = 0.55f), shape)
-                .padding(horizontal = SikemuxSpace.s2, vertical = 4.dp),
-    ) {
-        Text(
-            text = text,
-            style = typography.ui(12f, FontWeight.SemiBold),
-            color = palette.accent,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        BrandMark(
-            vector = PhoneIcons.Close,
-            size = 11.dp,
-            tint = palette.accent,
-            contentDescription = "Drop pick",
-            modifier =
-                Modifier.size(16.dp).clickable(role = Role.Button, onClick = onDropPick).padding(2.dp),
-        )
+    val chosenLabel = call.options.firstOrNull { it.id == chosen.first() }?.label ?: "Answered"
+    val summary = "Picked: $chosenLabel"
+    if (StoryDeckRules.answersWithUndo(call)) {
+        store.deck.commitWithUndo(core, call, params, summary, files)
+    } else {
+        store.deck.recordImmediateDecision(core, call, summary)
+        store.answer(core, call, params, files)
     }
 }

@@ -44,6 +44,13 @@ import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
 
+/** Whether [call] has anything to show between its question and its context. */
+internal fun heroShows(call: PersonCall): Boolean {
+    val front = call.front?.takeUnless { it is CallFront.Tab && CallWords.isInternalPageUrl(it.url) }
+    return call.tab != null || front != null || call.link != null || CallWords.pages(call).isNotEmpty() ||
+        call.options.any { !it.picture.isNullOrBlank() } || StoryDeckRules.leadEvidence(call) != null
+}
+
 @Composable
 internal fun StoryDeckHero(
     hub: Hub,
@@ -63,7 +70,7 @@ internal fun StoryDeckHero(
     val tab = call.tab
     val front = call.front?.takeUnless { it is CallFront.Tab && CallWords.isInternalPageUrl(it.url) }
     val picturedOptions = remember(call.options) { call.options.filter { !it.picture.isNullOrBlank() } }
-    val evidencePictures = remember(call.evidence) { call.evidence.orEmpty().filter { !it.picture.isNullOrBlank() } }
+    val leadEvidence = remember(call) { StoryDeckRules.leadEvidence(call) }
     val pages = remember(call.page, call.morePages) { CallWords.pages(call) }
 
     if (tab != null) {
@@ -109,8 +116,8 @@ internal fun StoryDeckHero(
                     onOpenArtifact = onOpenArtifact,
                 )
             }
-            evidencePictures.isNotEmpty() -> {
-                val first = evidencePictures.first()
+            leadEvidence != null -> {
+                val first = leadEvidence
                 first.picture?.let { path ->
                     Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1)) {
                         CallHostPicture(core = core, path = path, description = first.what, hostFiles = hostFiles)

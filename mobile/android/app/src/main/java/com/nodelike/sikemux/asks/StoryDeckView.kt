@@ -70,7 +70,6 @@ fun StoryDeckView(
     val nowMs = rememberDeckClock()
 
     var currentIndex by remember(initialCallId) { mutableIntStateOf(0) }
-    var whyOpen by remember { mutableStateOf(false) }
     var snoozeOpen by remember { mutableStateOf(false) }
     var takeoverOpen by remember { mutableStateOf(false) }
     var frontTab by remember { mutableStateOf<CallFront.Tab?>(null) }
@@ -92,7 +91,6 @@ fun StoryDeckView(
     DisposableEffect(store) { onDispose { store.deck.flushPending() } }
     LaunchedEffect(currentAsk?.key) {
         currentAsk?.let { store.see(it.core, it.call) }
-        whyOpen = false
         snoozeOpen = false
         takeoverOpen = false
         frontTab = null
@@ -157,7 +155,6 @@ fun StoryDeckView(
                     currentIndex = target
                 }
             },
-            onOpenWhy = { whyOpen = true },
             onOpenSnooze = { snoozeOpen = true },
             onOpenTakeover = { takeoverOpen = true },
             onOpenFrontTab = { frontTab = it },
@@ -183,17 +180,12 @@ fun StoryDeckView(
             store = store,
             core = core,
             call = call,
-            crew = crew,
-            whyOpen = whyOpen,
             snoozeOpen = snoozeOpen,
             takeoverOpen = takeoverOpen,
             frontTab = frontTab,
-            onDismissWhy = { whyOpen = false },
             onDismissSnooze = { snoozeOpen = false },
             onDismissTakeover = { takeoverOpen = false },
             onDismissFrontTab = { frontTab = null },
-            onOpenChat = onOpenChat,
-            onOpenArtifact = onOpenArtifact,
         )
     }
 }
@@ -263,7 +255,6 @@ private fun DeckCardHost(
     canAnswer: Boolean,
     hostFiles: HostFiles?,
     onStoryTap: (fraction: Float) -> Unit,
-    onOpenWhy: () -> Unit,
     onOpenSnooze: () -> Unit,
     onOpenTakeover: () -> Unit,
     onOpenFrontTab: (CallFront.Tab) -> Unit,
@@ -303,7 +294,6 @@ private fun DeckCardHost(
                 Haptics.select()
                 store.edit(call.id) { it.chooseExplicit(optionId, call) }
             },
-            onOpenWhy = onOpenWhy,
             onOpenSnooze = onOpenSnooze,
             onOpenChat = { onOpenChat(core, CallWords.desk(call)) },
             onOpenAgent = { agentId -> onOpenChat(core, agentId) },

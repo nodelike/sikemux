@@ -19,10 +19,18 @@ struct StoryDeckHero: View {
 
     private var pages: [PageRef] { CallWords.pages(call) }
 
-    private var visibleFront: CallFront? {
+    private var visibleFront: CallFront? { Self.visibleFront(call) }
+
+    private static func visibleFront(_ call: PersonCall) -> CallFront? {
         guard let front = call.front else { return nil }
         if case .tab(let tab) = front, CallWords.isInternalPageUrl(tab.url) { return nil }
         return front
+    }
+
+    /// Whether `call` has anything to show between its question and its context.
+    static func shows(_ call: PersonCall) -> Bool {
+        call.tab != nil || visibleFront(call) != nil || call.link != nil || !CallWords.pages(call).isEmpty
+            || call.options.contains { $0.picture != nil } || StoryDeckRules.leadEvidence(call) != nil
     }
 
     var body: some View {
@@ -37,7 +45,7 @@ struct StoryDeckHero: View {
                     visualOptionsHero
                 } else if !pages.isEmpty {
                     PageCard(core: core, pages: pages, subtitle: CallWords.artifactSubtitle(call))
-                } else if let firstEvidence = (call.evidence ?? []).first(where: { $0.picture != nil }) {
+                } else if let firstEvidence = StoryDeckRules.leadEvidence(call) {
                     VStack(alignment: .leading, spacing: 6) {
                         CallPicture(core: core, path: firstEvidence.picture, whole: true)
                             .frame(height: 164)
