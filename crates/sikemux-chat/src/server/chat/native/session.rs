@@ -945,12 +945,16 @@ pub async fn run<B: Backend>(
         stalled: stalled_tx,
         broken: broken_rx,
         sink: telling,
+        pending_permission_mode: None,
     };
     rotation::runs_on(&running.chat, running.footing());
     running.opened(replay).await;
     let mut deferred = VecDeque::new();
     let mut pending_permission_sync: Option<tokio::time::Instant> = None;
     let end = loop {
+        if !running.chat.prompted() {
+            running.apply_pending_permission_mode().await;
+        }
         if !running.chat.prompted() && deferred.is_empty() && commands.is_empty() {
             running.ready_rotation(commands).await;
             if !running.chat.working()
@@ -1127,6 +1131,7 @@ struct Running<'a, B> {
     broken: mpsc::UnboundedReceiver<String>,
     /// Tells the chat what a fresh session under it says.
     sink: Sink,
+    pending_permission_mode: Option<PermissionMode>,
 }
 
 enum Summarise {
@@ -1586,6 +1591,7 @@ impl<B: Backend> Running<'_, B> {
     /// Starts the next turn with `replay`, which is kept to go again should the agent be
     /// started again under the chat, or says why it could not start.
     async fn send(&mut self, mut replay: Replay) {
+        self.apply_pending_permission_mode().await;
         self.state.turn += 1;
         self.chat.begin_turn();
         let mut pending_mem_rev: Option<(u64, u64)> = None;
@@ -2297,6 +2303,7 @@ impl<B: Backend> Running<'_, B> {
             ChatCommand::SetPermissionMode { mode, reply } => {
                 self.set_permission_mode(mode, vec![reply]).await
             }
+            ChatCommand::ClampPermissionMode { mode } => self.clamp_permission_mode(mode).await,
             ChatCommand::SetConfig {
                 config_id,
                 value,
@@ -2672,11 +2679,40 @@ impl<B: Backend> Running<'_, B> {
             self.backend.set_permission_mode(mode).await
         };
         if result.is_ok() {
+            self.pending_permission_mode = None;
             self.chat.note_agent(self.backend.pid());
             self.chat.set_permission_mode(mode);
         }
         for reply in replies {
             let _ = reply.send(result.clone());
+        }
+    }
+
+    async fn clamp_permission_mode(&mut self, mode: PermissionMode) {
+        if self.chat.prompted() {
+            self.pending_permission_mode = Some(mode);
+            return;
+        }
+        self.pending_permission_mode = None;
+        if let Err(error) = self.backend.set_permission_mode(mode).await {
+            eprintln!(
+                "sikemux core: failed to sync clamped permission mode {} for {}: {error}",
+                mode.as_str(),
+                self.chat.agent_id(),
+            );
+        }
+    }
+
+    async fn apply_pending_permission_mode(&mut self) {
+        let Some(mode) = self.pending_permission_mode.take() else {
+            return;
+        };
+        if let Err(error) = self.backend.set_permission_mode(mode).await {
+            eprintln!(
+                "sikemux core: failed to apply deferred clamped permission mode {} for {}: {error}",
+                mode.as_str(),
+                self.chat.agent_id(),
+            );
         }
     }
 

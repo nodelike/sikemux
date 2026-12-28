@@ -3419,6 +3419,10 @@ pub(crate) async fn reconcile_cached_local(
     )
     .await;
 
+    if any_changed {
+        super::super::yolo_policy::reconcile_live_chats(core);
+    }
+
     Ok(summary)
 }
 
@@ -3601,6 +3605,10 @@ pub(crate) async fn sync_all(
         any_changed,
     )
     .await;
+
+    if any_changed {
+        super::super::yolo_policy::reconcile_live_chats(core);
+    }
 
     for (canonical_org, catalog) in synced_catalogs {
         super::requests::sync_org_project_request_asks(core, &canonical_org, &catalog).await;

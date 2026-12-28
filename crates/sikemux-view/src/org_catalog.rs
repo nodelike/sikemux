@@ -241,6 +241,30 @@ impl OrgProjectLink {
     }
 }
 
+/// Broadcast org/project autonomy policy lock state for permission menus across Mac, iOS, and Android.
+///
+/// Carried as additive optional JSON (`permissionPolicy`) on `ChatHead` and `ProjectInfo` so
+/// clients render locked rows (`Auto`, `YOLO`) and policy copy without duplicating policy rules.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionPolicyLock {
+    /// Highest `PermissionMode` allowed (`"default"`, `"auto"`, or `"bypass"`).
+    pub max_mode: sikemux_wire::protocol::PermissionMode,
+    /// Permission modes explicitly disabled by org policy or read-only/inactive project role.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locked_modes: Vec<sikemux_wire::protocol::PermissionMode>,
+    /// Human-readable reason explaining why higher modes are locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Organization display name enforcing this policy, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_name: Option<String>,
+    /// True when the org's policy could not be verified (unreachable, stale, or tampered) and
+    /// Sikemux is failing closed to Safe mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
+}
+
 /// Hint recorded on an unlinked local project when an org catalog project appears to match it
 /// by shared repository remote URL or slug, avoiding duplicate auto-materialized rail entries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

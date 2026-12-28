@@ -165,6 +165,7 @@ named_fields!(head_field, ChatHead {
     "liveWork" => live_work,
     "turned" => turned,
     "permissionMode" => permission_mode,
+    "permissionPolicy" => permission_policy,
     "changingMode" => changing_mode,
     "turnOpening" => turn_opening,
     "retrying" => retrying,

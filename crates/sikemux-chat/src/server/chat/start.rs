@@ -300,6 +300,16 @@ pub fn start(
         chat.origin.started_by.as_deref(),
         chat.origin.launcher.as_deref(),
     );
+    let project_key = core
+        .workspaces()
+        .agent(chat.agent_id())
+        .map(|agent| agent.project);
+    chat.feed
+        .set_permission_policy((core.chat_above().permission_policy_lock)(
+            core,
+            project_key.as_deref(),
+            &chat.launch.cwd,
+        ));
     crate::server::model_providers::chat_begun(core, &chat.launch);
     let naming = (
         core.clone(),

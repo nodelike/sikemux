@@ -65,10 +65,7 @@ pub(crate) async fn reopen(
             .await
             .map_err(|error| error.to_string())?
     };
-    let mut wanted_mode = core.workspaces().worker_permission_mode(&lead, &closed.cli);
-    if let Some(previous) = closed.permission_mode {
-        wanted_mode = previous.min(wanted_mode);
-    }
+    let wanted_mode = core.workspaces().worker_permission_mode(&lead, &closed.cli);
     let target_project = (!closed.project.is_empty())
         .then_some(closed.project.as_str())
         .or((!request.project.is_empty()).then_some(request.project.as_str()));
@@ -77,6 +74,7 @@ pub(crate) async fn reopen(
         target_project,
         &lead_cwd,
         wanted_mode,
+        &closed.cli,
     );
     let named = core.names().adopt(
         Adopted {

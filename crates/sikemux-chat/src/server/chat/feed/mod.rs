@@ -76,6 +76,7 @@ pub struct Inner {
     config_options: Option<Value>,
     status: Option<Value>,
     permission_mode: PermissionMode,
+    permission_policy: Option<sikemux_view::org_catalog::PermissionPolicyLock>,
     title: Option<String>,
     /// The session ended, so nobody new is let in to wait for events that
     /// will not come.
@@ -347,6 +348,7 @@ impl Feed {
                 config_options: None,
                 status: None,
                 permission_mode,
+                permission_policy: None,
                 title: None,
                 cost_usd: None,
                 closed: false,
@@ -470,6 +472,7 @@ impl Feed {
                 config_options,
                 status: None,
                 permission_mode: state.permission_mode,
+                permission_policy: None,
                 title: state.title,
                 cost_usd: None,
                 closed: false,
@@ -586,6 +589,7 @@ impl Feed {
                     fold.set_cut_start();
                 }
                 // The events kept may no longer reach back to where a long turn started.
+                fold.set_permission_policy(inner.permission_policy.clone());
                 fold.set_running(inner.replay.in_turn);
                 fold.set_queued(queued_view(&inner.queued));
                 fold.set_guests(inner.guests.clone());
@@ -1336,6 +1340,31 @@ impl Feed {
             fold.set_permission_mode(mode);
         }
         self.flush_locked(&mut inner);
+    }
+
+    pub fn set_permission_policy(
+        &self,
+        policy: Option<sikemux_view::org_catalog::PermissionPolicyLock>,
+    ) {
+        let mut inner = self.inner.locked();
+        if inner.permission_policy == policy {
+            return;
+        }
+        inner.permission_policy = policy.clone();
+        if let Some(fold) = inner.fold.as_mut() {
+            fold.set_permission_policy(policy);
+        }
+        self.flush_locked(&mut inner);
+    }
+
+    /// Returns the active session-mode config option id advertised by this chat, if any.
+    pub fn session_mode_id(&self) -> Option<String> {
+        let inner = self.inner.locked();
+        inner
+            .config_options
+            .as_ref()
+            .and_then(sikemux_fold::pickers::session_mode)
+            .map(|picker| picker.id)
     }
 
     pub fn set_changing_mode(&self, changing: bool) {

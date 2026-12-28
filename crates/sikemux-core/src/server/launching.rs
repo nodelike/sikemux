@@ -273,6 +273,7 @@ async fn launch_terminal(
         Some(&agent.project),
         &agent.cwd,
         agent.permission_mode,
+        &agent.provider,
     );
     let run = TerminalRun {
         resume_id: agent.resume_id.as_deref(),
@@ -617,6 +618,7 @@ pub(crate) async fn start(
         project_key,
         &launch.cwd,
         launch.permission_mode,
+        &launch.provider,
     );
     launch.permission_mode = clamped_mode;
     let notice = yolo_denied
@@ -802,6 +804,7 @@ pub(crate) async fn start_agent(
             None,
             &launch.cwd,
             launch.permission_mode,
+            &launch.provider,
         );
         launch.permission_mode = clamped_mode;
         let notice = yolo_denied.as_deref().map(|reason| {
@@ -918,6 +921,7 @@ pub(crate) async fn restart_untracked(
         project_key.as_deref(),
         &launch.cwd,
         launch.permission_mode,
+        &launch.provider,
     );
     launch.permission_mode = clamped_mode;
     let notice = yolo_denied.as_deref().map(|reason| {
@@ -1202,6 +1206,7 @@ pub(crate) async fn start_new(
             Some(&choice.project),
             &cwd,
             choice.permission_mode.unwrap_or(launcher.permission_mode),
+            &launcher.agent.provider,
         );
         core.workspaces().put_agent(WorkspaceAgent {
             profile_id: LauncherId::parse(&launcher.id).account.map(str::to_owned),

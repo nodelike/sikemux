@@ -313,6 +313,16 @@ impl Fold {
         }
     }
 
+    pub fn set_permission_policy(
+        &mut self,
+        policy: Option<sikemux_view::org_catalog::PermissionPolicyLock>,
+    ) {
+        if self.head.permission_policy != policy {
+            self.head.permission_policy = policy;
+            self.set_head("permissionPolicy");
+        }
+    }
+
     pub fn set_changing_mode(&mut self, changing: bool) {
         if self.head.changing_mode != changing {
             self.head.changing_mode = changing;

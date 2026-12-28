@@ -370,6 +370,7 @@ pub(super) async fn run(
                     project_key.as_deref(),
                     &launch.cwd,
                     launch.permission_mode,
+                    &launch.provider,
                 );
                 launch.permission_mode = clamped_mode;
                 match refused.map_or_else(

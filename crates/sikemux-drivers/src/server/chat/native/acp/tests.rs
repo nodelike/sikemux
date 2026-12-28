@@ -22,6 +22,43 @@ fn test_launch(provider: &str) -> ChatLaunch {
 }
 
 #[test]
+fn hermes_yolo_env_and_permission_approval_cover_commands() {
+    assert_eq!(
+        helpers::hermes_env(PermissionMode::Bypass),
+        ("HERMES_YOLO_MODE".to_owned(), "1".to_owned())
+    );
+    assert_eq!(
+        helpers::hermes_env(PermissionMode::WorkspaceWrite),
+        ("HERMES_YOLO_MODE".to_owned(), "0".to_owned())
+    );
+    assert_eq!(
+        helpers::hermes_env(PermissionMode::Auto),
+        ("HERMES_YOLO_MODE".to_owned(), "0".to_owned())
+    );
+
+    // Belt-and-suspenders: if Hermes sends a dangerous-command approval card while in Bypass,
+    // `permission::approval` picks `allow_once` automatically without prompting the user.
+    let card = serde_json::json!({
+        "sessionId": "hermes-1",
+        "toolCall": {
+            "toolCallId": "perm-check-1",
+            "title": "Run command: rm -rf build",
+            "kind": "execute",
+            "rawInput": { "command": "rm -rf build" }
+        },
+        "options": [
+            { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "allow_session", "name": "Allow for session", "kind": "allow_always" },
+            { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+        ]
+    });
+    assert_eq!(
+        crate::server::chat::permission::approval(&card).as_deref(),
+        Some("allow_once")
+    );
+}
+
+#[test]
 fn antigravity_supports_native_instructions_while_other_acp_agents_do_not() {
     assert!(Acp::supports_instructions(&test_launch("antigravity")));
     assert!(!Acp::supports_instructions(&test_launch("omp")));

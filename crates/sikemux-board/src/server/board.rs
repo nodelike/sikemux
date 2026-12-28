@@ -61,8 +61,13 @@ fn launch_own(
     if let Some(mode) = permission_mode {
         launch.permission_mode = mode;
     }
-    let (clamped_mode, clamp_notice) =
-        (core.board_above().enforce_launch_mode)(core, project_key, cwd, launch.permission_mode);
+    let (clamped_mode, clamp_notice) = (core.board_above().enforce_launch_mode)(
+        core,
+        project_key,
+        cwd,
+        launch.permission_mode,
+        &launch.provider,
+    );
     launch.permission_mode = clamped_mode;
     Ok((launch, launcher, clamp_notice.or(moved)))
 }

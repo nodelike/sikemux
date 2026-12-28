@@ -556,9 +556,13 @@ pub fn clamp_permission_mode(
 
 /// Evaluates and clamps a launch `PermissionMode` against YOLO, `maxAutonomousShellRisk`,
 /// `autoModePolicy`, and fail-closed integrity/staleness rules.
+///
+/// When `supports_auto` is false (any agent that does not offer Auto mode), clamping `Bypass`
+/// falls back to `PermissionMode::WorkspaceWrite` (Safe) rather than `PermissionMode::Auto`.
 pub fn evaluate_launch_mode(
     policy: Option<&OrgAutonomyPolicy>,
     mode: PermissionMode,
+    supports_auto: bool,
 ) -> (PermissionMode, Option<String>) {
     let Some(policy) = policy else {
         return (mode, None);
@@ -591,24 +595,19 @@ pub fn evaluate_launch_mode(
     }
 
     if mode == PermissionMode::Bypass {
+        let fallback = if supports_auto && policy.auto_mode_policy != AutoModePolicy::Disabled {
+            PermissionMode::Auto
+        } else {
+            PermissionMode::WorkspaceWrite
+        };
         let yolo_decision = evaluate(Some(policy), ActionScope::Internal);
         if let YoloDecision::Denied { reason } = yolo_decision {
-            let target = if policy.auto_mode_policy == AutoModePolicy::Disabled {
-                PermissionMode::WorkspaceWrite
-            } else {
-                PermissionMode::Auto
-            };
-            return (target, Some(reason));
+            return (fallback, Some(reason));
         }
         if cap < ShellRiskCap::Unrestricted {
             let subject = policy.subject();
-            let target = if policy.auto_mode_policy == AutoModePolicy::Disabled {
-                PermissionMode::WorkspaceWrite
-            } else {
-                PermissionMode::Auto
-            };
             return (
-                target,
+                fallback,
                 Some(format!(
                     "{subject} caps autonomous shell risk at \"{}\", so bypass mode is disabled.",
                     cap.as_str()
@@ -625,7 +624,7 @@ pub fn evaluate_mode_switch(
     policy: Option<&OrgAutonomyPolicy>,
     mode: PermissionMode,
 ) -> YoloDecision {
-    let (clamped, reason) = evaluate_launch_mode(policy, mode);
+    let (clamped, reason) = evaluate_launch_mode(policy, mode, true);
     if clamped != mode {
         return YoloDecision::Denied {
             reason: reason.unwrap_or_else(|| {
@@ -1375,7 +1374,11 @@ mod tests {
             YoloDecision::Allowed
         );
         assert_eq!(
-            evaluate_launch_mode(None, PermissionMode::Bypass),
+            evaluate_launch_mode(None, PermissionMode::Bypass, true),
+            (PermissionMode::Bypass, None)
+        );
+        assert_eq!(
+            evaluate_launch_mode(None, PermissionMode::Bypass, false),
             (PermissionMode::Bypass, None)
         );
     }
@@ -1428,7 +1431,7 @@ mod tests {
             .denied_reason()
             .is_some_and(|r| r.contains("fail-closed enforcement")));
         assert_eq!(policy.effective_shell_risk_cap(), ShellRiskCap::ReadOnly);
-        let (mode, reason) = evaluate_launch_mode(Some(&policy), PermissionMode::Bypass);
+        let (mode, reason) = evaluate_launch_mode(Some(&policy), PermissionMode::Bypass, true);
         assert_eq!(mode, PermissionMode::WorkspaceWrite);
         assert!(reason.is_some());
     }
@@ -1535,9 +1538,29 @@ mod tests {
         };
         assert!(evaluate_shell_command(Some(&cap_ws), "cargo test").is_allowed());
         assert!(!evaluate_shell_command(Some(&cap_ws), "git push origin main").is_allowed());
-        let (mode, reason) = evaluate_launch_mode(Some(&cap_ws), PermissionMode::Bypass);
+        let (mode, reason) = evaluate_launch_mode(Some(&cap_ws), PermissionMode::Bypass, true);
         assert_eq!(mode, PermissionMode::Auto);
         assert!(reason.is_some());
+
+        let (non_auto_mode, non_auto_reason) =
+            evaluate_launch_mode(Some(&cap_ws), PermissionMode::Bypass, false);
+        assert_eq!(non_auto_mode, PermissionMode::WorkspaceWrite);
+        assert!(non_auto_reason.is_some());
+
+        let yolo_disabled = OrgAutonomyPolicy {
+            yolo_mode: YoloMode::Disabled,
+            auto_mode_policy: AutoModePolicy::OrgDefault,
+            org_name: Some("Acme".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_launch_mode(Some(&yolo_disabled), PermissionMode::Bypass, true).0,
+            PermissionMode::Auto
+        );
+        assert_eq!(
+            evaluate_launch_mode(Some(&yolo_disabled), PermissionMode::Bypass, false).0,
+            PermissionMode::WorkspaceWrite
+        );
     }
 
     #[test]

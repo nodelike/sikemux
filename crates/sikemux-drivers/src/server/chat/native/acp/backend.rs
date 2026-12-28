@@ -857,6 +857,13 @@ impl Backend for Acp {
             self.launch.permission_mode = mode;
             return Ok(());
         }
+        if self.launch.provider == "hermes"
+            && self.kept.can_load
+            && (mode == PermissionMode::Bypass)
+                != (self.launch.permission_mode == PermissionMode::Bypass)
+        {
+            return self.relaunch(mode).await;
+        }
         if let Some(mode_id) = permission_mode_id(&self.launch.provider, mode, &self.kept.setup)? {
             self.set_mode(mode_id).await?;
         } else {

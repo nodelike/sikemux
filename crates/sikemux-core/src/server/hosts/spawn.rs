@@ -512,6 +512,7 @@ pub(crate) async fn spawn_on(
         Some(project_key),
         &cwd,
         wanted_mode,
+        &provider,
     );
     let Handed {
         name,

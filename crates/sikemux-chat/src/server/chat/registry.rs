@@ -760,6 +760,15 @@ impl Chats {
                 feed.offer_effort();
             }
             feed.work_in(launch.cwd.clone());
+            let project_key = core
+                .workspaces()
+                .agent(&launch.agent_id)
+                .map(|agent| agent.project);
+            feed.set_permission_policy((core.chat_above().permission_policy_lock)(
+                core,
+                project_key.as_deref(),
+                &launch.cwd,
+            ));
             feed.set_handoff(handoff_shown);
             if chief {
                 feed.seat_chief();
