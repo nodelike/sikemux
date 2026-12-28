@@ -678,10 +678,11 @@ impl RenderOnce for Composer {
         let offline = self.strip.as_mut().and_then(|strip| strip.offline.take());
         let strip = self.strip.filter(|strip| dictating || !strip.is_empty());
         let has_strip = strip.is_some();
+        let fresh = strip.as_ref().is_some_and(|strip| strip.fresh);
         // While words are spoken in, the line under the box says dictation works elsewhere too.
         let context = strip.map(|strip| match dictating {
             true => crate::voice::dictation::anywhere(full_width, cx).into_any_element(),
-            false => context_line(strip, full_width, cx).into_any_element(),
+            false => context_line(strip, width.get(), full_width, cx).into_any_element(),
         });
         div()
             .w_full()
@@ -692,9 +693,8 @@ impl RenderOnce for Composer {
             .items_center()
             .on_children_prepainted(move |bounds, window, cx| {
                 let composer = bounds.first().map_or(0., |box_| box_.size.width.into());
-                if shape(composer, aside_room, crowd)
-                    != shape(width.replace(composer), aside_room, crowd)
-                {
+                let fits = |width| (shape(width, aside_room, crowd), shortens(width, fresh));
+                if fits(composer) != fits(width.replace(composer)) {
                     crate::ui::redraw_after_paint(window, cx);
                 }
                 Drawn::keep(cx, |drawn| Drawn {
@@ -871,7 +871,14 @@ fn offline_line(words: SharedString, cx: &App) -> gpui_kit::Div {
 /// Where the chat runs, quietly under the box and always on one row: its host, project and
 /// branch on the left, active triggers and its account at the right. When both don't fit the
 /// names shorten, the branch first, and the counts and marks stay whole.
-fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
+fn context_line(mut strip: Strip, width: f32, full_width: bool, cx: &App) -> impl IntoElement {
+    let short = shortens(width, strip.fresh);
+    if short && strip.fresh {
+        // The project's automations are not this chat's, and the worktree mark is a branch's.
+        strip.listening = None;
+        strip.picked = None;
+        strip.branch = strip.branch.filter(|_| strip.worktree.is_none());
+    }
     let mut t = Tokens::get(cx).clone();
     let sync = strip.sync.map(|sync| host_sync(sync, &t, cx));
     if sync.is_some() {
@@ -886,7 +893,7 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
     } else {
         t.text_tertiary
     };
-    let place = |icon: Icon, mark: Hsla, name: SharedString, opens: bool| {
+    let place = |icon: Icon, mark: Hsla, name: Option<SharedString>, opens: bool| {
         div()
             .h(px(24.))
             .min_w_0()
@@ -896,13 +903,13 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
             .gap(SPACE_1H)
             .text_size(theme::ui_text(TEXT_XS))
             .child(ui::icon(icon, 12.).flex_none().text_color(mark))
-            .child(
+            .children(name.map(|name| {
                 div()
                     .min_w_0()
                     .truncate()
                     .line_height(gpui_kit::relative(1.5))
-                    .child(name),
-            )
+                    .child(name)
+            }))
             .when(opens, |place| {
                 place.child(ui::icon(Icon::ChevronDown, 10.).text_color(t.text_tertiary))
             })
@@ -919,15 +926,23 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
             Some(_) => t.host,
             None => t.text_tertiary,
         };
+        let here = strip.host.is_none();
         let name = strip.host.unwrap_or_else(|| t!("This host").into());
+        let about = name.clone();
+        // This host's icon says enough where the branch needs the room.
+        let name = (!(short && here)).then_some(name);
         let icon = crate::hosts::host_icon(strip.host_kind);
         match strip.hosts {
-            Some(menu) => {
-                menu(opener("composer-host", t!("Host")).child(place(icon, mark, name, true)))
-                    .into_any_element()
-            }
-            None => place(icon, mark, name, false)
+            Some(menu) => menu(
+                opener("composer-host", t!("Host"))
+                    .when(name.is_none(), |host| host.tooltip(ui::tooltip(about)))
+                    .child(place(icon, mark, name, true)),
+            )
+            .into_any_element(),
+            None => place(icon, mark, name.clone(), false)
+                .id("composer-host")
                 .text_color(ink)
+                .when(name.is_none(), |host| host.tooltip(ui::tooltip(about)))
                 .into_any_element(),
         }
     });
@@ -935,10 +950,10 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
         Some(menu) => menu(
             opener("composer-project", t!("Project"))
                 .tooltip(ui::tooltip(strip.path))
-                .child(place(Icon::Folder, t.live, name, true)),
+                .child(place(Icon::Folder, t.live, Some(name), true)),
         )
         .into_any_element(),
-        None => place(Icon::Folder, t.live, name, false)
+        None => place(Icon::Folder, t.live, Some(name), false)
             .id("composer-project")
             .text_color(ink)
             .tooltip(ui::tooltip(strip.path))
@@ -1244,6 +1259,12 @@ fn shape(width: f32, aside: Option<AsideRoom>, crowd: f32) -> (Room, bool) {
         Room::of(width - taken - crowd)
     };
     (room, labelled)
+}
+
+/// Whether the line under a composer `width` wide leaves out what it can do without. A new
+/// chat's line also holds its project and the worktree switch, so it runs out of room sooner.
+fn shortens(width: f32, fresh: bool) -> bool {
+    width > 0. && width < if fresh { 520. } else { 420. }
 }
 
 /// What one control at its smallest takes from the bar, with the gap after it.
