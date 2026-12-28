@@ -102,6 +102,9 @@ impl Workbench {
                     self.notify(downloaded(&download), cx);
                 }
             }
+            Heard::Shortcut(shortcut) if shortcut.code == "Escape" => {
+                self.tuck_login(&shortcut.tab_id, window, cx)
+            }
             Heard::Shortcut(shortcut) => {
                 let primary = if cfg!(target_os = "macos") {
                     "Meta"

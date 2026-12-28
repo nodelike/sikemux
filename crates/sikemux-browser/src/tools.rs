@@ -573,9 +573,7 @@ async fn run(
                     }
                     target_id = Some(tab_id);
                     new_tab = false;
-                    note = Some(
-                        "your tab on this site was used rather than opening another; close tabs you are done with",
-                    );
+                    note = Some("your tab on this site was used rather than opening another; close tabs you are done with");
                 }
             }
             let mut acting = ActingGuard::new(manager, agent_id);
@@ -641,9 +639,7 @@ async fn run(
                     note = Some("the tab was already on this url, so it was reloaded");
                 } else {
                     if crate::address::same_document(&current, &wanted) {
-                        note = Some(
-                            "only the #fragment changed, so the page moved within itself and did not load again; use browser_navigate with go reload to load it afresh",
-                        );
+                        note = Some("only the #fragment changed, so the page moved within itself and did not load again; use browser_navigate with go reload to load it afresh");
                     }
                     manager
                         .navigate_tab(agent_id, &tab_id, &url)
@@ -700,9 +696,9 @@ async fn run(
                     &mut result,
                     "closedTab",
                     json!(format!(
-                        "you had {} tabs of your own, so the one unused longest, {closed}, was closed",
-                        crate::manager::AGENT_TAB_LIMIT
-                    )),
+                    "you had {} tabs of your own, so the one unused longest, {closed}, was closed",
+                    crate::manager::AGENT_TAB_LIMIT
+                )),
                 );
             }
             Ok(result)
@@ -959,9 +955,7 @@ async fn run(
                 put(
                     &mut result,
                     "note",
-                    json!(
-                        "the file chooser ran inside a cross-origin frame, so main-frame DOM verification was skipped"
-                    ),
+                    json!("the file chooser ran inside a cross-origin frame, so main-frame DOM verification was skipped"),
                 );
             }
             settle(manager, agent_id, &tab_id, &view).await;
@@ -1732,13 +1726,7 @@ async fn run(
                 }
                 manager.guard_signing_in(&tab_id)?;
                 let mut result = report(manager, agent_id, &tab_id, params, false).await?;
-                put(
-                    &mut result,
-                    "note",
-                    json!(
-                        "a fixed wait; a condition such as text, selector, url, networkIdle, script or stable waits only as long as it takes"
-                    ),
-                );
+                put(&mut result, "note", json!("a fixed wait; a condition such as text, selector, url, networkIdle, script or stable waits only as long as it takes"));
                 return Ok(result);
             };
             let asked = params
@@ -1780,7 +1768,7 @@ async fn run(
             }
             let fixed = match (text("preset").as_deref(), width, height) {
                 (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
-                    return Err("pass a preset, or width and height, not both".into());
+                    return Err("pass a preset, or width and height, not both".into())
                 }
                 (Some("fit"), None, None) => Some(None),
                 (Some(name), None, None) => Some(Some(

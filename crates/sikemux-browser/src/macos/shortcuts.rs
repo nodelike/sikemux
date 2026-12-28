@@ -117,8 +117,20 @@ pub(crate) fn tab_holding(view: &NSView) -> Option<Retained<WKWebView>> {
     })
 }
 
+/// A bare Escape, which puts away the save-login card drawn over a page.
+fn closes_login_card(key_code: u16, flags: NSEventModifierFlags) -> bool {
+    let held = [
+        NSEventModifierFlags::Command,
+        NSEventModifierFlags::Control,
+        NSEventModifierFlags::Option,
+        NSEventModifierFlags::Shift,
+    ];
+    key_code == 53 && !held.into_iter().any(|key| flags.contains(key))
+}
+
 /// Watches the keyboard for app chords pressed while a page has focus, and
-/// hands each one to `shortcut` instead of the page.
+/// hands each one to `shortcut` instead of the page. A bare Escape goes the
+/// same way while the app has a save-login card over the page.
 pub fn install_shortcuts(shortcut: impl Fn(BrowserShortcut) + 'static) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -135,6 +147,22 @@ pub fn install_shortcuts(shortcut: impl Fn(BrowserShortcut) + 'static) {
             crate::person::typed_in(&tab_id);
         }
         let flags = event.modifierFlags();
+        if closes_login_card(event.keyCode(), flags) {
+            if let Some((tab_id, agent_id, window_ptr)) = focused_tab(event, mtm) {
+                if crate::login::card_shown(&tab_id) {
+                    shortcut(BrowserShortcut {
+                        agent_id,
+                        tab_id,
+                        key: "Escape".into(),
+                        code: "Escape".into(),
+                        shift: false,
+                        alt: false,
+                        window_ptr,
+                    });
+                    return std::ptr::null_mut();
+                }
+            }
+        }
         if !flags.contains(NSEventModifierFlags::Command) {
             return pass;
         }

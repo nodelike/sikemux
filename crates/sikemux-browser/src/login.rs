@@ -14,6 +14,18 @@ use std::sync::Mutex;
 use url::Url;
 use zeroize::Zeroizing;
 
+static CARDS_SHOWN: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+pub(crate) fn set_cards_shown(tabs: std::collections::HashSet<String>) {
+    *CARDS_SHOWN.locked() = Some(tabs);
+}
+
+/// Whether the app draws its save-login card over `tab_id`'s page.
+#[cfg(target_os = "macos")]
+pub(crate) fn card_shown(tab_id: &str) -> bool {
+    (CARDS_SHOWN.locked().as_ref()).is_some_and(|tabs| tabs.contains(tab_id))
+}
+
 /// How long a captured login offer stays open for the person to save or reopen.
 pub const OFFER_TTL: Duration = Duration::from_secs(5 * 60);
 /// How long an SPA password field must stay absent before treating sign-in as succeeded.
@@ -715,6 +727,7 @@ impl LoginCaptureStore {
     }
 
     /// Puts an offer on `tab_id` as a finished sign-in would, for the film's staged shots.
+    #[cfg(feature = "stage")]
     pub(crate) fn stage_offer(
         &self,
         tab_id: &str,

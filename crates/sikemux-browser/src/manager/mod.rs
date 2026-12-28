@@ -532,7 +532,13 @@ impl BrowserManager {
         self.apply_login_actions(tab_id, actions);
     }
 
+    /// The tabs whose page wears the app's save-login card, so Escape in the page reaches it.
+    pub fn set_login_cards(&self, tabs: std::collections::HashSet<String>) {
+        crate::login::set_cards_shown(tabs);
+    }
+
     /// Puts a login offer on `tab_id` without a sign-in, for the film's staged shots.
+    #[cfg(feature = "stage")]
     pub fn stage_login_offer(
         &self,
         tab_id: &str,
