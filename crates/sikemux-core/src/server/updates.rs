@@ -390,6 +390,18 @@ impl Updates {
         self.wake.notify_one();
     }
 
+    /// Clears the staged-install flag and records the failed handover outcome after an
+    /// in-process macOS handover failure restores the previous bundle.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn handover_failed(&self, core: &Core, outcome: UpdateOutcome, error: &str) {
+        self.edit(core, |held| {
+            held.installed = false;
+            held.status.state = UpdateState::Failed;
+            held.status.error = Some(format!("could not hand over to the update: {error}"));
+            held.status.outcome = Some(outcome);
+        });
+    }
+
     pub(crate) fn chats_changed(&self) {
         self.quiet.notify_waiters();
     }
