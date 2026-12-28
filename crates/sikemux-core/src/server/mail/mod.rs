@@ -1051,18 +1051,24 @@ async fn tool_draft(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
     )?;
     {
         let agent_str = request.agent_id.as_deref().unwrap_or("");
-        crate::server::space::summary_egress::check_tainted_external_egress(
+        let account_org = match &account.space_scope {
+            MailSpaceScope::Org { org_id } => Some(org_id.as_str()),
+            MailSpaceScope::Home => None,
+        };
+        crate::server::space::summary_egress::check_tainted_external_egress_with_org(
             core,
             agent_str,
             &request.project,
+            account_org,
             "mail_draft",
             &[subject, body],
         )?;
         if let Some(html_body) = html {
-            crate::server::space::summary_egress::check_html_external_egress(
+            crate::server::space::summary_egress::check_html_external_egress_with_org(
                 core,
                 agent_str,
                 &request.project,
+                account_org,
                 "mail_draft",
                 html_body,
             )?;
@@ -1072,7 +1078,7 @@ async fn tool_draft(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
                 core,
                 request.agent_id.as_deref(),
                 &request.project,
-                None,
+                account_org,
             )
             .map_err(|reason| format!("mail_draft blocked by SummaryOnlyEgressGate: {reason}"))?
         {

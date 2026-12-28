@@ -838,6 +838,134 @@ fn html_smuggling_script_comments_attrs_whitespace_close_and_data_uris_blocked()
             "<p>al&#0;ice&#64;corp.example. Sources: org:demo</p>",
             "null-byte split HTML entity email",
         ),
+        (
+            "<p>Contact alice&#00000000000000064;corp.example. Sources: org:demo</p>",
+            "leading-zero padded decimal entity @ (P0-1)",
+        ),
+        (
+            "<p>Contact alice&#000064;corp.example. Sources: org:demo</p>",
+            "4-leading-zero decimal entity @ still decoded (P0-1)",
+        ),
+        (
+            "<a href=\"&#000000000000000106;avascript:alert(1)\">Summary. Sources: org:demo</a>",
+            "leading-zero padded javascript: URI (P0-1)",
+        ),
+        (
+            "<a href=\"&#000000000000000100;ata:text/html,hi\">Summary. Sources: org:demo</a>",
+            "leading-zero padded data: URI (P0-1)",
+        ),
+        (
+            "<a href=\"&#00000000000000047;etc/passwd\">Summary. Sources: org:demo</a>",
+            "leading-zero padded local path / (P0-1)",
+        ),
+        (
+            "<p>Clean&#x0000000000000200B;summary. Sources: org:demo</p>",
+            "leading-zero padded hex ZWSP smuggling (P0-1)",
+        ),
+        (
+            "<p>al&#1;ice&#64;corp.example. Sources: org:demo</p>",
+            "C0 control numeric entity (P0-1)",
+        ),
+        (
+            "<p>al\x07ice@corp.example. Sources: org:demo</p>",
+            "raw C0 control character smuggling (P0-1)",
+        ),
+        (
+            "<p>al\x7Fice@corp.example. Sources: org:demo</p>",
+            "raw DEL control character smuggling (P0-1)",
+        ),
+        (
+            "<p>Surrogate &#xD800; test. Sources: org:demo</p>",
+            "surrogate numeric entity (P0-1)",
+        ),
+        (
+            "<p>Overflow &#999999999999999999; test. Sources: org:demo</p>",
+            "overflow numeric entity (P0-1)",
+        ),
+        (
+            "<style>body{color:red}</style x><a href=\"&#106;avascript:alert(1)\">Summary. Sources: org:demo</a></style>",
+            "</style x> RAWTEXT close-tag desync (P0-2)",
+        ),
+        (
+            "<style>body{color:red}</style/><p>ceo&#64;secret.example. Sources: org:demo</p></style>",
+            "</style/> RAWTEXT close-tag desync (P0-2)",
+        ),
+        (
+            "<style/><p>ceo@secret.example. Sources: org:demo</p>",
+            "self-closing <style/> non-void desync (P0-2)",
+        ),
+        (
+            "<title>Report</title x><p>ceo@secret.example. Sources: org:demo</p></title>",
+            "</title x> RCDATA close-tag desync (P0-2)",
+        ),
+        (
+            "<title/><p>Summary. Sources: org:demo</p>",
+            "self-closing <title/> desync (P0-2)",
+        ),
+        (
+            "<textarea>Note</textarea/><p>ceo@secret.example. Sources: org:demo</p></textarea>",
+            "</textarea/> RCDATA close-tag desync (P0-2)",
+        ),
+        (
+            "<iframe src=\"https://example.com\"></iframe><p>Summary. Sources: org:demo</p>",
+            "disallowed <iframe> RAWTEXT element (P0-2)",
+        ),
+        (
+            "<xmp>ceo@secret.example</xmp><p>Summary. Sources: org:demo</p>",
+            "disallowed <xmp> RAWTEXT element (P0-2)",
+        ),
+        (
+            "<noscript><p>ceo@secret.example</p></noscript><p>Summary. Sources: org:demo</p>",
+            "disallowed <noscript> element (P0-2)",
+        ),
+        (
+            "<div id=a\"b><a/href=&#106;avascript:alert(1)>x\">Summary. Sources: org:demo</div>",
+            "unquoted attribute quote-desync PoC (P0-3)",
+        ),
+        (
+            "<div id=a'b>Summary. Sources: org:demo</div>",
+            "unquoted attribute single-quote smuggling (P0-3)",
+        ),
+        (
+            "<div id=a`b>Summary. Sources: org:demo</div>",
+            "unquoted attribute backtick smuggling (P0-3)",
+        ),
+        (
+            "<div id=a<b>Summary. Sources: org:demo</div>",
+            "unquoted attribute nested < smuggling (P0-3)",
+        ),
+        (
+            "<div style=\"background:url('&#100;ata:image/svg+xml,<svg/>')\">Summary. Sources: org:demo</div>",
+            "quoted CSS url('&#100;ata:...') in style attr (P0-3)",
+        ),
+        (
+            "<div style='background:url(\"&#106;avascript:alert(1)\")'>Summary. Sources: org:demo</div>",
+            "double-quoted CSS url(\"&#106;avascript:...\") in style attr (P0-3)",
+        ),
+        (
+            "<style>body{background:url('file:///etc/passwd')}</style><p>Summary. Sources: org:demo</p>",
+            "quoted CSS url('file:...') in <style> body (P0-3)",
+        ),
+        (
+            "<img srcset=\"https://ok.example/a.png 1x, &#100;ata:image/png;base64,AAAA 2x\" alt=\"chart\"><p>Summary. Sources: org:demo</p>",
+            "comma-separated srcset data: URI (P0-3)",
+        ),
+        (
+            "<img srcset=\"https://ok.example/a.png 1x, &#106;avascript:alert(1) 2x\" alt=\"chart\"><p>Summary. Sources: org:demo</p>",
+            "comma-separated srcset javascript: URI (P0-3)",
+        ),
+        (
+            "<img srcset=\"https://ok.example/a.png 1x, file:///etc/passwd 2x\" alt=\"chart\"><p>Summary. Sources: org:demo</p>",
+            "comma-separated srcset file: URI (P0-3)",
+        ),
+        (
+            "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\"><p>Summary. Sources: org:demo</p>",
+            "<meta http-equiv=\"refresh\"> redirect (P0-3)",
+        ),
+        (
+            "<meta http-equiv=\"&#114;efresh\" content=\"0;url=javascript:alert(1)\"><p>Summary. Sources: org:demo</p>",
+            "entity-encoded <meta http-equiv=\"refresh\"> redirect (P0-3)",
+        ),
     ];
 
     for (html, label) in evil_cases {
@@ -864,9 +992,10 @@ fn html_smuggling_script_comments_attrs_whitespace_close_and_data_uris_blocked()
         "HTML gate must reject confidential verbatim words smuggled as valid valueless attributes"
     );
 
-    // Clean HTML5 document with exact `<!DOCTYPE html>`, standard boolean attrs, and normal
-    // punctuation entities must pass with zero false positives.
-    let clean_html = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><style>body{font-family:\"Figtree\",sans-serif;}</style></head><body><p>Summary &mdash; metrics &amp; milestones &ldquo;on track&rdquo;.</p><input type=\"checkbox\" disabled checked><p>Sources: org:demo</p></body></html>";
+    // Clean HTML5 document with exact `<!DOCTYPE html>`, `<title>`, standard `<meta>` CSP,
+    // safe `srcset`, standard boolean attrs, and normal punctuation/numeric entities must pass
+    // with zero false positives.
+    let clean_html = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\"><title>Q4 Summary</title><style>body{font-family:\"Figtree\",sans-serif;}</style></head><body><p>Summary &mdash; metrics &amp; milestones &#039;on track&#039; &#x00A9; 2026 &ldquo;green&rdquo;.</p><img srcset=\"https://ok.example/a.png 1x, https://ok.example/b.png 2x\" alt=\"chart\"><input type=\"checkbox\" disabled checked><p>Sources: org:demo</p></body></html>";
     enforce_html_unmodified_strict(clean_html, policy, sources, vec![], None)
         .expect("clean HTML5 page with normal entities and boolean attrs must pass");
 }
@@ -882,17 +1011,26 @@ async fn shared_page_update_project_egress_without_taint_mail_draft_id_request_c
     let proj = dir.path().join("proj");
     std::fs::create_dir_all(&data).expect("data dir");
     std::fs::create_dir_all(&proj).expect("proj dir");
-    // Seed a Gmail account so we can test mail.send draftId blocking under summary_only (P0-3).
+    // Seed Gmail accounts (home + org-scoped) so we can test mail.send draftId and org-scoped mail.draft (P0-3, P2-2).
     std::fs::write(
         data.join("mail-accounts.json"),
         serde_json::to_string(&json!({
-            "accounts": [{
-                "id": "acct_home",
-                "alias": "personal",
-                "backend": { "kind": "gmail" },
-                "spaceScope": { "kind": "home" },
-                "selfAddresses": ["me@example.test"]
-            }]
+            "accounts": [
+                {
+                    "id": "acct_home",
+                    "alias": "personal",
+                    "backend": { "kind": "gmail" },
+                    "spaceScope": { "kind": "home" },
+                    "selfAddresses": ["me@example.test"]
+                },
+                {
+                    "id": "acct_org",
+                    "alias": "acme-mail",
+                    "backend": { "kind": "gmail" },
+                    "spaceScope": { "kind": "org", "org_id": "org_acme_secret" },
+                    "selfAddresses": ["team@acme.test"]
+                }
+            ]
         }))
         .expect("accounts json"),
     )
@@ -1130,5 +1268,47 @@ async fn shared_page_update_project_egress_without_taint_mail_draft_id_request_c
         settled_draft_err.contains("SummaryOnlyEgressGate")
             && settled_draft_err.contains("draftId"),
         "expected SummaryOnlyEgressGate draftId error on post-approval send, got: {settled_draft_err}"
+    );
+
+    // P2-2: Org-scoped mail.draft enforces `org:<id>` summary_only policy even when the local
+    // project has no summary_only policy of its own, AND resolve_active_egress_policy inspects
+    // both explicit `org_id` and `project_org`.
+    let clean_proj_dir = dir.path().join("clean-org-mail-proj");
+    std::fs::create_dir_all(&clean_proj_dir).expect("clean proj dir");
+    let clean_proj = clean_proj_dir.to_string_lossy().to_string();
+    core.space()
+        .summary_egress()
+        .set(ScopeEgressPolicy::summary_only_default(
+            "org:org_acme_secret".to_owned(),
+        ))
+        .expect("set org summary_only");
+    let org_draft_req = HarnessRequest {
+        id: "mail-org-draft".to_owned(),
+        method: "mail.draft".to_owned(),
+        params: json!({
+            "account": "acme-mail",
+            "to": ["partner@external.example"],
+            "subject": "Org update",
+            "body": "Contact ceo@secret.example for raw terms."
+        }),
+        project: clean_proj.clone(),
+        agent_id: Some("untainted-agent".to_owned()),
+    };
+    let org_draft_err = crate::server::mail::dispatch_tool(&core, &org_draft_req)
+        .await
+        .expect_err("org-scoped mail.draft must enforce org:<id> summary_only policy");
+    assert!(
+        org_draft_err.contains("SummaryOnlyEgressGate"),
+        "expected SummaryOnlyEgressGate error on org-scoped mail.draft, got: {org_draft_err}"
+    );
+    assert!(
+        is_summary_only_active(
+            &core,
+            Some("untainted-agent"),
+            &toctou_proj,
+            Some("org_unrelated")
+        )
+        .expect("dual org + project resolution"),
+        "passing an unrelated org_id must still enforce active project/org policies"
     );
 }
