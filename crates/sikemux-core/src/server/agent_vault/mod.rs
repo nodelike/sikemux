@@ -32,7 +32,8 @@ mod tests;
 mod tools;
 
 pub(crate) use tools::{
-    tool_fill, tool_fill_local, tool_list, tool_list_dispatch, tool_request, tool_request_local,
+    tool_fill, tool_fill_local, tool_list, tool_list_dispatch, tool_read, tool_read_local,
+    tool_request, tool_request_local,
 };
 
 #[derive(Default)]

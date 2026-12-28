@@ -51,6 +51,7 @@ use crate::skills;
 
 mod code_mode;
 pub(crate) mod deliverables;
+mod doc;
 mod inspect;
 mod methods;
 mod opened;
@@ -1255,9 +1256,23 @@ async fn dispatch(
         "vault.request" => DispatchOutcome::Pending(Box::pin(async move {
             super::agent_vault::tool_request(core, &request).await
         })),
+        "vault.read" => DispatchOutcome::Pending(Box::pin(async move {
+            super::agent_vault::tool_read(core, &request).await
+        })),
         "vault.fill" => {
             DispatchOutcome::Pending(Box::pin(super::agent_vault::tool_fill(core, request)))
         }
+        "doc.read" => {
+            DispatchOutcome::Pending(Box::pin(
+                async move { doc::tool_read(core, &request).await },
+            ))
+        }
+        "doc.write" => {
+            DispatchOutcome::Pending(Box::pin(
+                async move { doc::tool_write(core, &request).await },
+            ))
+        }
+        "browser.pdf" => DispatchOutcome::Pending(Box::pin(forward(core, request))),
         "bug.diagnose" => DispatchOutcome::Ready(super::bug_reports::tool_diagnose(core, &request)),
         "bug.report" => DispatchOutcome::Pending(Box::pin(async move {
             super::bug_reports::tool_report(core, &request).await
@@ -1982,6 +1997,15 @@ fn record_taint_with_tool(
         "browser.find" | "browser.evaluate" | "browser.network" | "browser.console"
         | "browser.screenshot" => {
             if outcome.is_some_and(is_local_browser_outcome) {
+                return;
+            }
+            core.space().taint().mark_untrusted(agent_id, method);
+        }
+        "browser.pdf" => {
+            if outcome.is_some_and(|val| {
+                (val.get("source").is_some() && val.get("url").is_none())
+                    || is_local_browser_outcome(val)
+            }) {
                 return;
             }
             core.space().taint().mark_untrusted(agent_id, method);

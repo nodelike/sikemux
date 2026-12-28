@@ -142,6 +142,7 @@ pub(crate) fn manages_own_acting(method: &str, params: &Value) -> bool {
         | "browser.handoff"
         | "browser.tab.close"
         | "browser.page"
+        | "browser.pdf"
         | BROWSER_PICTURE_METHOD => true,
         "browser.record" => params.get("stop").and_then(Value::as_bool) == Some(true),
         _ => false,
@@ -247,6 +248,27 @@ pub(crate) fn redaction_scope_tab(
     req_tab
         .map(str::to_owned)
         .or_else(|| manager.active_tab_id(agent_id))
+}
+
+pub(crate) fn validate_pdf_export_output(
+    agent_id: &str,
+    project: &str,
+    raw_output: &str,
+) -> Result<PathBuf, String> {
+    if agent_id.starts_with("remote:") {
+        return Err(
+            "saving a PDF to a local path is not supported on a remote browser home".into(),
+        );
+    }
+    let dest = sikemux_process::files::confine_output_path_for(project, raw_output, "PDF export")?;
+    let is_pdf = dest
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+    if !is_pdf {
+        return Err("PDF export outputPath must end with .pdf".into());
+    }
+    Ok(dest)
 }
 
 fn requested_tab(params: &Value) -> Option<&str> {
@@ -1830,6 +1852,81 @@ async fn run(
                 "mimeType": "image/jpeg",
                 "data": base64::engine::general_purpose::STANDARD.encode(&image),
             }))
+        }
+        "browser.pdf" => {
+            let raw_output = text("outputPath")
+                .or_else(|| text("output"))
+                .ok_or("outputPath is required")?;
+            let dest = validate_pdf_export_output(agent_id, project, &raw_output)?;
+            if let Some(parent) = dest.parent() {
+                if !parent.exists() {
+                    std::fs::create_dir_all(parent).map_err(|error| {
+                        format!(
+                            "could not create PDF output folder {}: {error}",
+                            parent.display()
+                        )
+                    })?;
+                }
+            }
+
+            if let Some(raw_source) = text("path").filter(|p| !p.trim().is_empty()) {
+                let source = std::path::PathBuf::from(&raw_source);
+                if !source.is_absolute() {
+                    return Err(format!("{} is not an absolute path", source.display()));
+                }
+                let roots = allowed_page_roots(project, Some(agent_id), &source);
+                let width = params
+                    .get("width")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(PAGE_PREVIEW_WIDTH)
+                    .clamp(240, 1600);
+                let written_in = source.parent().unwrap_or(&source).to_path_buf();
+                let source_for_build = source.clone();
+                let built = tokio::task::spawn_blocking(move || {
+                    let root_refs: Vec<&std::path::Path> =
+                        roots.iter().map(PathBuf::as_path).collect();
+                    sikemux_pages::build_report(&source_for_build, None, Some(&root_refs))
+                })
+                .await
+                .map_err(|error| error.to_string())??;
+                let prepared = sikemux_pages::prepare(&built.html);
+                let preview_page = manager.temporary_page(
+                    &format!("pdf-{}.html", agent_id.replace(':', "-")),
+                    prepared,
+                    Some(&written_in),
+                )?;
+                let bytes = manager
+                    .export_page_pdf(agent_id, preview_page.url(), width as f64)
+                    .await?;
+                sikemux_process::files::write_atomic(&dest, &bytes, false).map_err(|error| {
+                    format!("could not save PDF to {}: {error}", dest.display())
+                })?;
+                Ok(json!({
+                    "path": dest.to_string_lossy(),
+                    "source": source.to_string_lossy(),
+                    "mimeType": "application/pdf",
+                    "bytes": bytes.len(),
+                    "width": width,
+                }))
+            } else {
+                let (tab_id, _) = target_tab(manager, agent_id, req_tab)?;
+                manager
+                    .wait_until_loaded(agent_id, &tab_id, LOAD_TIMEOUT)
+                    .await;
+                let bytes = manager.export_pdf(agent_id, &tab_id).await?;
+                sikemux_process::files::write_atomic(&dest, &bytes, false).map_err(|error| {
+                    format!("could not save PDF to {}: {error}", dest.display())
+                })?;
+                let page = manager.page(agent_id, &tab_id).unwrap_or_default();
+                Ok(json!({
+                    "tabId": tab_id,
+                    "url": page.url,
+                    "title": page.title,
+                    "path": dest.to_string_lossy(),
+                    "mimeType": "application/pdf",
+                    "bytes": bytes.len(),
+                }))
+            }
         }
         "browser.page" => {
             let source = std::path::PathBuf::from(text("path").ok_or("path is required")?);

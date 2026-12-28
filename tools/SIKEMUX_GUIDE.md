@@ -136,8 +136,10 @@ Say "artifact" to the person (never "page"). Link artifacts as `[Title](sikemux:
 - `.md` supports YAML frontmatter (`title`, `subtitle`, `eyebrow`, `date`, `author`, `theme: light|dark`), GFM tables, GitHub callouts (`> [!NOTE]` etc.), code blocks, inline `<svg>`. Write reports to read straight through; keep main sections, trade-offs, and architecture unfolded (never hide core sections in `<details>` accordions), and put raw file paths, logs, or wide reference tables in a `<details>` appendix only if genuinely needed.
 - `.html` must include `<meta name="viewport" content="width=device-width, initial-scale=1">`, stack multi-column grids below ~640px, keep media fluid (`max-width: 100%; height: auto`), wrap wide tables in `overflow-x: auto`, body >= 14px, restrained palette (2-3 neutrals + 1 accent), no AI dashboard slop (KPI stat-card grids for prose, 3px colored left borders, nested boxed cards, unstyled OS selects). Add `data-sikemux-raw` on `<html>` to opt out of Sikemux's `@layer sikemux` reset.
 
-### Lifecycle, provenance, sharing & GIFs
+### Lifecycle, provenance, sharing, PDF & Office docs
 Showing the same title creates a new immutable version. Pass `derivedFrom` on `page_show` (`[{cardId, version}]` / `[{sourceId, anchor}]` or `"card:<cardId>@v<N>"` / `"src:<sourceId>@<anchor>"`, never local paths or integer rowids) to bind an artifact to the Living Topic Cards and primary sources it projects from. `page_list` searches by `words` or inspects `id` and reports `derivedFrom`, `isStale`, and `staleCards` whenever a referenced Topic Card has advanced or retired. `page_share` creates/updates a sealed `/p/<id>#<key>` link (key stays in fragment; `stop: true` revokes). Inline `[gif: reaction]` renders a GIF and strips the tag.
+- `page_export_pdf`: renders a local `.html`/`.md` file off-screen (`path`) or exports a live WebKit tab (`tabId` or active tab) to a vector `.pdf` at `outputPath` (confined to project or temp).
+- `doc_read` / `doc_write`: pure-Rust read/write for `.xlsx` (sheets, headers, typed values, formulas, styling, `create`/`update`) and `.docx` (structured sections/Markdown/tables), plus `.pdf` text & metadata extraction (no Python or LibreOffice required).
 
 ## browser-reading: Reading a page
 
@@ -190,6 +192,7 @@ Never ask for raw secrets in chat or tell the person to open Settings -> Vault.
 - `vault_list`: searches `details`, `secrets`, `payments`, `documents` (`query`, `domain`); returns `vault:<id>` / `vault:<id>.<field>` refs, never raw values.
 - `vault_request`: opens a native host card for the person to enter/review into encrypted storage (`waitMs` default `50000`, max `55000`; `0` returns `status: "pending"` immediately without cancelling the card; end your turn on pending). Prefilled `value` is allowed on non-sensitive fields (`email`, `username`, `url`, `details`, `documents` metadata), never on `payments`, passwords, TOTP, or sensitive fields. Pass `filePath` (<= 25 MB) for 1-click encrypted document attachment.
 - `vault_fill`: blind-fills `vault:<id>.<field>` into inputs (auto-mints live TOTP for `totp` fields), `vault:<id>` into HTTP Basic/Digest auth dialogs (or auto-matches a page field when `field`/`selector` is passed), or `vault:<id>` into file uploads strictly inside the host. You can also pass `vault:` refs directly to `browser_type`, `browser_dialog`, `browser_upload`, and `tab.fill`/`tab.upload`. Only payments prompt for approval first.
+- `vault_read`: reads non-secret fields and extracted PDF/DOCX/XLSX/text content from a `Documents` entry ONLY when explicitly opted in with `agentReadable: true` (audit-logged and taint-marked). Secrets, Payments, Details, 1Password items, private keys, and default Documents remain strictly blind-fill-only.
 
 ## simulator: Driving the iOS Simulator and Android devices
 

@@ -528,6 +528,7 @@ impl Workbench {
                         fields: fields.into_iter().flatten().collect(),
                         document: None,
                         subtitle: None,
+                        agent_readable: None,
                     },
                 );
                 let saved = async move { asked.await.map(drop) };

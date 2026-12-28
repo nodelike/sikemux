@@ -135,7 +135,8 @@ impl BrowserRoutes {
         response: &Value,
         target: &BrowserTarget,
     ) {
-        if method == "browser.page" {
+        if method == "browser.page" || (method == "browser.pdf" && response.get("tabId").is_none())
+        {
             return;
         }
         let mut inner = self.inner.locked();

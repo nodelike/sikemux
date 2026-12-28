@@ -765,6 +765,7 @@ async fn remote_vault_routes_list_fill_and_request_to_lead_host_without_exposing
             document: None,
             source: VaultSource::Sikemux,
             delivery_mode: None,
+            agent_readable: None,
         },
     )
     .expect("seed vault entry on throne");
@@ -1351,6 +1352,7 @@ async fn org_shed_blocks_browser_and_vault_mesh_and_personal_vault_scope() {
         document: None,
         source: VaultSource::Sikemux,
         delivery_mode: None,
+        agent_readable: None,
     };
     let upsert_personal_err = agent_vault::upsert(&shed, personal_params.clone())
         .expect_err("org-shed upsert must reject personal scope");
@@ -1386,6 +1388,7 @@ async fn org_shed_blocks_browser_and_vault_mesh_and_personal_vault_scope() {
             document: None,
             source: VaultSource::Sikemux,
             delivery_mode: None,
+            agent_readable: None,
         },
     )
     .expect("save org entry");

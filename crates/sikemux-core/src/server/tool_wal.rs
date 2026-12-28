@@ -615,7 +615,9 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
         | "page.preview"
         | "theme.read"
         | "mod.read"
+        | "doc.read"
         | "vault.list"
+        | "vault.read"
         | "bug.diagnose"
         | "mail.accounts"
         | "mail.search"
@@ -698,6 +700,11 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
         "page" => !matches!(
             params.get("action").and_then(Value::as_str),
             Some("list" | "preview")
+        ),
+        "doc" => !matches!(params.get("action").and_then(Value::as_str), Some("read")),
+        "vault" => !matches!(
+            params.get("action").and_then(Value::as_str),
+            Some("list" | "read")
         ),
         "browser" => !matches!(
             params.get("action").and_then(Value::as_str),

@@ -70,6 +70,7 @@ const METHODS: &[Method] = &[
     acting("agent."),
     acting("blob."),
     acting("board."),
+    acting("doc."),
     acting("mail."),
     acting("request."),
     acting("memory."),

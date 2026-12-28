@@ -69,6 +69,10 @@ pub(crate) struct StoredEntry {
     /// Where the person's own vault keeps it, as this host last wrote or read it there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) synced: Option<Synced>,
+    /// Explicit opt-in allowing agents to read non-secret fields/text of a `Documents` entry.
+    /// Strictly forbidden on Secrets, Payments, Details, 1Password items, or private keys.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) agent_readable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,6 +297,23 @@ impl VaultStore {
         open(&key, &Self::doc_aad(id), &sealed)
     }
 
+    pub(crate) fn read_entry_document_bytes(&mut self, id: &str) -> Result<Vec<u8>, String> {
+        self.ensure_loaded()?;
+        self.prune_ephemeral();
+        if self.entries.contains_key(id) {
+            let bytes = self.read_document_bytes(id)?;
+            self.fetched_docs.remove(id);
+            Ok(bytes)
+        } else if self.ephemeral_entries.contains_key(id) {
+            self.ephemeral_docs
+                .get(id)
+                .cloned()
+                .ok_or_else(|| "ephemeral document payload not found".to_owned())
+        } else {
+            Err(format!("vault entry {id} does not hold a document"))
+        }
+    }
+
     pub(crate) fn stage_document_file(&mut self, id: &str) -> Result<(PathBuf, String), String> {
         self.ensure_loaded()?;
         self.prune_ephemeral();
@@ -427,9 +448,24 @@ impl VaultStore {
         let now = epoch_ms();
         let id = format!("vlt_once_{}", uuid::Uuid::new_v4().simple());
         let fields = build_fields(params.category, params.fields, None)?;
-        let document = match params.document {
-            Some(doc_input) => {
-                let (bytes, doc_summary) = read_document_input(doc_input)?;
+        let agent_readable = params.agent_readable.unwrap_or(false);
+        let doc_data = match params.document {
+            Some(doc_input) => Some(read_document_input(doc_input)?),
+            None => None,
+        };
+        if params.category == VaultCategory::Documents && doc_data.is_none() {
+            return Err("a Documents vault entry requires a document attachment".to_owned());
+        }
+        if agent_readable {
+            validate_agent_readable(
+                params.category,
+                &params.source,
+                &fields,
+                doc_data.as_ref().map(|(bytes, _)| bytes.as_slice()),
+            )?;
+        }
+        let document = match doc_data {
+            Some((bytes, doc_summary)) => {
                 self.ephemeral_docs.insert(id.clone(), bytes);
                 Some(doc_summary)
             }
@@ -466,6 +502,7 @@ impl VaultStore {
             last_used_at: None,
             local_only: false,
             synced: None,
+            agent_readable,
         };
         let summary = entry.summary();
         self.ephemeral_entries
@@ -542,10 +579,39 @@ impl VaultStore {
         };
         let is_new = existing.is_none();
         let fields = build_fields(params.category, params.fields, existing.as_ref())?;
+        let agent_readable = params
+            .agent_readable
+            .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.agent_readable));
         let new_document = params.document.is_some();
-        let document = match params.document {
-            Some(doc_input) => {
-                let (bytes, doc_summary) = read_document_input(doc_input)?;
+        let new_doc_data = match params.document {
+            Some(doc_input) => Some(read_document_input(doc_input)?),
+            None => None,
+        };
+        if params.category == VaultCategory::Documents
+            && new_doc_data.is_none()
+            && existing
+                .as_ref()
+                .and_then(|e| e.document.as_ref())
+                .is_none()
+        {
+            return Err("a Documents vault entry requires a document attachment".to_owned());
+        }
+        if agent_readable {
+            let existing_bytes = if new_doc_data.is_none()
+                && existing.as_ref().is_some_and(|e| e.document.is_some())
+            {
+                self.read_document_bytes(&id).ok()
+            } else {
+                None
+            };
+            let check_bytes = new_doc_data
+                .as_ref()
+                .map(|(bytes, _)| bytes.as_slice())
+                .or(existing_bytes.as_deref());
+            validate_agent_readable(params.category, &params.source, &fields, check_bytes)?;
+        }
+        let document = match new_doc_data {
+            Some((bytes, doc_summary)) => {
                 self.save_document_bytes(&id, &bytes)?;
                 Some(doc_summary)
             }
@@ -593,6 +659,7 @@ impl VaultStore {
             last_used_at,
             local_only,
             synced,
+            agent_readable,
         };
         let summary = entry.summary();
         let field_keys: Vec<String> = entry.fields.iter().map(|f| f.key.clone()).collect();
@@ -1133,8 +1200,62 @@ impl StoredEntry {
             created_at: self.created_at,
             updated_at: self.updated_at,
             last_used_at: self.last_used_at,
+            agent_readable: self.agent_readable,
         }
     }
+}
+
+pub(crate) fn is_credential_or_payment_field(kind: VaultFieldKind) -> bool {
+    matches!(
+        kind,
+        VaultFieldKind::Password
+            | VaultFieldKind::Secret
+            | VaultFieldKind::Totp
+            | VaultFieldKind::CardNumber
+            | VaultFieldKind::Cvc
+            | VaultFieldKind::AccountNumber
+    )
+}
+
+pub(crate) fn looks_like_private_key(bytes: &[u8]) -> bool {
+    let sample_len = bytes.len().min(16_384);
+    let sample =
+        String::from_utf8_lossy(bytes.get(..sample_len).unwrap_or_default()).to_ascii_uppercase();
+    (sample.contains("-----BEGIN ") && sample.contains("PRIVATE KEY"))
+        || sample.contains("PUTTY-USER-KEY-FILE")
+        || sample.contains("AGE-SECRET-KEY-")
+}
+
+/// Enforces that `agent_readable` may only ever be enabled on non-secret Sikemux `Documents`
+/// entries without credential/payment fields or private key material.
+pub(crate) fn validate_agent_readable(
+    category: VaultCategory,
+    source: &VaultSource,
+    fields: &[StoredField],
+    doc_bytes: Option<&[u8]>,
+) -> Result<(), String> {
+    if category != VaultCategory::Documents {
+        return Err(format!(
+            "agentReadable is only allowed on non-secret Documents entries, never on '{}' entries",
+            category.as_str()
+        ));
+    }
+    if !matches!(source, VaultSource::Sikemux) {
+        return Err("agentReadable is not allowed on external 1Password vault entries".into());
+    }
+    if fields
+        .iter()
+        .any(|f| is_credential_or_payment_field(f.kind) || f.op_ref.is_some())
+    {
+        return Err(
+            "agentReadable is not allowed on entries containing password, secret, TOTP, payment, or 1Password fields"
+                .into(),
+        );
+    }
+    if doc_bytes.is_some_and(looks_like_private_key) {
+        return Err("agentReadable is not allowed on private key files".into());
+    }
+    Ok(())
 }
 
 fn build_fields(
@@ -1306,14 +1427,20 @@ pub(crate) fn guess_mime_type(filename: &str) -> &'static str {
     let lower = filename.to_lowercase();
     if lower.ends_with(".pdf") {
         "application/pdf"
+    } else if lower.ends_with(".docx") {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    } else if lower.ends_with(".xlsx") {
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     } else if lower.ends_with(".png") {
         "image/png"
     } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         "image/jpeg"
     } else if lower.ends_with(".webp") {
         "image/webp"
-    } else if lower.ends_with(".txt") {
+    } else if lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".markdown") {
         "text/plain"
+    } else if lower.ends_with(".csv") {
+        "text/csv"
     } else if lower.ends_with(".json") {
         "application/json"
     } else {

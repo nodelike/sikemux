@@ -227,6 +227,7 @@ pub(crate) async fn submit_request(
             fields: params.fields,
             document,
             subtitle: None,
+            agent_readable: Some(params.agent_readable.unwrap_or(false)),
         };
         let mut store = core.agent_vault().store.locked();
         if params.ephemeral {
@@ -260,8 +261,16 @@ pub(crate) async fn submit_request(
             .map(|f| f.key.as_str())
             .collect::<Vec<_>>()
             .join(", ");
+        let read_hint = if summary.agent_readable {
+            format!(
+                " Marked agentReadable: you may call vault_read with vault:{} to read its non-secret fields and extracted text.",
+                summary.id
+            )
+        } else {
+            " Raw values are never shown.".to_owned()
+        };
         let note = format!(
-            "The person saved '{}' ({}) to Vault as vault:{}. Available fields: [{}]. Use vault:{}.<field> with vault_fill / browser_type / browser_upload; raw values are never shown.",
+            "The person saved '{}' ({}) to Vault as vault:{}. Available fields: [{}]. Use vault:{}.<field> with vault_fill / browser_type / browser_upload.{read_hint}",
             summary.title,
             summary.category.as_str(),
             summary.id,

@@ -349,6 +349,8 @@ pub struct VaultEntrySummary {
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_readable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +405,8 @@ pub struct VaultUpsertParams {
     pub document: Option<VaultDocumentInput>,
     #[serde(default)]
     pub subtitle: Option<String>,
+    #[serde(default)]
+    pub agent_readable: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -500,6 +504,8 @@ pub struct VaultPendingRequest {
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shown_in: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_readable: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -529,6 +535,8 @@ pub struct VaultRequestSubmitParams {
     pub document: Option<VaultDocumentInput>,
     #[serde(default)]
     pub ephemeral: bool,
+    #[serde(default)]
+    pub agent_readable: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
