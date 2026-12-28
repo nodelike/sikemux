@@ -235,6 +235,9 @@ pub(super) struct State {
     pub(super) held: Vec<Held>,
     /// Brief grace deadline after the person writes so their prompt starts ahead of deferred items.
     pub(super) prompt_until: HashMap<String, u64>,
+    /// Backoff deadline after `Pending::Chat` delivery was refused while idle, preventing a 0-ms
+    /// retry spin if a chat temporarily refuses letters (e.g. during compaction/edit).
+    pub(super) refused_until: HashMap<String, u64>,
     /// When each agent last reported, and to whom.
     pub(super) reported: HashMap<String, (String, u64)>,
     /// The agents whose chats show messages waiting for them.

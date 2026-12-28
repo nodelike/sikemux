@@ -790,6 +790,8 @@ impl Chats {
                 published: Mutex::new(AgentState::Unknown),
                 unstarted: AtomicBool::new(false),
                 message_waiting: AtomicBool::new(false),
+                editing: AtomicBool::new(false),
+                after_turn: Mutex::default(),
                 brief: Mutex::new(None),
                 given_task: Mutex::new(None),
                 meter: Default::default(),

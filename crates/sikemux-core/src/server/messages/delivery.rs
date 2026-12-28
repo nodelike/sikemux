@@ -424,6 +424,8 @@ fn record_chief_wake(core: &Core, agent_id: &str) {
     core.activity_log().record_chief_wake(&harness);
 }
 
+const REFUSED_MID_TURN: &str = "is working and cannot read messages mid-turn";
+
 /// Hands `queued` to the chat as one message, or says why it cannot take it
 /// now.
 async fn hand(core: &Core, agent_id: &str, queued: &[Queued]) -> Result<Delivery, &'static str> {
@@ -455,7 +457,7 @@ async fn hand(core: &Core, agent_id: &str, queued: &[Queued]) -> Result<Delivery
         }
         Ok(Delivery::Steered) => Ok(Delivery::Steered),
         Ok(Delivery::TurnEnded) => Err("has just finished a turn"),
-        Ok(Delivery::Refused) | Err(_) => Err("is working and cannot read messages mid-turn"),
+        Ok(Delivery::Refused) | Err(_) => Err(REFUSED_MID_TURN),
     }
 }
 
@@ -778,10 +780,12 @@ pub(crate) fn settle(core: &Arc<Core>) {
             delivering,
             unsteered,
             prompt_until,
+            refused_until,
             ..
         } = &mut *state;
         unsteered.retain(|agent_id| waiting.contains_key(agent_id));
         prompt_until.retain(|agent_id, until| waiting.contains_key(agent_id) && *until > now);
+        refused_until.retain(|agent_id, until| waiting.contains_key(agent_id) && *until > now);
         wake_failed.retain(|agent_id, _| waiting.contains_key(agent_id));
         missed_pastes
             .retain(|agent_id, _| waiting.contains_key(agent_id) || pasted.contains_key(agent_id));
@@ -878,6 +882,17 @@ pub(crate) fn settle(core: &Arc<Core>) {
                 continue;
             }
             mailbox.state.locked().unsteered.remove(&agent_id);
+            if let Some(until) = mailbox
+                .state
+                .locked()
+                .refused_until
+                .get(&agent_id)
+                .copied()
+                .filter(|until| *until > epoch_ms())
+            {
+                next = sooner(next, Some(until));
+                continue;
+            }
             match rests_until(core, &agent_id, rest) {
                 Some(until) => next = sooner(next, Some(until)),
                 None => deliver_later(core, agent_id, Pending::Chat),
@@ -939,6 +954,7 @@ pub(crate) fn drop_waiting(core: &Core, agent_id: &str) -> usize {
         state.offered.remove(agent_id);
         state.offered_last.remove(agent_id);
         state.prompt_until.remove(agent_id);
+        state.refused_until.remove(agent_id);
         let pasted = state.pasted.remove(agent_id).map(|pasted| pasted.texts);
         if pasted.is_some() {
             state.delivering.remove(agent_id);
@@ -1038,8 +1054,20 @@ fn deliver_later(core: &Arc<Core>, agent_id: String, pending: Pending) {
                         state.take_offered(&agent_id, &joined(&texts));
                     }
                     match handed {
-                        Ok(_) => log(&core, &agent_id, &texts, MessageOutcome::Delivered),
-                        Err(_) => mailbox.put_back(&agent_id, texts),
+                        Ok(_) => {
+                            mailbox.state.locked().refused_until.remove(&agent_id);
+                            log(&core, &agent_id, &texts, MessageOutcome::Delivered);
+                        }
+                        Err(reason) => {
+                            if reason == REFUSED_MID_TURN {
+                                mailbox
+                                    .state
+                                    .locked()
+                                    .refused_until
+                                    .insert(agent_id.clone(), epoch_ms().saturating_add(SETTLE_MS));
+                            }
+                            mailbox.put_back(&agent_id, texts);
+                        }
                     }
                 }
             }

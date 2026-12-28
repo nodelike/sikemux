@@ -3229,3 +3229,159 @@ async fn one_shot_and_ci_triggers_wake_in_settle_ms_while_recurring_triggers_coa
     assert_eq!(received.len(), 1);
     assert!(received[0].contains("Watch nightly.yml dispatch 52312590025"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editing_guard_and_refused_chat_delivery_back_off_without_busy_spin() {
+    use sikemux_chat::server::chat::{ChatCommand, Origin as ChatOrigin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::server::names::Starting;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder,
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    core.names().settle(open(&["chief"]));
+
+    let launch = ChatLaunch {
+        agent_id: "chief".into(),
+        provider: "antigravity".into(),
+        cwd: repo,
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut running = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-chief-edit-spin".into(),
+        capabilities: json!({ "steering": true }),
+        setup: json!({}),
+    });
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let accept = Arc::new(AtomicBool::new(false));
+    let delivered_texts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let attempts_driver = attempts.clone();
+    let accept_driver = accept.clone();
+    let delivered_driver = delivered_texts.clone();
+    let driver = tokio::spawn(async move {
+        while let Some(cmd) = running.queue.recv().await {
+            if let ChatCommand::Letter { text, reply, .. } = cmd {
+                attempts_driver.fetch_add(1, Ordering::AcqRel);
+                if accept_driver.load(Ordering::Acquire) {
+                    delivered_driver.lock().unwrap().push(text);
+                    let _ = reply.send(Delivery::NewTurn);
+                } else {
+                    let _ = reply.send(Delivery::Refused);
+                }
+            }
+        }
+    });
+
+    let wake_task =
+        crate::server::part::on_wake(&core, |core| &core.harness().mailbox.wake, delivery::settle);
+
+    // 1. While an edit holds `hold_editing()`, `message_waiting()` is true and `settle()` backs
+    //    off without sending any `ChatCommand::Letter` at all.
+    let editing = running.chat.hold_editing();
+    assert!(running.chat.message_waiting());
+    let mailbox = &core.harness().mailbox;
+    mailbox.wait(
+        "chief",
+        Queued {
+            text: "Watch nightly.yml during edit".to_owned(),
+            origin: Some(Origin {
+                from: Sender::Trigger.id().to_owned(),
+                kind: MessageKind::Message,
+                awaited: false,
+                prompt_wake: true,
+                calm: None,
+                group: None,
+            }),
+            mark: None,
+            paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
+            after_turn: false,
+        },
+    );
+    mailbox.wake.now();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        0,
+        "settle() must not attempt letter delivery while editing guard is held"
+    );
+
+    // 2. Even if `Delivery::Refused` races while `!turn_running() && !message_waiting()`,
+    //    `Pending::Chat` backs off by `SETTLE_MS` instead of tight-spinning at 0 ms.
+    drop(editing);
+    assert!(!running.chat.message_waiting());
+    mailbox.wake.now();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if attempts.load(Ordering::Acquire) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first delivery attempt occurred once editing guard dropped");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        1,
+        "Delivery::Refused on Pending::Chat must back off instead of 0-ms busy-spinning"
+    );
+
+    // 3. Once the backoff window elapses and the chat accepts letters, delivery succeeds cleanly.
+    accept.store(true, Ordering::Release);
+    tokio::time::timeout(std::time::Duration::from_millis(SETTLE_MS + 1_000), async {
+        loop {
+            if !delivered_texts.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("letter delivered cleanly after backoff elapsed");
+    assert_eq!(
+        delivered_texts.lock().unwrap().as_slice(),
+        &["Watch nightly.yml during edit"]
+    );
+
+    wake_task.abort();
+    driver.abort();
+}

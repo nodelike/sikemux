@@ -39,7 +39,7 @@ use sikemux_fold::update::{notice, turn_answer};
 use sikemux_fold::UpdateKind;
 use sikemux_view::chat::{SignInMethod, StopReason};
 use sikemux_view::questions::QuestionChoice;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -360,6 +360,24 @@ impl Drop for ChangingModeGuard {
     }
 }
 
+/// FIFO queue of commands waiting for the current turn to end, drained by a single waiter so
+/// multiple queued prompts never race on `turn_over.notify_waiters()`.
+#[derive(Default)]
+struct AfterTurn {
+    queue: VecDeque<ChatCommand>,
+    draining: bool,
+}
+
+/// RAII guard holding `Chat::editing` while an edit waits on compaction or rewind so mailbox
+/// delivery backs off instead of busy-spinning on `Delivery::Refused`.
+pub struct EditingGuard(Arc<Chat>);
+
+impl Drop for EditingGuard {
+    fn drop(&mut self) {
+        self.0.editing.store(false, Ordering::Release);
+    }
+}
+
 pub struct Chat {
     /// How the chat was first started. Its agent, provider and folder never
     /// change; the rest can, and [`Chat::current_launch`] has it as it is now.
@@ -413,6 +431,9 @@ pub struct Chat {
     wanted: tokio::sync::Notify,
     /// A message was sent before the agent was ready, and the agent has not taken it yet.
     message_waiting: AtomicBool,
+    /// An edit is waiting for compaction or rewind before starting its turn.
+    editing: AtomicBool,
+    after_turn: Mutex<AfterTurn>,
     /// The person sent a message or Stop, which a handoff note being written gives way to.
     pub person_came: tokio::sync::Notify,
     /// The person's ask the latest message answers, by number, when the person sent it.
@@ -486,6 +507,8 @@ impl Chat {
             published: Mutex::new(AgentState::Unknown),
             unstarted: AtomicBool::new(false),
             message_waiting: AtomicBool::new(false),
+            editing: AtomicBool::new(false),
+            after_turn: Mutex::default(),
             brief: Mutex::new(None),
             given_task: Mutex::new(None),
             meter: Default::default(),
@@ -1725,7 +1748,57 @@ impl Chat {
     }
 
     pub fn message_waiting(&self) -> bool {
-        self.message_waiting.load(Ordering::Acquire)
+        self.message_waiting.load(Ordering::Acquire) || self.editing.load(Ordering::Acquire)
+    }
+
+    /// Holds `message_waiting` true until the returned guard drops, used while an edit waits on
+    /// compaction or rewind before starting its turn.
+    pub fn hold_editing(self: &Arc<Self>) -> EditingGuard {
+        self.editing.store(true, Ordering::Release);
+        EditingGuard(Arc::clone(self))
+    }
+
+    pub(crate) fn has_after_turn(&self) -> bool {
+        !self.after_turn.locked().queue.is_empty()
+    }
+
+    /// Queues `command` to run after the current turn ends, preserving strict FIFO order across
+    /// multiple queued commands via a single waiter task.
+    pub(crate) fn queue_after_turn(self: &Arc<Self>, command: ChatCommand) {
+        let start = {
+            let mut after = self.after_turn.locked();
+            after.queue.push_back(command);
+            let start = !after.draining;
+            after.draining = true;
+            start
+        };
+        if !start {
+            return;
+        }
+        let chat = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::select! {
+                () = chat.turn_ended() => {
+                    let mut after = chat.after_turn.locked();
+                    after.draining = false;
+                    while let Some(command) = after.queue.pop_front() {
+                        let wakes_handoff = command.wakes_handoff();
+                        if chat.commands.send(command).is_err() {
+                            after.queue.clear();
+                            break;
+                        }
+                        if wakes_handoff {
+                            chat.person_came.notify_one();
+                        }
+                    }
+                }
+                () = chat.commands.closed() => {
+                    let mut after = chat.after_turn.locked();
+                    after.queue.clear();
+                    after.draining = false;
+                }
+            }
+        });
     }
 
     /// The person's Stop: a message still waiting for the agent no longer holds the chat.
