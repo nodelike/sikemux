@@ -1266,7 +1266,6 @@ fn account(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> AnyElement {
             )
         });
     let limits = div()
-        .pl(px(MARK) + SPACE_2)
         .flex()
         .flex_col()
         .children(limits)

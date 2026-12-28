@@ -108,7 +108,8 @@ made for other apps.
   the page icons' ink and never shows a level or a colour of its own.
   Its popover lists one row per account: the agent's icon, the account with a quiet chevron,
   its plan, then a line for every limit it has: its name, a tick meter, the percent used and the
-  time left to its refill, with the hour it refills in the line's tooltip. Meters are quiet ink,
+  time left to its refill, with the hour it refills in the line's tooltip. The lines start under the
+  icon, never indented to the name. Meters are quiet ink,
   amber from 70% and red from 90%, and share one set of columns. An account that holds resets says
   how many are left under its meters, with their kinds and the first one's last day. Header, rows
   and footer share one margin on both sides. Accounts without limits wait behind a plain "N more
