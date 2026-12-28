@@ -85,7 +85,7 @@ export function vaultRoutes({
     streamed: () => true,
   });
   const stored = (): StashFiles => {
-    if (!stash)
+    if (!stash || !stash.hasKey)
       throw new ApiFailure(
         503,
         "unavailable",

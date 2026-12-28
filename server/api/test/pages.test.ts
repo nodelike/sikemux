@@ -33,7 +33,7 @@ import {
   registered,
   type TestDevice,
 } from "./accounts.ts";
-import { log, testApp } from "./support.ts";
+import { APP_ORIGIN, log, testApp } from "./support.ts";
 
 const ARJUN = "user_arjun";
 
@@ -266,12 +266,21 @@ interface FakeR2Object {
   body: Uint8Array;
   contentType: string;
   lastModifiedMs: number;
+  sse?: string | null;
+  kmsKeyId?: string | null;
 }
 
-function createFakeR2() {
+function createFakeR2(
+  options: {
+    endpoint?: string;
+    region?: string;
+    kmsKeyId?: string | null;
+    directBrowserReads?: boolean;
+  } = {},
+) {
   const objects = new Map<string, FakeR2Object>();
   const bucket = "test-bucket";
-  const endpoint = "https://r2.example.test";
+  const endpoint = options.endpoint ?? "https://r2.example.test";
   const bucketPrefix = `/${bucket}/`;
 
   const escapeXml = (s: string) =>
@@ -322,6 +331,8 @@ function createFakeR2() {
         body: bytes,
         contentType: headers.get("content-type") ?? "application/octet-stream",
         lastModifiedMs: Date.now(),
+        sse: headers.get("x-amz-server-side-encryption"),
+        kmsKeyId: headers.get("x-amz-server-side-encryption-aws-kms-key-id"),
       });
       return new Response(null, { status: 200, headers: { etag: '"ok"' } });
     }
@@ -344,7 +355,18 @@ function createFakeR2() {
       if (range?.startsWith("bytes=")) {
         const [rawStart, rawEnd] = range.slice(6).split("-");
         const start = Number(rawStart);
-        const end = Math.min(Number(rawEnd), obj.body.byteLength - 1);
+        const end =
+          rawEnd !== undefined && rawEnd !== ""
+            ? Math.min(Number(rawEnd), obj.body.byteLength - 1)
+            : obj.body.byteLength - 1;
+        if (start >= obj.body.byteLength || start > end) {
+          return new Response(null, {
+            status: 416,
+            headers: {
+              "content-range": `bytes */${obj.body.byteLength}`,
+            },
+          });
+        }
         const slice = obj.body.subarray(start, end + 1);
         return new Response(slice, {
           status: 206,
@@ -374,9 +396,14 @@ function createFakeR2() {
     {
       endpoint,
       bucket,
+      ...(options.region ? { region: options.region } : {}),
       accessKeyId: "AKIAEXAMPLE",
       secretAccessKey: "secret-example-key",
       publicOrigin: null,
+      ...(options.kmsKeyId !== undefined ? { kmsKeyId: options.kmsKeyId } : {}),
+      ...(options.directBrowserReads !== undefined
+        ? { directBrowserReads: options.directBrowserReads }
+        : {}),
     },
     { fetch: fakeFetch },
   );
@@ -730,5 +757,250 @@ describe("direct-to-R2 chunked shared pages", () => {
         })
       ).status,
     ).toBe(400);
+  });
+
+  it("serves S3-backed shared pages without STASH_KEY or FEATURE_STASH and proxies reads to avoid S3 CORS", async () => {
+    const kmsKeyId = "arn:aws:kms:ap-south-1:123456789012:key/swishx-key";
+    const {
+      client: s3,
+      objects,
+      fakeFetch,
+    } = createFakeR2({
+      endpoint: "https://s3.ap-south-1.amazonaws.com",
+      region: "ap-south-1",
+      kmsKeyId,
+    });
+    expect(s3.directBrowserReads).toBe(false);
+
+    const s3Stash = new StashFiles({ r2: s3 });
+    expect(s3Stash.hasKey).toBe(false);
+    expect(s3Stash.hasDirectBrowserReads).toBe(false);
+
+    const s3App = testApp(database, undefined, {
+      stash: s3Stash,
+      featureStash: false,
+    });
+    const s3Host = await registered(s3App, "user_swishx", "host");
+
+    const hostReq = (path: string, method: string, init: RequestInit = {}) => {
+      const body = typeof init.body === "string" ? init.body : "";
+      const sha = bodySha256(new TextEncoder().encode(body));
+      return s3App.request(path, {
+        ...init,
+        method,
+        headers: {
+          ...(init.headers as Record<string, string>),
+          authorization: hostAuthorization(s3Host, method, path, body),
+          ...(method === "PUT" ? { "x-body-sha256": sha } : {}),
+        },
+      });
+    };
+
+    // 1. Inline PUT /v1/pages/:id succeeds without STASH_KEY and writes with SSE-KMS.
+    const inlinePage = link();
+    const putRes = await hostReq(`/v1/pages/${inlinePage.id}`, "PUT", {
+      body: "c2VhbGVkLWlubGluZQ",
+      headers: {
+        "content-type": "application/octet-stream",
+        "x-page-viewer-check": inlinePage.check,
+      },
+    });
+    expect(putRes.status).toBe(200);
+    const storedInline = [...objects.values()][0];
+    expect(storedInline?.sse).toBe("aws:kms");
+    expect(storedInline?.kmsKeyId).toBe(kmsKeyId);
+
+    // Browser GET streams directly from the API (no cross-origin S3 redirect or URL JSON).
+    const inlineGet = await s3App.request(`/v1/pages/${inlinePage.id}`, {
+      headers: {
+        accept: "application/vnd.sikemux.page-url+json, text/plain",
+        "x-page-proof": inlinePage.proof,
+      },
+    });
+    expect(inlineGet.status).toBe(200);
+    expect(inlineGet.headers.get("content-type")).toBe(
+      "text/plain; charset=utf-8",
+    );
+    expect(await inlineGet.text()).toBe("c2VhbGVkLWlubGluZQ");
+    const etag = inlineGet.headers.get("etag");
+    expect(etag).toBeTruthy();
+
+    const notModified = await s3App.request(`/v1/pages/${inlinePage.id}`, {
+      headers: {
+        "x-page-proof": inlinePage.proof,
+        "if-none-match": etag ?? "",
+      },
+    });
+    expect(notModified.status).toBe(304);
+
+    // 2. Chunked v2/v3 upload + API-proxied ranged asset reads work without S3 CORS.
+    const chunkedPage = link();
+    const manifestBytes = new TextEncoder().encode("c2VhbGVkLXYzLW1hbmlmZXN0");
+    const assetBytes = new Uint8Array(512);
+    for (let i = 0; i < assetBytes.length; i += 1) assetBytes[i] = i & 0xff;
+
+    const startRes = await hostReq(
+      `/v1/pages/${chunkedPage.id}/uploads`,
+      "POST",
+      {
+        body: JSON.stringify({
+          viewerCheck: chunkedPage.check,
+          manifestSize: manifestBytes.byteLength,
+          assets: [{ id: "a0", size: assetBytes.byteLength }],
+        }),
+        headers: { "content-type": "application/json" },
+      },
+    );
+    expect(startRes.status).toBe(200);
+    const session = (await startRes.json()) as {
+      revision: string;
+      manifest: { url: string; contentType: string };
+      assets: Array<{ id: string; url: string; contentType: string }>;
+    };
+    const assetTarget = session.assets[0];
+    if (!assetTarget) throw new Error("expected asset target");
+
+    expect(
+      (
+        await fakeFetch(session.manifest.url, {
+          method: "PUT",
+          headers: {
+            "content-type": session.manifest.contentType,
+            "content-length": String(manifestBytes.byteLength),
+          },
+          body: manifestBytes,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fakeFetch(assetTarget.url, {
+          method: "PUT",
+          headers: {
+            "content-type": assetTarget.contentType,
+            "content-length": String(assetBytes.byteLength),
+          },
+          body: assetBytes,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await hostReq(
+          `/v1/pages/${chunkedPage.id}/uploads/${session.revision}/commit`,
+          "POST",
+        )
+      ).status,
+    ).toBe(200);
+
+    const manifestGet = await s3App.request(`/v1/pages/${chunkedPage.id}`, {
+      headers: {
+        accept: "application/vnd.sikemux.page-url+json, text/plain",
+        "x-page-proof": chunkedPage.proof,
+      },
+    });
+    expect(manifestGet.status).toBe(200);
+    expect(await manifestGet.text()).toBe("c2VhbGVkLXYzLW1hbmlmZXN0");
+
+    const assetUrlRes = await s3App.request(
+      `/v1/pages/${chunkedPage.id}/assets/a0`,
+      { headers: { "x-page-proof": chunkedPage.proof } },
+    );
+    expect(assetUrlRes.status).toBe(200);
+    const { url: proxyUrl } = (await assetUrlRes.json()) as {
+      url: string;
+      expiresAt: number;
+    };
+    const parsedProxyUrl = new URL(proxyUrl);
+    expect(parsedProxyUrl.origin).toBe("https://api.sikemux.com");
+    expect(parsedProxyUrl.pathname).toBe(
+      `/v1/pages/${chunkedPage.id}/assets/a0`,
+    );
+    expect(parsedProxyUrl.searchParams.get("download")).toBeTruthy();
+
+    // CORS preflight allows Range header and exposes Content-Range / Accept-Ranges.
+    const preflight = await s3App.request(
+      `${parsedProxyUrl.pathname}${parsedProxyUrl.search}`,
+      {
+        method: "OPTIONS",
+        headers: {
+          origin: APP_ORIGIN,
+          "access-control-request-method": "GET",
+          "access-control-request-headers": "range",
+        },
+      },
+    );
+    expect(preflight.status).toBe(204);
+    expect(
+      preflight.headers.get("access-control-allow-headers")?.toLowerCase(),
+    ).toContain("range");
+
+    // Range GET on the API-proxied asset URL streams 206 bytes with Content-Range.
+    const rangedRes = await s3App.request(
+      `${parsedProxyUrl.pathname}${parsedProxyUrl.search}`,
+      {
+        headers: {
+          origin: APP_ORIGIN,
+          range: "bytes=32-95",
+        },
+      },
+    );
+    expect(rangedRes.status).toBe(206);
+    expect(rangedRes.headers.get("content-range")).toBe("bytes 32-95/512");
+    expect(rangedRes.headers.get("accept-ranges")).toBe("bytes");
+    expect(
+      rangedRes.headers.get("access-control-expose-headers")?.toLowerCase(),
+    ).toContain("content-range");
+    expect(new Uint8Array(await rangedRes.arrayBuffer())).toEqual(
+      assetBytes.subarray(32, 96),
+    );
+
+    // Invalid token returns 403 so ChunkedAssetLoader knows to refresh.
+    const badTokenRes = await s3App.request(
+      `/v1/pages/${chunkedPage.id}/assets/a0?download=tampered.1.token`,
+    );
+    expect(badTokenRes.status).toBe(403);
+
+    // Asset reads do not inflate the page view count.
+    const stateRes = await hostReq(`/v1/pages/${chunkedPage.id}/state`, "GET");
+    expect(await stateRes.json()).toMatchObject({ views: 1, ended: false });
+
+    // Stopping the share invalidates previously minted download URLs immediately.
+    expect(
+      (await hostReq(`/v1/pages/${chunkedPage.id}`, "DELETE")).status,
+    ).toBe(200);
+    const afterStopRes = await s3App.request(
+      `${parsedProxyUrl.pathname}${parsedProxyUrl.search}`,
+    );
+    expect(afterStopRes.status).toBe(404);
+
+    // 3. Server-encrypted routes remain gated when STASH_KEY is absent or FEATURE_STASH=false.
+    const stashDisabled = await hostReq("/v1/stash", "GET");
+    expect(stashDisabled.status).toBe(503);
+
+    const noKeyStashApp = testApp(database, undefined, {
+      stash: s3Stash,
+      featureStash: true,
+    });
+    const noKeyHost = await registered(noKeyStashApp, "user_nokey", "host");
+    const uploadBody = "hello";
+    const uploadSha = bodySha256(new TextEncoder().encode(uploadBody));
+    const stashUploadUnavailable = await noKeyStashApp.request("/v1/stash", {
+      method: "POST",
+      body: uploadBody,
+      headers: {
+        authorization: hostAuthorization(
+          noKeyHost,
+          "POST",
+          "/v1/stash",
+          uploadBody,
+        ),
+        "content-type": "application/octet-stream",
+        "x-body-sha256": uploadSha,
+        "x-stash-name": "note.txt",
+        "x-stash-mime": "text/plain",
+      },
+    });
+    expect(stashUploadUnavailable.status).toBe(503);
   });
 });

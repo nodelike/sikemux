@@ -11,7 +11,7 @@ import { migrate, readMigrations } from "./migrations.ts";
 import { flushSentry, startSentry } from "./sentry.ts";
 import { startServer } from "./server.ts";
 import { checkStashFiles, StashFiles } from "./stash/files.ts";
-import { R2Client } from "./storage/r2.ts";
+import { createR2Client } from "./storage/r2.ts";
 import { purgeHookDeliveries } from "./hooks/purge.ts";
 import { purgePages } from "./pages/store.ts";
 import { purgeExternalRequests } from "./requests/store.ts";
@@ -69,9 +69,9 @@ const COMMANDS: Record<string, () => void | Promise<void>> = {
         );
       },
     ),
-  purge() {
+  async purge() {
     const config = loadPurgeConfig(process.env);
-    const r2 = config.r2 ? new R2Client(config.r2) : null;
+    const r2 = config.r2 ? await createR2Client(config.r2) : null;
     const stashTarget =
       config.stashDir || r2 ? { dir: config.stashDir, r2 } : null;
     return withDatabase(config, "purging failed", async (database, log) => {

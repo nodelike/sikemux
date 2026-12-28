@@ -97,7 +97,7 @@ export function externalRequestRoutes({
       asOwner,
       perUser(limiter, "requests-upload-read", 120),
       async (c) => {
-        if (!stash) {
+        if (!stash || !stash.hasKey) {
           throw new ApiFailure(
             503,
             "unavailable",

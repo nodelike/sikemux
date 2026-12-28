@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
 
 import { isTelemetryDisabled } from "../src/sentry.ts";
-import { DEFAULT_REGION, R2Client, readR2Settings } from "../src/storage/r2.ts";
+import {
+  createAwsCredentialCache,
+  resolveAwsCredentials,
+} from "../src/storage/aws-credentials.ts";
+import {
+  createR2Client,
+  DEFAULT_REGION,
+  R2Client,
+  readR2Settings,
+} from "../src/storage/r2.ts";
 
 describe("readR2Settings", () => {
   it("defaults region to auto for Cloudflare R2", () => {
@@ -51,7 +60,74 @@ describe("readR2Settings", () => {
     });
   });
 
-  it("rejects an invalid S3_REGION value", () => {
+  it("allows keyless AWS IAM mode with S3_BUCKET + S3_REGION + S3_KMS_KEY_ID", () => {
+    const problems: string[] = [];
+    const settings = readR2Settings(
+      {
+        S3_REGION: "ap-south-1",
+        S3_BUCKET: "swishx-sikemux-artifacts",
+        S3_KMS_KEY_ID:
+          "arn:aws:kms:ap-south-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+      },
+      problems,
+    );
+    expect(problems).toEqual([]);
+    expect(settings).toEqual({
+      endpoint: "https://s3.ap-south-1.amazonaws.com",
+      bucket: "swishx-sikemux-artifacts",
+      region: "ap-south-1",
+      accessKeyId: "",
+      secretAccessKey: "",
+      sessionToken: null,
+      publicOrigin: null,
+      kmsKeyId:
+        "arn:aws:kms:ap-south-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+      useIamCredentials: true,
+    });
+  });
+
+  it("ignores standalone S3_REGION / AWS_ACCESS_KEY_ID when no bucket or endpoint is set", () => {
+    const problems: string[] = [];
+    expect(
+      readR2Settings(
+        {
+          S3_REGION: "us-east-1",
+          AWS_ACCESS_KEY_ID: "AKIA_UNRELATED",
+          AWS_SECRET_ACCESS_KEY: "secret-unrelated",
+        },
+        problems,
+      ),
+    ).toBeNull();
+    expect(problems).toEqual([]);
+  });
+
+  it("falls back to AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY when S3_BUCKET is set", () => {
+    const problems: string[] = [];
+    const settings = readR2Settings(
+      {
+        S3_REGION: "us-west-2",
+        S3_BUCKET: "corp-bucket",
+        AWS_ACCESS_KEY_ID: "ASIA_ENV",
+        AWS_SECRET_ACCESS_KEY: "secret-env",
+        AWS_SESSION_TOKEN: "tok-env",
+        S3_DIRECT_READS: "true",
+      },
+      problems,
+    );
+    expect(problems).toEqual([]);
+    expect(settings).toEqual({
+      endpoint: "https://s3.us-west-2.amazonaws.com",
+      bucket: "corp-bucket",
+      region: "us-west-2",
+      accessKeyId: "ASIA_ENV",
+      secretAccessKey: "secret-env",
+      sessionToken: "tok-env",
+      publicOrigin: null,
+      directBrowserReads: true,
+    });
+  });
+
+  it("rejects an invalid S3_REGION or S3_KMS_KEY_ID value", () => {
     const problems: string[] = [];
     readR2Settings(
       {
@@ -60,16 +136,20 @@ describe("readR2Settings", () => {
         S3_BUCKET: "corp-sikemux",
         S3_ACCESS_KEY_ID: "ak",
         S3_SECRET_ACCESS_KEY: "sk",
+        S3_KMS_KEY_ID: "bad key id",
       },
       problems,
     );
     expect(problems).toContain(
       "S3_REGION / R2_REGION is not a valid region name",
     );
+    expect(problems).toContain(
+      "S3_KMS_KEY_ID must not contain whitespace or control chars",
+    );
   });
 });
 
-describe("R2Client SigV4 region & STS signing", () => {
+describe("R2Client SigV4 region, STS, KMS, and IAM credentials", () => {
   const fixedNow = () => new Date("2026-04-01T12:00:00.000Z");
 
   it("signs Authorization, presignGet, and presignPut with configured region and session token", async () => {
@@ -95,6 +175,8 @@ describe("R2Client SigV4 region & STS signing", () => {
         },
       },
     );
+
+    expect(client.directBrowserReads).toBe(false);
 
     await client.head("folder/object.bin");
     expect(seen).toHaveLength(1);
@@ -123,8 +205,57 @@ describe("R2Client SigV4 region & STS signing", () => {
     );
   });
 
-  it("falls back to auto region when region is omitted", () => {
+  it("sends signed SSE-KMS headers on put() without breaking presignPut() signed headers", async () => {
+    const seen: Array<{ method: string; headers: Record<string, string> }> = [];
+    const kmsKeyId = "arn:aws:kms:ap-south-1:123456789012:key/test-key";
     const client = new R2Client(
+      {
+        endpoint: "https://s3.ap-south-1.amazonaws.com",
+        bucket: "swishx-artifacts",
+        region: "ap-south-1",
+        accessKeyId: "ASIATEST",
+        secretAccessKey: "secret-test",
+        sessionToken: null,
+        publicOrigin: null,
+        kmsKeyId,
+      },
+      {
+        now: fixedNow,
+        fetch: async (_input, init) => {
+          seen.push({
+            method: init?.method ?? "GET",
+            headers: (init?.headers ?? {}) as Record<string, string>,
+          });
+          return new Response(null, { status: 200 });
+        },
+      },
+    );
+
+    await client.put("pages/test", new Uint8Array([1, 2, 3]), {
+      contentType: "text/plain; charset=utf-8",
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.headers["x-amz-server-side-encryption"]).toBe("aws:kms");
+    expect(
+      seen[0]?.headers["x-amz-server-side-encryption-aws-kms-key-id"],
+    ).toBe(kmsKeyId);
+    expect(seen[0]?.headers.authorization).toContain(
+      "x-amz-server-side-encryption;x-amz-server-side-encryption-aws-kms-key-id",
+    );
+
+    const putUrl = new URL(
+      client.presignPut("pages/test", {
+        contentLength: 3,
+        contentType: "text/plain; charset=utf-8",
+      }),
+    );
+    expect(putUrl.searchParams.get("X-Amz-SignedHeaders")).toBe(
+      "content-length;content-type;host",
+    );
+  });
+
+  it("defaults directBrowserReads to true on Cloudflare R2 and false on AWS S3", () => {
+    const r2 = new R2Client(
       {
         endpoint: "https://example.r2.cloudflarestorage.com",
         bucket: "r2-bucket",
@@ -134,11 +265,147 @@ describe("R2Client SigV4 region & STS signing", () => {
       },
       { now: fixedNow },
     );
-    const getUrl = new URL(client.presignGet("a.txt"));
+    expect(r2.directBrowserReads).toBe(true);
+    const getUrl = new URL(r2.presignGet("a.txt"));
     expect(getUrl.searchParams.get("X-Amz-Credential")).toBe(
       "ak/20260401/auto/s3/aws4_request",
     );
     expect(getUrl.searchParams.has("X-Amz-Security-Token")).toBe(false);
+
+    const s3 = new R2Client({
+      endpoint: "https://s3.us-east-1.amazonaws.com",
+      bucket: "s3-bucket",
+      region: "us-east-1",
+      accessKeyId: "ak",
+      secretAccessKey: "sk",
+      publicOrigin: null,
+    });
+    expect(s3.directBrowserReads).toBe(false);
+
+    const s3Direct = new R2Client({
+      endpoint: "https://s3.us-east-1.amazonaws.com",
+      bucket: "s3-bucket",
+      region: "us-east-1",
+      accessKeyId: "ak",
+      secretAccessKey: "sk",
+      publicOrigin: null,
+      directBrowserReads: true,
+    });
+    expect(s3Direct.directBrowserReads).toBe(true);
+  });
+
+  it("resolves ECS container credentials and retries once on ExpiredToken", async () => {
+    let ecsCalls = 0;
+    const s3Tokens: string[] = [];
+    const env = {
+      AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: "/v2/credentials/task-123",
+      AWS_CONTAINER_AUTHORIZATION_TOKEN: "ecs-auth-secret",
+    };
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (url === "http://169.254.170.2/v2/credentials/task-123") {
+        expect(headers.authorization).toBe("ecs-auth-secret");
+        ecsCalls += 1;
+        return new Response(
+          JSON.stringify({
+            AccessKeyId: `ASIA_ECS_${ecsCalls}`,
+            SecretAccessKey: `secret_${ecsCalls}`,
+            Token: `tok_${ecsCalls}`,
+            Expiration: "2099-01-01T00:00:00Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.startsWith("https://s3.ap-south-1.amazonaws.com/")) {
+        const tok = headers["x-amz-security-token"] ?? "";
+        s3Tokens.push(tok);
+        if (s3Tokens.length === 1) {
+          return new Response(
+            "<Error><Code>ExpiredToken</Code><Message>expired</Message></Error>",
+            { status: 400 },
+          );
+        }
+        return new Response(null, { status: 200 });
+      }
+      return new Response("unexpected", { status: 404 });
+    };
+
+    const client = await createR2Client(
+      {
+        endpoint: "https://s3.ap-south-1.amazonaws.com",
+        bucket: "swishx-artifacts",
+        region: "ap-south-1",
+        accessKeyId: "",
+        secretAccessKey: "",
+        sessionToken: null,
+        publicOrigin: null,
+        useIamCredentials: true,
+      },
+      { env, fetchImpl: mockFetch, now: fixedNow },
+    );
+
+    expect(client).not.toBeNull();
+    if (!client) throw new Error("expected R2Client");
+    expect(client.hasDynamicCredentials).toBe(true);
+    expect(ecsCalls).toBe(1);
+
+    await client.head("pages/abc");
+    expect(ecsCalls).toBe(2);
+    expect(s3Tokens).toEqual(["tok_1", "tok_2"]);
+  });
+
+  it("falls back to IMDSv2 when env and ECS credentials are absent", async () => {
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (url === "http://169.254.169.254/latest/api/token") {
+        expect(init?.method).toBe("PUT");
+        expect(headers["x-aws-ec2-metadata-token-ttl-seconds"]).toBe("21600");
+        return new Response("imds-token", { status: 200 });
+      }
+      if (
+        url ===
+        "http://169.254.169.254/latest/meta-data/iam/security-credentials/"
+      ) {
+        expect(headers["x-aws-ec2-metadata-token"]).toBe("imds-token");
+        return new Response("sikemux-ec2-role", { status: 200 });
+      }
+      if (
+        url ===
+        "http://169.254.169.254/latest/meta-data/iam/security-credentials/sikemux-ec2-role"
+      ) {
+        expect(headers["x-aws-ec2-metadata-token"]).toBe("imds-token");
+        return new Response(
+          JSON.stringify({
+            AccessKeyId: "ASIA_IMDS",
+            SecretAccessKey: "secret-imds",
+            Token: "tok-imds",
+            Expiration: "2099-01-01T00:00:00Z",
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const creds = await resolveAwsCredentials({
+      env: {},
+      fetchImpl: mockFetch,
+    });
+    expect(creds).toMatchObject({
+      accessKeyId: "ASIA_IMDS",
+      secretAccessKey: "secret-imds",
+      sessionToken: "tok-imds",
+      source: "imds",
+    });
+
+    const cache = createAwsCredentialCache({
+      env: { AWS_EC2_METADATA_DISABLED: "true" },
+      fetchImpl: mockFetch,
+    });
+    expect(await cache()).toBeNull();
   });
 });
 
