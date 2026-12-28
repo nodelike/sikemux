@@ -231,16 +231,18 @@ fn pdf_export_enforces_source_extension_and_network_closed_csp() {
     assert!(prepared.contains("x-dns-prefetch-control"));
 
     // P0-A: PreviewNavigationPolicy::SameLoopbackOrigin blocks top-level redirects/navigations
-    // (<meta http-equiv="refresh">, location.href) to external hosts or other local services.
+    // (<meta http-equiv="refresh">, location.href, data:/blob:/about:srcdoc) to anything outside
+    // the exact loopback origin or about:blank.
     let initial = url::Url::parse("http://127.0.0.1:54321/pdf-agent-1.html").unwrap();
     let policy = crate::preview::PreviewNavigationPolicy::SameLoopbackOrigin(initial.origin());
     assert!(policy.allows("http://127.0.0.1:54321/pdf-agent-1.html"));
     assert!(policy.allows("http://127.0.0.1:54321/assets/chart.png"));
     assert!(policy.allows("about:blank"));
-    assert!(policy.allows("about:srcdoc"));
-    assert!(policy.allows("data:image/png;base64,AAAA"));
-    assert!(policy.allows("blob:http://127.0.0.1:54321/1234"));
 
+    assert!(!policy.allows("about:srcdoc"));
+    assert!(!policy.allows("data:text/html,<img src=https://evil.example/exfil>"));
+    assert!(!policy.allows("data:image/png;base64,AAAA"));
+    assert!(!policy.allows("blob:http://127.0.0.1:54321/1234"));
     assert!(!policy.allows("https://evil.example/exfil?p=1"));
     assert!(!policy.allows("http://evil.example/"));
     assert!(!policy.allows("http://169.254.169.254/latest/meta-data/"));

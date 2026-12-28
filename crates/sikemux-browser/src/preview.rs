@@ -95,15 +95,7 @@ impl PreviewNavigationPolicy {
                         .is_some_and(crate::address::is_loopback_host)
                         && parsed.origin() == *allowed
                 }
-                "about" => matches!(parsed.path(), "blank" | "srcdoc"),
-                "data" => true,
-                "blob" => url::Url::parse(parsed.path()).is_ok_and(|inner| {
-                    matches!(inner.scheme(), "http" | "https")
-                        && inner
-                            .host_str()
-                            .is_some_and(crate::address::is_loopback_host)
-                        && inner.origin() == *allowed
-                }),
+                "about" => parsed.path() == "blank",
                 _ => false,
             },
         }

@@ -56,13 +56,7 @@ define_class!(
                     return;
                 }
             }
-            let policy = if !self.ivars().events.may_load(&url) {
-                WKNavigationActionPolicy::Cancel
-            } else if download {
-                WKNavigationActionPolicy::Download
-            } else {
-                WKNavigationActionPolicy::Allow
-            };
+            let policy = navigation_action_policy(self.ivars().events.may_load(&url), download);
             handler.call((policy,));
         }
 
@@ -370,4 +364,39 @@ pub(super) fn load_error(error: &NSError) -> String {
         return "cancelled".into();
     }
     format!("{} ({domain} {code})", error.localizedDescription())
+}
+
+fn navigation_action_policy(may_load: bool, download: bool) -> WKNavigationActionPolicy {
+    if !may_load {
+        WKNavigationActionPolicy::Cancel
+    } else if download {
+        WKNavigationActionPolicy::Download
+    } else {
+        WKNavigationActionPolicy::Allow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_action_policy_blocks_disallowed_downloads() {
+        assert_eq!(
+            navigation_action_policy(false, true),
+            WKNavigationActionPolicy::Cancel
+        );
+        assert_eq!(
+            navigation_action_policy(false, false),
+            WKNavigationActionPolicy::Cancel
+        );
+        assert_eq!(
+            navigation_action_policy(true, true),
+            WKNavigationActionPolicy::Download
+        );
+        assert_eq!(
+            navigation_action_policy(true, false),
+            WKNavigationActionPolicy::Allow
+        );
+    }
 }
