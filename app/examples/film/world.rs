@@ -746,6 +746,7 @@ impl World {
             "antigravity-account" => self.add_antigravity_account(step)?,
             "antigravity-is" => {
                 self.antigravity_is(&self.home.join(".gemini"), step.text(0)?, step.text(1)?)?;
+                self.call("forgetAgentStatus", json!({ "provider": "antigravity" }))?;
                 self.call("readAgentUsages", json!({}))?;
             }
             "lead" => {
@@ -1249,9 +1250,16 @@ fn stand_in(bin: &Path, name: &str, script: &str) -> anyhow::Result<()> {
 }
 
 /// Says in agy's own log, as it does for an added account, that the sign-in is kept as a file.
+/// A chat names the log it reads, and a question about the account does not.
 const AGY_FILE_STORE: &str = r#"if [ -n "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" ]; then
-  mkdir -p "$HOME/.gemini/antigravity-cli/log"
-  echo 'Using file-based token storage' > "$HOME/.gemini/antigravity-cli/log/film-$$.log"
+  log="$HOME/.gemini/antigravity-cli/log/film-$$.log"
+  before=
+  for arg in "$@"; do
+    [ "$before" = --log-file ] && log="$arg"
+    before="$arg"
+  done
+  mkdir -p "$(dirname "$log")"
+  echo 'Using file-based token storage' > "$log"
 fi
 "#;
 

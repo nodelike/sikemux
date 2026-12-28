@@ -18,6 +18,7 @@ chat Vega antigravity gemini-4-neon-high
 title "Move checkout onto payment intents"
 settle 8
 click "Account"
+move 500,300
 settle 2
 snap account-switcher
 key escape
