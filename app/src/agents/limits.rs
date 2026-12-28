@@ -797,7 +797,6 @@ fn account(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> AnyElement {
     let group = SharedString::from(id("row"));
     let name = div()
         .id(SharedString::from(id("who")))
-        .flex_1()
         .min_w_0()
         .child(who(shown, cx))
         .tooltip(ui::tooltip(shown.who.label()));
@@ -810,7 +809,20 @@ fn account(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> AnyElement {
                 .flex_none()
                 .child(mark(agent, shown, MARK, Some(group.clone()), cx)),
         )
-        .child(name)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(name)
+                .child(
+                    ui::icon(Icon::Chevron, 10.)
+                        .flex_none()
+                        .text_color(t.text_tertiary),
+                ),
+        )
         .children(tier_pill(shown, cx).map(|tier| tier.flex_none()));
     let limits = shown
         .limits()

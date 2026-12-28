@@ -96,9 +96,9 @@ made for other apps.
   close; opening lifts it back up as its rows come in. A filter opens every section that matches.
 - Plan limits live behind the bar-graph icon at the right end of the right rail's footer, never as
   a rail section. The icon wears the page icons' ink and never shows a level or a colour of its
-  own. Its popover lists one row per account: the agent's icon, the account and its plan, then a
-  line for every limit it has: its name, a tick meter, the percent used and the time to its
-  refill. Meters are quiet ink, amber from 70% and red from 90%, and share one set of columns.
+  own. Its popover lists one row per account: the agent's icon, the account with a quiet chevron,
+  its plan, then a line for every limit it has: its name, a tick meter, the percent used and the
+  time to its refill. Meters are quiet ink, amber from 70% and red from 90%, and share one set of columns.
   An account that holds resets says how many are left under its meters, with their kinds and the
   first one's last day. Header, rows and footer share one margin on both sides. Accounts without
   limits wait behind a plain "N more accounts".
