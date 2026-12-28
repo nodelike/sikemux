@@ -1425,6 +1425,7 @@ mod tests {
                 thread_id: "thread-1".to_owned(),
                 peer_member: "peer-1".to_owned(),
                 marked_at: epoch_ms(),
+                permanent: false,
             },
         );
         for method in ["request.create", "request.list", "request.revoke"] {
