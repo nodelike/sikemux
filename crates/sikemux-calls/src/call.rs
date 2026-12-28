@@ -323,6 +323,7 @@ crate::calls! {
     "forgetHeldRemote" ForgetHeldRemote (crate::params::NoParams) -> sikemux_wire::protocol::RemoteStatus;
     "questions" Questions (crate::params::NoParams) -> Vec<sikemux_view::questions::AgentQuestion>;
     "answerCall" AnswerCall (sikemux_view::calls::AnswerCallParams) -> ();
+    "answerCallsBatch" AnswerCallsBatch (sikemux_view::calls::BatchAnswerCallsParams) -> sikemux_view::calls::BatchAnswerCallsResult;
     "snoozeCall" SnoozeCall (sikemux_view::calls::SnoozeCallParams) -> ();
     "sendTargets" SendTargets (crate::send_teammate::SendTargetsParams) -> Vec<crate::send_teammate::SendTeammateTarget>;
     "teamPresence" TeamPresence (sikemux_view::teammates::TeamPresenceParams) -> Option<sikemux_view::teammates::TeamPresence>;

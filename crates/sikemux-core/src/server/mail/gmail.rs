@@ -40,6 +40,8 @@ pub(crate) struct GmailMessage {
     pub(crate) message_id: Option<String>,
     pub(crate) from: String,
     pub(crate) to: String,
+    pub(crate) cc: String,
+    pub(crate) bcc: String,
     pub(crate) subject: String,
     pub(crate) date: Option<String>,
     pub(crate) snippet: String,
@@ -167,6 +169,15 @@ struct DraftResponse {
     id: String,
     #[serde(default)]
     message: Option<SentMessageRef>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawGmailDraft {
+    #[allow(dead_code)]
+    id: String,
+    #[serde(default)]
+    message: Option<RawGmailMessage>,
 }
 
 #[derive(Deserialize)]
@@ -353,6 +364,27 @@ pub(crate) fn validate_gmail_path_segment<'a>(
         return Err(format!("invalid `{field}` value"));
     }
     Ok(trimmed)
+}
+
+pub(crate) async fn get_draft(
+    client: &reqwest::Client,
+    token: &str,
+    draft_id: &str,
+) -> Result<GmailMessage, String> {
+    let draft_id = validate_gmail_path_segment("draftId", draft_id)?;
+    let resp = client
+        .get(format!("{GMAIL_API_BASE}/drafts/{draft_id}"))
+        .bearer_auth(token)
+        .query(&[("format", "full")])
+        .send()
+        .await
+        .map_err(|error| format!("Gmail drafts.get failed: {error}"))?;
+    let resp = check_status(resp, "Gmail drafts.get").await?;
+    let raw: RawGmailDraft = read_json(resp, "Gmail draft", MAX_GMAIL_MESSAGE_JSON_BYTES).await?;
+    let message = raw
+        .message
+        .ok_or_else(|| format!("Gmail draft `{draft_id}` has no message payload"))?;
+    Ok(convert_gmail_message(message))
 }
 
 pub(crate) async fn get_thread(
@@ -671,6 +703,8 @@ fn convert_gmail_message(raw: RawGmailMessage) -> GmailMessage {
         message_id: headers.first("Message-ID").map(normalize_message_id),
         from: strip_invisible_unicode(headers.first("From").unwrap_or("")),
         to: strip_invisible_unicode(headers.first("To").unwrap_or("")),
+        cc: strip_invisible_unicode(headers.first("Cc").unwrap_or("")),
+        bcc: strip_invisible_unicode(headers.first("Bcc").unwrap_or("")),
         subject: strip_invisible_unicode(headers.first("Subject").unwrap_or("")),
         date: headers.first("Date").map(str::to_owned),
         snippet: strip_invisible_unicode(&raw.snippet),

@@ -24,6 +24,32 @@ async fn run_async(sub: &str, args: &[String]) -> Result<i32, String> {
         .await
         .map_err(|error| format!("could not reach the Sikemux core: {error}"))?;
 
+    if matches!(sub, "approve-batch" | "decline-batch") {
+        let ids = positional_all(args);
+        if ids.is_empty() {
+            return Err(format!("work {sub} needs at least one CALL_ID"));
+        }
+        let decision = if sub == "approve-batch" {
+            "approve"
+        } else {
+            "decline"
+        };
+        let note = flag_value(args, "--note");
+        let answer = core
+            .call(
+                "answerCallsBatch",
+                json!({
+                    "ids": ids,
+                    "decision": decision,
+                    "note": note,
+                }),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        print_json(&answer)?;
+        return Ok(0);
+    }
+
     let project = match flag_value(args, "--project") {
         Some(project) => project,
         None => current_project()?,
@@ -140,9 +166,26 @@ async fn run_async(sub: &str, args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         other => Err(format!(
-            "work has no '{other}' subcommand; use runs, pause, resume, run-now, promote, or lifecycle"
+            "work has no '{other}' subcommand; use runs, pause, resume, run-now, promote, lifecycle, approve-batch, or decline-batch"
         )),
     }
+}
+
+fn positional_all(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg.starts_with("--") {
+            skip_next = true;
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
 }
 
 fn positional_str(args: &[String], index: usize) -> Option<String> {

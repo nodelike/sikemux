@@ -18,7 +18,7 @@ use sikemux_view::workspace::PullChecks;
 
 use super::*;
 
-/// External-wait trigger signal supplied by core (CI watch, scheduled check, webhook, etc.).
+/// External-wait trigger signal supplied by core (CI watch, scheduled check, mail, webhook, etc.).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkExternalTrigger {
     pub id: u64,
@@ -28,6 +28,9 @@ pub struct WorkExternalTrigger {
     pub next_check_at: Option<u64>,
     pub can_check_now: bool,
     pub source_hint: Option<String>,
+    pub external_party: Option<String>,
+    pub domain: Option<String>,
+    pub icon_key: Option<String>,
     pub agent_id: Option<String>,
     pub card_id: Option<u64>,
 }
@@ -750,7 +753,7 @@ fn fold_card(
         _ => (core.board_above().work_triggers)(core, &board.folder, card.id),
     };
 
-    WorkStreamItem {
+    let mut item = WorkStreamItem {
         id: format!("task:{}", card.id),
         task_id: Some(card.id),
         title,
@@ -777,6 +780,7 @@ fn fold_card(
         external_blockers,
         wait_barriers: card.wait_barriers.clone(),
         internal_wait,
+        with: None,
         baton_history,
         updated_at,
         created_at: card.at,
@@ -788,7 +792,9 @@ fn fold_card(
         triggers,
         rules: rules_in_force(board, card),
         execution_host: None,
-    }
+    };
+    item.with = item.derived_with();
+    item
 }
 
 /// The card's own standing rules, then those it inherits from cards above it, each text once.
@@ -834,6 +840,15 @@ fn enrich_blocker_from_trigger(blocker: &mut ExternalBlocker, trigger: &WorkExte
     }
     if blocker.source_hint.is_none() {
         blocker.source_hint = trigger.source_hint.clone();
+    }
+    if blocker.external_party.is_none() {
+        blocker.external_party = trigger.external_party.clone();
+    }
+    if blocker.domain.is_none() {
+        blocker.domain = trigger.domain.clone();
+    }
+    if blocker.icon_key.is_none() {
+        blocker.icon_key = trigger.icon_key.clone();
     }
     blocker.can_check_now = blocker.can_check_now || trigger.can_check_now;
 }
@@ -899,6 +914,9 @@ fn resolve_wait(
             last_checked_at: None,
             trigger_id: Some(trigger.id),
             source_hint: trigger.source_hint.clone(),
+            external_party: trigger.external_party.clone(),
+            domain: trigger.domain.clone(),
+            icon_key: trigger.icon_key.clone(),
         });
     }
 
@@ -925,6 +943,9 @@ fn resolve_wait(
             last_checked_at: None,
             trigger_id: None,
             source_hint: Some("github".to_owned()),
+            external_party: Some("GitHub PR".to_owned()),
+            domain: Some("github.com".to_owned()),
+            icon_key: Some("github".to_owned()),
         }]));
     }
 
@@ -1366,7 +1387,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
             )
         };
 
-    WorkStreamItem {
+    let mut item = WorkStreamItem {
         id: format!("call:{}", call.id),
         task_id: None,
         title: call.name().to_owned(),
@@ -1393,6 +1414,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         external_blockers: Vec::new(),
         wait_barriers: Vec::new(),
         internal_wait: None,
+        with: None,
         baton_history: normalize_hops(hops),
         updated_at,
         created_at: call.raised_at,
@@ -1404,7 +1426,9 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         triggers: Vec::new(),
         rules: Vec::new(),
         execution_host: None,
-    }
+    };
+    item.with = item.derived_with();
+    item
 }
 
 fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
@@ -1487,7 +1511,7 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
         standing_summary.as_deref(),
     );
 
-    WorkStreamItem {
+    let mut item = WorkStreamItem {
         id: format!("teammate:{}:{suffix}", task.person.member),
         // Remote teammate task/call IDs are foreign and must never collide with local IDs.
         task_id: None,
@@ -1517,6 +1541,7 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
         external_blockers: Vec::new(),
         wait_barriers: Vec::new(),
         internal_wait: None,
+        with: None,
         baton_history,
         updated_at: row.since,
         created_at: row.since,
@@ -1528,7 +1553,9 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
         triggers: Vec::new(),
         rules: Vec::new(),
         execution_host: None,
-    }
+    };
+    item.with = item.derived_with();
+    item
 }
 
 fn push_distinct_part(parts: &mut Vec<String>, candidate: Option<&str>) {

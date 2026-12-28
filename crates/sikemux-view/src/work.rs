@@ -433,6 +433,199 @@ pub struct InternalWait {
     pub depends_on: Vec<u64>,
 }
 
+/// Who currently holds the baton for a Work item's `With` column (Decision #1031).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkWithKind {
+    You,
+    Teammate,
+    Agents,
+    External,
+    Work,
+    Nobody,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Core-derived Work `With` (baton holder) and canonical icon key (Decision #1031).
+/// Derived automatically in core without downloading logos while keeping `STATE` pure
+/// state labels (Decision #1032).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkWith {
+    pub kind: WorkWithKind,
+    pub label: String,
+    /// Canonical built-in icon/brand key (e.g. `"github"`, `"gmail"`, `"inbox"`, `"stripe"`,
+    /// `"slack"`, `"linear"`, `"bolt"`, `"rundeck"`), or `None` when the client should render a
+    /// clean monogram circle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_key: Option<String>,
+    /// Plain external domain or host (Decision #1031 `{ name, url_or_domain }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// 1-2 character uppercase monogram fallback when no built-in icon matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monogram: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
+}
+
+/// Maps a domain, brand hint, or connector slug to a canonical built-in icon key without
+/// downloading external logos (Decision #1031).
+pub fn canonical_external_icon_key(hint_or_domain: &str) -> Option<&'static str> {
+    let raw = hint_or_domain.trim().to_ascii_lowercase();
+    let trimmed = raw
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches("www.")
+        .trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed {
+        "github" | "github.com" => Some("github"),
+        "gitlab" | "gitlab.com" => Some("gitlab"),
+        "bitbucket" | "bitbucket.org" => Some("bitbucket"),
+        "forgejo" => Some("forgejo"),
+        "gitea" => Some("gitea"),
+        "rundeck" => Some("rundeck"),
+        "stripe" | "stripe.com" => Some("stripe"),
+        "slack" | "slack.com" => Some("slack"),
+        "linear" | "linear.app" => Some("linear"),
+        "jira" => Some("jira"),
+        "atlassian" | "atlassian.com" | "atlassian.net" => Some("atlassian"),
+        "sentry" | "sentry.io" => Some("sentry"),
+        "notion" | "notion.so" => Some("notion"),
+        "vercel" | "vercel.com" => Some("vercel"),
+        "cloudflare" | "cloudflare.com" => Some("cloudflare"),
+        "discord" | "discord.com" => Some("discord"),
+        "aws" | "amazonaws.com" | "aws.amazon.com" => Some("aws"),
+        "signoz" | "signoz.io" => Some("signoz"),
+        "apple" | "apple.com" | "appstoreconnect.apple.com" => Some("apple"),
+        "google-play" | "googleplay" | "play.google.com" => Some("googleplay"),
+        "gmail" | "mail.google.com" => Some("gmail"),
+        "mail" | "email" | "inbox" => Some("inbox"),
+        "webhook" | "hook" => Some("bolt"),
+        "external_request" | "external-request" | "link" => Some("link"),
+        "supabase" | "supabase.com" | "supabase.co" => Some("supabase"),
+        "posthog" | "posthog.com" => Some("posthog"),
+        "datadog" | "datadoghq.com" => Some("datadog"),
+        "intercom" | "intercom.io" | "intercom.com" => Some("intercom"),
+        "figma" | "figma.com" => Some("figma"),
+        "asana" | "asana.com" => Some("asana"),
+        "hubspot" | "hubspot.com" => Some("hubspot"),
+        "paypal" | "paypal.com" => Some("paypal"),
+        "outlook" | "office.com" | "office365.com" | "microsoft365" | "microsoft.com" => {
+            Some("microsoft365")
+        }
+        "netlify" | "netlify.com" => Some("netlify"),
+        "railway" | "railway.app" => Some("railway"),
+        "workos" | "workos.com" => Some("workos"),
+        "webflow" | "webflow.com" => Some("webflow"),
+        "canva" | "canva.com" => Some("canva"),
+        _ => {
+            for (suffix, key) in [
+                (".github.com", "github"),
+                (".gitlab.com", "gitlab"),
+                (".bitbucket.org", "bitbucket"),
+                (".stripe.com", "stripe"),
+                (".slack.com", "slack"),
+                (".linear.app", "linear"),
+                (".atlassian.net", "jira"),
+                (".atlassian.com", "atlassian"),
+                (".sentry.io", "sentry"),
+                (".notion.so", "notion"),
+                (".vercel.com", "vercel"),
+                (".cloudflare.com", "cloudflare"),
+                (".discord.com", "discord"),
+                (".amazonaws.com", "aws"),
+                (".signoz.io", "signoz"),
+                (".apple.com", "apple"),
+                (".supabase.co", "supabase"),
+                (".posthog.com", "posthog"),
+                (".datadoghq.com", "datadog"),
+                (".intercom.io", "intercom"),
+                (".figma.com", "figma"),
+                (".asana.com", "asana"),
+                (".hubspot.com", "hubspot"),
+                (".paypal.com", "paypal"),
+                (".microsoft.com", "microsoft365"),
+                (".office.com", "microsoft365"),
+            ] {
+                if trimmed.ends_with(suffix) {
+                    return Some(key);
+                }
+            }
+            for (token, key) in [
+                ("github", "github"),
+                ("gitlab", "gitlab"),
+                ("bitbucket", "bitbucket"),
+                ("stripe", "stripe"),
+                ("slack", "slack"),
+                ("linear", "linear"),
+                ("jira", "jira"),
+                ("atlassian", "atlassian"),
+                ("sentry", "sentry"),
+                ("notion", "notion"),
+                ("vercel", "vercel"),
+                ("cloudflare", "cloudflare"),
+                ("discord", "discord"),
+                ("signoz", "signoz"),
+                ("rundeck", "rundeck"),
+                ("supabase", "supabase"),
+                ("posthog", "posthog"),
+                ("datadog", "datadog"),
+                ("intercom", "intercom"),
+                ("figma", "figma"),
+                ("asana", "asana"),
+                ("hubspot", "hubspot"),
+                ("paypal", "paypal"),
+                ("netlify", "netlify"),
+                ("railway", "railway"),
+                ("workos", "workos"),
+                ("webflow", "webflow"),
+                ("canva", "canva"),
+            ] {
+                if trimmed
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|part| part == token)
+                {
+                    return Some(key);
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Computes a clean 1-2 character uppercase monogram for external parties without a built-in icon.
+pub fn external_monogram(label: &str) -> Option<String> {
+    let words: Vec<&str> = label
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    match words.as_slice() {
+        [] => None,
+        [only] => {
+            let chars: String = only.chars().take(2).collect();
+            (!chars.is_empty()).then(|| chars.to_ascii_uppercase())
+        }
+        [first, second, ..] => {
+            let mut out = String::new();
+            if let Some(a) = first.chars().next() {
+                out.push(a.to_ascii_uppercase());
+            }
+            if let Some(b) = second.chars().next() {
+                out.push(b.to_ascii_uppercase());
+            }
+            (!out.is_empty()).then_some(out)
+        }
+    }
+}
+
 /// Metadata for a work item currently waiting on an external party, service, or check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -447,9 +640,68 @@ pub struct ExternalBlocker {
     pub last_checked_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_id: Option<u64>,
-    /// Free-form brand/system hint for UI icons (e.g. "github", "vendor") — never an enum.
+    /// Free-form brand/system hint for UI icons (e.g. "github", "inbox", "bolt") — never an enum.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_hint: Option<String>,
+    /// Clean display label for the external waiting party in Work `With` (Decision #1031).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_party: Option<String>,
+    /// Plain extracted domain or host for the external waiting party (Decision #1031).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// Canonical built-in icon key derived in core without downloading logos (Decision #1031).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_key: Option<String>,
+}
+
+impl ExternalBlocker {
+    /// Derives the Work `With` baton holder + icon for this external blocker (Decision #1031).
+    pub fn resolved_with(&self) -> WorkWith {
+        let label = self
+            .external_party
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.domain
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| self.label.trim())
+            .to_owned();
+        let icon_key = self
+            .icon_key
+            .as_deref()
+            .and_then(canonical_external_icon_key)
+            .or_else(|| self.domain.as_deref().and_then(canonical_external_icon_key))
+            .or_else(|| {
+                self.source_hint
+                    .as_deref()
+                    .and_then(canonical_external_icon_key)
+            })
+            .map(str::to_owned)
+            .or_else(|| {
+                self.icon_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase)
+            });
+        let monogram = if matches!(icon_key.as_deref(), None | Some("inbox" | "bolt" | "link")) {
+            external_monogram(&label)
+        } else {
+            None
+        };
+        WorkWith {
+            kind: WorkWithKind::External,
+            label,
+            icon_key,
+            domain: self.domain.clone(),
+            monogram,
+            external: true,
+        }
+    }
 }
 
 /// Minimum interval (1 minute) between automated chaser reminders to prevent spamming.
@@ -911,6 +1163,9 @@ pub struct WorkStreamItem {
     pub rules: Vec<WorkRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_host: Option<WorkExecutionHost>,
+    /// Core-derived baton holder + canonical icon for Work `With` (Decision #1031).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<WorkWith>,
     pub updated_at: u64,
     pub created_at: u64,
 }
@@ -932,6 +1187,94 @@ impl WorkStreamItem {
                 .external_blockers
                 .iter()
                 .any(|blocker| blocker.can_check_now))
+    }
+
+    /// Derives the Work `With` baton holder + icon from live item state (Decision #1031),
+    /// keeping `state.clean_label()` strictly clean (Decision #1032).
+    pub fn derived_with(&self) -> Option<WorkWith> {
+        match self.state {
+            WorkState::Done => return None,
+            WorkState::NeedsYou => {
+                return Some(WorkWith {
+                    kind: WorkWithKind::You,
+                    label: "You".to_owned(),
+                    icon_key: None,
+                    domain: None,
+                    monogram: None,
+                    external: false,
+                });
+            }
+            _ => {}
+        }
+        if let Some(wait) = self.internal_wait.as_ref() {
+            return Some(match wait.kind {
+                InternalWaitKind::Unassigned => WorkWith {
+                    kind: WorkWithKind::Nobody,
+                    label: "Unassigned".to_owned(),
+                    icon_key: None,
+                    domain: None,
+                    monogram: None,
+                    external: false,
+                },
+                InternalWaitKind::Dependency => WorkWith {
+                    kind: WorkWithKind::Work,
+                    label: wait.label.clone(),
+                    icon_key: Some("link".to_owned()),
+                    domain: None,
+                    monogram: None,
+                    external: false,
+                },
+            });
+        }
+        if let Some(blocker) = self.external_blocker.as_ref() {
+            return Some(blocker.resolved_with());
+        }
+        if let Some(owner) = self
+            .owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if self.owner_agent {
+                return Some(WorkWith {
+                    kind: WorkWithKind::Agents,
+                    label: "Agents".to_owned(),
+                    icon_key: Some("agent".to_owned()),
+                    domain: None,
+                    monogram: None,
+                    external: false,
+                });
+            }
+            if owner.eq_ignore_ascii_case("you") {
+                return Some(WorkWith {
+                    kind: WorkWithKind::You,
+                    label: "You".to_owned(),
+                    icon_key: None,
+                    domain: None,
+                    monogram: None,
+                    external: false,
+                });
+            }
+            return Some(WorkWith {
+                kind: WorkWithKind::Teammate,
+                label: owner.to_owned(),
+                icon_key: None,
+                domain: None,
+                monogram: external_monogram(owner),
+                external: false,
+            });
+        }
+        if self.owner_agent {
+            return Some(WorkWith {
+                kind: WorkWithKind::Agents,
+                label: "Agents".to_owned(),
+                icon_key: Some("agent".to_owned()),
+                domain: None,
+                monogram: None,
+                external: false,
+            });
+        }
+        None
     }
 }
 
@@ -1040,5 +1383,59 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&with_host).unwrap()).unwrap();
         assert_eq!(round_tripped.execution_host, with_host.execution_host);
         assert_eq!(round_tripped.grade, with_host.grade);
+        assert_eq!(round_tripped.with, None);
+        assert!(!serde_json::to_string(&round_tripped)
+            .unwrap()
+            .contains("\"with\""));
+    }
+
+    #[test]
+    fn external_blocker_and_work_with_derive_canonical_icons_without_logo_downloads() {
+        let legacy_blocker: ExternalBlocker = serde_json::from_value(serde_json::json!({
+            "label": "Waiting on reply from stripe.com",
+            "since": 1700000000000u64,
+            "canCheckNow": true,
+            "sourceHint": "stripe.com"
+        }))
+        .unwrap();
+        assert_eq!(legacy_blocker.external_party, None);
+        assert_eq!(legacy_blocker.domain, None);
+        assert_eq!(legacy_blocker.icon_key, None);
+        let derived = legacy_blocker.resolved_with();
+        assert_eq!(derived.kind, WorkWithKind::External);
+        assert_eq!(derived.icon_key.as_deref(), Some("stripe"));
+
+        let explicit_blocker = ExternalBlocker {
+            label: "Waiting on reply from Acme".to_owned(),
+            since: 1_700_000_000_000,
+            can_check_now: true,
+            next_check_at: None,
+            last_checked_at: None,
+            trigger_id: Some(9),
+            source_hint: Some("inbox".to_owned()),
+            external_party: Some("Acme Corp".to_owned()),
+            domain: Some("acme.example".to_owned()),
+            icon_key: Some("inbox".to_owned()),
+        };
+        let resolved = explicit_blocker.resolved_with();
+        assert_eq!(resolved.kind, WorkWithKind::External);
+        assert_eq!(resolved.label, "Acme Corp");
+        assert_eq!(resolved.icon_key.as_deref(), Some("inbox"));
+        assert_eq!(resolved.monogram.as_deref(), Some("AC"));
+        assert_eq!(resolved.domain.as_deref(), Some("acme.example"));
+
+        assert_eq!(
+            canonical_external_icon_key("hooks.stripe.com"),
+            Some("stripe")
+        );
+        assert_eq!(
+            canonical_external_icon_key("header.x-linear-event"),
+            Some("linear")
+        );
+        assert_eq!(
+            canonical_external_icon_key("mail.google.com"),
+            Some("gmail")
+        );
+        assert_eq!(canonical_external_icon_key("unknown-vendor.example"), None);
     }
 }

@@ -502,6 +502,14 @@ pub(crate) async fn execute_approved_create(
                     last_checked_at: None,
                     trigger_id: Some(trigger_id),
                     source_hint: Some("external_request".to_owned()),
+                    external_party: watch
+                        .recipient_label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    domain: None,
+                    icon_key: Some("link".to_owned()),
                 },
                 epoch_ms(),
             );
@@ -770,6 +778,14 @@ pub(crate) fn process_callback(
                     last_checked_at: None,
                     trigger_id: Some(trigger_id),
                     source_hint: Some("external_request".to_owned()),
+                    external_party: updated_watch
+                        .recipient_label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    domain: None,
+                    icon_key: Some("link".to_owned()),
                 },
                 epoch_ms(),
             );
@@ -1152,6 +1168,14 @@ mod tests {
                 last_checked_at: None,
                 trigger_id: Some(trigger_id),
                 source_hint: Some("external_request".to_owned()),
+                external_party: watch
+                    .recipient_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                domain: None,
+                icon_key: Some("link".to_owned()),
             },
             epoch_ms(),
         )
@@ -1358,6 +1382,14 @@ mod tests {
                 last_checked_at: None,
                 trigger_id: Some(trigger_id),
                 source_hint: Some("external_request".to_owned()),
+                external_party: watch
+                    .recipient_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                domain: None,
+                icon_key: Some("link".to_owned()),
             },
             epoch_ms(),
         )
