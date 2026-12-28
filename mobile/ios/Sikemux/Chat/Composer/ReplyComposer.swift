@@ -142,7 +142,8 @@ private struct AnswerButtons: View {
     let onAnswer: () -> Void
 
     var body: some View {
-        HStack(spacing: 6) {
+        // Each button is 32pt tall to look at and 44pt tall to touch, with the gap between them shared out.
+        HStack(spacing: 0) {
             Button(action: ask.action) {
                 Text("Ask in chat")
                     .font(Theme.ui(13.5, .medium))
@@ -150,7 +151,9 @@ private struct AnswerButtons: View {
                     .padding(.horizontal, 12)
                     .frame(height: 32)
                     .overlay(Capsule().strokeBorder(palette.borderStrong, lineWidth: 1))
-                    .contentShape(Capsule())
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 3)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(PressFade())
             .disabled(!ask.enabled)
@@ -166,11 +169,16 @@ private struct AnswerButtons: View {
                 .padding(.trailing, 11)
                 .frame(height: 32)
                 .background(Capsule().fill(palette.ink))
+                .padding(.vertical, 6)
+                .padding(.horizontal, 3)
+                .contentShape(Rectangle())
             }
             .buttonStyle(PressFade())
             .disabled(!enabled)
             .opacity(dim ? 0.38 : 1)
         }
+        .padding(.vertical, -6)
+        .padding(.horizontal, -3)
         .padding(.leading, 2)
     }
 }

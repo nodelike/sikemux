@@ -27,7 +27,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.core.CallFront
@@ -227,8 +226,6 @@ private fun StoryDeckOptionRow(
                 text = label,
                 style = typography.ui(14.5f).copy(lineHeight = 20.sp),
                 color = palette.ink,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
             if (picked) {
