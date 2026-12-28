@@ -930,13 +930,18 @@ fn identity(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> Div {
             .bg(t.surface_hover)
             .text_color(t.text_secondary)
     });
+    // Without a name the address is the title and needs the whole line, so the plan goes under it.
+    let (beside, under) = match mail {
+        Some(_) => (tier, None),
+        None => (None, tier),
+    };
     let who = div()
         .id("plan-limits-who")
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(1.))
+        .gap(px(if under.is_some() { 3. } else { 1. }))
         .child(
             div()
                 .flex()
@@ -949,8 +954,9 @@ fn identity(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> Div {
                         .line_height(px(scaled(18., cx)))
                         .text_color(t.text_primary),
                 )
-                .children(tier),
+                .children(beside),
         )
+        .children(under.map(|tier| div().flex().child(tier)))
         .children(mail.map(|mail| {
             crate::accounts::masked_email(mail, TEXT_2XS_H, cx)
                 .line_height(px(scaled(15., cx)))
