@@ -38,7 +38,9 @@
       "provider": "codex", "name": "Codex Studio", "advertised": "Acme Studio", "email": "studio@acme.dev", "tier": "Pro",
       "windows": [
         { "lasts": "5h", "used": 74, "refillsInMinutes": 96 },
-        { "lasts": "7d", "used": 41, "refillsInMinutes": 5400 }
+        { "lasts": "7d", "used": 41, "refillsInMinutes": 5400 },
+        { "scope": "GPT-5.3-Codex-Spark", "lasts": "5h", "used": 97, "refillsInMinutes": 140 },
+        { "scope": "GPT-5.3-Codex-Spark", "lasts": "7d", "used": 22, "refillsInMinutes": 6300 }
       ],
       "resets": [{ "label": "Reset", "left": 3, "useByMinutes": 36000 }]
     }

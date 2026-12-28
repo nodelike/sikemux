@@ -32,7 +32,7 @@ const RULE_HEIGHT: f32 = 17.;
 const SHOWN: usize = 200;
 const NUMBER_WIDTH: f32 = 8.;
 /// A row too narrow cuts its detail before its title.
-const META_GIVES_WAY: f32 = 1000.;
+pub(crate) const META_GIVES_WAY: f32 = 1000.;
 /// Room for the word after a row's dot, so the dots line up down the list.
 const STATE_WIDTH: f32 = 42.;
 const PAGE: isize = 8;

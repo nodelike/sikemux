@@ -293,7 +293,7 @@ pub fn who_line(who: &Identity, size: f32, cx: &App) -> Div {
                     .mx(px(4.))
                     .text_color(t.icon_quiet),
             )
-            .child(mail(email)),
+            .child(mail(email).flex_shrink(crate::palette::META_GIVES_WAY)),
         (None, Some(email)) => line.child(mail(email).text_color(t.text_primary)),
         _ => line.child(named(who.label())),
     }
