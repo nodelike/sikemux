@@ -125,6 +125,7 @@ pub(crate) mod external_requests;
 pub mod m365;
 pub mod mail;
 pub mod mcp_discovery;
+pub(crate) mod mcp_export;
 pub mod memory;
 pub mod messages;
 pub(crate) use sikemux_chat::server::model_proxy;
@@ -176,6 +177,7 @@ pub(crate) mod role_routing;
 mod rollback;
 mod roster;
 pub(crate) use sikemux_remote::server::runtime_file;
+pub(crate) mod saas_ingest;
 pub mod saved;
 pub(crate) use sikemux_serve::server::serving;
 pub use sikemux_serve::server::session;
@@ -679,6 +681,8 @@ impl ServerCore for Core {
                     org_ops: org_ops::OrgOps::new(data_dir),
                     project_mgmt: project_mgmt::ProjectMgmt::default(),
                     work_graph: work_graph::WorkGraph::new(data_dir),
+                    saas_ingest: saas_ingest::SaasIngest::new(data_dir),
+                    mcp_export: mcp_export::McpExport::new(data_dir),
                 }) as sikemux_kernel::Parts,
             ]
         });

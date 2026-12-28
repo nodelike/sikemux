@@ -221,6 +221,15 @@ async fn answer(core: Weak<Core>, port: u16, request: Request<Incoming>) -> Resp
                 "resource_name": "Sikemux",
             }),
         ),
+        (Method::GET, "/.well-known/oauth-protected-resource/mcp/research") => json_reply(
+            StatusCode::OK,
+            &json!({
+                "resource": format!("{base}/mcp/research"),
+                "scopes_supported": ["research:read"],
+                "bearer_methods_supported": ["header"],
+                "resource_name": "Sikemux Research Export",
+            }),
+        ),
         (
             Method::GET,
             "/.well-known/oauth-authorization-server"
@@ -344,6 +353,16 @@ async fn answer(core: Weak<Core>, port: u16, request: Request<Incoming>) -> Resp
                 .insert("allow", HeaderValue::from_static("POST"));
             response
         }
+        (Method::POST, "/mcp/research") if not_from_a_page(&request) => {
+            mcp_research(&core, &base, request).await
+        }
+        (_, "/mcp/research") => {
+            let mut response = reply(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "");
+            response
+                .headers_mut()
+                .insert("allow", HeaderValue::from_static("POST"));
+            response
+        }
         (_, "/register" | "/token") => reply(
             StatusCode::FORBIDDEN,
             "text/plain",
@@ -370,16 +389,12 @@ fn unauthorized(base: &str, presented: bool) -> Response<Body> {
 }
 
 async fn mcp(core: &Arc<Core>, base: &str, request: Request<Incoming>) -> Response<Body> {
-    let token = request
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            value
-                .strip_prefix("Bearer ")
-                .map(str::trim)
-                .map(str::to_owned)
-        });
+    let token = bearer_token(&request);
+    if let Some(raw) = token.as_deref() {
+        if raw.starts_with(crate::server::mcp_export::EXPORT_TOKEN_PREFIX) {
+            return mcp_research_with_token(core, base, Some(raw.to_owned()), request).await;
+        }
+    }
     let Some(caller) = token
         .as_deref()
         .and_then(|token| core.outside().caller(token))
@@ -466,6 +481,55 @@ async fn call_tool(core: &Arc<Core>, caller: &Caller, params: &Value) -> Value {
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn bearer_token(request: &Request<Incoming>) -> Option<String> {
+    request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .map(str::trim)
+                .map(str::to_owned)
+        })
+}
+
+async fn mcp_research(core: &Arc<Core>, base: &str, request: Request<Incoming>) -> Response<Body> {
+    let token = bearer_token(&request);
+    mcp_research_with_token(core, base, token, request).await
+}
+
+async fn mcp_research_with_token(
+    core: &Arc<Core>,
+    base: &str,
+    token: Option<String>,
+    request: Request<Incoming>,
+) -> Response<Body> {
+    let Some(caller) = token
+        .as_deref()
+        .and_then(|tok| core.mcp_export().authenticate(tok))
+    else {
+        return unauthorized(base, token.is_some());
+    };
+    let Some(body) = read_body(request.into_body()).await else {
+        return reply(StatusCode::PAYLOAD_TOO_LARGE, "text/plain", "");
+    };
+    let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+        return json_reply(
+            StatusCode::BAD_REQUEST,
+            &rpc_error(Value::Null, -32700, "the body is not JSON"),
+        );
+    };
+    match core
+        .mcp_export()
+        .handle_jsonrpc(core, caller, message)
+        .await
+    {
+        Some(response) => json_reply(StatusCode::OK, &response),
+        None => reply(StatusCode::ACCEPTED, "text/plain", ""),
+    }
 }
 
 fn id_in(query: &[(String, String)]) -> &str {

@@ -21,9 +21,10 @@ use super::{
     action_mandate, agent_vault, auto_classifier, batons, bug_reports, chief, device_view,
     egress_proxy, evidence_gate, finished, git, goal_summary, goals, harness, headless_browser,
     hooks, host_mode, host_stats, hosts, inbox, intake, layout, lifecycle, line, m365, mail,
-    mcp_discovery, memory, mods, now, org_catalog, org_ops, outside, pictures, pins, project_cards,
-    project_mgmt, remote_image, session_watch, settling, space, spare, stalls, swarm_safety,
-    tailscale, tasks, tool_wal, tools, triggers, updates, voice, work_graph, Core,
+    mcp_discovery, mcp_export, memory, mods, now, org_catalog, org_ops, outside, pictures, pins,
+    project_cards, project_mgmt, remote_image, saas_ingest, session_watch, settling, space, spare,
+    stalls, swarm_safety, tailscale, tasks, tool_wal, tools, triggers, updates, voice, work_graph,
+    Core,
 };
 
 pub(crate) struct Fields {
@@ -94,6 +95,8 @@ pub(crate) struct Fields {
     pub(super) org_ops: org_ops::OrgOps,
     pub(super) project_mgmt: project_mgmt::ProjectMgmt,
     pub(super) work_graph: work_graph::WorkGraph,
+    pub(super) saas_ingest: saas_ingest::SaasIngest,
+    pub(super) mcp_export: mcp_export::McpExport,
 }
 
 pub(crate) trait Parts {
@@ -158,6 +161,8 @@ pub(crate) trait Parts {
     fn org_ops(&self) -> &org_ops::OrgOps;
     fn project_mgmt(&self) -> &project_mgmt::ProjectMgmt;
     fn work_graph(&self) -> &work_graph::WorkGraph;
+    fn saas_ingest(&self) -> &saas_ingest::SaasIngest;
+    fn mcp_export(&self) -> &mcp_export::McpExport;
 }
 
 impl Parts for Core {
@@ -401,6 +406,14 @@ impl Parts for Core {
         &self.kept::<Fields>().work_graph
     }
 
+    fn saas_ingest(&self) -> &saas_ingest::SaasIngest {
+        &self.kept::<Fields>().saas_ingest
+    }
+
+    fn mcp_export(&self) -> &mcp_export::McpExport {
+        &self.kept::<Fields>().mcp_export
+    }
+
     fn action_mandates(&self) -> &action_mandate::ActionMandates {
         &self.kept::<Fields>().action_mandates
     }
@@ -408,7 +421,7 @@ impl Parts for Core {
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 61];
+    fn parts(&self) -> [&dyn Part; 62];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -424,7 +437,7 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 61] {
+    fn parts(&self) -> [&dyn Part; 62] {
         [
             self.harness(),
             self.action_mandates(),
@@ -485,6 +498,7 @@ impl PartCore for Core {
             self.org_ops(),
             self.project_mgmt(),
             self.work_graph(),
+            self.saas_ingest(),
             &super::lsp::Lsp,
             &super::fast_forward::FastForward,
         ]
