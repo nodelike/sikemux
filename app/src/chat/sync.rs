@@ -241,6 +241,7 @@ impl Chat {
             ChatNews::Replied { request, error } => self.replied(&request, error),
             ChatNews::TaskStopped { task, error } => self.task_stopped(&task, error),
             ChatNews::MoveFailed { error } => self.move_failed(error),
+            ChatNews::ModeSettled { .. } => {}
             ChatNews::Refused { error, text } => {
                 if let Some(composing) = self.composer.as_mut() {
                     composing.refusal = Some(error.into());
@@ -1265,5 +1266,149 @@ mod tests {
             cx.notify();
         });
         assert_eq!(calls_drawn(window), 2, "a finished turn's open fold");
+    }
+
+    #[gpui::test]
+    fn optimistic_permission_mode_flips_immediately_coalesces_and_reconciles(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use sikemux_wire::protocol::PermissionMode;
+
+        let (bench, updates, mut asked, window) = chatting(cx);
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("connected");
+        let head = ChatHead {
+            connection: ChatConnection::Ready,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            ..ChatHead::default()
+        };
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Attached(ChatAttached::from_wire(ChatAttachment::Live {
+                    view: json!({
+                        "head": head,
+                        "rows": [],
+                        "subagents": {},
+                        "olderBefore": null,
+                    }),
+                    mark: ChatMark {
+                        feed: "f1".into(),
+                        seq: 1,
+                    },
+                })),
+            ))
+            .expect("attached");
+        settle(window);
+        while asked.try_recv().is_ok() {}
+
+        // 1. Clicking Safe -> YOLO updates effective_permission_mode synchronously before any core reply.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                assert_eq!(
+                    bench.effective_permission_mode("worker-1"),
+                    Some(PermissionMode::WorkspaceWrite)
+                );
+                bench.switch_mode("worker-1", PermissionMode::Bypass, cx);
+                assert_eq!(
+                    bench.effective_permission_mode("worker-1"),
+                    Some(PermissionMode::Bypass)
+                );
+            });
+        });
+
+        let gen1 = match asked.try_recv().expect("ask 1") {
+            Ask::Chat(ChatAsk::Mode {
+                agent,
+                mode,
+                generation,
+            }) => {
+                assert_eq!(agent, "worker-1");
+                assert_eq!(mode, PermissionMode::Bypass);
+                generation
+            }
+            _ => panic!("expected ChatAsk::Mode"),
+        };
+
+        // 2. Rapid second toggle flips back to WorkspaceWrite using optimistic state, not stale view.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.switch_mode("worker-1", PermissionMode::WorkspaceWrite, cx);
+                assert_eq!(
+                    bench.effective_permission_mode("worker-1"),
+                    Some(PermissionMode::WorkspaceWrite)
+                );
+            });
+        });
+        let gen2 = match asked.try_recv().expect("ask 2") {
+            Ask::Chat(ChatAsk::Mode {
+                mode, generation, ..
+            }) => {
+                assert_eq!(mode, PermissionMode::WorkspaceWrite);
+                assert!(generation > gen1);
+                generation
+            }
+            _ => panic!("expected second ChatAsk::Mode"),
+        };
+
+        // 3. Stale gen1 settle + stale ChatHead(Bypass) must NOT flicker back to Bypass.
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::ModeSettled {
+                    generation: gen1,
+                    mode: PermissionMode::Bypass,
+                    error: None,
+                },
+            ))
+            .expect("stale settle");
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Changes {
+                    seq: 2,
+                    changes: crate::chat::changes::read(json!([
+                        { "op": "head", "set": { "permissionMode": "bypass" } }
+                    ])),
+                },
+            ))
+            .expect("stale head");
+        settle(window);
+        window.update(|_, cx| {
+            assert_eq!(
+                bench.read(cx).effective_permission_mode("worker-1"),
+                Some(PermissionMode::WorkspaceWrite),
+                "stale gen1 reply/head must never overwrite newer gen2 optimistic selection"
+            );
+        });
+
+        // 4. Error on latest generation (e.g. org policy denial) rolls back cleanly to authoritative head.
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::ModeSettled {
+                    generation: gen2,
+                    mode: PermissionMode::WorkspaceWrite,
+                    error: Some("Blocked by org policy".into()),
+                },
+            ))
+            .expect("gen2 error");
+        settle(window);
+        window.update(|_, cx| {
+            assert_eq!(
+                bench.read(cx).effective_permission_mode("worker-1"),
+                Some(PermissionMode::Bypass),
+                "error on current generation must revert optimistic override to authoritative head"
+            );
+            assert!(
+                !bench
+                    .read(cx)
+                    .chats
+                    .optimistic_modes
+                    .contains_key("worker-1"),
+                "optimistic entry must be cleared on rollback"
+            );
+        });
     }
 }

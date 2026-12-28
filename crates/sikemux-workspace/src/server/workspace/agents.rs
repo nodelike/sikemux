@@ -86,7 +86,8 @@ impl Workspaces {
         agent_id: &str,
         edit: impl FnOnce(&mut WorkspaceAgent),
     ) -> CoreResult<WorkspaceAgent> {
-        self.change(|saved| {
+        let mut paths_changed = false;
+        let updated = self.change(|saved| {
             let previous = saved
                 .kept(agent_id)
                 .ok_or_else(|| CoreError::from("that agent is not on this host"))?;
@@ -99,6 +100,8 @@ impl Workspaces {
                 .or_else(|| previous.account.as_ref().map(|account| account.id.clone()));
             let remembered = previous.accounts.clone();
             edit(&mut agent);
+            paths_changed =
+                agent.cwd != previous.agent.cwd || agent.worktree != previous.agent.worktree;
             let provider_changed = agent.provider != previous_provider;
             let profile_changed = agent.profile_id != previous.agent.profile_id;
             if provider_changed && agent.profile_id.is_none() {
@@ -132,7 +135,11 @@ impl Workspaces {
                 kept.agent = agent.clone();
             }
             Ok(agent)
-        })
+        })?;
+        if paths_changed {
+            self.invalidate_canonical_paths();
+        }
+        Ok(updated)
     }
 
     /// Gives the agent the title its chat earned, unless the person named it.

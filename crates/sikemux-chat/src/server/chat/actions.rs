@@ -653,29 +653,72 @@ pub fn reply_permission(
     }
 }
 
-pub async fn set_permission_mode(
+const FAST_MODE_WAIT: Duration = Duration::from_millis(50);
+
+pub enum PendingPermissionMode {
+    Done(CoreResult<()>),
+    Waiting {
+        chat: Arc<Chat>,
+        answer: oneshot::Receiver<Result<(), String>>,
+    },
+}
+
+/// Validates and enqueues a permission mode switch synchronously so callers
+/// dispatching requests in wire order preserve strict last-write-wins ordering.
+pub fn start_permission_mode_switch(
     core: &Core,
     agent_id: &str,
     mode: PermissionMode,
-) -> CoreResult<()> {
+) -> CoreResult<PendingPermissionMode> {
     let chat = core.chats().running(agent_id)?;
+    if chat.prompted() {
+        return Err(CoreError::from(
+            "Stop the current turn before changing permissions",
+        ));
+    }
     if chat.unstarted() {
         let mut launch = chat.current_launch();
         launch.permission_mode = mode;
         chat.set_current(launch);
         chat.set_permission_mode(mode);
-        return Ok(());
+        return Ok(PendingPermissionMode::Done(Ok(())));
     }
     let (reply, answer) = oneshot::channel();
     chat.send(ChatCommand::SetPermissionMode { mode, reply })?;
-    chat.feed.set_changing_mode(true);
-    let _ = tokio::time::timeout(START_TIMEOUT, chat.until_ready()).await;
-    let answered = tokio::time::timeout(REPLY_TIMEOUT, answer).await;
-    chat.feed.set_changing_mode(false);
-    answered
-        .map_err(|_| CoreError::from("Permission update timed out"))?
-        .map_err(|_| CoreError::from(STOPPED))?
-        .map_err(CoreError::from)
+    Ok(PendingPermissionMode::Waiting { chat, answer })
+}
+
+impl PendingPermissionMode {
+    pub async fn finish(self) -> CoreResult<()> {
+        let (chat, mut answer) = match self {
+            Self::Done(result) => return result,
+            Self::Waiting { chat, answer } => (chat, answer),
+        };
+        if let Ok(received) = tokio::time::timeout(FAST_MODE_WAIT, &mut answer).await {
+            return received
+                .map_err(|_| CoreError::from(STOPPED))?
+                .map_err(CoreError::from);
+        }
+        let _guard = chat.begin_changing_mode();
+        if !chat.is_ready() {
+            let _ = tokio::time::timeout(START_TIMEOUT, chat.until_ready()).await;
+        }
+        let answered = tokio::time::timeout(REPLY_TIMEOUT, answer).await;
+        answered
+            .map_err(|_| CoreError::from("Permission update timed out"))?
+            .map_err(|_| CoreError::from(STOPPED))?
+            .map_err(CoreError::from)
+    }
+}
+
+pub async fn set_permission_mode(
+    core: &Core,
+    agent_id: &str,
+    mode: PermissionMode,
+) -> CoreResult<()> {
+    start_permission_mode_switch(core, agent_id, mode)?
+        .finish()
+        .await
 }
 
 /// Asks `agent_id`'s agent to sign in by `method_id`, one of the methods it

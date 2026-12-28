@@ -146,6 +146,11 @@ pub enum ChatNews {
     MoveFailed {
         error: String,
     },
+    ModeSettled {
+        generation: u64,
+        mode: PermissionMode,
+        error: Option<String>,
+    },
 }
 
 pub enum Screenful {
@@ -503,6 +508,7 @@ pub enum ChatAsk {
     Mode {
         agent: String,
         mode: PermissionMode,
+        generation: u64,
     },
     Config {
         agent: String,

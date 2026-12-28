@@ -251,6 +251,20 @@ pub trait Backend: Sized + Send {
         mode: PermissionMode,
     ) -> impl std::future::Future<Output = Result<(), String>> + Send;
 
+    /// Whether the running agent process still needs a deferred restart to
+    /// match the requested permission mode (e.g. startup-flag approval modes).
+    fn needs_permission_sync(&self) -> bool {
+        false
+    }
+
+    /// Applies any deferred permission-mode process restart before the next
+    /// prompt or after rapid toggles settle.
+    fn sync_permission_mode(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     /// Changes a session option, answering with the options as they now are.
     fn set_config(
         &mut self,

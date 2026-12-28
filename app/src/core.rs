@@ -32,7 +32,7 @@ use sikemux_view::device::HostInfo;
 use sikemux_wire::protocol::{ask, Event, LaunchIdentity, NetworkChange, SessionId, SpawnTarget};
 use tokio::sync::{mpsc, oneshot};
 
-use self::chat::{chat, open_chat_on, refuse_chat_ask, report, Beginning};
+use self::chat::{chat, open_chat_on, refuse_chat_ask, report, Beginning, ModeQueues};
 use self::home::{forced_update_marker, start_at_login};
 use self::hosts::{
     call_linked, follow_links, heard_from, reach_hosts_later, read, read_device_view, read_on,
@@ -231,6 +231,7 @@ async fn run(
                     mpsc::unbounded_channel::<(String, Arc<CoreClient>)>();
                 let mut streamed: HashMap<u64, mpsc::UnboundedSender<Part>> = HashMap::new();
                 let mut beginnings: Vec<Beginning> = Vec::new();
+                let mut mode_queues = ModeQueues::default();
                 loop {
                     tokio::select! {
                         status = async {
@@ -533,6 +534,20 @@ async fn run(
                                         }
                                     });
                                 }
+                                Ask::Chat(ChatAsk::Mode {
+                                    agent,
+                                    mode,
+                                    generation,
+                                }) => {
+                                    mode_queues.enqueue_remote(
+                                        linked.clone(),
+                                        host,
+                                        updates.clone(),
+                                        agent,
+                                        mode,
+                                        generation,
+                                    );
+                                }
                                 Ask::Chat(ask) => {
                                     let (linked, updates) = (linked.clone(), updates.clone());
                                     sikemux_base::runtime::spawn_task(async move {
@@ -589,6 +604,19 @@ async fn run(
                                     let answer = client.call(method, params).await;
                                     let _ = reply.send(answer.map_err(|error| error.to_string()));
                                 });
+                            }
+                            Some(Ask::Chat(ChatAsk::Mode {
+                                agent,
+                                mode,
+                                generation,
+                            })) => {
+                                mode_queues.enqueue_local(
+                                    client.clone(),
+                                    updates.clone(),
+                                    agent,
+                                    mode,
+                                    generation,
+                                );
                             }
                             Some(Ask::Chat(ask)) => {
                                 let (client, updates) = (client.clone(), updates.clone());

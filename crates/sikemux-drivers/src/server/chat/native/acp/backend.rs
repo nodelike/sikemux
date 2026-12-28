@@ -57,6 +57,8 @@ pub(super) struct AcpState {
     pub(super) turns: Turns,
     #[serde(default)]
     pub(super) gateway_calls: Vec<(String, String, Option<Value>)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) launched_permission_mode: Option<PermissionMode>,
     #[serde(flatten)]
     pub(super) kept: Kept,
 }
@@ -145,6 +147,8 @@ pub struct Acp {
     driver: Driver,
     reading: Reading<Driver>,
     launch: ChatLaunch,
+    /// Permission mode whose startup flags the live child process was launched with.
+    launched_permission_mode: PermissionMode,
     kept: Kept,
     mcp_ready_after: Option<tokio::time::Instant>,
 }
@@ -369,6 +373,7 @@ impl Acp {
             driver,
             reading,
             launch: launch.clone(),
+            launched_permission_mode: launch.permission_mode,
             kept: Kept {
                 session_id,
                 model_outside_config: native::models_outside_config(&setup),
@@ -407,6 +412,12 @@ impl Acp {
         Ok((acp, opened))
     }
 
+    fn needs_antigravity_relaunch(&self) -> bool {
+        self.driver.antigravity
+            && antigravity::launch_args(self.launch.permission_mode)
+                != antigravity::launch_args(self.launched_permission_mode)
+    }
+
     /// Relaunches agy on the same session because its approval mode is a startup flag.
     async fn relaunch(&mut self, mode: PermissionMode) -> Result<(), String> {
         let mut launch = self.launch.clone();
@@ -423,9 +434,14 @@ impl Acp {
             (turns.prefix_baseline.clone(), turns.completed_prompt_turns)
         };
         let brief = self.kept.brief.clone();
-        let reopened = Self::begin(&launch, brief.as_deref(), self.driver.sink.clone())
-            .await?
-            .0;
+        let reopened = match Self::begin(&launch, brief.as_deref(), self.driver.sink.clone()).await
+        {
+            Ok((reopened, _)) => reopened,
+            Err(error) => {
+                self.driver.sink.loaded();
+                return Err(error);
+            }
+        };
         if prev_baseline.is_some() || prev_turns > 0 {
             let mut turns = reopened.driver.turns.locked();
             if let Some(baseline) = prev_baseline {
@@ -723,6 +739,9 @@ impl Backend for Acp {
     }
 
     async fn prompt(&mut self, turn: u64, prompt: Prompt) -> Result<(), String> {
+        if self.needs_antigravity_relaunch() {
+            self.relaunch(self.launch.permission_mode).await?;
+        }
         self.driver.begin_prompt(
             turn,
             PromptTarget {
@@ -812,11 +831,12 @@ impl Backend for Acp {
     }
 
     async fn set_permission_mode(&mut self, mode: PermissionMode) -> Result<(), String> {
-        if self.driver.antigravity
-            && antigravity::launch_args(mode)
-                != antigravity::launch_args(self.launch.permission_mode)
-        {
-            return self.relaunch(mode).await;
+        if self.driver.antigravity {
+            self.launch.permission_mode = mode;
+            if !self.needs_antigravity_relaunch() {
+                self.apply_approval_option(mode).await?;
+            }
+            return Ok(());
         }
         if let Some(mode_id) = permission_mode_id(&self.launch.provider, mode, &self.kept.setup)? {
             self.set_mode(mode_id).await?;
@@ -824,6 +844,17 @@ impl Backend for Acp {
             self.apply_approval_option(mode).await?;
         }
         self.launch.permission_mode = mode;
+        Ok(())
+    }
+
+    fn needs_permission_sync(&self) -> bool {
+        self.needs_antigravity_relaunch()
+    }
+
+    async fn sync_permission_mode(&mut self) -> Result<(), String> {
+        if self.needs_antigravity_relaunch() {
+            self.relaunch(self.launch.permission_mode).await?;
+        }
         Ok(())
     }
 
@@ -886,6 +917,7 @@ impl Backend for Acp {
             driver,
             reading,
             launch: _,
+            launched_permission_mode: _,
             kept: _,
             mcp_ready_after: _,
         } = self;
@@ -900,6 +932,7 @@ impl Backend for Acp {
             driver,
             reading,
             launch: _,
+            launched_permission_mode,
             kept,
             mcp_ready_after: _,
         } = self;
@@ -907,6 +940,7 @@ impl Backend for Acp {
             rpc: driver.rpc.state(),
             turns: std::mem::take(&mut *driver.turns.locked()),
             gateway_calls: driver.gateway_calls.snapshot(),
+            launched_permission_mode: Some(launched_permission_mode),
             kept,
         })
         .await
@@ -957,6 +991,9 @@ impl Backend for Acp {
             driver,
             reading,
             launch: launch.clone(),
+            launched_permission_mode: state
+                .launched_permission_mode
+                .unwrap_or(launch.permission_mode),
             kept: state.kept,
             mcp_ready_after: None,
         })
