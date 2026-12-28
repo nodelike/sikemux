@@ -1426,6 +1426,7 @@ mod tests {
                 peer_member: "peer-1".to_owned(),
                 marked_at: epoch_ms(),
                 permanent: false,
+                trust_level: None,
             },
         );
         for method in ["request.create", "request.list", "request.revoke"] {

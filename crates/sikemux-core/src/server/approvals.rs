@@ -1161,6 +1161,8 @@ pub(crate) fn propose_external_request(
         exact_call_token: Some(exact_call_token),
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held { arguments, caller })),
+        tainted_egress: false,
+        taint_sources: Vec::new(),
     };
     questions::put_to_person(
         core,
