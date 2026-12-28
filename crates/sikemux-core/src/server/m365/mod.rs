@@ -151,11 +151,22 @@ pub(crate) fn check_graph_egress(
 }
 
 fn tool_accounts(core: &Core) -> Result<Value, String> {
+    let connected_remote_ids: HashSet<String> = core
+        .config()
+        .plugins
+        .map(|crate::server::plugins::Provided(plugins)| {
+            plugins
+                .remote_m365_accounts(None)
+                .into_iter()
+                .map(|a| a.plugin_id)
+                .collect()
+        })
+        .unwrap_or_default();
     let accounts: Vec<M365AccountSummary> = core
         .m365()
         .list_accounts_internal(core)
         .iter()
-        .map(|account| auth::account_summary(core, account))
+        .map(|account| auth::account_summary(core, account, &connected_remote_ids))
         .collect();
     Ok(json!({ "accounts": accounts }))
 }

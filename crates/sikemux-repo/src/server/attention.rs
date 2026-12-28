@@ -824,6 +824,7 @@ pub fn is_default_outbound_plugin(plugin: &str) -> bool {
             | "helpscout"
             | "crisp"
             | "google_calendar"
+            | "microsoft_calendar"
             | "calendar"
             | "cal"
             | "calendly"

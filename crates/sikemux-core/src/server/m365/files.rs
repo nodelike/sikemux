@@ -19,7 +19,9 @@ use url::Url;
 
 use crate::cli::protocol::HarnessRequest;
 use crate::server::egress_proxy::{self, EgressCheckInput};
-use crate::server::mail::outlook::{escape_odata_string, validate_graph_id};
+use crate::server::mail::outlook::{
+    encode_graph_id_segment, escape_odata_string, validate_graph_id,
+};
 use crate::server::mail::sanitize::{
     sanitize_html_to_text, sanitize_plain_text, strip_invisible_unicode,
 };
@@ -131,11 +133,11 @@ fn percent_encode_segment(seg: &str) -> String {
 
 fn drive_prefix(site_id: Option<&str>, drive_id: Option<&str>) -> Result<String, String> {
     if let Some(did) = drive_id {
-        let safe = validate_graph_id(did, "driveId")?;
+        let safe = encode_graph_id_segment(&validate_graph_id(did, "driveId")?);
         return Ok(format!("{GRAPH_BASE}/drives/{safe}"));
     }
     if let Some(sid) = site_id {
-        let safe = validate_graph_id(sid, "siteId")?;
+        let safe = encode_graph_id_segment(&validate_graph_id(sid, "siteId")?);
         return Ok(format!("{GRAPH_BASE}/sites/{safe}/drive"));
     }
     Ok(format!("{GRAPH_BASE}/me/drive"))
@@ -169,7 +171,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
         let encoded_q = percent_encode_segment(&safe_q);
         format!("{prefix}/root/search(q='{encoded_q}')")
     } else if let Some(fid) = folder_id.as_deref() {
-        format!("{prefix}/items/{fid}/children")
+        format!("{prefix}/items/{}/children", encode_graph_id_segment(fid))
     } else if let Some(path) = encoded_path.as_deref().filter(|p| !p.is_empty()) {
         format!("{prefix}/root:/{path}:/children")
     } else {
@@ -189,7 +191,9 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
         Err(err) => return Err(err),
     };
 
-    let items: Vec<Value> = raw_items.into_iter().map(format_item).collect();
+    let count = raw_items.len();
+    let lines: Vec<String> = raw_items.into_iter().map(format_item_line).collect();
+    let envelope = wrap_untrusted_m365("files_list", &account.alias, "listing", &lines.join("\n"));
     mark_m365_read_taint(
         core,
         request.agent_id.as_deref(),
@@ -199,8 +203,8 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
 
     Ok(json!({
         "account": account.alias,
-        "count": items.len(),
-        "items": items,
+        "count": count,
+        "envelope": envelope,
     }))
 }
 
@@ -234,13 +238,14 @@ pub(crate) async fn tool_read(core: &Arc<Core>, request: &HarnessRequest) -> Res
         .and_then(Value::as_u64)
         .map(|n| n as usize)
         .unwrap_or(DEFAULT_MAX_CHARS)
-        .clamp(256, MAX_CHARS_LIMIT);
+        .clamp(100, MAX_CHARS_LIMIT);
 
     let prefix = drive_prefix(site_id, drive_id)?;
     let (meta_url, content_url, resource_label) = if let Some(id) = item_id.as_deref() {
+        let encoded_id = encode_graph_id_segment(id);
         (
-            format!("{prefix}/items/{id}"),
-            format!("{prefix}/items/{id}/content"),
+            format!("{prefix}/items/{encoded_id}"),
+            format!("{prefix}/items/{encoded_id}/content"),
             id.to_owned(),
         )
     } else {
@@ -305,38 +310,61 @@ pub(crate) async fn tool_read(core: &Arc<Core>, request: &HarnessRequest) -> Res
         "m365.files.read",
     );
 
-    if is_text_mime(&mime_type) || std::str::from_utf8(&bytes).is_ok() {
-        let raw_text = String::from_utf8_lossy(&bytes);
-        let cleaned = if mime_type.to_ascii_lowercase().contains("html") {
-            sanitize_html_to_text(&raw_text)
-        } else {
-            sanitize_plain_text(&raw_text)
-        };
-        let truncated = cleaned.chars().count() > max_chars;
-        let bounded: String = cleaned.chars().take(max_chars).collect();
-        let envelope = wrap_untrusted_m365("file", &account.alias, &name, &bounded);
+    let is_text = is_text_mime(&mime_type) || std::str::from_utf8(&bytes).is_ok();
+    let byte_len = bytes.len();
+    let web_url_note = meta
+        .web_url
+        .as_deref()
+        .map(strip_invisible_unicode)
+        .filter(|s| !s.is_empty());
+
+    if is_text {
+        let mime_for_blocking = mime_type.clone();
+        let (bounded, truncated) = tokio::task::spawn_blocking(move || {
+            let raw_text = String::from_utf8_lossy(&bytes);
+            let cleaned = if mime_for_blocking.to_ascii_lowercase().contains("html") {
+                sanitize_html_to_text(&raw_text)
+            } else {
+                sanitize_plain_text(&raw_text)
+            };
+            let truncated = cleaned.chars().count() > max_chars;
+            let bounded: String = cleaned.chars().take(max_chars).collect();
+            (bounded, truncated)
+        })
+        .await
+        .map_err(|err| format!("OneDrive file text extraction failed: {err}"))?;
+
+        let mut content = format!("Name: {name}\n");
+        if let Some(url) = web_url_note.as_deref() {
+            content.push_str(&format!("WebUrl: {url}\n"));
+        }
+        content.push('\n');
+        content.push_str(&bounded);
+        let envelope = wrap_untrusted_m365("file", &account.alias, &meta.id, &content);
         Ok(json!({
             "account": account.alias,
             "id": meta.id,
-            "name": name,
             "mimeType": mime_type,
-            "size": bytes.len(),
+            "size": byte_len,
             "sha256": sha256,
             "truncated": truncated,
-            "webUrl": meta.web_url,
             "envelope": envelope,
         }))
     } else {
+        let mut content = format!("Name: {name}\n");
+        if let Some(url) = web_url_note.as_deref() {
+            content.push_str(&format!("WebUrl: {url}\n"));
+        }
+        content.push_str("Binary file verified within size limit; inline text extraction skipped.");
+        let envelope = wrap_untrusted_m365("file", &account.alias, &meta.id, &content);
         Ok(json!({
             "account": account.alias,
             "id": meta.id,
-            "name": name,
             "mimeType": mime_type,
-            "size": bytes.len(),
+            "size": byte_len,
             "sha256": sha256,
             "binary": true,
-            "webUrl": meta.web_url,
-            "note": "Binary file verified within size limit; inline text extraction skipped.",
+            "envelope": envelope,
         }))
     }
 }
@@ -417,6 +445,11 @@ async fn download_bounded_pinned(
     for _hop in 0..=MAX_DOWNLOAD_REDIRECTS {
         if current_url.scheme() != "https" {
             return Err("refusing non-HTTPS file download redirect".to_owned());
+        }
+        if !current_url.username().is_empty() || current_url.password().is_some() {
+            return Err(
+                "refusing OneDrive download redirect with embedded URL credentials".to_owned(),
+            );
         }
         let host = current_url
             .host_str()
@@ -533,24 +566,38 @@ fn is_text_mime(mime: &str) -> bool {
         || lower.contains("markdown")
 }
 
-fn format_item(item: RawDriveItem) -> Value {
+fn format_item_line(item: RawDriveItem) -> String {
     let kind = if item.folder.is_some() {
         "folder"
     } else {
         "file"
     };
-    json!({
-        "id": item.id,
-        "name": item.name.map(|n| strip_invisible_unicode(&n)),
-        "kind": kind,
-        "size": item.size,
-        "mimeType": item.file.and_then(|f| f.mime_type),
-        "childCount": item.folder.and_then(|f| f.child_count),
-        "lastModified": item.last_modified_date_time,
-        "webUrl": item.web_url,
-        "driveId": item.parent_reference.as_ref().and_then(|p| p.drive_id.clone()),
-        "parentPath": item.parent_reference.and_then(|p| p.path),
-    })
+    let name = strip_invisible_unicode(item.name.as_deref().unwrap_or("(unnamed)"));
+    let mut parts = vec![format!("[{kind}] id={} name={name}", item.id)];
+    if let Some(size) = item.size {
+        parts.push(format!("size={size}"));
+    }
+    if let Some(mime) = item.file.and_then(|f| f.mime_type) {
+        parts.push(format!("mime={}", strip_invisible_unicode(&mime)));
+    }
+    if let Some(children) = item.folder.and_then(|f| f.child_count) {
+        parts.push(format!("children={children}"));
+    }
+    if let Some(modified) = item.last_modified_date_time {
+        parts.push(format!("modified={}", strip_invisible_unicode(&modified)));
+    }
+    if let Some(parent) = item.parent_reference {
+        if let Some(did) = parent.drive_id {
+            parts.push(format!("driveId={}", strip_invisible_unicode(&did)));
+        }
+        if let Some(path) = parent.path {
+            parts.push(format!("parentPath={}", strip_invisible_unicode(&path)));
+        }
+    }
+    if let Some(url) = item.web_url {
+        parts.push(format!("webUrl={}", strip_invisible_unicode(&url)));
+    }
+    parts.join(" | ")
 }
 
 async fn check_status(resp: reqwest::Response, label: &str) -> Result<reqwest::Response, String> {

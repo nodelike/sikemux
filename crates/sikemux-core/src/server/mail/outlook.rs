@@ -5,6 +5,7 @@
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
+use futures_util::StreamExt as _;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -120,7 +121,8 @@ struct RawAttachment {
 }
 
 /// Validates a Microsoft Graph resource identifier before interpolating it into a URL path.
-/// Rejects path traversal, query/fragment injection, percent-encoding smuggling, and control chars.
+/// Explicitly rejects `.` and `..`, control chars, whitespace, path/query/fragment/OData
+/// metacharacters, and percent-encoding smuggling via a strict ASCII allowlist.
 pub(crate) fn validate_graph_id(raw: &str, label: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -131,17 +133,29 @@ pub(crate) fn validate_graph_id(raw: &str, label: &str) -> Result<String, String
             "{label} exceeds maximum length ({MAX_GRAPH_ID_LEN} chars)"
         ));
     }
-    if trimmed.contains("..") {
-        return Err(format!("{label} contains forbidden path traversal `..`"));
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return Err(format!("{label} contains forbidden path traversal"));
     }
-    if trimmed.chars().any(|c| {
-        c.is_control()
-            || c.is_whitespace()
-            || matches!(c, '/' | '\\' | '?' | '#' | '%' | '"' | '\'' | '<' | '>')
-    }) {
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '=' | '+' | ',' | '!'))
+    {
         return Err(format!("{label} contains forbidden URL/path characters"));
     }
     Ok(trimmed.to_owned())
+}
+
+/// Percent-encodes a validated Graph identifier for safe URL path-segment interpolation.
+pub(crate) fn encode_graph_id_segment(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for &b in id.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Escapes a string literal for Microsoft Graph OData `$filter` single-quoted values.
@@ -252,9 +266,10 @@ pub(crate) async fn get_message(
     id: &str,
 ) -> Result<OutlookMessage, String> {
     let safe_id = validate_graph_id(id, "message id")?;
+    let encoded_id = encode_graph_id_segment(&safe_id);
     let select = "id,conversationId,internetMessageId,subject,from,toRecipients,receivedDateTime,bodyPreview,body,categories,isRead,isDraft,internetMessageHeaders";
     let resp = client
-        .get(format!("{GRAPH_MAIL_BASE}/messages/{safe_id}"))
+        .get(format!("{GRAPH_MAIL_BASE}/messages/{encoded_id}"))
         .bearer_auth(token)
         .header("Accept", "application/json")
         .query(&[
@@ -278,9 +293,11 @@ pub(crate) async fn get_attachment(
 ) -> Result<(AttachmentMeta, Vec<u8>), String> {
     let safe_msg = validate_graph_id(message_id, "message id")?;
     let safe_att = validate_graph_id(attachment_id, "attachment id")?;
+    let encoded_msg = encode_graph_id_segment(&safe_msg);
+    let encoded_att = encode_graph_id_segment(&safe_att);
     let resp = client
         .get(format!(
-            "{GRAPH_MAIL_BASE}/messages/{safe_msg}/attachments/{safe_att}"
+            "{GRAPH_MAIL_BASE}/messages/{encoded_msg}/attachments/{encoded_att}"
         ))
         .bearer_auth(token)
         .header("Accept", "application/json")
@@ -296,15 +313,18 @@ pub(crate) async fn get_attachment(
             ));
         }
     }
-    let raw_bytes = resp
-        .bytes()
-        .await
-        .map_err(|error| format!("failed to read Microsoft Graph attachment response: {error}"))?;
-    if raw_bytes.len() > max_json_bytes {
-        return Err(format!(
-            "attachment `{safe_att}` exceeds maximum download size ({} > {max_bytes} bytes)",
-            raw_bytes.len()
-        ));
+    let mut raw_bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|error| {
+            format!("failed to read Microsoft Graph attachment response: {error}")
+        })?;
+        if raw_bytes.len().saturating_add(chunk.len()) > max_json_bytes {
+            return Err(format!(
+                "attachment `{safe_att}` exceeds maximum download size (>{max_bytes} bytes)"
+            ));
+        }
+        raw_bytes.extend_from_slice(&chunk);
     }
     let raw: RawAttachment = serde_json::from_slice(&raw_bytes)
         .map_err(|error| format!("failed to parse Microsoft Graph attachment JSON: {error}"))?;
@@ -381,28 +401,56 @@ pub(crate) async fn create_or_update_draft(
     draft_id: Option<&str>,
     outbound: &OutboundMessage<'_>,
 ) -> Result<Value, String> {
-    let payload = build_graph_message_payload(outbound)?;
-    let resp = match draft_id.map(str::trim).filter(|s| !s.is_empty()) {
+    let (resp, patch_target) = match draft_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(existing_id) => {
             let safe_id = validate_graph_id(existing_id, "draftId")?;
-            client
-                .patch(format!("{GRAPH_MAIL_BASE}/messages/{safe_id}"))
+            let encoded_id = encode_graph_id_segment(&safe_id);
+            // Microsoft Graph rejects inline `attachments` on PATCH /messages/{id};
+            // attach them individually via POST /messages/{id}/attachments after patching.
+            let payload = build_graph_message_payload(outbound, false)?;
+            let resp = client
+                .patch(format!("{GRAPH_MAIL_BASE}/messages/{encoded_id}"))
                 .bearer_auth(token)
                 .json(&payload)
                 .send()
                 .await
-                .map_err(|error| format!("Microsoft Graph update draft failed: {error}"))?
+                .map_err(|error| format!("Microsoft Graph update draft failed: {error}"))?;
+            (resp, Some(encoded_id))
         }
-        None => client
-            .post(format!("{GRAPH_MAIL_BASE}/messages"))
-            .bearer_auth(token)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|error| format!("Microsoft Graph create draft failed: {error}"))?,
+        None => {
+            let payload = build_graph_message_payload(outbound, true)?;
+            let resp = client
+                .post(format!("{GRAPH_MAIL_BASE}/messages"))
+                .bearer_auth(token)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|error| format!("Microsoft Graph create draft failed: {error}"))?;
+            (resp, None)
+        }
     };
     let resp = check_status(resp, "Microsoft Graph draft").await?;
     let created: Value = read_json(resp, "Microsoft Graph draft").await?;
+    if let Some(encoded_id) = patch_target {
+        for att in outbound.attachments {
+            let att_payload = json!({
+                "@odata.type": "#microsoft.graph.fileAttachment",
+                "name": att.filename,
+                "contentType": att.mime_type,
+                "contentBytes": BASE64_STANDARD.encode(&att.data),
+            });
+            let att_resp = client
+                .post(format!(
+                    "{GRAPH_MAIL_BASE}/messages/{encoded_id}/attachments"
+                ))
+                .bearer_auth(token)
+                .json(&att_payload)
+                .send()
+                .await
+                .map_err(|error| format!("Microsoft Graph attach draft file failed: {error}"))?;
+            let _ = check_status(att_resp, "Microsoft Graph attach draft file").await?;
+        }
+    }
     Ok(json!({
         "draftId": created.get("id").and_then(Value::as_str).unwrap_or_default(),
         "threadId": created.get("conversationId").and_then(Value::as_str).unwrap_or_default(),
@@ -458,8 +506,9 @@ pub(crate) async fn modify_labels(
         patch.insert("isRead".into(), json!(read));
     }
 
+    let encoded_id = encode_graph_id_segment(&safe_id);
     let resp = client
-        .patch(format!("{GRAPH_MAIL_BASE}/messages/{safe_id}"))
+        .patch(format!("{GRAPH_MAIL_BASE}/messages/{encoded_id}"))
         .bearer_auth(token)
         .json(&Value::Object(patch))
         .send()
@@ -482,8 +531,9 @@ pub(crate) async fn send_message(
 ) -> Result<Value, String> {
     if let Some(existing_draft) = draft_id.map(str::trim).filter(|s| !s.is_empty()) {
         let safe_id = validate_graph_id(existing_draft, "draftId")?;
+        let encoded_id = encode_graph_id_segment(&safe_id);
         let resp = client
-            .post(format!("{GRAPH_MAIL_BASE}/messages/{safe_id}/send"))
+            .post(format!("{GRAPH_MAIL_BASE}/messages/{encoded_id}/send"))
             .bearer_auth(token)
             .header("Content-Length", "0")
             .send()
@@ -499,7 +549,7 @@ pub(crate) async fn send_message(
     let outbound = outbound.ok_or_else(|| {
         "Outlook send requires either `draftId` or `to`, `subject`, and `body`".to_owned()
     })?;
-    let message_payload = build_graph_message_payload(outbound)?;
+    let message_payload = build_graph_message_payload(outbound, true)?;
     let body = json!({
         "message": message_payload,
         "saveToSentItems": true,
@@ -518,7 +568,10 @@ pub(crate) async fn send_message(
     }))
 }
 
-fn build_graph_message_payload(outbound: &OutboundMessage<'_>) -> Result<Value, String> {
+fn build_graph_message_payload(
+    outbound: &OutboundMessage<'_>,
+    include_inline_attachments: bool,
+) -> Result<Value, String> {
     let to_recipients = format_recipients(outbound.to)?;
     let cc_recipients = format_recipients(outbound.cc)?;
     let bcc_recipients = format_recipients(outbound.bcc)?;
@@ -548,7 +601,30 @@ fn build_graph_message_payload(outbound: &OutboundMessage<'_>) -> Result<Value, 
     if !bcc_recipients.is_empty() {
         map.insert("bccRecipients".into(), Value::Array(bcc_recipients));
     }
-    if !outbound.attachments.is_empty() {
+    let mut internet_headers = Vec::new();
+    if let Some(reply_to) = outbound
+        .in_reply_to
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if reply_to.contains(['\r', '\n', '\0']) {
+            return Err("inReplyTo must not contain CR/LF/NUL characters".to_owned());
+        }
+        internet_headers.push(json!({ "name": "In-Reply-To", "value": reply_to }));
+    }
+    if let Some(refs) = outbound.references.map(str::trim).filter(|s| !s.is_empty()) {
+        if refs.contains(['\r', '\n', '\0']) {
+            return Err("references must not contain CR/LF/NUL characters".to_owned());
+        }
+        internet_headers.push(json!({ "name": "References", "value": refs }));
+    }
+    if !internet_headers.is_empty() {
+        map.insert(
+            "internetMessageHeaders".into(),
+            Value::Array(internet_headers),
+        );
+    }
+    if include_inline_attachments && !outbound.attachments.is_empty() {
         let graph_attachments: Vec<Value> = outbound
             .attachments
             .iter()

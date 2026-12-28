@@ -1515,9 +1515,67 @@ pub(crate) fn domain_matches_allowlist(host: &str, allowlist: &[String]) -> bool
         .any(|entry| host_matches(&normalized, entry))
 }
 
-fn find_credential_sentinel(path_and_query: &str, headers: &HeaderMap) -> Option<&'static str> {
+fn percent_decode_for_scan(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'%') {
+            if let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2)) {
+                if let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo)) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        if let Some(&b) = bytes.get(i) {
+            out.push(b);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Scans outbound text (e.g. calendar invite subject/location/body) for credential prefixes,
+/// known secret formats, and high-entropy exfiltration blobs.
+pub(crate) fn scan_text_for_secrets(text: &str, field_label: &str) -> Result<(), String> {
     for sentinel in CREDENTIAL_SENTINELS {
-        if path_and_query.contains(sentinel) {
+        if text.contains(sentinel) {
+            return Err(format!(
+                "refusing outbound `{field_label}` containing credential sentinel `{sentinel}`"
+            ));
+        }
+    }
+    if let Some(category) = sikemux_agents::sessions::asked::detect_secret_category(text) {
+        return Err(format!(
+            "refusing outbound `{field_label}` containing detected secret ({category:?})"
+        ));
+    }
+    if contains_high_entropy_token(text) {
+        return Err(format!(
+            "refusing outbound `{field_label}` containing high-entropy token/secret blob"
+        ));
+    }
+    Ok(())
+}
+
+fn find_credential_sentinel(path_and_query: &str, headers: &HeaderMap) -> Option<&'static str> {
+    let decoded_pq = percent_decode_for_scan(path_and_query);
+    for sentinel in CREDENTIAL_SENTINELS {
+        if path_and_query.contains(sentinel) || decoded_pq.contains(sentinel) {
             return Some(sentinel);
         }
     }
@@ -1538,7 +1596,8 @@ fn find_credential_sentinel(path_and_query: &str, headers: &HeaderMap) -> Option
 }
 
 fn has_high_entropy_exfil_blob(path_and_query: &str, headers: &HeaderMap) -> bool {
-    if contains_high_entropy_token(path_and_query) {
+    let decoded_pq = percent_decode_for_scan(path_and_query);
+    if contains_high_entropy_token(path_and_query) || contains_high_entropy_token(&decoded_pq) {
         return true;
     }
     for (name, value) in headers {

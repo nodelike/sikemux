@@ -6,6 +6,7 @@
 use crate::server::mail::sanitize::{sanitize_html_to_text, strip_invisible_unicode};
 
 const MAX_EXTRACT_BYTES: usize = 256 * 1024;
+const MAX_LINK_LABEL_BYTES: usize = 4096;
 
 /// Extracts the visible `<title>...</title>` from an HTML document, sanitized and bounded.
 pub(crate) fn extract_title(html: &str) -> Option<String> {
@@ -33,7 +34,7 @@ pub(crate) fn html_to_markdown(html: &str, max_chars: usize) -> (String, bool) {
     let len = bytes.len();
     let mut i = 0usize;
     let mut out = String::with_capacity(html.len().min(MAX_EXTRACT_BYTES));
-    let mut skip_stack: Vec<String> = Vec::new();
+    let mut skip_hidden: Option<(String, usize)> = None;
     let mut in_pre = false;
     let mut active_link: Option<(String, String)> = None;
 
@@ -46,11 +47,24 @@ pub(crate) fn html_to_markdown(html: &str, max_chars: usize) -> (String, bool) {
             while bytes.get(i).is_some_and(|&c| c != b'<') {
                 i += 1;
             }
-            if skip_stack.is_empty() {
+            if skip_hidden.is_none() {
                 if let Some(chunk) = html.get(start..i) {
                     let text = strip_invisible_unicode(&decode_entities(chunk));
                     if let Some((_, ref mut link_label)) = active_link {
-                        link_label.push_str(&text);
+                        if link_label.len() < MAX_LINK_LABEL_BYTES {
+                            let remaining = MAX_LINK_LABEL_BYTES - link_label.len();
+                            if text.len() <= remaining {
+                                link_label.push_str(&text);
+                            } else {
+                                let mut cut = remaining;
+                                while cut > 0 && !text.is_char_boundary(cut) {
+                                    cut -= 1;
+                                }
+                                if let Some(slice) = text.get(..cut) {
+                                    link_label.push_str(slice);
+                                }
+                            }
+                        }
                     } else if in_pre {
                         out.push_str(&text);
                     } else {
@@ -100,11 +114,13 @@ pub(crate) fn html_to_markdown(html: &str, max_chars: usize) -> (String, bool) {
             if name.is_empty() {
                 continue;
             }
-            if let Some(pos) = skip_stack.iter().rposition(|open| open == &name) {
-                skip_stack.truncate(pos);
-                continue;
-            }
-            if !skip_stack.is_empty() {
+            if let Some((ref skip_name, ref mut depth)) = skip_hidden {
+                if *skip_name == name {
+                    *depth = depth.saturating_sub(1);
+                    if *depth == 0 {
+                        skip_hidden = None;
+                    }
+                }
                 continue;
             }
             match name.as_str() {
@@ -165,10 +181,9 @@ pub(crate) fn html_to_markdown(html: &str, max_chars: usize) -> (String, bool) {
             continue;
         }
 
-        if !skip_stack.is_empty() {
-            if !self_closing && !is_void_tag(&name) && skip_stack.last().is_some_and(|t| t == &name)
-            {
-                skip_stack.push(name);
+        if let Some((ref skip_name, ref mut depth)) = skip_hidden {
+            if !self_closing && !is_void_tag(&name) && *skip_name == name {
+                *depth = depth.saturating_add(1);
             }
             continue;
         }
@@ -176,7 +191,7 @@ pub(crate) fn html_to_markdown(html: &str, max_chars: usize) -> (String, bool) {
         let attrs = parse_attributes(attrs_raw);
         if is_hidden_element(&name, &attrs) {
             if !self_closing && !is_void_tag(&name) {
-                skip_stack.push(name);
+                skip_hidden = Some((name, 1));
             }
             continue;
         }
@@ -277,14 +292,12 @@ pub(crate) fn decode_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(rest.get(..amp).unwrap_or(""));
         let after = rest.get(amp + 1..).unwrap_or("");
-        if let Some(semi) = after.find(';') {
+        if let Some(semi) = after.as_bytes().iter().take(13).position(|&b| b == b';') {
             let entity = after.get(..semi).unwrap_or("");
-            if semi <= 12 {
-                if let Some(decoded) = decode_single_entity(entity) {
-                    out.push_str(&decoded);
-                    rest = after.get(semi + 1..).unwrap_or("");
-                    continue;
-                }
+            if let Some(decoded) = decode_single_entity(entity) {
+                out.push_str(&decoded);
+                rest = after.get(semi + 1..).unwrap_or("");
+                continue;
             }
         }
         out.push('&');

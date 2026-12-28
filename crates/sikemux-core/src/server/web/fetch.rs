@@ -293,7 +293,7 @@ pub(crate) async fn tool_fetch_inner(
         .and_then(Value::as_u64)
         .map(|n| n as usize)
         .unwrap_or(DEFAULT_MAX_CHARS)
-        .clamp(256, MAX_CHARS_LIMIT);
+        .clamp(200, MAX_CHARS_LIMIT);
 
     let fetched = fetch_pinned_checked(
         core,
@@ -325,34 +325,45 @@ pub(crate) async fn tool_fetch_inner(
         ));
     }
 
-    let raw_text = String::from_utf8_lossy(&fetched.body);
     let ct_lower = fetched.content_type.to_ascii_lowercase();
     let is_html = ct_lower.contains("html") || ct_lower.contains("xhtml");
-    let title = if is_html {
-        extract_title(&raw_text)
-    } else {
-        None
-    };
+    let byte_len = fetched.body.len();
+    let body_bytes = fetched.body;
+    let format_owned = format.to_owned();
 
-    let (extracted, truncated) = if is_html {
-        if format == "text" {
-            html_to_text(&raw_text, max_chars)
+    let (title, extracted, truncated) = tokio::task::spawn_blocking(move || {
+        let raw_text = String::from_utf8_lossy(&body_bytes);
+        let title = if is_html {
+            extract_title(&raw_text)
         } else {
-            html_to_markdown(&raw_text, max_chars)
-        }
-    } else {
-        let cleaned = sanitize_plain_text(&raw_text);
-        truncate_chars_flag(&cleaned, max_chars)
-    };
+            None
+        };
+        let (extracted, truncated) = if is_html {
+            if format_owned == "text" {
+                html_to_text(&raw_text, max_chars)
+            } else {
+                html_to_markdown(&raw_text, max_chars)
+            }
+        } else {
+            let cleaned = sanitize_plain_text(&raw_text);
+            truncate_chars_flag(&cleaned, max_chars)
+        };
+        (title, extracted, truncated)
+    })
+    .await
+    .map_err(|err| format!("web fetch extraction failed: {err}"))?;
 
-    let envelope = wrap_untrusted_web("web_fetch", &fetched.final_url, &extracted);
+    let body_with_title = match title {
+        Some(ref t) if !t.is_empty() => format!("Title: {t}\n\n{extracted}"),
+        _ => extracted,
+    };
+    let envelope = wrap_untrusted_web("web_fetch", &fetched.final_url, &body_with_title);
     Ok(json!({
         "url": fetched.final_url,
         "status": fetched.status,
         "contentType": fetched.content_type,
-        "title": title,
         "format": format,
-        "bytes": fetched.body.len(),
+        "bytes": byte_len,
         "truncated": truncated,
         "envelope": envelope,
     }))

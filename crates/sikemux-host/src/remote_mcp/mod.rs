@@ -2340,15 +2340,18 @@ impl RemoteMcpManager {
         &self,
         space_scope: Option<&RemoteSpaceScope>,
     ) -> Vec<ConnectedRemoteAccount> {
-        let state = self.state.read_locked();
-        state
-            .servers
-            .values()
-            .filter(|server| server.connected)
-            .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
-            .filter(|server| is_google_server(server))
-            .map(connected_account_view)
-            .collect()
+        let matched: Vec<StoredServer> = {
+            let state = self.state.read_locked();
+            state
+                .servers
+                .values()
+                .filter(|server| server.connected)
+                .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
+                .filter(|server| is_google_server(server))
+                .cloned()
+                .collect()
+        };
+        matched.iter().map(connected_account_view).collect()
     }
 
     /// Lists all connected mail accounts (`mcp.gmail`, `mcp.outlook`, and multi-account instances)
@@ -2357,17 +2360,21 @@ impl RemoteMcpManager {
         &self,
         space_scope: Option<&RemoteSpaceScope>,
     ) -> Vec<ConnectedRemoteAccount> {
-        let state = self.state.read_locked();
-        state
-            .servers
-            .values()
-            .filter(|server| server.connected)
-            .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
-            .filter(|server| {
-                server_matches_preset(server, "gmail") || server_matches_preset(server, "outlook")
-            })
-            .map(connected_account_view)
-            .collect()
+        let matched: Vec<StoredServer> = {
+            let state = self.state.read_locked();
+            state
+                .servers
+                .values()
+                .filter(|server| server.connected)
+                .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
+                .filter(|server| {
+                    server_matches_preset(server, "gmail")
+                        || server_matches_preset(server, "outlook")
+                })
+                .cloned()
+                .collect()
+        };
+        matched.iter().map(connected_account_view).collect()
     }
 
     /// Lists all connected Microsoft 365 accounts (`outlook`, `microsoft_calendar`, `onedrive`,
@@ -2376,15 +2383,18 @@ impl RemoteMcpManager {
         &self,
         space_scope: Option<&RemoteSpaceScope>,
     ) -> Vec<ConnectedRemoteAccount> {
-        let state = self.state.read_locked();
-        state
-            .servers
-            .values()
-            .filter(|server| server.connected)
-            .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
-            .filter(|server| is_microsoft_server(server))
-            .map(connected_account_view)
-            .collect()
+        let matched: Vec<StoredServer> = {
+            let state = self.state.read_locked();
+            state
+                .servers
+                .values()
+                .filter(|server| server.connected)
+                .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
+                .filter(|server| is_microsoft_server(server))
+                .cloned()
+                .collect()
+        };
+        matched.iter().map(connected_account_view).collect()
     }
 
     /// Resolves a connected account by instance id (`"mcp.gmail:work"`), slug (`"gmail_work"`),
@@ -2400,29 +2410,32 @@ impl RemoteMcpManager {
         if needle.is_empty() {
             return None;
         }
-        let state = self.state.read_locked();
-        state
-            .servers
-            .values()
-            .filter(|server| server.connected)
-            .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
-            .filter(|server| {
-                preset_or_id.is_none_or(|preset| server_matches_preset(server, preset))
-            })
-            .find(|server| {
-                server.id.eq_ignore_ascii_case(needle)
-                    || server.slug.eq_ignore_ascii_case(needle)
-                    || server
-                        .account_slug
-                        .as_deref()
-                        .is_some_and(|slug| slug.eq_ignore_ascii_case(needle))
-                    || server
-                        .account_label
-                        .as_deref()
-                        .is_some_and(|label| label.eq_ignore_ascii_case(needle))
-                    || server.name.eq_ignore_ascii_case(needle)
-            })
-            .map(connected_account_view)
+        let matched: Option<StoredServer> = {
+            let state = self.state.read_locked();
+            state
+                .servers
+                .values()
+                .filter(|server| server.connected)
+                .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
+                .filter(|server| {
+                    preset_or_id.is_none_or(|preset| server_matches_preset(server, preset))
+                })
+                .find(|server| {
+                    server.id.eq_ignore_ascii_case(needle)
+                        || server.slug.eq_ignore_ascii_case(needle)
+                        || server
+                            .account_slug
+                            .as_deref()
+                            .is_some_and(|slug| slug.eq_ignore_ascii_case(needle))
+                        || server
+                            .account_label
+                            .as_deref()
+                            .is_some_and(|label| label.eq_ignore_ascii_case(needle))
+                        || server.name.eq_ignore_ascii_case(needle)
+                })
+                .cloned()
+        };
+        matched.as_ref().map(connected_account_view)
     }
 
     /// Returns a fresh OAuth/Bearer access token for a connected Remote MCP account, performing

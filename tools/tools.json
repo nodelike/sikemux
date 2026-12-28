@@ -2121,6 +2121,8 @@
         "calendarId": {"type": "string", "maxLength": 256},
         "start": {"type": "string", "maxLength": 64},
         "end": {"type": "string", "maxLength": 64},
+        "startDateTime": {"type": "string", "maxLength": 64},
+        "endDateTime": {"type": "string", "maxLength": 64},
         "query": {"type": "string", "maxLength": 256},
         "limit": {"type": "integer", "minimum": 1, "maximum": 50}
       },
@@ -2131,7 +2133,7 @@
       "name": "microsoft_calendar_create",
       "row": {"verb": "create", "kind": "edit", "icon": "clock", "target": ["{subject}", "calendar event"]},
       "method": "microsoft.calendar.create",
-      "description": "Create a Microsoft Calendar event.",
+      "description": "Create a Microsoft Calendar event (always requires person confirmation).",
       "properties": {
         "account": {"type": "string", "maxLength": 128},
         "calendarId": {"type": "string", "maxLength": 256},
@@ -2160,6 +2162,7 @@
         "account": {"type": "string", "maxLength": 128},
         "driveId": {"type": "string", "maxLength": 256},
         "siteId": {"type": "string", "maxLength": 256},
+        "folderId": {"type": "string", "maxLength": 256},
         "path": {"type": "string", "maxLength": 512},
         "query": {"type": "string", "maxLength": 256},
         "limit": {"type": "integer", "minimum": 1, "maximum": 50}
@@ -2178,6 +2181,7 @@
         "siteId": {"type": "string", "maxLength": 256},
         "itemId": {"type": "string", "maxLength": 256},
         "path": {"type": "string", "maxLength": 512},
+        "maxBytes": {"type": "integer", "minimum": 1024, "maximum": 2097152},
         "maxChars": {"type": "integer", "minimum": 100, "maximum": 100000}
       },
       "required": [],

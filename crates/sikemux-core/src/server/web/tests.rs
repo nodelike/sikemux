@@ -387,6 +387,102 @@ async fn tool_fetch_marks_agent_untrusted_and_wraps_content_in_nonce_envelope() 
         .and_then(Value::as_str)
         .expect("envelope present");
     assert!(envelope.starts_with("<untrusted_web nonce=\""));
+    assert!(envelope.contains("Title: Doc"));
     assert!(envelope.contains("Hello world"));
+    assert!(
+        out.get("title").is_none(),
+        "untrusted page title must remain strictly inside the nonce-bounded envelope"
+    );
     let _ = server.await;
+}
+
+#[test]
+fn html_extractors_and_ddg_parser_stay_linear_on_adversarial_inputs() {
+    use std::time::Instant;
+
+    // 1. 50,000 bare '&' characters without ';' must not go quadratic.
+    let amps = "&".repeat(50_000);
+    let t0 = Instant::now();
+    let decoded = super::extract::decode_entities(&amps);
+    assert_eq!(decoded.len(), 50_000);
+    assert!(
+        t0.elapsed().as_millis() < 500,
+        "decode_entities took too long: {:?}",
+        t0.elapsed()
+    );
+
+    // 2. 10,000 nested hidden <div> tags must run in O(N) with O(1) state.
+    let mut nested = String::from("<div style=\"display:none\">");
+    for _ in 0..10_000 {
+        nested.push_str("<div>");
+    }
+    nested.push_str("SECRET");
+    for _ in 0..10_001 {
+        nested.push_str("</div>");
+    }
+    nested.push_str("<p>Visible</p>");
+    let t1 = Instant::now();
+    let (md, _) = html_to_markdown(&nested, 4096);
+    assert!(md.contains("Visible"));
+    assert!(!md.contains("SECRET"));
+    let plain = crate::server::mail::sanitize::sanitize_html_to_text(&nested);
+    assert!(plain.contains("Visible"));
+    assert!(!plain.contains("SECRET"));
+    assert!(
+        t1.elapsed().as_millis() < 500,
+        "nested hidden HTML extraction took too long: {:?}",
+        t1.elapsed()
+    );
+
+    // 3. Unclosed <a> link label buffer stays capped at 4 KiB.
+    let big_link = format!("<a href=\"https://example.com\">{}</a>", "A".repeat(20_000));
+    let (md_link, _) = html_to_markdown(&big_link, 50_000);
+    assert!(
+        md_link.len() < 4200,
+        "link label should be capped around 4 KiB, got {} bytes",
+        md_link.len()
+    );
+
+    // 4. DDG parser bounded window does not rescan to index 0 on large leading content.
+    let mut ddg = "x".repeat(200_000);
+    for idx in 0..20 {
+        ddg.push_str(&format!(
+            "<a class=\"result__a\" href=\"https://example.com/{idx}\">Title {idx}</a>"
+        ));
+    }
+    let t2 = Instant::now();
+    let parsed = parse_duckduckgo_html(&ddg);
+    assert_eq!(parsed.len(), 20);
+    assert!(
+        t2.elapsed().as_millis() < 500,
+        "parse_duckduckgo_html took too long: {:?}",
+        t2.elapsed()
+    );
+}
+
+#[test]
+fn egress_policy_blocks_percent_encoded_credential_sentinels() {
+    let taint = crate::server::space::taint::TaintState::default();
+    let org_policy = OrgAutonomyPolicy::default();
+    let empty = hyper::HeaderMap::new();
+    let approved = std::collections::HashSet::new();
+
+    // Percent-encoded `sk-ant-` in query string must still be caught.
+    let err = crate::server::egress_proxy::evaluate_egress_policy(
+        &crate::server::egress_proxy::EgressCheckInput {
+            host: "example.com",
+            port: 443,
+            method: &hyper::Method::GET,
+            path_and_query: "/leak?k=%73%6B%2D%61%6E%74%2Dsecret123",
+            headers: &empty,
+            taint: &taint,
+            org_policy: &org_policy,
+            approved_hosts: &approved,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("credential sentinel"),
+        "expected percent-encoded credential sentinel block, got: {err}"
+    );
 }

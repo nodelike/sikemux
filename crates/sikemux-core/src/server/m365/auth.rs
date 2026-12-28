@@ -402,19 +402,19 @@ pub(crate) fn is_unauthorized(err: &str) -> bool {
     err.contains("returned HTTP 401")
 }
 
-pub(crate) fn account_summary(core: &Core, account: &M365Account) -> M365AccountSummary {
+pub(crate) fn account_summary(
+    core: &Core,
+    account: &M365Account,
+    connected_remote_ids: &std::collections::HashSet<String>,
+) -> M365AccountSummary {
     let has_override = core
         .m365()
         .resolve_provider_token(&account.id, account.remote_mcp_server_id.as_deref())
         .is_some();
-    let has_remote = account.remote_mcp_server_id.as_deref().is_some_and(|sid| {
-        core.config().plugins.is_some_and(|Provided(plugins)| {
-            plugins
-                .remote_m365_accounts(None)
-                .iter()
-                .any(|a| a.plugin_id == sid)
-        })
-    });
+    let has_remote = account
+        .remote_mcp_server_id
+        .as_deref()
+        .is_some_and(|sid| connected_remote_ids.contains(sid));
     M365AccountSummary {
         id: account.id.clone(),
         alias: account.alias.clone(),

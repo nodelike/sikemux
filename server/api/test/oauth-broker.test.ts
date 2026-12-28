@@ -4,6 +4,7 @@ import {
   createOauthBroker,
   readOauthBroker,
 } from "../src/oauth-broker/providers.ts";
+import { migratedDatabase } from "./accounts.ts";
 import { body, testApp, unreachableDatabase } from "./support.ts";
 
 describe("stateless OAuth broker", () => {
@@ -343,5 +344,139 @@ describe("stateless OAuth broker", () => {
       `/v1/oauth/broker/microsoft/callback?code=late&state=${encodeURIComponent(expiring.state)}`,
     );
     expect(expiredCb.status).toBe(400);
+  });
+
+  it("persists smx2 handoffs in Postgres across pods, rejects mode mismatches, and enforces caps without evicting active sessions", async () => {
+    const { database, drop } = await migratedDatabase();
+    try {
+      const clockMs = 1_700_000_000_000;
+      const settings = {
+        microsoft: { clientId: "ms-id", clientSecret: "ms-secret" },
+      };
+      // Two independent broker instances (simulating Pod A and Pod B) sharing Postgres.
+      const podA = createOauthBroker(
+        settings,
+        "https://api.sikemux.com",
+        fetch,
+        () => clockMs,
+        { db: database.db, maxPendingHandoffs: 3, maxPendingPerIp: 2 },
+      );
+      const podB = createOauthBroker(
+        settings,
+        "https://api.sikemux.com",
+        fetch,
+        () => clockMs,
+        { db: database.db, maxPendingHandoffs: 3, maxPendingPerIp: 2 },
+      );
+      const appA = testApp(database, undefined, { oauthBroker: podA });
+      const appB = testApp(database, undefined, { oauthBroker: podB });
+
+      // 1. Pod A creates a mobile handoff from IP 198.51.100.10.
+      const startRes = await appA.request(
+        "/v1/oauth/broker/microsoft/handoff",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-forwarded-for": "198.51.100.10",
+          },
+          body: JSON.stringify({ mode: "mobile" }),
+        },
+      );
+      expect(startRes.status).toBe(200);
+      const handoff = await body(startRes, "OauthBrokerHandoff");
+
+      // 2. Tampered callback mode (`web` instead of `mobile`) is rejected with 400 on Pod B
+      //    and does NOT consume or corrupt the pending session.
+      const tamperedCb = await appB.request(
+        `/v1/oauth/broker/microsoft/callback?code=ms-code&state=${encodeURIComponent(`smx2.web.${handoff.handoffId}`)}`,
+      );
+      expect(tamperedCb.status).toBe(400);
+
+      // 3. Per-IP cap (2) rejects the 3rd handoff from the same IP with 429 without evicting #1.
+      const secondSameIp = await appA.request(
+        "/v1/oauth/broker/microsoft/handoff",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-forwarded-for": "198.51.100.10",
+          },
+          body: JSON.stringify({ mode: "web" }),
+        },
+      );
+      expect(secondSameIp.status).toBe(200);
+      const thirdSameIp = await appA.request(
+        "/v1/oauth/broker/microsoft/handoff",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-forwarded-for": "198.51.100.10",
+          },
+          body: JSON.stringify({ mode: "web" }),
+        },
+      );
+      expect(thirdSameIp.status).toBe(429);
+
+      // 4. Another IP fills global cap (3), then a 4th from a third IP gets 503 (never evicting #1).
+      const otherIp = await appB.request("/v1/oauth/broker/microsoft/handoff", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": "198.51.100.11",
+        },
+        body: JSON.stringify({ mode: "poll" }),
+      });
+      expect(otherIp.status).toBe(200);
+      const globalOverflow = await appB.request(
+        "/v1/oauth/broker/microsoft/handoff",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-forwarded-for": "198.51.100.12",
+          },
+          body: JSON.stringify({ mode: "poll" }),
+        },
+      );
+      expect(globalOverflow.status).toBe(503);
+
+      // 5. Original handoff #1 is still intact: Pod B completes it and Pod A polls it once.
+      const cbRes = await appB.request(
+        `/v1/oauth/broker/microsoft/callback?code=cross-pod-code&state=${encodeURIComponent(handoff.state)}`,
+      );
+      expect(cbRes.status).toBe(200);
+      const cbHtml = await cbRes.text();
+      expect(cbHtml).toContain("sikemux://oauth/done?provider=microsoft");
+      expect(cbHtml).not.toContain("cross-pod-code");
+
+      const pollRes = await appA.request(
+        `/v1/oauth/broker/microsoft/handoff/${handoff.handoffId}/poll`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ pollToken: handoff.pollToken }),
+        },
+      );
+      expect(pollRes.status).toBe(200);
+      expect(await body(pollRes, "OauthBrokerHandoffPollResponse")).toEqual({
+        status: "ready",
+        code: "cross-pod-code",
+      });
+
+      // 6. Atomic single-use DELETE means Pod B gets 404 immediately after Pod A polled.
+      const secondPoll = await appB.request(
+        `/v1/oauth/broker/microsoft/handoff/${handoff.handoffId}/poll`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ pollToken: handoff.pollToken }),
+        },
+      );
+      expect(secondPoll.status).toBe(404);
+    } finally {
+      await drop();
+    }
   });
 });

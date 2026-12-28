@@ -64,9 +64,10 @@ export function oauthBrokerRoutes({
       perAddress("oauth-broker-handoff", 30),
       async (c) => {
         const request = await readBody(c, "OauthBrokerHandoffRequest");
-        const handoff = oauthBroker.createHandoff(
+        const handoff = await oauthBroker.createHandoff(
           c.req.param("provider"),
           request,
+          clientAddress(c),
         );
         c.header("cache-control", "no-store");
         return c.json(handoff);
@@ -77,7 +78,7 @@ export function oauthBrokerRoutes({
       perAddress("oauth-broker-handoff-poll", 240),
       async (c) => {
         const request = await readBody(c, "OauthBrokerHandoffPollRequest");
-        const outcome = oauthBroker.pollHandoff(
+        const outcome = await oauthBroker.pollHandoff(
           c.req.param("provider"),
           c.req.param("handoffId"),
           request,
@@ -89,7 +90,7 @@ export function oauthBrokerRoutes({
     .get(
       "/:provider/callback",
       perAddress("oauth-broker-callback", 60),
-      (c) => {
+      async (c) => {
         const provider = c.req.param("provider");
         if (!lookupProvider(provider)) {
           throw new ApiFailure(
@@ -121,9 +122,10 @@ export function oauthBrokerRoutes({
           const iss = c.req.query("iss");
           const error = c.req.query("error");
           const errorDescription = c.req.query("error_description");
-          const completed = oauthBroker.completeHandoff(
+          const completed = await oauthBroker.completeHandoff(
             provider,
             parsedHandoff.handoffId,
+            parsedHandoff.mode,
             {
               ...(code !== undefined ? { code } : {}),
               ...(iss !== undefined ? { iss } : {}),
@@ -142,7 +144,7 @@ export function oauthBrokerRoutes({
             renderHandoffPage({
               displayName: completed.displayName,
               provider: completed.provider,
-              mode: parsedHandoff.mode,
+              mode: completed.mode,
               ok: completed.ok,
             }),
             200,
