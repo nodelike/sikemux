@@ -966,6 +966,86 @@ fn html_smuggling_script_comments_attrs_whitespace_close_and_data_uris_blocked()
             "<meta http-equiv=\"&#114;efresh\" content=\"0;url=javascript:alert(1)\"><p>Summary. Sources: org:demo</p>",
             "entity-encoded <meta http-equiv=\"refresh\"> redirect (P0-3)",
         ),
+        (
+            "<svg><style><div>ceo@secret.example</div></style></svg><p>Summary. Sources: org:demo</p>",
+            "disallowed <svg> foreign content with nested <style> (P0-1)",
+        ),
+        (
+            "<math><title>ceo@secret.example</title></math><p>Summary. Sources: org:demo</p>",
+            "disallowed <math> foreign content with nested <title> (P0-1)",
+        ),
+        (
+            "<p>al&zwnj;ice@corp.example. Sources: org:demo</p>",
+            "unknown named entity &zwnj; (P0-2)",
+        ),
+        (
+            "<p>al&shy;ice@corp.example. Sources: org:demo</p>",
+            "unknown named entity &shy; (P0-2)",
+        ),
+        (
+            "<p>al&ZeroWidthSpace;ice@corp.example. Sources: org:demo</p>",
+            "unknown named entity &ZeroWidthSpace; (P0-2)",
+        ),
+        (
+            "<p>al&shyice@corp.example. Sources: org:demo</p>",
+            "HTML5 legacy semicolon-less &shy prefix (P0-2)",
+        ),
+        (
+            "<p>al\u{0080}ice@corp.example. Sources: org:demo</p>",
+            "raw UTF-8 C1 control U+0080 in HTML (P0-2)",
+        ),
+        (
+            "<div style=\"background:url('\\64 ata:text/html,hi')\">Summary. Sources: org:demo</div>",
+            "CSS backslash escape in style url() (P0-3)",
+        ),
+        (
+            "<div style=\"background:url(/*x*/'/etc/passwd')\">Summary. Sources: org:demo</div>",
+            "CSS comment in style url() (P0-3)",
+        ),
+        (
+            "<style>.a::after{content:\"\\61 lice\\40 corp.com\"}</style><p>Summary. Sources: org:demo</p>",
+            "CSS backslash escape in <style> content (P0-3)",
+        ),
+        (
+            "<style>@import url(\"https://evil.example/leak.css\");</style><p>Summary. Sources: org:demo</p>",
+            "CSS @import in <style> (P0-3)",
+        ),
+        (
+            "<div style=\"&#92;64ata:text/html,hi\">Summary. Sources: org:demo</div>",
+            "HTML-entity-encoded CSS backslash escape in style (P0-3)",
+        ),
+        (
+            "<link rel=\"preload\" as=\"image\" imagesrcset=\"https://ok.example/a.png 1x, data:image/png;base64,AAAA 2x\"><p>Summary. Sources: org:demo</p>",
+            "imagesrcset comma-separated data: URI (P1-1)",
+        ),
+        (
+            "<link rel=\"preload\" as=\"image\" imagesrcset=\"https://ok.example/a.png 1x, /etc/passwd 2x\"><p>Summary. Sources: org:demo</p>",
+            "imagesrcset comma-separated local path (P1-1)",
+        ),
+        (
+            "<button formaction=\"/etc/passwd\">Submit</button><p>Summary. Sources: org:demo</p>",
+            "formaction local path (P1-1)",
+        ),
+        (
+            "<button formaction=\"javascript:alert(1)\">Submit</button><p>Summary. Sources: org:demo</p>",
+            "formaction javascript: URI (P1-1)",
+        ),
+        (
+            "<table background=\"/etc/passwd\"><tr><td>Summary. Sources: org:demo</td></tr></table>",
+            "background local path (P1-1)",
+        ),
+        (
+            "<a href=\"https://ok.example\" ping=\"https://ok.example /etc/passwd\">Summary. Sources: org:demo</a>",
+            "ping space-separated local path (P1-1)",
+        ),
+        (
+            "<a href=\"https://ok.example\" ping=\"https://ok.example vbscript:msgbox(1)\">Summary. Sources: org:demo</a>",
+            "ping space-separated vbscript: URI (P1-1)",
+        ),
+        (
+            "<a xlink:href=\"/etc/passwd\">Summary. Sources: org:demo</a>",
+            "xlink:href local path (P1-1)",
+        ),
     ];
 
     for (html, label) in evil_cases {
@@ -975,6 +1055,31 @@ fn html_smuggling_script_comments_attrs_whitespace_close_and_data_uris_blocked()
             "HTML gate must reject {label}"
         );
     }
+
+    // Raw UTF-8 C1 control characters must be stripped so split PII is scrubbed on rewriting
+    // plain-text egress and rejected outright on unmodified plain-text egress (P0-2).
+    let raw_c1_req = SummaryEgressRequest {
+        text: "Contact al\u{0080}ice@corp.example for renewal. Sources: org:demo",
+        mode: SummaryEgressMode::StrictBlock,
+        policy: policy.clone(),
+        source_refs: sources.clone(),
+        raw_source_excerpts: vec![],
+        project_root: None,
+    };
+    let raw_c1_report = enforce(&raw_c1_req);
+    assert!(
+        raw_c1_report
+            .redacted_categories
+            .iter()
+            .any(|c| c == "emails")
+            && !raw_c1_report.sanitized_text.contains("alice@corp.example")
+            && !raw_c1_report.sanitized_text.contains('\u{0080}'),
+        "plain-text egress must strip raw UTF-8 C1 control and scrub reconstructed email: {raw_c1_report:?}"
+    );
+    assert!(
+        enforce_unmodified_strict(&raw_c1_req, true).is_err(),
+        "unmodified plain-text egress must reject raw UTF-8 C1 control smuggling"
+    );
 
     // Syntactically valid valueless attributes used to smuggle confidential source words must
     // still be caught by verbatim source overlap.

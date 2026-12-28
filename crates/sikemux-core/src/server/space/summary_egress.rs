@@ -650,6 +650,7 @@ fn strip_invisible_smuggling(text: &str) -> String {
                     | '\x0C'
                     | '\x0E'..='\x1F'
                     | '\x7F'
+                    | '\u{0080}'..='\u{009F}'
                     | '\u{00AD}'
                     | '\u{061C}'
                     | '\u{180E}'
@@ -1538,6 +1539,24 @@ fn enforce_html_style_no_smuggling(
     raw_source_excerpts: &[&str],
     project_root: Option<&Path>,
 ) -> Result<(), String> {
+    if style_text.contains('\\') {
+        return Err(
+            "style/class contains a CSS backslash escape, which is disallowed in summary-only external output."
+                .to_owned(),
+        );
+    }
+    if style_text.contains("/*") || style_text.contains("*/") {
+        return Err(
+            "style/class contains a CSS comment, which is disallowed in summary-only external output."
+                .to_owned(),
+        );
+    }
+    if style_text.to_ascii_lowercase().contains("@import") {
+        return Err(
+            "style/class contains a CSS `@import` rule, which is disallowed in summary-only external output."
+                .to_owned(),
+        );
+    }
     if contains_vault_ref(style_text) || detect_literal_secret(style_text).is_some() {
         return Err("style/class contains a literal secret or Vault reference.".to_owned());
     }
@@ -1808,7 +1827,7 @@ fn detect_forbidden_attr_uri_for_attr(attr_name: &str, attr_value: &str) -> Opti
     if let Some(reason) = detect_forbidden_attr_uri(attr_value) {
         return Some(reason);
     }
-    if attr_name == "srcset" {
+    if matches!(attr_name, "srcset" | "imagesrcset") {
         for entry in attr_value.split(',') {
             let collapsed: String = entry
                 .chars()
@@ -1817,14 +1836,20 @@ fn detect_forbidden_attr_uri_for_attr(attr_name: &str, attr_value: &str) -> Opti
                 .collect();
             if collapsed.starts_with("data:") {
                 return Some(
-                    "HTML `srcset` embeds a `data:` URI that cannot be verified as summary-only.",
+                    "HTML `srcset`/`imagesrcset` embeds a `data:` URI that cannot be verified as summary-only.",
                 );
             }
             if collapsed.starts_with("file:") {
-                return Some("HTML `srcset` references a `file:` URI that cannot be verified as summary-only.");
+                return Some("HTML `srcset`/`imagesrcset` references a `file:` URI that cannot be verified as summary-only.");
             }
             if collapsed.starts_with("javascript:") || collapsed.starts_with("vbscript:") {
-                return Some("HTML `srcset` contains a script URI, which is disallowed in summary-only external output.");
+                return Some("HTML `srcset`/`imagesrcset` contains a script URI, which is disallowed in summary-only external output.");
+            }
+        }
+    } else if attr_name == "ping" {
+        for entry in attr_value.split_ascii_whitespace() {
+            if let Some(reason) = detect_forbidden_attr_uri(entry) {
+                return Some(reason);
             }
         }
     }
@@ -1984,7 +2009,15 @@ fn extract_html_parts_for_gate(html: &str) -> Result<HtmlGateParts, String> {
                 .unwrap_or("");
             if matches!(
                 tag_name,
-                "script" | "iframe" | "xmp" | "noembed" | "noframes" | "noscript" | "plaintext"
+                "script"
+                    | "iframe"
+                    | "xmp"
+                    | "noembed"
+                    | "noframes"
+                    | "noscript"
+                    | "plaintext"
+                    | "svg"
+                    | "math"
             ) {
                 return Err(format!(
                     "Blocked by SummaryOnlyEgressGate: HTML artifact contains a disallowed `<{tag_name}>` element."
@@ -2239,11 +2272,21 @@ fn parse_tag_attributes(
                 );
             }
         }
-        // Reject local absolute paths on resource/link attributes (`src`, `href`, `poster`, `data`,
-        // `action`, `srcset`) after HTML entity decoding and whitespace/control-char normalization.
+        // Reject local absolute paths on resource/link attributes after HTML entity decoding and
+        // whitespace/control-char normalization.
         if matches!(
             attr_name.as_str(),
-            "src" | "href" | "poster" | "data" | "action" | "srcset"
+            "src"
+                | "href"
+                | "xlink:href"
+                | "poster"
+                | "data"
+                | "action"
+                | "formaction"
+                | "background"
+                | "srcset"
+                | "imagesrcset"
+                | "ping"
         ) && attr_references_local_path(&attr_name, clean_val)
         {
             return Err(
@@ -2386,11 +2429,13 @@ fn attr_references_local_path(attr_name: &str, decoded_val: &str) -> bool {
             raw.trim_start_matches(|c: char| c.is_ascii_control() || c.is_ascii_whitespace());
         cleaned.starts_with('/') && !cleaned.starts_with("//")
     };
-    if attr_name == "srcset" {
+    if matches!(attr_name, "srcset" | "imagesrcset") {
         decoded_val.split(',').any(|entry| {
             let url_part = entry.split_ascii_whitespace().next().unwrap_or("");
             check_candidate(url_part)
         })
+    } else if attr_name == "ping" {
+        decoded_val.split_ascii_whitespace().any(check_candidate)
     } else {
         check_candidate(decoded_val)
     }
@@ -2513,22 +2558,47 @@ fn try_decode_html_entity_strict(
         return Ok(Some((ch, consumed)));
     }
 
-    // Named character reference: `&<ascii-alnum>{1,16};`
-    let max_name = 16usize;
+    // Reject HTML5 legacy semicolon-less `&shy` (even as a prefix in text like `al&shyice`)
+    // because WHATWG DATA-state decoding expands `&shy` to soft hyphen U+00AD without a semicolon.
+    if rest.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("shy")) {
+        return Err(
+            "Blocked by SummaryOnlyEgressGate: HTML artifact contains a legacy `&shy` invisible character reference."
+                .to_owned(),
+        );
+    }
+
+    // Named character reference: `&<ascii-alnum>{1,64};` — fail closed on any unrecognized entity
+    // so invisible/control named entities (`&zwnj;`, `&zwj;`, `&ZeroWidthSpace;`, `&NoBreak;`,
+    // `&lrm;`, `&rlm;`, `&NegativeThinSpace;`, `&InvisibleComma;`, etc.) cannot bypass the gate.
+    let max_name = 64usize;
     let mut end = 0usize;
     while end < max_name && bytes.get(end).is_some_and(u8::is_ascii_alphanumeric) {
         end += 1;
     }
-    if end == 0 || bytes.get(end) != Some(&b';') {
+    if end == 0 {
         return Ok(None);
     }
     let Some(name) = rest.get(..end) else {
         return Ok(None);
     };
-    let Some(ch) = decode_named_html_entity(name) else {
-        return Ok(None);
-    };
-    Ok(Some((ch, 1 + end + 1)))
+    if bytes.get(end) == Some(&b';') {
+        let ch = decode_named_html_entity(name).ok_or_else(|| {
+            "Blocked by SummaryOnlyEgressGate: HTML artifact contains an unrecognized named HTML character reference."
+                .to_owned()
+        })?;
+        return Ok(Some((ch, 1 + end + 1)));
+    }
+    if bytes.get(end) != Some(&b'=')
+        && matches!(
+            name,
+            "amp" | "AMP" | "lt" | "LT" | "gt" | "GT" | "quot" | "QUOT" | "nbsp"
+        )
+    {
+        if let Some(ch) = decode_named_html_entity(name) {
+            return Ok(Some((ch, 1 + end)));
+        }
+    }
+    Ok(None)
 }
 
 fn decode_named_html_entity(name: &str) -> Option<char> {
