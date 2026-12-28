@@ -100,8 +100,9 @@ made for other apps.
   both percents, or, with no limits to draw, the reason at the end: Past due, Sign in, No plan
   limits. The meters share one start, set by the longest email, and a long email is cut once, in
   its middle. Under 270px the week's percent goes and its thin meter stays. A red dot after the
-  meter says a model's own limit is nearly used. Names, models' limits and resets are in the row's
-  tooltip and the popover, never the row. Past two fifths of the rail its rows scroll.
+  meter says a model's own limit is nearly used. Names, models' limits and resets are in the
+  popover, never the row, and rows have no tooltip. Only a row a press acts on lights on hover.
+  Past two fifths of the rail its rows scroll.
 - The bar-graph icon at the right end of the rail's footer opens every account's limits, on every
   rail page; pressing a row in the section opens the same popover on that account. The icon wears
   the page icons' ink and never shows a level or a colour of its own.
