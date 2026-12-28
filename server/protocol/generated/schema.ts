@@ -3180,6 +3180,60 @@ export const schema = {
       required: ["code", "codeVerifier", "redirectUri"],
       additionalProperties: false,
     },
+    OauthBrokerHandoff: {
+      description:
+        "Short-lived handoff coordinates allowing a mobile/web browser callback to complete without a local loopback listener.",
+      type: "object",
+      properties: {
+        handoffId: { type: "string", minLength: 24, maxLength: 96 },
+        state: { type: "string", minLength: 30, maxLength: 128 },
+        pollToken: { type: "string", minLength: 32, maxLength: 128 },
+        expiresIn: { type: "integer", minimum: 1, maximum: 600 },
+      },
+      required: ["handoffId", "state", "pollToken", "expiresIn"],
+      additionalProperties: false,
+    },
+    OauthBrokerHandoffMode: {
+      description: "Callback handoff mode for non-loopback OAuth flows.",
+      type: "string",
+      enum: ["mobile", "web", "poll"],
+    },
+    OauthBrokerHandoffPollRequest: {
+      description:
+        "Authenticates the initiator polling for a single-use OAuth authorization code.",
+      type: "object",
+      properties: {
+        pollToken: { type: "string", minLength: 32, maxLength: 128 },
+      },
+      required: ["pollToken"],
+      additionalProperties: false,
+    },
+    OauthBrokerHandoffPollResponse: {
+      description:
+        "Current status of a mobile/web OAuth handoff. Once ready or errored, the entry is consumed and deleted.",
+      type: "object",
+      properties: {
+        status: { $ref: "#/$defs/OauthBrokerHandoffStatus" },
+        code: { type: "string", minLength: 1, maxLength: 4096 },
+        iss: { type: "string", minLength: 1, maxLength: 512 },
+        error: { type: "string", minLength: 1, maxLength: 256 },
+        errorDescription: { type: "string", minLength: 1, maxLength: 1024 },
+      },
+      required: ["status"],
+      additionalProperties: false,
+    },
+    OauthBrokerHandoffRequest: {
+      description:
+        "Starts a short-lived non-loopback OAuth callback handoff for mobile or web clients.",
+      type: "object",
+      properties: { mode: { $ref: "#/$defs/OauthBrokerHandoffMode" } },
+      additionalProperties: false,
+    },
+    OauthBrokerHandoffStatus: {
+      description: "Lifecycle state of a short-lived OAuth callback handoff.",
+      type: "string",
+      enum: ["pending", "ready", "error"],
+    },
     OauthBrokerRefreshRequest: {
       description:
         "A refresh token the desktop sends to obtain a fresh access token without storing credentials on the server.",
@@ -3187,6 +3241,7 @@ export const schema = {
       properties: {
         refreshToken: { type: "string", minLength: 1, maxLength: 4096 },
         resource: { type: "string", minLength: 1, maxLength: 512 },
+        scope: { type: "string", minLength: 1, maxLength: 2048 },
       },
       required: ["refreshToken"],
       additionalProperties: false,

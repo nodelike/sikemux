@@ -263,6 +263,23 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `external_request_list` | List active external magic approval link waits for this chat or project. |
 | `external_request_revoke` | Revoke an active external magic approval link (and optionally its forwarded chain) and clear its wait. |
 
+## microsoft
+
+| Tool | What it does |
+|---|---|
+| `microsoft accounts` | List connected Microsoft 365 accounts. |
+| `microsoft calendar_events` | List or search Microsoft Calendar events. |
+| `microsoft calendar_create` | Create a Microsoft Calendar event. |
+| `microsoft files_list` | List or search OneDrive/SharePoint files. |
+| `microsoft files_read` | Download and read a bounded OneDrive/SharePoint file. |
+
+## web
+
+| Tool | What it does |
+|---|---|
+| `web search` | Search the public web through Sikemux SSRF/egress/taint guards. |
+| `web fetch` | Fetch a public HTTP(S) URL as clean markdown/text through SSRF, DNS-pinning, and taint guards. |
+
 ## sikemux
 
 | Tool | What it does |

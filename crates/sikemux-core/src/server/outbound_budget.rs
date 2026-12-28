@@ -38,6 +38,9 @@ const REMOTE_PRESET_SLUGS: &[&str] = &[
     "google_calendar",
     "google_docs",
     "google_sheets",
+    "outlook",
+    "microsoft_calendar",
+    "onedrive",
     "paypal",
     "webflow",
     "canva",
@@ -404,6 +407,7 @@ fn classify_scope(plugin: &str, action: &str, args: &Value) -> OutboundScope {
                     | "paypal"
                     | "paddle"
                     | "google_calendar"
+                    | "microsoft_calendar"
                     | "calendar"
                     | "calendly"
                     | "slack"

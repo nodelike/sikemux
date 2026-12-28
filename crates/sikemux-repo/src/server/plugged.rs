@@ -52,6 +52,16 @@ pub struct ConnectedMailAccount {
     pub space_scope: sikemux_view::plugins::RemoteSpaceScope,
 }
 
+/// Summary of a connected Remote MCP / Microsoft Graph account (opaque, non-PII).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectedM365Account {
+    pub plugin_id: String,
+    pub preset: String,
+    pub slug: String,
+    pub label: String,
+    pub space_scope: sikemux_view::plugins::RemoteSpaceScope,
+}
+
 /// Signs requests to the Sikemux accounts API as the signed-in host.
 pub trait HostApiSigner: Send + Sync {
     /// Base origin of the accounts API this host is signed in to, if any.
@@ -131,11 +141,18 @@ pub trait Plugins: Send + Sync {
     }
     /// Provides the signed-in host signer for authenticated calls to the Sikemux API.
     fn set_host_api_signer(&self, _signer: Arc<dyn HostApiSigner>) {}
-    /// Connected Remote MCP mail accounts (`mcp.gmail` and `mcp.gmail:*`) with Space scope.
+    /// Connected Remote MCP mail accounts (`mcp.gmail`, `mcp.outlook`, and `:*`) with Space scope.
     fn remote_mail_accounts(
         &self,
         _space_scope: Option<&sikemux_view::plugins::RemoteSpaceScope>,
     ) -> Vec<ConnectedMailAccount> {
+        Vec::new()
+    }
+    /// Connected Microsoft 365 accounts (`mcp.outlook`, `mcp.microsoft_calendar`, `mcp.onedrive`).
+    fn remote_m365_accounts(
+        &self,
+        _space_scope: Option<&sikemux_view::plugins::RemoteSpaceScope>,
+    ) -> Vec<ConnectedM365Account> {
         Vec::new()
     }
     /// Returns a fresh OAuth/Bearer access token for a connected Remote MCP account.

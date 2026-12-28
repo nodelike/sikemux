@@ -119,6 +119,9 @@ impl PluginHost {
             "board",
             "memory",
             "mail",
+            "microsoft",
+            "m365",
+            "web",
             "mod",
             "page",
             "vault",
@@ -268,6 +271,30 @@ impl PluginHost {
                     .unwrap_or_else(|| account.name.clone());
                 sikemux_core::server::plugins::ConnectedMailAccount {
                     plugin_id: account.id,
+                    slug: account.slug,
+                    label,
+                    space_scope: account.space_scope,
+                }
+            })
+            .collect()
+    }
+
+    pub fn remote_m365_accounts(
+        &self,
+        space_scope: Option<&sikemux_view::plugins::RemoteSpaceScope>,
+    ) -> Vec<sikemux_core::server::plugins::ConnectedM365Account> {
+        self.remote_mcp
+            .connected_m365_accounts(space_scope)
+            .into_iter()
+            .map(|account| {
+                let label = account
+                    .account_label
+                    .filter(|s| !s.trim().is_empty())
+                    .or(account.account_slug)
+                    .unwrap_or_else(|| account.name.clone());
+                sikemux_core::server::plugins::ConnectedM365Account {
+                    plugin_id: account.id,
+                    preset: account.preset.unwrap_or_else(|| "microsoft".to_owned()),
                     slug: account.slug,
                     label,
                     space_scope: account.space_scope,

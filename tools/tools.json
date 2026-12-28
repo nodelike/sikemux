@@ -17,7 +17,9 @@
     {"name": "memory", "description": "Persistent rules, knowledge, and decisions (memory_list first)."},
     {"name": "research", "description": "Save Topic Cards, ingest sources, read untrusted excerpts."},
     {"name": "trigger", "description": "Wake chat on timer, schedule+check, CI, process, agent, mail, webhook."},
-    {"name": "mail", "description": "Gmail/IMAP mail: read, attachments, draft, approval-gated send."},
+    {"name": "mail", "description": "Gmail/Outlook/IMAP mail: read, attachments, draft, approval-gated send."},
+    {"name": "microsoft", "description": "Microsoft 365 Calendar and OneDrive/SharePoint files via Graph API."},
+    {"name": "web", "description": "SSRF-guarded, untrusted-tainted web search and web fetch for any harness."},
     {"name": "vault", "description": "Encrypted secrets, TOTP, payments, docs (blind fill)."},
     {"name": "bug", "description": "Sikemux diagnostics; report only when asked."},
     {"name": "mod", "description": "Read or atomically edit project Mod collections with undo."},
@@ -2098,6 +2100,117 @@
         "reason": {"type": "string", "maxLength": 500}
       },
       "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "microsoft_accounts",
+      "row": {"verb": "list", "kind": "read", "icon": "briefcase", "target": ["Microsoft 365 accounts"]},
+      "method": "microsoft.accounts",
+      "description": "List connected Microsoft 365 accounts.",
+      "properties": {},
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "microsoft_calendar_events",
+      "row": {"verb": "read", "kind": "read", "icon": "clock", "target": ["{query}", "calendar events"]},
+      "method": "microsoft.calendar.events",
+      "description": "List or search Microsoft Calendar events.",
+      "properties": {
+        "account": {"type": "string", "maxLength": 128},
+        "calendarId": {"type": "string", "maxLength": 256},
+        "start": {"type": "string", "maxLength": 64},
+        "end": {"type": "string", "maxLength": 64},
+        "query": {"type": "string", "maxLength": 256},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 50}
+      },
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "microsoft_calendar_create",
+      "row": {"verb": "create", "kind": "edit", "icon": "clock", "target": ["{subject}", "calendar event"]},
+      "method": "microsoft.calendar.create",
+      "description": "Create a Microsoft Calendar event.",
+      "properties": {
+        "account": {"type": "string", "maxLength": 128},
+        "calendarId": {"type": "string", "maxLength": 256},
+        "subject": {"type": "string", "minLength": 1, "maxLength": 256},
+        "start": {"type": "string", "minLength": 1, "maxLength": 64},
+        "end": {"type": "string", "minLength": 1, "maxLength": 64},
+        "timeZone": {"type": "string", "maxLength": 64},
+        "location": {"type": "string", "maxLength": 256},
+        "body": {"type": "string", "maxLength": 16384},
+        "attendees": {
+          "type": "array",
+          "maxItems": 25,
+          "items": {"type": "string", "maxLength": 256}
+        },
+        "isOnlineMeeting": {"type": "boolean"}
+      },
+      "required": ["subject", "start", "end"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "microsoft_files_list",
+      "row": {"verb": "list", "kind": "read", "icon": "folder", "target": ["{query}", "{path}", "OneDrive files"]},
+      "method": "microsoft.files.list",
+      "description": "List or search OneDrive/SharePoint files.",
+      "properties": {
+        "account": {"type": "string", "maxLength": 128},
+        "driveId": {"type": "string", "maxLength": 256},
+        "siteId": {"type": "string", "maxLength": 256},
+        "path": {"type": "string", "maxLength": 512},
+        "query": {"type": "string", "maxLength": 256},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 50}
+      },
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "microsoft_files_read",
+      "row": {"verb": "read", "kind": "read", "icon": "file", "target": ["{path}", "{itemId}", "OneDrive file"]},
+      "method": "microsoft.files.read",
+      "description": "Download and read a bounded OneDrive/SharePoint file.",
+      "properties": {
+        "account": {"type": "string", "maxLength": 128},
+        "driveId": {"type": "string", "maxLength": 256},
+        "siteId": {"type": "string", "maxLength": 256},
+        "itemId": {"type": "string", "maxLength": 256},
+        "path": {"type": "string", "maxLength": 512},
+        "maxChars": {"type": "integer", "minimum": 100, "maximum": 100000}
+      },
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "web_search",
+      "row": {"verb": "search", "kind": "fetch", "icon": "search", "target": ["{query}", "the web"]},
+      "method": "web.search",
+      "description": "Search the public web through Sikemux SSRF/egress/taint guards.",
+      "properties": {
+        "query": {"type": "string", "minLength": 1, "maxLength": 400},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 10},
+        "domains": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {"type": "string", "maxLength": 253}
+        }
+      },
+      "required": ["query"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "web_fetch",
+      "row": {"verb": "fetch", "kind": "fetch", "icon": "globe", "target": ["{url}"]},
+      "method": "web.fetch",
+      "description": "Fetch a public HTTP(S) URL as clean markdown/text through SSRF, DNS-pinning, and taint guards.",
+      "properties": {
+        "url": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "format": {"type": "string", "enum": ["markdown", "text"]},
+        "maxChars": {"type": "integer", "minimum": 200, "maximum": 100000}
+      },
+      "required": ["url"],
       "gatewayOnly": true
     },
     {

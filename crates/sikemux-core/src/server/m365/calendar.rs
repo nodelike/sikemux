@@ -1,0 +1,472 @@
+//! Microsoft Graph Calendar REST API v1.0 backend (`m365.calendar.events`, `m365.calendar.create`).
+
+use std::sync::Arc;
+
+use reqwest::StatusCode;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::cli::protocol::HarnessRequest;
+use crate::server::mail::mime::extract_email_address;
+use crate::server::mail::outlook::{escape_odata_string, validate_graph_id};
+use crate::server::mail::sanitize::{
+    sanitize_html_to_text, sanitize_plain_text, strip_invisible_unicode,
+};
+use crate::server::parts::Parts;
+use crate::server::Core;
+
+use super::auth::{
+    force_refresh_token, is_unauthorized, resolve_account, resolve_bearer_token, M365Service,
+};
+use super::{
+    check_m365_space_boundary, mark_m365_read_taint, required_str_param, str_param,
+    string_list_param, wrap_untrusted_m365,
+};
+
+const GRAPH_CALENDAR_BASE: &str = "https://graph.microsoft.com/v1.0/me";
+const MAX_DATETIME_LEN: usize = 64;
+
+#[derive(Deserialize)]
+struct EventsResponse {
+    #[serde(default)]
+    value: Vec<RawEvent>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawEvent {
+    id: String,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    start: Option<RawDateTime>,
+    #[serde(default)]
+    end: Option<RawDateTime>,
+    #[serde(default)]
+    is_all_day: Option<bool>,
+    #[serde(default)]
+    is_cancelled: Option<bool>,
+    #[serde(default)]
+    location: Option<RawLocation>,
+    #[serde(default)]
+    organizer: Option<RawAttendee>,
+    #[serde(default)]
+    attendees: Vec<RawAttendee>,
+    #[serde(default)]
+    body_preview: Option<String>,
+    #[serde(default)]
+    body: Option<RawBody>,
+    #[serde(default)]
+    online_meeting_url: Option<String>,
+    #[serde(default)]
+    web_link: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDateTime {
+    #[serde(default)]
+    date_time: String,
+    #[serde(default)]
+    time_zone: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawLocation {
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAttendee {
+    #[serde(default)]
+    email_address: Option<RawEmailAddress>,
+    #[serde(default)]
+    status: Option<RawResponseStatus>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawEmailAddress {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    address: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawResponseStatus {
+    #[serde(default)]
+    response: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawBody {
+    #[serde(default)]
+    content_type: String,
+    #[serde(default)]
+    content: String,
+}
+
+pub(crate) fn validate_iso_datetime(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DATETIME_LEN {
+        return Err(format!(
+            "{label} must be an ISO-8601 date/time string (1..={MAX_DATETIME_LEN} chars)"
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | 'T' | 't' | 'Z' | 'z' | '+' | '.'))
+    {
+        return Err(format!("{label} contains invalid ISO-8601 characters"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(crate) async fn tool_events(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+) -> Result<Value, String> {
+    let account = resolve_account(
+        core,
+        M365Service::Calendar,
+        str_param(&request.params, "account"),
+    )?;
+    let calendar_id = str_param(&request.params, "calendarId")
+        .map(|id| validate_graph_id(id, "calendarId"))
+        .transpose()?;
+    let start_dt = str_param(&request.params, "startDateTime")
+        .map(|v| validate_iso_datetime(v, "startDateTime"))
+        .transpose()?;
+    let end_dt = str_param(&request.params, "endDateTime")
+        .map(|v| validate_iso_datetime(v, "endDateTime"))
+        .transpose()?;
+    if start_dt.is_some() != end_dt.is_some() {
+        return Err("provide both `startDateTime` and `endDateTime`, or neither".to_owned());
+    }
+    let query_filter = str_param(&request.params, "query");
+    let limit = request
+        .params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(20)
+        .clamp(1, 50) as usize;
+
+    let token = resolve_bearer_token(core, &account).await?;
+    let raw_events = match fetch_events(
+        core.m365().http(),
+        &token,
+        calendar_id.as_deref(),
+        start_dt.as_deref(),
+        end_dt.as_deref(),
+        query_filter,
+        limit,
+    )
+    .await
+    {
+        Ok(events) => events,
+        Err(err) if is_unauthorized(&err) => {
+            if let Some(refreshed) = force_refresh_token(core, &account, &token).await {
+                fetch_events(
+                    core.m365().http(),
+                    &refreshed,
+                    calendar_id.as_deref(),
+                    start_dt.as_deref(),
+                    end_dt.as_deref(),
+                    query_filter,
+                    limit,
+                )
+                .await?
+            } else {
+                return Err(err);
+            }
+        }
+        Err(err) => return Err(err),
+    };
+
+    let events: Vec<Value> = raw_events
+        .into_iter()
+        .map(|ev| format_event(&account.alias, ev))
+        .collect();
+
+    mark_m365_read_taint(
+        core,
+        request.agent_id.as_deref(),
+        &account,
+        "m365.calendar.events",
+    );
+
+    Ok(json!({
+        "account": account.alias,
+        "count": events.len(),
+        "events": events,
+    }))
+}
+
+pub(crate) async fn tool_create(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+) -> Result<Value, String> {
+    let agent_id = crate::server::caller::agent_of(request, "m365_calendar_create")?;
+    let account = resolve_account(
+        core,
+        M365Service::Calendar,
+        str_param(&request.params, "account"),
+    )?;
+
+    // Lethal-Trifecta egress taint gate & Home/Org Space boundary guard.
+    core.space().taint().check_egress(
+        &agent_id,
+        &format!("m365_calendar_create ({})", account.alias),
+    )?;
+    check_m365_space_boundary(core, Some(&agent_id), &account)?;
+
+    let calendar_id = str_param(&request.params, "calendarId")
+        .map(|id| validate_graph_id(id, "calendarId"))
+        .transpose()?;
+    let subject = strip_invisible_unicode(required_str_param(&request.params, "subject")?);
+    if subject.contains(['\r', '\n', '\0']) {
+        return Err("subject must not contain control characters".to_owned());
+    }
+    let start = validate_iso_datetime(required_str_param(&request.params, "start")?, "start")?;
+    let end = validate_iso_datetime(required_str_param(&request.params, "end")?, "end")?;
+    let time_zone = str_param(&request.params, "timeZone").unwrap_or("UTC");
+    if time_zone.len() > 64 || time_zone.chars().any(char::is_control) {
+        return Err("invalid timeZone".to_owned());
+    }
+    let location = str_param(&request.params, "location").map(strip_invisible_unicode);
+    let body = str_param(&request.params, "body");
+    let is_online = request
+        .params
+        .get("isOnlineMeeting")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let attendee_emails = string_list_param(&request.params, "attendees")?;
+
+    let mut attendees = Vec::with_capacity(attendee_emails.len());
+    for raw in &attendee_emails {
+        if raw.contains(['\r', '\n', '\0']) {
+            return Err("attendee address contains control characters".to_owned());
+        }
+        let addr = extract_email_address(raw)
+            .filter(|a| a.contains('@'))
+            .ok_or_else(|| format!("invalid attendee email address `{raw}`"))?;
+        attendees.push(json!({
+            "emailAddress": { "address": addr },
+            "type": "required",
+        }));
+    }
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("subject".into(), json!(subject));
+    payload.insert(
+        "start".into(),
+        json!({ "dateTime": start, "timeZone": time_zone }),
+    );
+    payload.insert(
+        "end".into(),
+        json!({ "dateTime": end, "timeZone": time_zone }),
+    );
+    if let Some(loc) = location.filter(|s| !s.is_empty()) {
+        payload.insert("location".into(), json!({ "displayName": loc }));
+    }
+    if let Some(text) = body {
+        payload.insert(
+            "body".into(),
+            json!({ "contentType": "Text", "content": text }),
+        );
+    }
+    if !attendees.is_empty() {
+        payload.insert("attendees".into(), Value::Array(attendees));
+    }
+    if is_online {
+        payload.insert("isOnlineMeeting".into(), Value::Bool(true));
+    }
+    let payload_val = Value::Object(payload);
+
+    let token = resolve_bearer_token(core, &account).await?;
+    let created = match post_event(
+        core.m365().http(),
+        &token,
+        calendar_id.as_deref(),
+        &payload_val,
+    )
+    .await
+    {
+        Ok(val) => val,
+        Err(err) if is_unauthorized(&err) => {
+            if let Some(refreshed) = force_refresh_token(core, &account, &token).await {
+                post_event(
+                    core.m365().http(),
+                    &refreshed,
+                    calendar_id.as_deref(),
+                    &payload_val,
+                )
+                .await?
+            } else {
+                return Err(err);
+            }
+        }
+        Err(err) => return Err(err),
+    };
+
+    Ok(json!({
+        "account": account.alias,
+        "id": created.get("id").and_then(Value::as_str).unwrap_or_default(),
+        "subject": created.get("subject").and_then(Value::as_str).unwrap_or_default(),
+        "webLink": created.get("webLink").and_then(Value::as_str),
+        "onlineMeetingUrl": created.get("onlineMeetingUrl").and_then(Value::as_str),
+    }))
+}
+
+async fn fetch_events(
+    client: &reqwest::Client,
+    token: &str,
+    calendar_id: Option<&str>,
+    start_dt: Option<&str>,
+    end_dt: Option<&str>,
+    query_filter: Option<&str>,
+    limit: usize,
+) -> Result<Vec<RawEvent>, String> {
+    let top = limit.clamp(1, 50).to_string();
+    let select = "id,subject,start,end,isAllDay,isCancelled,location,organizer,attendees,bodyPreview,body,onlineMeetingUrl,webLink";
+    let base = match calendar_id {
+        Some(cid) => format!("{GRAPH_CALENDAR_BASE}/calendars/{cid}"),
+        None => GRAPH_CALENDAR_BASE.to_owned(),
+    };
+    let (url, mut query_pairs): (String, Vec<(&str, String)>) = match (start_dt, end_dt) {
+        (Some(start), Some(end)) => (
+            format!("{base}/calendarView"),
+            vec![
+                ("startDateTime", start.to_owned()),
+                ("endDateTime", end.to_owned()),
+                ("$top", top),
+                ("$select", select.to_owned()),
+                ("$orderby", "start/dateTime asc".to_owned()),
+            ],
+        ),
+        _ => (
+            format!("{base}/events"),
+            vec![
+                ("$top", top),
+                ("$select", select.to_owned()),
+                ("$orderby", "start/dateTime desc".to_owned()),
+            ],
+        ),
+    };
+    if let Some(q) = query_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        let escaped = escape_odata_string(&q.chars().take(128).collect::<String>());
+        query_pairs.push(("$filter", format!("contains(subject,'{escaped}')")));
+    }
+
+    let resp = client
+        .get(&url)
+        .bearer_auth(token)
+        .header("Accept", "application/json")
+        .query(&query_pairs)
+        .send()
+        .await
+        .map_err(|error| format!("Microsoft Graph calendar events request failed: {error}"))?;
+    let resp = check_status(resp, "Microsoft Graph calendar events").await?;
+    let text = resp
+        .text()
+        .await
+        .map_err(|error| format!("failed to read Microsoft Graph calendar response: {error}"))?;
+    let parsed: EventsResponse = serde_json::from_str(&text)
+        .map_err(|error| format!("failed to parse Microsoft Graph calendar JSON: {error}"))?;
+    Ok(parsed.value)
+}
+
+async fn post_event(
+    client: &reqwest::Client,
+    token: &str,
+    calendar_id: Option<&str>,
+    payload: &Value,
+) -> Result<Value, String> {
+    let url = match calendar_id {
+        Some(cid) => format!("{GRAPH_CALENDAR_BASE}/calendars/{cid}/events"),
+        None => format!("{GRAPH_CALENDAR_BASE}/events"),
+    };
+    let resp = client
+        .post(&url)
+        .bearer_auth(token)
+        .header("Accept", "application/json")
+        .json(payload)
+        .send()
+        .await
+        .map_err(|error| format!("Microsoft Graph create event request failed: {error}"))?;
+    let resp = check_status(resp, "Microsoft Graph create event").await?;
+    let text = resp.text().await.map_err(|error| {
+        format!("failed to read Microsoft Graph create event response: {error}")
+    })?;
+    serde_json::from_str(&text)
+        .map_err(|error| format!("failed to parse Microsoft Graph create event JSON: {error}"))
+}
+
+fn format_event(account_alias: &str, ev: RawEvent) -> Value {
+    let subject = strip_invisible_unicode(ev.subject.as_deref().unwrap_or_default());
+    let location = ev
+        .location
+        .and_then(|l| l.display_name)
+        .map(|s| strip_invisible_unicode(&s));
+    let body_text = match ev.body {
+        Some(body) if body.content_type.eq_ignore_ascii_case("html") => {
+            sanitize_html_to_text(&body.content)
+        }
+        Some(body) => sanitize_plain_text(&body.content),
+        None => sanitize_plain_text(ev.body_preview.as_deref().unwrap_or_default()),
+    };
+    let organizer = ev.organizer.and_then(|o| o.email_address).map(|e| {
+        json!({
+            "name": e.name.map(|n| strip_invisible_unicode(&n)),
+            "address": e.address.map(|a| strip_invisible_unicode(&a)),
+        })
+    });
+    let attendees: Vec<Value> = ev
+        .attendees
+        .into_iter()
+        .filter_map(|a| {
+            let email = a.email_address?;
+            Some(json!({
+                "name": email.name.map(|n| strip_invisible_unicode(&n)),
+                "address": email.address.map(|addr| strip_invisible_unicode(&addr)),
+                "response": a.status.and_then(|s| s.response),
+            }))
+        })
+        .collect();
+    let envelope = wrap_untrusted_m365("calendar_event", account_alias, &ev.id, &body_text);
+    json!({
+        "id": ev.id,
+        "subject": subject,
+        "start": ev.start.map(|d| json!({ "dateTime": d.date_time, "timeZone": d.time_zone })),
+        "end": ev.end.map(|d| json!({ "dateTime": d.date_time, "timeZone": d.time_zone })),
+        "isAllDay": ev.is_all_day.unwrap_or(false),
+        "isCancelled": ev.is_cancelled.unwrap_or(false),
+        "location": location,
+        "organizer": organizer,
+        "attendees": attendees,
+        "onlineMeetingUrl": ev.online_meeting_url,
+        "webLink": ev.web_link,
+        "envelope": envelope,
+    })
+}
+
+async fn check_status(resp: reqwest::Response, label: &str) -> Result<reqwest::Response, String> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let body = resp.text().await.unwrap_or_default();
+    let snippet: String = body.chars().take(280).collect();
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(format!(
+            "{label} returned HTTP 401 (unauthorized): {snippet}"
+        ));
+    }
+    Err(format!("{label} returned HTTP {status}: {snippet}"))
+}

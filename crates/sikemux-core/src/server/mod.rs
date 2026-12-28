@@ -121,6 +121,7 @@ pub use sikemux_repo::server::lsp;
 pub(crate) use sikemux_serve::server::local_peer;
 pub(crate) use sikemux_serve::server::log_times;
 pub(crate) mod external_requests;
+pub mod m365;
 pub mod mail;
 pub mod mcp_discovery;
 pub mod memory;
@@ -220,6 +221,7 @@ pub mod voice;
 mod wait_for;
 mod watchdog;
 mod watched_folder;
+pub mod web;
 pub(crate) use sikemux_serve::server::waits;
 pub(crate) use sikemux_serve::server::wake;
 pub(crate) use sikemux_serve::server::watch_hub;
@@ -638,6 +640,7 @@ impl ServerCore for Core {
                     goals: goals::Goals::default(),
                     pictures: pictures::Pictures::new(data_dir),
                     mail: mail::Mail::new(data_dir),
+                    m365: m365::M365::new(data_dir),
                     memory: memory::Memory::new(data_dir),
                     triggers: triggers::Triggers::new(data_dir),
                     spares: spare::Spares::default(),

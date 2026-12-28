@@ -1122,6 +1122,15 @@ async fn dispatch(
                 super::external_requests::handle(core, request).await
             }))
         }
+        "microsoft.accounts" | "microsoft.calendar.events" | "microsoft.calendar.create" => {
+            DispatchOutcome::Pending(Box::pin(microsoft_dispatch(core, request)))
+        }
+        "microsoft.files.list" | "microsoft.files.read" => {
+            DispatchOutcome::Pending(Box::pin(microsoft_dispatch(core, request)))
+        }
+        "web.search" | "web.fetch" => {
+            DispatchOutcome::Pending(Box::pin(web_dispatch(core, request)))
+        }
         "line.hold" => DispatchOutcome::Ready(super::line::hold_tool(core, &request)),
         "git.commit" => DispatchOutcome::Pending(Box::pin(async move {
             super::edits::commit::call(core, &request).await
@@ -1845,6 +1854,11 @@ fn check_egress_taint_in_project(
                 .taint()
                 .check_egress(agent_id, "external_request_create")?;
         }
+        "microsoft.calendar.create" => {
+            core.space()
+                .taint()
+                .check_egress(agent_id, "microsoft_calendar_create")?;
+        }
         "project.apply" | "project.undo" | "org.apply"
             if core.space().taint().state(agent_id).read_untrusted =>
         {
@@ -2012,7 +2026,15 @@ fn record_taint_with_tool(
             }
             core.space().taint().mark_untrusted(agent_id, method);
         }
-        "mail.search" | "mail.thread" | "mail.message" | "mail.attachment" => {
+        "mail.search"
+        | "mail.thread"
+        | "mail.message"
+        | "mail.attachment"
+        | "microsoft.calendar.events"
+        | "microsoft.files.list"
+        | "microsoft.files.read"
+        | "web.search"
+        | "web.fetch" => {
             core.space().taint().mark_untrusted(agent_id, method);
         }
         // Another computer wrote what a terminal over SSH shows.
@@ -2277,6 +2299,14 @@ pub(super) fn is_quiet_page_agent(core: &Core, agent_id: &str) -> bool {
 
 async fn mail_dispatch(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, String> {
     super::mail::dispatch_tool(core, &request).await
+}
+
+async fn microsoft_dispatch(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, String> {
+    super::m365::dispatch_tool(core, &request).await
+}
+
+async fn web_dispatch(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, String> {
+    super::web::dispatch_tool(core, &request).await
 }
 
 /// Opens what the tool names on the agent's desk, each kind with what the window needs of it.

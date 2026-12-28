@@ -14,6 +14,7 @@ pub(crate) mod auth;
 pub(crate) mod gmail;
 pub(crate) mod imap;
 pub(crate) mod mime;
+pub(crate) mod outlook;
 pub(crate) mod sanitize;
 pub(crate) mod smtp;
 
@@ -243,6 +244,16 @@ pub(crate) fn taint_for_untrusted_envelope(core: &Core, agent_id: &str, text: &s
             .taint()
             .mark_untrusted(agent_id, "untrusted_webhook_envelope");
     }
+    if text.contains("<untrusted_m365") {
+        core.space()
+            .taint()
+            .mark_untrusted(agent_id, "untrusted_m365_envelope");
+    }
+    if text.contains("<untrusted_web") {
+        core.space()
+            .taint()
+            .mark_untrusted(agent_id, "untrusted_web_envelope");
+    }
 }
 
 fn extract_envelope_attr<'a>(text: &'a str, key: &str) -> Option<&'a str> {
@@ -328,6 +339,42 @@ async fn tool_search(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
                 .collect()
         }
         (
+            MailBackend::MicrosoftGraph { .. },
+            ResolvedAuth::MicrosoftGraphBearer { access_token },
+        ) => {
+            let msgs =
+                match outlook::search_messages(core.mail().http(), &access_token, query, limit)
+                    .await
+                {
+                    Ok(msgs) => msgs,
+                    Err(err) if is_gmail_unauthorized(&err) => {
+                        if let Some(refreshed) =
+                            force_refresh_gmail_token(core, &account, &access_token).await
+                        {
+                            outlook::search_messages(core.mail().http(), &refreshed, query, limit)
+                                .await?
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
+            msgs.into_iter()
+                .map(|m| {
+                    json!({
+                        "id": m.id,
+                        "threadId": m.thread_id,
+                        "messageId": m.message_id,
+                        "from": m.from,
+                        "subject": m.subject,
+                        "date": m.date,
+                        "snippet": m.snippet,
+                        "labels": m.labels,
+                    })
+                })
+                .collect()
+        }
+        (
             MailBackend::ImapSmtp {
                 imap_host,
                 imap_port,
@@ -397,6 +444,44 @@ async fn tool_message(core: &Arc<Core>, request: &HarnessRequest) -> Result<Valu
                         force_refresh_gmail_token(core, &account, &access_token).await
                     {
                         gmail::get_message(core.mail().http(), &refreshed, id, "full").await?
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+            let envelope = wrap_untrusted_mail(
+                &EnvelopeMeta {
+                    account: &account.alias,
+                    message_id: msg.message_id.as_deref(),
+                    from: &msg.from,
+                    to: &msg.to,
+                    subject: &msg.subject,
+                    date: msg.date.as_deref(),
+                },
+                &msg.body_text,
+            );
+            json!({
+                "account": account.alias,
+                "id": msg.id,
+                "threadId": msg.thread_id,
+                "messageId": msg.message_id,
+                "labels": msg.labels,
+                "attachments": msg.attachments,
+                "envelope": envelope,
+            })
+        }
+        (
+            MailBackend::MicrosoftGraph { .. },
+            ResolvedAuth::MicrosoftGraphBearer { access_token },
+        ) => {
+            let msg = match outlook::get_message(core.mail().http(), &access_token, id).await {
+                Ok(msg) => msg,
+                Err(err) if is_gmail_unauthorized(&err) => {
+                    if let Some(refreshed) =
+                        force_refresh_gmail_token(core, &account, &access_token).await
+                    {
+                        outlook::get_message(core.mail().http(), &refreshed, id).await?
                     } else {
                         return Err(err);
                     }
@@ -567,6 +652,39 @@ async fn tool_attachment(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             (meta, bytes)
         }
         (
+            MailBackend::MicrosoftGraph { .. },
+            ResolvedAuth::MicrosoftGraphBearer { access_token },
+        ) => {
+            match outlook::get_attachment(
+                core.mail().http(),
+                &access_token,
+                message_id,
+                attachment_id,
+                MAX_INBOUND_ATTACHMENT_BYTES,
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(err) if is_gmail_unauthorized(&err) => {
+                    if let Some(refreshed) =
+                        force_refresh_gmail_token(core, &account, &access_token).await
+                    {
+                        outlook::get_attachment(
+                            core.mail().http(),
+                            &refreshed,
+                            message_id,
+                            attachment_id,
+                            MAX_INBOUND_ATTACHMENT_BYTES,
+                        )
+                        .await?
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        (
             MailBackend::ImapSmtp {
                 imap_host,
                 imap_port,
@@ -652,6 +770,47 @@ async fn tool_thread(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
                         force_refresh_gmail_token(core, &account, &access_token).await
                     {
                         gmail::get_thread(core.mail().http(), &refreshed, thread_id).await?
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+            msgs.into_iter()
+                .map(|msg| {
+                    let envelope = wrap_untrusted_mail(
+                        &EnvelopeMeta {
+                            account: &account.alias,
+                            message_id: msg.message_id.as_deref(),
+                            from: &msg.from,
+                            to: &msg.to,
+                            subject: &msg.subject,
+                            date: msg.date.as_deref(),
+                        },
+                        &msg.body_text,
+                    );
+                    json!({
+                        "id": msg.id,
+                        "messageId": msg.message_id,
+                        "labels": msg.labels,
+                        "attachments": msg.attachments,
+                        "envelope": envelope,
+                    })
+                })
+                .collect()
+        }
+        (
+            MailBackend::MicrosoftGraph { .. },
+            ResolvedAuth::MicrosoftGraphBearer { access_token },
+        ) => {
+            let msgs = match outlook::get_thread(core.mail().http(), &access_token, thread_id).await
+            {
+                Ok(msgs) => msgs,
+                Err(err) if is_gmail_unauthorized(&err) => {
+                    if let Some(refreshed) =
+                        force_refresh_gmail_token(core, &account, &access_token).await
+                    {
+                        outlook::get_thread(core.mail().http(), &refreshed, thread_id).await?
                     } else {
                         return Err(err);
                     }
@@ -839,6 +998,55 @@ async fn tool_draft(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
             }))
         }
         (
+            MailBackend::MicrosoftGraph { .. },
+            ResolvedAuth::MicrosoftGraphBearer { access_token },
+        ) => {
+            let outbound = OutboundMessage {
+                from: account.self_addresses.first().map(String::as_str),
+                to: &to,
+                cc: &cc,
+                bcc: &bcc,
+                subject,
+                body,
+                html,
+                attachments: &loaded_attachments.items,
+                in_reply_to,
+                references,
+            };
+            let result = match outlook::create_or_update_draft(
+                core.mail().http(),
+                &access_token,
+                draft_id,
+                &outbound,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(err) if is_gmail_unauthorized(&err) => {
+                    if let Some(refreshed) =
+                        force_refresh_gmail_token(core, &account, &access_token).await
+                    {
+                        outlook::create_or_update_draft(
+                            core.mail().http(),
+                            &refreshed,
+                            draft_id,
+                            &outbound,
+                        )
+                        .await?
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+            Ok(json!({
+                "account": account.alias,
+                "draft": result,
+                "attachments": loaded_attachments.items.len(),
+                "note": "Draft saved safely in Outlook (not sent). Use mail_send to request person approval when ready to send.",
+            }))
+        }
+        (
             MailBackend::ImapSmtp {
                 imap_host,
                 imap_port,
@@ -904,6 +1112,38 @@ async fn tool_label(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
                         {
                             gmail::modify_labels(core.mail().http(), &refreshed, id, &add, &remove)
                                 .await?
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
+            Ok(json!({
+                "account": account.alias,
+                "result": result,
+            }))
+        }
+        (
+            MailBackend::MicrosoftGraph { .. },
+            ResolvedAuth::MicrosoftGraphBearer { access_token },
+        ) => {
+            let result =
+                match outlook::modify_labels(core.mail().http(), &access_token, id, &add, &remove)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(err) if is_gmail_unauthorized(&err) => {
+                        if let Some(refreshed) =
+                            force_refresh_gmail_token(core, &account, &access_token).await
+                        {
+                            outlook::modify_labels(
+                                core.mail().http(),
+                                &refreshed,
+                                id,
+                                &add,
+                                &remove,
+                            )
+                            .await?
                         } else {
                             return Err(err);
                         }
@@ -999,6 +1239,15 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
         match &account.backend {
             MailBackend::Gmail { .. } => {
                 let _ = gmail::validate_gmail_path_segment("draftId", did)?;
+                if html.is_some() || !loaded_attachments.items.is_empty() {
+                    return Err(
+                        "mail_send cannot combine `draftId` with `html` or `attachments`; update the draft with `mail_draft` first or omit `draftId`"
+                            .to_owned(),
+                    );
+                }
+            }
+            MailBackend::MicrosoftGraph { .. } => {
+                let _ = outlook::validate_graph_id(did, "draftId")?;
                 if html.is_some() || !loaded_attachments.items.is_empty() {
                     return Err(
                         "mail_send cannot combine `draftId` with `html` or `attachments`; update the draft with `mail_draft` first or omit `draftId`"
@@ -1229,6 +1478,49 @@ pub(crate) async fn execute_approved_send(
                             &refreshed,
                             draft_id,
                             thread_id,
+                            outbound.as_ref(),
+                        )
+                        .await
+                    } else {
+                        Err(err)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
+        (
+            MailBackend::MicrosoftGraph { .. },
+            ResolvedAuth::MicrosoftGraphBearer { access_token },
+        ) => {
+            let outbound = (!to.is_empty()).then_some(OutboundMessage {
+                from: account.self_addresses.first().map(String::as_str),
+                to: &to,
+                cc: &cc,
+                bcc: &bcc,
+                subject,
+                body,
+                html,
+                attachments: &loaded_attachments.items,
+                in_reply_to,
+                references,
+            });
+            match outlook::send_message(
+                core.mail().http(),
+                &access_token,
+                draft_id,
+                outbound.as_ref(),
+            )
+            .await
+            {
+                Ok(res) => Ok(res),
+                Err(err) if is_gmail_unauthorized(&err) => {
+                    if let Some(refreshed) =
+                        force_refresh_gmail_token(core, &account, &access_token).await
+                    {
+                        outlook::send_message(
+                            core.mail().http(),
+                            &refreshed,
+                            draft_id,
                             outbound.as_ref(),
                         )
                         .await

@@ -34,8 +34,8 @@ use sikemux_view::plugins::Listed;
 pub use super::plugged::manifest::{AgentTool, CodeHostSpec, Compare, Manifest, ToolFamily};
 pub(crate) use super::plugged::{call, explain, manifest, manifests, plugins};
 pub use super::plugged::{
-    Answer, ConnectedMailAccount, Gated, HostApiSigner, Listing, Plugins, Provided, Sink,
-    StreamEvent,
+    Answer, ConnectedM365Account, ConnectedMailAccount, Gated, HostApiSigner, Listing, Plugins,
+    Provided, Sink, StreamEvent,
 };
 
 use crate::cli::protocol::HarnessRequest;
@@ -119,6 +119,10 @@ pub(crate) fn set_disabled(core: &Core, disabled: Disabled) {
 pub(crate) struct SignIn {
     stream: u64,
     plugin: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 /// The plugin's browser sign-in as the client's stream, which sends the
@@ -146,6 +150,18 @@ pub(crate) fn sign_in(
     } else {
         sign_in.plugin
     };
+    let mut params = serde_json::Map::new();
+    if let Some(mode) = sign_in.mode.filter(|m| !m.trim().is_empty()) {
+        params.insert("mode".to_owned(), Value::String(mode));
+    }
+    if let Some(scope) = sign_in.scope.filter(|s| !s.trim().is_empty()) {
+        params.insert("scope".to_owned(), Value::String(scope));
+    }
+    let params = if params.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(params)
+    };
     stream(
         core,
         connection,
@@ -154,7 +170,7 @@ pub(crate) fn sign_in(
             call: PluginCall {
                 plugin,
                 method: "signInWithBrowser".into(),
-                params: Value::Null,
+                params,
             },
         },
     )
@@ -275,6 +291,8 @@ pub(crate) fn sign_in_moved(
             method,
             "signInWithBrowser"
                 | "signInWithToken"
+                | "oauthPoll"
+                | "oauthComplete"
                 | "signOut"
                 | "setTrust"
                 | "refreshTools"
@@ -1678,6 +1696,9 @@ fn is_external_publish_tool(core: &Core, name: &str, arguments: &Value) -> bool 
         "google_sheets",
         "gsheets",
         "outlook",
+        "microsoft_calendar",
+        "onedrive",
+        "sharepoint",
         "office365",
         "microsoft365",
         "slack",

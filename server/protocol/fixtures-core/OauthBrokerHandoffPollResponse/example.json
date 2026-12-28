@@ -1,0 +1,5 @@
+{
+  "status": "ready",
+  "code": "auth-code-12345",
+  "iss": "https://login.microsoftonline.com/common/v2.0"
+}
