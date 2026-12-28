@@ -14,6 +14,7 @@ Cargo wrapper (put scripts/bin first on PATH; Makefile does this automatically):
 - Env: SIKEMUX_CARGO_RUNS overrides concurrency; SIKEMUX_CARGO_PRIORITY=final|normal
   controls queue priority (clippy/test/nextest default to final, jumping up to 15m ahead).
 """
+import ctypes
 import fcntl
 import os
 import re
@@ -22,6 +23,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 JOBS_PER_RUN = 6
@@ -41,7 +43,10 @@ FINAL_HEAD_START = 15 * 60
 ADMIT_GAP = 20
 CACHE_CHECK_ADMIT_GAP = 5
 CACHE_BUILD_ADMIT_GAP = 10
-SLOTS = os.path.expanduser("~/.cache/sikemux-cargo")
+SLOTS_VARIABLE = "SIKEMUX_CARGO_SLOTS"
+_CS_DARWIN_USER_TEMP_DIR = 65537
+_PROC_PIDPATHINFO_MAXSIZE = 4096
+_MAX_LIBPROC_CHILDREN = 4096
 COMPILING = {"b", "build", "c", "check", "clippy", "d", "doc", "fix", "ndk", "rustc", "rustdoc"}
 COMPILING_THEN_RUNNING = {"bench", "nextest", "r", "run", "t", "test"}
 GLOBAL_OPTIONS_WITH_VALUE = {"--color", "--config", "--explain", "-C", "-Z"}
@@ -179,14 +184,99 @@ def parse_linux_meminfo_pressure(text):
     return available * 100 < total * LINUX_AVAIL_MIN_PCT or available < LINUX_AVAIL_MIN_BYTES
 
 
+def darwin_user_temp_dir():
+    if sys.platform != "darwin":
+        return None
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.confstr.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
+        libc.confstr.restype = ctypes.c_size_t
+        size = libc.confstr(_CS_DARWIN_USER_TEMP_DIR, None, 0)
+        if size == 0:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        got = libc.confstr(_CS_DARWIN_USER_TEMP_DIR, buf, size)
+        if got == 0 or got > size:
+            return None
+        path = buf.value.decode("utf-8", "surrogateescape").rstrip(os.sep)
+        return path or None
+    except OSError:
+        return None
+
+
+def default_slots_dir(platform=None, env=None, home=None, uid=None, darwin_tmp=None, tmp_dir=None):
+    platform = sys.platform if platform is None else platform
+    env = os.environ if env is None else env
+    explicit = (env.get(SLOTS_VARIABLE) or "").strip()
+    if explicit:
+        return os.path.expanduser(explicit)
+    if platform == "darwin":
+        base = darwin_tmp if darwin_tmp is not None else darwin_user_temp_dir()
+        if base:
+            return os.path.join(base, "sikemux-cargo")
+        tmp = tmp_dir if tmp_dir is not None else tempfile.gettempdir()
+        suffix = f"-{uid}" if uid is not None else ""
+        return os.path.join(tmp, f"sikemux-cargo{suffix}")
+    xdg_cache = (env.get("XDG_CACHE_HOME") or "").strip()
+    if xdg_cache:
+        return os.path.join(os.path.expanduser(xdg_cache), "sikemux-cargo")
+    home_dir = home if home is not None else os.path.expanduser("~")
+    return os.path.join(home_dir, ".cache", "sikemux-cargo")
+
+
+def fallback_slots_dir(uid=None, tmp_dir=None):
+    tmp = tmp_dir if tmp_dir is not None else tempfile.gettempdir()
+    if uid is None and hasattr(os, "getuid"):
+        uid = os.getuid()
+    suffix = f"-{uid}" if uid is not None else ""
+    return os.path.join(tmp, f"sikemux-cargo{suffix}")
+
+
+def ensure_private_dir(path):
+    if os.path.islink(path):
+        raise PermissionError(f"refusing symlinked cargo queue directory: {path}")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"invalid cargo queue directory: {path}")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise PermissionError(f"cargo queue directory not owned by current user: {path}")
+    if hasattr(os, "getuid") and (st.st_mode & 0o077):
+        os.chmod(path, 0o700)
+
+
+def resolve_slots_dir(env=None):
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    primary = default_slots_dir(env=env, uid=uid)
+    candidates = [primary]
+    fallback = fallback_slots_dir(uid=uid)
+    if os.path.normpath(fallback) != os.path.normpath(primary):
+        candidates.append(fallback)
+    for candidate in candidates:
+        try:
+            ensure_private_dir(candidate)
+            ensure_private_dir(os.path.join(candidate, "waiting"))
+            probe = os.path.join(candidate, f".probe-{os.getpid()}")
+            with open(probe, "wb"):
+                pass
+            os.unlink(probe)
+            return candidate
+        except OSError:
+            continue
+    return None
+
+
 def memory_under_pressure():
     if sys.platform == "darwin":
-        level = subprocess.run(
-            ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
-            capture_output=True,
-            text=True,
-        ).stdout
-        return level.strip().isdigit() and int(level) >= 2
+        try:
+            level = subprocess.run(
+                ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+                capture_output=True,
+                text=True,
+            ).stdout
+            return level.strip().isdigit() and int(level) >= 2
+        except OSError:
+            return False
     if sys.platform.startswith("linux"):
         try:
             with open("/proc/pressure/memory") as psi:
@@ -262,6 +352,27 @@ def admit_gap(name, has_cache):
     return CACHE_CHECK_ADMIT_GAP if name in METADATA_CHECKS else CACHE_BUILD_ADMIT_GAP
 
 
+def fifo_accessible(path):
+    try:
+        if not stat.S_ISFIFO(os.stat(path).st_mode):
+            return False
+        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        os.close(fd)
+        return True
+    except OSError:
+        return False
+
+
+def sanitize_jobserver_env(env):
+    for var in ("CARGO_MAKEFLAGS", "MAKEFLAGS"):
+        flags = env.get(var, "")
+        if "--jobserver" not in flags:
+            continue
+        match = re.search(r"--jobserver-auth=fifo:(\S+)", flags)
+        if match and not fifo_accessible(match.group(1)):
+            env.pop(var, None)
+
+
 def has_shared_jobserver(env):
     for var in ("CARGO_MAKEFLAGS", "MAKEFLAGS"):
         flags = env.get(var, "")
@@ -270,17 +381,50 @@ def has_shared_jobserver(env):
         match = re.search(r"--jobserver-auth=fifo:(\S+)", flags)
         if not match:
             return True
-        try:
-            if stat.S_ISFIFO(os.stat(match.group(1)).st_mode):
-                return True
-        except OSError:
-            continue
+        if fifo_accessible(match.group(1)):
+            return True
     return False
 
 
-def admitted_lately(gap=ADMIT_GAP):
+def can_use_auto_sccache(env, platform):
+    # Inside OS sandboxes, host compiler caches outside the workspace are write-denied;
+    # unlike kache (which falls back to local rustc), sccache aborts with EPERM unless its
+    # cache directory is writable.
+    cache_dir = env.get("SCCACHE_DIR")
+    if not cache_dir:
+        if platform == "darwin":
+            cache_dir = os.path.expanduser("~/Library/Caches/Mozilla.sccache")
+        elif platform.startswith("linux"):
+            xdg = (env.get("XDG_CACHE_HOME") or "").strip()
+            cache_dir = os.path.join(os.path.expanduser(xdg) if xdg else os.path.expanduser("~/.cache"), "sccache")
+        else:
+            return True
+    probe_dir = os.path.expanduser(cache_dir)
+    if os.path.isdir(probe_dir):
+        probe = os.path.join(probe_dir, f".sikemux-probe-{os.getpid()}")
+        try:
+            with open(probe, "wb"):
+                pass
+            os.unlink(probe)
+            return True
+        except OSError:
+            return False
+    parent = os.path.dirname(probe_dir) or "."
+    if os.path.isdir(parent):
+        probe = os.path.join(parent, f".sikemux-sccache-probe-{os.getpid()}")
+        try:
+            with open(probe, "wb"):
+                pass
+            os.unlink(probe)
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def admitted_lately(slots_dir, gap=ADMIT_GAP):
     try:
-        return time.time() - os.path.getmtime(os.path.join(SLOTS, "admitted")) < gap
+        return time.time() - os.path.getmtime(os.path.join(slots_dir, "admitted")) < gap
     except OSError:
         return False
 
@@ -313,10 +457,10 @@ def live_tickets_ahead(waiting, mine):
     return ahead
 
 
-def free_slot(gap=ADMIT_GAP):
+def free_slot(slots_dir, gap=ADMIT_GAP):
     free, running = [], 0
     for index in range(max(os.cpu_count() or 1, limit_override() or 0)):
-        slot = open(os.path.join(SLOTS, f"slot-{index}"), "a")
+        slot = open(os.path.join(slots_dir, f"slot-{index}"), "a")
         try:
             fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
             free.append(slot)
@@ -324,18 +468,23 @@ def free_slot(gap=ADMIT_GAP):
             slot.close()
             running += 1
     allowed = runs_allowed(running)
-    paced = running > 0 and admitted_lately(gap) and not limit_override()
+    paced = running > 0 and admitted_lately(slots_dir, gap) and not limit_override()
     mine = free.pop(0) if running < allowed and free and not paced else None
     if mine:
-        open(os.path.join(SLOTS, "admitted"), "w").close()
+        open(os.path.join(slots_dir, "admitted"), "w").close()
     for slot in free:
         slot.close()
     return mine, running, allowed
 
 
-def take_slot(final, gap=ADMIT_GAP):
-    waiting = os.path.join(SLOTS, "waiting")
-    os.makedirs(waiting, exist_ok=True)
+def take_slot(final, gap=ADMIT_GAP, slots_dir=None):
+    if slots_dir is None:
+        slots_dir = resolve_slots_dir()
+    if not slots_dir:
+        return None, 1
+    waiting = os.path.join(slots_dir, "waiting")
+    ensure_private_dir(slots_dir)
+    ensure_private_dir(waiting)
     since = time.monotonic()
     mine = (round(time.time() - (FINAL_HEAD_START if final else 0), 3), os.getpid())
     path = os.path.join(waiting, f"{mine[0]:.3f}-{mine[1]}")
@@ -345,10 +494,10 @@ def take_slot(final, gap=ADMIT_GAP):
     told = False
     try:
         while True:
-            with open(os.path.join(SLOTS, "turns.lock"), "a") as turns:
+            with open(os.path.join(slots_dir, "turns.lock"), "a") as turns:
                 fcntl.flock(turns, fcntl.LOCK_EX)
                 ahead = live_tickets_ahead(waiting, mine)
-                slot, running, allowed = free_slot(gap) if ahead == 0 else (None, None, None)
+                slot, running, allowed = free_slot(slots_dir, gap) if ahead == 0 else (None, None, None)
             if slot:
                 if told:
                     print(f"cargo: started after {time.monotonic() - since:.0f}s in the queue.", file=sys.stderr)
@@ -364,25 +513,92 @@ def take_slot(final, gap=ADMIT_GAP):
             told = True
             time.sleep(1)
     finally:
-        os.unlink(path)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
         ticket.close()
 
 
-def program_started(root):
-    table = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True, text=True).stdout
-    children = {}
-    for line in table.splitlines():
-        fields = line.split(None, 2)
-        if len(fields) == 3:
-            children.setdefault(int(fields[1]), []).append((int(fields[0]), os.path.basename(fields[2])))
+_MACOS_LIBPROC = None
+
+
+def _macos_libproc():
+    global _MACOS_LIBPROC
+    if _MACOS_LIBPROC is None:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        lib.proc_listchildpids.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_listchildpids.restype = ctypes.c_int
+        lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        lib.proc_pidpath.restype = ctypes.c_int
+        lib.proc_name.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        lib.proc_name.restype = ctypes.c_int
+        _MACOS_LIBPROC = lib
+    return _MACOS_LIBPROC
+
+
+def _macos_child_processes(pid):
+    lib = _macos_libproc()
+    buf = (ctypes.c_int * _MAX_LIBPROC_CHILDREN)()
+    count = lib.proc_listchildpids(pid, buf, ctypes.sizeof(buf))
+    if count <= 0:
+        return []
+    count = min(count, _MAX_LIBPROC_CHILDREN)
+    result = []
+    path_buf = ctypes.create_string_buffer(_PROC_PIDPATHINFO_MAXSIZE)
+    name_buf = ctypes.create_string_buffer(256)
+    for idx in range(count):
+        child = int(buf[idx])
+        if child <= 0:
+            continue
+        plen = lib.proc_pidpath(child, path_buf, _PROC_PIDPATHINFO_MAXSIZE)
+        if plen > 0:
+            raw = path_buf.value.decode("utf-8", "replace")
+            name = os.path.basename(raw)
+        else:
+            nlen = lib.proc_name(child, name_buf, len(name_buf))
+            name = name_buf.value.decode("utf-8", "replace") if nlen > 0 else ""
+        if name:
+            result.append((child, name))
+    return result
+
+
+def _program_started_from_children(root, children_of):
     cargos = [root]
+    visited = {root}
     while cargos:
-        for pid, name in children.get(cargos.pop(), []):
+        for pid, name in children_of(cargos.pop()):
+            if pid in visited:
+                continue
+            visited.add(pid)
             if name.startswith("cargo"):
                 cargos.append(pid)
             elif name not in BUILD_STEPS and not name.startswith("build-script"):
                 return True
     return False
+
+
+def program_started(root):
+    if sys.platform == "darwin":
+        try:
+            return _program_started_from_children(root, _macos_child_processes)
+        except OSError:
+            pass
+    try:
+        proc = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True, text=True)
+    except OSError:
+        return False
+    if proc.returncode != 0:
+        return False
+    children = {}
+    for line in proc.stdout.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) == 3:
+            try:
+                children.setdefault(int(fields[1]), []).append((int(fields[0]), os.path.basename(fields[2])))
+            except ValueError:
+                continue
+    return _program_started_from_children(root, lambda pid: children.get(pid, ()))
 
 
 def has_jobs_flag(args):
@@ -462,12 +678,14 @@ def main():
             env["TMPDIR"] = short_tmp
     cache = next(filter(None, (shutil.which(name, path=path) for name in COMPILER_CACHES)), None)
     if cache and "RUSTC_WRAPPER" not in env:
-        env["RUSTC_WRAPPER"] = cache
+        if os.path.basename(cache) != "sccache" or can_use_auto_sccache(env, sys.platform):
+            env["RUSTC_WRAPPER"] = cache
     xdg_runtime = env.get("XDG_RUNTIME_DIR")
     if xdg_runtime and not os.path.isdir(xdg_runtime):
         xdg_runtime = None
     uid = os.getuid() if hasattr(os, "getuid") else None
     wrapper_name = configure_cache_env(env, sys.platform, uid, xdg_runtime)
+    sanitize_jobserver_env(env)
     policy = shutil.which("taskpolicy") if sys.platform == "darwin" and "SIKEMUX_AGENT_ID" in env else None
     if policy:
         command = [policy, "-c", "utility", *command]
@@ -479,6 +697,8 @@ def main():
         slot, active = take_slot(run_is_final(name), gap)
     except KeyboardInterrupt:
         return 130
+    except OSError:
+        slot, active = None, 1
     total_mem = total_memory()
     if "CARGO_BUILD_JOBS" not in env and not has_jobs_flag(args):
         if total_mem is not None and 0 < total_mem <= LOW_RAM_BYTES:

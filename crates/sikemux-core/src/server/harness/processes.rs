@@ -990,8 +990,133 @@ print('SANDBOX_REGRESSION_PASS', flush=True)
         };
         let answer = process_start(&core, &request, false).await.unwrap();
         let execution_id = answer["executionId"].as_str().unwrap().to_owned();
+        let output = if let Some(pty_id) = answer["ptyId"].as_u64() {
+            read_output(
+                &core,
+                pty_id as SessionId,
+                OutputQuery {
+                    cursor: 0,
+                    limit: 16_384,
+                    tail: Some(80),
+                    search: None,
+                    context: 0,
+                    plain: true,
+                },
+            )
+            .await
+            .map(|chunk| String::from_utf8_lossy(&chunk.bytes).into_owned())
+            .unwrap_or_else(|err| format!("<read_output error: {err}>"))
+        } else {
+            String::new()
+        };
         let _ = stop_run(&core, &execution_id).await;
 
-        assert_eq!(answer["ready"], json!(true), "answer: {answer}");
+        assert_eq!(
+            answer["ready"],
+            json!(true),
+            "answer: {answer}\noutput:\n{output}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn sandboxed_process_start_runs_scripts_bin_cargo_without_home_cache_writes_or_ps() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let data_root = sikemux_process::files::real_path(data_dir.path()).unwrap();
+        let core = Arc::new(Core::new(Default::default(), Some(&data_root)).unwrap());
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = sikemux_process::files::real_path(dir.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Mark agent tainted so `prepare_containment` activates macOS Seatbelt WorkspaceWrite +
+        // LoopbackProxyOnly, matching Task #4288.
+        let agent_id = "agent-sandbox-cargo-wrapper-regression";
+        core.space().taint().mark_private(agent_id, "vault:test");
+
+        let fake_cargo_home = dir.path().join("cargo-home");
+        let fake_bin = fake_cargo_home.join("bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        let fake_cargo = fake_bin.join("cargo");
+        std::fs::write(
+            &fake_cargo,
+            r#"#!/usr/bin/env python3
+import errno, os, subprocess
+
+assert 'CARGO_MAKEFLAGS' not in os.environ, f"denied jobserver fifo leaked: {os.environ.get('CARGO_MAKEFLAGS')}"
+assert os.environ.get('SIKEMUX_BUILD_TURN') == '1', 'scripts/bin/cargo must set SIKEMUX_BUILD_TURN'
+assert os.environ.get('CARGO_BUILD_JOBS', '').isdigit(), f"expected bounded CARGO_BUILD_JOBS, got {os.environ.get('CARGO_BUILD_JOBS')!r}"
+
+home_slots = os.path.expanduser('~/.cache/sikemux-cargo/waiting/sandbox-eperm-probe')
+blocked = False
+try:
+    os.makedirs(os.path.dirname(home_slots), exist_ok=True)
+    with open(home_slots, 'w') as f:
+        f.write('no')
+except OSError as e:
+    blocked = (e.errno == errno.EPERM)
+assert blocked, '~/.cache/sikemux-cargo must remain EPERM inside sandbox'
+
+child = subprocess.Popen(['/bin/sleep', '1.6'])
+child.wait()
+print('CARGO_SANDBOX_PASS', flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wrapper = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/bin/cargo")
+            .canonicalize()
+            .expect("scripts/bin/cargo");
+        let command = format!(
+            "CARGO_HOME='{}' '{}' test && sleep 5",
+            fake_cargo_home.display(),
+            wrapper.display()
+        );
+
+        let request = HarnessRequest {
+            id: "sandbox-cargo-regression".to_owned(),
+            project: project.clone(),
+            agent_id: Some(agent_id.to_owned()),
+            method: "process.start".to_owned(),
+            params: json!({
+                "label": "sandbox-cargo-regression",
+                "command": command,
+                "readyWhen": "CARGO_SANDBOX_PASS",
+            }),
+        };
+        let answer = process_start(&core, &request, false).await.unwrap();
+        let execution_id = answer["executionId"].as_str().unwrap().to_owned();
+        let output = if let Some(pty_id) = answer["ptyId"].as_u64() {
+            read_output(
+                &core,
+                pty_id as SessionId,
+                OutputQuery {
+                    cursor: 0,
+                    limit: 16_384,
+                    tail: Some(80),
+                    search: None,
+                    context: 0,
+                    plain: true,
+                },
+            )
+            .await
+            .map(|chunk| String::from_utf8_lossy(&chunk.bytes).into_owned())
+            .unwrap_or_else(|err| format!("<read_output error: {err}>"))
+        } else {
+            String::new()
+        };
+        let _ = stop_run(&core, &execution_id).await;
+
+        assert_eq!(
+            answer["ready"],
+            json!(true),
+            "answer: {answer}\noutput:\n{output}"
+        );
     }
 }

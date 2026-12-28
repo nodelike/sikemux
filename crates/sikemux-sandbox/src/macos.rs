@@ -277,7 +277,10 @@ pub fn generate_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxEr
             // namespace isolation.
             lines.push("(allow network-bind (local tcp \"localhost:*\"))".to_owned());
             lines.push("(allow network-inbound (local tcp \"localhost:*\"))".to_owned());
-            // Allow local Unix IPC except container sockets denied explicitly below.
+            // Allow local Unix IPC (binding/accepting is still confined to writable roots by
+            // `file-write*`), except container sockets denied explicitly below.
+            lines.push("(allow network-bind (local unix-socket))".to_owned());
+            lines.push("(allow network-inbound (local unix-socket))".to_owned());
             lines.push("(allow network-outbound (remote unix-socket))".to_owned());
             let mut ports: Vec<u16> = allowed_ports
                 .iter()
