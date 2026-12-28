@@ -804,6 +804,7 @@ async fn dispatch(
     if request.method.starts_with("browser.") {
         if let Value::Object(map) = &mut request.params {
             map.remove("_navPolicy");
+            map.remove("_preserveNavPolicy");
         }
     }
     if let Some(agent_id) = request.agent_id.as_deref() {
@@ -846,6 +847,12 @@ async fn dispatch(
                 if let Some(nav_policy) = build_browser_nav_policy(core, agent_id, url) {
                     set_param(&mut request.params, "_navPolicy", nav_policy);
                 }
+            }
+        } else if request.method == "browser.drive" {
+            if let Some(nav_policy) =
+                build_browser_drive_nav_policy(core, agent_id, Some(&request.project))
+            {
+                set_param(&mut request.params, "_navPolicy", nav_policy);
             }
         }
     }
@@ -1640,6 +1647,85 @@ pub(crate) fn build_browser_nav_policy(
             })
             .filter(|h| !h.is_empty());
         let allowed_hosts: Vec<String> = host.into_iter().collect();
+        return Some(json!({
+            "httpsOnly": true,
+            "blockAllExternal": allowed_hosts.is_empty(),
+            "allowedHosts": allowed_hosts,
+            "blockPrivateIps": true,
+            "maxQueryOrFragmentLen": 256,
+        }));
+    }
+    match org_policy.egress_mode {
+        sikemux_drivers::policy::EgressMode::Offline => Some(json!({
+            "httpsOnly": false,
+            "blockAllExternal": true,
+            "allowedHosts": [],
+            "blockPrivateIps": true,
+        })),
+        sikemux_drivers::policy::EgressMode::AllowlistOnly => Some(json!({
+            "httpsOnly": false,
+            "blockAllExternal": false,
+            "allowedHosts": org_policy.allowed_egress_domains,
+            "blockPrivateIps": true,
+        })),
+        sikemux_drivers::policy::EgressMode::Standard => None,
+    }
+}
+
+/// Builds the session-level `_navPolicy` injected into `browser.drive` so every `tab.goto`,
+/// `browser.open`, and `browser.download` inside the script enforces the active org egress
+/// and taint boundaries without allowing JS to spoof, clear, or weaken tab policies.
+pub(crate) fn build_browser_drive_nav_policy(
+    core: &Core,
+    agent_id: &str,
+    project_hint: Option<&str>,
+) -> Option<Value> {
+    let org_policy = super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
+    let taint = core.space().taint().state(agent_id);
+    if taint.external_chat.is_some() || (taint.read_personal_vault && taint.read_untrusted) {
+        return Some(json!({
+            "httpsOnly": true,
+            "blockAllExternal": true,
+            "allowedHosts": [],
+            "blockPrivateIps": true,
+            "maxQueryOrFragmentLen": 256,
+        }));
+    }
+    if taint.is_lethal_trifecta() {
+        let mut allowed_hosts: Vec<String> = Vec::new();
+        if org_policy.egress_mode != sikemux_drivers::policy::EgressMode::Offline {
+            for origin in &taint.allowed_origins {
+                let parsed = url::Url::parse(origin)
+                    .or_else(|_| url::Url::parse(&format!("https://{origin}")))
+                    .ok();
+                if let Some(url::Host::Domain(domain)) = parsed.as_ref().and_then(url::Url::host) {
+                    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+                    if !host.is_empty() && !allowed_hosts.contains(&host) {
+                        allowed_hosts.push(host);
+                    }
+                }
+            }
+            let (vault_domains, _) =
+                resolve_vault_navigation_context(core, agent_id, project_hint, &taint);
+            for pattern in vault_domains {
+                let clean = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+                if !clean.is_empty() && !allowed_hosts.contains(&clean) {
+                    allowed_hosts.push(clean);
+                }
+            }
+            if org_policy.egress_mode == sikemux_drivers::policy::EgressMode::AllowlistOnly {
+                allowed_hosts.retain(|host| {
+                    org_policy.allowed_egress_domains.iter().any(|allowed| {
+                        let a = allowed.trim().trim_end_matches('.').to_ascii_lowercase();
+                        if let Some(suffix) = a.strip_prefix("*.") {
+                            host == suffix || host.ends_with(&format!(".{suffix}"))
+                        } else {
+                            host == &a
+                        }
+                    })
+                });
+            }
+        }
         return Some(json!({
             "httpsOnly": true,
             "blockAllExternal": allowed_hosts.is_empty(),

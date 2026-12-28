@@ -56,12 +56,12 @@ define_class!(
                     return;
                 }
             }
-            let policy = if download {
-                WKNavigationActionPolicy::Download
-            } else if self.ivars().events.may_load(&url) {
-                WKNavigationActionPolicy::Allow
-            } else {
+            let policy = if !self.ivars().events.may_load(&url) {
                 WKNavigationActionPolicy::Cancel
+            } else if download {
+                WKNavigationActionPolicy::Download
+            } else {
+                WKNavigationActionPolicy::Allow
             };
             handler.call((policy,));
         }

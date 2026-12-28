@@ -294,11 +294,16 @@ impl Session {
             .await
             .map_err(|error| self.failed(&error))?;
         let unfinished = Unfinished::new(&self.alive);
-        connection
-            .query_drop(format!(
-                "{}; start transaction read only",
+        let setup_sql = if self.read_only {
+            format!("{}; start transaction read only", select_limit(limit))
+        } else {
+            format!(
+                "{}; set session transaction read only; start transaction read only",
                 select_limit(limit)
-            ))
+            )
+        };
+        connection
+            .query_drop(setup_sql)
             .await
             .map_err(|error| self.failed(&error))?;
         let outcome = self.run(&mut connection, sql, limit).await;

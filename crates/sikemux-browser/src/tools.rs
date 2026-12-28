@@ -579,6 +579,10 @@ async fn run(
             let redirect_policy = params
                 .get("_navPolicy")
                 .and_then(crate::manager::TabRedirectPolicy::from_internal_param);
+            let preserve_policy = params
+                .get("_preserveNavPolicy")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let mut acting = ActingGuard::new(manager, agent_id);
             let mut closed = None;
             let mut tabs_changed = false;
@@ -611,7 +615,11 @@ async fn run(
                 tab_id
             } else {
                 let tab_id = target_id.unwrap_or_default();
-                manager.set_tab_redirect_policy(&tab_id, redirect_policy);
+                if preserve_policy {
+                    manager.preserve_or_tighten_tab_redirect_policy(&tab_id, redirect_policy);
+                } else {
+                    manager.set_tab_redirect_policy(&tab_id, redirect_policy);
+                }
                 if explicit_bg == Some(false)
                     && manager.active_tab_id(agent_id).as_deref() != Some(tab_id.as_str())
                 {

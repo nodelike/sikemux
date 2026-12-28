@@ -287,6 +287,85 @@ impl TabRedirectPolicy {
         })
     }
 
+    pub(crate) fn to_internal_param(&self) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("httpsOnly".to_owned(), serde_json::json!(self.https_only));
+        obj.insert(
+            "blockAllExternal".to_owned(),
+            serde_json::json!(self.block_all_external),
+        );
+        obj.insert(
+            "allowedHosts".to_owned(),
+            serde_json::json!(self.allowed_hosts),
+        );
+        obj.insert(
+            "blockPrivateIps".to_owned(),
+            serde_json::json!(self.block_private_ips),
+        );
+        if let Some(max_len) = self.max_query_or_fragment_len {
+            obj.insert(
+                "maxQueryOrFragmentLen".to_owned(),
+                serde_json::json!(max_len),
+            );
+        }
+        serde_json::Value::Object(obj)
+    }
+
+    /// Combines two policies without ever weakening either: the stricter flag wins on every
+    /// dimension and non-empty host allowlists intersect (failing closed to `block_all_external`
+    /// when disjoint).
+    pub(crate) fn combine_strictest(&self, other: &Self) -> Self {
+        let https_only = self.https_only || other.https_only;
+        let mut block_all_external = self.block_all_external || other.block_all_external;
+        let block_private_ips = self.block_private_ips || other.block_private_ips;
+        let max_query_or_fragment_len = match (
+            self.max_query_or_fragment_len,
+            other.max_query_or_fragment_len,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let allowed_hosts = if self.allowed_hosts.is_empty() {
+            other.allowed_hosts.clone()
+        } else if other.allowed_hosts.is_empty() {
+            self.allowed_hosts.clone()
+        } else {
+            let mut merged = Vec::new();
+            for host in &self.allowed_hosts {
+                if other
+                    .allowed_hosts
+                    .iter()
+                    .any(|candidate| redirect_host_matches(candidate, host))
+                    && !merged.contains(host)
+                {
+                    merged.push(host.clone());
+                }
+            }
+            for host in &other.allowed_hosts {
+                if self
+                    .allowed_hosts
+                    .iter()
+                    .any(|candidate| redirect_host_matches(candidate, host))
+                    && !merged.contains(host)
+                {
+                    merged.push(host.clone());
+                }
+            }
+            if merged.is_empty() {
+                block_all_external = true;
+            }
+            merged
+        };
+        Self {
+            https_only,
+            block_all_external,
+            allowed_hosts,
+            block_private_ips,
+            max_query_or_fragment_len,
+        }
+    }
+
     pub(crate) fn allows(&self, url: &Url) -> bool {
         match url.scheme() {
             "about" => return matches!(url.path(), "blank" | "srcdoc"),
@@ -303,7 +382,12 @@ impl TabRedirectPolicy {
         let Some(host_str) = url.host_str() else {
             return false;
         };
-        let host = host_str.trim().trim_end_matches('.').to_ascii_lowercase();
+        let host = host_str
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         if is_cloud_metadata_host(&host) {
             return false;
         }
@@ -311,10 +395,14 @@ impl TabRedirectPolicy {
             || host.ends_with(".localhost")
             || host == "127.0.0.1"
             || host == "::1";
-        if self.block_private_ips && !is_plain_loopback && is_blocked_private_or_special_host(url) {
+        let allow_loopback = !self.https_only && is_plain_loopback;
+        if self.block_private_ips
+            && !allow_loopback
+            && (is_plain_loopback || is_blocked_private_or_special_host(url))
+        {
             return false;
         }
-        if self.block_all_external && !is_plain_loopback {
+        if self.block_all_external && !allow_loopback {
             return false;
         }
         if self.https_only {
@@ -325,7 +413,7 @@ impl TabRedirectPolicy {
                 return false;
             }
         }
-        if !self.allowed_hosts.is_empty() && !is_plain_loopback {
+        if !self.allowed_hosts.is_empty() && !allow_loopback {
             let matched = self
                 .allowed_hosts
                 .iter()
@@ -377,6 +465,25 @@ pub(crate) fn is_cloud_metadata_host(host: &str) -> bool {
         .trim_end_matches(']')
         .trim_end_matches('.')
         .to_ascii_lowercase();
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        let v4 = match ip {
+            std::net::IpAddr::V4(v4) => Some(v4),
+            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+        };
+        if let Some(v4) = v4 {
+            if matches!(
+                v4.octets(),
+                [169, 254, 169, 254] | [169, 254, 170, 2] | [100, 100, 100, 200]
+            ) {
+                return true;
+            }
+        }
+        if let std::net::IpAddr::V6(v6) = ip {
+            if v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+                return true;
+            }
+        }
+    }
     matches!(
         clean.as_str(),
         "169.254.169.254"
@@ -1031,6 +1138,22 @@ impl BrowserManager {
     pub(crate) fn set_tab_redirect_policy(&self, tab_id: &str, policy: Option<TabRedirectPolicy>) {
         let mut tabs = self.tabs.locked();
         tabs.entry(tab_id.to_owned()).or_default().redirect_policy = policy;
+    }
+
+    pub(crate) fn preserve_or_tighten_tab_redirect_policy(
+        &self,
+        tab_id: &str,
+        incoming: Option<TabRedirectPolicy>,
+    ) {
+        let Some(inc) = incoming else {
+            return;
+        };
+        let mut tabs = self.tabs.locked();
+        let slot = &mut tabs.entry(tab_id.to_owned()).or_default().redirect_policy;
+        *slot = Some(match slot.as_ref() {
+            Some(existing) => existing.combine_strictest(&inc),
+            None => inc,
+        });
     }
 
     pub(crate) fn tab_redirect_policy(&self, tab_id: &str) -> Option<TabRedirectPolicy> {
