@@ -667,6 +667,7 @@ impl Workbench {
         }
         if topic == Topic::Vault {
             crate::settings::agent_vault_changed(self, cx);
+            self.vault_logins_changed(cx);
         }
         if matches!(topic, Topic::Boards | Topic::Account | Topic::Memory) {
             crate::settings::team_changed(self, cx);

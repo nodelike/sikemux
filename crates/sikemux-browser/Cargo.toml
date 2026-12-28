@@ -5,6 +5,10 @@ edition = "2021"
 publish = false
 description = "The browser engine: tabs, their pages and the agents' tools, with no UI toolkit"
 
+[features]
+# Lets the film put a captured login on a page without a sign-in. Never on in a release.
+stage = []
+
 [dependencies]
 base64.workspace = true
 rquickjs = { version = "0.15", default-features = false, features = ["std", "futures", "disable-assertions"] }

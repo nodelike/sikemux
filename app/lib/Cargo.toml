@@ -12,7 +12,7 @@ path = "../src/lib.rs"
 [features]
 # The test bundle's kit: drives the window from step files, and dials hosts at the addresses its
 # dev/host-addresses.json names. Never on in a release.
-drive = ["sikemux-linked/host-addresses-file"]
+drive = ["sikemux-linked/host-addresses-file", "sikemux-browser/stage"]
 # Counts the transcript's drawing work, which the stress example prints beside a slow frame.
 # Never on in a release.
 counts = ["gpui-transcript/counts"]

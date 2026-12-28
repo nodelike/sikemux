@@ -42,12 +42,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         "Contact details",
         "vault details names addresses email phone identity profile company legal entity gst pan tax vat billing shipping autofill",
     ),
-    row(
-        Vault,
-        "Contact details",
-        "Add custom field",
-        "custom field key value",
-    ),
+    row(Vault, "Contact details", "Add custom field", "custom field key value"),
     section(
         Vault,
         "Passwords & keys",
@@ -1240,17 +1235,22 @@ fn render_never(sites: &[&String], this: &Entity<Workbench>, cx: &App) -> AnyEle
 }
 
 fn allow_again(bench: &mut Workbench, site: String, cx: &mut Context<Workbench>) {
-    change_fields(bench, cx, |fields, _| {
-        fields.never.retain(|never| *never != site);
-    });
-    bench.notify(
-        toast::success(t!(
-            "Sikemux will offer to save logins on {site} again",
-            site = site
-        )),
-        cx,
-    );
-    bench.never_save_login(site, false);
+    let asked = bench.never_save_login(site.clone(), false);
+    cx.spawn(async move |bench, cx| {
+        let answer = asked.await;
+        let _ = bench.update(cx, |bench, cx| match answer {
+            Ok(never) => {
+                change_fields(bench, cx, |fields, _| fields.never = never);
+                let allowed = t!(
+                    "Sikemux will offer to save logins on {site} again",
+                    site = site
+                );
+                bench.notify(toast::success(allowed), cx);
+            }
+            Err(error) => bench.notify(toast::error(error), cx),
+        });
+    })
+    .detach();
 }
 
 fn entry_matches(entry: &VaultEntrySummary, query: &str) -> bool {

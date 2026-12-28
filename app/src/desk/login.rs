@@ -39,10 +39,10 @@ const SAME_PRESS: Duration = Duration::from_millis(300);
 /// Shown in the password field until the person asks for the password itself.
 const HIDDEN: &str = "••••••••••••";
 
-/// What the desks hold of logins: offers waiting on the person, and the logins Vault already
-/// has for the site each tab is on.
 type Saving = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>>>>;
 
+/// What the desks hold of logins: offers waiting on the person, and the logins Vault already
+/// has for the site each tab is on.
 #[derive(Default)]
 pub(crate) struct Logins {
     offers: HashMap<String, Offer>,
@@ -65,12 +65,14 @@ struct Offer {
     password: Entity<InputState>,
     totp: Entity<InputState>,
     masked: bool,
+    /// The person put something in the password field, so an empty one is theirs to fix.
+    password_touched: bool,
     typing_username: bool,
     adding_totp: bool,
     scope: VaultScope,
     error: Option<SharedString>,
     saving: bool,
-    _blur: Subscription,
+    _heard: [Subscription; 2],
 }
 
 #[derive(Default)]
@@ -97,7 +99,9 @@ fn masked_name(username: &str) -> String {
 
 fn https_site(url: &str) -> Option<String> {
     let url = url::Url::parse(url).ok()?;
-    (url.scheme() == "https")
+    // The film's pages are served from this Mac over http.
+    let filmed = cfg!(feature = "drive") && url.host_str() == Some("localhost");
+    (url.scheme() == "https" || filmed)
         .then(|| url.host_str().map(str::to_owned))
         .flatten()
 }
@@ -114,7 +118,20 @@ impl Workbench {
     ) -> R {
         let changed = self.desks.update(cx, |desks, cx| {
             cx.notify();
-            change(&mut desks.logins)
+            let changed = change(&mut desks.logins);
+            if let Some(engine) = &desks.engine {
+                let logins = &desks.logins;
+                let open = (logins.offers.iter())
+                    .filter(|(_, offer)| offer.open)
+                    .map(|(tab, _)| tab.clone())
+                    .chain(
+                        (logins.linked.iter())
+                            .filter(|(_, linked)| linked.open)
+                            .map(|(tab, _)| tab.clone()),
+                    );
+                engine.set_login_cards(open.collect());
+            }
+            changed
         });
         self.parts.redraw_stage(cx);
         changed
@@ -144,6 +161,10 @@ impl Workbench {
         cx.spawn_in(window, async move |bench, cx| {
             let found = asked.await;
             let _ = bench.update_in(cx, |bench, window, cx| {
+                let waiting = engine.pending_login_offer(&tab);
+                if waiting.is_none_or(|waiting| waiting.id != meta.id) {
+                    return;
+                }
                 let found = match found {
                     Ok(found) if found.action != VaultLoginAction::Never => found,
                     _ => {
@@ -201,11 +222,15 @@ impl Workbench {
             let tab = tab.clone();
             move |bench, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Blur) {
-                    bench.change_logins(cx, |logins| {
-                        if let Some(offer) = logins.offers.get_mut(&tab) {
-                            offer.typing_username = false;
-                        }
-                    });
+                    bench.change_offer(&tab, cx, |offer| offer.typing_username = false);
+                }
+            }
+        });
+        let touched = cx.subscribe_in(&password, window, {
+            let tab = tab.clone();
+            move |bench, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    bench.change_offer(&tab, cx, |offer| offer.password_touched = true);
                 }
             }
         });
@@ -222,19 +247,20 @@ impl Workbench {
                     password,
                     totp,
                     masked: true,
+                    password_touched: false,
                     typing_username: false,
                     adding_totp: false,
                     scope: VaultScope::Personal,
                     error: None,
                     saving: false,
-                    _blur: blur,
+                    _heard: [blur, touched],
                 },
             );
         });
     }
 
-    /// Forgets the tabs that closed, and asks Vault what it holds for a site a tab just reached.
     /// For the film: a captured login waiting on the page in front, as a real sign-in leaves it.
+    #[cfg(feature = "drive")]
     pub fn stage_login_offer(
         &mut self,
         site: &str,
@@ -252,6 +278,7 @@ impl Workbench {
         Ok(())
     }
 
+    /// Forgets the tabs that closed, and asks Vault what it holds for a site a tab just reached.
     pub(super) fn follow_login_sites(&mut self, cx: &mut Context<Self>) {
         let desks = self.desks.read(cx);
         let live: HashSet<&str> = (desks.strips.values())
@@ -320,18 +347,25 @@ impl Workbench {
             };
             let _ = bench.update(cx, |bench, cx| {
                 bench.change_logins(cx, |logins| {
-                    let linked = logins.linked.entry(tab).or_default();
-                    if linked.site != site {
-                        *linked = Linked {
-                            site,
-                            ..Linked::default()
-                        };
+                    let still_there = (logins.linked.get_mut(&tab))
+                        .filter(|linked| linked.site == site && found.site == site);
+                    if let Some(linked) = still_there {
+                        linked.logins = found.matches;
                     }
-                    linked.logins = found.matches;
                 });
             });
         })
         .detach();
+    }
+
+    /// Vault changed, so what it holds for each tab's site is read again.
+    pub(crate) fn vault_logins_changed(&mut self, cx: &mut Context<Self>) {
+        let sites: Vec<(String, String)> = (self.desks.read(cx).logins.linked.iter())
+            .map(|(tab, linked)| (tab.clone(), linked.site.clone()))
+            .collect();
+        for (tab, site) in sites {
+            self.read_linked_logins(tab, site, cx);
+        }
     }
 
     fn toggle_login(&mut self, tab: &str, cx: &mut Context<Self>) {
@@ -348,12 +382,19 @@ impl Workbench {
         });
     }
 
-    /// Puts the popover away, leaving the key lit so it can be opened again.
-    fn tuck_login(&mut self, tab: &str, cx: &mut Context<Self>) {
+    /// Puts the popover away with its password hidden again, leaving the key lit so it can be
+    /// opened again.
+    pub(super) fn tuck_login(&mut self, tab: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = (self.desks.read(cx).logins.offers.get(tab))
+            .filter(|offer| !offer.masked)
+            .map(|offer| offer.password.clone());
+        if let Some(password) = shown {
+            password.update(cx, |password, cx| password.set_masked(true, window, cx));
+        }
         self.change_logins(cx, |logins| {
             let now = Some(Instant::now());
             if let Some(offer) = logins.offers.get_mut(tab).filter(|offer| offer.open) {
-                (offer.open, offer.tucked) = (false, now);
+                (offer.open, offer.tucked, offer.masked) = (false, now, true);
             }
             if let Some(linked) = logins.linked.get_mut(tab).filter(|linked| linked.open) {
                 (linked.open, linked.tucked) = (false, now);
@@ -392,25 +433,33 @@ impl Workbench {
     }
 
     /// What the password field holds, or what the engine holds while the field was left alone.
-    fn login_password(&self, tab: &str, cx: &Context<Self>) -> Option<String> {
+    fn login_password(&self, tab: &str, cx: &Context<Self>) -> Result<String, &'static str> {
         let desks = self.desks.read(cx);
-        let offer = desks.logins.offers.get(tab)?;
+        let gone = t!("This sign-in is no longer held. Sign in again to save it.");
+        let offer = desks.logins.offers.get(tab).ok_or(gone)?;
         let typed = offer.password.read(cx).value().to_string();
         if !typed.is_empty() {
-            return Some(typed);
+            return Ok(typed);
         }
-        let engine = desks.engine.as_ref()?;
-        let held = engine.reveal_pending_login_password(tab, &offer.meta.id)?;
-        Some(held.to_string())
+        if offer.password_touched {
+            return Err(t!("Enter a password to save."));
+        }
+        let held = (desks.engine.as_ref())
+            .and_then(|engine| engine.reveal_pending_login_password(tab, &offer.meta.id));
+        held.map(|held| held.to_string()).ok_or(gone)
     }
 
     fn save_login(&mut self, tab: &str, cx: &mut Context<Self>) {
-        let Some(password) = self.login_password(tab, cx) else {
-            let gone = t!("This sign-in is no longer held. Sign in again to save it.");
-            self.change_offer(tab, cx, |offer| offer.error = Some(gone.into()));
-            return;
+        let password = match self.login_password(tab, cx) {
+            Ok(password) => password,
+            Err(error) => {
+                self.change_offer(tab, cx, |offer| offer.error = Some(error.into()));
+                return;
+            }
         };
-        let Some(offer) = self.desks.read(cx).logins.offers.get(tab) else {
+        let Some(offer) =
+            (self.desks.read(cx).logins.offers.get(tab)).filter(|offer| !offer.saving)
+        else {
             return;
         };
         let (site, offer_id) = (offer.meta.site.clone(), offer.meta.id.clone());
@@ -501,7 +550,11 @@ impl Workbench {
                     if let Some(engine) = bench.desks.read(cx).engine.clone() {
                         engine.complete_pending_login_offer(&tab, &offer_id);
                     }
-                    bench.change_logins(cx, |logins| logins.offers.remove(&tab));
+                    bench.change_logins(cx, |logins| {
+                        logins.offers.remove(&tab);
+                        let linked = logins.linked.entry(tab.clone()).or_default();
+                        linked.site.clone_from(&site);
+                    });
                     bench.notify(toast::success(done), cx);
                     bench.read_linked_logins(tab, site, cx);
                 }
@@ -516,6 +569,10 @@ impl Workbench {
 
     /// Lets the typed login go: for now, or for good on this site.
     fn decline_login(&mut self, tab: &str, never: bool, cx: &mut Context<Self>) {
+        let saving = |logins: &Logins| logins.offers.get(tab).is_some_and(|offer| offer.saving);
+        if saving(&self.desks.read(cx).logins) {
+            return;
+        }
         let Some(offer) = self.change_logins(cx, |logins| logins.offers.remove(tab)) else {
             return;
         };
@@ -526,24 +583,49 @@ impl Workbench {
             return;
         }
         let site = offer.meta.site;
-        self.never_save_login(site.clone(), true);
-        let bench = cx.weak_entity();
-        let undo = toast::undoable(t!("Won’t offer to save logins here"), move |_, cx| {
-            let _ = bench.update(cx, |bench, _| bench.never_save_login(site.clone(), false));
-        });
-        self.notify(undo, cx);
+        let asked = self.never_save_login(site.clone(), true);
+        cx.spawn(async move |bench, cx| {
+            let answer = asked.await;
+            let _ = bench.update(cx, |bench, cx| {
+                if let Err(error) = answer {
+                    bench.notify(toast::error(error), cx);
+                    return;
+                }
+                let weak = cx.weak_entity();
+                let undo =
+                    toast::undoable(t!("Won’t offer to save logins here"), move |_, cx| {
+                        let _ = weak.update(cx, |bench, cx| {
+                            let asked = bench.never_save_login(site.clone(), false);
+                            cx.spawn(async move |bench, cx| {
+                                if let Err(error) = asked.await {
+                                    let _ = bench.update(cx, |bench, cx| {
+                                        bench.notify(toast::error(error), cx)
+                                    });
+                                }
+                            })
+                            .detach();
+                        });
+                    });
+                bench.notify(undo, cx);
+            });
+        })
+        .detach();
     }
 
-    pub(crate) fn never_save_login(&self, site: String, never: bool) {
-        let asked = Target::here(&self.asks).vault_never_set(VaultNeverSetParams { site, never });
-        super::spawn(async move {
-            let _ = asked.await;
-        });
+    /// Turns offers to save logins on `site` off or back on, answering with the sites turned off.
+    pub(crate) fn never_save_login(
+        &self,
+        site: String,
+        never: bool,
+    ) -> impl std::future::Future<Output = Result<Vec<String>, String>> + 'static {
+        Target::here(&self.asks).vault_never_set(VaultNeverSetParams { site, never })
     }
 
     /// Turns an offer to change a saved password into one to save a login beside it.
     fn save_login_as_new(&mut self, tab: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(offer) = self.desks.read(cx).logins.offers.get(tab) else {
+        let Some(offer) =
+            (self.desks.read(cx).logins.offers.get(tab)).filter(|offer| !offer.saving)
+        else {
             return;
         };
         let (label, title) = (
@@ -618,10 +700,12 @@ pub(super) fn popover(
         .p(px(14.))
         .flex()
         .flex_col()
-        .on_mouse_down_out(cx.listener(move |bench, _, _, cx| bench.tuck_login(&out_tab, cx)))
-        .on_key_down(cx.listener(move |bench, press: &KeyDownEvent, _, cx| {
+        .on_mouse_down_out(
+            cx.listener(move |bench, _, window, cx| bench.tuck_login(&out_tab, window, cx)),
+        )
+        .on_key_down(cx.listener(move |bench, press: &KeyDownEvent, window, cx| {
             if press.keystroke.key == "escape" {
-                bench.tuck_login(&esc_tab, cx);
+                bench.tuck_login(&esc_tab, window, cx);
                 cx.stop_propagation();
             }
         }))
@@ -749,7 +833,10 @@ fn offer_card(bench: &Workbench, tab: &str, offer: &Offer, cx: &Context<Workbenc
         tab,
         cx,
         |bench, tab, _, cx| bench.decline_login(tab, false, cx),
-    );
+    )
+    .disabled(offer.saving);
+    let unsaveable =
+        offer.saving || (offer.password_touched && offer.password.read(cx).value().is_empty());
 
     if let Some(saved) = &offer.update {
         return div()
@@ -769,14 +856,17 @@ fn offer_card(bench: &Workbench, tab: &str, offer: &Offer, cx: &Context<Workbenc
                 actions
                     .child(div().ml(px(-10.)).child(not_now))
                     .child(div().flex_1())
-                    .child(act(
-                        "desk-login-new",
-                        t!("Save as new"),
-                        ui::Variant::Outline,
-                        tab,
-                        cx,
-                        |bench, tab, window, cx| bench.save_login_as_new(tab, window, cx),
-                    ))
+                    .child(
+                        act(
+                            "desk-login-new",
+                            t!("Save as new"),
+                            ui::Variant::Outline,
+                            tab,
+                            cx,
+                            |bench, tab, window, cx| bench.save_login_as_new(tab, window, cx),
+                        )
+                        .disabled(offer.saving),
+                    )
                     .child(
                         act(
                             "desk-login-update",
@@ -786,7 +876,7 @@ fn offer_card(bench: &Workbench, tab: &str, offer: &Offer, cx: &Context<Workbenc
                             cx,
                             |bench, tab, _, cx| bench.save_login(tab, cx),
                         )
-                        .disabled(offer.saving),
+                        .disabled(unsaveable),
                     ),
             )
             .into_any_element();
@@ -822,9 +912,17 @@ fn offer_card(bench: &Workbench, tab: &str, offer: &Offer, cx: &Context<Workbenc
         let chosen = (scopes.iter())
             .position(|(_, scope)| scope.key() == offer.scope.key())
             .unwrap_or(0);
+        // The picker has about 220 wide: long names are cut short, and many scroll.
+        let room = (18 / (scopes.len() - 1)).max(6);
         let words = scopes
             .iter()
-            .map(|(name, _)| (name.clone(), None))
+            .map(|(name, _)| {
+                let short = match name.char_indices().nth(room) {
+                    Some((cut, _)) => format!("{}…", name.get(..cut).unwrap_or(name).trim_end()),
+                    None => name.to_string(),
+                };
+                (SharedString::from(short), None)
+            })
             .collect();
         let (bench, tab) = (cx.weak_entity(), tab.to_owned());
         let picker =
@@ -836,7 +934,13 @@ fn offer_card(bench: &Workbench, tab: &str, offer: &Offer, cx: &Context<Workbenc
                     bench.change_offer(&tab, cx, |offer| offer.scope = scope);
                 });
             });
-        line(t!("Save to"), div().flex().child(picker), cx)
+        let fitted = div()
+            .id("desk-login-scopes")
+            .w_full()
+            .flex()
+            .overflow_x_scroll()
+            .child(picker);
+        line(t!("Save to"), fitted, cx)
     });
     let host_only = (save_to.is_some() && in_org).then(|| {
         div()
@@ -890,14 +994,19 @@ fn offer_card(bench: &Workbench, tab: &str, offer: &Offer, cx: &Context<Workbenc
         .child(
             actions
                 .pt(SPACE_2H)
-                .child(div().ml(px(-10.)).child(act(
-                    "desk-login-never",
-                    t!("Never for this site"),
-                    ui::Variant::Ghost,
-                    tab,
-                    cx,
-                    |bench, tab, _, cx| bench.decline_login(tab, true, cx),
-                )))
+                .child(
+                    div().ml(px(-10.)).child(
+                        act(
+                            "desk-login-never",
+                            t!("Never for this site"),
+                            ui::Variant::Ghost,
+                            tab,
+                            cx,
+                            |bench, tab, _, cx| bench.decline_login(tab, true, cx),
+                        )
+                        .disabled(offer.saving),
+                    ),
+                )
                 .child(div().flex_1())
                 .child(not_now)
                 .child(
@@ -909,7 +1018,7 @@ fn offer_card(bench: &Workbench, tab: &str, offer: &Offer, cx: &Context<Workbenc
                         cx,
                         |bench, tab, _, cx| bench.save_login(tab, cx),
                     )
-                    .disabled(offer.saving),
+                    .disabled(unsaveable),
                 ),
         )
         .into_any_element()
@@ -936,7 +1045,7 @@ fn linked_card(tab: &str, linked: &Linked, cx: &Context<Workbench>) -> AnyElemen
                 .text_color(t.text_primary)
                 .hover(move |row| row.bg(t.surface_hover))
                 .clicks(cx.listener(move |bench, _, window, cx| {
-                    bench.tuck_login(&tab, cx);
+                    bench.tuck_login(&tab, window, cx);
                     crate::settings::open_vault_entry(bench, id.clone(), scope.clone(), window, cx);
                 }))
                 .child(

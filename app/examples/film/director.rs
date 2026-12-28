@@ -1352,6 +1352,8 @@ impl Director {
                 }))
                 .map_err(|error| anyhow!("line {}: {error}", step.line))?;
             }
+            // The film is built with `drive`; without it the step is unknown.
+            #[cfg(feature = "drive")]
             "login-offer" => {
                 let (site, title) = (step.text(0)?.to_owned(), step.text(1)?.to_owned());
                 let (username, password) = (step.text(2)?.to_owned(), step.text(3)?.to_owned());
