@@ -1008,6 +1008,9 @@ async fn dispatch(
         "task.claim" => {
             DispatchOutcome::Pending(Box::pin(async move { board::claim(core, &request).await }))
         }
+        "task.wait" => DispatchOutcome::Pending(Box::pin(async move {
+            super::work::tool_task_wait(core, &request).await
+        })),
         "task.update" if request.params.get("asked").is_some() => {
             DispatchOutcome::Ready(super::now::asks::done(core, &request))
         }
@@ -1280,6 +1283,9 @@ async fn dispatch(
         })),
         "org.project.access" => DispatchOutcome::Pending(Box::pin(async move {
             super::org_ops::tool_project_access(core, &request).await
+        })),
+        "stakeholder.contacts" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_contacts(core, &request).await
         })),
         "sikemux.drive" => {
             DispatchOutcome::Pending(Box::pin(

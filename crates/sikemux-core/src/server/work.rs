@@ -5,6 +5,10 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use serde_json::{json, Value};
+use sikemux_board::server::board::barriers::{
+    self as board_barriers, AddWaitBarrierInput, WaitParticipantInput,
+};
 use sikemux_board::server::board::work::{self as board_work, WorkBatonSignal, WorkFoldContext};
 use sikemux_calls::board::BoardParams;
 use sikemux_calls::work::{
@@ -12,13 +16,18 @@ use sikemux_calls::work::{
     WorkDeliverableView, WorkDetailParams, WorkDetailResult, WorkFeedCounts, WorkFeedEntry,
     WorkFeedParams, WorkFeedResult, WorkFeedScope, WorkPromoteRunParams, WorkPromoteRunResult,
     WorkRunNowParams, WorkRunNowResult, WorkRunsParams, WorkRunsResult, WorkSetLifecycleParams,
-    WorkSetLifecycleResult, WorkSetPausedParams, WorkSetPausedResult,
+    WorkSetLifecycleResult, WorkSetPausedParams, WorkSetPausedResult, WorkWaitAddParams,
+    WorkWaitAddResult, WorkWaitDelegateParams, WorkWaitDelegateResult, WorkWaitSettleParams,
+    WorkWaitSettleResult,
 };
 use sikemux_process::clock::epoch_ms;
 use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::work::{
-    BatonHop, RunOutcome, WorkExecutionHost, WorkState, WorkStreamItem, WorkStreamView,
+    BatonHop, RunOutcome, WaitBarrierKind, WaitParticipantStatus, WorkExecutionHost, WorkState,
+    WorkStreamItem, WorkStreamView, WorkWaitBarrier,
 };
+
+use crate::cli::protocol::HarnessRequest;
 
 use super::board;
 use super::board_state::BoardParts;
@@ -816,4 +825,543 @@ fn baton_signals(core: &Core, folder: &str) -> Vec<WorkBatonSignal> {
         }
     }
     signals
+}
+
+fn stakeholder_label_for(core: &Core, participant_ref: &str) -> Option<String> {
+    core.org_ops()
+        .stakeholders()
+        .display_label_for_ref(participant_ref)
+}
+
+fn chaser_agent_for_project(core: &Core, folder: &str, preferred: Option<&str>) -> Option<String> {
+    if let Some(id) = preferred.filter(|s| !s.is_empty()) {
+        return Some(id.to_owned());
+    }
+    core.workspaces()
+        .projects()
+        .into_iter()
+        .find(|p| p.path == std::path::Path::new(folder))
+        .and_then(|p| p.chief)
+}
+
+fn arm_chaser_triggers_for_barrier(
+    core: &Core,
+    folder: &str,
+    work_id: u64,
+    barrier: &mut WorkWaitBarrier,
+    preferred_agent: Option<&str>,
+) {
+    let Some(agent_id) = chaser_agent_for_project(core, folder, preferred_agent) else {
+        return;
+    };
+    if let Some(chaser) = barrier.chaser.as_mut() {
+        if chaser.trigger_id.is_none() && !chaser.is_exhausted() {
+            let title = format!("Chase #{work_id}: {}", barrier.label);
+            let prompt = format!(
+                "Wait barrier `{}` ({}) on task #{work_id} is due for a reminder check. Call `task_wait` with op `chase`, task {work_id}, barrierId `{}` before sending any follow-up.",
+                barrier.id, barrier.label, barrier.id
+            );
+            if let Ok(tid) = super::triggers::schedule_wait_chaser(
+                core,
+                &agent_id,
+                title,
+                prompt,
+                chaser.remind_after_secs,
+            ) {
+                chaser.trigger_id = Some(tid);
+                let _ = board_barriers::link_chaser_trigger(
+                    core,
+                    folder,
+                    work_id,
+                    &barrier.id,
+                    None,
+                    tid,
+                );
+            }
+        }
+    }
+    for participant in &mut barrier.participants {
+        if let Some(chaser) = participant.chaser.as_mut() {
+            if chaser.trigger_id.is_none()
+                && !chaser.is_exhausted()
+                && participant.status == WaitParticipantStatus::Pending
+            {
+                let title = format!("Chase #{work_id}: {}", participant.display_label);
+                let prompt = format!(
+                    "Wait participant `{}` ({}) in barrier `{}` on task #{work_id} is due for a reminder check. Call `task_wait` with op `chase`, task {work_id}, barrierId `{}`, participantRef `{}` before sending any follow-up.",
+                    participant.participant_ref,
+                    participant.display_label,
+                    barrier.id,
+                    barrier.id,
+                    participant.participant_ref
+                );
+                if let Ok(tid) = super::triggers::schedule_wait_chaser(
+                    core,
+                    &agent_id,
+                    title,
+                    prompt,
+                    chaser.remind_after_secs,
+                ) {
+                    chaser.trigger_id = Some(tid);
+                    let _ = board_barriers::link_chaser_trigger(
+                        core,
+                        folder,
+                        work_id,
+                        &barrier.id,
+                        Some(&participant.participant_ref),
+                        tid,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Adds a multi-party `WorkWaitBarrier` to a Work card and arms any configured chaser triggers.
+pub(crate) async fn wait_add(
+    core: &Arc<Core>,
+    params: WorkWaitAddParams,
+) -> Result<WorkWaitAddResult, String> {
+    let core_bg = core.clone();
+    blocking(move || {
+        let folder = board::project_at(&core_bg, &params.project)?;
+        let participants = params
+            .participants
+            .into_iter()
+            .map(|p| {
+                let display_label = p
+                    .display_label
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| stakeholder_label_for(&core_bg, &p.participant_ref));
+                WaitParticipantInput {
+                    participant_ref: p.participant_ref,
+                    display_label,
+                    external: p.external,
+                    source_hint: p.source_hint,
+                    remind_after_secs: p.remind_after_secs,
+                    max_reminders: p.max_reminders,
+                }
+            })
+            .collect();
+        let mut barrier = board_barriers::add_wait_barrier(
+            &core_bg,
+            &folder,
+            params.work_id,
+            AddWaitBarrierInput {
+                id: params.id,
+                label: params.label,
+                kind: params.kind,
+                participants,
+                remind_after_secs: params.remind_after_secs,
+                max_reminders: params.max_reminders,
+            },
+        )?;
+        arm_chaser_triggers_for_barrier(&core_bg, &folder, params.work_id, &mut barrier, None);
+        let work_key = format!("task:{}", params.work_id);
+        let work = of_folder(&core_bg, &folder).find(&work_key).cloned();
+        Ok(WorkWaitAddResult { barrier, work })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Settles, declines, or cancels one participant inside a `WorkWaitBarrier` and cancels obsolete
+/// chaser triggers.
+pub(crate) async fn wait_settle(
+    core: &Arc<Core>,
+    params: WorkWaitSettleParams,
+) -> Result<WorkWaitSettleResult, String> {
+    let core_bg = core.clone();
+    blocking(move || {
+        let folder = board::project_at(&core_bg, &params.project)?;
+        let settlement = board_barriers::settle_wait_participant(
+            &core_bg,
+            &folder,
+            params.work_id,
+            &params.barrier_id,
+            &params.participant_ref,
+            params.status,
+            params.note.as_deref(),
+            params.actor.as_deref(),
+        )?;
+        super::triggers::cancel_ids(&core_bg, &settlement.cancelled_trigger_ids);
+        let work_key = format!("task:{}", params.work_id);
+        let work = of_folder(&core_bg, &folder).find(&work_key).cloned();
+        Ok(WorkWaitSettleResult {
+            barrier: settlement.barrier,
+            newly_settled: settlement.newly_settled,
+            impossible: settlement.impossible,
+            work,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Atomically delegates one pending participant slot in a `WorkWaitBarrier` to another stakeholder.
+pub(crate) async fn wait_delegate(
+    core: &Arc<Core>,
+    params: WorkWaitDelegateParams,
+) -> Result<WorkWaitDelegateResult, String> {
+    let core_bg = core.clone();
+    blocking(move || {
+        let folder = board::project_at(&core_bg, &params.project)?;
+        let to_label = params
+            .to_label
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| stakeholder_label_for(&core_bg, &params.to_ref));
+        let delegated_by = params
+            .delegated_by
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "You".to_owned());
+        let mut result = board_barriers::delegate_wait(
+            &core_bg,
+            &folder,
+            params.work_id,
+            &params.barrier_id,
+            &params.from_ref,
+            &params.to_ref,
+            to_label,
+            params.to_external,
+            &delegated_by,
+            params.reason.as_deref(),
+        )?;
+        super::triggers::cancel_ids(&core_bg, &result.cancelled_trigger_ids);
+        arm_chaser_triggers_for_barrier(
+            &core_bg,
+            &folder,
+            params.work_id,
+            &mut result.barrier,
+            None,
+        );
+        let work_key = format!("task:{}", params.work_id);
+        let work = of_folder(&core_bg, &folder).find(&work_key).cloned();
+        Ok(WorkWaitDelegateResult {
+            barrier: result.barrier,
+            record: result.record,
+            work,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+fn parse_barrier_kind(params: &Value) -> Result<WaitBarrierKind, String> {
+    let mode = params
+        .get("mode")
+        .or_else(|| params.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("all_of")
+        .trim()
+        .to_ascii_lowercase();
+    match mode.as_str() {
+        "all_of" | "all" => Ok(WaitBarrierKind::AllOf),
+        "any_of" | "any" => Ok(WaitBarrierKind::AnyOf),
+        "quorum" => {
+            let required = params
+                .get("required")
+                .or_else(|| params.get("quorum"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| "`required` (>= 1) is required for `quorum` mode.".to_owned())?;
+            Ok(WaitBarrierKind::Quorum { required })
+        }
+        other => Err(format!(
+            "Unsupported wait barrier mode `{other}`. Use one of: all_of, any_of, quorum."
+        )),
+    }
+}
+
+fn parse_participant_status(raw: Option<&str>) -> Result<WaitParticipantStatus, String> {
+    match raw
+        .unwrap_or("settled")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "settled" | "approved" | "done" => Ok(WaitParticipantStatus::Settled),
+        "declined" | "rejected" => Ok(WaitParticipantStatus::Declined),
+        "cancelled" | "canceled" => Ok(WaitParticipantStatus::Cancelled),
+        other => Err(format!(
+            "Unsupported participant status `{other}`. Use settled, declined, or cancelled."
+        )),
+    }
+}
+
+/// Harness tool handler for `task.wait`: multi-party `WorkWait` barriers (`AllOf`/`AnyOf`/`Quorum`),
+/// atomic `delegate`, settlement, and bounded chaser ticks.
+pub(crate) async fn tool_task_wait(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+) -> Result<Value, String> {
+    let agent_id = super::caller::agent_of(request, "task_wait")?;
+    let folder = super::caller::project_of(core, request);
+    let op = request
+        .params
+        .get("op")
+        .and_then(Value::as_str)
+        .unwrap_or("list")
+        .trim();
+    let work_id = request
+        .params
+        .get("task")
+        .or_else(|| request.params.get("workId"))
+        .and_then(Value::as_u64)
+        .filter(|id| *id >= 1)
+        .ok_or_else(|| "`task` (positive task number) is required.".to_owned())?;
+
+    match op {
+        "list" => {
+            let barriers = board_barriers::list_wait_barriers(core, &folder, work_id)?;
+            Ok(json!({
+                "task": work_id,
+                "barriers": barriers,
+            }))
+        }
+        "add" => {
+            let label = request
+                .params
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`label` is required for `task_wait` op `add`.".to_owned())?
+                .to_owned();
+            let kind = parse_barrier_kind(&request.params)?;
+            let raw_participants = request
+                .params
+                .get("participants")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    "`participants` array is required for `task_wait` op `add`.".to_owned()
+                })?;
+            let mut participants = Vec::with_capacity(raw_participants.len());
+            for item in raw_participants {
+                if let Some(ref_str) = item.as_str() {
+                    participants.push(WaitParticipantInput {
+                        participant_ref: ref_str.to_owned(),
+                        display_label: stakeholder_label_for(core, ref_str),
+                        external: None,
+                        source_hint: None,
+                        remind_after_secs: None,
+                        max_reminders: None,
+                    });
+                } else if let Some(obj) = item.as_object() {
+                    let participant_ref = obj
+                        .get("participantRef")
+                        .or_else(|| obj.get("ref"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            "Each participant object must include `participantRef`.".to_owned()
+                        })?
+                        .to_owned();
+                    let display_label = obj
+                        .get("displayLabel")
+                        .or_else(|| obj.get("label"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| stakeholder_label_for(core, &participant_ref));
+                    participants.push(WaitParticipantInput {
+                        participant_ref,
+                        display_label,
+                        external: obj.get("external").and_then(Value::as_bool),
+                        source_hint: obj
+                            .get("sourceHint")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        remind_after_secs: obj.get("remindAfterSecs").and_then(Value::as_u64),
+                        max_reminders: obj
+                            .get("maxReminders")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok()),
+                    });
+                } else {
+                    return Err(
+                        "Each entry in `participants` must be an opaque ref string or object."
+                            .to_owned(),
+                    );
+                }
+            }
+            let mut barrier = board_barriers::add_wait_barrier(
+                core,
+                &folder,
+                work_id,
+                AddWaitBarrierInput {
+                    id: request
+                        .params
+                        .get("barrierId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    label,
+                    kind,
+                    participants,
+                    remind_after_secs: request
+                        .params
+                        .get("remindAfterSecs")
+                        .and_then(Value::as_u64),
+                    max_reminders: request
+                        .params
+                        .get("maxReminders")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok()),
+                },
+            )?;
+            arm_chaser_triggers_for_barrier(core, &folder, work_id, &mut barrier, Some(&agent_id));
+            Ok(json!({
+                "task": work_id,
+                "barrier": barrier,
+            }))
+        }
+        "settle" => {
+            let barrier_id = request
+                .params
+                .get("barrierId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`barrierId` is required for `settle`.".to_owned())?;
+            let participant_ref = request
+                .params
+                .get("participantRef")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`participantRef` is required for `settle`.".to_owned())?;
+            let status =
+                parse_participant_status(request.params.get("status").and_then(Value::as_str))?;
+            let note = request.params.get("note").and_then(Value::as_str);
+            let actor = request
+                .params
+                .get("actor")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| core.names().name(&agent_id));
+            let settlement = board_barriers::settle_wait_participant(
+                core,
+                &folder,
+                work_id,
+                barrier_id,
+                participant_ref,
+                status,
+                note,
+                actor.as_deref(),
+            )?;
+            super::triggers::cancel_ids(core, &settlement.cancelled_trigger_ids);
+            Ok(json!({
+                "task": work_id,
+                "barrier": settlement.barrier,
+                "newlySettled": settlement.newly_settled,
+                "impossible": settlement.impossible,
+            }))
+        }
+        "delegate" => {
+            let barrier_id = request
+                .params
+                .get("barrierId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`barrierId` is required for `delegate`.".to_owned())?;
+            let from_ref = request
+                .params
+                .get("fromRef")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`fromRef` is required for `delegate`.".to_owned())?;
+            let to_ref = request
+                .params
+                .get("toRef")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`toRef` is required for `delegate`.".to_owned())?;
+            let to_label = request
+                .params
+                .get("toLabel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| stakeholder_label_for(core, to_ref));
+            let to_external = request.params.get("toExternal").and_then(Value::as_bool);
+            let delegated_by = request
+                .params
+                .get("delegatedBy")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| core.names().name(&agent_id))
+                .unwrap_or_else(|| "Agents".to_owned());
+            let reason = request.params.get("reason").and_then(Value::as_str);
+            let mut result = board_barriers::delegate_wait(
+                core,
+                &folder,
+                work_id,
+                barrier_id,
+                from_ref,
+                to_ref,
+                to_label,
+                to_external,
+                &delegated_by,
+                reason,
+            )?;
+            super::triggers::cancel_ids(core, &result.cancelled_trigger_ids);
+            arm_chaser_triggers_for_barrier(
+                core,
+                &folder,
+                work_id,
+                &mut result.barrier,
+                Some(&agent_id),
+            );
+            Ok(json!({
+                "task": work_id,
+                "barrier": result.barrier,
+                "delegation": result.record,
+            }))
+        }
+        "chase" => {
+            let barrier_id = request
+                .params
+                .get("barrierId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`barrierId` is required for `chase`.".to_owned())?;
+            let participant_ref = request
+                .params
+                .get("participantRef")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let tick = board_barriers::record_chaser_fired(
+                core,
+                &folder,
+                work_id,
+                barrier_id,
+                participant_ref,
+                epoch_ms(),
+            )?;
+            super::triggers::cancel_ids(core, &tick.cancelled_trigger_ids);
+            Ok(json!({
+                "task": work_id,
+                "barrierId": tick.barrier_id,
+                "fired": tick.fired,
+                "exhausted": tick.exhausted,
+                "remindersSent": tick.reminders_sent,
+                "maxReminders": tick.max_reminders,
+                "nextRemindAt": tick.next_remind_at,
+                "pendingRefs": tick.pending_refs,
+                "pendingLabels": tick.pending_labels,
+            }))
+        }
+        other => Err(format!(
+            "Unknown `task_wait` op `{other}`. Use one of: list, add, settle, delegate, chase."
+        )),
+    }
 }

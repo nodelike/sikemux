@@ -2063,6 +2063,12 @@ export interface OrgMember {
   joinedAt: string;
   /** True on the row of the person asking. */
   you: boolean;
+  /** Optional freeform description of what this member focuses on. */
+  focus?: string;
+  /** Optional freeform ownership tags or areas defined by the org. */
+  owns?: string[];
+  /** Optional opaque delegate reference (e.g. member:<id>, group:<id>, or contact:<id>). */
+  delegateTo?: string;
 }
 
 /** A membership's id, a UUID in lowercase: one person's place in one org. */
@@ -2247,6 +2253,12 @@ export interface OrgTeam {
   /** Who is on it, by membership id, in the order they were added. */
   members: OrgMemberId[];
   createdAt: string;
+  /** Optional freeform description of what this group focuses on. */
+  focus?: string;
+  /** Optional freeform ownership tags or areas defined by the org. */
+  owns?: string[];
+  /** Optional opaque delegate reference (e.g. member:<id>, group:<id>, or contact:<id>). */
+  delegateTo?: string;
 }
 
 export interface OrgTeamCreate {

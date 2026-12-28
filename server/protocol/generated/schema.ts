@@ -3821,6 +3821,27 @@ export const schema = {
           description: "True on the row of the person asking.",
           type: "boolean",
         },
+        focus: {
+          description:
+            "Optional freeform description of what this member focuses on.",
+          type: "string",
+          minLength: 1,
+          maxLength: 200,
+        },
+        owns: {
+          description:
+            "Optional freeform ownership tags or areas defined by the org.",
+          type: "array",
+          maxItems: 32,
+          items: { type: "string", minLength: 1, maxLength: 120 },
+        },
+        delegateTo: {
+          description:
+            "Optional opaque delegate reference (e.g. member:<id>, group:<id>, or contact:<id>).",
+          type: "string",
+          minLength: 1,
+          maxLength: 160,
+        },
       },
       required: [
         "id",
@@ -4145,6 +4166,27 @@ export const schema = {
           items: { $ref: "#/$defs/OrgMemberId" },
         },
         createdAt: { type: "string", format: "date-time" },
+        focus: {
+          description:
+            "Optional freeform description of what this group focuses on.",
+          type: "string",
+          minLength: 1,
+          maxLength: 200,
+        },
+        owns: {
+          description:
+            "Optional freeform ownership tags or areas defined by the org.",
+          type: "array",
+          maxItems: 32,
+          items: { type: "string", minLength: 1, maxLength: 120 },
+        },
+        delegateTo: {
+          description:
+            "Optional opaque delegate reference (e.g. member:<id>, group:<id>, or contact:<id>).",
+          type: "string",
+          minLength: 1,
+          maxLength: 160,
+        },
       },
       required: ["id", "name", "members", "createdAt"],
       additionalProperties: false,

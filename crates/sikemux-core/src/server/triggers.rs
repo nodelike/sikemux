@@ -40,8 +40,9 @@ mod webhook_filter;
 pub(crate) use api::take_first_for_firing;
 use api::take_for_firing;
 pub(crate) use api::{
-    add, add_external_request_watch, add_own, for_playbook, hold, list, list_external_requests,
-    remove, remove_by_agent, remove_external_request_watch, seed,
+    add, add_external_request_watch, add_own, cancel_ids, for_playbook, hold, list,
+    list_external_requests, remove, remove_by_agent, remove_external_request_watch,
+    schedule_wait_chaser, seed,
 };
 pub(crate) use ci::{ci_moved, waiting_on_ci};
 use dispatch::fire;

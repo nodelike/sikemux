@@ -130,4 +130,6 @@ pub const HARNESS_METHODS: &[&str] = &[
     "org.plan",
     "org.apply",
     "org.project.access",
+    "stakeholder.contacts",
+    "task.wait",
 ];

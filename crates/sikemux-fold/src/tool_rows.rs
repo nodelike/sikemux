@@ -1406,6 +1406,28 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "stakeholder_contacts",
+        Spec {
+            verb: "manage",
+            kind: "edit",
+            icon: "user",
+            target: &["{op}", "external contacts"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "work_wait",
+        Spec {
+            verb: "wait",
+            kind: "edit",
+            icon: "clock",
+            target: &["{op}", "wait barrier"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "aws_profiles",
         Spec {
             verb: "list",

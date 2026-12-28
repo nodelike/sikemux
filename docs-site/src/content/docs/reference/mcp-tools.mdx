@@ -303,4 +303,16 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `org policies` | Read org/RBAC/autonomy policies, OIDC mappings, repos, git connections, federations. |
 | `org plan` | Validate ops, tier, blast radius, and diff before apply. |
 | `org apply` | Execute planId (Tier B blocks on human approval). |
-| `org project_access` | Org-linked project access: directory lookup, own grants/requests/sheds, request filing, own-project grant plan/apply. |
+| `org project_access` | Org project access & stakeholder directory: roster/directory lookup with visible group members and opaque IDs, scoped contacts, freeform focus/owns/delegateTo metadata, own grants/requests/sheds, request filing, grant plan/apply. |
+
+## stakeholder
+
+| Tool | What it does |
+|---|---|
+| `stakeholder_contacts` | Zero-PII external stakeholder contacts store (vendors, clients, advisors): list, get, upsert, delete, or resolve opaque contact:\<id> records with freeform organization/role/focus/owns/notes. |
+
+## work
+
+| Tool | What it does |
+|---|---|
+| `work_wait` | Multi-party WorkWait barriers (all_of, any_of, quorum) across member:\<id>, contact:\<id>, ask:\<id>, request:\<token>, trigger:\<id> with atomic delegation and bounded auto-chaser reminders. |

@@ -436,6 +436,9 @@ Table org_users {
   joined_at timestamptz [not null, default: `now()`]
   id uuid [not null, unique, default: `gen_random_uuid()`]
   seat_email text [note: '(seat_email IS NULL) OR ((seat_email = lower(seat_email)) AND ((length(seat_email) >= 3) AND (length(seat_email) <= 320)) AND (POSITION((\'@\') IN (seat_email)) > 1))']
+  focus text [note: '(focus IS NULL) OR ((length(focus) >= 1) AND (length(focus) <= 200))']
+  owns text[] [not null, default: `'{}'::text[]`, note: 'cardinality(owns) <= 32']
+  delegate_to text [note: '(delegate_to IS NULL) OR ((length(delegate_to) >= 1) AND (length(delegate_to) <= 160))']
 
   indexes {
     (org_id, user_id) [pk]
@@ -620,6 +623,9 @@ Table org_teams {
   org_id uuid [not null]
   name text [not null, note: '(length(name) >= 1) AND (length(name) <= 64)']
   created_at timestamptz [not null, default: `now()`]
+  focus text [note: '(focus IS NULL) OR ((length(focus) >= 1) AND (length(focus) <= 200))']
+  owns text[] [not null, default: `'{}'::text[]`, note: 'cardinality(owns) <= 32']
+  delegate_to text [note: '(delegate_to IS NULL) OR ((length(delegate_to) >= 1) AND (length(delegate_to) <= 160))']
 
   indexes {
     (org_id, name) [unique]

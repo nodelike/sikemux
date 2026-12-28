@@ -671,7 +671,7 @@ impl ServerCore for Core {
                     exact_call_auth: sikemux_trust::ExactCallAuthGate::new(),
                     mcp_discovery: mcp_discovery::McpDiscoveryIndex::default(),
                     org_catalog_sync: org_catalog::sync::CatalogSync::default(),
-                    org_ops: org_ops::OrgOps::default(),
+                    org_ops: org_ops::OrgOps::new(data_dir),
                     project_mgmt: project_mgmt::ProjectMgmt::default(),
                     work_graph: work_graph::WorkGraph::new(data_dir),
                 }) as sikemux_kernel::Parts,

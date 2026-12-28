@@ -510,6 +510,87 @@ pub(crate) async fn add_own(
     Ok(trigger.line())
 }
 
+/// Schedules a bounded repeating chaser trigger for a [`sikemux_view::work::WorkWaitBarrier`].
+pub(crate) fn schedule_wait_chaser(
+    core: &Core,
+    agent_id: &str,
+    title: String,
+    prompt: String,
+    remind_after_secs: u64,
+) -> Result<u64, String> {
+    if !(MIN_EVERY_SECONDS..=MAX_AHEAD_SECONDS).contains(&remind_after_secs) {
+        return Err(format!(
+            "remindAfterSecs must be between {MIN_EVERY_SECONDS} and {MAX_AHEAD_SECONDS}"
+        ));
+    }
+    let now = epoch_ms();
+    let title = own_title(Some(&title), &prompt);
+    let next_at = now.saturating_add(remind_after_secs.saturating_mul(1000));
+    let added = core.triggers().change(|state| {
+        if state.triggers.len() >= MAX_TRIGGERS {
+            return Err(format!("This host already holds {MAX_TRIGGERS} triggers"));
+        }
+        state.next_id += 1;
+        let trigger = Trigger {
+            id: state.next_id,
+            agent_id: agent_id.to_owned(),
+            board: None,
+            work_project: None,
+            work_id: None,
+            title,
+            prompt,
+            when: TriggerWhen::Every {
+                seconds: remind_after_secs,
+            },
+            next_at: Some(next_at),
+            hook_id: None,
+            paused: None,
+            ci: None,
+            park: None,
+            rundeck: None,
+            check: None,
+            watch: None,
+            mail: None,
+            webhook_filter: None,
+            stopped: None,
+            set: Some(learned(core, None)),
+            held: Vec::new(),
+            dropped: 0,
+            from_github: false,
+            timezone: Some(cloud::detect_local_iana_timezone()),
+            cloud_id: None,
+            scope_id: None,
+        };
+        state.triggers.push(trigger.clone());
+        Ok(trigger)
+    })?;
+    show(core, &added);
+    Ok(added.id)
+}
+
+/// Cancels a list of trigger IDs (used when wait barriers settle, delegate, or exhaust reminders).
+pub(crate) fn cancel_ids(core: &Core, ids: &[u64]) {
+    if ids.is_empty() {
+        return;
+    }
+    let removed: Vec<Trigger> = core.triggers().change(|state| {
+        let mut gone = Vec::new();
+        state.triggers.retain(|trigger| {
+            if ids.contains(&trigger.id) {
+                gone.push(trigger.clone());
+                false
+            } else {
+                true
+            }
+        });
+        gone
+    });
+    for trigger in &removed {
+        unhook(core, trigger);
+        show(core, trigger);
+    }
+}
+
 fn own_title(given: Option<&str>, prompt: &str) -> String {
     let title = given
         .map(str::trim)

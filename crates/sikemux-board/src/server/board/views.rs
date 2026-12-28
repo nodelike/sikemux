@@ -985,6 +985,9 @@ pub(super) fn agent_view(core: &Core, board: &Board, card: &Card, full: bool) ->
     if !card.active_asks.is_empty() {
         fields.insert("activeAsks".into(), json!(card.active_asks));
     }
+    if !card.wait_barriers.is_empty() {
+        fields.insert("waitBarriers".into(), json!(card.wait_barriers));
+    }
     if full && !card.subject_keys.is_empty() {
         fields.insert("subjectKeys".into(), json!(card.subject_keys));
     }

@@ -2379,11 +2379,11 @@
       "method": "org.project.access",
       "offered": "org_project_chief",
       "gatewayOnly": true,
-      "description": "Org-linked project access: directory lookup, own grants/requests/sheds, request filing, own-project grant plan/apply.",
+      "description": "Org project access & stakeholder directory: roster/directory lookup with visible group members and opaque IDs, scoped contacts, freeform focus/owns/delegateTo metadata, own grants/requests/sheds, request filing, grant plan/apply.",
       "properties": {
         "op": {
           "type": "string",
-          "enum": ["directory", "grants", "requests", "sheds", "request_access", "request_repo", "plan", "apply"]
+          "enum": ["roster", "directory", "contacts", "set_metadata", "grants", "requests", "sheds", "request_access", "request_repo", "plan", "apply"]
         },
         "query": {"type": "string", "maxLength": 120},
         "kind": {"type": "string", "enum": ["groups", "members", "both", "all", "project", "repo", "create_project", "attach_repo", "access_project"]},
@@ -2399,9 +2399,95 @@
           "items": {"type": "object"}
         },
         "planId": {"type": "string", "minLength": 1, "maxLength": 128},
-        "stateRevision": {"type": "string", "minLength": 1, "maxLength": 128}
+        "stateRevision": {"type": "string", "minLength": 1, "maxLength": 128},
+        "groupId": {"type": "string", "maxLength": 128},
+        "memberId": {"type": "string", "maxLength": 128},
+        "focus": {"type": "string", "maxLength": 240},
+        "owns": {"type": "array", "maxItems": 24, "items": {"type": "string", "maxLength": 120}},
+        "delegateTo": {"type": "string", "maxLength": 128},
+        "contactOp": {"type": "string", "enum": ["list", "get", "upsert", "delete", "resolve"]},
+        "contactId": {"type": "string", "maxLength": 128},
+        "stakeholderId": {"type": "string", "maxLength": 128},
+        "displayLabel": {"type": "string", "maxLength": 120},
+        "organization": {"type": "string", "maxLength": 120},
+        "role": {"type": "string", "maxLength": 120},
+        "notes": {"type": "string", "maxLength": 500},
+        "preferredChannel": {"type": "string", "maxLength": 64},
+        "email": {"type": "string", "maxLength": 256},
+        "channelHandle": {"type": "string", "maxLength": 256},
+        "scope": {"type": "string", "maxLength": 160}
       },
       "required": ["op"]
+    },
+    {
+      "name": "stakeholder_contacts",
+      "row": {"verb": "manage", "kind": "edit", "icon": "user", "target": ["{op}", "external contacts"]},
+      "method": "stakeholder.contacts",
+      "gatewayOnly": true,
+      "description": "Zero-PII external stakeholder contacts store (vendors, clients, advisors): list, get, upsert, delete, or resolve opaque contact:<id> records with freeform organization/role/focus/owns/notes.",
+      "properties": {
+        "op": {"type": "string", "enum": ["list", "get", "upsert", "delete", "resolve"]},
+        "contactId": {"type": "string", "maxLength": 128},
+        "stakeholderId": {"type": "string", "maxLength": 128},
+        "query": {"type": "string", "maxLength": 120},
+        "scope": {"type": "string", "maxLength": 160},
+        "displayLabel": {"type": "string", "maxLength": 120},
+        "organization": {"type": "string", "maxLength": 120},
+        "role": {"type": "string", "maxLength": 120},
+        "notes": {"type": "string", "maxLength": 500},
+        "preferredChannel": {"type": "string", "maxLength": 64},
+        "focus": {"type": "string", "maxLength": 240},
+        "owns": {"type": "array", "maxItems": 24, "items": {"type": "string", "maxLength": 120}},
+        "delegateTo": {"type": "string", "maxLength": 128},
+        "email": {"type": "string", "maxLength": 256},
+        "channelHandle": {"type": "string", "maxLength": 256}
+      },
+      "required": ["op"]
+    },
+    {
+      "name": "work_wait",
+      "row": {"verb": "wait", "kind": "edit", "icon": "clock", "target": ["{op}", "wait barrier"]},
+      "method": "task.wait",
+      "gatewayOnly": true,
+      "description": "Multi-party WorkWait barriers (all_of, any_of, quorum) across member:<id>, contact:<id>, ask:<id>, request:<token>, trigger:<id> with atomic delegation and bounded auto-chaser reminders.",
+      "properties": {
+        "op": {"type": "string", "enum": ["list", "add", "settle", "delegate", "chase"]},
+        "task": {"type": "integer", "minimum": 1, "description": "Work/task #"},
+        "barrierId": {"type": "string", "maxLength": 64},
+        "label": {"type": "string", "maxLength": 140},
+        "mode": {"type": "string", "enum": ["all_of", "any_of", "quorum"]},
+        "required": {"type": "integer", "minimum": 1, "maximum": 32},
+        "participants": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "properties": {
+              "participantRef": {"type": "string", "maxLength": 160},
+              "displayLabel": {"type": "string", "maxLength": 120},
+              "external": {"type": "boolean"},
+              "sourceHint": {"type": "string", "maxLength": 40},
+              "remindAfterSecs": {"type": "integer", "minimum": 60, "maximum": 31622400},
+              "maxReminders": {"type": "integer", "minimum": 1, "maximum": 10}
+            },
+            "required": ["participantRef"]
+          }
+        },
+        "participantRef": {"type": "string", "maxLength": 160},
+        "status": {"type": "string", "enum": ["settled", "declined", "cancelled"]},
+        "note": {"type": "string", "maxLength": 240},
+        "actor": {"type": "string", "maxLength": 120},
+        "fromRef": {"type": "string", "maxLength": 160},
+        "toRef": {"type": "string", "maxLength": 160},
+        "toLabel": {"type": "string", "maxLength": 120},
+        "toExternal": {"type": "boolean"},
+        "delegatedBy": {"type": "string", "maxLength": 120},
+        "reason": {"type": "string", "maxLength": 240},
+        "remindAfterSecs": {"type": "integer", "minimum": 60, "maximum": 31622400},
+        "maxReminders": {"type": "integer", "minimum": 1, "maximum": 10}
+      },
+      "required": ["op", "task"]
     }
   ]
 }
