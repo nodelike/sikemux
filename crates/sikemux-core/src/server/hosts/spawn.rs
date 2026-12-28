@@ -483,9 +483,11 @@ pub(crate) async fn spawn_on(
     let cli_for_card = provider.clone();
     let lead_for_card = lead_id.clone();
     let target_project = super::super::caller::project_of(core, request);
-    let project_key = (!target_project.is_empty())
-        .then_some(target_project.as_str())
-        .unwrap_or(named.project.as_str());
+    let project_key = if !target_project.is_empty() {
+        target_project.as_str()
+    } else {
+        named.project.as_str()
+    };
     let wanted_mode = core.workspaces().worker_permission_mode(&lead, &provider);
     let (clamped_mode, _) = crate::server::yolo_policy::enforce_launch_for_project(
         core,
