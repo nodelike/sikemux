@@ -546,15 +546,24 @@ fn shell_tokens_tamper_policy(command: &str, workspace_root: Option<&Path>) -> b
             }
         }
         if cleaned.starts_with('-') {
-            // Check POSIX attached short-flag arguments like `-o./cfg`, `-O./cfg`, `-t./link_dir`.
+            // Check POSIX attached & bundled short-flag arguments like `-o./cfg`, `-so./cfg`,
+            // `-qO./cfg`, `-ft./link_dir`, testing every suffix after leading flag chars.
             if !cleaned.starts_with("--") && cleaned.len() > 2 {
-                if let Some(attached) = cleaned.get(2..) {
-                    let attached_clean =
-                        attached.trim_matches(|c: char| matches!(c, '"' | '\'' | ','));
-                    if !attached_clean.is_empty()
-                        && resolves_to_policy_tamper_path(attached_clean, workspace_root)
-                    {
-                        return true;
+                let bytes = cleaned.as_bytes();
+                let mut pos = 1usize;
+                while pos < bytes.len()
+                    && pos <= 16
+                    && bytes.get(pos).is_some_and(u8::is_ascii_alphanumeric)
+                {
+                    pos += 1;
+                    if let Some(attached) = cleaned.get(pos..) {
+                        let attached_clean =
+                            attached.trim_matches(|c: char| matches!(c, '"' | '\'' | ','));
+                        if !attached_clean.is_empty()
+                            && resolves_to_policy_tamper_path(attached_clean, workspace_root)
+                        {
+                            return true;
+                        }
                     }
                 }
             }
