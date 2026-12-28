@@ -31,11 +31,12 @@ pub(crate) async fn dispatch_tool(
     request: &HarnessRequest,
 ) -> Result<Value, String> {
     if let Some(agent_id) = request.agent_id.as_deref() {
-        core.space().taint().check_external_chat_tool(
+        core.space().taint().check_external_chat_tool_with_access(
             agent_id,
             &request.project,
             &request.method,
             &request.params,
+            crate::server::space::taint::ExternalChatToolAccess::default(),
         )?;
     }
     match request.method.as_str() {

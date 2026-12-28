@@ -120,9 +120,13 @@ pub(crate) async fn fetch_pinned_checked(
     #[cfg(test)] test_override: Option<SocketAddr>,
 ) -> Result<FetchedResponse, String> {
     if let Some(aid) = agent_id {
-        core.space()
-            .taint()
-            .check_external_chat_tool(aid, "", "web.fetch", &Value::Null)?;
+        core.space().taint().check_external_chat_tool_with_access(
+            aid,
+            "",
+            "web.fetch",
+            &Value::Null,
+            crate::server::space::taint::ExternalChatToolAccess::default(),
+        )?;
     }
 
     let taint = agent_id

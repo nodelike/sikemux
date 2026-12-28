@@ -59,11 +59,12 @@ pub(crate) async fn tool_search(
     request: &HarnessRequest,
 ) -> Result<Value, String> {
     if let Some(agent_id) = request.agent_id.as_deref() {
-        core.space().taint().check_external_chat_tool(
+        core.space().taint().check_external_chat_tool_with_access(
             agent_id,
             &request.project,
             "web.search",
             &request.params,
+            crate::server::space::taint::ExternalChatToolAccess::default(),
         )?;
     }
 

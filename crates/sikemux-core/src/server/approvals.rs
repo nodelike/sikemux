@@ -1139,6 +1139,8 @@ pub(crate) fn propose_microsoft_calendar_create(
         args_hash: Some(args_hash),
         budget,
         exact_call_token: Some(exact_call_token),
+        tainted_egress: false,
+        taint_sources: Vec::new(),
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held { arguments, caller })),
     };

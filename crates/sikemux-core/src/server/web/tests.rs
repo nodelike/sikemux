@@ -71,6 +71,7 @@ async fn external_chat_taint_hard_blocks_web_fetch_and_web_search() {
             peer_member: "peer-1".into(),
             marked_at: 1,
             permanent: false,
+            trust_level: None,
         },
     );
 
