@@ -7496,3 +7496,618 @@ fn live_pre_text_work_with_running_tool_folds_instead_of_leaking() {
     assert_eq!(fold.shown, vec![1]);
     assert_eq!(single_row.head().live_work, None);
 }
+
+fn apply_catch_up(view: &mut ChatView, changes: &[ChatChange]) {
+    for change in changes {
+        match change {
+            ChatChange::Head { set, .. } => {
+                view.head = serde_json::from_value(set.clone()).expect("valid head snapshot");
+            }
+            ChatChange::Keep { rows } => {
+                view.rows.retain(|row| rows.contains(&row.id));
+            }
+            ChatChange::Row { row, within: None } => {
+                if let Some(existing) = view.rows.iter_mut().find(|held| held.id == row.id) {
+                    *existing = row.clone();
+                } else {
+                    view.rows.push(row.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn assert_no_leaked_unfolded_work(view: &ChatView) {
+    let live_from = view
+        .head
+        .live_work
+        .as_ref()
+        .and_then(|live| view.rows.iter().position(|row| row.id == live.from));
+    for (idx, row) in view.rows.iter().enumerate() {
+        if row.role != ChatRole::Assistant {
+            continue;
+        }
+        let has_work = row.parts.iter().any(|part| {
+            matches!(
+                part,
+                ChatPart::Thought { .. }
+                    | ChatPart::Tool {
+                        page: None,
+                        deliverables: None,
+                        app: None,
+                        gif: None,
+                        ..
+                    }
+            )
+        });
+        if !has_work {
+            continue;
+        }
+        let covered_by_live = live_from.is_some_and(|from| idx >= from);
+        assert!(
+            row.fold.is_some() || covered_by_live,
+            "assistant row {idx} ({}) leaked unfolded thinking/tool work without WorkFold or live_work (live_work={:?})",
+            row.id,
+            view.head.live_work,
+        );
+    }
+}
+
+#[test]
+fn catch_up_after_mid_turn_trigger_and_message_delivers_work_fold_for_cut_off_run() {
+    // Reproduces Task #4212 (screenshot pasted-20261228-172151087.png):
+    // User prompt -> Antigravity thought + list + search (client holds mark.seq = 5 while row 1 is
+    // live with fold: None) -> mid-turn Trigger ("PR #3693 CI") + mid-turn AgentMessage (@Bellemere)
+    // + new live Thinking row -> client resumes via catch_up(5) / added_since(5) / rebuilt()+catch_up(5).
+    // Row 1 must receive its newly computed WorkFold instead of keeping stale fold: None.
+    let mut recorded: Vec<(u64, u64, ChatEventKind, Value, u64)> = Vec::new();
+    let mut fold = Fold::new(PermissionMode::WorkspaceWrite);
+    let mut next_index = 0u64;
+    let mut push = |fold: &mut Fold, seq: u64, kind: ChatEventKind, payload: Value, at: u64| {
+        fold.number(seq);
+        fold.apply(next_index, kind, &payload, at);
+        recorded.push((next_index, seq, kind, payload, at));
+        next_index += 1;
+    };
+
+    push(
+        &mut fold,
+        1,
+        ChatEventKind::Ready,
+        json!({ "sessionId": ROOT, "capabilities": {}, "setup": {} }),
+        1_000,
+    );
+    push(
+        &mut fold,
+        1,
+        ChatEventKind::Prompt,
+        json!({
+            "text": "Can you check approved email is new engine or reusing the docs engine bruv.",
+            "paths": [],
+            "at": 1_000
+        }),
+        1_000,
+    );
+    push(
+        &mut fold,
+        1,
+        ChatEventKind::TurnStarted,
+        json!({ "at": 1_000 }),
+        1_000,
+    );
+    fold.flush();
+
+    push(
+        &mut fold,
+        2,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {
+                    "type": "text",
+                    "text": "Assumption was leaning toward treating approved email as a legacy integration, but codebase inspection is required."
+                }
+            }
+        }),
+        2_000,
+    );
+    fold.flush();
+
+    push(
+        &mut fold,
+        3,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-list",
+                "title": "list marketingiq-web/lib/approved-email/export/",
+                "kind": "read",
+                "status": "in_progress"
+            }
+        }),
+        3_000,
+    );
+    push(
+        &mut fold,
+        4,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-list",
+                "status": "completed"
+            }
+        }),
+        6_000,
+    );
+    push(
+        &mut fold,
+        4,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-search",
+                "title": "search docs-renderer|magiccanvas|lib/docs",
+                "kind": "search",
+                "status": "in_progress"
+            }
+        }),
+        6_000,
+    );
+    push(
+        &mut fold,
+        5,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-search",
+                "status": "completed"
+            }
+        }),
+        9_000,
+    );
+    fold.flush();
+
+    // Client snapshot at mark.seq = 5: row 1 is live work with fold = None.
+    let snapshot_at_5 = fold.view(false);
+    assert_eq!(snapshot_at_5.rows.len(), 2);
+    assert!(snapshot_at_5.rows[1].fold.is_none());
+    assert_eq!(
+        snapshot_at_5
+            .head
+            .live_work
+            .as_ref()
+            .map(|live| live.from.as_str()),
+        Some(snapshot_at_5.rows[1].id.as_str())
+    );
+
+    // Client rests / detaches while mid-turn Trigger + AgentMessage + new live thought arrive.
+    push(
+        &mut fold,
+        6,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "at": 10_000,
+            "update": {
+                "sessionUpdate": "notice",
+                "at": 10_000,
+                "letter": {
+                    "agentId": "sikemux",
+                    "name": "Sikemux",
+                    "cli": "sikemux",
+                    "text": "CI completed for PR #3693",
+                    "kind": "trigger",
+                    "trigger": {
+                        "title": "PR #3693 CI (AE Issue #9 privacy link)",
+                        "prompt": "CI completed for PR #3693"
+                    }
+                }
+            }
+        }),
+        10_000,
+    );
+    fold.flush();
+
+    push(
+        &mut fold,
+        7,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "at": 11_000,
+            "update": {
+                "sessionUpdate": "notice",
+                "at": 11_000,
+                "letter": {
+                    "agentId": "agent-bellemere",
+                    "name": "Bellemere",
+                    "cli": "antigravity",
+                    "text": "Completed the RCA, fix, tests, and local commit for Approved Email Issue #7 (Major).",
+                    "kind": "message"
+                }
+            }
+        }),
+        11_000,
+    );
+    fold.flush();
+
+    push(
+        &mut fold,
+        8,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {
+                    "type": "text",
+                    "text": "Triggering parallel Bitbucket review placement on PR #3693 while deploying."
+                }
+            }
+        }),
+        12_000,
+    );
+    fold.flush();
+
+    // 1) Live incremental catch_up(5)
+    let mut resumed_live = snapshot_at_5.clone();
+    let changes = fold
+        .catch_up(5)
+        .expect("catch_up(5) must succeed incrementally");
+    apply_catch_up(&mut resumed_live, &changes);
+    assert_eq!(resumed_live.rows.len(), 5);
+    let row1_fold = resumed_live.rows[1]
+        .fold
+        .as_ref()
+        .expect("cut-off row 1 must carry WorkFold after catch_up(5)");
+    assert_eq!(row1_fold.id, resumed_live.rows[1].id);
+    assert_eq!(row1_fold.calls, 2);
+    assert!(row1_fold.shown.is_empty());
+    assert!(resumed_live.rows[3].team.is_some());
+    assert_eq!(
+        resumed_live
+            .head
+            .live_work
+            .as_ref()
+            .map(|live| live.from.as_str()),
+        Some(resumed_live.rows[4].id.as_str())
+    );
+    assert_no_leaked_unfolded_work(&resumed_live);
+
+    // 2) Live incremental added_since(5)
+    let mut resumed_added = snapshot_at_5.clone();
+    let added = fold
+        .added_since(5)
+        .expect("added_since(5) must succeed incrementally");
+    apply_catch_up(&mut resumed_added, &added);
+    assert_eq!(resumed_added.rows[1].fold, resumed_live.rows[1].fold);
+    assert_no_leaked_unfolded_work(&resumed_added);
+
+    // 3) Warm fold dropped and rebuilt from replay events (`rebuilt()`) + catch_up(5)
+    let mut rebuilt = Fold::new(PermissionMode::WorkspaceWrite);
+    for (index, seq, kind, payload, at) in &recorded {
+        rebuilt.number(*seq);
+        rebuilt.apply(*index, *kind, payload, *at);
+    }
+    rebuilt.rebuilt();
+    let mut resumed_rebuilt = snapshot_at_5;
+    let rebuilt_changes = rebuilt
+        .catch_up(5)
+        .expect("rebuilt fold catch_up(5) must succeed incrementally");
+    apply_catch_up(&mut resumed_rebuilt, &rebuilt_changes);
+    assert_eq!(resumed_rebuilt.rows.len(), 5);
+    assert_eq!(resumed_rebuilt.rows[1].fold, resumed_live.rows[1].fold);
+    assert_no_leaked_unfolded_work(&resumed_rebuilt);
+}
+
+#[test]
+fn catch_up_delivers_work_stretch_and_multi_segment_settle_and_rewind_clear() {
+    // 1) Quiet background wake stretch closed by a following human message must bump row.v on
+    // both the trigger prompt row and assistant row for catch_up (live and rebuilt).
+    let mut recorded: Vec<(u64, u64, ChatEventKind, Value, u64)> = Vec::new();
+    let mut fold = Fold::new(PermissionMode::WorkspaceWrite);
+    let mut idx = 0u64;
+    let mut push = |fold: &mut Fold, seq: u64, kind: ChatEventKind, payload: Value, at: u64| {
+        fold.number(seq);
+        fold.apply(idx, kind, &payload, at);
+        recorded.push((idx, seq, kind, payload, at));
+        idx += 1;
+    };
+
+    push(
+        &mut fold,
+        1,
+        ChatEventKind::Ready,
+        json!({ "sessionId": ROOT, "capabilities": {}, "setup": {} }),
+        1_000,
+    );
+    push(
+        &mut fold,
+        1,
+        ChatEventKind::Prompt,
+        json!({ "text": "Start watching CI", "paths": [], "at": 1_000 }),
+        1_000,
+    );
+    push(
+        &mut fold,
+        1,
+        ChatEventKind::TurnStarted,
+        json!({ "at": 1_000 }),
+        1_000,
+    );
+    push(
+        &mut fold,
+        1,
+        ChatEventKind::SessionUpdate,
+        json!({ "sessionId": ROOT, "update": say("agent_message_chunk", "Watching.") }),
+        1_500,
+    );
+    push(
+        &mut fold,
+        1,
+        ChatEventKind::TurnCompleted,
+        json!({ "stopReason": "end_turn", "at": 2_000 }),
+        2_000,
+    );
+    fold.flush();
+
+    // Background trigger arrives and agent runs a tool silently (still live at seq = 2).
+    push(
+        &mut fold,
+        2,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "at": 3_000,
+            "update": {
+                "sessionUpdate": "notice",
+                "at": 3_000,
+                "letter": {
+                    "agentId": "sikemux",
+                    "name": "Sikemux",
+                    "cli": "sikemux",
+                    "text": "CI failed",
+                    "kind": "trigger",
+                    "trigger": { "title": "CI", "prompt": "CI failed" }
+                }
+            }
+        }),
+        3_000,
+    );
+    push(
+        &mut fold,
+        2,
+        ChatEventKind::TurnStarted,
+        json!({ "at": 3_000 }),
+        3_000,
+    );
+    push(
+        &mut fold,
+        2,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "bg-read",
+                "title": "read log",
+                "kind": "read",
+                "status": "completed"
+            }
+        }),
+        4_000,
+    );
+    fold.flush();
+    let snap_2 = fold.view(false);
+    assert!(snap_2.rows[2].fold.is_none());
+    assert!(snap_2.rows[3].fold.is_none());
+
+    // Human steer arrives at seq = 3 -> cuts off the background wake and wraps rows 2..=3 in a WorkStretch.
+    push(
+        &mut fold,
+        3,
+        ChatEventKind::Prompt,
+        json!({ "text": "Pause and check deploy", "paths": [], "at": 5_000, "messageId": "steer-1" }),
+        5_000,
+    );
+    fold.flush();
+
+    let mut resumed_live = snap_2.clone();
+    apply_catch_up(
+        &mut resumed_live,
+        &fold.catch_up(2).expect("stretch catch_up(2)"),
+    );
+    assert!(
+        resumed_live.rows[2].fold.is_some(),
+        "wake trigger row must receive its WorkStretch fold on catch_up"
+    );
+    assert!(
+        resumed_live.rows[3]
+            .fold
+            .as_ref()
+            .and_then(|f| f.stretch.as_ref())
+            .is_some(),
+        "wake assistant row must receive its WorkStretch fold on catch_up"
+    );
+    assert_no_leaked_unfolded_work(&resumed_live);
+
+    // Same via rebuilt() + catch_up(2)
+    let mut rebuilt = Fold::new(PermissionMode::WorkspaceWrite);
+    for (index, seq, kind, payload, at) in &recorded {
+        rebuilt.number(*seq);
+        rebuilt.apply(*index, *kind, payload, *at);
+    }
+    rebuilt.rebuilt();
+    let mut resumed_rebuilt = snap_2;
+    apply_catch_up(
+        &mut resumed_rebuilt,
+        &rebuilt.catch_up(2).expect("rebuilt stretch catch_up(2)"),
+    );
+    assert_eq!(resumed_rebuilt.rows[2].fold, resumed_live.rows[2].fold);
+    assert_eq!(resumed_rebuilt.rows[3].fold, resumed_live.rows[3].fold);
+    assert_no_leaked_unfolded_work(&resumed_rebuilt);
+
+    // 2) Rewinding the steer row dissolves the stretch (clear_folds) and must bump row.v so
+    // catch_up(3) delivers the cleared fold on the wake prompt row.
+    let snap_3 = fold.view(false);
+    assert!(snap_3.rows[2].fold.is_some());
+    fold.number(4);
+    fold.rewind("steer-1");
+    fold.flush();
+    let mut after_rewind = snap_3;
+    apply_catch_up(
+        &mut after_rewind,
+        &fold.catch_up(3).expect("rewind catch_up(3)"),
+    );
+    assert_eq!(after_rewind.rows.len(), 4);
+    assert!(
+        after_rewind.rows[2].fold.is_none(),
+        "clearing fold on rewind must bump row.v so catch_up delivers fold: None"
+    );
+}
+
+#[test]
+fn catch_up_after_status_stop_settles_earlier_live_segments() {
+    // A multi-segment live run where Status(stopped) flips running=false without touching the
+    // earlier pre-text segment must still bump row.v on earlier segments so catch_up delivers
+    // settled folds/meta.
+    let mut recorded: Vec<(u64, u64, ChatEventKind, Value, u64)> = Vec::new();
+    let mut fold = Fold::new(PermissionMode::WorkspaceWrite);
+    let mut idx = 0u64;
+    let mut push = |fold: &mut Fold, seq: u64, kind: ChatEventKind, payload: Value, at: u64| {
+        fold.number(seq);
+        fold.apply(idx, kind, &payload, at);
+        recorded.push((idx, seq, kind, payload, at));
+        idx += 1;
+    };
+
+    push(
+        &mut fold,
+        1,
+        ChatEventKind::Ready,
+        json!({ "sessionId": ROOT, "capabilities": {}, "setup": {} }),
+        1_000,
+    );
+    push(
+        &mut fold,
+        1,
+        ChatEventKind::Prompt,
+        json!({ "text": "Inspect both files", "paths": [], "at": 1_000 }),
+        1_000,
+    );
+    push(
+        &mut fold,
+        1,
+        ChatEventKind::TurnStarted,
+        json!({ "at": 1_000 }),
+        1_000,
+    );
+    push(
+        &mut fold,
+        2,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "t1",
+                "title": "read a.rs",
+                "kind": "read",
+                "status": "completed"
+            }
+        }),
+        2_000,
+    );
+    push(
+        &mut fold,
+        2,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "update": chunk("Short note.", "seg1")
+        }),
+        3_000,
+    );
+    push(
+        &mut fold,
+        3,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "t2",
+                "title": "read b.rs",
+                "kind": "read",
+                "status": "completed"
+            }
+        }),
+        4_000,
+    );
+    push(
+        &mut fold,
+        3,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "update": chunk("This is a much longer final answer covering both files in detail.", "seg2")
+        }),
+        5_000,
+    );
+    fold.flush();
+
+    let snap_3 = fold.view(false);
+    assert_eq!(snap_3.rows.len(), 5);
+    assert_eq!(snap_3.rows[2].fold.as_ref().unwrap().shown, vec![0]);
+
+    // Status(stopped) at seq = 4 ends running without mutating row 1/2/3/4 directly.
+    push(
+        &mut fold,
+        4,
+        ChatEventKind::Status,
+        json!({ "state": "stopped", "reason": "requested" }),
+        6_000,
+    );
+    fold.flush();
+
+    let mut resumed_live = snap_3.clone();
+    apply_catch_up(
+        &mut resumed_live,
+        &fold.catch_up(3).expect("status stop catch_up(3)"),
+    );
+    assert_eq!(
+        resumed_live.rows[2].fold.as_ref().unwrap().shown,
+        Vec::<u64>::new(),
+        "settled reply_from folds shorter earlier text under the longer final reply"
+    );
+    assert!(resumed_live.rows[4].meta.is_some());
+    assert_no_leaked_unfolded_work(&resumed_live);
+
+    let mut rebuilt = Fold::new(PermissionMode::WorkspaceWrite);
+    for (index, seq, kind, payload, at) in &recorded {
+        rebuilt.number(*seq);
+        rebuilt.apply(*index, *kind, payload, *at);
+    }
+    rebuilt.rebuilt();
+    let mut resumed_rebuilt = snap_3;
+    apply_catch_up(
+        &mut resumed_rebuilt,
+        &rebuilt
+            .catch_up(3)
+            .expect("rebuilt status stop catch_up(3)"),
+    );
+    assert_eq!(resumed_rebuilt.rows[2].fold, resumed_live.rows[2].fold);
+    assert_eq!(resumed_rebuilt.rows[4].meta, resumed_live.rows[4].meta);
+    assert_no_leaked_unfolded_work(&resumed_rebuilt);
+}
