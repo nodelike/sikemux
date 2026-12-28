@@ -27,6 +27,8 @@ const RESOURCES: [&str; 4] = ["invoices", "subscriptions", "customers", "dispute
 
 pub(crate) struct StripeAdapter;
 
+const MAX_BOUNDARY_IDS: usize = 256;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StripeResourceCursor {
@@ -36,31 +38,53 @@ struct StripeResourceCursor {
     starting_after: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_high_water_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    seen_at_watermark_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_seen_ids: Vec<String>,
 }
 
-fn parse_stripe_cursors(raw: Option<&str>) -> BTreeMap<String, StripeResourceCursor> {
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StripeCursorState {
+    #[serde(default)]
+    start_resource_idx: usize,
+    #[serde(default)]
+    resources: BTreeMap<String, StripeResourceCursor>,
+}
+
+fn parse_stripe_cursors(raw: Option<&str>) -> StripeCursorState {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return BTreeMap::new();
+        return StripeCursorState::default();
     };
+    if let Ok(state) = serde_json::from_str::<StripeCursorState>(text) {
+        return state;
+    }
     if let Ok(map) = serde_json::from_str::<BTreeMap<String, StripeResourceCursor>>(text) {
-        return map;
+        return StripeCursorState {
+            start_resource_idx: 0,
+            resources: map,
+        };
     }
     if let Ok(legacy_sec) = text.parse::<u64>() {
-        return RESOURCES
+        let resources = RESOURCES
             .iter()
             .map(|r| {
                 (
                     (*r).to_owned(),
                     StripeResourceCursor {
                         watermark_sec: legacy_sec,
-                        starting_after: None,
-                        pending_high_water_sec: None,
+                        ..StripeResourceCursor::default()
                     },
                 )
             })
             .collect();
+        return StripeCursorState {
+            start_resource_idx: 0,
+            resources,
+        };
     }
-    BTreeMap::new()
+    StripeCursorState::default()
 }
 
 #[derive(Deserialize)]
@@ -315,21 +339,29 @@ impl SaasIngestionAdapter for StripeAdapter {
         Box::pin(async move {
             let base = ctx.api_base(STRIPE_API_BASE);
             let token = ctx.credential.expose();
-            let mut cursors = parse_stripe_cursors(ctx.cursor.as_deref());
+            let mut state = parse_stripe_cursors(ctx.cursor.as_deref());
             let max_items = ctx.max_items.clamp(1, 100);
             let per_resource = (max_items / RESOURCES.len()).clamp(1, 25);
 
             let mut records = Vec::new();
             let mut has_more = false;
+            let n = RESOURCES.len();
+            let start_idx = state.start_resource_idx % n;
+            let mut next_start_idx = start_idx;
 
-            for resource in RESOURCES {
+            for offset in 0..n {
+                let idx = (start_idx + offset) % n;
+                let Some(&resource) = RESOURCES.get(idx) else {
+                    continue;
+                };
                 let remaining = max_items.saturating_sub(records.len());
                 if remaining == 0 {
                     has_more = true;
+                    next_start_idx = idx;
                     break;
                 }
                 let page_limit = remaining.min(per_resource);
-                let mut res_cur = cursors.get(resource).cloned().unwrap_or_default();
+                let mut res_cur = state.resources.get(resource).cloned().unwrap_or_default();
 
                 let mut req = http
                     .get(format!("{base}/v1/{resource}"))
@@ -337,7 +369,7 @@ impl SaasIngestionAdapter for StripeAdapter {
                     .query(&[("limit", page_limit.to_string())]);
                 if res_cur.watermark_sec > 0 {
                     // Use `created[gte]` so same-second events across page boundaries are never
-                    // dropped (dedup in persistence prevents redundant writes).
+                    // dropped; seen boundary IDs prevent re-emitting unchanged items.
                     req = req.query(&[("created[gte]", res_cur.watermark_sec.to_string())]);
                 }
                 if let Some(ref after_id) = res_cur.starting_after {
@@ -351,21 +383,61 @@ impl SaasIngestionAdapter for StripeAdapter {
                     read_bounded_json(resp, &format!("Stripe {resource}"), MAX_API_JSON_BYTES)
                         .await?;
 
-                let mut high_water_sec = res_cur
-                    .pending_high_water_sec
-                    .unwrap_or(res_cur.watermark_sec);
+                let mut high_water_sec = if res_cur.starting_after.is_some() {
+                    res_cur
+                        .pending_high_water_sec
+                        .unwrap_or(res_cur.watermark_sec)
+                } else {
+                    res_cur.watermark_sec
+                };
+                let mut seen_at_max_ids = if res_cur.starting_after.is_some() {
+                    res_cur.pending_seen_ids.clone()
+                } else {
+                    res_cur.seen_at_watermark_ids.clone()
+                };
                 let mut last_id: Option<String> = None;
                 let mut truncated = false;
                 for obj in parsed.data {
+                    let obj_id = str_field(&obj, "id").map(str::to_owned);
+                    let ts_sec = i64_field(&obj, "created")
+                        .and_then(|s| u64::try_from(s).ok())
+                        .unwrap_or(0);
+                    let already_seen = res_cur.watermark_sec > 0
+                        && ts_sec == res_cur.watermark_sec
+                        && obj_id
+                            .as_ref()
+                            .is_some_and(|id| res_cur.seen_at_watermark_ids.contains(id));
+                    if already_seen {
+                        if let Some(id) = obj_id {
+                            last_id = Some(id.clone());
+                            if ts_sec == high_water_sec
+                                && !seen_at_max_ids.contains(&id)
+                                && seen_at_max_ids.len() < MAX_BOUNDARY_IDS
+                            {
+                                seen_at_max_ids.push(id);
+                            }
+                        }
+                        continue;
+                    }
                     if records.len() >= max_items {
                         truncated = true;
                         break;
                     }
-                    if let Some(id) = str_field(&obj, "id") {
-                        last_id = Some(id.to_owned());
+                    if let Some(ref id) = obj_id {
+                        last_id = Some(id.clone());
+                        if ts_sec > high_water_sec {
+                            high_water_sec = ts_sec;
+                            seen_at_max_ids.clear();
+                            seen_at_max_ids.push(id.clone());
+                        } else if ts_sec == high_water_sec
+                            && ts_sec > 0
+                            && !seen_at_max_ids.contains(id)
+                            && seen_at_max_ids.len() < MAX_BOUNDARY_IDS
+                        {
+                            seen_at_max_ids.push(id.clone());
+                        }
                     }
                     if let Some(rec) = normalize_stripe_object(ctx, resource, &obj) {
-                        high_water_sec = high_water_sec.max(rec.citation.updated_at_ms / 1_000);
                         records.push(rec);
                     }
                 }
@@ -375,21 +447,29 @@ impl SaasIngestionAdapter for StripeAdapter {
                     // `pending_high_water_sec` without advancing `watermark_sec` until complete.
                     res_cur.starting_after = last_id;
                     res_cur.pending_high_water_sec = Some(high_water_sec);
+                    res_cur.pending_seen_ids = seen_at_max_ids;
                     has_more = true;
                 } else if !truncated {
                     res_cur.watermark_sec = high_water_sec;
+                    res_cur.seen_at_watermark_ids = seen_at_max_ids;
                     res_cur.starting_after = None;
                     res_cur.pending_high_water_sec = None;
+                    res_cur.pending_seen_ids.clear();
                 }
-                if res_cur.watermark_sec > 0 || res_cur.starting_after.is_some() {
-                    cursors.insert(resource.to_owned(), res_cur);
+                if res_cur.watermark_sec > 0
+                    || res_cur.starting_after.is_some()
+                    || !res_cur.seen_at_watermark_ids.is_empty()
+                {
+                    state.resources.insert(resource.to_owned(), res_cur);
                 }
+                next_start_idx = (idx + 1) % n;
             }
+            state.start_resource_idx = next_start_idx;
 
-            let next_cursor = if cursors.is_empty() {
+            let next_cursor = if state.resources.is_empty() && state.start_resource_idx == 0 {
                 ctx.cursor.clone()
             } else {
-                serde_json::to_string(&cursors).ok()
+                serde_json::to_string(&state).ok()
             };
 
             Ok(SyncBatch {

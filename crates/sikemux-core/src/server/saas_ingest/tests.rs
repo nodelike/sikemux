@@ -1571,10 +1571,14 @@ async fn adapter_cursors_do_not_advance_past_partial_pages_or_subfetch_errors() 
     assert_eq!(batch.records.len(), 1);
     let cur: serde_json::Value =
         serde_json::from_str(batch.next_cursor.as_deref().unwrap()).unwrap();
-    assert_eq!(cur["invoices"]["watermarkSec"], 0);
-    assert_eq!(cur["invoices"]["startingAfter"], "in_2");
-    assert_eq!(cur["invoices"]["pendingHighWaterSec"], 1735200000);
-    assert!(cur.get("subscriptions").is_none());
+    assert_eq!(cur["startResourceIdx"], 1);
+    assert_eq!(cur["resources"]["invoices"]["watermarkSec"], 0);
+    assert_eq!(cur["resources"]["invoices"]["startingAfter"], "in_2");
+    assert_eq!(
+        cur["resources"]["invoices"]["pendingHighWaterSec"],
+        1735200000
+    );
+    assert!(cur["resources"].get("subscriptions").is_none());
 
     // 2. Gmail: skips 404 deleted message AND preserves nextPageToken without advancing historyId!
     let mut ctx = base_ctx(SaasConnectorKind::Gmail);
@@ -1608,4 +1612,387 @@ async fn adapter_cursors_do_not_advance_past_partial_pages_or_subfetch_errors() 
         .await
         .expect_err("notion blocks 500 must error");
     assert!(matches!(err, AdapterError::Transient(_)));
+}
+
+#[tokio::test]
+async fn gmail_history_overflow_drains_without_dropping_or_looping() {
+    use base64::Engine as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let body_b64 =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("Overflow message body.");
+    let single_page_history_calls = Arc::new(AtomicUsize::new(0));
+    let multi_page_history_calls = Arc::new(AtomicUsize::new(0));
+    let single_calls = single_page_history_calls.clone();
+    let multi_calls = multi_page_history_calls.clone();
+
+    let base_url = spawn_mock_http(move |path, query| {
+        let make_msg = |id: &str| {
+            json!({
+                "id": id,
+                "threadId": format!("t-{id}"),
+                "internalDate": "1735100500000",
+                "labelIds": ["INBOX"],
+                "snippet": format!("Msg {id}"),
+                "payload": {
+                    "mimeType": "text/plain",
+                    "headers": [{ "name": "Subject", "value": format!("Invoice {id}") }],
+                    "body": { "data": body_b64 }
+                }
+            })
+            .to_string()
+        };
+
+        match path {
+            // Scenario A: single history.list page (nextPageToken = None) returns 3 added messages
+            // while max_items = 2.
+            "/gmail-single/history" => {
+                single_calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    vec![],
+                    json!({
+                        "historyId": "200",
+                        "history": [{
+                            "messagesAdded": [
+                                { "message": { "id": "m1" } },
+                                { "message": { "id": "m2" } },
+                                { "message": { "id": "m3" } }
+                            ]
+                        }]
+                    })
+                    .to_string(),
+                )
+            }
+            p if p.starts_with("/gmail-single/messages/") => {
+                let id = p.trim_start_matches("/gmail-single/messages/");
+                (StatusCode::OK, vec![], make_msg(id))
+            }
+            // Scenario B: page 1 returns 3 added messages + nextPageToken = "p2"; page 2 returns m4.
+            "/gmail-multi/history" => {
+                multi_calls.fetch_add(1, Ordering::SeqCst);
+                if query.contains("pageToken=p2") {
+                    (
+                        StatusCode::OK,
+                        vec![],
+                        json!({
+                            "historyId": "300",
+                            "history": [{
+                                "messagesAdded": [
+                                    { "message": { "id": "m4" } }
+                                ]
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        vec![],
+                        json!({
+                            "historyId": "250",
+                            "nextPageToken": "p2",
+                            "history": [{
+                                "messagesAdded": [
+                                    { "message": { "id": "m1" } },
+                                    { "message": { "id": "m2" } },
+                                    { "message": { "id": "m3" } }
+                                ]
+                            }]
+                        })
+                        .to_string(),
+                    )
+                }
+            }
+            p if p.starts_with("/gmail-multi/messages/") => {
+                let id = p.trim_start_matches("/gmail-multi/messages/");
+                (StatusCode::OK, vec![], make_msg(id))
+            }
+            other => (
+                StatusCode::NOT_FOUND,
+                vec![],
+                json!({ "error": format!("unmocked {other}") }).to_string(),
+            ),
+        }
+    })
+    .await;
+
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let http = reqwest::Client::new();
+
+    // --- Scenario A: nextPageToken == None with overflow ---
+    let mut ctx = base_ctx(SaasConnectorKind::Gmail);
+    ctx.max_items = 2;
+    ctx.cursor = Some(json!({ "mode": "history", "historyId": "100" }).to_string());
+    ctx.api_base_override = Some(format!("{base_url}/gmail-single"));
+
+    let b1 = adapter_for(SaasConnectorKind::Gmail)
+        .fetch_incremental(&http, &ctx)
+        .await
+        .expect("gmail single overflow sync 1");
+    assert!(b1.has_more);
+    assert_eq!(
+        b1.records
+            .iter()
+            .map(|r| r.citation.external_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["t-m1:m1", "t-m2:m2"]
+    );
+    let c1: serde_json::Value = serde_json::from_str(b1.next_cursor.as_deref().unwrap()).unwrap();
+    assert_eq!(c1["historyId"], "100");
+    assert_eq!(c1["pendingHistoryId"], "200");
+    assert_eq!(c1["pendingMsgIds"], json!(["m3"]));
+    assert!(c1.get("pageToken").is_none());
+
+    // Sync 2 drains m3 WITHOUT calling history.list again and promotes historyId to "200".
+    ctx.cursor = b1.next_cursor;
+    let b2 = adapter_for(SaasConnectorKind::Gmail)
+        .fetch_incremental(&http, &ctx)
+        .await
+        .expect("gmail single overflow sync 2");
+    assert!(!b2.has_more);
+    assert_eq!(
+        b2.records
+            .iter()
+            .map(|r| r.citation.external_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["t-m3:m3"]
+    );
+    assert_eq!(
+        single_page_history_calls.load(Ordering::SeqCst),
+        1,
+        "draining overflow must not re-call history.list in an infinite loop"
+    );
+    let c2: serde_json::Value = serde_json::from_str(b2.next_cursor.as_deref().unwrap()).unwrap();
+    assert_eq!(c2["historyId"], "200");
+    assert!(c2.get("pendingHistoryId").is_none());
+    assert!(c2.get("pendingMsgIds").is_none());
+
+    // --- Scenario B: nextPageToken == Some("p2") with overflow ---
+    let mut ctx = base_ctx(SaasConnectorKind::Gmail);
+    ctx.max_items = 2;
+    ctx.cursor = Some(json!({ "mode": "history", "historyId": "100" }).to_string());
+    ctx.api_base_override = Some(format!("{base_url}/gmail-multi"));
+
+    let m1 = adapter_for(SaasConnectorKind::Gmail)
+        .fetch_incremental(&http, &ctx)
+        .await
+        .expect("gmail multi overflow sync 1");
+    assert!(m1.has_more);
+    assert_eq!(
+        m1.records
+            .iter()
+            .map(|r| r.citation.external_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["t-m1:m1", "t-m2:m2"]
+    );
+    let mc1: serde_json::Value = serde_json::from_str(m1.next_cursor.as_deref().unwrap()).unwrap();
+    assert_eq!(mc1["historyId"], "100");
+    assert_eq!(mc1["pageToken"], "p2");
+    assert_eq!(mc1["pendingMsgIds"], json!(["m3"]));
+
+    // Sync 2 drains m3 before calling pageToken=p2.
+    ctx.cursor = m1.next_cursor;
+    let m2 = adapter_for(SaasConnectorKind::Gmail)
+        .fetch_incremental(&http, &ctx)
+        .await
+        .expect("gmail multi overflow sync 2");
+    assert!(m2.has_more);
+    assert_eq!(
+        m2.records
+            .iter()
+            .map(|r| r.citation.external_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["t-m3:m3"]
+    );
+    assert_eq!(multi_page_history_calls.load(Ordering::SeqCst), 1);
+    let mc2: serde_json::Value = serde_json::from_str(m2.next_cursor.as_deref().unwrap()).unwrap();
+    assert_eq!(mc2["historyId"], "100");
+    assert_eq!(mc2["pageToken"], "p2");
+    assert!(mc2.get("pendingMsgIds").is_none());
+
+    // Sync 3 fetches pageToken=p2 -> m4 and finally promotes historyId to "300".
+    ctx.cursor = m2.next_cursor;
+    let m3 = adapter_for(SaasConnectorKind::Gmail)
+        .fetch_incremental(&http, &ctx)
+        .await
+        .expect("gmail multi overflow sync 3");
+    assert!(!m3.has_more);
+    assert_eq!(
+        m3.records
+            .iter()
+            .map(|r| r.citation.external_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["t-m4:m4"]
+    );
+    assert_eq!(multi_page_history_calls.load(Ordering::SeqCst), 2);
+    let mc3: serde_json::Value = serde_json::from_str(m3.next_cursor.as_deref().unwrap()).unwrap();
+    assert_eq!(mc3["historyId"], "300");
+    assert!(mc3.get("pageToken").is_none());
+    assert!(mc3.get("pendingHistoryId").is_none());
+}
+
+#[tokio::test]
+async fn hubspot_and_stripe_rotate_resources_without_boundary_starvation() {
+    let base_url = spawn_mock_http(move |path, _query| match path {
+        // HubSpot: all 4 object types return a record at the exact same boundary timestamp
+        // (simulating inclusive GTE returning boundary items on repeat polls).
+        "/hs/crm/v3/objects/companies/search" => (
+            StatusCode::OK,
+            vec![],
+            json!({
+                "results": [{
+                    "id": "co-1",
+                    "updatedAt": "2026-12-25T10:00:00Z",
+                    "properties": { "name": "Acme", "hs_lastmodifieddate": "2026-12-25T10:00:00Z" }
+                }]
+            })
+            .to_string(),
+        ),
+        "/hs/crm/v3/objects/deals/search" => (
+            StatusCode::OK,
+            vec![],
+            json!({
+                "results": [{
+                    "id": "dl-1",
+                    "updatedAt": "2026-12-25T10:00:00Z",
+                    "properties": { "dealname": "Renewal", "hs_lastmodifieddate": "2026-12-25T10:00:00Z" }
+                }]
+            })
+            .to_string(),
+        ),
+        "/hs/crm/v3/objects/contacts/search" => (
+            StatusCode::OK,
+            vec![],
+            json!({
+                "results": [{
+                    "id": "ct-1",
+                    "updatedAt": "2026-12-25T10:00:00Z",
+                    "properties": { "firstname": "Jane", "lastname": "Doe", "hs_lastmodifieddate": "2026-12-25T10:00:00Z" }
+                }]
+            })
+            .to_string(),
+        ),
+        "/hs/crm/v3/objects/tickets/search" => (
+            StatusCode::OK,
+            vec![],
+            json!({
+                "results": [{
+                    "id": "tk-1",
+                    "updatedAt": "2026-12-25T10:00:00Z",
+                    "properties": { "subject": "Onboarding", "hs_lastmodifieddate": "2026-12-25T10:00:00Z" }
+                }]
+            })
+            .to_string(),
+        ),
+        // Stripe: all 4 resources return an item at the exact same `created` second.
+        "/st/v1/invoices" => (
+            StatusCode::OK,
+            vec![],
+            json!({
+                "data": [{ "id": "in_1", "number": "INV-1", "status": "paid", "created": 1735200000 }],
+                "has_more": false
+            })
+            .to_string(),
+        ),
+        "/st/v1/subscriptions" => (
+            StatusCode::OK,
+            vec![],
+            json!({
+                "data": [{ "id": "sub_1", "status": "active", "created": 1735200000 }],
+                "has_more": false
+            })
+            .to_string(),
+        ),
+        "/st/v1/customers" => (
+            StatusCode::OK,
+            vec![],
+            json!({
+                "data": [{ "id": "cus_1", "name": "Acme", "created": 1735200000 }],
+                "has_more": false
+            })
+            .to_string(),
+        ),
+        "/st/v1/disputes" => (
+            StatusCode::OK,
+            vec![],
+            json!({
+                "data": [{ "id": "dp_1", "status": "won", "reason": "general", "created": 1735200000 }],
+                "has_more": false
+            })
+            .to_string(),
+        ),
+        other => (
+            StatusCode::NOT_FOUND,
+            vec![],
+            json!({ "error": format!("unmocked {other}") }).to_string(),
+        ),
+    })
+    .await;
+
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let http = reqwest::Client::new();
+
+    // HubSpot with max_items = 1: 4 polls must visit all 4 object types without starvation,
+    // and poll 5 must skip already-seen boundary items and settle with 0 records & has_more = false.
+    let mut hs_ctx = base_ctx(SaasConnectorKind::HubSpot);
+    hs_ctx.max_items = 1;
+    hs_ctx.api_base_override = Some(format!("{base_url}/hs"));
+    let mut hs_seen = Vec::new();
+    for _ in 0..4 {
+        let b = adapter_for(SaasConnectorKind::HubSpot)
+            .fetch_incremental(&http, &hs_ctx)
+            .await
+            .expect("hubspot rotating poll");
+        assert_eq!(b.records.len(), 1);
+        hs_seen.push(b.records[0].citation.external_id.clone());
+        hs_ctx.cursor = b.next_cursor;
+    }
+    assert_eq!(
+        hs_seen,
+        vec![
+            "companies:co-1",
+            "deals:dl-1",
+            "contacts:ct-1",
+            "tickets:tk-1"
+        ]
+    );
+    let hs_steady = adapter_for(SaasConnectorKind::HubSpot)
+        .fetch_incremental(&http, &hs_ctx)
+        .await
+        .expect("hubspot steady poll");
+    assert!(hs_steady.records.is_empty());
+    assert!(!hs_steady.has_more);
+
+    // Stripe with max_items = 1: 4 polls must visit all 4 resources without starvation,
+    // and poll 5 must skip already-seen boundary items and settle with 0 records & has_more = false.
+    let mut st_ctx = base_ctx(SaasConnectorKind::Stripe);
+    st_ctx.max_items = 1;
+    st_ctx.api_base_override = Some(format!("{base_url}/st"));
+    let mut st_seen = Vec::new();
+    for _ in 0..4 {
+        let b = adapter_for(SaasConnectorKind::Stripe)
+            .fetch_incremental(&http, &st_ctx)
+            .await
+            .expect("stripe rotating poll");
+        assert_eq!(b.records.len(), 1);
+        st_seen.push(b.records[0].citation.external_id.clone());
+        st_ctx.cursor = b.next_cursor;
+    }
+    assert_eq!(
+        st_seen,
+        vec![
+            "invoices:in_1",
+            "subscriptions:sub_1",
+            "customers:cus_1",
+            "disputes:dp_1"
+        ]
+    );
+    let st_steady = adapter_for(SaasConnectorKind::Stripe)
+        .fetch_incremental(&http, &st_ctx)
+        .await
+        .expect("stripe steady poll");
+    assert!(st_steady.records.is_empty());
+    assert!(!st_steady.has_more);
 }

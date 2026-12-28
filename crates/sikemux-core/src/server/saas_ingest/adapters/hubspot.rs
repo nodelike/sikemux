@@ -96,6 +96,8 @@ pub(crate) struct HubSpotObject {
     pub(crate) url: Option<String>,
 }
 
+const MAX_BOUNDARY_IDS: usize = 256;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HubSpotResourceCursor {
@@ -105,31 +107,53 @@ struct HubSpotResourceCursor {
     after: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_max_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    seen_at_since_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_seen_ids: Vec<String>,
 }
 
-fn parse_hubspot_cursors(raw: Option<&str>) -> BTreeMap<String, HubSpotResourceCursor> {
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HubSpotCursorState {
+    #[serde(default)]
+    start_resource_idx: usize,
+    #[serde(default)]
+    resources: BTreeMap<String, HubSpotResourceCursor>,
+}
+
+fn parse_hubspot_cursors(raw: Option<&str>) -> HubSpotCursorState {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return BTreeMap::new();
+        return HubSpotCursorState::default();
     };
+    if let Ok(state) = serde_json::from_str::<HubSpotCursorState>(text) {
+        return state;
+    }
     if let Ok(map) = serde_json::from_str::<BTreeMap<String, HubSpotResourceCursor>>(text) {
-        return map;
+        return HubSpotCursorState {
+            start_resource_idx: 0,
+            resources: map,
+        };
     }
     if let Ok(legacy_ms) = text.parse::<u64>() {
-        return OBJECT_SPECS
+        let resources = OBJECT_SPECS
             .iter()
             .map(|(obj_type, _, _)| {
                 (
                     (*obj_type).to_owned(),
                     HubSpotResourceCursor {
                         since_ms: legacy_ms,
-                        after: None,
-                        pending_max_ms: None,
+                        ..HubSpotResourceCursor::default()
                     },
                 )
             })
             .collect();
+        return HubSpotCursorState {
+            start_resource_idx: 0,
+            resources,
+        };
     }
-    BTreeMap::new()
+    HubSpotCursorState::default()
 }
 
 fn is_sensitive_hubspot_property(key: &str) -> bool {
@@ -310,21 +334,33 @@ impl SaasIngestionAdapter for HubSpotAdapter {
         Box::pin(async move {
             let base = ctx.api_base(HUBSPOT_API_BASE);
             let token = ctx.credential.expose();
-            let mut cursors = parse_hubspot_cursors(ctx.cursor.as_deref());
+            let mut state = parse_hubspot_cursors(ctx.cursor.as_deref());
             let max_items = ctx.max_items.clamp(1, 100);
             let per_type_limit = (max_items / OBJECT_SPECS.len()).clamp(1, 25);
 
             let mut records = Vec::new();
             let mut has_more = false;
+            let n = OBJECT_SPECS.len();
+            let start_idx = state.start_resource_idx % n;
+            let mut next_start_idx = start_idx;
 
-            for (object_type, type_id, properties) in OBJECT_SPECS {
+            for offset in 0..n {
+                let idx = (start_idx + offset) % n;
+                let Some(&(object_type, type_id, properties)) = OBJECT_SPECS.get(idx) else {
+                    continue;
+                };
                 let remaining = max_items.saturating_sub(records.len());
                 if remaining == 0 {
                     has_more = true;
+                    next_start_idx = idx;
                     break;
                 }
                 let page_limit = remaining.min(per_type_limit);
-                let mut res_cur = cursors.get(object_type).cloned().unwrap_or_default();
+                let mut res_cur = state
+                    .resources
+                    .get(object_type)
+                    .cloned()
+                    .unwrap_or_default();
 
                 let mut body = json!({
                     "limit": page_limit,
@@ -334,7 +370,7 @@ impl SaasIngestionAdapter for HubSpotAdapter {
                 if let Some(map) = body.as_object_mut() {
                     if res_cur.since_ms > 0 {
                         // Use GTE so same-millisecond updates across page boundaries are never
-                        // dropped (dedup in persistence prevents redundant writes).
+                        // dropped; seen boundary IDs prevent re-emitting unchanged items.
                         map.insert(
                             "filterGroups".to_owned(),
                             json!([{
@@ -365,10 +401,36 @@ impl SaasIngestionAdapter for HubSpotAdapter {
                     read_bounded_json(resp, &format!("HubSpot {object_type}"), MAX_API_JSON_BYTES)
                         .await?;
 
-                let mut max_seen_ms = res_cur.pending_max_ms.unwrap_or(res_cur.since_ms);
+                let mut max_seen_ms = if res_cur.after.is_some() {
+                    res_cur.pending_max_ms.unwrap_or(res_cur.since_ms)
+                } else {
+                    res_cur.since_ms
+                };
+                let mut seen_at_max_ids = if res_cur.after.is_some() {
+                    res_cur.pending_seen_ids.clone()
+                } else {
+                    res_cur.seen_at_since_ids.clone()
+                };
                 for obj in parsed.results {
+                    let ts = hubspot_updated_ms(&obj);
+                    let already_seen = res_cur.since_ms > 0
+                        && ts == res_cur.since_ms
+                        && res_cur.seen_at_since_ids.contains(&obj.id);
+                    if ts > max_seen_ms {
+                        max_seen_ms = ts;
+                        seen_at_max_ids.clear();
+                        seen_at_max_ids.push(obj.id.clone());
+                    } else if ts == max_seen_ms
+                        && ts > 0
+                        && !seen_at_max_ids.contains(&obj.id)
+                        && seen_at_max_ids.len() < MAX_BOUNDARY_IDS
+                    {
+                        seen_at_max_ids.push(obj.id.clone());
+                    }
+                    if already_seen {
+                        continue;
+                    }
                     if let Some(rec) = normalize_hubspot_object(ctx, object_type, type_id, &obj) {
-                        max_seen_ms = max_seen_ms.max(rec.citation.updated_at_ms);
                         records.push(rec);
                     }
                 }
@@ -384,21 +446,29 @@ impl SaasIngestionAdapter for HubSpotAdapter {
                 if next_after.is_some() {
                     res_cur.after = next_after;
                     res_cur.pending_max_ms = Some(max_seen_ms);
+                    res_cur.pending_seen_ids = seen_at_max_ids;
                     has_more = true;
                 } else {
                     res_cur.since_ms = max_seen_ms;
+                    res_cur.seen_at_since_ids = seen_at_max_ids;
                     res_cur.after = None;
                     res_cur.pending_max_ms = None;
+                    res_cur.pending_seen_ids.clear();
                 }
-                if res_cur.since_ms > 0 || res_cur.after.is_some() {
-                    cursors.insert(object_type.to_owned(), res_cur);
+                if res_cur.since_ms > 0
+                    || res_cur.after.is_some()
+                    || !res_cur.seen_at_since_ids.is_empty()
+                {
+                    state.resources.insert(object_type.to_owned(), res_cur);
                 }
+                next_start_idx = (idx + 1) % n;
             }
+            state.start_resource_idx = next_start_idx;
 
-            let next_cursor = if cursors.is_empty() {
+            let next_cursor = if state.resources.is_empty() && state.start_resource_idx == 0 {
                 ctx.cursor.clone()
             } else {
-                serde_json::to_string(&cursors).ok()
+                serde_json::to_string(&state).ok()
             };
 
             Ok(SyncBatch {
