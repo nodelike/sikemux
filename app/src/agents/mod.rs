@@ -48,7 +48,7 @@ pub(crate) mod tags;
 pub(crate) mod terminal_pages;
 pub(crate) mod tree;
 
-pub(crate) use agent_row::project_agents_list;
+pub(crate) use agent_row::{counts, project_agents_list};
 pub(crate) use chrome::{faded, page_header, page_header_with, rail_empty, EDGE_FADE};
 pub(crate) use derive::{chief_id, project_agents, DerivedAgents, ProjectAgents};
 pub(crate) use sections::Sections;

@@ -1,5 +1,5 @@
 //! What can be dragged around the window, and what each place does with it
-//! when it lands: projects and pinned chats reorder in the rails, files move between
+//! when it lands: tabs reorder in the top bar, projects and pinned chats in the rails, files move between
 //! folders or go to a chat or a terminal, and a chat from the agent rail opens beside
 //! the one in front or goes to its composer as context.
 
@@ -13,7 +13,28 @@ use gpui_kit::{
 };
 
 use crate::theme::{Tokens, SPACE_1, SPACE_2H, TEXT_XS};
-use crate::workbench::Workbench;
+use crate::workbench::{Strip, Workbench};
+
+/// A tab of the top bar on its way along its strip: where it came from, the place it would drop
+/// into, and how wide it is, which is how far the tabs it passes slide aside.
+#[derive(Clone, PartialEq)]
+pub struct Reorder {
+    pub strip: Strip,
+    pub tab: String,
+    pub from: usize,
+    pub to: usize,
+    pub width: Pixels,
+}
+
+impl Reorder {
+    fn gap(&self) -> Gap {
+        Gap {
+            from: self.from,
+            to: self.to,
+            size: f32::from(self.width),
+        }
+    }
+}
 
 /// An item of a list on its way from one place in it to another, and how far the items it
 /// passes slide aside to open the gap it drops into.
@@ -65,7 +86,7 @@ impl PinMove {
     }
 }
 
-/// How long the rows take to slide aside.
+/// How long the tabs and rows take to slide aside.
 const SLIDE: std::time::Duration = std::time::Duration::from_millis(160);
 
 #[derive(Clone)]
@@ -79,7 +100,7 @@ pub struct DraggedPath {
     pub path: PathBuf,
 }
 
-/// An agent's or a saved chat's row of the agent rail, which the stage opens or a composer takes
+/// An agent's or a saved chat's row of the agent rail, or a tab of the top bar, which the stage opens or a composer takes
 /// as context.
 #[derive(Clone)]
 pub struct DraggedChat {
@@ -90,6 +111,8 @@ pub struct DraggedChat {
     /// The saved chat, as the core lists it, once it has one.
     pub recent: Option<String>,
     pub pinned: bool,
+    /// The strip and tab it came from, when it is a tab of the top bar.
+    pub tab: Option<(Strip, String)>,
     pub label: SharedString,
 }
 
@@ -126,7 +149,7 @@ pub fn chat(
     dragged: DraggedChat,
     this: WeakEntity<Workbench>,
 ) -> Stateful<Div> {
-    if dragged.open.is_none() && dragged.recent.is_none() {
+    if dragged.open.is_none() && dragged.recent.is_none() && dragged.tab.is_none() {
         return row;
     }
     row.on_drag(dragged, move |dragged: &DraggedChat, _, _, cx| {
@@ -134,13 +157,14 @@ pub fn chat(
         let (held, dragged) = (ghost.downgrade(), dragged.clone());
         let _ = this.update(cx, |bench, _| {
             bench.chat_aim = None;
+            bench.reorder = None;
             bench.chat_drag = Some((held, dragged));
         });
         ghost
     })
 }
 
-/// The chat a row of the agent rail is dragging now, while its drag lasts.
+/// The chat or tab being dragged now, while its drag lasts.
 pub fn dragged_chat(bench: &Workbench) -> Option<&DraggedChat> {
     let (ghost, chat) = bench.chat_drag.as_ref()?;
     ghost.upgrade().is_some().then_some(chat)
@@ -244,6 +268,99 @@ fn pin_over(
     if bench.pin_move.as_ref() != Some(&next) {
         bench.pin_move = Some(next);
         bench.parts.redraw(&bench.parts.agents, cx);
+    }
+}
+
+/// A tab of the top bar at `index` of its strip. While another tab of the strip passes over, the
+/// tabs between slide aside to open the gap it drops into.
+pub fn tab(
+    tab: AnyElement,
+    dragged: DraggedChat,
+    (strip, id): (Strip, String),
+    index: usize,
+    reorder: Option<&Reorder>,
+    this: &Entity<Workbench>,
+) -> impl IntoElement {
+    let this = this.clone();
+    let lifted = reorder.is_some_and(|reorder| reorder.tab == id);
+    let shift = reorder.map_or(0., |reorder| reorder.gap().shift(index));
+    let back = reorder.map_or(0., |reorder| reorder.gap().slid(index));
+    let slid = div()
+        .flex()
+        .min_w_0()
+        .when(lifted, |tab| tab.opacity(0.))
+        .child(tab)
+        .with_animation(
+            SharedString::from(format!("tab-slide-{id}-{}", shift != 0.)),
+            gpui_kit::Animation::new(SLIDE).with_easing(gpui_kit::ease_out_quint()),
+            move |tab, delta| {
+                let from = if shift != 0. { 0. } else { back };
+                tab.relative().left(px(from + (shift - from) * delta))
+            },
+        );
+    let held = div().id(SharedString::from(format!("drag-tab-{id}")));
+    chat(held, dragged, this.downgrade())
+        .can_drop(move |value, _, _| {
+            (value.downcast_ref::<DraggedChat>())
+                .and_then(|dragged| dragged.tab.as_ref())
+                .is_some_and(|(from, _)| *from == strip)
+        })
+        .on_drag_move::<DraggedChat>({
+            let this = this.clone();
+            move |event, _, cx| {
+                if !event.bounds.contains(&event.event.position) {
+                    return;
+                }
+                let Some((strip, tab)) = event.drag(cx).tab.clone() else {
+                    return;
+                };
+                let width = event.bounds.size.width;
+                let itself = id == tab;
+                this.update(cx, |bench, cx| {
+                    tab_over(bench, strip, tab, index, itself, width, cx)
+                });
+            }
+        })
+        .on_drop(move |dropped: &DraggedChat, _, cx| {
+            let Some((strip, tab)) = dropped.tab.clone() else {
+                return;
+            };
+            this.update(cx, |bench, cx| {
+                bench.reorder = None;
+                bench.move_tab(&strip, &tab, index);
+                bench.parts.redraw(&bench.parts.bar, cx);
+            })
+        })
+        .child(slid)
+}
+
+/// Notes the place in its strip a dragged tab is over, which the tabs between slide aside for.
+fn tab_over(
+    bench: &mut Workbench,
+    strip: Strip,
+    tab: String,
+    index: usize,
+    itself: bool,
+    width: Pixels,
+    cx: &mut Context<Workbench>,
+) {
+    let Some(from) = (bench.tabs(&strip).iter()).position(|open| open.id == tab) else {
+        return;
+    };
+    let width = match &bench.reorder {
+        Some(reorder) if !itself && reorder.tab == tab => reorder.width,
+        _ => width,
+    };
+    let next = Reorder {
+        strip,
+        tab,
+        from,
+        to: index,
+        width,
+    };
+    if bench.reorder.as_ref() != Some(&next) {
+        bench.reorder = Some(next);
+        bench.parts.redraw(&bench.parts.bar, cx);
     }
 }
 

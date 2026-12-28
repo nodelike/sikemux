@@ -10,25 +10,31 @@ use sikemux_view::layout::Layout;
 use sikemux_view::layout::OpenTab;
 use sikemux_view::layout::ProjectLayout;
 use sikemux_view::prefs::TabRailPage;
+use sikemux_wire::pty::shell_protocol::SshLink;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, point, px, App, ClickEvent, ClipboardItem, Context, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
-    WeakEntity, Window, WindowControlArea,
+    canvas, div, point, px, AnyElement, App, ClickEvent, ClipboardItem, Context, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Point, SharedString,
+    StatefulInteractiveElement, Styled, WeakEntity, Window, WindowControlArea,
 };
 use sikemux_view::layout::{Pane, PaneKind, Tab as LayoutTab};
 
 use crate::agents::menu::AgentMenu;
 use crate::icons::Icon;
+use crate::motion;
 use crate::theme::{Tokens, SPACE_1, SPACE_2, SPACE_2H, SPACE_4, TEXT_3XS, TEXT_XS};
 use crate::toast;
-use crate::ui::{self, Clicks, IconButton};
+use crate::ui::{self, Clicks, IconButton, Tab};
+use crate::visits::Visit;
 use crate::workbench::{Strip, StripRef, Workbench};
 
 /// Where the bar's row starts: one pane gap down, the same room as the panes leave under it.
@@ -97,6 +103,69 @@ pub(crate) fn forget_window_buttons(window_id: gpui_kit::WindowId) {
 /// How wide the window is, in points, before the overload chip keeps its words.
 const ROOMY_BAR: f32 = 1360.;
 
+/// How the strip's tabs share its width: each keeps its own width while all fit, its title
+/// ending at `TITLE_WIDTH`; past that the widest narrow towards one width they all share, and
+/// past `FLOOR` the strip scrolls.
+const TITLE_WIDTH: f32 = 160.;
+const TAB_GAP: f32 = 4.;
+const FLOOR: f32 = 140.;
+/// Under this shared width the tabs drop their agents' @names.
+const NAMED_FROM: f32 = 170.;
+const FADE: f32 = 32.;
+/// The new-tab button after the tabs.
+const NEW_TAB: f32 = 26.;
+
+/// How wide each tab of the strip draws, and whether agents' tabs keep their @names.
+#[derive(Clone, Copy)]
+struct Fit {
+    width: Option<f32>,
+    named: bool,
+}
+
+/// What the strip measured of its tabs when last drawn: the room it has for them, and the
+/// width each takes when nothing narrows it.
+#[derive(Default)]
+pub(crate) struct StripFit {
+    room: Cell<f32>,
+    natural: RefCell<HashMap<String, f32>>,
+}
+
+impl StripFit {
+    /// The width every tab of `tabs` is held to, none while they all fit as they are. It is a
+    /// whole number of points, so tabs rounded to the screen's pixels never add up to more
+    /// than the room.
+    fn shared(&self, tabs: &[String]) -> Option<f32> {
+        let room = self.room.get();
+        if tabs.is_empty() || room <= 0. {
+            return None;
+        }
+        let mut left = room - TAB_GAP * (tabs.len() - 1) as f32;
+        let natural = self.natural.borrow();
+        let mut known: Vec<f32> = (tabs.iter())
+            .filter_map(|tab| natural.get(tab).copied())
+            .collect();
+        known.sort_by(f32::total_cmp);
+        let mut wanting = tabs.len();
+        for width in known {
+            if width * wanting as f32 > left {
+                break;
+            }
+            left -= width;
+            wanting -= 1;
+        }
+        (wanting > 0).then(|| (left / wanting as f32).floor().max(FLOOR))
+    }
+}
+
+/// The strip the bar draws tabs for: the one in front, once the person turned tabs on and while
+/// it holds one. Settings and the screens of the rail cover the tabs, so they have none.
+fn shown_strip(bench: &Workbench, cx: &App) -> Option<Strip> {
+    if !bench.preferences().top_bar_tabs || bench.stage_covered(cx) {
+        return None;
+    }
+    bench.strip().filter(|strip| !bench.tabs(strip).is_empty())
+}
+
 /// The tabs of `strip` in `layout`, which may be any host's.
 pub(crate) fn strip_layout<'a>(layout: &'a Layout, strip: &Strip) -> Option<&'a ProjectLayout> {
     match strip {
@@ -106,11 +175,12 @@ pub(crate) fn strip_layout<'a>(layout: &'a Layout, strip: &Strip) -> Option<&'a 
 }
 
 /// The bar: the window buttons, the way back and forward, open space that moves the window, then
-/// the chips. It holds no tabs: the rail, the switcher and splits go between chats.
+/// the chips. The open space holds the tabs once the person turns them on in Settings.
 pub fn bar(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> impl IntoElement {
     #[cfg(target_os = "macos")]
     keep_window_buttons_level(window);
     let roomy = window.viewport_size().width >= px(ROOMY_BAR);
+    let tabs = shown_strip(bench, cx).map(|strip| strip_area(bench, &strip, cx));
     div()
         .id("top-bar")
         .flex()
@@ -131,7 +201,7 @@ pub fn bar(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> i
                 })
                 .child(div().occlude().child(crate::visits::arrows(bench, cx)))
                 .children(crate::fronts::scope_pill(bench, cx))
-                .child(div().flex_1())
+                .child(div().flex_1().min_w_0().h_full().ml(SPACE_2).children(tabs))
                 .child(
                     div()
                         .relative()
@@ -305,6 +375,377 @@ pub(crate) fn terminal_mark(
     }
 }
 
+/// The strip's tabs, sharing its width as `StripFit` works out, the new-tab button after them,
+/// and a fade on an edge the strip scrolls past.
+fn strip_area(bench: &Workbench, strip: &Strip, cx: &mut Context<Workbench>) -> AnyElement {
+    let fit = bench.strip.fit.clone();
+    let ids: Vec<String> = bench.tabs(strip).iter().map(|tab| tab.id.clone()).collect();
+    let width = fit.shared(&ids);
+    let named = width.is_none_or(|width| width >= NAMED_FROM);
+    let (copy, tabs, drawn) = strip_tabs(bench, strip, width, named, cx);
+    let scroll = bench.strip.scroll.clone();
+    let scrolled = -f32::from(scroll.offset().x);
+    let beyond = f32::from(scroll.max_offset().x);
+    let edges = (scrolled > 0.5, beyond - scrolled > 0.5);
+    let bar = bench.parts.bar.entity_id();
+    let redraw = move |window: &mut Window, cx: &mut App| {
+        window.defer(cx, move |window, cx| {
+            cx.notify(bar);
+            window.refresh();
+        })
+    };
+    let measured = {
+        let (fit, keep_items) = (fit.clone(), bench.strip.glide.borrow().keep_items(0));
+        move |bounds: Vec<gpui_kit::Bounds<gpui_kit::Pixels>>, window: &mut Window, cx: &mut App| {
+            if named {
+                let mut natural = fit.natural.borrow_mut();
+                for (id, bounds) in drawn.iter().zip(&bounds) {
+                    let Some(id) = id else { continue };
+                    let wide = f32::from(bounds.size.width);
+                    match width {
+                        Some(width) if wide >= width - 0.5 => natural.remove(id),
+                        _ => natural.insert(id.clone(), wide),
+                    };
+                }
+                if natural.len() > 256 {
+                    let kept: std::collections::HashSet<&str> =
+                        drawn.iter().filter_map(|id| id.as_deref()).collect();
+                    natural.retain(|id, _| kept.contains(id.as_str()));
+                }
+            }
+            let now = (
+                -f32::from(scroll.offset().x) > 0.5,
+                f32::from(scroll.max_offset().x + scroll.offset().x) > 0.5,
+            );
+            let shared = fit.shared(&ids);
+            let moved = match (shared, width) {
+                (Some(shared), Some(width)) => (shared - width).abs() > 0.5,
+                (shared, width) => shared.is_some() != width.is_some(),
+            };
+            if moved || now != edges {
+                redraw(window, cx);
+            }
+            keep_items(bounds, window, cx);
+        }
+    };
+    let roomed = {
+        let fit = fit.clone();
+        move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, window: &mut Window, cx: &mut App| {
+            let room = f32::from(bounds.size.width) - NEW_TAB - TAB_GAP;
+            if (fit.room.get() - room).abs() > 0.5 {
+                fit.room.set(room);
+                redraw(window, cx);
+            }
+        }
+    };
+    let faded = !crate::see_through::clear(cx);
+    let surface = Tokens::get(cx).surface_sunken;
+    let fade = |angle: f32| {
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(px(FADE))
+            .bg(gpui_kit::linear_gradient(
+                angle,
+                gpui_kit::linear_color_stop(surface, 0.),
+                gpui_kit::linear_color_stop(Hsla { a: 0., ..surface }, 1.),
+            ))
+    };
+    let glide = bench.strip.glide.borrow();
+    div()
+        .on_children_prepainted(glide.keep_origin())
+        .id("tab-row")
+        .relative()
+        .size_full()
+        .flex()
+        .items_center()
+        .gap(px(TAB_GAP))
+        .child(
+            div()
+                .h_full()
+                .min_w_0()
+                .overflow_hidden()
+                .relative()
+                .flex()
+                .children(copy)
+                .child(
+                    div()
+                        .on_children_prepainted(measured)
+                        .id("tab-strip")
+                        .occlude()
+                        .h_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(TAB_GAP))
+                        .overflow_x_scroll()
+                        .track_scroll(&bench.strip.scroll)
+                        .children(tabs),
+                )
+                .when(faded && edges.0, |strip| strip.child(fade(90.).left_0()))
+                .when(faded && edges.1, |strip| strip.child(fade(270.).right_0())),
+        )
+        .child(div().occlude().child(new_tab_button()))
+        .child(
+            canvas(
+                move |bounds, window, cx| roomed(bounds, window, cx),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// The bar's `+`: a menu of the two kinds of tab the bar holds, agents and terminals.
+fn new_tab_button() -> impl IntoElement {
+    let choices = [
+        (PaneKind::Agent, actions::NewChat::ID),
+        (PaneKind::Terminal, actions::NewTerminal::ID),
+    ];
+    ui::menu_button(
+        "new-tab-menu",
+        gpui_kit::Anchor::TopLeft,
+        IconButton::new("new-tab", Icon::Plus, t!("New tab")).glyph(13.),
+        move |mut popup, _, cx| {
+            for (kind, command) in choices {
+                let kind = crate::pane_kind::of(kind);
+                popup = popup.item(
+                    ui::MenuRow::new(kind.label)
+                        .icon(kind.icon)
+                        .when_some(crate::keymap::hint(command, cx), |row, keys| row.hint(keys))
+                        .item(cx)
+                        .on_click(move |_, window, cx| {
+                            crate::keymap::dispatch(command, window, cx)
+                        }),
+                );
+            }
+            popup
+        },
+    )
+}
+
+/// What the strip remembers between draws to move its tabs: those drawn last, for telling
+/// those that have just opened and closed, where they were, for the chosen surface to glide
+/// between them, how far they are scrolled, with the tab last scrolled into view, and how
+/// they share its width.
+#[derive(Default)]
+pub struct StripMotion {
+    pub(crate) seen: RefCell<motion::ListMemory<LayoutTab>>,
+    pub(crate) glide: RefCell<motion::GlideTrack>,
+    pub(crate) scroll: gpui_kit::ScrollHandle,
+    pub(crate) scrolled_to: RefCell<Option<String>>,
+    pub(crate) fit: Rc<StripFit>,
+}
+
+/// The strip's tabs: one just opened widens into its place, and one just closed narrows away,
+/// unless the strip changed most of its tabs at once, as another project's does. The chosen
+/// surface glides to the tab brought to the front; that copy comes first.
+fn strip_tabs(
+    bench: &Workbench,
+    strip: &Strip,
+    width: Option<f32>,
+    named: bool,
+    cx: &mut Context<Workbench>,
+) -> (Option<AnyElement>, Vec<AnyElement>, Vec<Option<String>>) {
+    let front = bench.tab().map(|tab| tab.id.clone());
+    let listed = bench.tabs(strip);
+    let shown = listed
+        .iter()
+        .map(|tab| (tab.id.clone(), tab.clone()))
+        .collect();
+    let lasting = motion::TAB_ARRIVAL
+        .grow
+        .duration
+        .max(motion::TAB_DEPARTURE.close.duration);
+    let mut seen = bench.strip.seen.borrow_mut();
+    let (arriving, left) = seen.update(format!("{strip:?}"), shown, 2, lasting);
+    let mut order: Vec<String> = listed.iter().map(|tab| tab.id.clone()).collect();
+    for gone in left {
+        order.insert(gone.at.min(order.len()), gone.id.clone());
+    }
+    let mut scrolled_to = bench.strip.scrolled_to.borrow_mut();
+    if *scrolled_to != front {
+        if let Some(at) = order.iter().position(|id| Some(id) == front.as_ref()) {
+            bench.strip.scroll.scroll_to_item(at);
+        }
+        // A tab that is still growing in has not reached its width, so it is scrolled to again.
+        if !front.as_ref().is_some_and(|front| arriving.contains(front)) {
+            *scrolled_to = front.clone();
+        }
+    }
+    let mut glide = bench.strip.glide.borrow_mut();
+    let glided = glide.choose(front.clone(), cx.reduce_motion());
+    glide.set_order(order);
+    let chosen = crate::see_through::chosen_surface(Tokens::get(cx));
+    let copy = glide.copy(move |copy| copy.rounded(crate::theme::radius_2()).bg(chosen));
+    let fit = Fit { width, named };
+    let mut measured: Vec<Option<String>> = (listed.iter())
+        .map(|tab| (!arriving.contains(&tab.id)).then(|| tab.id.clone()))
+        .collect();
+    let mut drawn: Vec<AnyElement> = listed
+        .iter()
+        .map(|tab| {
+            let active = front.as_deref() == Some(tab.id.as_str());
+            let drawn = strip_tab(bench, strip, tab, active, glided && active, true, fit, cx);
+            match arriving.contains(&tab.id) {
+                true => {
+                    let key = SharedString::from(format!("tab-arrive:{}", tab.id));
+                    motion::arriving(key, motion::TAB_ARRIVAL, drawn).into_any_element()
+                }
+                false => drawn,
+            }
+        })
+        .collect();
+    for gone in left {
+        let tab = strip_tab(bench, strip, &gone.item, false, false, false, fit, cx);
+        let key = SharedString::from(format!("tab-depart:{}", gone.id));
+        let tab = motion::departing(key, gone.since, motion::TAB_DEPARTURE, tab);
+        let at = gone.at.min(drawn.len());
+        drawn.insert(at, tab.into_any_element());
+        measured.insert(at, None);
+    }
+    (copy, drawn, measured)
+}
+
+/// A tab of the strip; one that is `live` takes clicks, one drawn only while it closes does not.
+#[allow(clippy::too_many_arguments)]
+fn strip_tab(
+    bench: &Workbench,
+    strip: &Strip,
+    tab: &LayoutTab,
+    active: bool,
+    glided: bool,
+    live: bool,
+    fit: Fit,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let tab_id = tab.id.clone();
+    let mut base = Tab::new(
+        SharedString::from(format!("tab-{}", tab.id)),
+        label(bench, tab),
+    )
+    .label_width(TITLE_WIDTH)
+    .width(fit.width)
+    .active(active)
+    .glided(glided)
+    .italic(tab.preview);
+    if live {
+        let visit = Visit {
+            place: bench.place(),
+            strip: strip.clone(),
+            tab: tab_id.clone(),
+        };
+        base = base.on_click(cx.listener(move |bench, event: &ClickEvent, _, cx| {
+            match event.click_count() {
+                2 => bench.keep_tab(&visit.strip, &visit.tab),
+                _ => bench.bring_forward(&visit, cx),
+            }
+        }));
+        // A chief is never closed in passing, as with the close shortcut.
+        let holds_chief = crate::panes::views(&tab.pane).any(|view| {
+            view.kind == PaneKind::Agent
+                && (bench.agent_by_id(view.target)).is_some_and(|agent| agent.chief)
+        });
+        if !holds_chief {
+            let strip = strip.clone();
+            base = base.on_close(cx.listener(move |bench, _, _, cx| {
+                bench.close_tabs_asking(strip.clone(), vec![tab_id.clone()], cx)
+            }));
+        }
+    }
+    let view = first_view(&tab.pane);
+    let shown = match view {
+        Some((PaneKind::Agent, target)) => match match strip {
+            Strip::Project(project) => bench.agent_in(project, target),
+            Strip::Terminals => None,
+        } {
+            Some(agent) => base
+                .mark(agent.mark(19., cx))
+                .note(agent.beside().filter(|_| fit.named).map(SharedString::from))
+                .counts(crate::agents::counts(&agent, cx))
+                .tail(
+                    bench
+                        .sound_mark(format!("tab-sound-{}", tab.id), &agent.id, cx)
+                        .or_else(|| ui::turn_mark(&agent.id, agent.turn.as_ref())),
+                ),
+            None => base,
+        },
+        Some((kind, target)) => {
+            let unsaved = kind == PaneKind::Files
+                && bench
+                    .editors
+                    .read(cx)
+                    .is_dirty(&crate::editor::FileKey::new(bench.place(), target), cx);
+            let file_icon = (kind == PaneKind::Files)
+                .then(|| Path::new(target).file_name())
+                .flatten()
+                .and_then(|name| crate::file_icons::icon(&name.to_string_lossy(), cx));
+            base.mark(match file_icon {
+                Some(icon) => gpui_kit::img(icon).size(px(14.)).into_any_element(),
+                None => {
+                    let (icon, tint) = view_mark(bench, kind, target, &t);
+                    ui::picture(icon, 13., tint).into_any_element()
+                }
+            })
+            .tail(match ssh_link(bench, kind, target) {
+                _ if kind == PaneKind::Desk => {
+                    bench.sound_mark(format!("tab-sound-{}", tab.id), target, cx)
+                }
+                Some(link) => Some(ui::dot(link, cx).into_any_element()),
+                None if unsaved => Some(
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(t.warn)
+                        .into_any_element(),
+                ),
+                None if kind == PaneKind::Files => bench
+                    .files
+                    .letter(Path::new(target), cx)
+                    .map(IntoElement::into_any_element),
+                None => None,
+            })
+        }
+        None => base,
+    };
+    if !live {
+        return div().flex().min_w_0().child(shown).into_any_element();
+    }
+    let menu = tab_menu(strip, tab, cx);
+    let drawn = div()
+        .id(SharedString::from(format!("tab-menu-{}", tab.id)))
+        .flex()
+        .min_w_0()
+        .child(shown)
+        .context_menu(ui::menu(menu))
+        .into_any_element();
+    let index = bench
+        .tabs(strip)
+        .iter()
+        .position(|other| other.id == tab.id)
+        .unwrap_or(0);
+    let agent = match view {
+        Some((PaneKind::Agent, target)) => bench.agent_by_id(target),
+        _ => None,
+    };
+    let chat = agent.as_ref().and_then(|agent| bench.chat_of(&agent.id));
+    let from = (strip.clone(), tab.id.clone());
+    let dragged = crate::drag::DraggedChat {
+        open: agent.as_ref().map(|agent| agent.id.clone()),
+        agent: (agent.as_ref()).and_then(|agent| Some((agent.id.clone(), agent.name.clone()?))),
+        recent: chat.map(|chat| chat.id.clone()),
+        pinned: false,
+        tab: Some(from.clone()),
+        label: label(bench, tab),
+    };
+    let reorder =
+        (bench.reorder.as_ref()).filter(|reorder| reorder.strip == *strip && cx.has_active_drag());
+    crate::drag::tab(drawn, dragged, from, index, reorder, &cx.entity()).into_any_element()
+}
+
 /// A view's icon and its colour: a terminal over SSH shows a server, and one whose process
 /// failed is red.
 pub(crate) fn view_mark(
@@ -324,6 +765,20 @@ pub(crate) fn view_mark(
             crate::pane_kind::tint(kind, t),
         ),
     }
+}
+
+/// How an SSH terminal's connection stands, for its tab's dot.
+fn ssh_link(bench: &Workbench, kind: PaneKind, target: &str) -> Option<ui::Tone> {
+    let session = bench
+        .session(target)
+        .filter(|_| kind == PaneKind::Terminal)?;
+    session.ssh_alias.as_ref()?;
+    Some(match session.ssh {
+        Some(SshLink::Connected) => ui::Tone::Ok,
+        Some(SshLink::Connecting) => ui::Tone::Pending,
+        Some(SshLink::Disconnected) => ui::Tone::Failed,
+        None => ui::Tone::Idle,
+    })
 }
 
 /// What right-clicking a tab offers, wherever it is listed: an agent's menu for an
@@ -839,6 +1294,13 @@ impl Workbench {
             self.target()
                 .call_typed::<call::ActivateTab>(TabParams::new(strip.at(), tab));
         }
+    }
+
+    pub(crate) fn move_tab(&self, strip: &Strip, tab: &str, to: usize) {
+        self.target().call_typed::<call::MoveTab>(TabParams {
+            to: Some(to),
+            ..TabParams::new(strip.at(), tab)
+        });
     }
 
     /// Keeps a tab opened to look at, so the next one opens beside it.

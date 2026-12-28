@@ -131,6 +131,9 @@ pub struct Workbench {
     pub pin_move: Option<crate::drag::PinMove>,
     /// Where on the stage a chat being dragged would go.
     pub chat_aim: Option<crate::chat_drops::Aim>,
+    /// A tab being dragged along the top bar, and where it would land.
+    pub reorder: Option<crate::drag::Reorder>,
+    pub(crate) strip: crate::tabs::StripMotion,
     /// A chat of the agent rail being dragged, and the ghost that lives as long as its drag.
     pub chat_drag: Option<(WeakEntity<crate::drag::Ghost>, crate::drag::DraggedChat)>,
     /// The project or host in front, and the one in front before it.
@@ -526,6 +529,8 @@ impl Workbench {
             pin_move: None,
             chat_drag: None,
             chat_aim: None,
+            reorder: None,
+            strip: Default::default(),
             place: None,
             last_place: None,
             front_copy_noted: None,

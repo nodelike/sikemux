@@ -104,6 +104,7 @@ pub(super) fn recent_row(
         agent: None,
         recent: Some(recent.id.clone()),
         pinned: recent.pinned,
+        tab: None,
         label: recent.title.clone().into(),
     };
     let wrap = div()
