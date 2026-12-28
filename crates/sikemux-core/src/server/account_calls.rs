@@ -591,6 +591,9 @@ mod tests {
     #[tokio::test]
     async fn a_call_about_a_stopped_chat_closes_once_the_chat_moves() {
         use crate::agent_accounts::Book;
+        use crate::server::workspace::AddProjectParamsExt as _;
+        use crate::server::ServerCore as _;
+        use serde_json::json;
 
         let core = Core::new(Default::default(), None).unwrap();
         let dir = tempfile::tempdir().unwrap();
