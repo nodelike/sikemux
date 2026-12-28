@@ -77,7 +77,7 @@ mod macos {
     use std::cell::Cell;
 
     use objc2::rc::Retained;
-    use objc2::runtime::{Bool, Sel};
+    use objc2::runtime::{AnyObject, Bool, Sel};
     use objc2::{
         define_class, msg_send, sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly,
     };
@@ -93,6 +93,8 @@ mod macos {
         key_down: Cell<u32>,
         key_up: Cell<u32>,
         do_command: Cell<u32>,
+        pke_returns_yes: Cell<bool>,
+        last_input_context_was_null: Cell<bool>,
     }
 
     define_class!(
@@ -108,11 +110,25 @@ mod macos {
                 Bool::YES
             }
 
+            #[unsafe(method(inputContext))]
+            fn input_context(&self) -> *mut AnyObject {
+                // Non-null sentinel pointer representing an active NSTextInputContext.
+                std::ptr::from_ref(self).cast::<AnyObject>().cast_mut()
+            }
+
             #[unsafe(method(performKeyEquivalent:))]
             fn perform_key_equivalent(&self, _event: &NSEvent) -> Bool {
                 let n = self.ivars().perform_key_equivalent.get();
                 self.ivars().perform_key_equivalent.set(n + 1);
-                Bool::YES
+                // SAFETY: querying our own `inputContext` on the main thread mirrors
+                // `gpui_macos`'s unhandled `performKeyEquivalent:` fallback.
+                let ctx: *mut AnyObject = unsafe { msg_send![self, inputContext] };
+                self.ivars().last_input_context_was_null.set(ctx.is_null());
+                if self.ivars().pke_returns_yes.get() {
+                    Bool::YES
+                } else {
+                    Bool::NO
+                }
             }
 
             #[unsafe(method(keyDown:))]
@@ -137,7 +153,9 @@ mod macos {
 
     impl MockGpuiHostView {
         fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
-            let this = mtm.alloc::<Self>().set_ivars(HostCounters::default());
+            let counters = HostCounters::default();
+            counters.pke_returns_yes.set(true);
+            let this = mtm.alloc::<Self>().set_ivars(counters);
             // SAFETY: `initWithFrame:` is NSView's designated initializer.
             unsafe { msg_send![super(this), initWithFrame: frame] }
         }
@@ -147,8 +165,21 @@ mod macos {
             self.ivars().key_down.set(0);
             self.ivars().key_up.set(0);
             self.ivars().do_command.set(0);
+            self.ivars().pke_returns_yes.set(true);
+            self.ivars().last_input_context_was_null.set(false);
         }
     }
+
+    define_class!(
+        // SAFETY: plain NSView subclass with NO overrides of key methods; verifies that
+        // `install_key_guards_on_class` adds methods on the subclass via `class_addMethod`
+        // without clobbering `NSView` / `NSResponder` and supports multiple classes per process.
+        #[unsafe(super(NSView))]
+        #[thread_kind = MainThreadOnly]
+        struct InheritedOnlyHostView;
+
+        impl InheritedOnlyHostView {}
+    );
 
     fn key_event(
         kind: NSEventType,
@@ -158,7 +189,7 @@ mod macos {
         window_number: isize,
     ) -> Retained<NSEvent> {
         let chars = NSString::from_str(chars);
-        let null_ctx: *const objc2::runtime::AnyObject = std::ptr::null();
+        let null_ctx: *const AnyObject = std::ptr::null();
         // SAFETY: arguments match `+[NSEvent keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:]`.
         let event: Option<Retained<NSEvent>> = unsafe {
             msg_send![
@@ -182,7 +213,41 @@ mod macos {
         let mtm = MainThreadMarker::new().expect("runs on the main thread");
         let _app = NSApplication::sharedApplication(mtm);
 
+        // 0. Guarding a class that inherits key methods must never mutate `NSView`/`NSResponder`,
+        //    and per-class storage must allow guarding multiple distinct classes in one process.
+        let ns_view_class = NSView::class();
+        let selectors = [
+            sel!(performKeyEquivalent:),
+            sel!(keyDown:),
+            sel!(keyUp:),
+            sel!(doCommandBySelector:),
+            sel!(inputContext),
+        ];
+        let before_imps: Vec<_> = selectors
+            .iter()
+            .map(|&sel| {
+                ns_view_class
+                    .instance_method(sel)
+                    .expect("NSView responds to selector")
+                    .implementation()
+            })
+            .collect();
+
+        gpui_native_view::install_key_guards_on_class(InheritedOnlyHostView::class());
         gpui_native_view::install_key_guards_on_class(MockGpuiHostView::class());
+        // Calling a second time must remain idempotent.
+        gpui_native_view::install_key_guards_on_class(MockGpuiHostView::class());
+
+        for (&sel, &before) in selectors.iter().zip(before_imps.iter()) {
+            let after = ns_view_class
+                .instance_method(sel)
+                .expect("NSView still responds to selector")
+                .implementation();
+            assert!(
+                std::ptr::fn_addr_eq(before, after),
+                "guarding a subclass must not clobber NSView's {sel:?} IMP"
+            );
+        }
 
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 300.0));
         // SAFETY: fresh offscreen window on the main thread; never activated or shown.
@@ -198,17 +263,24 @@ mod macos {
         // SAFETY: window stays owned for the duration of this test.
         unsafe { window.setReleasedWhenClosed(false) };
 
+        // Match GPUI's real view hierarchy: `window.contentView` -> `host` -> `native_clip` -> `native_text`,
+        // alongside a sibling native view outside `host`.
+        let content_root = NSView::initWithFrame(mtm.alloc(), frame);
         let host = MockGpuiHostView::new(mtm, frame);
         let native_clip = NSView::initWithFrame(mtm.alloc(), frame);
         let native_text = NSTextView::initWithFrame(mtm.alloc(), frame);
+        let sibling_text = NSTextView::initWithFrame(mtm.alloc(), frame);
         native_clip.addSubview(&native_text);
         host.addSubview(&native_clip);
-        window.setContentView(Some(&host));
+        content_root.addSubview(&host);
+        content_root.addSubview(&sibling_text);
+        window.setContentView(Some(&content_root));
 
         let win_num = window.windowNumber();
         let arrow_flags = NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad;
 
-        // 1. Focus inside the native subview (NSTextView): arrow/edit keys and bubbling stay out of host.
+        // 1. Focus inside the native subview (NSTextView): arrow/edit/standard-Edit keys and
+        //    responder-chain bubbling stay out of host.
         assert!(
             window.makeFirstResponder(Some(&native_text)),
             "native text view should become first responder"
@@ -258,6 +330,28 @@ mod macos {
             );
         }
 
+        // Standard Edit chords (Cmd+C/V/X/A/Z and Cmd+Shift+Z, including non-QWERTY keyCode)
+        // stay out of host so ancestor GPUI views (e.g. Transcript::copy) cannot steal them.
+        for (flags, chars, key_code) in [
+            (NSEventModifierFlags::Command, "c", 8),
+            (NSEventModifierFlags::Command, "c", 34), // Dvorak physical keyCode for 'c'
+            (NSEventModifierFlags::Command, "v", 9),
+            (NSEventModifierFlags::Command, "x", 7),
+            (NSEventModifierFlags::Command, "a", 0),
+            (NSEventModifierFlags::Command, "z", 6),
+            (
+                NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+                "Z",
+                6,
+            ),
+        ] {
+            let ev = key_event(NSEventType::KeyDown, flags, chars, key_code, win_num);
+            assert!(
+                !window.performKeyEquivalent(&ev),
+                "native edit chord {chars:?} flags={flags:?} must not reach host"
+            );
+        }
+
         // Responder-chain bubbling from native subview to host must be ignored.
         let esc = key_event(
             NSEventType::KeyDown,
@@ -280,7 +374,7 @@ mod macos {
         assert_eq!(
             host.ivars().perform_key_equivalent.get(),
             0,
-            "arrow and edit key equivalents must not reach guarded host view"
+            "arrow, edit, and standard Edit chords must not reach guarded host view"
         );
         assert_eq!(
             host.ivars().key_down.get(),
@@ -305,9 +399,15 @@ mod macos {
             "arrow keys must not insert control characters into native text view, got {text_str:?}"
         );
 
-        // 2. App shortcut chords still forward to the host view even when native subview is focused.
+        // 2. App shortcut chords and F6/Shift+F6 area cycling still forward to the host view,
+        //    with `inputContext` suppressed while native still holds focus.
         let shortcuts = [
             (NSEventModifierFlags::Command, "k", 40),
+            (
+                NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+                "X",
+                7,
+            ),
             (
                 arrow_flags | NSEventModifierFlags::Command | NSEventModifierFlags::Option,
                 "\u{F702}",
@@ -319,6 +419,12 @@ mod macos {
                 124,
             ),
             (NSEventModifierFlags::Control, "\t", 48),
+            (NSEventModifierFlags::Function, "\u{F709}", 97), // F6
+            (
+                NSEventModifierFlags::Function | NSEventModifierFlags::Shift,
+                "\u{F709}",
+                97,
+            ), // Shift+F6
         ];
         for (flags, chars, key_code) in shortcuts {
             let ev = key_event(NSEventType::KeyDown, flags, chars, key_code, win_num);
@@ -326,22 +432,75 @@ mod macos {
                 window.performKeyEquivalent(&ev),
                 "app shortcut key_code={key_code} flags={flags:?} should reach host view"
             );
+            assert!(
+                host.ivars().last_input_context_was_null.get(),
+                "inputContext must be suppressed during forwarded performKeyEquivalent:"
+            );
         }
         assert_eq!(
             host.ivars().perform_key_equivalent.get(),
             u32::try_from(shortcuts.len()).expect("shortcut count"),
-            "all app shortcuts should reach host view"
+            "all app shortcuts and F6/Shift+F6 should reach host view"
         );
 
-        // 3. When the host view itself is first responder, all key events reach it normally.
+        // If GPUI declines F6 (e.g. a modal is open), `performKeyEquivalent:` returns false
+        // and `inputContext` remains null so TSM is never invoked on the native view.
+        host.reset();
+        host.ivars().pke_returns_yes.set(false);
+        let f6 = key_event(
+            NSEventType::KeyDown,
+            NSEventModifierFlags::Function,
+            "\u{F709}",
+            97,
+            win_num,
+        );
+        assert!(!window.performKeyEquivalent(&f6));
+        assert_eq!(host.ivars().perform_key_equivalent.get(), 1);
+        assert!(host.ivars().last_input_context_was_null.get());
+
+        // 3. Non-NSView firstResponder (`NSWindow` itself) does not block host.
+        assert!(
+            window.makeFirstResponder(Some(&window)),
+            "window should become first responder"
+        );
+        host.reset();
+        let up = key_event(NSEventType::KeyDown, arrow_flags, "\u{F700}", 126, win_num);
+        assert!(window.performKeyEquivalent(&up));
+        host.keyDown(&up);
+        assert_eq!(host.ivars().perform_key_equivalent.get(), 1);
+        assert_eq!(host.ivars().key_down.get(), 1);
+        assert!(
+            !host.ivars().last_input_context_was_null.get(),
+            "inputContext must not be suppressed when no native subview holds focus"
+        );
+
+        // 4. Sibling native view outside `host` does not block `host`.
+        assert!(
+            window.makeFirstResponder(Some(&sibling_text)),
+            "sibling text view should become first responder"
+        );
+        host.reset();
+        assert!(window.performKeyEquivalent(&up));
+        host.keyDown(&up);
+        assert_eq!(host.ivars().perform_key_equivalent.get(), 1);
+        assert_eq!(host.ivars().key_down.get(), 1);
+        assert!(
+            !host.ivars().last_input_context_was_null.get(),
+            "inputContext must not be suppressed when a sibling outside host holds focus"
+        );
+
+        // 5. When the host view itself is first responder, all key events and inputContext work normally.
         assert!(
             window.makeFirstResponder(Some(&host)),
             "host view should become first responder"
         );
         host.reset();
 
-        let up = key_event(NSEventType::KeyDown, arrow_flags, "\u{F700}", 126, win_num);
         assert!(window.performKeyEquivalent(&up));
+        assert!(
+            !host.ivars().last_input_context_was_null.get(),
+            "host must see its real inputContext when host itself is first responder"
+        );
         host.keyDown(&up);
         host.keyUp(&key_event(
             NSEventType::KeyUp,
