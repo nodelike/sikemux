@@ -78,6 +78,7 @@ fn close_parents(core: &Arc<Core>, project: &str) {
         return;
     }
     let mut notices = Vec::new();
+    let mut cancelled_triggers = Vec::new();
     for id in closing {
         let changes = Changes {
             status: Some(CardStatus::Done),
@@ -86,12 +87,18 @@ fn close_parents(core: &Arc<Core>, project: &str) {
         };
         let by = By::Auto("Board");
         match change_in(core, &mut state, project, &by, id, changes) {
-            Ok((_, sent)) => notices.extend(sent),
+            Ok((_, sent, cancelled)) => {
+                notices.extend(sent);
+                cancelled_triggers.extend(cancelled);
+            }
             Err(error) => eprintln!("sikemux core: the board did not close #{id}: {error}"),
         }
     }
     core.boards().save(&mut state, project);
     drop(state);
+    if !cancelled_triggers.is_empty() {
+        (core.board_above().triggers_cancel_ids)(core, &cancelled_triggers);
+    }
     send_notices(core, notices);
 }
 
@@ -112,6 +119,7 @@ fn close_checked(core: &Arc<Core>, project: &str) {
     }
     let mut notices = Vec::new();
     let mut closed = Vec::new();
+    let mut cancelled_triggers = Vec::new();
     for (id, title, commit) in closing {
         let changes = Changes {
             status: Some(CardStatus::Done),
@@ -122,8 +130,9 @@ fn close_checked(core: &Arc<Core>, project: &str) {
             ..Changes::default()
         };
         match change_in(core, &mut state, project, &By::Auto("Board"), id, changes) {
-            Ok((_, sent)) => {
+            Ok((_, sent, cancelled)) => {
                 notices.extend(sent);
+                cancelled_triggers.extend(cancelled);
                 closed.push((id, title, commit));
             }
             Err(error) => eprintln!("sikemux core: the board did not close #{id}: {error}"),
@@ -131,6 +140,9 @@ fn close_checked(core: &Arc<Core>, project: &str) {
     }
     core.boards().save(&mut state, project);
     drop(state);
+    if !cancelled_triggers.is_empty() {
+        (core.board_above().triggers_cancel_ids)(core, &cancelled_triggers);
+    }
     send_notices(core, notices);
     for (id, title, commit) in closed {
         (core.board_above().chief_card_closed)(core, project, id, &title, &commit);

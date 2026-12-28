@@ -139,6 +139,14 @@ struct Trigger {
     cloud_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scope_id: Option<String>,
+    /// True when this trigger is a WorkWait chaser bound to `(work_project, work_id)` that
+    /// prompts `agent_id` rather than launching a Standing Work run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    wait_chaser: bool,
+    /// Hard remaining fire budget for bounded repeating triggers (e.g. WorkWait chasers).
+    /// When `Some(n)`, `take_due` decrements on each fire and drops the trigger once it hits 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remaining_fires: Option<u32>,
 }
 
 fn is_zero(count: &u32) -> bool {
@@ -155,7 +163,7 @@ impl Trigger {
     }
 
     fn is_work_bound(&self) -> bool {
-        self.work_id.is_some() && self.work_project.is_some()
+        self.work_id.is_some() && self.work_project.is_some() && !self.wait_chaser
     }
 
     fn is_project_scoped(&self) -> bool {

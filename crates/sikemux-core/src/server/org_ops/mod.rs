@@ -1399,46 +1399,98 @@ fn scopes_for_readonly_ctx(ctx: &OrgReadonlyChiefCtx, canonical_org: &str) -> Ve
     scopes
 }
 
+/// Resolves the canonical org ID and allowed StakeholderIndex scopes for a registered project
+/// folder. Fails closed (empty scopes) if `folder` is not a registered workspace project.
+pub(crate) fn scopes_for_folder(core: &Core, folder: &str) -> (Option<String>, Vec<String>) {
+    let Some(project) = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|p| p.path == Path::new(folder))
+    else {
+        return (None, Vec::new());
+    };
+    let raw_org_id = project
+        .org_project
+        .as_ref()
+        .filter(|l| l.is_active())
+        .map(|l| l.org_id.clone())
+        .or_else(|| space_org_for_project(core, &project).map(|(oid, _)| oid));
+    let canonical_org = raw_org_id
+        .as_deref()
+        .map(|oid| crate::server::shares::canonical_org_id(core, oid));
+    let mut scopes = Vec::new();
+    if let Some(ref oid) = canonical_org {
+        scopes.push(StakeholderIndex::org_scope(oid));
+    }
+    let proj_scope = StakeholderIndex::project_scope(&project.path.to_string_lossy());
+    if !scopes.contains(&proj_scope) {
+        scopes.push(proj_scope);
+    }
+    (canonical_org, scopes)
+}
+
 fn scopes_for_request(
     core: &Core,
     request: &HarnessRequest,
-) -> (Option<String>, Vec<String>, String) {
-    let mut scopes = Vec::new();
-    let mut org_id: Option<String> = None;
-    if let Some(agent_id) = request.agent_id.as_deref() {
-        if let Some(ctx) = org_readonly_chief_for(core, agent_id) {
-            org_id = Some(ctx.org_id.clone());
-            scopes.push(StakeholderIndex::org_scope(&ctx.org_id));
-        } else if let Some(project) = core
-            .workspaces()
-            .projects()
-            .into_iter()
-            .find(|p| p.path.to_string_lossy() == request.project)
-        {
-            if let Some(link) = project.org_project.as_ref().filter(|l| l.is_active()) {
-                org_id = Some(link.org_id.clone());
-                scopes.push(StakeholderIndex::org_scope(&link.org_id));
-            } else if let Some((oid, _)) = space_org_for_project(core, &project) {
-                org_id = Some(oid.clone());
-                scopes.push(StakeholderIndex::org_scope(&oid));
-            }
-        }
-    }
-    let project = if request.project.trim().is_empty() {
-        "default".to_owned()
-    } else {
-        core.workspaces()
-            .project_of(Path::new(request.project.trim()))
+) -> Result<(Option<String>, Vec<String>, String), String> {
+    let agent_id = require_agent_id(request)?;
+    // Strictly bind to the caller's registered workspace project — never trust untrusted
+    // `request.project` (caller cwd) to hop across orgs or projects.
+    let registered_project = core
+        .workspaces()
+        .agents()
+        .into_iter()
+        .find(|a| a.id == agent_id)
+        .and_then(|agent| {
+            core.workspaces()
+                .projects()
+                .into_iter()
+                .find(|p| p.id == agent.project)
+        })
+        .or_else(|| {
+            let folder = core.names().get(&agent_id)?.project;
+            core.workspaces()
+                .projects()
+                .into_iter()
+                .find(|p| p.path == Path::new(&folder))
+        });
+
+    let Some(project) = registered_project else {
+        return Err(
+            "Calling agent is not bound to a registered project; cannot access stakeholder scopes."
+                .to_owned(),
+        );
     };
-    let proj_scope = StakeholderIndex::project_scope(&project);
+
+    let raw_org_id = org_readonly_chief_for(core, &agent_id)
+        .map(|ctx| ctx.org_id)
+        .or_else(|| {
+            project
+                .org_project
+                .as_ref()
+                .filter(|l| l.is_active())
+                .map(|l| l.org_id.clone())
+        })
+        .or_else(|| space_org_for_project(core, &project).map(|(oid, _)| oid));
+
+    let canonical_org = raw_org_id
+        .as_deref()
+        .map(|oid| crate::server::shares::canonical_org_id(core, oid));
+
+    let mut scopes = Vec::new();
+    if let Some(ref oid) = canonical_org {
+        scopes.push(StakeholderIndex::org_scope(oid));
+    }
+    let proj_scope = StakeholderIndex::project_scope(&project.path.to_string_lossy());
     if !scopes.contains(&proj_scope) {
         scopes.push(proj_scope.clone());
     }
-    let default_write_scope = org_id
+    let default_write_scope = canonical_org
         .as_deref()
         .map(StakeholderIndex::org_scope)
         .unwrap_or(proj_scope);
-    (org_id, scopes, default_write_scope)
+    Ok((canonical_org, scopes, default_write_scope))
 }
 
 fn handle_contacts_op(
@@ -1499,7 +1551,9 @@ fn handle_contacts_op(
                 .get("scope")
                 .and_then(Value::as_str)
                 .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
+                None => default_write_scope,
                 Some("project") | Some("workspace") => scopes
                     .iter()
                     .find(|s| s.starts_with("project:"))
@@ -1510,7 +1564,11 @@ fn handle_contacts_op(
                     .find(|s| s.starts_with("org:"))
                     .map(String::as_str)
                     .ok_or_else(|| "No org scope is active for this workspace.".to_owned())?,
-                _ => default_write_scope,
+                Some(other) => {
+                    return Err(format!(
+                        "Invalid `scope` `{other}`. Use `org`, `project`, or `workspace`."
+                    ));
+                }
             };
             let input = ExternalContactUpsert::from_params(&request.params)?;
             let contact = index.upsert_contact(write_scope, input)?;
@@ -1547,14 +1605,13 @@ pub(crate) async fn tool_contacts(
     core: &Arc<Core>,
     request: &HarnessRequest,
 ) -> Result<Value, String> {
-    let _agent_id = require_agent_id(request)?;
     let op = request
         .params
         .get("op")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("list");
-    let (org_id, scopes, default_write_scope) = scopes_for_request(core, request);
+    let (org_id, scopes, default_write_scope) = scopes_for_request(core, request)?;
     handle_contacts_op(
         core,
         request,
@@ -1687,8 +1744,9 @@ pub(crate) async fn tool_project_access(
         }
         "contacts" => {
             let ctx = require_org_readonly_chief(core, request)?;
-            let scopes = scopes_for_readonly_ctx(&ctx, &ctx.org_id);
-            let default_write_scope = StakeholderIndex::org_scope(&ctx.org_id);
+            let canonical_org = crate::server::shares::canonical_org_id(core, &ctx.org_id);
+            let scopes = scopes_for_readonly_ctx(&ctx, &canonical_org);
+            let default_write_scope = StakeholderIndex::org_scope(&canonical_org);
             let subop = request
                 .params
                 .get("contactOp")
@@ -1698,7 +1756,7 @@ pub(crate) async fn tool_project_access(
             return handle_contacts_op(
                 core,
                 request,
-                Some(&ctx.org_id),
+                Some(&canonical_org),
                 &scopes,
                 &default_write_scope,
                 subop,
@@ -1707,33 +1765,34 @@ pub(crate) async fn tool_project_access(
         "set_metadata" => {
             let ctx = require_org_readonly_chief(core, request)?;
             require_clean_taint(core, &ctx.agent_id, "org.project.access.set_metadata")?;
+            let canonical_org = crate::server::shares::canonical_org_id(core, &ctx.org_id);
             let patch = StakeholderMetaPatch::from_params(&request.params)?;
             let index = core.org_ops().stakeholders();
-            if let Some(group_id) = request
+            if let Some(raw_group_id) = request
                 .params
                 .get("groupId")
                 .and_then(Value::as_str)
-                .map(bare_id)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
             {
-                let meta = index.set_group_meta(&ctx.org_id, group_id, patch);
+                let group_id = stakeholders::validate_entity_id("groupId", raw_group_id)?;
+                let meta = index.set_group_meta(&canonical_org, &group_id, patch)?;
                 return Ok(json!({
-                    "orgId": ctx.org_id,
-                    "stakeholderId": stakeholders::opaque_group_id(group_id),
+                    "orgId": canonical_org,
+                    "stakeholderId": stakeholders::opaque_group_id(&group_id),
                     "metadata": meta,
                 }));
             }
-            if let Some(member_id) = request
+            if let Some(raw_member_id) = request
                 .params
                 .get("memberId")
                 .and_then(Value::as_str)
-                .map(bare_id)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
             {
-                let meta = index.set_member_meta(&ctx.org_id, member_id, patch);
+                let member_id = stakeholders::validate_entity_id("memberId", raw_member_id)?;
+                let meta = index.set_member_meta(&canonical_org, &member_id, patch)?;
                 return Ok(json!({
-                    "orgId": ctx.org_id,
-                    "stakeholderId": stakeholders::opaque_member_id(member_id),
+                    "orgId": canonical_org,
+                    "stakeholderId": stakeholders::opaque_member_id(&member_id),
                     "metadata": meta,
                 }));
             }
@@ -2250,7 +2309,9 @@ mod tests {
             "delegateTo": "member:usr_legal_2"
         }))
         .unwrap();
-        let saved_group = index.set_group_meta("org_1", "group:grp_legal", g_patch);
+        let saved_group = index
+            .set_group_meta("org_1", "group:grp_legal", g_patch)
+            .unwrap();
         assert_eq!(
             saved_group.focus.as_deref(),
             Some("Vendor redlines & annual renewals")
@@ -2272,7 +2333,7 @@ mod tests {
             "owns": ["Annual pricing changes"]
         }))
         .unwrap();
-        index.set_member_meta("org_1", "usr_1", m_patch);
+        index.set_member_meta("org_1", "usr_1", m_patch).unwrap();
 
         let raw_members = vec![
             json!({
@@ -2579,5 +2640,402 @@ mod tests {
             "task.wait",
             &json!({ "op": "delegate" })
         ));
+    }
+
+    #[tokio::test]
+    async fn audit_cross_org_and_project_isolation_in_contacts_and_labels() {
+        use crate::server::workspace::{
+            add_project, new_agent, set_spaces, update_project, AddProjectParams,
+            AddProjectParamsExt, SpacesParams, UpdateProjectParams,
+        };
+        use crate::server::workspace_state::WorkspaceParts;
+        use crate::server::ServerCore;
+        use sikemux_wire::protocol::PermissionMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let alpha_dir = dir.path().join("proj-alpha");
+        let beta_dir = dir.path().join("proj-beta");
+        let evil_dir = dir.path().join("unregistered-evil");
+        std::fs::create_dir_all(&alpha_dir).unwrap();
+        std::fs::create_dir_all(&beta_dir).unwrap();
+        std::fs::create_dir_all(&evil_dir).unwrap();
+
+        let core = Arc::new(Core::new(Default::default(), None).unwrap());
+        set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![
+                    SpaceInfo {
+                        id: "space-alpha".into(),
+                        name: "Alpha Corp".into(),
+                        icon: "briefcase".into(),
+                        browser_profile: None,
+                        org_id: Some("org-alpha".into()),
+                        chief: None,
+                        overlap_spaces: Vec::new(),
+                    },
+                    SpaceInfo {
+                        id: "space-beta".into(),
+                        name: "Beta Corp".into(),
+                        icon: "briefcase".into(),
+                        browser_profile: None,
+                        org_id: Some("org-beta".into()),
+                        chief: None,
+                        overlap_spaces: Vec::new(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let proj_alpha = add_project(&core, AddProjectParams::at(alpha_dir))
+            .await
+            .unwrap();
+        update_project(
+            &core,
+            UpdateProjectParams::space(proj_alpha.id.clone(), Some("space-alpha".into())),
+        )
+        .unwrap();
+
+        let proj_beta = add_project(&core, AddProjectParams::at(beta_dir))
+            .await
+            .unwrap();
+        update_project(
+            &core,
+            UpdateProjectParams::space(proj_beta.id.clone(), Some("space-beta".into())),
+        )
+        .unwrap();
+
+        core.workspaces()
+            .put_agent(new_agent(
+                "agent-alpha".into(),
+                "claude".into(),
+                proj_alpha.id.clone(),
+                proj_alpha.path.clone(),
+                PermissionMode::default(),
+            ))
+            .unwrap();
+        core.workspaces()
+            .put_agent(new_agent(
+                "agent-beta".into(),
+                "claude".into(),
+                proj_beta.id.clone(),
+                proj_beta.path.clone(),
+                PermissionMode::default(),
+            ))
+            .unwrap();
+
+        // Agent Beta creates a confidential contact in Beta's org.
+        let beta_create = HarnessRequest {
+            id: "req-beta-upsert".into(),
+            project: proj_beta.path.to_string_lossy().into_owned(),
+            agent_id: Some("agent-beta".into()),
+            method: "stakeholder.contacts".into(),
+            params: json!({
+                "op": "upsert",
+                "displayLabel": "Beta Secret Counsel",
+                "email": "secret@beta-law.com"
+            }),
+        };
+        let beta_contact = tool_contacts(&core, &beta_create).await.unwrap();
+        let beta_contact_id = beta_contact["contact"]["id"].as_str().unwrap().to_owned();
+
+        // Agent Alpha spoofs `request.project = proj_beta` (and `/evil`): MUST stay pinned to Alpha!
+        let spoof_list = HarnessRequest {
+            id: "req-alpha-spoof-list".into(),
+            project: proj_beta.path.to_string_lossy().into_owned(),
+            agent_id: Some("agent-alpha".into()),
+            method: "stakeholder.contacts".into(),
+            params: json!({ "op": "list" }),
+        };
+        let alpha_list = tool_contacts(&core, &spoof_list).await.unwrap();
+        assert_eq!(alpha_list["count"], 0);
+
+        // Agent Alpha cannot get, resolve, or delete Beta's contact even when spoofing project path.
+        for op in ["get", "resolve"] {
+            let req = HarnessRequest {
+                id: format!("req-alpha-{op}"),
+                project: proj_beta.path.to_string_lossy().into_owned(),
+                agent_id: Some("agent-alpha".into()),
+                method: "stakeholder.contacts".into(),
+                params: json!({ "op": op, "contactId": beta_contact_id }),
+            };
+            assert!(
+                tool_contacts(&core, &req).await.is_err(),
+                "Alpha must not {op} Beta's contact"
+            );
+        }
+        let spoof_delete = HarnessRequest {
+            id: "req-alpha-del".into(),
+            project: proj_beta.path.to_string_lossy().into_owned(),
+            agent_id: Some("agent-alpha".into()),
+            method: "stakeholder.contacts".into(),
+            params: json!({ "op": "delete", "contactId": beta_contact_id }),
+        };
+        let del_res = tool_contacts(&core, &spoof_delete).await.unwrap();
+        assert_eq!(del_res["deleted"], false);
+
+        // Invalid scope values are rejected.
+        let bad_scope = HarnessRequest {
+            id: "req-bad-scope".into(),
+            project: proj_alpha.path.to_string_lossy().into_owned(),
+            agent_id: Some("agent-alpha".into()),
+            method: "stakeholder.contacts".into(),
+            params: json!({
+                "op": "upsert",
+                "scope": "org:org-beta",
+                "displayLabel": "Injected"
+            }),
+        };
+        assert!(tool_contacts(&core, &bad_scope).await.is_err());
+
+        // Unregistered agent fails closed even if passing a registered project cwd.
+        let unreg_req = HarnessRequest {
+            id: "req-unreg".into(),
+            project: proj_beta.path.to_string_lossy().into_owned(),
+            agent_id: Some("ghost-agent".into()),
+            method: "stakeholder.contacts".into(),
+            params: json!({ "op": "list" }),
+        };
+        assert!(tool_contacts(&core, &unreg_req).await.is_err());
+
+        // Scoped `display_label_for_ref` never leaks across orgs or projects.
+        let canonical_beta = crate::server::shares::canonical_org_id(&core, "org-beta");
+        core.org_ops().stakeholders().cache_member_from_raw(
+            &canonical_beta,
+            &json!({ "id": "usr_beta", "name": "Beta Exec", "email": "exec@beta.io" }),
+        );
+        let (alpha_org, alpha_scopes) =
+            scopes_for_folder(&core, &proj_alpha.path.to_string_lossy());
+        let (beta_org, beta_scopes) = scopes_for_folder(&core, &proj_beta.path.to_string_lossy());
+        assert!(core
+            .org_ops()
+            .stakeholders()
+            .display_label_for_ref(alpha_org.as_deref(), &alpha_scopes, &beta_contact_id)
+            .is_none());
+        assert!(core
+            .org_ops()
+            .stakeholders()
+            .display_label_for_ref(alpha_org.as_deref(), &alpha_scopes, "member:usr_beta")
+            .is_none());
+        assert_eq!(
+            core.org_ops()
+                .stakeholders()
+                .display_label_for_ref(beta_org.as_deref(), &beta_scopes, &beta_contact_id)
+                .as_deref(),
+            Some("Beta Secret Counsel")
+        );
+        assert_eq!(
+            core.org_ops()
+                .stakeholders()
+                .display_label_for_ref(beta_org.as_deref(), &beta_scopes, "member:usr_beta")
+                .as_deref(),
+            Some("Beta Exec")
+        );
+        // Unregistered folder fails closed.
+        let (evil_org, evil_scopes) = scopes_for_folder(&core, &evil_dir.to_string_lossy());
+        assert!(evil_org.is_none());
+        assert!(evil_scopes.is_empty());
+    }
+
+    #[test]
+    fn audit_member_pii_sanitization_and_org_meta_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = StakeholderIndex::new(Some(dir.path()));
+
+        // SSO display names containing raw email addresses must be sanitized in `name`,
+        // `displayName`, `displayLabel`, and group member summaries.
+        let raw_members = vec![
+            json!({
+                "id": "usr_sso1",
+                "name": "sso.only@corp.io",
+                "displayName": "sso.only@corp.io",
+                "role": "member"
+            }),
+            json!({
+                "id": "usr_sso2",
+                "name": "Dana Brooks <dana.brooks@corp.io>",
+                "displayName": "Dana Brooks (dana.brooks@corp.io)",
+                "role": "admin"
+            }),
+        ];
+        let raw_teams = vec![json!({
+            "id": "grp_sec",
+            "name": "Security",
+            "members": ["usr_sso1", "usr_sso2"]
+        })];
+        let (groups, members) =
+            build_directory_enrichment(&index, "org_1", &raw_teams, &raw_members);
+        let dump = serde_json::to_string(&json!({ "groups": groups, "members": members })).unwrap();
+        assert!(
+            !dump.contains("sso.only@corp.io"),
+            "raw email leaked: {dump}"
+        );
+        assert!(
+            !dump.contains("dana.brooks@corp.io"),
+            "raw email leaked: {dump}"
+        );
+        assert_eq!(members[0]["displayLabel"], "Member usr_sso1");
+        assert_eq!(members[0]["name"], "Member usr_sso1");
+        assert_eq!(members[1]["displayLabel"], "Dana Brooks");
+        assert_eq!(members[1]["name"], "Dana Brooks");
+
+        // Invalid groupId / memberId characters and lengths are rejected.
+        let patch = StakeholderMetaPatch::from_params(&json!({ "focus": "Infra" })).unwrap();
+        assert!(index
+            .set_group_meta("org_1", "../escape", patch.clone())
+            .is_err());
+        assert!(index
+            .set_group_meta("org_1", "has space", patch.clone())
+            .is_err());
+        assert!(index
+            .set_member_meta("org_1", "alice@acme.com", patch.clone())
+            .is_err());
+        let long_id = "a".repeat(129);
+        assert!(index
+            .set_member_meta("org_1", &long_id, patch.clone())
+            .is_err());
+
+        // Enforce per-org metadata cap (500 entries) while still allowing updates/clears.
+        for i in 0..500 {
+            index
+                .set_group_meta("org_cap", &format!("grp_{i}"), patch.clone())
+                .unwrap();
+        }
+        assert!(index
+            .set_group_meta("org_cap", "grp_500_overflow", patch.clone())
+            .is_err());
+        // Updating existing entry succeeds.
+        let update_patch =
+            StakeholderMetaPatch::from_params(&json!({ "focus": "Updated" })).unwrap();
+        assert!(index
+            .set_group_meta("org_cap", "grp_0", update_patch)
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn audit_external_chat_taint_and_untrusted_taint_guards() {
+        use crate::server::workspace::{
+            add_project, new_agent, AddProjectParams, AddProjectParamsExt,
+        };
+        use crate::server::workspace_state::WorkspaceParts;
+        use crate::server::ServerCore;
+        use sikemux_wire::protocol::PermissionMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("proj-taint");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let core = Arc::new(Core::new(Default::default(), None).unwrap());
+        let project = add_project(&core, AddProjectParams::at(proj_dir))
+            .await
+            .unwrap();
+        let folder = project.path.to_string_lossy().into_owned();
+        core.workspaces()
+            .put_agent(new_agent(
+                "agent-ext".into(),
+                "claude".into(),
+                project.id.clone(),
+                project.path.clone(),
+                PermissionMode::default(),
+            ))
+            .unwrap();
+        core.workspaces()
+            .put_agent(new_agent(
+                "agent-untrusted".into(),
+                "claude".into(),
+                project.id.clone(),
+                project.path.clone(),
+                PermissionMode::default(),
+            ))
+            .unwrap();
+
+        // External A2A ChatTaint hard-blocks both `stakeholder.*` and `task.wait`.
+        core.space().taint().mark_external_chat(
+            "agent-ext",
+            crate::server::space::taint::ExternalChatTaint {
+                scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+                org_id: "peer-org".into(),
+                project_scope: folder.clone(),
+                bound_folder: folder.clone(),
+                thread_id: "thread-1".into(),
+                peer_member: "member:peer_1".into(),
+                marked_at: 1,
+            },
+        );
+        assert!(core
+            .space()
+            .taint()
+            .check_external_chat_tool(
+                "agent-ext",
+                &folder,
+                "stakeholder.contacts",
+                &json!({ "op": "list" })
+            )
+            .is_err());
+        assert!(core
+            .space()
+            .taint()
+            .check_external_chat_tool(
+                "agent-ext",
+                &folder,
+                "stakeholder.contacts",
+                &json!({ "op": "upsert" })
+            )
+            .is_err());
+        assert!(core
+            .space()
+            .taint()
+            .check_external_chat_tool(
+                "agent-ext",
+                &folder,
+                "task.wait",
+                &json!({ "op": "list", "task": 1 })
+            )
+            .is_err());
+        assert!(core
+            .space()
+            .taint()
+            .check_external_chat_tool(
+                "agent-ext",
+                &folder,
+                "task.wait",
+                &json!({ "op": "add", "task": 1 })
+            )
+            .is_err());
+
+        // Untrusted-taint guard blocks mutating `task.wait` and `stakeholder.contacts` writes.
+        core.space()
+            .taint()
+            .mark_untrusted("agent-untrusted", "webhook");
+        for op in ["add", "settle", "delegate", "chase"] {
+            let req = HarnessRequest {
+                id: format!("req-tw-{op}"),
+                project: folder.clone(),
+                agent_id: Some("agent-untrusted".into()),
+                method: "task.wait".into(),
+                params: json!({ "op": op, "task": 1 }),
+            };
+            let err = crate::server::work::tool_task_wait(&core, &req)
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("untrusted-taint guard"),
+                "expected taint block for {op}, got: {err}"
+            );
+        }
+        for op in ["upsert", "delete"] {
+            let req = HarnessRequest {
+                id: format!("req-sc-{op}"),
+                project: folder.clone(),
+                agent_id: Some("agent-untrusted".into()),
+                method: "stakeholder.contacts".into(),
+                params: json!({ "op": op, "displayLabel": "X", "contactId": "contact:c_1" }),
+            };
+            let err = tool_contacts(&core, &req).await.unwrap_err();
+            assert!(
+                err.contains("untrusted-taint guard"),
+                "expected taint block for contacts.{op}, got: {err}"
+            );
+        }
     }
 }

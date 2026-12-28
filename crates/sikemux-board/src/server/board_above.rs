@@ -90,6 +90,8 @@ pub struct BoardAbove {
     pub work_triggers: fn(&Core, &str, u64) -> Vec<ChatTrigger>,
     /// Auto-pauses (without deleting) all triggers bound to `(project, work_id)` and returns how many paused.
     pub work_pause_triggers: fn(&Core, &str, u64) -> u32,
+    /// Cancels specific trigger IDs (used when wait barriers settle, asks resolve, or cards close/drop).
+    pub triggers_cancel_ids: fn(&Core, &[u64]),
     /// Count of pending suggested playbook rules for `(project, work_id)`.
     pub work_rule_suggestion_count: fn(&Core, &str, u64) -> u32,
     /// An agent recorded a decision itself: its chat shows it, with Overrule.

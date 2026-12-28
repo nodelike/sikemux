@@ -244,7 +244,9 @@ impl Triggers {
         let mut count: u32 = 0;
         let mut next_at: Option<u64> = None;
         for trigger in &state.triggers {
-            if trigger.work_project.as_deref() == Some(project) && trigger.work_id == Some(work_id)
+            if !trigger.wait_chaser
+                && trigger.work_project.as_deref() == Some(project)
+                && trigger.work_id == Some(work_id)
             {
                 count = count.saturating_add(1);
                 if !trigger.rests() {
@@ -259,7 +261,9 @@ impl Triggers {
 
     pub(crate) fn for_work(&self, project: &str, work_id: u64) -> Vec<ChatTrigger> {
         self.shown_where(|trigger| {
-            trigger.work_project.as_deref() == Some(project) && trigger.work_id == Some(work_id)
+            !trigger.wait_chaser
+                && trigger.work_project.as_deref() == Some(project)
+                && trigger.work_id == Some(work_id)
         })
     }
 
@@ -592,7 +596,23 @@ impl Triggers {
                 return false;
             }
             let late = now.saturating_sub(due) > LATE_GRACE_MS;
-            let next = next_after(&trigger.when, due, now);
+            let budget_exhausted = match trigger.remaining_fires {
+                Some(0) => return false,
+                Some(1) => {
+                    trigger.remaining_fires = Some(0);
+                    true
+                }
+                Some(rem) => {
+                    trigger.remaining_fires = Some(rem - 1);
+                    false
+                }
+                None => false,
+            };
+            let next = if budget_exhausted {
+                None
+            } else {
+                next_after(&trigger.when, due, now)
+            };
             let last = next.is_none();
             if trigger.check.is_some() {
                 looking.push(trigger.id);

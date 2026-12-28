@@ -94,16 +94,22 @@ pub fn on_ask_answered(core: &Core, project: &str, card_id: Option<u64>, ask_id:
     };
     let mut changed = false;
     let mut matched_cards = Vec::new();
+    let mut cancelled_trigger_ids = Vec::new();
     let now = epoch_ms();
     for card in &mut board.cards {
         let targeted = card_id == Some(card.id);
         let had_ask = card.active_asks.iter().any(|existing| existing == ask_id);
-        let (barrier_changed, _) = barriers::settle_ask_in_card_barriers(
+        let (barrier_changed, cancelled) = barriers::settle_ask_in_card_barriers(
             card,
             ask_id,
             sikemux_view::work::WaitParticipantStatus::Settled,
             now,
         );
+        for tid in cancelled {
+            if !cancelled_trigger_ids.contains(&tid) {
+                cancelled_trigger_ids.push(tid);
+            }
+        }
         if !targeted && !had_ask && !barrier_changed {
             continue;
         }
@@ -148,6 +154,9 @@ pub fn on_ask_answered(core: &Core, project: &str, card_id: Option<u64>, ask_id:
         core.boards().save(&mut state, project);
     }
     drop(state);
+    if !cancelled_trigger_ids.is_empty() {
+        (core.board_above().triggers_cancel_ids)(core, &cancelled_trigger_ids);
+    }
     for work_id in matched_cards {
         let _ = core
             .boards()
@@ -170,16 +179,22 @@ pub fn on_ask_withdrawn(core: &Core, project: &str, card_id: Option<u64>, ask_id
     };
     let mut changed = false;
     let mut matched_cards = Vec::new();
+    let mut cancelled_trigger_ids = Vec::new();
     let now = epoch_ms();
     for card in &mut board.cards {
         let targeted = card_id == Some(card.id);
         let had_ask = card.active_asks.iter().any(|existing| existing == ask_id);
-        let (barrier_changed, _) = barriers::settle_ask_in_card_barriers(
+        let (barrier_changed, cancelled) = barriers::settle_ask_in_card_barriers(
             card,
             ask_id,
             sikemux_view::work::WaitParticipantStatus::Cancelled,
             now,
         );
+        for tid in cancelled {
+            if !cancelled_trigger_ids.contains(&tid) {
+                cancelled_trigger_ids.push(tid);
+            }
+        }
         if !targeted && !had_ask && !barrier_changed {
             continue;
         }
@@ -217,6 +232,9 @@ pub fn on_ask_withdrawn(core: &Core, project: &str, card_id: Option<u64>, ask_id
         core.boards().save(&mut state, project);
     }
     drop(state);
+    if !cancelled_trigger_ids.is_empty() {
+        (core.board_above().triggers_cancel_ids)(core, &cancelled_trigger_ids);
+    }
     for work_id in matched_cards {
         let _ = core.boards().working_state.record_ask_watermark(
             &key,

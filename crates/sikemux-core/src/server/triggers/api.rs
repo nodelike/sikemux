@@ -308,6 +308,8 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             timezone,
             cloud_id,
             scope_id,
+            wait_chaser: false,
+            remaining_fires: None,
         };
         state.triggers.push(trigger.clone());
         Ok(trigger)
@@ -492,6 +494,8 @@ pub(crate) async fn add_own(
             timezone,
             cloud_id,
             scope_id,
+            wait_chaser: false,
+            remaining_fires: None,
         };
         state.triggers.push(trigger.clone());
         Ok(trigger)
@@ -511,22 +515,39 @@ pub(crate) async fn add_own(
 }
 
 /// Schedules a bounded repeating chaser trigger for a [`sikemux_view::work::WorkWaitBarrier`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn schedule_wait_chaser(
     core: &Core,
     agent_id: &str,
+    work_project: &str,
+    work_id: u64,
     title: String,
     prompt: String,
     remind_after_secs: u64,
+    max_reminders: u32,
 ) -> Result<u64, String> {
     if !(MIN_EVERY_SECONDS..=MAX_AHEAD_SECONDS).contains(&remind_after_secs) {
         return Err(format!(
             "remindAfterSecs must be between {MIN_EVERY_SECONDS} and {MAX_AHEAD_SECONDS}"
         ));
     }
+    if max_reminders == 0 {
+        return Err("maxReminders must be at least 1".to_owned());
+    }
     let now = epoch_ms();
     let title = own_title(Some(&title), &prompt);
     let next_at = now.saturating_add(remind_after_secs.saturating_mul(1000));
     let added = core.triggers().change(|state| {
+        let own = state
+            .triggers
+            .iter()
+            .filter(|trigger| trigger.prompts(agent_id))
+            .count();
+        if own >= MAX_PER_AGENT {
+            return Err(format!(
+                "It already has {MAX_PER_AGENT} triggers; remove one first"
+            ));
+        }
         if state.triggers.len() >= MAX_TRIGGERS {
             return Err(format!("This host already holds {MAX_TRIGGERS} triggers"));
         }
@@ -535,8 +556,8 @@ pub(crate) fn schedule_wait_chaser(
             id: state.next_id,
             agent_id: agent_id.to_owned(),
             board: None,
-            work_project: None,
-            work_id: None,
+            work_project: Some(work_project.to_owned()),
+            work_id: Some(work_id),
             title,
             prompt,
             when: TriggerWhen::Every {
@@ -560,6 +581,8 @@ pub(crate) fn schedule_wait_chaser(
             timezone: Some(cloud::detect_local_iana_timezone()),
             cloud_id: None,
             scope_id: None,
+            wait_chaser: true,
+            remaining_fires: Some(max_reminders),
         };
         state.triggers.push(trigger.clone());
         Ok(trigger)
