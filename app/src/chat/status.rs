@@ -804,7 +804,7 @@ pub(super) fn trouble(
         .then(|| chat_account(bench, agent, failure))
         .flatten();
     let maker = match account {
-        Some(account) => crate::accounts::label(bench, account).into(),
+        Some(account) => crate::accounts::label(bench, account),
         None => turn_line::maker(&agent.provider, cx),
     };
     let verify_at = failure.and_then(|failure| failure.verify_at.clone());
