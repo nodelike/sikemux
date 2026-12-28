@@ -77,8 +77,9 @@ impl super::super::plugins::Plugins for FakeAwsPlugins {
         _params: Value,
     ) -> super::super::plugins::Answer<'a, Value> {
         let authed = self.signed_in.load(std::sync::atomic::Ordering::SeqCst);
+        let expected = self.manifest.id.clone();
         Box::pin(async move {
-            if plugin == "sikemux.aws" && method == "status" {
+            if plugin == expected && method == "status" {
                 Ok(json!({
                     "configured": authed,
                     "ok": authed,
@@ -844,4 +845,217 @@ async fn add_account_card_ignores_passive_ready_and_completes_on_added_account_s
             .any(|text| text.contains("The person added an account for Codex on temple")),
         "expected remote add-account wakeup, got: {remote_mail:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn follow_up_prompt_keeps_sign_in_card_open_until_signed_in_or_dismissed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::super::plugins::{Manifest, Provided};
+    use super::super::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use super::super::{socket, ServerConfig};
+    use crate::server::chat::Origin;
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_fold::ChatEventKind;
+    use sikemux_view::chat::ChatPart;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let manifest: Manifest = serde_json::from_value(json!({
+        "id": "sikemux.atlassian",
+        "name": "Atlassian",
+        "accountMethods": ["signInWithBrowser"]
+    }))
+    .unwrap();
+    let fake = Box::leak(Box::new(FakeAwsPlugins {
+        manifest,
+        signed_in: AtomicBool::new(false),
+    }));
+    let config = ServerConfig {
+        data_dir: Some(dir.path().to_owned()),
+        plugins: Some(Provided(fake)),
+        ..ServerConfig::new(std::path::PathBuf::new())
+    };
+    let core = Core::built(config, socket::not_listening(), 0).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+
+    let agent_id = "agent-atlassian";
+    let draft = json!({
+        "id": agent_id,
+        "provider": "claude",
+        "project": project.id,
+        "cwd": project.path,
+        "title": "Atlassian demo",
+        "permissionMode": "auto",
+    });
+    core.workspaces()
+        .put_agent_draft(draft.as_object().cloned().unwrap())
+        .unwrap();
+
+    let launch = ChatLaunch {
+        agent_id: agent_id.to_owned(),
+        provider: "claude".to_owned(),
+        program: std::path::PathBuf::from("/nonexistent/agent"),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        cwd: repo,
+        permission_mode: PermissionMode::Bypass,
+        model: None,
+        model_provider: None,
+        effort: None,
+        resume_id: None,
+        mcp_servers: Vec::new(),
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let chat = core
+        .chats()
+        .insert(&core, launch, Origin::default(), None)
+        .unwrap()
+        .chat;
+    chat.mark_ready(ChatStart {
+        session_id: "ses-atlassian-1".to_owned(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+
+    let visible_cards = || -> Vec<SignInCard> {
+        let page = chat.feed.history(chat.feed.id(), u64::MAX, 20).unwrap();
+        page.rows
+            .iter()
+            .flat_map(|row| {
+                row.parts.iter().enumerate().filter(|(at, _)| {
+                    row.fold
+                        .as_ref()
+                        .is_none_or(|fold| fold.shown.contains(&(*at as u64)))
+                })
+            })
+            .filter_map(|(_, part)| match part {
+                ChatPart::AgentNotice { notice, .. } => notice.sign_in.as_deref().cloned(),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Turn 1: agent calls sign_in for Atlassian and finishes its turn.
+    chat.feed.emit(
+        ChatEventKind::Prompt,
+        json!({ "text": "Connect Atlassian", "paths": [] }),
+    );
+    chat.feed.emit(ChatEventKind::TurnStarted, json!({}));
+    let request = HarnessRequest {
+        id: "1".into(),
+        method: "plugins.signin".into(),
+        params: json!({
+            "connectors": ["atlassian"],
+            "why": "access Jira and Confluence for the SwishX demo"
+        }),
+        agent_id: Some(agent_id.into()),
+        project: project.path.to_string_lossy().into_owned(),
+    };
+    let shown = tool(&core, &request).await.unwrap();
+    assert_eq!(shown["shown"], json!(true));
+    chat.feed.emit(
+        ChatEventKind::TurnCompleted,
+        json!({ "stopReason": "end_turn" }),
+    );
+
+    let (initial_card, _) = waiting(&core, agent_id).expect("card must be open after tool call");
+    assert!(initial_card.open());
+    assert!(!initial_card.skipped);
+    assert_eq!(visible_cards(), vec![initial_card.clone()]);
+
+    // User sends a follow-up prompt before clicking Sign in.
+    chief::person_wrote(&core, agent_id);
+    super::super::messages::person_wrote(&core, agent_id);
+    chat.feed.emit(
+        ChatEventKind::Prompt,
+        json!({
+            "text": "This would help SwishX admins who are giving demo clients like today.",
+            "paths": []
+        }),
+    );
+    chat.feed.emit(ChatEventKind::TurnStarted, json!({}));
+    chat.feed.emit(
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": "ses-atlassian-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m-followup",
+                "content": { "type": "text", "text": "Got it, still ready whenever you sign in." }
+            }
+        }),
+    );
+    chat.feed.emit(
+        ChatEventKind::TurnCompleted,
+        json!({ "stopReason": "end_turn" }),
+    );
+
+    // Card must remain pending and actionable in both core state and folded transcript.
+    let (still_open, _) =
+        waiting(&core, agent_id).expect("follow-up prompt must not cancel pending sign_in card");
+    assert_eq!(still_open.id, initial_card.id);
+    assert!(still_open.open());
+    assert!(!still_open.skipped);
+    assert_eq!(still_open.connectors[0].state, SignInState::Waiting);
+    let shown_after_prompt = visible_cards();
+    assert_eq!(shown_after_prompt.len(), 1);
+    assert_eq!(shown_after_prompt[0].id, initial_card.id);
+    assert!(!shown_after_prompt[0].skipped);
+    assert_eq!(
+        shown_after_prompt[0].connectors[0].state,
+        SignInState::Waiting
+    );
+
+    // Clicking Sign in AFTER the follow-up prompt still completes and updates the card in place.
+    fake.signed_in.store(true, Ordering::SeqCst);
+    moved(&core, "sikemux.atlassian", None);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if waiting(&core, agent_id).is_none()
+                && visible_cards().first().is_some_and(SignInCard::done)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sign-in after follow-up prompt must update card in place to SignedIn");
+
+    let shown_after_sign_in = visible_cards();
+    assert_eq!(shown_after_sign_in.len(), 1);
+    assert_eq!(shown_after_sign_in[0].id, initial_card.id);
+    assert!(shown_after_sign_in[0].done());
+    assert!(!shown_after_sign_in[0].skipped);
+    assert_eq!(
+        shown_after_sign_in[0].connectors[0].state,
+        SignInState::SignedIn
+    );
+
+    // Explicit Dismiss still transitions a pending card to skipped ("Did not sign in to ...").
+    fake.signed_in.store(false, Ordering::SeqCst);
+    let second = tool(&core, &request).await.unwrap();
+    assert_eq!(second["shown"], json!(true));
+    let (second_card, _) = waiting(&core, agent_id).expect("second card open");
+    dismiss(
+        &core,
+        &SignInCardParams {
+            id: second_card.id.clone(),
+        },
+    );
+    assert!(waiting(&core, agent_id).is_none());
+    let dismissed = visible_cards()
+        .into_iter()
+        .find(|card| card.id == second_card.id)
+        .expect("dismissed card stays in transcript");
+    assert!(dismissed.skipped);
+    assert!(!dismissed.open());
 }
