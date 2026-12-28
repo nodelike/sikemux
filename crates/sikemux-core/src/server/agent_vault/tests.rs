@@ -3336,3 +3336,296 @@ async fn agent_readable_document_tier_enforces_opt_in_and_strictly_blocks_secret
     .iter()
     .any(|row| row.tool == "vault.read" && row.status == VaultAuditStatus::Denied));
 }
+
+#[tokio::test]
+async fn vault_read_enforces_org_scope_isolation_org_taint_and_extracted_private_key_block() {
+    use super::record_read_taint;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use sikemux_calls::org_catalog::{GitPermission, ProjectAccessSource, ProjectRole};
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+    use sikemux_view::org_catalog::{OrgProjectLink, OrgSyncState};
+    use sikemux_view::workspace::org_project_identity;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    let personal_dir = dir.path().join("personal-proj");
+    let org_a_dir = dir.path().join("org-a-proj");
+    let org_b_dir = dir.path().join("org-b-proj");
+    for p in [&data, &personal_dir, &org_a_dir, &org_b_dir] {
+        std::fs::create_dir_all(p).expect("mkdir");
+    }
+
+    let core = test_core(Some(&data));
+    core.account().stand_in(AccountInfo {
+        name: Some("Tester".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![
+            AccountOrg {
+                id: "org-alpha".into(),
+                name: "Alpha".into(),
+                role: OrgRole::Admin,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            },
+            AccountOrg {
+                id: "org-beta".into(),
+                name: "Beta".into(),
+                role: OrgRole::Admin,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            },
+        ],
+    });
+
+    let _personal_proj = add_project(&core, AddProjectParams::at(personal_dir.clone()))
+        .await
+        .expect("personal proj");
+    let org_a_proj = add_project(&core, AddProjectParams::at(org_a_dir.clone()))
+        .await
+        .expect("org a proj");
+    let org_b_proj = add_project(&core, AddProjectParams::at(org_b_dir.clone()))
+        .await
+        .expect("org b proj");
+
+    let make_link = |org_id: &str, op_id: &str| OrgProjectLink {
+        org_id: org_id.into(),
+        org_name: None,
+        org_logo: None,
+        org_project_id: op_id.into(),
+        slug: op_id.into(),
+        role: ProjectRole::Contributor,
+        can_write: true,
+        can_manage: false,
+        can_approve_production: false,
+        git_permission: GitPermission::Write,
+        org_sync_state: OrgSyncState::Active,
+        execution_policy: None,
+        access_source: Some(ProjectAccessSource::Direct),
+        via_break_glass: false,
+        vault_epoch: Some(1),
+        last_synced_at: Some(100),
+        paused: false,
+        discoverable: false,
+    };
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for p in projects.iter_mut() {
+                if p.id == org_a_proj.id {
+                    p.identity = Some(org_project_identity("org-alpha", "op-a"));
+                    p.org_project = Some(make_link("org-alpha", "op-a"));
+                } else if p.id == org_b_proj.id {
+                    p.identity = Some(org_project_identity("org-beta", "op-b"));
+                    p.org_project = Some(make_link("org-beta", "op-b"));
+                }
+            }
+            Ok(())
+        })
+        .expect("mutate projects");
+
+    let personal_doc = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Personal Flight".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![VaultFieldInput {
+                key: "pnr".into(),
+                label: "PNR".into(),
+                kind: VaultFieldKind::Text,
+                sensitive: false,
+                value: Some("PERS123".into()),
+                op_ref: None,
+            }],
+            document: Some(VaultDocumentInput {
+                filename: "flight.txt".into(),
+                mime_type: Some("text/plain".into()),
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(b"Personal itinerary")),
+            }),
+            subtitle: None,
+            agent_readable: Some(true),
+        },
+    )
+    .expect("upsert personal doc");
+
+    let org_a_doc = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Alpha GST Certificate".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Org {
+                org_id: "org-alpha".into(),
+                org_name: Some("Alpha".into()),
+            },
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![VaultFieldInput {
+                key: "gstin".into(),
+                label: "GSTIN".into(),
+                kind: VaultFieldKind::Text,
+                sensitive: false,
+                value: Some("29ALPHA1234F1Z5".into()),
+                op_ref: None,
+            }],
+            document: Some(VaultDocumentInput {
+                filename: "gst.txt".into(),
+                mime_type: Some("text/plain".into()),
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(b"Alpha Corp GST")),
+            }),
+            subtitle: None,
+            agent_readable: Some(true),
+        },
+    )
+    .expect("upsert org alpha doc");
+
+    // P0-1: Personal project CANNOT read Org Alpha doc.
+    let err_p_to_org = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r1".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", org_a_doc.id) }),
+            project: personal_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-personal".into()),
+        },
+    )
+    .await
+    .expect_err("personal caller must not read org vault doc");
+    assert!(err_p_to_org.contains("org scope"));
+
+    // P0-1: Org Alpha project CANNOT read Personal doc.
+    let err_org_to_p = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r2".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", personal_doc.id) }),
+            project: org_a_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-alpha".into()),
+        },
+    )
+    .await
+    .expect_err("org caller must not read personal vault doc");
+    assert!(err_org_to_p.contains("personal vault document"));
+
+    // P0-1: Org Beta project CANNOT read Org Alpha doc.
+    let err_b_to_a = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r3".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", org_a_doc.id) }),
+            project: org_b_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-beta".into()),
+        },
+    )
+    .await
+    .expect_err("org beta caller must not read org alpha doc");
+    assert!(err_b_to_a.contains("org scope"));
+
+    // P0-1: Org Alpha project CAN read Org Alpha doc, setting read_orgs + read_private
+    // WITHOUT setting read_personal_vault.
+    let ok_a = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r4".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", org_a_doc.id) }),
+            project: org_a_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-alpha-ok".into()),
+        },
+    )
+    .await
+    .expect("org alpha caller reads org alpha doc");
+    assert_eq!(ok_a["scope"]["kind"], "org");
+    assert_eq!(ok_a["scope"]["orgId"], "org-alpha");
+    let alpha_taint = core.space().taint().state("agent-alpha-ok");
+    assert!(alpha_taint.read_private);
+    assert!(!alpha_taint.read_personal_vault);
+    assert!(alpha_taint.read_orgs.iter().any(|o| o == "org-alpha"));
+
+    // P0-2: record_read_taint applies the same org/personal taint for remote mesh responses.
+    record_read_taint(&core, "agent-remote-worker", &ok_a);
+    let remote_taint = core.space().taint().state("agent-remote-worker");
+    assert!(remote_taint.read_private);
+    assert!(!remote_taint.read_personal_vault);
+    assert!(remote_taint.read_orgs.iter().any(|o| o == "org-alpha"));
+
+    // P1-1: Private key hidden inside compressed DOCX attachment is caught on extracted text!
+    let docx_path = dir.path().join("sneaky-key.docx");
+    sikemux_pages::office::write_docx(
+        &docx_path,
+        &sikemux_pages::office::DocxWriteRequest {
+            title: Some("Notes".into()),
+            subtitle: None,
+            author: None,
+            markdown: None,
+            sections: vec![sikemux_pages::office::DocxSection::Paragraph {
+                text: "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
+                    .into(),
+                bold: false,
+                italic: false,
+            }],
+        },
+    )
+    .expect("write sneaky docx");
+    let docx_bytes = std::fs::read(&docx_path).expect("read sneaky docx");
+    let sneaky_doc = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Compressed Key Doc".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![],
+            document: Some(VaultDocumentInput {
+                filename: "notes.docx".into(),
+                mime_type: Some(
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                        .into(),
+                ),
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(&docx_bytes)),
+            }),
+            subtitle: None,
+            agent_readable: Some(true),
+        },
+    )
+    .expect("upsert compressed docx");
+
+    let key_err = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r5".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", sneaky_doc.id) }),
+            project: personal_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-key-check".into()),
+        },
+    )
+    .await
+    .expect_err("private key inside compressed docx must be refused");
+    assert!(key_err.contains("private key"));
+}

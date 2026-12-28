@@ -14,11 +14,53 @@ use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 
+fn is_single_normal_component(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn agent_scoped_temp_roots(core: &Core, agent_id: Option<&str>) -> Vec<PathBuf> {
+    let Some(agent_id) = agent_id.filter(|id| is_single_normal_component(id)) else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    let mut push_agent_dir = |parent_path: PathBuf| {
+        if let Ok(parent) = sikemux_process::files::real_path(&parent_path) {
+            if let Ok(agent_dir) = sikemux_process::files::real_path(parent.join(agent_id)) {
+                if agent_dir.is_dir()
+                    && agent_dir.starts_with(&parent)
+                    && agent_dir != parent
+                    && !roots.contains(&agent_dir)
+                {
+                    roots.push(agent_dir);
+                }
+            }
+        }
+    };
+    if let Some(data_dir) = core
+        .config()
+        .data_dir
+        .clone()
+        .or_else(sikemux_process::paths::data_dir)
+    {
+        push_agent_dir(data_dir.join(sikemux_process::files::AGENT_TEMP_DIR));
+    }
+    if let Some(short_parent) = sikemux_process::files::short_agent_temp_parent() {
+        push_agent_dir(short_parent);
+    }
+    roots
+}
+
+/// Resolves and confines a document read path. Returns `(real_path, in_project_roots)`.
+/// Never grants blanket global `/tmp` or `$TMPDIR` access across agents/orgs; outside the project
+/// repo only the calling agent's own temp folder (and, for non-org personal callers, the host's
+/// held browser downloads folder `cache_dir/desk-downloads`) is readable, and reads outside the
+/// project taint the session as untrusted.
 fn resolve_confined_read_path(
     core: &Core,
     request: &HarnessRequest,
     raw_path: &str,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, bool), String> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("path must name an existing document file".into());
@@ -37,13 +79,12 @@ fn resolve_confined_read_path(
         .and_then(|id| core.space().taint().external_chat(id))
         .map(|taint| taint.bound_folder);
 
-    let mut allowed_roots: Vec<PathBuf> = if let Some(ref bound) = external_bound {
+    let mut project_roots: Vec<PathBuf> = if let Some(ref bound) = external_bound {
         let real = sikemux_process::files::real_path(bound)
             .map_err(|error| format!("bound project folder is unavailable: {error}"))?;
         vec![real]
     } else {
-        let mut roots =
-            sikemux_pages::allowed_local_roots(&request.project, request.agent_id.as_deref(), true);
+        let mut roots = sikemux_pages::allowed_local_roots(&request.project, None, false);
         if let Some(cwd) = request
             .agent_id
             .as_deref()
@@ -56,22 +97,38 @@ fn resolve_confined_read_path(
                 }
             }
         }
-        if let Some(data_dir) = core
-            .config()
-            .data_dir
-            .clone()
-            .or_else(sikemux_process::paths::data_dir)
-        {
-            let downloads = data_dir.join("downloads");
-            if let Ok(real_dl) = sikemux_process::files::real_path(&downloads) {
-                if !roots.contains(&real_dl) {
-                    roots.push(real_dl);
+        roots
+    };
+    project_roots.retain(|root| !root.as_os_str().is_empty());
+
+    let mut extra_untrusted_roots: Vec<PathBuf> = Vec::new();
+    if external_bound.is_none() {
+        for temp_dir in agent_scoped_temp_roots(core, request.agent_id.as_deref()) {
+            if !project_roots.contains(&temp_dir) && !extra_untrusted_roots.contains(&temp_dir) {
+                extra_untrusted_roots.push(temp_dir);
+            }
+        }
+        let caller_org = crate::server::shares::project_org(core, Path::new(&request.project))
+            .or_else(|| {
+                request
+                    .agent_id
+                    .as_deref()
+                    .and_then(|id| core.workspaces().agent(id))
+                    .and_then(|agent| crate::server::shares::project_org(core, &agent.cwd))
+            });
+        if caller_org.is_none() && !core.host_mode().is_org_shed() {
+            if let Some(cache_dir) = sikemux_process::paths::cache_dir() {
+                let downloads = cache_dir.join("desk-downloads");
+                if let Ok(real_dl) = sikemux_process::files::real_path(&downloads) {
+                    if !project_roots.contains(&real_dl)
+                        && !extra_untrusted_roots.contains(&real_dl)
+                    {
+                        extra_untrusted_roots.push(real_dl);
+                    }
                 }
             }
         }
-        roots
-    };
-    allowed_roots.retain(|root| !root.as_os_str().is_empty());
+    }
 
     let candidate = if expanded.is_absolute() {
         expanded
@@ -90,16 +147,21 @@ fn resolve_confined_read_path(
     if !real.is_file() {
         return Err(format!("{} is not a regular file", real.display()));
     }
-    if !allowed_roots.iter().any(|root| real.starts_with(root)) {
+    let in_project = project_roots.iter().any(|root| real.starts_with(root));
+    if !in_project
+        && !extra_untrusted_roots
+            .iter()
+            .any(|root| real.starts_with(root))
+    {
         return Err(
-            "document path must resolve inside the project, temp, or Sikemux downloads folder"
+            "document path must resolve inside the project, this agent's temp folder, or desk downloads"
                 .into(),
         );
     }
-    Ok(real)
+    Ok((real, in_project))
 }
 
-fn resolve_format(path: &Path, explicit: Option<&str>) -> Result<DocumentFormat, String> {
+fn resolve_read_format(path: &Path, explicit: Option<&str>) -> Result<DocumentFormat, String> {
     let from_param = match explicit.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Some(DocumentFormat::from_ext(raw).ok_or_else(|| {
             format!("unsupported document format '{raw}' (use xlsx, docx, or pdf)")
@@ -120,14 +182,42 @@ fn resolve_format(path: &Path, explicit: Option<&str>) -> Result<DocumentFormat,
     }
 }
 
+fn resolve_write_format(path: &Path, explicit: Option<&str>) -> Result<DocumentFormat, String> {
+    let from_path = DocumentFormat::from_path(path)
+        .ok_or_else(|| "document output path must end with .xlsx or .docx".to_owned())?;
+    if !matches!(from_path, DocumentFormat::Xlsx | DocumentFormat::Docx) {
+        return Err(
+            "PDF writing is handled by page_export_pdf (WebKit vector PDF from HTML/Markdown or a browser tab); doc_write supports .xlsx and .docx"
+                .into(),
+        );
+    }
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let explicit_fmt = DocumentFormat::from_ext(raw)
+            .ok_or_else(|| format!("unsupported document format '{raw}' (use xlsx or docx)"))?;
+        if explicit_fmt != from_path {
+            return Err(format!(
+                "format '{}' does not match file extension '{}'",
+                explicit_fmt.as_str(),
+                from_path.as_str()
+            ));
+        }
+    }
+    Ok(from_path)
+}
+
 pub(super) async fn tool_read(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let params = &request.params;
     let raw_path = params
         .get("path")
         .and_then(Value::as_str)
         .ok_or("path is required")?;
-    let path = resolve_confined_read_path(core, request, raw_path)?;
-    let format = resolve_format(&path, params.get("format").and_then(Value::as_str))?;
+    let (path, in_project) = resolve_confined_read_path(core, request, raw_path)?;
+    if !in_project {
+        if let Some(agent_id) = request.agent_id.as_deref() {
+            core.space().taint().mark_untrusted(agent_id, "doc.read");
+        }
+    }
+    let format = resolve_read_format(&path, params.get("format").and_then(Value::as_str))?;
 
     let sheet = params
         .get("sheet")
@@ -208,7 +298,7 @@ pub(super) async fn tool_write(
         raw_path,
         "document output",
     )?;
-    let format = resolve_format(&dest, params.get("format").and_then(Value::as_str))?;
+    let format = resolve_write_format(&dest, params.get("format").and_then(Value::as_str))?;
 
     match format {
         DocumentFormat::Xlsx => {

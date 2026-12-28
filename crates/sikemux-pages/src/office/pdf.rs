@@ -17,6 +17,13 @@ const MAX_STREAM_DECODED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOTAL_DECODED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_OBJECT_COUNT: usize = 100_000;
 const MAX_RECURSION_DEPTH: usize = 32;
+const MAX_FILTER_CHAIN: usize = 8;
+const MAX_XOBJECT_INVOCATIONS: usize = 2_000;
+const MAX_CONTENT_SEGMENTS: usize = 4_096;
+const MAX_CONTENT_OPS: usize = 500_000;
+const MAX_EXTRACTED_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CMAP_LINES: usize = 65_536;
+const MAX_CMAP_MAPPINGS: usize = 65_536;
 const DEFAULT_CHAR_LIMIT: usize = 32_000;
 const MAX_CHAR_LIMIT: usize = 200_000;
 
@@ -84,7 +91,7 @@ pub struct PdfReadResult {
 
 pub fn read_pdf(path: &Path, options: &PdfReadOptions) -> Result<PdfReadResult, String> {
     let meta = std::fs::metadata(path).map_err(|error| format!("could not stat PDF: {error}"))?;
-    if meta.len() as usize > MAX_PDF_BYTES {
+    if meta.len() > MAX_PDF_BYTES as u64 {
         return Err(format!(
             "PDF exceeds size limit ({} bytes > {MAX_PDF_BYTES})",
             meta.len()
@@ -123,26 +130,35 @@ pub fn read_pdf_bytes(bytes: &[u8], options: &PdfReadOptions) -> Result<PdfReadR
         .unwrap_or(page_count.max(1))
         .min(page_count);
 
-    let mut pages = Vec::new();
+    let mut raw_pages = Vec::new();
     let mut combined = String::new();
     for (idx, page_entry) in page_refs.iter().enumerate() {
         let page_num = idx + 1;
         if page_num < start_idx || (page_count > 0 && page_num > end_idx) {
             continue;
         }
+        if doc.extracted_text_bytes >= MAX_EXTRACTED_TEXT_BYTES
+            || doc.content_ops >= MAX_CONTENT_OPS
+        {
+            break;
+        }
         let text = doc.extract_page_text(page_entry);
         if !combined.is_empty() && !text.is_empty() {
             combined.push_str("\n\n");
         }
         combined.push_str(&text);
-        pages.push(PdfPageText {
+        raw_pages.push(PdfPageText {
             page: page_num,
             text,
         });
     }
 
     let limit = options.limit.clamp(1, MAX_CHAR_LIMIT);
-    let (sliced, total_chars, truncated) = slice_chars(&combined, options.offset, limit);
+    let (sliced, total_chars, mut truncated) = slice_chars(&combined, options.offset, limit);
+    if doc.extracted_text_bytes >= MAX_EXTRACTED_TEXT_BYTES || doc.content_ops >= MAX_CONTENT_OPS {
+        truncated = true;
+    }
+    let pages = bound_pdf_pages(&raw_pages, options.offset, limit);
 
     Ok(PdfReadResult {
         format: "pdf",
@@ -155,6 +171,49 @@ pub fn read_pdf_bytes(bytes: &[u8], options: &PdfReadOptions) -> Result<PdfReadR
         text: sliced,
         pages,
     })
+}
+
+fn bound_pdf_pages(pages: &[PdfPageText], offset: usize, limit: usize) -> Vec<PdfPageText> {
+    if offset == 0 && pages.iter().map(|p| p.text.chars().count()).sum::<usize>() <= limit {
+        return pages.to_vec();
+    }
+    let mut skip = offset;
+    let mut remaining = limit;
+    let mut out = Vec::new();
+    let mut had_non_empty = false;
+    for page in pages {
+        if remaining == 0 {
+            break;
+        }
+        if had_non_empty && !page.text.is_empty() {
+            if skip >= 2 {
+                skip -= 2;
+            } else {
+                let sep_take = (2 - skip).min(remaining);
+                skip = 0;
+                remaining = remaining.saturating_sub(sep_take);
+            }
+        }
+        if !page.text.is_empty() {
+            had_non_empty = true;
+        }
+        if remaining == 0 {
+            break;
+        }
+        let plen = page.text.chars().count();
+        if skip >= plen {
+            skip -= plen;
+            continue;
+        }
+        let slice: String = page.text.chars().skip(skip).take(remaining).collect();
+        skip = 0;
+        remaining = remaining.saturating_sub(slice.chars().count());
+        out.push(PdfPageText {
+            page: page.page,
+            text: slice,
+        });
+    }
+    out
 }
 
 pub fn pdf_bytes_to_text(bytes: &[u8], max_chars: usize) -> Result<(String, bool), String> {
@@ -244,6 +303,10 @@ struct ParsedPdf {
     info: Option<PdfObj>,
     encrypted: bool,
     decoded_budget: usize,
+    xobject_invocations: usize,
+    content_segments: usize,
+    content_ops: usize,
+    extracted_text_bytes: usize,
     font_cache: HashMap<String, FontDecoder>,
 }
 
@@ -312,6 +375,10 @@ impl ParsedPdf {
             info,
             encrypted,
             decoded_budget: 0,
+            xobject_invocations: 0,
+            content_segments: 0,
+            content_ops: 0,
+            extracted_text_bytes: 0,
             font_cache: HashMap::new(),
         };
 
@@ -510,7 +577,10 @@ impl ParsedPdf {
     }
 
     fn collect_content_bytes(&mut self, obj: &PdfObj, out: &mut Vec<u8>, depth: usize) {
-        if depth >= MAX_RECURSION_DEPTH {
+        if depth >= MAX_RECURSION_DEPTH
+            || self.content_segments >= MAX_CONTENT_SEGMENTS
+            || out.len() >= MAX_STREAM_DECODED_BYTES
+        {
             return;
         }
         let resolved = match obj {
@@ -522,15 +592,27 @@ impl ParsedPdf {
         };
         match resolved {
             PdfObj::Stream { dict, data } => {
+                self.content_segments = self.content_segments.saturating_add(1);
                 if let Ok(decoded) = self.decode_stream(&dict, &data) {
-                    if !out.is_empty() {
+                    if !out.is_empty() && out.len() < MAX_STREAM_DECODED_BYTES {
                         out.push(b'\n');
                     }
-                    out.extend_from_slice(&decoded);
+                    let room = MAX_STREAM_DECODED_BYTES.saturating_sub(out.len());
+                    if room > 0 {
+                        let take = decoded.len().min(room);
+                        if let Some(slice) = decoded.get(..take) {
+                            out.extend_from_slice(slice);
+                        }
+                    }
                 }
             }
             PdfObj::Array(items) => {
                 for item in items {
+                    if self.content_segments >= MAX_CONTENT_SEGMENTS
+                        || out.len() >= MAX_STREAM_DECODED_BYTES
+                    {
+                        break;
+                    }
                     self.collect_content_bytes(&item, out, depth + 1);
                 }
             }
@@ -545,7 +627,10 @@ impl ParsedPdf {
         depth: usize,
         out: &mut String,
     ) {
-        if depth >= MAX_RECURSION_DEPTH {
+        if depth >= MAX_RECURSION_DEPTH
+            || self.content_ops >= MAX_CONTENT_OPS
+            || self.extracted_text_bytes >= MAX_EXTRACTED_TEXT_BYTES
+        {
             return;
         }
         let fonts = self.build_font_map(resources);
@@ -560,6 +645,12 @@ impl ParsedPdf {
         let mut text_x: Option<f64> = None;
 
         while pos < stream.len() {
+            if self.content_ops >= MAX_CONTENT_OPS
+                || self.extracted_text_bytes >= MAX_EXTRACTED_TEXT_BYTES
+            {
+                break;
+            }
+            self.content_ops = self.content_ops.saturating_add(1);
             skip_ws_and_comments(stream, &mut pos);
             if pos >= stream.len() {
                 break;
@@ -582,6 +673,7 @@ impl ParsedPdf {
                 pos += 1;
                 continue;
             }
+            let out_len_before = out.len();
             match op.as_str() {
                 "true" | "false" => operands.push(PdfObj::Bool),
                 "null" => operands.push(PdfObj::Null),
@@ -720,13 +812,22 @@ impl ParsedPdf {
                     operands.clear();
                 }
             }
+            let added = out.len().saturating_sub(out_len_before);
+            if added > 0 {
+                self.extracted_text_bytes = self.extracted_text_bytes.saturating_add(added);
+            }
         }
     }
 
     fn interpret_form_xobject(&mut self, obj_ref: &PdfObj, depth: usize, out: &mut String) {
-        if depth >= MAX_RECURSION_DEPTH {
+        if depth >= MAX_RECURSION_DEPTH
+            || self.xobject_invocations >= MAX_XOBJECT_INVOCATIONS
+            || self.content_ops >= MAX_CONTENT_OPS
+            || self.extracted_text_bytes >= MAX_EXTRACTED_TEXT_BYTES
+        {
             return;
         }
+        self.xobject_invocations = self.xobject_invocations.saturating_add(1);
         let resolved = match obj_ref {
             PdfObj::Ref(num, _) => self.objects.get(num).cloned(),
             other => Some(other.clone()),
@@ -852,12 +953,40 @@ impl ParsedPdf {
         decoder
     }
 
+    fn stream_budget_cap(&self) -> Result<usize, String> {
+        let remaining = MAX_TOTAL_DECODED_BYTES.saturating_sub(self.decoded_budget);
+        let cap = remaining.min(MAX_STREAM_DECODED_BYTES);
+        if cap == 0 {
+            return Err("PDF decompressed stream budget exceeded".into());
+        }
+        Ok(cap)
+    }
+
+    fn charge_decoded_budget(&mut self, len: usize) -> Result<(), String> {
+        let cap = self.stream_budget_cap()?;
+        if len > cap {
+            return Err("PDF decoded stream exceeds size limit".into());
+        }
+        self.decoded_budget = self.decoded_budget.saturating_add(len);
+        Ok(())
+    }
+
     fn decode_stream(
         &mut self,
         dict: &BTreeMap<String, PdfObj>,
         raw: &[u8],
     ) -> Result<Vec<u8>, String> {
         let filters = self.extract_filters(dict);
+        if filters.len() > MAX_FILTER_CHAIN {
+            return Err(format!(
+                "PDF stream filter chain exceeds limit ({} > {MAX_FILTER_CHAIN})",
+                filters.len()
+            ));
+        }
+        if filters.is_empty() {
+            self.charge_decoded_budget(raw.len())?;
+            return Ok(raw.to_vec());
+        }
         let parms = self.extract_decode_parms(dict);
         let mut current = raw.to_vec();
         for (idx, filter) in filters.iter().enumerate() {
@@ -867,8 +996,18 @@ impl ParsedPdf {
                     let inflated = self.inflate_capped(&current)?;
                     apply_flate_predictor(&inflated, parm)?
                 }
-                "ASCIIHexDecode" | "AHx" => decode_ascii_hex(&current),
-                "ASCII85Decode" | "A85" => decode_ascii85(&current)?,
+                "ASCIIHexDecode" | "AHx" => {
+                    let cap = self.stream_budget_cap()?;
+                    let decoded = decode_ascii_hex(&current, cap)?;
+                    self.decoded_budget = self.decoded_budget.saturating_add(decoded.len());
+                    decoded
+                }
+                "ASCII85Decode" | "A85" => {
+                    let cap = self.stream_budget_cap()?;
+                    let decoded = decode_ascii85(&current, cap)?;
+                    self.decoded_budget = self.decoded_budget.saturating_add(decoded.len());
+                    decoded
+                }
                 other => return Err(format!("unsupported PDF stream filter: {other}")),
             };
         }
@@ -876,11 +1015,7 @@ impl ParsedPdf {
     }
 
     fn inflate_capped(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
-        let remaining = MAX_TOTAL_DECODED_BYTES.saturating_sub(self.decoded_budget);
-        let cap = remaining.min(MAX_STREAM_DECODED_BYTES);
-        if cap == 0 {
-            return Err("PDF decompressed stream budget exceeded".into());
-        }
+        let cap = self.stream_budget_cap()?;
         let mut out = Vec::new();
         let mut zlib = ZlibDecoder::new(data).take((cap + 1) as u64);
         if zlib.read_to_end(&mut out).is_err() {
@@ -1004,10 +1139,20 @@ fn decode_text_bytes(bytes: &[u8], decoder: Option<&FontDecoder>, out: &mut Stri
 fn parse_tounicode_cmap(data: &[u8], decoder: &mut FontDecoder) {
     let text = String::from_utf8_lossy(data);
     let mut lines = text.lines();
+    let mut line_count = 0usize;
+    let mut mapping_count = 0usize;
     while let Some(line) = lines.next() {
+        line_count += 1;
+        if line_count > MAX_CMAP_LINES || mapping_count >= MAX_CMAP_MAPPINGS {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.ends_with("beginbfchar") {
             for inner in lines.by_ref() {
+                line_count += 1;
+                if line_count > MAX_CMAP_LINES || mapping_count >= MAX_CMAP_MAPPINGS {
+                    break;
+                }
                 let t = inner.trim();
                 if t.starts_with("endbfchar") {
                     break;
@@ -1015,10 +1160,15 @@ fn parse_tounicode_cmap(data: &[u8], decoder: &mut FontDecoder) {
                 let hexes = extract_hex_tokens(t);
                 if let (Some(src), Some(dst)) = (hexes.first(), hexes.get(1)) {
                     insert_cmap_mapping(decoder, src, &decode_utf16be_hex(dst));
+                    mapping_count += 1;
                 }
             }
         } else if trimmed.ends_with("beginbfrange") {
             for inner in lines.by_ref() {
+                line_count += 1;
+                if line_count > MAX_CMAP_LINES || mapping_count >= MAX_CMAP_MAPPINGS {
+                    break;
+                }
                 let t = inner.trim();
                 if t.starts_with("endbfrange") {
                     break;
@@ -1045,6 +1195,9 @@ fn parse_tounicode_cmap(data: &[u8], decoder: &mut FontDecoder) {
                 let is_two_byte = start_hex.len() > 2;
                 if t.contains('[') {
                     for (offset, target_hex) in hexes.iter().skip(2).enumerate() {
+                        if mapping_count >= MAX_CMAP_MAPPINGS {
+                            break;
+                        }
                         let code = start_code + offset as u32;
                         if code > end_code {
                             break;
@@ -1055,12 +1208,17 @@ fn parse_tounicode_cmap(data: &[u8], decoder: &mut FontDecoder) {
                             is_two_byte,
                             decode_utf16be_hex(target_hex),
                         );
+                        mapping_count += 1;
                     }
                 } else if let Some(base_hex) = hexes.get(2) {
                     if let Ok(mut base_val) = u32::from_str_radix(base_hex, 16) {
                         for code in start_code..=end_code {
+                            if mapping_count >= MAX_CMAP_MAPPINGS {
+                                break;
+                            }
                             if let Some(ch) = char::from_u32(base_val) {
                                 insert_cmap_code(decoder, code, is_two_byte, ch.to_string());
+                                mapping_count += 1;
                             }
                             base_val = base_val.saturating_add(1);
                         }
@@ -1173,8 +1331,20 @@ fn apply_flate_predictor(
         .unwrap_or(1)
         .clamp(1, 1_000_000) as usize;
 
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
     let bpp = (colors * bpc).div_ceil(8).max(1);
-    let row_bytes = (columns * colors * bpc).div_ceil(8).max(1);
+    let row_bytes = columns
+        .checked_mul(colors)
+        .and_then(|v| v.checked_mul(bpc))
+        .map(|bits| bits.div_ceil(8).max(1))
+        .ok_or_else(|| "PDF predictor row size overflow".to_owned())?;
+    if row_bytes > MAX_STREAM_DECODED_BYTES
+        || ((10..=15).contains(&predictor) && row_bytes > data.len())
+    {
+        return Err("PDF predictor row size exceeds stream bounds".into());
+    }
 
     if predictor == 2 {
         let mut out = data.to_vec();
@@ -1251,7 +1421,7 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-fn decode_ascii_hex(data: &[u8]) -> Vec<u8> {
+fn decode_ascii_hex(data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut hi: Option<u8> = None;
     for &b in data {
@@ -1260,6 +1430,9 @@ fn decode_ascii_hex(data: &[u8]) -> Vec<u8> {
         }
         if let Some(nibble) = hex_nibble(b) {
             if let Some(first) = hi.take() {
+                if out.len() >= cap {
+                    return Err("PDF ASCIIHexDecode stream exceeds size limit".into());
+                }
                 out.push((first << 4) | nibble);
             } else {
                 hi = Some(nibble);
@@ -1267,12 +1440,15 @@ fn decode_ascii_hex(data: &[u8]) -> Vec<u8> {
         }
     }
     if let Some(first) = hi {
+        if out.len() >= cap {
+            return Err("PDF ASCIIHexDecode stream exceeds size limit".into());
+        }
         out.push(first << 4);
     }
-    out
+    Ok(out)
 }
 
-fn decode_ascii85(data: &[u8]) -> Result<Vec<u8>, String> {
+fn decode_ascii85(data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut tuple = [0u32; 5];
     let mut count = 0usize;
@@ -1287,6 +1463,9 @@ fn decode_ascii85(data: &[u8]) -> Result<Vec<u8>, String> {
             break;
         }
         if b == b'z' && count == 0 {
+            if out.len().saturating_add(4) > cap {
+                return Err("PDF ASCII85Decode stream exceeds size limit".into());
+            }
             out.extend_from_slice(&[0, 0, 0, 0]);
             continue;
         }
@@ -1298,6 +1477,9 @@ fn decode_ascii85(data: &[u8]) -> Result<Vec<u8>, String> {
         }
         count += 1;
         if count == 5 {
+            if out.len().saturating_add(4) > cap {
+                return Err("PDF ASCII85Decode stream exceeds size limit".into());
+            }
             let [a, b, c, d, e] = tuple;
             let val = a
                 .saturating_mul(85 * 85 * 85 * 85)
@@ -1310,6 +1492,9 @@ fn decode_ascii85(data: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     if count > 1 {
+        if out.len().saturating_add(count - 1) > cap {
+            return Err("PDF ASCII85Decode stream exceeds size limit".into());
+        }
         for slot in tuple.iter_mut().skip(count) {
             *slot = 84;
         }

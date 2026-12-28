@@ -716,6 +716,7 @@ fn vault_saved_domain_auto_allows_harness_navigation_with_org_isolation_and_secr
                     }],
                     document: None,
                     subtitle: None,
+                    agent_readable: None,
                 },
                 "person",
             )
@@ -736,6 +737,7 @@ fn vault_saved_domain_auto_allows_harness_navigation_with_org_isolation_and_secr
                     fields: vec![],
                     document: None,
                     subtitle: None,
+                    agent_readable: None,
                 },
                 "person",
             )
@@ -756,6 +758,7 @@ fn vault_saved_domain_auto_allows_harness_navigation_with_org_isolation_and_secr
                     fields: vec![],
                     document: None,
                     subtitle: None,
+                    agent_readable: None,
                 },
                 "person",
             )
@@ -964,4 +967,142 @@ fn vault_saved_domain_auto_allows_harness_navigation_with_org_isolation_and_secr
         })
     )
     .is_err());
+}
+
+#[tokio::test]
+async fn browser_pdf_egress_taint_and_doc_tool_security_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let project_dir = dir.path().join("proj");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let project = project_dir.to_string_lossy().into_owned();
+
+    // P0-3: browser.pdf must be gated by Lethal-Trifecta check_egress_taint.
+    let trifecta_agent = "agent-pdf-trifecta";
+    core.space()
+        .taint()
+        .mark_private(trifecta_agent, "vault:vlt_1");
+    core.space()
+        .taint()
+        .mark_untrusted(trifecta_agent, "browser.state");
+    let pdf_egress_err = check_egress_taint(
+        &core,
+        trifecta_agent,
+        "browser.pdf",
+        &json!({ "outputPath": "out.pdf", "path": "/tmp/a.html" }),
+    )
+    .expect_err("browser.pdf must be blocked under Lethal Trifecta");
+    assert!(pdf_egress_err.contains("Lethal-Trifecta"));
+
+    // P0-3: browser.pdf with `source` and no `url` MUST mark read_untrusted.
+    let pdf_agent = "agent-pdf-local-source";
+    record_taint_with_tool(
+        &core,
+        pdf_agent,
+        "browser.pdf",
+        None,
+        None,
+        Some(&json!({ "source": "/tmp/page.html", "path": "/proj/out.pdf" })),
+    );
+    assert!(core.space().taint().state(pdf_agent).read_untrusted);
+
+    // P0-2: vault.read in record_taint_with_tool records org vs personal taint accurately.
+    let vault_org_agent = "agent-vault-org-taint";
+    record_taint_with_tool(
+        &core,
+        vault_org_agent,
+        "vault.read",
+        None,
+        None,
+        Some(&json!({ "id": "vlt_org1", "scope": { "kind": "org", "orgId": "org-acme" } })),
+    );
+    let org_taint = core.space().taint().state(vault_org_agent);
+    assert!(org_taint.read_private);
+    assert!(!org_taint.read_personal_vault);
+    assert_eq!(org_taint.read_orgs, vec!["org-acme"]);
+
+    // P1-3: doc_write rejects non-.xlsx/.docx paths even when format is supplied.
+    let bad_write = doc::tool_write(
+        &core,
+        &HarnessRequest {
+            id: "dw1".into(),
+            method: "doc.write".into(),
+            params: json!({
+                "path": "evil.sh",
+                "format": "xlsx",
+                "sheets": [{ "name": "S1", "rows": [["x"]] }]
+            }),
+            project: project.clone(),
+            agent_id: Some("agent-doc".into()),
+        },
+    )
+    .await
+    .expect_err("doc_write must reject non-Office extensions even with format param");
+    assert!(bad_write.contains(".xlsx or .docx"));
+
+    // P1-5: doc_read rejects arbitrary global /tmp files (outside agent's scoped temp folder).
+    let global_tmp_dir = tempfile::tempdir().unwrap();
+    let global_docx = global_tmp_dir.path().join("other-agent.docx");
+    sikemux_pages::office::write_docx(
+        &global_docx,
+        &sikemux_pages::office::DocxWriteRequest {
+            title: Some("Other".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let global_tmp_err = doc::tool_read(
+        &core,
+        &HarnessRequest {
+            id: "dr1".into(),
+            method: "doc.read".into(),
+            params: json!({ "path": global_docx.to_string_lossy() }),
+            project: project.clone(),
+            agent_id: Some("agent-doc".into()),
+        },
+    )
+    .await
+    .expect_err("doc_read must reject global /tmp files");
+    assert!(global_tmp_err.contains("must resolve inside"));
+
+    // P1-4: doc_read inside the agent's own scoped temp dir succeeds AND marks read_untrusted!
+    let agent_tmp = sikemux_process::files::create_agent_temp_dir(Some(&data), "agent-doc")
+        .expect("agent temp dir");
+    let scoped_docx = agent_tmp.join("intake.docx");
+    sikemux_pages::office::write_docx(
+        &scoped_docx,
+        &sikemux_pages::office::DocxWriteRequest {
+            title: Some("Intake".into()),
+            sections: vec![sikemux_pages::office::DocxSection::Paragraph {
+                text: "External intake content".into(),
+                bold: false,
+                italic: false,
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!core.space().taint().state("agent-doc").read_untrusted);
+    let read_ok = doc::tool_read(
+        &core,
+        &HarnessRequest {
+            id: "dr2".into(),
+            method: "doc.read".into(),
+            params: json!({ "path": scoped_docx.to_string_lossy() }),
+            project: project.clone(),
+            agent_id: Some("agent-doc".into()),
+        },
+    )
+    .await
+    .expect("agent can read its own scoped temp dir");
+    assert!(read_ok["text"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("External intake content"));
+    assert!(
+        core.space().taint().state("agent-doc").read_untrusted,
+        "reading outside project repo must mark read_untrusted"
+    );
 }
