@@ -902,32 +902,36 @@ fn autonomy_policy_on(
     core: &Core,
     server: &ServerContext,
     raw_org_id: &str,
-) -> (Option<OrgAutonomyPolicyRecord>, bool) {
+) -> (Option<OrgAutonomyPolicyRecord>, bool, u64) {
     let reachable = server.account.orgs_policy_reachable();
-    if let Some(record) = server.account.cached_autonomy_policy(raw_org_id) {
-        return (record, reachable);
+    if let Some((record, generation)) = server.account.cached_autonomy_policy_with_gen(raw_org_id) {
+        return (record, reachable, generation);
     }
     if let (Some(owner), Some(dir)) = (server.remote.owner(), folder_for(core, server)) {
         match read_autonomy_policies_sync(&dir, &owner) {
             PolicyReadOutcome::Loaded(map) => {
                 let found = map.get(raw_org_id).cloned();
                 server.account.set_orgs_policy_corrupt(false);
-                server.account.set_autonomy_policies(map);
-                return (found, reachable);
+                let generation = server.account.set_autonomy_policies_with_gen(map);
+                return (found, reachable, generation);
             }
             PolicyReadOutcome::Missing => {
                 server.account.set_orgs_policy_corrupt(false);
-                server.account.set_autonomy_policies(HashMap::new());
-                return (None, reachable);
+                let generation = server
+                    .account
+                    .set_autonomy_policies_with_gen(HashMap::new());
+                return (None, reachable, generation);
             }
             PolicyReadOutcome::Corrupt => {
                 server.account.set_orgs_policy_corrupt(true);
-                server.account.set_autonomy_policies(HashMap::new());
-                return (None, reachable);
+                let generation = server
+                    .account
+                    .set_autonomy_policies_with_gen(HashMap::new());
+                return (None, reachable, generation);
             }
         }
     }
-    (None, reachable)
+    (None, reachable, server.account.policy_cache_gen())
 }
 
 /// Returns the cached autonomy policy record for `org_id` and whether the last org policy fetch
@@ -936,7 +940,8 @@ pub fn autonomy_policy(core: &Core, org_id: &str) -> (Option<OrgAutonomyPolicyRe
     let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
         return (None, true);
     };
-    autonomy_policy_on(core, &server, &raw_org_id)
+    let (record, reachable, _) = autonomy_policy_on(core, &server, &raw_org_id);
+    (record, reachable)
 }
 
 /// Returns the cached autonomy policy record for `org_id`, whether the owning policy server was
@@ -948,7 +953,7 @@ pub fn autonomy_policy_verified(
     let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
         return (None, true, PolicyVerification::UnsignedAllowed);
     };
-    let (record, reachable) = autonomy_policy_on(core, &server, &raw_org_id);
+    let (record, reachable, generation) = autonomy_policy_on(core, &server, &raw_org_id);
     if server.account.orgs_policy_corrupt() {
         return (
             record,
@@ -961,7 +966,6 @@ pub fn autonomy_policy_verified(
     let Some(record) = record else {
         return (None, reachable, PolicyVerification::UnsignedAllowed);
     };
-    let generation = server.account.policy_cache_gen();
     let keys = resolve_signing_keys_on(core, &server);
     let sig = if let Some(cached) =
         server
@@ -1332,5 +1336,109 @@ mod tests {
             read_autonomy_policies_sync(dir.path(), "user_1"),
             PolicyReadOutcome::Corrupt
         ));
+    }
+
+    #[test]
+    fn signature_verification_cache_rejects_stale_generation_store_after_policy_update() {
+        use std::sync::{Arc, Barrier};
+
+        let (kp, pk) = test_keypair();
+        let keys = PolicySigningKeys::new().with_key_id("acme-1", pk);
+        let now = 1_700_000_500;
+        let mut valid = OrgAutonomyPolicyRecord {
+            org_id: "org_acme".into(),
+            org_name: "Acme".into(),
+            yolo_mode: Some("allowed".into()),
+            enforce_fail_closed: true,
+            policy_version: Some(1),
+            issued_at: Some(now - 60),
+            expires_at: Some(now + 3600),
+            policy_key_id: Some("acme-1".into()),
+            synced_at: Some(now - 30),
+            ..Default::default()
+        };
+        sign_record(&mut valid, &kp);
+
+        let mut tampered = valid.clone();
+        tampered.enforce_fail_closed = false;
+
+        let account = Arc::new(super::super::Account::default());
+        account.set_policy_signing_keys(Some(keys.clone()));
+        account.set_autonomy_policies(HashMap::from([("org_acme".into(), valid.clone())]));
+
+        // Deterministic TOCTOU reproduction: Thread A snapshots (valid, gen1), Thread B swaps in
+        // tampered (bumping gen1 -> gen2 and clearing cache), then Thread A tries to store
+        // SignedValid under gen1.
+        let (snap_record, gen1) = account
+            .cached_autonomy_policy_with_gen("org_acme")
+            .expect("cached policy");
+        let snap_record = snap_record.expect("valid record");
+        let verified_v1 = verify_policy_signature(&snap_record, Some(&keys));
+        assert_eq!(verified_v1, SigVerification::SignedValid);
+
+        let gen2 = account
+            .set_autonomy_policies_with_gen(HashMap::from([("org_acme".into(), tampered.clone())]));
+        assert!(gen2 > gen1, "policy update must advance cache generation");
+
+        // Stale store for gen1 must be rejected so tampered v2 cannot be poisoned.
+        account.store_sig_verification("org_acme", gen1, Some(keys.clone()), verified_v1);
+        assert!(
+            account
+                .cached_sig_verification("org_acme", gen2, &Some(keys.clone()))
+                .is_none(),
+            "stale gen1 store must not poison gen2 cache entry"
+        );
+        assert!(
+            account
+                .cached_sig_verification("org_acme", gen1, &Some(keys.clone()))
+                .is_none(),
+            "stale gen1 store must be discarded under verified_signatures lock"
+        );
+        assert!(matches!(
+            verify_policy_signature(&tampered, Some(&keys)),
+            SigVerification::Tampered { .. }
+        ));
+
+        // Concurrent stress check: writer alternates valid <-> tampered while reader verifies
+        // through the cache; a tampered record must never observe SignedValid.
+        let barrier = Arc::new(Barrier::new(2));
+        let writer_acct = Arc::clone(&account);
+        let writer_barrier = Arc::clone(&barrier);
+        let valid_w = valid.clone();
+        let tampered_w = tampered.clone();
+        let writer = std::thread::spawn(move || {
+            writer_barrier.wait();
+            for i in 0..400 {
+                let rec = if i % 2 == 0 {
+                    valid_w.clone()
+                } else {
+                    tampered_w.clone()
+                };
+                writer_acct.set_autonomy_policies(HashMap::from([("org_acme".into(), rec)]));
+            }
+        });
+
+        barrier.wait();
+        for _ in 0..400 {
+            let Some((Some(rec), gen)) = account.cached_autonomy_policy_with_gen("org_acme") else {
+                continue;
+            };
+            let key_opt = Some(keys.clone());
+            let sig =
+                if let Some(cached) = account.cached_sig_verification("org_acme", gen, &key_opt) {
+                    cached
+                } else {
+                    let computed = verify_policy_signature(&rec, key_opt.as_ref());
+                    account.store_sig_verification("org_acme", gen, key_opt, computed.clone());
+                    computed
+                };
+            if !rec.enforce_fail_closed {
+                assert!(
+                    matches!(sig, SigVerification::Tampered { .. }),
+                    "tampered policy record must never be served as SignedValid from cache"
+                );
+            }
+        }
+        writer.join().expect("writer thread");
     }
 }
