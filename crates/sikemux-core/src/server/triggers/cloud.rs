@@ -1337,6 +1337,7 @@ fn synthetic_trigger(delivery: &TriggerDelivery, spec: &SealedTriggerSpec) -> Tr
         check: None,
         watch: None,
         mail: None,
+        external_request: None,
         webhook_filter: None,
         stopped: None,
         set: None,

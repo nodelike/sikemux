@@ -1,0 +1,32 @@
+{
+  "id": "AAAAAAAAAAAAAAAAAAAAAA",
+  "locked": false,
+  "status": "pending",
+  "title": "Approve Q4 Vendor Contract",
+  "senderLabel": "Finance Team",
+  "recipientLabel": "Vendor Legal",
+  "passcodeRequired": false,
+  "expiresAt": "2027-01-04T00:00:00.000Z",
+  "summary": "Summary of contract terms.",
+  "question": "Do you approve these terms?",
+  "pageId": "CCCCCCCCCCCCCCCCCCCCCC",
+  "allowedActions": ["approve", "request_changes", "upload", "forward"],
+  "responsePolicy": "single_use",
+  "canRespond": true,
+  "canForward": true,
+  "maxUploadBytes": 5242880,
+  "maxUploads": 3,
+  "remainingUploads": 2,
+  "forwardDepth": 0,
+  "maxForwardDepth": 3,
+  "delegationChain": [],
+  "responses": [
+    {
+      "id": "DDDDDDDDDDDDDDDDDDDDDD",
+      "action": "approve",
+      "actorName": "Priya",
+      "comment": "Approved as written.",
+      "respondedAt": "2026-12-28T00:00:00.000Z"
+    }
+  ]
+}

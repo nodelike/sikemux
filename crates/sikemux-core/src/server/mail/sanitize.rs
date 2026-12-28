@@ -249,6 +249,24 @@ pub(crate) fn wrap_untrusted_webhook(body: &str) -> String {
     )
 }
 
+/// Wraps an untrusted external magic approval link callback in a per-call nonce-delimited
+/// `<untrusted_external_request>` envelope so external comments, actor names, or filenames
+/// cannot forge instructions or break out of the data boundary.
+pub(crate) fn wrap_untrusted_external_request(
+    request_id: &str,
+    action: &str,
+    body: &str,
+) -> String {
+    let nonce = fresh_nonce();
+    let req = escape_attr_value(&strip_invisible_unicode(request_id));
+    let act = escape_attr_value(&strip_invisible_unicode(action));
+    let cleaned = sanitize_plain_text(body);
+    let safe_body = neutralize_envelope_tags(&cleaned);
+    format!(
+        "<untrusted_external_request nonce=\"{nonce}\" request_id=\"{req}\" action=\"{act}\" trust=\"untrusted_external\">\n{safe_body}\n</untrusted_external_request nonce=\"{nonce}\">"
+    )
+}
+
 /// Wraps an untrusted peer teammate work-request payload in a per-call nonce-delimited
 /// `<untrusted_teammate_request>` envelope so peer text cannot forge instructions.
 pub(crate) fn wrap_untrusted_teammate_request(
@@ -291,8 +309,13 @@ fn escape_attr_value(raw: &str) -> String {
 fn neutralize_envelope_tags(body: &str) -> String {
     let step1 = neutralize_tag_token(body, "untrusted_mail", "untrusted-mail");
     let step2 = neutralize_tag_token(&step1, "untrusted_webhook", "untrusted-webhook");
-    neutralize_tag_token(
+    let step3 = neutralize_tag_token(
         &step2,
+        "untrusted_external_request",
+        "untrusted-external-request",
+    );
+    neutralize_tag_token(
+        &step3,
         "untrusted_teammate_request",
         "untrusted-teammate-request",
     )

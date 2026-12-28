@@ -39,7 +39,10 @@ mod webhook_filter;
 #[cfg(test)]
 pub(crate) use api::take_first_for_firing;
 use api::take_for_firing;
-pub(crate) use api::{add, add_own, for_playbook, hold, list, remove, remove_by_agent, seed};
+pub(crate) use api::{
+    add, add_external_request_watch, add_own, for_playbook, hold, list, list_external_requests,
+    remove, remove_by_agent, remove_external_request_watch, seed,
+};
 pub(crate) use ci::{ci_moved, waiting_on_ci};
 use dispatch::fire;
 #[cfg(test)]
@@ -112,6 +115,8 @@ struct Trigger {
     watch: Option<on_mod::Watch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mail: Option<mail::MailWatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_request: Option<super::external_requests::ExternalRequestWatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     webhook_filter: Option<webhook_filter::WebhookFilter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,6 +320,8 @@ struct ReplicatedTrigger {
     watch: Option<on_mod::Watch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mail: Option<mail::MailWatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_request: Option<super::external_requests::ExternalRequestWatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     webhook_filter: Option<webhook_filter::WebhookFilter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

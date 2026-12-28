@@ -17,6 +17,10 @@ import type {
   Channel,
   FollowedChannel,
   DeviceRole,
+  ExternalRequestAction,
+  ExternalRequestDelegationHop,
+  ExternalRequestPolicy,
+  ExternalRequestStatus,
   HookHeader,
   HookMethod,
   OrgDomainJoining,
@@ -1024,6 +1028,94 @@ export interface Tables {
     fencing_epoch: ColumnType<string, number | undefined, number>;
     required_capabilities: ColumnType<string[], string[] | undefined, string[]>;
     updated_at: ColumnType<Date, Date | undefined, Date>;
+  };
+  external_requests: {
+    id: string;
+    token_sha256: Buffer;
+    user_id: string;
+    host_key: string | null;
+    scope_id: string | null;
+    hook_id: string | null;
+    page_id: string | null;
+    title: string;
+    summary: string | null;
+    question: string | null;
+    payload_sealed: string | null;
+    sender_label: string | null;
+    recipient_label: string | null;
+    allowed_actions: ColumnType<
+      ExternalRequestAction[],
+      ExternalRequestAction[] | undefined,
+      ExternalRequestAction[]
+    >;
+    response_policy: ExternalRequestPolicy;
+    passcode_hash: string | null;
+    passcode_failures: ColumnType<number, number | undefined, number>;
+    passcode_locked_until: ColumnType<
+      Date | null,
+      Date | null | undefined,
+      Date | null
+    >;
+    max_upload_bytes: ColumnType<number, number | undefined, number>;
+    max_uploads: ColumnType<number, number | undefined, number>;
+    upload_count: ColumnType<number, number | undefined, number>;
+    max_forward_depth: ColumnType<number, number | undefined, number>;
+    forward_depth: ColumnType<number, number | undefined, number>;
+    root_request_id: string;
+    parent_request_id: string | null;
+    forwarded_to_request_id: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    forwarded_to_label: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    forwarded_note: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    delegation_chain: ColumnType<
+      ExternalRequestDelegationHop[],
+      string | undefined,
+      string
+    >;
+    status: ColumnType<
+      ExternalRequestStatus,
+      ExternalRequestStatus | undefined,
+      ExternalRequestStatus
+    >;
+    views: ColumnType<number, number | undefined, number>;
+    expires_at: Date;
+    responded_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    revoked_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
+  };
+  external_request_responses: {
+    id: string;
+    request_id: string;
+    root_request_id: string;
+    action: ExternalRequestAction;
+    actor_name: string | null;
+    comment: string | null;
+    metadata: ColumnType<Record<string, unknown>, string | undefined, string>;
+    created_at: CreatedAt;
+  };
+  external_request_uploads: {
+    id: string;
+    request_id: string;
+    root_request_id: string;
+    response_id: string | null;
+    filename: string;
+    content_type: string;
+    size: number;
+    sha256: string;
+    stored_as: string | null;
+    created_at: CreatedAt;
   };
 }
 

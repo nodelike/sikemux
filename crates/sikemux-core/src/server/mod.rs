@@ -120,6 +120,7 @@ pub(crate) use sikemux_repo::server::listed;
 pub use sikemux_repo::server::lsp;
 pub(crate) use sikemux_serve::server::local_peer;
 pub(crate) use sikemux_serve::server::log_times;
+pub(crate) mod external_requests;
 pub mod mail;
 pub mod mcp_discovery;
 pub mod memory;

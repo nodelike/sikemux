@@ -254,6 +254,14 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `mail label` | Edit labels. |
 | `mail send` | Send (approval). |
 
+## external
+
+| Tool | What it does |
+|---|---|
+| `external_request_create` | Create a zero-login /r/\<token> external magic approval link (always confirms with human; wakes with tainted callback). |
+| `external_request_list` | List active external magic approval link waits for this chat or project. |
+| `external_request_revoke` | Revoke an active external magic approval link (and optionally its forwarded chain) and clear its wait. |
+
 ## sikemux
 
 | Tool | What it does |

@@ -1175,6 +1175,39 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "external_request_create",
+        Spec {
+            verb: "request",
+            kind: "edit",
+            icon: "share",
+            target: &["{title}", "external approval"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "external_request_list",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "share",
+            target: &["external requests"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "external_request_revoke",
+        Spec {
+            verb: "revoke",
+            kind: "edit",
+            icon: "share",
+            target: &["request {id}", "external request"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "sikemux_drive",
         Spec {
             verb: "script",

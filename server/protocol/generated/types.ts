@@ -669,6 +669,244 @@ export interface ErrorDetail {
 /** An account event's place in the log. Later events have larger ids. */
 export type EventId = number;
 
+/** Actions an external recipient may perform on a magic approval link. */
+export type ExternalRequestAction =
+  "approve" | "request_changes" | "upload" | "forward";
+export const externalRequestActionValues: readonly ExternalRequestAction[] = [
+  "approve",
+  "request_changes",
+  "upload",
+  "forward",
+];
+
+/** Creates a scoped external magic approval link without requiring recipient login. */
+export interface ExternalRequestCreate {
+  title: string;
+  summary?: string;
+  question?: string;
+  payloadSealed?: string;
+  pageId?: PageId;
+  senderLabel?: string;
+  recipientLabel?: string;
+  allowedActions?: ExternalRequestAction[];
+  responsePolicy?: ExternalRequestPolicy;
+  /** Optional expiry TTL in seconds (60s to 90 days; defaults to 7 days). */
+  ttlSeconds?: number;
+  /** Optional passcode or PIN required from the external recipient before viewing or acting. */
+  passcode?: string;
+  maxUploadBytes?: number;
+  maxUploads?: number;
+  maxForwardDepth?: number;
+  /** Optional webhook id to receive real-time response, upload, and forward callbacks. */
+  hookId?: string;
+  scopeId?: string;
+}
+
+/** The newly created external magic approval link, returning the raw capability token once. */
+export interface ExternalRequestCreated {
+  id: ExternalRequestId;
+  token: string;
+  url: string;
+  status: ExternalRequestStatus;
+  title: string;
+  responsePolicy: ExternalRequestPolicy;
+  allowedActions: ExternalRequestAction[];
+  passcodeRequired: boolean;
+  maxUploadBytes: number;
+  maxUploads: number;
+  maxForwardDepth: number;
+  pageId?: PageId;
+  hookId?: string;
+  expiresAt: string;
+  createdAt: string;
+}
+
+/** One recorded forward hop in a request's delegation chain. */
+export interface ExternalRequestDelegationHop {
+  requestId: ExternalRequestId;
+  fromLabel?: string;
+  toLabel: string;
+  note?: string;
+  forwardedAt: string;
+}
+
+/** Delegates an external magic approval link to another recipient, minting a child token and revoking the parent token. */
+export interface ExternalRequestForward {
+  recipientLabel: string;
+  actorName?: string;
+  note?: string;
+  passcode?: string;
+  newPasscode?: string;
+}
+
+/** Delegated child magic approval link returned once to the forwarder. */
+export interface ExternalRequestForwardResult {
+  parentRequestId: ExternalRequestId;
+  childRequestId: ExternalRequestId;
+  token: string;
+  url: string;
+  expiresAt: string;
+  forwardDepth: number;
+  maxForwardDepth: number;
+  delegationChain: ExternalRequestDelegationHop[];
+}
+
+/** An external magic approval request's id: 16 random bytes in unpadded base64url. */
+export type ExternalRequestId = string;
+
+/** Whether a magic link closes after one decision or accepts multiple responses. */
+export type ExternalRequestPolicy = "single_use" | "multi_response";
+export const externalRequestPolicyValues: readonly ExternalRequestPolicy[] = [
+  "single_use",
+  "multi_response",
+];
+
+/** Submits an approve, request_changes, or upload action on an external magic approval link. */
+export interface ExternalRequestRespond {
+  action: ExternalRequestResponseAction;
+  actorName?: string;
+  comment?: string;
+  passcode?: string;
+  upload?: ExternalRequestUploadInput;
+}
+
+/** Acknowledgement returned to the external recipient after submitting a response. */
+export interface ExternalRequestRespondResult {
+  requestId: ExternalRequestId;
+  responseId: ExternalRequestId;
+  status: ExternalRequestStatus;
+  action: ExternalRequestResponseAction;
+  respondedAt: string;
+  upload?: ExternalRequestUploadInfo;
+}
+
+/** Response actions accepted by POST /v1/requests/:token/respond. */
+export type ExternalRequestResponseAction =
+  "approve" | "request_changes" | "upload";
+export const externalRequestResponseActionValues: readonly ExternalRequestResponseAction[] =
+  ["approve", "request_changes", "upload"];
+
+/** One recorded response or delegation event on an external magic approval request. */
+export interface ExternalRequestResponseEntry {
+  id: ExternalRequestId;
+  action: ExternalRequestAction;
+  actorName?: string;
+  comment?: string;
+  upload?: ExternalRequestUploadInfo;
+  forwardedToLabel?: string;
+  respondedAt: string;
+}
+
+/** Optional options when revoking an external magic approval link. */
+export interface ExternalRequestRevoke {
+  /** Also revoke any forwarded child links in the same delegation chain (defaults to true). */
+  cascade?: boolean;
+  reason?: string;
+}
+
+/** Result of revoking an external magic approval link. */
+export interface ExternalRequestRevokeResult {
+  id: ExternalRequestId;
+  status: ExternalRequestStatus;
+  revokedCount: number;
+  revokedAt: string;
+}
+
+/** Host/owner view of an external magic approval link, including responses, uploads, and delegation chain. */
+export interface ExternalRequestState {
+  id: ExternalRequestId;
+  rootRequestId: ExternalRequestId;
+  parentRequestId?: ExternalRequestId;
+  forwardedToRequestId?: ExternalRequestId;
+  status: ExternalRequestStatus;
+  title: string;
+  senderLabel?: string;
+  recipientLabel?: string;
+  responsePolicy: ExternalRequestPolicy;
+  allowedActions: ExternalRequestAction[];
+  passcodeRequired: boolean;
+  views: number;
+  uploadCount: number;
+  maxUploadBytes: number;
+  maxUploads: number;
+  forwardDepth: number;
+  maxForwardDepth: number;
+  pageId?: PageId;
+  hookId?: string;
+  delegationChain: ExternalRequestDelegationHop[];
+  responses: ExternalRequestResponseEntry[];
+  uploads: ExternalRequestUploadInfo[];
+  expiresAt: string;
+  respondedAt?: string;
+  revokedAt?: string;
+  createdAt: string;
+}
+
+/** Current lifecycle status of an external magic approval link. */
+export type ExternalRequestStatus =
+  | "pending"
+  | "approved"
+  | "changes_requested"
+  | "forwarded"
+  | "revoked"
+  | "expired";
+export const externalRequestStatusValues: readonly ExternalRequestStatus[] = [
+  "pending",
+  "approved",
+  "changes_requested",
+  "forwarded",
+  "revoked",
+  "expired",
+];
+
+/** Metadata for a file uploaded on an external magic approval request. */
+export interface ExternalRequestUploadInfo {
+  id: ExternalRequestId;
+  filename: string;
+  contentType: string;
+  size: number;
+  sha256: string;
+  uploadedAt: string;
+}
+
+/** Scoped file attachment submitted by an external recipient via action=upload. */
+export interface ExternalRequestUploadInput {
+  filename: string;
+  contentType: string;
+  contentBase64?: string;
+  size?: number;
+  sha256?: string;
+}
+
+/** Strictly scoped external view of a magic approval link. Contains zero org, host, user, or internal transcript fields. */
+export interface ExternalRequestView {
+  id: ExternalRequestId;
+  /** True when a passcode is required and has not been supplied yet; payload fields are omitted while locked. */
+  locked: boolean;
+  status: ExternalRequestStatus;
+  title: string;
+  senderLabel?: string;
+  recipientLabel?: string;
+  passcodeRequired: boolean;
+  expiresAt: string;
+  summary?: string;
+  question?: string;
+  payloadSealed?: string;
+  pageId?: PageId;
+  allowedActions?: ExternalRequestAction[];
+  responsePolicy?: ExternalRequestPolicy;
+  canRespond?: boolean;
+  canForward?: boolean;
+  maxUploadBytes?: number;
+  maxUploads?: number;
+  remainingUploads?: number;
+  forwardDepth?: number;
+  maxForwardDepth?: number;
+  delegationChain?: ExternalRequestDelegationHop[];
+  responses?: ExternalRequestResponseEntry[];
+  uploads?: ExternalRequestUploadInfo[];
+}
+
 /** An FCM token. */
 export interface FcmTokenRegistration {
   platform: "fcm";
@@ -3732,6 +3970,25 @@ export interface Definitions {
   ErrorCode: ErrorCode;
   ErrorDetail: ErrorDetail;
   EventId: EventId;
+  ExternalRequestAction: ExternalRequestAction;
+  ExternalRequestCreate: ExternalRequestCreate;
+  ExternalRequestCreated: ExternalRequestCreated;
+  ExternalRequestDelegationHop: ExternalRequestDelegationHop;
+  ExternalRequestForward: ExternalRequestForward;
+  ExternalRequestForwardResult: ExternalRequestForwardResult;
+  ExternalRequestId: ExternalRequestId;
+  ExternalRequestPolicy: ExternalRequestPolicy;
+  ExternalRequestRespond: ExternalRequestRespond;
+  ExternalRequestRespondResult: ExternalRequestRespondResult;
+  ExternalRequestResponseAction: ExternalRequestResponseAction;
+  ExternalRequestResponseEntry: ExternalRequestResponseEntry;
+  ExternalRequestRevoke: ExternalRequestRevoke;
+  ExternalRequestRevokeResult: ExternalRequestRevokeResult;
+  ExternalRequestState: ExternalRequestState;
+  ExternalRequestStatus: ExternalRequestStatus;
+  ExternalRequestUploadInfo: ExternalRequestUploadInfo;
+  ExternalRequestUploadInput: ExternalRequestUploadInput;
+  ExternalRequestView: ExternalRequestView;
   FcmTokenRegistration: FcmTokenRegistration;
   Flags: Flags;
   FoldCatch: FoldCatch;

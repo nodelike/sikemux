@@ -895,6 +895,175 @@ pub(crate) fn propose_mail_send(
     ))
 }
 
+/// Non-bypassable confirmation for `external_request_create` (always asked even in YOLO mode).
+/// Redacts any passcode value so secrets never appear in the approval card or chat feed.
+pub(crate) fn propose_external_request(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    arguments: Value,
+    caller: Caller,
+    candidate: Option<&OutboundCandidate>,
+) -> Result<Value, String> {
+    let agent_id = request
+        .agent_id
+        .clone()
+        .ok_or("this tool needs the calling agent's id")?;
+    let args_hash = hash_arguments(&arguments);
+    let dedup_key = ApprovalDedupKey {
+        agent_id: agent_id.clone(),
+        plugin: "external_request".to_owned(),
+        method: "request.create".to_owned(),
+        args_hash: args_hash.clone(),
+    };
+    if has_duplicate_open_approval(core, &dedup_key) {
+        return Ok(json!(
+            "An identical external_request_create call already requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
+        ));
+    }
+
+    let title = arguments
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("External approval link");
+    let recipient = arguments
+        .get("recipientLabel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sender = arguments
+        .get("senderLabel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let policy = arguments
+        .get("responsePolicy")
+        .and_then(Value::as_str)
+        .unwrap_or("single_use");
+    let actions: Vec<&str> = arguments
+        .get("allowedActions")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_else(|| vec!["approve", "request_changes", "upload", "forward"]);
+    let has_passcode = arguments
+        .get("passcode")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let ttl_seconds = arguments
+        .get("ttlSeconds")
+        .and_then(Value::as_i64)
+        .unwrap_or(7 * 24 * 60 * 60);
+    let work_id = arguments.get("work").and_then(Value::as_u64);
+    let page_id = arguments
+        .get("pageId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut lines = vec![format!(
+        "Title: {}",
+        crate::text::clipped(&crate::text::one_line(title), 140)
+    )];
+    if let Some(to) = recipient {
+        lines.push(format!(
+            "Recipient: {}",
+            crate::text::clipped(&crate::text::one_line(to), 120)
+        ));
+    }
+    if let Some(from) = sender {
+        lines.push(format!(
+            "Shown as from: {}",
+            crate::text::clipped(&crate::text::one_line(from), 120)
+        ));
+    }
+    lines.push(format!("Actions: {}", actions.join(", ")));
+    lines.push(format!(
+        "Policy: {policy} | Expires in: {}h | Passcode: {}",
+        (ttl_seconds / 3600).max(1),
+        if has_passcode { "enabled" } else { "none" }
+    ));
+    if let Some(pid) = page_id {
+        lines.push(format!("Attached E2EE page: {pid}"));
+    }
+    if let Some(wid) = work_id {
+        lines.push(format!("Tracks external wait on Work #{wid}"));
+    }
+    if let Some(question) = arguments
+        .get("question")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!(
+            "Question: {}",
+            crate::text::clipped(&crate::text::one_line(question), 200)
+        ));
+    }
+    if let Some(summary) = arguments
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!(
+            "\n{}",
+            crate::text::clipped(&crate::text::one_line(summary), 260)
+        ));
+    }
+
+    let header = "Confirm external magic approval link".to_owned();
+    let text = lines.join("\n");
+    let choices = vec![
+        QuestionChoice {
+            label: "Create link".into(),
+            detail: Some("Mint the scoped /r/<token> external approval link now".into()),
+            picture: None,
+            recommended: false,
+        },
+        QuestionChoice {
+            label: "Cancel".into(),
+            detail: Some("Do not create an external link".into()),
+            picture: None,
+            recommended: false,
+        },
+    ];
+    let budget = candidate.map(|cand| budget_record_for(cand, None, &agent_id, &request.project));
+    let exact_call_token = issue_exact_call_token(
+        core,
+        &agent_id,
+        "external_request",
+        "request.create",
+        Some("external_request_create"),
+        &arguments,
+    )?;
+    let approval = Approval {
+        plugin: "external_request".to_owned(),
+        method: "request.create".to_owned(),
+        direct: false,
+        agent_tool: Some("external_request_create".to_owned()),
+        agent_id: Some(agent_id.clone()),
+        args_hash: Some(args_hash),
+        budget,
+        exact_call_token: Some(exact_call_token),
+        does: vec![Does::Approve, Does::Decline],
+        held: Some(Arc::new(Held { arguments, caller })),
+    };
+    questions::put_to_person(
+        core,
+        &agent_id,
+        &request.project,
+        header,
+        text,
+        choices,
+        approval,
+    )?;
+    core.changed(What::View);
+    Ok(json!(
+        "Creating an external magic approval link requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
+    ))
+}
+
 /// Blocking human approval card for Tier 2 (bulk local / merge / connect_org) and Tier 3
 /// (shared org catalog write) `project.apply` plans.
 #[allow(clippy::too_many_arguments)]
@@ -1620,6 +1789,17 @@ pub(crate) async fn settle(
                 as_caller(
                     held.caller.clone(),
                     super::mail::execute_approved_send(core, &held.arguments),
+                )
+                .await?
+            } else if plugin == "external_request" && method == "request.create" {
+                let agent_id = approval.agent_id.as_deref().unwrap_or_default();
+                as_caller(
+                    held.caller.clone(),
+                    super::external_requests::execute_approved_create(
+                        core,
+                        agent_id,
+                        &held.arguments,
+                    ),
                 )
                 .await?
             } else if plugin == "git" && method == "git.commit" {

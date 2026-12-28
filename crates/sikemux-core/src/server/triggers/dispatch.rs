@@ -274,6 +274,12 @@ pub(super) fn derive_board_trigger_title(
 }
 
 fn taint_agent_for_trigger(core: &Core, trigger: &Trigger, agent_id: &str, has_request: bool) {
+    if let Some(watch) = &trigger.external_request {
+        core.space()
+            .taint()
+            .mark_untrusted(agent_id, &format!("external_request:{}", watch.request_id));
+        return;
+    }
     let is_mail = trigger.mail.is_some() || matches!(trigger.when, TriggerWhen::Mail { .. });
     let is_webhook = trigger.hook_id.is_some()
         || matches!(trigger.when, TriggerWhen::Webhook { .. })
@@ -572,25 +578,39 @@ pub(crate) fn external_waits(
                 && project_agents.contains(&trigger.agent_id)
         })
         .filter_map(|trigger| {
-            let (label, can_check_now, source_hint) = if trigger.ci.is_some() {
-                let on = match &trigger.when {
-                    TriggerWhen::Ci { on } if !on.trim().is_empty() => {
-                        format!("Waiting on CI ({on})")
-                    }
-                    _ => format!("Waiting on CI: {}", trigger.title),
+            let (label, can_check_now, source_hint, card_id) =
+                if let Some(watch) = trigger.external_request.as_ref() {
+                    (
+                        watch.wait_label(),
+                        false,
+                        Some("external_request".to_owned()),
+                        watch.work_id,
+                    )
+                } else if trigger.ci.is_some() {
+                    let on = match &trigger.when {
+                        TriggerWhen::Ci { on } if !on.trim().is_empty() => {
+                            format!("Waiting on CI ({on})")
+                        }
+                        _ => format!("Waiting on CI: {}", trigger.title),
+                    };
+                    (on, true, Some("github".to_owned()), None)
+                } else if trigger.rundeck.is_some() {
+                    (
+                        format!("Waiting on run: {}", trigger.title),
+                        true,
+                        Some("rundeck".to_owned()),
+                        None,
+                    )
+                } else if trigger.check.as_ref().is_some_and(|check| !check.fired()) {
+                    (
+                        format!("Waiting on check: {}", trigger.title),
+                        true,
+                        None,
+                        None,
+                    )
+                } else {
+                    return None;
                 };
-                (on, true, Some("github".to_owned()))
-            } else if trigger.rundeck.is_some() {
-                (
-                    format!("Waiting on run: {}", trigger.title),
-                    true,
-                    Some("rundeck".to_owned()),
-                )
-            } else if trigger.check.as_ref().is_some_and(|check| !check.fired()) {
-                (format!("Waiting on check: {}", trigger.title), true, None)
-            } else {
-                return None;
-            };
             let since = trigger
                 .set
                 .as_ref()
@@ -606,7 +626,7 @@ pub(crate) fn external_waits(
                 can_check_now,
                 source_hint,
                 agent_id: Some(trigger.agent_id.clone()),
-                card_id: None,
+                card_id,
             })
         })
         .collect()
@@ -693,6 +713,7 @@ pub(crate) fn record(core: &Core, identity: &str) -> Option<Value> {
                 check,
                 watch: trigger.watch.clone(),
                 mail: trigger.mail.clone(),
+                external_request: trigger.external_request.clone(),
                 webhook_filter: trigger.webhook_filter.clone(),
                 stopped: trigger.stopped,
                 set: trigger.set.clone(),
@@ -784,6 +805,7 @@ pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief
                 check: item.check,
                 watch: item.watch,
                 mail: item.mail,
+                external_request: item.external_request,
                 webhook_filter: item.webhook_filter,
                 stopped: item.stopped,
                 set: item.set,
@@ -855,6 +877,7 @@ pub(crate) fn stood_down(
                     check: trigger.check,
                     watch: trigger.watch,
                     mail: trigger.mail,
+                    external_request: trigger.external_request,
                     webhook_filter: trigger.webhook_filter,
                     stopped: trigger.stopped,
                     set: trigger.set,
@@ -906,6 +929,7 @@ mod tests {
             check: None,
             watch: None,
             mail: None,
+            external_request: None,
             webhook_filter: None,
             stopped: None,
             set: None,

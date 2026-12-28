@@ -2020,6 +2020,58 @@
       "gatewayOnly": true
     },
     {
+      "name": "external_request_create",
+      "row": {"verb": "request", "kind": "edit", "icon": "share", "target": ["{title}", "external approval"]},
+      "method": "request.create",
+      "description": "Create a zero-login /r/<token> external magic approval link (always confirms with human; wakes with tainted callback).",
+      "properties": {
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "summary": {"type": "string", "maxLength": 16000},
+        "question": {"type": "string", "maxLength": 2000},
+        "pageId": {"description": "32-char local artifact id (auto-shared E2EE) or 22-char shared page id", "type": "string", "maxLength": 64},
+        "pageKey": {"description": "Optional E2EE fragment key when reusing an already-shared 22-char pageId", "type": "string", "maxLength": 128},
+        "senderLabel": {"type": "string", "maxLength": 120},
+        "recipientLabel": {"type": "string", "maxLength": 120},
+        "allowedActions": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {"type": "string", "enum": ["approve", "request_changes", "upload", "forward"]}
+        },
+        "responsePolicy": {"type": "string", "enum": ["single_use", "multi_response"]},
+        "ttlSeconds": {"type": "integer", "minimum": 60, "maximum": 7776000},
+        "passcode": {"description": "Optional recipient passcode/PIN (4-64 chars; never echoed in cards or stored raw)", "type": "string", "minLength": 4, "maxLength": 64},
+        "maxUploadBytes": {"type": "integer", "minimum": 1024, "maximum": 10485760},
+        "maxUploads": {"type": "integer", "minimum": 0, "maximum": 20},
+        "maxForwardDepth": {"type": "integer", "minimum": 0, "maximum": 5},
+        "work": {"description": "Optional Work/task # to bind this external wait to", "type": "integer", "minimum": 1}
+      },
+      "required": ["title"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "external_request_list",
+      "row": {"verb": "list", "kind": "read", "icon": "share", "target": ["external requests"]},
+      "method": "request.list",
+      "description": "List active external magic approval link waits for this chat or project.",
+      "properties": {},
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "external_request_revoke",
+      "row": {"verb": "revoke", "kind": "edit", "icon": "share", "target": ["request {id}", "external request"]},
+      "method": "request.revoke",
+      "description": "Revoke an active external magic approval link (and optionally its forwarded chain) and clear its wait.",
+      "properties": {
+        "id": {"type": "string", "maxLength": 128},
+        "triggerId": {"type": "integer", "minimum": 1},
+        "cascade": {"type": "boolean"},
+        "reason": {"type": "string", "maxLength": 500}
+      },
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
       "name": "sikemux_drive",
       "row": {"verb": "script", "kind": "execute", "icon": "steps", "target": ["{script}"]},
       "method": "sikemux.drive",

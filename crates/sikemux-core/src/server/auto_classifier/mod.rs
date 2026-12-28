@@ -588,6 +588,7 @@ pub(crate) async fn gate_harness_call(
 
 fn has_builtin_human_approval(core: &Core, request: &HarnessRequest) -> bool {
     if request.method == "mail.send"
+        || request.method == "request.create"
         || request.method == "project.apply"
         || request.method == "org.apply"
         || (request.method == "org.project.access"
