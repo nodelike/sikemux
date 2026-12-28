@@ -261,10 +261,7 @@ impl Tab {
     pub fn close(&self) {
         let id = self.id.clone();
         self.run(move |webview| {
-            crate::macos::out_of_fullscreen(webview, move |webview| {
-                crate::macos::forget(&id);
-                webview.removeFromSuperview();
-            })
+            crate::macos::close_tab(webview, &id);
         });
     }
 
@@ -285,6 +282,11 @@ impl Tab {
     pub fn navigate(&self, url: &str) {
         let url = url.to_owned();
         self.run(move |webview| crate::macos::load(webview, &url));
+    }
+
+    pub(crate) fn navigate_after(&self, url: &str, before: impl FnOnce() + Send + 'static) {
+        let url = url.to_owned();
+        self.run(move |webview| crate::macos::load_after(webview, &url, before));
     }
 
     /// Puts the page at `frame` (x, y, width, height), top-down in the window.

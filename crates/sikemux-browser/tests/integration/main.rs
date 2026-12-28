@@ -31,6 +31,8 @@ mod hidden_tab_screenshot;
 #[cfg(target_os = "macos")]
 mod http_basic_auth;
 #[cfg(target_os = "macos")]
+mod hung_webcontent_teardown;
+#[cfg(target_os = "macos")]
 mod page_find;
 #[cfg(target_os = "macos")]
 mod page_pinch;
@@ -87,6 +89,10 @@ const CASES: &[Case] = &[
     Case {
         name: http_basic_auth::TEST,
         run: http_basic_auth::run,
+    },
+    Case {
+        name: hung_webcontent_teardown::TEST,
+        run: hung_webcontent_teardown::run,
     },
     Case {
         name: page_find::TEST,

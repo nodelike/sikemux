@@ -506,6 +506,18 @@ impl Tab {
         });
     }
 
+    pub(crate) fn navigate_after(&self, url: &str, before: impl FnOnce() + Send + 'static) {
+        let url = HSTRING::from(url);
+        self.held.with(move |page| {
+            // SAFETY: on the window's thread, with the page's live webview.
+            unsafe {
+                let _ = page.webview.Stop();
+                before();
+                let _ = page.webview.Navigate(&url);
+            }
+        });
+    }
+
     /// Puts the page at `frame` (x, y, width, height), top-down in the window, with `sides`
     /// (left, right) of it cut off.
     pub fn set_bounds(&self, frame: (f64, f64, f64, f64), sides: (f64, f64)) {

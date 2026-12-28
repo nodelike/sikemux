@@ -823,6 +823,21 @@ pub fn load(webview: &WKWebView, url: &str) {
     });
 }
 
+pub(crate) fn load_after(webview: &WKWebView, url: &str, before: impl FnOnce() + 'static) {
+    let Some(address) = NSURL::URLWithString(&NSString::from_str(url)) else {
+        before();
+        return;
+    };
+    out_of_fullscreen(webview, move |webview| {
+        // SAFETY: main thread, where `Tab` runs every call, and `webview` is alive.
+        unsafe {
+            webview.stopLoading();
+            before();
+            let _ = webview.loadRequest(&NSURLRequest::requestWithURL(&address));
+        }
+    });
+}
+
 /// WebKit crashes when a page going fullscreen is navigated away or taken out of
 /// its window, so `then` runs only once any fullscreen video or element is closed.
 pub fn out_of_fullscreen(webview: &WKWebView, then: impl FnOnce(&WKWebView) + 'static) {
@@ -894,16 +909,120 @@ pub fn swipe_through_history(webview: &WKWebView, allowed: bool) {
     }
 }
 
+/// PID of the `com.apple.WebKit.WebContent` XPC process backing `webview`, or 0 if none.
+pub fn web_process_pid(webview: &WKWebView) -> i32 {
+    let selector = sel!(_webProcessIdentifier);
+    if !webview.respondsToSelector(selector) {
+        return 0;
+    }
+    // SAFETY: `respondsToSelector` confirmed `_webProcessIdentifier` exists on `WKWebView`;
+    // it takes no arguments and returns `pid_t` (`i32`).
+    unsafe { msg_send![webview, _webProcessIdentifier] }
+}
+
+fn web_process_is_responsive(webview: &WKWebView) -> bool {
+    let selector = sel!(_webProcessIsResponsive);
+    if !webview.respondsToSelector(selector) {
+        return true;
+    }
+    // SAFETY: `respondsToSelector` confirmed `_webProcessIsResponsive` exists on `WKWebView`;
+    // it takes no arguments and returns `BOOL`.
+    unsafe { msg_send![webview, _webProcessIsResponsive] }
+}
+
+/// Tears down a `WKWebView` and, when `terminate_process` is true, forcefully terminates its
+/// dedicated `WebContent` XPC process before `_close` detaches the page proxy. WebKit otherwise
+/// leaves hung processes alive indefinitely when JS blocks the main thread or an in-flight
+/// `evaluateJavaScript` holds `m_shutdownPreventingScopeCounter`.
+pub(crate) fn terminate_and_close_webview(webview: &WKWebView, terminate_process: bool) {
+    let is_closed: bool = webview.respondsToSelector(sel!(_isClosed))
+        // SAFETY: selector verified on main thread.
+        && unsafe { msg_send![webview, _isClosed] };
+    if is_closed {
+        return;
+    }
+    if terminate_process && web_process_pid(webview) > 0 {
+        let kill_sel = sel!(_killWebContentProcessAndResetState);
+        if webview.respondsToSelector(kill_sel) {
+            // SAFETY: selector verified on main thread; called before `_close` while the
+            // page proxy still references its WebContent process.
+            let _: () = unsafe { msg_send![webview, _killWebContentProcessAndResetState] };
+        }
+    }
+    let close_sel = sel!(_close);
+    if webview.respondsToSelector(close_sel) {
+        // SAFETY: selector verified on main thread.
+        let _: () = unsafe { msg_send![webview, _close] };
+    }
+}
+
 pub fn forget(tab_id: &str) {
     dialogs::forget(tab_id);
-    TABS.with(|tabs| {
-        if let Some(tab) = tabs.borrow_mut().remove(tab_id) {
-            scripts::forget(view_key(&tab.webview));
-            HOLES.with(|holes| holes.borrow_mut().remove(&view_key(&tab.webview)));
-            SHADES.with(|shades| shades.borrow_mut().remove(&view_key(&tab.webview)));
-            MASKS.with(|masks| masks.borrow_mut().remove(&view_key(&tab.webview)));
-        }
+    let removed = TABS.with(|tabs| tabs.borrow_mut().remove(tab_id));
+    if let Some(tab) = removed {
+        let key = view_key(&tab.webview);
+        scripts::forget(key);
+        HOLES.with(|holes| holes.borrow_mut().remove(&key));
+        SHADES.with(|shades| shades.borrow_mut().remove(&key));
+        MASKS.with(|masks| masks.borrow_mut().remove(&key));
+        drop(tab);
+    }
+}
+
+/// Closes a tab's `WKWebView`: stops loading, detaches delegates, observers, and message
+/// handlers, and terminates its `WebContent` process when no other live tab shares it.
+pub fn close_tab(webview: &WKWebView, tab_id: &str) {
+    let id = tab_id.to_owned();
+    if !web_process_is_responsive(webview) {
+        close_tab_now(webview, &id);
+        return;
+    }
+    out_of_fullscreen(webview, move |webview| {
+        close_tab_now(webview, &id);
     });
+}
+
+fn close_tab_now(webview: &WKWebView, tab_id: &str) {
+    // SAFETY: main thread; detach delegates before dropping `NativeTab` or killing WebContent.
+    unsafe {
+        webview.stopLoading();
+        webview.setUIDelegate(None);
+        webview.setNavigationDelegate(None);
+    }
+    dialogs::forget(tab_id);
+    let key = view_key(webview);
+    let pid = web_process_pid(webview);
+    // SAFETY: main thread, and `webview` is alive.
+    let controller = unsafe { webview.configuration().userContentController() };
+    let controller_ptr = Retained::as_ptr(&controller) as usize;
+    let (removed, shared_process, shared_controller) = TABS.with(|tabs| {
+        let mut tabs = tabs.borrow_mut();
+        let removed = tabs.remove(tab_id);
+        let shared_process = pid > 0
+            && tabs
+                .values()
+                .any(|other| web_process_pid(&other.webview) == pid);
+        let shared_controller = tabs.values().any(|other| {
+            // SAFETY: main thread, and every tab in `TABS` retains its webview.
+            let other_ctrl = unsafe { other.webview.configuration().userContentController() };
+            Retained::as_ptr(&other_ctrl) as usize == controller_ptr
+        });
+        (removed, shared_process, shared_controller)
+    });
+    scripts::forget(key);
+    HOLES.with(|holes| holes.borrow_mut().remove(&key));
+    SHADES.with(|shades| shades.borrow_mut().remove(&key));
+    MASKS.with(|masks| masks.borrow_mut().remove(&key));
+    // Unregister KVO observers before `_killWebContentProcessAndResetState` / `_close` mutate
+    // observed properties like `_webProcessIsResponsive`.
+    drop(removed);
+    if !shared_controller {
+        if let Some(mtm) = MainThreadMarker::new() {
+            scripts::unlisten(&controller, mtm);
+        }
+    }
+    terminate_and_close_webview(webview, !shared_process);
+    webview.removeFromSuperview();
 }
 
 struct AddressObserverIvars {

@@ -631,6 +631,15 @@ impl Tab {
         });
     }
 
+    pub(crate) fn navigate_after(&self, url: &str, before: impl FnOnce() + Send + 'static) {
+        let url = url.to_owned();
+        self.with(move |view| {
+            webkit2gtk::WebViewExt::stop_loading(&view.webview());
+            before();
+            let _ = view.load_url(&url);
+        });
+    }
+
     /// Puts the page at `frame` (x, y, width, height), top-down in the window, with `sides`
     /// (left, right) of it cut off.
     pub fn set_bounds(&self, frame: (f64, f64, f64, f64), sides: (f64, f64)) {

@@ -311,6 +311,30 @@ pub(super) fn listen(configuration: &WKWebViewConfiguration, mtm: MainThreadMark
     }
 }
 
+/// Removes every handler and user script installed by [`listen`], breaking `WKUserContentController`'s
+/// strong references once the last tab sharing this controller closes.
+pub(super) fn unlisten(controller: &WKUserContentController, mtm: MainThreadMarker) {
+    // SAFETY: main thread, as `mtm` proves; removing a handler name that is absent is a no-op.
+    unsafe {
+        let helper_world = helper_world(mtm);
+        for world in [World::Page, World::Helper] {
+            controller.removeScriptMessageHandlerForName_contentWorld(
+                &NSString::from_str(HANDLER),
+                &content_world(world, mtm),
+            );
+        }
+        controller.removeScriptMessageHandlerForName_contentWorld(
+            &NSString::from_str(READY_HANDLER),
+            &helper_world,
+        );
+        controller.removeScriptMessageHandlerForName_contentWorld(
+            &NSString::from_str(LOGIN_HANDLER),
+            &helper_world,
+        );
+        controller.removeAllUserScripts();
+    }
+}
+
 /// Starts in `world` of the page's main frame the script `source` makes from a poster
 /// and an id, which it must answer by calling the poster with that id.
 fn start(
@@ -348,9 +372,14 @@ fn start(
     }
 }
 
-/// Lets go of the answers a closed tab's scripts still owed.
-pub(super) fn forget(view: usize) {
-    WAITING.with(|waiting| waiting.borrow_mut().retain(|_, entry| entry.view != view));
+/// Lets go of the answers a closed tab's scripts still owed, returning how many were pending.
+pub(super) fn forget(view: usize) -> usize {
+    WAITING.with(|waiting| {
+        let mut waiting = waiting.borrow_mut();
+        let before = waiting.len();
+        waiting.retain(|_, entry| entry.view != view);
+        before - waiting.len()
+    })
 }
 
 /// Settles pending scripts for `view` immediately when a navigation tears down or replaces its
