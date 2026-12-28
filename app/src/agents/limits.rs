@@ -1,5 +1,5 @@
-//! Plan limits: a button in the rail's footer and the popover it opens, which lists every account
-//! and turns to the one pressed.
+//! Plan limits: a section at the foot of the rail's chats, and a button in the rail's footer. Both
+//! open the one popover, which lists every account and turns to the one pressed.
 
 use crate::ui::Clicks;
 use std::cell::Cell;
@@ -34,8 +34,8 @@ use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::rail::Rail;
 use crate::theme::{
-    radius_2, radius_4, Tokens, SPACE_2, TEXT_2XS, TEXT_2XS_H, TEXT_3XS, TEXT_3XS_H, TEXT_SM,
-    TEXT_XS_H,
+    radius_2, radius_4, Tokens, SPACE_2, SPACE_2H, TEXT_2XS, TEXT_2XS_H, TEXT_3XS, TEXT_3XS_H,
+    TEXT_SM, TEXT_XS_H,
 };
 use crate::ui::IconButton;
 use crate::workbench::Workbench;
@@ -61,6 +61,13 @@ const METER: f32 = 8.;
 /// How far a page slides as the popover turns to it.
 const TURN: f32 = 14.;
 const MARK: f32 = 16.;
+/// The rail section's key among the rail's folds, and its columns and rows.
+const SECTION: &str = "limits";
+const RAIL_PERCENT: f32 = 30.;
+const RAIL_WEEK: f32 = 3.;
+/// How much of the rail the section's rows may take before they scroll, and never less than this.
+const RAIL_SHARE: f32 = 0.4;
+const RAIL_LEAST: f32 = 160.;
 /// What the popover leaves of the window above and below its lists.
 const AROUND: f32 = 170.;
 
@@ -81,6 +88,8 @@ pub struct Reveal {
     /// The reset being spent, by account and kind.
     resetting: Option<Resetting>,
     done: Option<Done>,
+    /// Whether the press now on a rail row is the one that closed the popover on its account.
+    closing: bool,
     /// Whether the rail's last draw held the button, which only drawing it can say.
     button_drawn: Cell<bool>,
 }
@@ -182,6 +191,10 @@ impl<'a> Shown<'a> {
         !self.signed_out && self.usage().is_some_and(|usage| !usage.windows.is_empty())
     }
 
+    fn resets_left(&self) -> u32 {
+        self.resets().iter().map(|kind| kind.left).sum()
+    }
+
     fn resets(&self) -> &'a [ResetKind] {
         (self.usage().filter(|_| !self.signed_out))
             .and_then(|usage| usage.resets.as_ref())
@@ -244,6 +257,15 @@ impl<'a> Shown<'a> {
     }
 }
 
+/// How many resets, in words, or none when there are none.
+fn count_resets(left: u32) -> Option<String> {
+    match left {
+        0 => None,
+        1 => Some(t!("1 reset left").to_owned()),
+        left => Some(t!("{left} resets left", left = left)),
+    }
+}
+
 /// What one limit says now.
 enum Reading {
     /// Percent used, and how long until it refills.
@@ -261,6 +283,25 @@ impl Reading {
             Self::Used(used, _) => Some(*used),
             Self::Refilling => Some(0.),
             Self::Old(_) => None,
+        }
+    }
+
+    /// The whole of it in words, for the limit called `name`.
+    fn says(&self, name: &str) -> String {
+        match self {
+            Self::Used(used, Some(time)) => t!(
+                "{limit}: {used}% used, refills in {time}",
+                limit = name,
+                used = used.round().min(100.),
+                time = time
+            ),
+            Self::Used(used, None) => t!(
+                "{limit}: {used}% used",
+                limit = name,
+                used = used.round().min(100.)
+            ),
+            Self::Refilling => format!("{name}: {}", t!("Refilling…")),
+            Self::Old(age) => t!("{limit}: last read {age}", limit = name, age = age),
         }
     }
 }
@@ -415,6 +456,7 @@ pub(crate) fn button(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<i
         Popover::new("plan-limits")
             .anchor(Anchor::BottomRight)
             .offset(SPACE_2)
+            .open(bench.accounts.limits.shown)
             .trigger_with(|open, _, _| {
                 IconButton::new("plan-limits-button", Icon::ChartColumn, t!("Plan limits"))
                     .width(32.)
@@ -450,6 +492,169 @@ fn opened_or_closed(bench: &mut Workbench, open: bool, cx: &mut Context<Workbenc
         }
     }
     redraw(bench, cx);
+}
+
+/// The rail's own section: the accounts of the agents it lists, folding under one heading.
+pub(crate) fn section(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
+    let picked = bench.launcher().map(|launcher| &launcher.provider);
+    let agents: Vec<Agent> = (agents(bench).into_iter())
+        .filter(|agent| {
+            bench.rails.all_harnesses || picked.is_some_and(|picked| picked == agent.provider)
+        })
+        .collect();
+    if agents.is_empty() {
+        return None;
+    }
+    let t = Tokens::get(cx);
+    let view = View {
+        this: cx.weak_entity(),
+        now: ui::time::now_ms(),
+        reveal: &bench.accounts.limits,
+        smart: bench.accounts.smart(),
+        // A press on the rail has already closed the popover.
+        dismiss: Rc::new(|_, _| ()),
+    };
+    let folded = bench.rails.folded(SECTION);
+    let accounts: Vec<_> = (agents.iter())
+        .flat_map(|agent| agent.accounts.iter().map(move |shown| (agent, shown)))
+        .collect();
+    let resets = accounts.iter().map(|(_, shown)| shown.resets_left()).sum();
+    // Open, each row says its own.
+    let resets = count_resets(resets).filter(|_| folded).map(|count| {
+        ui::text(count, TEXT_3XS_H, FontWeight::MEDIUM)
+            .flex_none()
+            .text_color(t.text_secondary)
+    });
+    let actions = div()
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .children(resets)
+        .child(refresh_button("refresh-rail-limits", &view, &agents, cx));
+    let compact = bench.rail_compact();
+    let rows: Vec<AnyElement> = (accounts.iter())
+        .map(|(agent, shown)| match shown.has_limits() {
+            true => rail_row(&view, agent, shown, compact, cx),
+            false => other(&view, agent, shown, true, cx).into_any_element(),
+        })
+        .collect();
+    let room = (bench.rails.frame.get()[3] * RAIL_SHARE).max(RAIL_LEAST);
+    let heading = super::folding(ui::Group::new(t!("Limits"), ""), SECTION, bench, cx)
+        .first()
+        .heading_only()
+        .total(Some(accounts.len()))
+        .actions(actions);
+    let rows = div()
+        .id("rail-limits-rows")
+        .max_h(px(room))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .font_features(theme::tabular())
+        .whitespace_nowrap()
+        .children(rows);
+    let body = motion::with_window(move |window, cx| {
+        let shown = motion::fold_share("rail-limits-fold", !folded, window, cx);
+        match folded && shown <= 0. {
+            true => div().into_any_element(),
+            false => motion::folded("rail-limits-folding", shown, rows, window, cx),
+        }
+    });
+    Some(
+        div()
+            .id("rail-limits")
+            .flex_none()
+            .px(SPACE_2H)
+            .pb(SPACE_2)
+            .child(heading)
+            .child(body)
+            .into_any_element(),
+    )
+}
+
+/// An account in the rail: whose it is and the resets it holds, over its session's meter and,
+/// thinner, its week's. A model's own limits are left to the tooltip and the popover.
+fn rail_row(view: &View, agent: &Agent, shown: &Shown, compact: bool, cx: &App) -> AnyElement {
+    let t = Tokens::get(cx);
+    let key = shown.key(agent.provider);
+    let plan = [shown.session(), shown.week()].into_iter().flatten();
+    let used: Vec<Option<f64>> = plan
+        .map(|window| shown.reading(window, view.now).used())
+        .collect();
+    let says: Vec<String> = std::iter::once(shown.who.label())
+        .chain(
+            (shown.limits().into_iter())
+                .map(|(name, window)| shown.reading(window, view.now).says(&name)),
+        )
+        .collect();
+    let head = div()
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .child(ui::mark(agent.provider, MARK, cx))
+        .child(div().flex_1().min_w_0().child(who(shown, cx)))
+        .children(count_resets(shown.resets_left()).map(|count| {
+            ui::text(count, TEXT_3XS_H, FontWeight::NORMAL)
+                .flex_none()
+                .text_color(t.text_secondary)
+        }));
+    let rulers = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .children(used.iter().enumerate().map(|(at, used)| {
+            ticks(*used, t)
+                .w_full()
+                .h(px(if at == 0 { METER } else { RAIL_WEEK }))
+        }));
+    let figures = used.iter().enumerate().map(|(at, used)| {
+        let figure = match at {
+            0 => percent(*used, TEXT_2XS, FontWeight::MEDIUM, cx),
+            _ => percent(*used, TEXT_2XS, FontWeight::NORMAL, cx)
+                .when(used.is_some_and(|used| used < 70.), |figure| {
+                    figure.text_color(t.text_tertiary)
+                }),
+        };
+        column(RAIL_PERCENT, figure, cx)
+    });
+    let meters = div()
+        .pl(px(MARK) + SPACE_2)
+        .flex()
+        .items_center()
+        .child(rulers)
+        .children(figures);
+    let open_here = view.reveal.shown && view.reveal.opened.as_ref() == Some(&key);
+    div()
+        .id(SharedString::from(format!("rail-limits-{key}")))
+        .role(Role::Button)
+        .aria_label(shown.who.label())
+        .test_support()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(if compact { 1. } else { 3. }))
+        .px(SPACE_2)
+        .py(px(if compact { 3. } else { 5. }))
+        .rounded(radius_2())
+        .hover(|row| row.bg(t.surface_hover))
+        .tooltip(ui::tooltip(says.join("\n")))
+        .on_mouse_down(gpui_kit::MouseButton::Left, {
+            let this = view.this.clone();
+            move |_, _, cx| {
+                let _ = this.update(cx, |bench, _| bench.accounts.limits.closing = open_here);
+            }
+        })
+        .clicks(view.on(move |bench, _, cx| {
+            if !std::mem::take(&mut bench.accounts.limits.closing) {
+                opened_or_closed(bench, true, cx);
+                bench.accounts.limits.opened = Some(key.clone());
+            }
+        }))
+        .child(head)
+        .child(meters)
+        .into_any_element()
 }
 
 fn popover(
@@ -572,7 +777,7 @@ fn list(view: &View, agents: &[Agent], room: gpui_kit::Pixels, cx: &App) -> Div 
             })
             .children(
                 rest.iter()
-                    .map(|(agent, shown)| other(view, agent, shown, cx)),
+                    .map(|(agent, shown)| other(view, agent, shown, false, cx)),
             )
             .child(add_row(view, cx))
         });
@@ -652,7 +857,7 @@ fn percent(used: Option<f64>, size: f32, weight: FontWeight, cx: &App) -> Div {
 }
 
 /// How full a limit is, with nothing lit when that is not known.
-fn meter(used: Option<f64>, t: &Tokens) -> impl IntoElement {
+fn ticks(used: Option<f64>, t: &Tokens) -> gpui_kit::Canvas<()> {
     let used = used.unwrap_or(0.);
     ui::ruler(
         used as f32 / 100.,
@@ -660,9 +865,24 @@ fn meter(used: Option<f64>, t: &Tokens) -> impl IntoElement {
         signal(used, t),
         t.text_primary.opacity(0.10),
     )
-    .flex_1()
-    .min_w_0()
-    .h(px(METER))
+}
+
+fn meter(used: Option<f64>, t: &Tokens) -> impl IntoElement {
+    ticks(used, t).flex_1().min_w_0().h(px(METER))
+}
+
+/// A limit's name, cut short in its model's name so that its 5h or week always shows.
+fn limit_name(name: &str, size: f32, ink: Hsla) -> Div {
+    let (model, every) = name.split_at(name.rfind(" · ").unwrap_or(name.len()));
+    let part = |text: &str| ui::text(text.to_owned(), size, FontWeight::NORMAL);
+    div()
+        .min_w_0()
+        .flex()
+        .text_color(ink)
+        .child(part(model).min_w_0().truncate())
+        .when(!every.is_empty(), |name| {
+            name.child(part(every).flex_none().whitespace_nowrap())
+        })
 }
 
 /// One limit on an account's row: its name, its meter, how much is used, and the time to its
@@ -683,32 +903,11 @@ fn metered(
             .text_color(t.text_tertiary)
             .into_any_element()
     };
-    let (when, says) = match reading {
-        Reading::Used(used, Some(time)) => (
-            quiet(time.clone()),
-            t!(
-                "{limit}: {used}% used, refills in {time}",
-                limit = name,
-                used = used.round().min(100.),
-                time = time
-            ),
-        ),
-        Reading::Used(used, None) => (
-            quiet(String::new()),
-            t!(
-                "{limit}: {used}% used",
-                limit = name,
-                used = used.round().min(100.)
-            ),
-        ),
-        Reading::Refilling => (
-            ui::working(10., t.text_tertiary).into_any_element(),
-            t!("Refilling…").to_owned(),
-        ),
-        Reading::Old(age) => (
-            quiet(age.clone()),
-            t!("{limit}: last read {age}", limit = name, age = age),
-        ),
+    let says = reading.says(&name);
+    let when = match reading {
+        Reading::Used(_, time) => quiet(time.unwrap_or_default()),
+        Reading::Refilling => ui::working(10., t.text_tertiary).into_any_element(),
+        Reading::Old(age) => quiet(age),
     };
     div()
         .id(SharedString::from(id))
@@ -718,11 +917,9 @@ fn metered(
         .gap(SPACE_2)
         .tooltip(ui::tooltip(says))
         .child(
-            ui::text(name, TEXT_3XS_H, FontWeight::NORMAL)
+            limit_name(&name, TEXT_3XS_H, t.text_secondary)
                 .flex_none()
-                .w(px(scaled(LABEL, cx)))
-                .truncate()
-                .text_color(t.text_secondary),
+                .w(px(scaled(LABEL, cx))),
         )
         .child(meter(used, t))
         .child(column(
@@ -737,14 +934,8 @@ fn metered(
 fn resets_left(id: String, shown: &Shown, now: u64, cx: &App) -> Option<Div> {
     let t = Tokens::get(cx);
     let resets = shown.resets();
-    let left: u32 = resets.iter().map(|kind| kind.left).sum();
-    if left == 0 {
-        return None;
-    }
-    let count = match left {
-        1 => t!("1 reset left").to_owned(),
-        left => t!("{left} resets left", left = left),
-    };
+    let left = shown.resets_left();
+    let count = count_resets(left)?;
     let kinds: Vec<String> = (resets.iter())
         .filter_map(|kind| {
             let name = short_kind(kind)?;
@@ -930,7 +1121,7 @@ fn sheet(
         .border_color(t.border)
         .child(back)
         .child(div().flex_1())
-        .child(refresh_button(view, agents, cx));
+        .child(refresh_button("refresh-limits", view, agents, cx));
     div().flex().flex_col().child(head).child(
         div()
             .id("plan-limits-sheet")
@@ -1089,13 +1280,7 @@ fn limit(name: String, window: &UsageWindow, shown: &Shown, now: u64, cx: &App) 
         .gap(px(3.))
         .child(
             line()
-                .child(
-                    ui::text(name, TEXT_XS_H, FontWeight::NORMAL)
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(t.text_primary),
-                )
+                .child(limit_name(&name, TEXT_XS_H, t.text_primary).flex_1())
                 .child(refills),
         )
         .child(line().child(meter(used, t)).child(column(
@@ -1153,7 +1338,7 @@ fn footer(view: &View, agents: &[Agent], others: usize, bare: bool, cx: &App) ->
         .border_color(t.border)
         .when(!bare, |footer| footer.child(disclose))
         .child(div().flex_1())
-        .child(refresh_button(view, agents, cx))
+        .child(refresh_button("refresh-limits", view, agents, cx))
         .child(
             small_button(
                 "plan-limits-settings",
@@ -1173,7 +1358,7 @@ fn small_button(id: &'static str, icon: Icon, label: String) -> IconButton {
         .glyph(12.)
 }
 
-fn refresh_button(view: &View, agents: &[Agent], cx: &App) -> AnyElement {
+fn refresh_button(id: &'static str, view: &View, agents: &[Agent], cx: &App) -> AnyElement {
     if view.reveal.reading.is_some() && !cx.reduce_motion() {
         return div()
             .size(px(22.))
@@ -1198,21 +1383,17 @@ fn refresh_button(view: &View, agents: &[Agent], cx: &App) -> AnyElement {
             .into_any_element();
     }
     let providers: Vec<String> = agents.iter().map(|a| a.provider.to_owned()).collect();
-    small_button(
-        "refresh-limits",
-        Icon::Refresh,
-        t!("Refresh plan limits").into(),
-    )
-    .on_click(view.on(move |bench, _, cx| {
-        if bench.accounts.limits.reading.is_none() {
-            start_reading(bench, cx);
-            crate::accounts::read(bench, cx);
-            for provider in &providers {
-                crate::accounts::ask_again(bench, provider, cx);
+    small_button(id, Icon::Refresh, t!("Refresh plan limits").into())
+        .on_click(view.on(move |bench, _, cx| {
+            if bench.accounts.limits.reading.is_none() {
+                start_reading(bench, cx);
+                crate::accounts::read(bench, cx);
+                for provider in &providers {
+                    crate::accounts::ask_again(bench, provider, cx);
+                }
             }
-        }
-    }))
-    .into_any_element()
+        }))
+        .into_any_element()
 }
 
 fn one_line(id: String) -> Stateful<Div> {
@@ -1227,8 +1408,9 @@ fn one_line(id: String) -> Stateful<Div> {
         .rounded(radius_2())
 }
 
-/// An account with no limits to draw: why, and the way to sign in when that is it.
-fn other(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> Stateful<Div> {
+/// An account with no limits to draw: why, and the way to sign in when that is it. In the `rail`,
+/// the way in alone says it is signed out.
+fn other(view: &View, agent: &Agent, shown: &Shown, rail: bool, cx: &App) -> Stateful<Div> {
     let t = Tokens::get(cx);
     let row = one_line(format!("plan-limits-other-{}", shown.key(agent.provider)))
         .child(mark(agent, shown, MARK, None, cx))
@@ -1242,11 +1424,10 @@ fn other(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> Stateful<Div> {
         return row
             .hover(|row| row.bg(t.surface_hover))
             .clicks(sign_in(view, agent.provider, shown))
-            .child(state(
-                t!("Signed out").into(),
-                FontWeight::NORMAL,
-                t.text_tertiary,
-            ))
+            .children(
+                (!rail)
+                    .then(|| state(t!("Signed out").into(), FontWeight::NORMAL, t.text_tertiary)),
+            )
             .child(
                 ui::text(t!("Sign in"), TEXT_3XS_H, FontWeight::NORMAL)
                     .flex_none()

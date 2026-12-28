@@ -94,9 +94,15 @@ made for other apps.
   folded ones dock at the foot, just over the page icons, in the same order, and the rows above
   scroll under them, never past them. Folding glides a heading down to the foot as its rows
   close; opening lifts it back up as its rows come in. A filter opens every section that matches.
-- Plan limits live behind the bar-graph icon at the right end of the right rail's footer, never as
-  a rail section. The icon wears the page icons' ink and never shows a level or a colour of its
-  own. Its popover lists one row per account: the agent's icon, the account with a quiet chevron,
+- Plan limits sit at the foot of the right rail's chats, over the page icons, as a folding LIMITS
+  section for the agents the rail lists. A row is the agent's icon, the account and the resets it
+  holds, over its session's tick meter with its week's thinner one under it and both percents at
+  the end. A model's own limits are in the row's tooltip. Folded, the heading counts the accounts
+  and says how many resets they hold between them. Past two fifths of the rail its rows scroll.
+- The bar-graph icon at the right end of the rail's footer opens every account's limits, on every
+  rail page; pressing a row in the section opens the same popover on that account. The icon wears
+  the page icons' ink and never shows a level or a colour of its own.
+  Its popover lists one row per account: the agent's icon, the account with a quiet chevron,
   its plan, then a line for every limit it has: its name, a tick meter, the percent used and the
   time to its refill. Meters are quiet ink, amber from 70% and red from 90%, and share one set of
   columns. An account that holds resets says how many are left under its meters, with their kinds
