@@ -126,7 +126,9 @@ function readCommits(range) {
   for (const entry of raw.split("\x01").slice(1)) {
     const [sha, parentsRaw, authorName, authorEmail, subject, body, filesRaw] =
       entry.split("\0");
-    const parents = parentsRaw ? parentsRaw.trim().split(" ").filter(Boolean) : [];
+    const parents = parentsRaw
+      ? parentsRaw.trim().split(" ").filter(Boolean)
+      : [];
     const files = filesRaw ? filesRaw.split("\n").filter(Boolean) : [];
     commits.push({
       sha,
@@ -331,7 +333,8 @@ async function resolvePeople(commits, { offline }) {
   let totalAvatarRawBytes = 0;
   for (const { url, result } of fetchedAvatars) {
     if (!result) continue;
-    if (totalAvatarRawBytes + result.rawBytes > MAX_TOTAL_AVATAR_BYTES) continue;
+    if (totalAvatarRawBytes + result.rawBytes > MAX_TOTAL_AVATAR_BYTES)
+      continue;
     avatars[url] = result.dataUrl;
     totalAvatarRawBytes += result.rawBytes;
   }
@@ -372,7 +375,7 @@ export async function buildReleaseHistory({
   const baseEntry =
     olderStables.length > 0
       ? olderStables[Math.max(0, olderStables.length - maxStables)]
-      : olderAny[0] ?? null;
+      : (olderAny[0] ?? null);
 
   let baseSha = null;
   let baseTag = null;
@@ -424,7 +427,9 @@ export async function buildReleaseHistory({
 
   const existingTargetTag = allTags.find((entry) => entry.tag === targetTag);
   const targetDate =
-    existingTargetTag?.date ?? targetCommitDate ?? toUtcIso(new Date().toISOString());
+    existingTargetTag?.date ??
+    targetCommitDate ??
+    toUtcIso(new Date().toISOString());
   addTagAtAnchor(targetSha, {
     tag: targetTag,
     version: targetVersion,
