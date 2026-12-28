@@ -21,7 +21,7 @@ use super::chat::feed::Feed;
 use super::connection::blocking;
 use super::roster::{self, Listed, Reach};
 use super::Core;
-use crate::acp::failure::{out_of_usage, PAUSED_FOR_AGENTS};
+use crate::acp::failure::{standalone_usage_limit_wall, PAUSED_FOR_AGENTS};
 use crate::agent_catalog::AgentKind;
 use crate::sessions::roots::account_root;
 use crate::sessions::transcript::{self, Said};
@@ -482,7 +482,9 @@ fn build(said: Vec<(u64, bool, Said)>) -> Vec<Turn> {
     let mut turns: Vec<Turn> = Vec::new();
     for (index, starts, said) in said {
         let said = match said {
-            Said::Message(text) if out_of_usage(&text) => Said::Failed(PAUSED_FOR_AGENTS.into()),
+            Said::Message(text) if standalone_usage_limit_wall(&text) => {
+                Said::Failed(PAUSED_FOR_AGENTS.into())
+            }
             said => said,
         };
         let ended = turns.last().is_none_or(|turn| turn.ended.is_some());

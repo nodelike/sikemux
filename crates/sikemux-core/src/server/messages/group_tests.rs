@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::json;
 use sikemux_calls::messages::MessageKind;
 use sikemux_chat::server::chat::{
-    Chat, ChatCommand, ChatEventKind, Delivery, Origin as ChatOrigin,
+    Chat, ChatCommand, ChatEventKind, Delivery, Fault, Origin as ChatOrigin,
 };
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
@@ -414,7 +414,18 @@ async fn group_barrier_first_fail_flushes_immediately_and_disarms() {
         .is_none());
 
     // w2 hits usage limit -> immediate flush under first_fail.
-    finish_worker_turn(&h.core, &w2, "Usage limit reached. Please try again later.");
+    w2.chat.turn_failing(
+        &json!({
+            "message": "Usage limit reached. Please try again later.",
+            "failure": { "kind": "limit" }
+        }),
+        Fault::Account,
+    );
+    report_to_lead(
+        &h.core,
+        "w2",
+        Ending::Failed("Usage limit reached. Please try again later.".into()),
+    );
     let digest = recv_letter(&mut h.chief, Duration::from_secs(3))
         .await
         .expect("first_fail must flush immediately on first failure");
@@ -852,4 +863,158 @@ async fn swarm_safety_tracks_per_work_spend_and_enforces_goal_budget() {
     )
     .expect("raise budget");
     assert!(swarm_safety::check_work_budget(&core, &folder, root_id).is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_completed_review_reports_with_auth_and_fail_prose_settle_as_done() {
+    let mut h = setup_core_and_chief().await;
+    let group_spec = spec("pr118-review", GroupPolicy::FirstFail, 60_000);
+    let (r1, n1) = h.seat_worker("r1", "chief", Some(&group_spec));
+    let (r2, n2) = h.seat_worker("r2", "chief", Some(&group_spec));
+    let (r3, n3) = h.seat_worker("r3", "chief", Some(&group_spec));
+
+    // Completed review reports mentioning auth/token/OAuth/401/auth required/SignInRequired/
+    // REQUEST CHANGES/FAIL/blocker/failed/usage limit reached must never trigger false failure
+    // alerts or early first_fail flushes.
+    finish_worker_turn(
+        &h.core,
+        &r1,
+        "### Reviewer 1 Report: Auth & OAuth Middleware\n\n\
+         Verified `auth required` guard and OAuth token refresh path.\n\
+         - Unauthenticated requests return HTTP 401 (`SignInRequired`).\n\
+         - Token expiry check: PASS.\n\
+         - Usage limit reached fallback copy: PASS.",
+    );
+    wait_until_reported(&h.core, "r1").await;
+    assert!(
+        recv_letter(&mut h.chief, Duration::from_millis(250))
+            .await
+            .is_none(),
+        "completed review containing auth/token/401 prose must NOT trigger a failure alert or early flush"
+    );
+
+    finish_worker_turn(
+        &h.core,
+        &r2,
+        "## Reviewer 2 Security Findings\n\n\
+         - Blocker: missing OAuth token audience check on `/v1/admin`.\n\
+         - Test `auth_rejects_expired_token`: FAIL (returns 200 instead of 401).\n\
+         - Could not verify rate-limit header because staging was not configured.",
+    );
+    wait_until_reported(&h.core, "r2").await;
+    assert!(
+        recv_letter(&mut h.chief, Duration::from_millis(250))
+            .await
+            .is_none(),
+        "completed review containing Blocker/FAIL/could not prose must NOT trigger a failure alert"
+    );
+
+    finish_worker_turn(
+        &h.core,
+        &r3,
+        "### Verdict: REQUEST CHANGES\n\n\
+         2 failed assertions in auth integration suite; authentication required middleware needs \
+         a 401 test before merge.",
+    );
+
+    let digest = recv_letter(&mut h.chief, Duration::from_secs(3))
+        .await
+        .expect("barrier must settle once all 3 completed reviewers finish");
+    assert!(
+        digest.contains("Group \"pr118-review\" settled (3/3 done):"),
+        "expected clean 3/3 done digest, got: {digest}"
+    );
+    assert!(
+        !digest.contains("flushed early")
+            && !digest.contains("| failed |")
+            && !digest.contains("auth required:"),
+        "completed review reports must never be classified as failed/auth-required: {digest}"
+    );
+    assert!(digest.contains(&format!("| @{n1} | done |")), "{digest}");
+    assert!(digest.contains(&format!("| @{n2} | done |")), "{digest}");
+    assert!(digest.contains(&format!("| @{n3} | done |")), "{digest}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_real_auth_401_and_sign_in_required_turns_classify_as_auth_failure() {
+    let mut h = setup_core_and_chief().await;
+
+    // 1. best_effort: structured 401 / SignInRequired turn failure triggers immediate urgent alert
+    //    with sign-in context while keeping the barrier armed for remaining siblings.
+    let best_effort = spec("auth-best-effort", GroupPolicy::BestEffort, 60_000);
+    let (w1, n1) = h.seat_worker("auth-w1", "chief", Some(&best_effort));
+    let (w2, n2) = h.seat_worker("auth-w2", "chief", Some(&best_effort));
+
+    w1.chat.turn_failing(
+        &json!({
+            "message": "HTTP 401 Unauthorized: SignInRequired",
+            "failure": { "kind": "signIn" }
+        }),
+        Fault::Account,
+    );
+    report_to_lead(
+        &h.core,
+        "auth-w1",
+        Ending::Failed("HTTP 401 Unauthorized: SignInRequired".into()),
+    );
+
+    let alert = recv_letter(&mut h.chief, Duration::from_secs(3))
+        .await
+        .expect("real 401 SignInRequired failure must emit immediate urgent alert");
+    assert!(
+        alert.contains(&format!(
+            "[Group auth-best-effort: @{n1} failed (HTTP 401 Unauthorized: SignInRequired); 1/2 still running]"
+        )),
+        "unexpected auth failure alert: {alert}"
+    );
+    assert!(
+        alert.contains("auto-failover=unavailable (sign-in required)"),
+        "auth failure detail must carry sign-in failover context: {alert}"
+    );
+
+    finish_worker_turn(&h.core, &w2, "Review finished cleanly.");
+    let digest = recv_letter(&mut h.chief, Duration::from_secs(3))
+        .await
+        .expect("final digest must fire once sibling finishes");
+    assert!(
+        digest.contains("Group \"auth-best-effort\" settled (1/2 done, 1 failed):"),
+        "{digest}"
+    );
+    assert!(digest.contains(&format!("| @{n1} | failed |")), "{digest}");
+    assert!(digest.contains(&format!("| @{n2} | done |")), "{digest}");
+
+    // 2. first_fail: opaque structured FailureKind::SignIn prefixes `auth required:` and flushes.
+    let first_fail = spec("auth-first-fail", GroupPolicy::FirstFail, 60_000);
+    let (w3, n3) = h.seat_worker("auth-w3", "chief", Some(&first_fail));
+    let (_w4, n4) = h.seat_worker("auth-w4", "chief", Some(&first_fail));
+
+    w3.chat.turn_failing(
+        &json!({
+            "message": "session credentials expired",
+            "failure": { "kind": "signIn" }
+        }),
+        Fault::Account,
+    );
+    report_to_lead(
+        &h.core,
+        "auth-w3",
+        Ending::Failed("session credentials expired".into()),
+    );
+
+    let flushed = recv_letter(&mut h.chief, Duration::from_secs(3))
+        .await
+        .expect("structured SignIn failure must flush first_fail barrier immediately");
+    assert!(
+        flushed.contains("flushed early (policy: first_fail")
+            && flushed.contains("auth required: session credentials expired"),
+        "expected auth-required first_fail flush, got: {flushed}"
+    );
+    assert!(
+        flushed.contains(&format!("| @{n3} | failed |")),
+        "{flushed}"
+    );
+    assert!(
+        flushed.contains(&format!("| @{n4} | still_running |")),
+        "{flushed}"
+    );
 }
