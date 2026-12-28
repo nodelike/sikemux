@@ -961,6 +961,83 @@ impl VaultStore {
         );
         Ok(summary)
     }
+
+    /// Collects literal sensitive secret values (passwords, API keys, cards, tax/account IDs)
+    /// for outbound secret-leak checks, skipping short tokens and non-sensitive detail fields.
+    pub(crate) fn sensitive_secret_tokens(&mut self) -> Vec<String> {
+        if !self.loaded {
+            let has_file = self
+                .root
+                .as_ref()
+                .is_some_and(|root| root.join(ENTRIES_FILE).is_file());
+            if has_file && self.ensure_loaded().is_err() {
+                return Vec::new();
+            }
+        }
+        self.prune_ephemeral();
+        let mut tokens = Vec::new();
+        for entry in self
+            .entries
+            .values()
+            .chain(self.ephemeral_entries.values().map(|(entry, _)| entry))
+        {
+            for field in &entry.fields {
+                if !field.sensitive && !field.kind.is_inherently_sensitive() {
+                    continue;
+                }
+                if let Some(value) = field.value.as_deref() {
+                    for token in super::crypto::redaction_tokens(value, field.kind) {
+                        if token.chars().count() >= 6 {
+                            tokens.push(token);
+                        }
+                    }
+                }
+            }
+        }
+        tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        tokens.dedup();
+        tokens
+    }
+
+    /// Returns saved persistent Vault domain patterns visible to the caller's scope for
+    /// HTTPS browser navigation allowlisting under taint.
+    pub(crate) fn saved_navigation_domains(
+        &mut self,
+        org_shed: bool,
+        allowed_org_id: Option<&str>,
+    ) -> Vec<String> {
+        if !self.loaded {
+            let has_file = self
+                .root
+                .as_ref()
+                .is_some_and(|root| root.join(ENTRIES_FILE).is_file());
+            if has_file && self.ensure_loaded().is_err() {
+                return Vec::new();
+            }
+        }
+        let allowed_org = allowed_org_id
+            .map(crate::server::space::taint::canonical_org_key)
+            .filter(|org| !org.is_empty());
+        let mut domains = Vec::new();
+        for entry in self.entries.values() {
+            let scope_ok = match &entry.scope {
+                VaultScope::Personal => !org_shed,
+                VaultScope::Org { org_id, .. } => allowed_org.as_deref().is_some_and(|allowed| {
+                    crate::server::space::taint::canonical_org_key(org_id) == allowed
+                }),
+            };
+            if !scope_ok {
+                continue;
+            }
+            for domain in &entry.domains {
+                let trimmed = domain.trim();
+                if !trimmed.is_empty() && !domains.iter().any(|d| d == trimmed) {
+                    domains.push(trimmed.to_owned());
+                }
+            }
+        }
+        domains
+    }
 }
 
 fn entry_username_field(entry: &StoredEntry) -> Option<&StoredField> {

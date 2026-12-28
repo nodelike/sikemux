@@ -227,6 +227,10 @@ pub(crate) struct Approval {
     budget: Option<BudgetRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exact_call_token: Option<ExactCallToken>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    tainted_egress: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    taint_sources: Vec<String>,
     /// What each of the question's choices does, in their order.
     does: Vec<Does>,
     #[serde(skip)]
@@ -548,6 +552,8 @@ pub(crate) async fn propose(
         args_hash: Some(args_hash),
         budget,
         exact_call_token: Some(exact_call_token),
+        tainted_egress: false,
+        taint_sources: Vec::new(),
         does,
         held: Some(Arc::new(Held { arguments, caller })),
     };
@@ -661,6 +667,8 @@ pub(crate) fn propose_budget_hold(
             &request.project,
         )),
         exact_call_token: Some(exact_call_token),
+        tainted_egress: false,
+        taint_sources: Vec::new(),
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held { arguments, caller })),
     };
@@ -753,6 +761,8 @@ pub(crate) fn propose_external_publish(
         args_hash: Some(args_hash),
         budget,
         exact_call_token: Some(exact_call_token),
+        tainted_egress: false,
+        taint_sources: Vec::new(),
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held { arguments, caller })),
     };
@@ -835,7 +845,31 @@ pub(crate) fn propose_mail_send(
         }
     };
 
-    let mut lines = vec![format!("Account: {account_alias} [{space_badge}]")];
+    let taint_state = core.space().taint().state(&agent_id);
+    let tainted_egress = taint_state.read_untrusted;
+    let mut taint_sources = Vec::new();
+    if tainted_egress {
+        taint_sources.extend(taint_state.untrusted_sources.iter().cloned());
+        if taint_state.read_private {
+            for src in &taint_state.private_sources {
+                if !taint_sources.contains(src) {
+                    taint_sources.push(src.clone());
+                }
+            }
+        }
+    }
+
+    let mut lines = Vec::new();
+    if tainted_egress {
+        lines.push("Warning: Tainted Egress: Verify Recipient & Body".to_owned());
+        if !taint_sources.is_empty() {
+            lines.push(format!(
+                "Taint sources: {}",
+                crate::text::clipped(&taint_sources.join(", "), 180)
+            ));
+        }
+    }
+    lines.push(format!("Account: {account_alias} [{space_badge}]"));
     if let Some(id) = draft_id {
         lines.push(format!("Draft ID: {id}"));
     }
@@ -906,7 +940,11 @@ pub(crate) fn propose_mail_send(
         ));
     }
 
-    let header = format!("Confirm send email ({account_alias})");
+    let header = if tainted_egress {
+        "Tainted Egress: Verify Recipient & Body".to_owned()
+    } else {
+        format!("Confirm send email ({account_alias})")
+    };
     let text = lines.join("\n");
     let choices = vec![
         QuestionChoice {
@@ -940,6 +978,8 @@ pub(crate) fn propose_mail_send(
         args_hash: Some(args_hash),
         budget,
         exact_call_token: Some(exact_call_token),
+        tainted_egress,
+        taint_sources,
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held { arguments, caller })),
     };
@@ -1236,6 +1276,8 @@ pub(crate) fn propose_project_apply(
         args_hash: Some(args_hash),
         budget: None,
         exact_call_token: Some(exact_call_token),
+        tainted_egress: false,
+        taint_sources: Vec::new(),
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held { arguments, caller })),
     };
@@ -1346,6 +1388,8 @@ pub(crate) fn propose_org_apply(
         args_hash: Some(args_hash),
         budget: None,
         exact_call_token: Some(exact_call_token),
+        tainted_egress: false,
+        taint_sources: Vec::new(),
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held { arguments, caller })),
     };
@@ -1491,6 +1535,8 @@ pub(crate) async fn propose_push(
         args_hash: Some(args_hash),
         budget: None,
         exact_call_token: Some(exact_call_token),
+        tainted_egress: false,
+        taint_sources: Vec::new(),
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held {
             arguments,
@@ -1624,6 +1670,8 @@ pub(crate) fn propose_spawn(
         args_hash: Some(args_hash),
         budget: None,
         exact_call_token: Some(exact_call_token),
+        tainted_egress: false,
+        taint_sources: Vec::new(),
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held {
             arguments,
@@ -2016,6 +2064,8 @@ mod tests {
                 project: "/repo".into(),
             }),
             exact_call_token: None,
+            tainted_egress: false,
+            taint_sources: Vec::new(),
             does: vec![Does::Approve, Does::Decline],
             held: Some(Arc::new(Held {
                 arguments: json!({ "to": "alice@example.com" }),
@@ -2165,6 +2215,8 @@ mod tests {
                 args_hash: Some(hash_arguments(&arguments)),
                 budget: None,
                 exact_call_token,
+                tainted_egress: false,
+                taint_sources: Vec::new(),
                 does: vec![Does::Approve, Does::Decline],
                 held: Some(Arc::new(Held {
                     arguments,

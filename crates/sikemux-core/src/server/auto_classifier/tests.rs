@@ -1207,6 +1207,7 @@ async fn external_chat_taint_blocks_file_write_and_mutating_shell_even_in_bypass
             peer_member: "member-viewer".into(),
             marked_at: 1,
             permanent: true,
+            trust_level: None,
         },
     );
 
@@ -1286,4 +1287,89 @@ async fn external_chat_taint_blocks_file_write_and_mutating_shell_even_in_bypass
         .expect("timely allow for read-only shell")
         .unwrap();
     assert_eq!(read_decision.as_deref(), Some("allow_once"));
+}
+
+#[test]
+fn same_org_a2a_allows_readonly_plugin_in_classifier_while_blocking_mutations_and_unverified_chat()
+{
+    use super::candidate::TaintSnapshot;
+    let ws = Path::new("/workspace/acme");
+
+    let verified_taint = TaintSnapshot {
+        external_chat: true,
+        external_chat_same_org_readonly: true,
+        ..TaintSnapshot::default()
+    };
+    let unverified_taint = TaintSnapshot {
+        external_chat: true,
+        external_chat_same_org_readonly: false,
+        ..TaintSnapshot::default()
+    };
+
+    // 1. Read-only database/plugin action is NOT hard-denied under verified same-org A2A.
+    let ro_db = ActionCandidate {
+        agent_id: "agent-eng".into(),
+        work_id: None,
+        surface: ActionSurface::Database,
+        action: "plugin.read.db_query".into(),
+        scope: ActionScope::Internal,
+        target: "db_query".into(),
+        reversible: Reversibility::Reversible,
+        summary: json!({ "sql": "SELECT 1" }),
+        taint: verified_taint.clone(),
+        auth_snapshot: clean_auth(),
+    };
+    assert!(
+        !matches!(
+            evaluate_deterministic(&ro_db, None, Some(ws)),
+            DeterministicOutcome::HardDeny { .. }
+        ),
+        "verified same-org A2A must not hard-deny read-only plugin.read.*"
+    );
+
+    // 2. Same read-only plugin IS hard-denied when A2A consult is NOT verified same-org.
+    let ro_unverified = ActionCandidate {
+        taint: unverified_taint,
+        ..ro_db.clone()
+    };
+    assert!(matches!(
+        evaluate_deterministic(&ro_unverified, None, Some(ws)),
+        DeterministicOutcome::HardDeny {
+            category: "external_chat_taint",
+            ..
+        }
+    ));
+
+    // 3. Mutating plugin and file writes remain hard-denied even under verified same-org A2A.
+    let mutating_plugin = ActionCandidate {
+        surface: ActionSurface::Plugin,
+        action: "plugin.call.jira_create".into(),
+        reversible: Reversibility::HardToReverse,
+        target: "jira_create".into(),
+        taint: verified_taint.clone(),
+        ..ro_db.clone()
+    };
+    assert!(matches!(
+        evaluate_deterministic(&mutating_plugin, None, Some(ws)),
+        DeterministicOutcome::HardDeny {
+            category: "external_chat_taint",
+            ..
+        }
+    ));
+
+    let file_write = ActionCandidate {
+        surface: ActionSurface::FileWrite,
+        action: "file.write".into(),
+        target: "/workspace/acme/src/lib.rs".into(),
+        reversible: Reversibility::Reversible,
+        taint: verified_taint,
+        ..ro_db
+    };
+    assert!(matches!(
+        evaluate_deterministic(&file_write, None, Some(ws)),
+        DeterministicOutcome::HardDeny {
+            category: "external_chat_taint",
+            ..
+        }
+    ));
 }

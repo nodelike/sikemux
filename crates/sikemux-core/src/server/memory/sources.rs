@@ -1255,6 +1255,16 @@ pub(crate) fn resolve_project_source_scopes(
     state.source_scopes_for_project(project)
 }
 
+/// Resolves ONLY the bound project's own `(store_key, org_id)` source scopes (strictly excluding
+/// personal, space, org-wide, and other project stores) for same-org A2A consult isolation.
+pub(crate) fn resolve_bound_project_source_scopes(
+    core: &Core,
+    project: &str,
+) -> Vec<(String, Option<String>)> {
+    let state = core.memory().state.locked();
+    state.bound_project_source_scopes(project)
+}
+
 pub(crate) fn ingest_source(
     core: &Core,
     req: IngestSourceRequest,
@@ -1352,6 +1362,54 @@ pub(crate) fn read_source_window(
         }
     }
     Ok(window)
+}
+
+/// Reads a source window strictly when the source belongs to one of `allowed_scopes`
+/// `(store_key, expected_org_id)`, preventing cross-project or personal source leakage.
+pub(crate) fn read_source_window_in_scopes(
+    core: &Core,
+    source_id: &str,
+    allowed_scopes: &[(String, Option<String>)],
+    anchor: Option<&str>,
+    char_offset: Option<usize>,
+    window_chars: usize,
+    agent_id: Option<&str>,
+) -> Result<Option<SourceWindow>, String> {
+    let mut last_err = None;
+    for (store_key, expected_org) in allowed_scopes {
+        let belongs = {
+            let db = core.memory().db.locked();
+            match get_source_conn(db.connection(), source_id, expected_org.as_deref()) {
+                Ok(Some(rec)) => rec.summary.store_key == *store_key,
+                Ok(None) => false,
+                Err(err) => {
+                    last_err = Some(err);
+                    false
+                }
+            }
+        };
+        if !belongs {
+            continue;
+        }
+        match read_source_window(
+            core,
+            source_id,
+            expected_org.as_deref(),
+            anchor,
+            char_offset,
+            window_chars,
+            agent_id,
+        ) {
+            Ok(Some(win)) => return Ok(Some(win)),
+            Ok(None) => continue,
+            Err(err) => last_err = Some(err),
+        }
+    }
+    if let Some(err) = last_err {
+        Err(err)
+    } else {
+        Ok(None)
+    }
 }
 
 pub(crate) fn search_source_chunks(

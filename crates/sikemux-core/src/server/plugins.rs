@@ -1321,6 +1321,41 @@ pub(crate) fn is_read_only_tool_call(core: &Core, tool: &str, arguments: &Value)
     is_read_only_tool(core, tool)
 }
 
+/// Checks whether a plugin call is a safe read-only inspection tool permitted during a verified
+/// same-org A2A consult (never personal mail/vault/calendar/messaging surfaces and never writes).
+pub(crate) fn is_same_org_a2a_read_only_tool_call(
+    core: &Core,
+    tool: &str,
+    arguments: &Value,
+) -> bool {
+    let trimmed = tool.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let prefix = trimmed
+        .split(['_', '.', '-', ':'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if matches!(
+        prefix.as_str(),
+        "mail"
+            | "gmail"
+            | "outlook"
+            | "vault"
+            | "calendar"
+            | "gcal"
+            | "contacts"
+            | "imessage"
+            | "whatsapp"
+            | "telegram"
+            | "sms"
+    ) {
+        return false;
+    }
+    is_read_only_tool_call(core, trimmed, arguments)
+}
+
 /// Checks whether `sql` is a single read-only statement (such as `SELECT`, `SHOW`, `DESCRIBE`,
 /// `EXPLAIN`, or a read-only `WITH ... SELECT` CTE) with no write DML/DDL keywords.
 pub(crate) fn is_read_only_sql(sql: &str) -> bool {

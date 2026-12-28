@@ -606,6 +606,55 @@ impl State {
         scopes
     }
 
+    /// Resolves ONLY the bound project's own `(store_key, org_id)` source scopes (excluding
+    /// personal, space, and org-wide stores) for same-org A2A consult isolation.
+    pub(super) fn bound_project_source_scopes(
+        &self,
+        project: &str,
+    ) -> Vec<(String, Option<String>)> {
+        let mut scopes: Vec<(String, Option<String>)> = Vec::new();
+        let mut push_unique = |store_key: String, org_id: Option<String>| {
+            if store_key.is_empty() {
+                return;
+            }
+            let pair = (store_key, org_id);
+            if !scopes.contains(&pair) {
+                scopes.push(pair);
+            }
+        };
+        if self.is_space_home(project) {
+            return scopes;
+        }
+        let shared = self.org_shared(project);
+        let space_org = self
+            .space_id_of(project)
+            .and_then(|sid| self.space_orgs.get(sid))
+            .and_then(Option::as_deref)
+            .map(str::to_owned);
+        let mut org_ids: Vec<String> = Vec::new();
+        if let Some(org) = space_org {
+            org_ids.push(org);
+        }
+        for entry in shared {
+            if !org_ids.contains(&entry.org) {
+                org_ids.push(entry.org.clone());
+            }
+        }
+        if org_ids.is_empty() {
+            push_unique(self.key_of(project), None);
+        } else {
+            if org_ids.len() == 1 {
+                if let Some(org) = org_ids.first() {
+                    push_unique(self.key_of(project), Some(org.clone()));
+                }
+            }
+            for entry in shared {
+                push_unique(entry.key(), Some(entry.org.clone()));
+            }
+        }
+        scopes
+    }
+
     /// The number entry `id` has now, when `id` is one a chat line kept before the entry was
     /// renumbered.
     fn kept_id(&self, project: &str, id: u64) -> u64 {

@@ -121,6 +121,20 @@ impl AgentVault {
         self.store.locked().local_redaction_tokens()
     }
 
+    pub(crate) fn sensitive_secret_tokens(&self) -> Vec<String> {
+        self.store.locked().sensitive_secret_tokens()
+    }
+
+    pub(crate) fn saved_navigation_domains(
+        &self,
+        org_shed: bool,
+        allowed_org_id: Option<&str>,
+    ) -> Vec<String> {
+        self.store
+            .locked()
+            .saved_navigation_domains(org_shed, allowed_org_id)
+    }
+
     pub(crate) fn all_waiting(&self) -> Vec<(String, String, String, Option<String>, u64)> {
         let flows = self.flows.locked();
         let reqs = flows.requests.values().map(|open| {

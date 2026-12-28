@@ -434,3 +434,178 @@ fn clear_turn_taint_resets_untrusted_while_preserving_origins_and_home_work_boun
         )
         .is_err());
 }
+
+#[test]
+fn vault_saved_domains_auto_allow_https_navigation_under_taint_while_blocking_spoofs_http_and_exfil(
+) {
+    let taint = TaintRegistry::default();
+    let agent = "agent-vault-nav";
+    taint.mark_private(agent, "memory:personal/sensitive");
+    taint.mark_untrusted(agent, "mail.message:invoice");
+
+    let vault_domains = vec![
+        "billing.vendor.com".to_owned(),
+        "stripe.com".to_owned(),
+        "*.acme.internal".to_owned(),
+        "*.github.io".to_owned(),
+        "*.co.uk".to_owned(),
+    ];
+    let vault_secrets = vec!["SuperSecretVaultPass99!".to_owned()];
+
+    // Allowed: exact Vault HTTPS host, www. of exact host, default :443, benign short query,
+    // and validated non-public-suffix wildcard.
+    for ok_url in [
+        "https://billing.vendor.com/invoices",
+        "https://billing.vendor.com:443/invoices?tab=open&page=2",
+        "https://stripe.com/dashboard",
+        "https://www.stripe.com/dashboard",
+        "https://portal.acme.internal/billing",
+    ] {
+        assert!(
+            taint
+                .check_navigate_with_vault(agent, ok_url, &vault_domains, &vault_secrets)
+                .is_ok(),
+            "expected Vault-saved HTTPS URL `{ok_url}` to be allowed under taint"
+        );
+    }
+
+    // Blocked: HTTP, non-standard port, embedded credentials, spoofed subdomains,
+    // public-suffix wildcards, arbitrary domains, and query/fragment exfiltration.
+    let long_val = "a".repeat(140);
+    let long_query = format!(
+        "https://billing.vendor.com/?a={}&b={}",
+        "x".repeat(120),
+        "y".repeat(140)
+    );
+    let long_frag = format!("https://billing.vendor.com/#{}", "z".repeat(260));
+    let opaque_blob = "https://billing.vendor.com/?data=QWxhZGRpbjpvcGVuIHNlc2FtZSBleGZpbHRyYXRpb24gcGF5bG9hZCAxMjM0NTY";
+    let vault_secret_url = format!("https://billing.vendor.com/login?q={}", vault_secrets[0]);
+    let long_val_url = format!("https://billing.vendor.com/?note={long_val}");
+
+    for blocked_url in [
+        "http://billing.vendor.com/invoices",
+        "https://billing.vendor.com:8443/invoices",
+        "https://user:pass@billing.vendor.com/invoices",
+        "https://evil.billing.vendor.com/invoices",
+        "https://attacker.vendor.com/invoices",
+        "https://billing.vendor.com.evil.com/invoices",
+        "https://evilbilling.vendor.com/invoices",
+        "https://evil.stripe.com/dashboard",
+        "https://attacker.github.io/phish",
+        "https://evil.co.uk/phish",
+        "https://evil.example/exfil",
+        "https://billing.vendor.com/login?token=abc123",
+        "https://billing.vendor.com/login?api_key=abc123",
+        "https://billing.vendor.com/login?q=vault:vlt_12345.password",
+        "https://billing.vendor.com/login?q=sk-proj-abcdefghijklmnopqrstuvwxyz1234567890",
+        "https://billing.vendor.com/?a=1&b=2&c=3&d=4&e=5&f=6&g=7&h=8&i=9",
+        vault_secret_url.as_str(),
+        long_val_url.as_str(),
+        long_query.as_str(),
+        long_frag.as_str(),
+        opaque_blob,
+    ] {
+        assert!(
+            taint
+                .check_navigate_with_vault(agent, blocked_url, &vault_domains, &vault_secrets)
+                .is_err(),
+            "expected URL `{blocked_url}` to stay blocked under taint"
+        );
+    }
+
+    // ExternalChatTaint must still block Vault-saved domains.
+    taint.mark_external_chat(
+        agent,
+        ExternalChatTaint {
+            scope: ExternalTaintScope::SameOrg,
+            org_id: "org-acme".into(),
+            project_scope: "proj:01NAV".into(),
+            bound_folder: "/workspace/acme".into(),
+            thread_id: "thr-nav".into(),
+            peer_member: "member-peer".into(),
+            marked_at: 1,
+            permanent: false,
+            trust_level: None,
+        },
+    );
+    assert!(taint
+        .check_navigate_with_vault(
+            agent,
+            "https://billing.vendor.com/invoices",
+            &vault_domains,
+            &vault_secrets,
+        )
+        .is_err());
+}
+
+#[test]
+fn check_mail_egress_allows_non_vault_taint_to_approval_while_blocking_secrets_and_vault_taint() {
+    let taint = TaintRegistry::default();
+    let agent = "agent-mail-egress";
+    let vault_secrets = vec!["TopSecretPassword77!".to_owned()];
+
+    taint.mark_private(agent, "memory:personal/sensitive");
+    taint.mark_untrusted(agent, "mail.message:work");
+
+    // Clean body under ordinary Lethal Trifecta passes check_mail_egress so it routes to approval.
+    assert!(taint
+        .check_mail_egress(
+            agent,
+            "mail.send",
+            &serde_json::json!({
+                "subject": "Re: Q4 Invoice",
+                "body": "Thanks, we will review and pay by Friday."
+            }),
+            &vault_secrets,
+        )
+        .is_ok());
+
+    // Literal Vault secret, blind-fill ref, and credential regex are hard-blocked.
+    assert!(taint
+        .check_mail_egress(
+            agent,
+            "mail.send",
+            &serde_json::json!({
+                "subject": "Fwd",
+                "body": "Password: TopSecretPassword77!"
+            }),
+            &vault_secrets,
+        )
+        .is_err());
+    assert!(taint
+        .check_mail_egress(
+            agent,
+            "mail.send",
+            &serde_json::json!({
+                "subject": "Fwd",
+                "body": "Ref: vault:vlt_abc.password"
+            }),
+            &vault_secrets,
+        )
+        .is_err());
+    assert!(taint
+        .check_mail_egress(
+            agent,
+            "mail.send",
+            &serde_json::json!({
+                "subject": "Fwd",
+                "body": "Key: ghp_abcdefghijklmnopqrstuvwxyz1234567890"
+            }),
+            &vault_secrets,
+        )
+        .is_err());
+
+    // Personal Vault read + untrusted stays hard-blocked even for a clean body.
+    taint.mark_private(agent, "vault:vlt_stripe");
+    assert!(taint
+        .check_mail_egress(
+            agent,
+            "mail.send",
+            &serde_json::json!({
+                "subject": "Re: Q4 Invoice",
+                "body": "Clean body"
+            }),
+            &vault_secrets,
+        )
+        .is_err());
+}

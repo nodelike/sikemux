@@ -1704,6 +1704,17 @@ pub(crate) fn check_browser_url_policy(
     taint: &TaintState,
     allow_local_dev: bool,
 ) -> Result<(), String> {
+    check_browser_url_policy_with_vault(raw_url, org_policy, taint, allow_local_dev, &[], &[])
+}
+
+pub(crate) fn check_browser_url_policy_with_vault(
+    raw_url: &str,
+    org_policy: &OrgAutonomyPolicy,
+    taint: &TaintState,
+    allow_local_dev: bool,
+    vault_domains: &[String],
+    vault_secret_tokens: &[String],
+) -> Result<(), String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return Ok(());
@@ -1805,7 +1816,14 @@ pub(crate) fn check_browser_url_policy(
             ));
         }
 
-        if taint.is_lethal_trifecta() && !url_matches_allowed_origins(taint, parsed.as_str()) {
+        if taint.is_lethal_trifecta()
+            && !url_matches_allowed_origins(taint, parsed.as_str())
+            && !crate::server::space::taint::is_vault_allowed_navigation_url(
+                parsed.as_str(),
+                vault_domains,
+                vault_secret_tokens,
+            )?
+        {
             return Err(format!(
                 "Lethal-Trifecta guard: blocked script/browser egress to `{host}` after reading private and untrusted data"
             ));
