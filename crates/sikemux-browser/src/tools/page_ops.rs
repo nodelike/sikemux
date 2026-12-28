@@ -261,7 +261,7 @@ return JSON.stringify({{
 /// on the tab already there. A call with no tab to work on would show an empty desk.
 pub(super) fn brings_the_desk_out(method: &str, has_a_tab: bool) -> bool {
     match method {
-        "browser.tab.close" | "browser.page" | BROWSER_PICTURE_METHOD => false,
+        "browser.tab.close" | "browser.page" | "browser.pdf" | BROWSER_PICTURE_METHOD => false,
         "browser.navigate" | "browser.drive" => true,
         _ => has_a_tab,
     }

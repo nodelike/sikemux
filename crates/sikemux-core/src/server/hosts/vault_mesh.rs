@@ -128,6 +128,7 @@ enum VaultOp {
     List,
     Fill,
     Request,
+    Read,
 }
 
 /// Runs a `vault.*` tool call sent by a linked worker host on this lead host without
@@ -144,9 +145,11 @@ pub(super) async fn call_here(
         "vault.list" => VaultOp::List,
         "vault.fill" => VaultOp::Fill,
         "vault.request" => VaultOp::Request,
+        "vault.read" => VaultOp::Read,
         _ => {
             return Err(
-                "only vault.list, vault.fill, and vault.request may route over host links".into(),
+                "only vault.list, vault.fill, vault.request, and vault.read may route over host links"
+                    .into(),
             );
         }
     };
@@ -194,6 +197,16 @@ pub(super) async fn call_here(
                 params: params.params,
             };
             crate::server::agent_vault::tool_request_local(core, &request).await
+        }
+        VaultOp::Read => {
+            let request = HarnessRequest {
+                id: super::call_id(),
+                project,
+                agent_id: Some(raw_agent_id),
+                method: params.method,
+                params: params.params,
+            };
+            crate::server::agent_vault::tool_read_local(core, &request).await
         }
     }
 }

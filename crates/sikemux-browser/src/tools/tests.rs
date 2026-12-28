@@ -130,9 +130,59 @@ fn blind_fill_redaction_preserves_inline_image_base64_and_redacts_metadata() {
 fn looking_at_the_page_with_no_tab_leaves_the_desk_shut() {
     assert!(!brings_the_desk_out("browser.state", false));
     assert!(!brings_the_desk_out("browser.page", false));
+    assert!(!brings_the_desk_out("browser.pdf", false));
+    assert!(!brings_the_desk_out("browser.pdf", true));
     assert!(brings_the_desk_out("browser.state", true));
     assert!(brings_the_desk_out("browser.navigate", false));
     assert!(brings_the_desk_out("browser.drive", false));
+}
+
+#[test]
+fn pdf_export_enforces_path_containment_and_pdf_extension() {
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let project_str = project.path().to_str().unwrap();
+
+    // Valid relative path inside project
+    let ok = validate_pdf_export_output("agent-1", project_str, "reports/q4.pdf").unwrap();
+    assert!(ok.ends_with("reports/q4.pdf"));
+
+    // Valid temp path
+    let tmp_out = std::env::temp_dir().join("sikemux-pdf-test.pdf");
+    let ok_tmp =
+        validate_pdf_export_output("agent-1", project_str, tmp_out.to_str().unwrap()).unwrap();
+    assert!(ok_tmp.ends_with("sikemux-pdf-test.pdf"));
+
+    // Reject non-.pdf extension
+    assert!(validate_pdf_export_output("agent-1", project_str, "evil.sh").is_err());
+
+    // Reject parent traversal
+    assert!(validate_pdf_export_output("agent-1", project_str, "../escape.pdf").is_err());
+
+    // Reject outside absolute path (outside both project and temp roots)
+    #[cfg(unix)]
+    assert!(validate_pdf_export_output("agent-1", project_str, "/etc/sikemux-leak.pdf").is_err());
+
+    // Reject remote browser home local writes
+    assert!(validate_pdf_export_output("remote:host:agent-1", project_str, "ok.pdf").is_err());
+
+    // Reject symlink pointing outside project (existing, dangling, and symlinked dir)
+    #[cfg(unix)]
+    {
+        let real_outside = outside.path().join("target.pdf");
+        std::fs::write(&real_outside, b"%PDF-1.4").unwrap();
+        let link_existing = project.path().join("escape.pdf");
+        std::os::unix::fs::symlink(&real_outside, &link_existing).unwrap();
+        assert!(validate_pdf_export_output("agent-1", project_str, "escape.pdf").is_err());
+
+        let link_dangling = project.path().join("dangling.pdf");
+        std::os::unix::fs::symlink("/etc/sikemux-dangling.pdf", &link_dangling).unwrap();
+        assert!(validate_pdf_export_output("agent-1", project_str, "dangling.pdf").is_err());
+
+        let dir_link = project.path().join("etc_link");
+        std::os::unix::fs::symlink("/etc", &dir_link).unwrap();
+        assert!(validate_pdf_export_output("agent-1", project_str, "etc_link/out.pdf").is_err());
+    }
 }
 
 #[test]

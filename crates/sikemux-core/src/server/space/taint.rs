@@ -557,6 +557,7 @@ impl TaintRegistry {
                 "plugins.signin"
                     | "skills.manage"
                     | "page.share"
+                    | "doc.write"
                     | "bug.report"
                     | "agent.account"
                     | "agent.hire"

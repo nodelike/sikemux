@@ -104,6 +104,14 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `page show` | Show a .md/HTML artifact or deliverable file(s). |
 | `page list` | List shown artifacts or inspect one by id. |
 | `page share` | Share/unshare a /p/\<id>#\<key> link for an artifact, file, or set. |
+| `page export_pdf` | Export local .html/.md or a WebKit tab to PDF. |
+
+## doc
+
+| Tool | What it does |
+|---|---|
+| `doc read` | Read XLSX, DOCX, or PDF text/metadata. |
+| `doc write` | Create/update .xlsx workbooks or .docx documents. |
 
 ## events
 
@@ -228,6 +236,7 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `vault list` | List Vault refs (no raw values). |
 | `vault request` | Request Vault card (prefill value/filePath). |
 | `vault fill` | Blind-fill Vault text/TOTP, HTTP auth, or doc upload (vault:\<id>). |
+| `vault read` | Read an opted-in (agentReadable) Vault Document. |
 
 ## bug
 

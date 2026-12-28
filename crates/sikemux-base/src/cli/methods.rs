@@ -22,6 +22,7 @@ pub const BROWSER_METHODS: &[&str] = &[
     "browser.tab.close",
     "browser.handoff",
     "browser.page",
+    "browser.pdf",
 ];
 
 pub const SIM_METHODS: &[&str] = &[
@@ -61,6 +62,8 @@ pub const HARNESS_METHODS: &[&str] = &[
     "page.show",
     "page.list",
     "page.share",
+    "doc.read",
+    "doc.write",
     "events.wait",
     "agent.list",
     "agent.send",
@@ -100,6 +103,7 @@ pub const HARNESS_METHODS: &[&str] = &[
     "vault.list",
     "vault.request",
     "vault.fill",
+    "vault.read",
     "bug.diagnose",
     "bug.report",
     "mail.accounts",

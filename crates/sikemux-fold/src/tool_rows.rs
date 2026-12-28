@@ -620,6 +620,39 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "page_export_pdf",
+        Spec {
+            verb: "export pdf",
+            kind: "edit",
+            icon: "download",
+            target: &["{outputPath}", "{path}", "tab {tabId}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "doc_read",
+        Spec {
+            verb: "read doc",
+            kind: "read",
+            icon: "file",
+            target: &["{path}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "doc_write",
+        Spec {
+            verb: "write doc",
+            kind: "edit",
+            icon: "file",
+            target: &["{path}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "events_wait",
         Spec {
             verb: "wait",
@@ -1060,6 +1093,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
                 "into element {index}",
                 "{ref}",
             ],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "vault_read",
+        Spec {
+            verb: "read vault",
+            kind: "read",
+            icon: "eye",
+            target: &["{ref}"],
             detail: &[],
             plugin: None,
         },
@@ -2380,6 +2424,7 @@ pub(super) const FAMILIES: &[&str] = &[
     "process",
     "agent",
     "page",
+    "doc",
     "task",
     "memory",
     "research",

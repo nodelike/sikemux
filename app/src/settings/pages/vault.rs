@@ -931,6 +931,7 @@ fn save_editor(bench: &mut Workbench, cx: &mut Context<Workbench>) {
             fields: field_inputs,
             document,
             subtitle: None,
+            agent_readable: None,
         })
     })();
 

@@ -13,6 +13,7 @@
     {"name": "process", "description": "Managed servers, builds, tests (ports, readyWhen, wake)."},
     {"name": "agent", "description": "Agents, capability/host spawn, agent_read, teammates, resume."},
     {"name": "page", "description": "Show .md/.html artifacts (preview .html); keep images inline."},
+    {"name": "doc", "description": "Read/write Office (.xlsx, .docx) and extract PDF text/metadata."},
     {"name": "task", "description": "Shared task board (add, claim, update, close)."},
     {"name": "memory", "description": "Persistent rules, knowledge, and decisions (memory_list first)."},
     {"name": "research", "description": "Save Topic Cards, ingest sources, read untrusted excerpts."},
@@ -977,6 +978,57 @@
       "gatewayOnly": true
     },
     {
+      "name": "page_export_pdf",
+      "row": {"verb": "export pdf", "kind": "edit", "icon": "download", "target": ["{outputPath}", "{path}", "tab {tabId}"]},
+      "method": "browser.pdf",
+      "description": "Export local .html/.md or a WebKit tab to PDF.",
+      "properties": {
+        "outputPath": {"description": "Destination .pdf path inside project or temp", "type": "string", "minLength": 1, "maxLength": 4096},
+        "path": {"description": "Abs .html/.md path to render off-screen (omit to export tab)", "type": "string", "minLength": 1, "maxLength": 4096},
+        "tabId": {"description": "Live tab to export when path is omitted", "type": "string", "maxLength": 128},
+        "width": {"description": "Off-screen layout width in px (default 1120)", "type": "integer", "minimum": 240, "maximum": 1600}
+      },
+      "required": ["outputPath"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "doc_read",
+      "row": {"verb": "read doc", "kind": "read", "icon": "file", "target": ["{path}"]},
+      "method": "doc.read",
+      "description": "Read XLSX, DOCX, or PDF text/metadata.",
+      "properties": {
+        "path": {"description": "Path to .xlsx, .docx, or .pdf inside project, temp, or downloads", "type": "string", "minLength": 1, "maxLength": 4096},
+        "format": {"type": "string", "enum": ["xlsx", "docx", "pdf"]},
+        "sheet": {"description": "XLSX sheet name filter", "type": "string", "maxLength": 128},
+        "offset": {"description": "Row/paragraph/page offset", "type": "integer", "minimum": 0},
+        "limit": {"description": "Max rows/paragraphs/pages to return", "type": "integer", "minimum": 1, "maximum": 5000},
+        "formulas": {"description": "Include XLSX formulas (default true)", "type": "boolean"},
+        "startPage": {"description": "1-based first PDF page", "type": "integer", "minimum": 1},
+        "endPage": {"description": "1-based last PDF page (inclusive)", "type": "integer", "minimum": 1}
+      },
+      "required": ["path"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "doc_write",
+      "row": {"verb": "write doc", "kind": "edit", "icon": "file", "target": ["{path}"]},
+      "method": "doc.write",
+      "description": "Create/update .xlsx workbooks or .docx documents.",
+      "properties": {
+        "path": {"description": "Destination .xlsx or .docx path inside project or temp", "type": "string", "minLength": 1, "maxLength": 4096},
+        "format": {"type": "string", "enum": ["xlsx", "docx"]},
+        "mode": {"description": "XLSX mode: create (default) or update existing workbook", "type": "string", "enum": ["create", "update"]},
+        "title": {"type": "string", "maxLength": 240},
+        "subtitle": {"type": "string", "maxLength": 400},
+        "author": {"type": "string", "maxLength": 120},
+        "markdown": {"description": "DOCX markdown content", "type": "string", "maxLength": 200000},
+        "sections": {"description": "Structured DOCX blocks (heading, paragraph, bullets, numbered, table, divider)", "type": "array", "maxItems": 2000, "items": {"type": "object"}},
+        "sheets": {"description": "XLSX sheets ({name, headers, rows, widths, freezeHeader, style})", "type": "array", "maxItems": 64, "items": {"type": "object"}}
+      },
+      "required": ["path"],
+      "gatewayOnly": true
+    },
+    {
       "name": "events_wait",
       "row": {
         "verb": "wait",
@@ -1817,6 +1869,7 @@
           "maxItems": 20
         },
         "filePath": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "agentReadable": {"description": "Request opt-in agent readability (Documents only; person still approves)", "type": "boolean"},
         "domain": {"type": "string", "maxLength": 255},
         "reason": {"type": "string", "maxLength": 400},
         "waitMs": {"type": "integer", "minimum": 0, "maximum": 55000}
@@ -1842,6 +1895,18 @@
         "selector": {"type": "string", "minLength": 1, "maxLength": 512},
         "replace": {"type": "boolean"},
         "submit": {"type": "boolean"}
+      },
+      "required": ["ref"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "vault_read",
+      "row": {"verb": "read vault", "kind": "read", "icon": "eye", "target": ["{ref}"]},
+      "method": "vault.read",
+      "description": "Read an opted-in (agentReadable) Vault Document.",
+      "properties": {
+        "ref": {"description": "Vault document ref (vault:<id>)", "type": "string", "minLength": 1, "maxLength": 256},
+        "maxChars": {"description": "Max extracted text chars (default 32000, max 100000)", "type": "integer", "minimum": 256, "maximum": 100000}
       },
       "required": ["ref"],
       "gatewayOnly": true
