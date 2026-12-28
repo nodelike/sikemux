@@ -11,7 +11,7 @@
               "id": "gemini-weekly",
               "window": "weekly",
               "remaining_fraction": 0.49,
-              "resetsInMinutes": 6420
+              "resetsInMinutes": 4320
             },
             {
               "id": "gemini-5h",
