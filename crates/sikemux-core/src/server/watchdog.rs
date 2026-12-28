@@ -14,11 +14,27 @@ const SAMPLE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(any(target_os = "macos", test))]
 const MAX_STALL_FILES: usize = 20;
 /// Conservative unbroken async-stall window before the watchdog terminates a deadlocked core.
+/// Staggered 30s ahead of `rollback::WATCH_FOR` (150s) so an async-deadlocked update aborts
+/// cleanly and lets the handover watcher observe a stopped core before escalating to SIGKILL.
 const DEADLOCK_ABORT_AFTER: Duration = Duration::from_secs(120);
-/// Minimum consecutive probes with `async_latency.is_none()` required alongside the elapsed
-/// duration so a single debugger pause or clock jump cannot trip self-abort.
-const MIN_CONSECUTIVE_DEADLOCK_TICKS: u32 = 3;
+/// Extra slack above a single stalled probe cycle (`POLL_EVERY + STALL_THRESHOLD`) before an
+/// inter-probe or in-probe gap is treated as system sleep / process suspension (`SIGSTOP`,
+/// App Nap, VM pause) rather than continuous deadlock progress.
+const MAX_PROBE_GAP_SLACK: Duration = Duration::from_secs(30);
 const WAIT_SLICE: Duration = Duration::from_millis(250);
+
+fn min_deadlock_ticks(
+    abort_after: Duration,
+    poll_every: Duration,
+    stall_threshold: Duration,
+) -> u32 {
+    let cycle = poll_every.saturating_add(stall_threshold);
+    if cycle.is_zero() {
+        return 3;
+    }
+    let ticks = abort_after.as_nanos() / cycle.as_nanos();
+    u32::try_from(ticks).unwrap_or(u32::MAX).max(3)
+}
 
 pub(crate) struct Guard {
     stop: Arc<(Mutex<bool>, Condvar)>,
@@ -65,20 +81,39 @@ struct DeadlockTripped {
 
 #[derive(Debug, Clone, Copy)]
 struct DeadlockTracker {
-    first_async_stall: Option<Instant>,
+    accumulated_stall: Duration,
     consecutive_async_stalls: u32,
+    last_probe_end: Option<Instant>,
     abort_after: Duration,
+    poll_every: Duration,
+    stall_threshold: Duration,
+    max_probe_gap: Duration,
     min_consecutive_ticks: u32,
 }
 
 impl DeadlockTracker {
-    fn new(abort_after: Duration, min_consecutive_ticks: u32) -> Self {
+    fn new(
+        abort_after: Duration,
+        poll_every: Duration,
+        stall_threshold: Duration,
+        max_probe_gap: Duration,
+        min_consecutive_ticks: u32,
+    ) -> Self {
         Self {
-            first_async_stall: None,
+            accumulated_stall: Duration::ZERO,
             consecutive_async_stalls: 0,
+            last_probe_end: None,
             abort_after,
+            poll_every,
+            stall_threshold,
+            max_probe_gap,
             min_consecutive_ticks: min_consecutive_ticks.max(1),
         }
+    }
+
+    fn reset_streak(&mut self) {
+        self.accumulated_stall = Duration::ZERO;
+        self.consecutive_async_stalls = 0;
     }
 
     fn observe(
@@ -87,19 +122,38 @@ impl DeadlockTracker {
         probe_started: Instant,
         now: Instant,
     ) -> Option<DeadlockTripped> {
+        let prev_end = self.last_probe_end.replace(now);
         if result.async_latency.is_some() {
-            self.first_async_stall = None;
-            self.consecutive_async_stalls = 0;
+            self.reset_streak();
             return None;
         }
-        let since = *self.first_async_stall.get_or_insert(probe_started);
+        let probe_dur = now.saturating_duration_since(probe_started);
+        // If the probe itself spanned a long OS suspension (sleep / SIGSTOP / App Nap), do not
+        // count it as an active deadlock stall.
+        if probe_dur > self.max_probe_gap {
+            self.reset_streak();
+            return None;
+        }
+        // Reset the streak if the process was suspended between consecutive probes.
+        if prev_end
+            .is_some_and(|prev| probe_started.saturating_duration_since(prev) > self.max_probe_gap)
+        {
+            self.reset_streak();
+        }
+        let credit = if self.consecutive_async_stalls == 0 {
+            probe_dur.min(self.stall_threshold)
+        } else {
+            let cycle = self.poll_every.saturating_add(self.stall_threshold);
+            let tick_dur = prev_end.map_or(probe_dur, |prev| now.saturating_duration_since(prev));
+            tick_dur.min(cycle)
+        };
+        self.accumulated_stall = self.accumulated_stall.saturating_add(credit);
         self.consecutive_async_stalls = self.consecutive_async_stalls.saturating_add(1);
-        let elapsed = now.saturating_duration_since(since);
         if self.consecutive_async_stalls >= self.min_consecutive_ticks
-            && elapsed >= self.abort_after
+            && self.accumulated_stall >= self.abort_after
         {
             Some(DeadlockTripped {
-                elapsed,
+                elapsed: self.accumulated_stall,
                 consecutive_ticks: self.consecutive_async_stalls,
             })
         } else {
@@ -114,6 +168,7 @@ struct WatchdogConfig {
     stall_threshold: Duration,
     log_cooldown: Duration,
     deadlock_abort_after: Duration,
+    max_probe_gap: Duration,
     min_consecutive_deadlock_ticks: u32,
     abort_enabled: bool,
 }
@@ -125,7 +180,14 @@ impl WatchdogConfig {
             stall_threshold: STALL_THRESHOLD,
             log_cooldown: LOG_COOLDOWN,
             deadlock_abort_after: DEADLOCK_ABORT_AFTER,
-            min_consecutive_deadlock_ticks: MIN_CONSECUTIVE_DEADLOCK_TICKS,
+            max_probe_gap: POLL_EVERY
+                .saturating_add(STALL_THRESHOLD)
+                .saturating_add(MAX_PROBE_GAP_SLACK),
+            min_consecutive_deadlock_ticks: min_deadlock_ticks(
+                DEADLOCK_ABORT_AFTER,
+                POLL_EVERY,
+                STALL_THRESHOLD,
+            ),
             abort_enabled: self_abort_enabled(),
         }
     }
@@ -336,7 +398,11 @@ pub(crate) fn capture_sample(
         .map_or(0, |d| d.as_secs());
     let path = dir.join(format!("stall-{prefix}{epoch}.txt"));
     let pid_str = pid.to_string();
-    let mut child = sikemux_process::user_environment::command("/usr/bin/sample")
+    // Avoid `user_environment::command` here so a deadlock involving `ENVIRONMENT`'s RwLock
+    // cannot hang the watchdog before `abort()`.
+    #[allow(clippy::disallowed_methods)]
+    let mut command = sikemux_process::command::Command::new("/usr/bin/sample");
+    let mut child = command
         .args([pid_str.as_str(), "1", "-file"])
         .arg(&path)
         .stdout(sikemux_process::command::Stdio::null())
@@ -350,12 +416,23 @@ pub(crate) fn capture_sample(
         }
         None => {
             let dir = dir.to_path_buf();
-            let _ = std::thread::Builder::new()
+            let shared = Arc::new(Mutex::new(Some(child)));
+            let worker_child = shared.clone();
+            if std::thread::Builder::new()
                 .name("sikemux-sample".to_string())
                 .spawn(move || {
-                    wait_child_bounded(&mut child, SAMPLE_WAIT_TIMEOUT * 3);
+                    if let Some(mut child) = worker_child.locked().take() {
+                        wait_child_bounded(&mut child, SAMPLE_WAIT_TIMEOUT * 3);
+                    }
                     prune_stall_files(&dir, MAX_STALL_FILES);
-                });
+                })
+                .is_err()
+            {
+                if let Some(mut child) = shared.locked().take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
         }
     }
     Some(path)
@@ -428,6 +505,9 @@ fn run_with<Probe, OnDeadlock>(
     let mut last_sample: Option<Instant> = None;
     let mut tracker = DeadlockTracker::new(
         config.deadlock_abort_after,
+        config.poll_every,
+        config.stall_threshold,
+        config.max_probe_gap,
         config.min_consecutive_deadlock_ticks,
     );
     loop {
@@ -546,7 +626,15 @@ mod tests {
 
     #[test]
     fn deadlock_tracker_requires_consecutive_unbroken_async_stalls_and_resets_on_progress() {
-        let mut tracker = DeadlockTracker::new(Duration::from_secs(120), 3);
+        let cfg = WatchdogConfig::production();
+        assert_eq!(cfg.min_consecutive_deadlock_ticks, 17);
+        let mut tracker = DeadlockTracker::new(
+            cfg.deadlock_abort_after,
+            cfg.poll_every,
+            cfg.stall_threshold,
+            cfg.max_probe_gap,
+            cfg.min_consecutive_deadlock_ticks,
+        );
         let t0 = Instant::now();
         let async_dead = ProbeResult {
             async_latency: None,
@@ -557,71 +645,119 @@ mod tests {
             blocking_latency: None,
         };
 
-        // Single huge jump (e.g., debugger pause) does not trip min_consecutive_ticks=3.
+        // Blocking-pool saturation while async stays alive never accumulates deadlock credit.
         assert_eq!(
-            tracker.observe(async_dead, t0, t0 + Duration::from_secs(200)),
+            tracker.observe(blocking_only, t0, t0 + Duration::from_secs(5)),
             None
         );
 
-        // Blocking-pool saturation while async stays alive resets the streak.
-        assert_eq!(
-            tracker.observe(
-                blocking_only,
-                t0 + Duration::from_secs(202),
-                t0 + Duration::from_secs(207)
-            ),
-            None
-        );
-
-        // Now accumulate unbroken async stalls until both ticks >= 3 and elapsed >= 120s.
-        let start = t0 + Duration::from_secs(210);
-        assert_eq!(
-            tracker.observe(async_dead, start, start + Duration::from_secs(5)),
-            None
-        );
-        assert_eq!(
-            tracker.observe(
-                async_dead,
-                start + Duration::from_secs(60),
-                start + Duration::from_secs(65)
-            ),
-            None
-        );
-        // One successful async tick in between resets everything.
+        // Run 10 consecutive stalled async probes, then one healthy probe that must reset.
+        let mut cursor = t0 + Duration::from_secs(7);
+        for _ in 0..10 {
+            assert_eq!(
+                tracker.observe(async_dead, cursor, cursor + cfg.stall_threshold),
+                None
+            );
+            cursor += cfg.stall_threshold + cfg.poll_every;
+        }
         assert_eq!(
             tracker.observe(
                 ProbeResult {
                     async_latency: Some(Duration::from_millis(5)),
                     blocking_latency: Some(Duration::from_millis(5)),
                 },
-                start + Duration::from_secs(67),
-                start + Duration::from_secs(68),
+                cursor,
+                cursor + Duration::from_millis(5),
             ),
             None
         );
+        cursor += Duration::from_millis(5) + cfg.poll_every;
 
-        let restart = start + Duration::from_secs(70);
-        assert_eq!(
-            tracker.observe(async_dead, restart, restart + Duration::from_secs(5)),
-            None
-        );
-        assert_eq!(
-            tracker.observe(
-                async_dead,
-                restart + Duration::from_secs(60),
-                restart + Duration::from_secs(65)
-            ),
-            None
-        );
+        // Now run unbroken stalled probes: 17 ticks reach 5 + 16*7 = 117s (< 120s),
+        // and the 18th tick reaches 124s (>= 120s) and trips.
+        for i in 1..=17 {
+            assert_eq!(
+                tracker.observe(async_dead, cursor, cursor + cfg.stall_threshold),
+                None,
+                "must not trip prematurely at tick {i}"
+            );
+            cursor += cfg.stall_threshold + cfg.poll_every;
+        }
         let tripped = tracker
-            .observe(
-                async_dead,
-                restart + Duration::from_secs(118),
-                restart + Duration::from_secs(123),
-            )
-            .expect("should trip after 3 consecutive unbroken async stalls >= 120s");
-        assert_eq!(tripped.consecutive_ticks, 3);
-        assert!(tripped.elapsed >= Duration::from_secs(120));
+            .observe(async_dead, cursor, cursor + cfg.stall_threshold)
+            .expect("must trip after 18 continuous stalled async probes (~124s)");
+        assert_eq!(tripped.consecutive_ticks, 18);
+        assert!(tripped.elapsed >= cfg.deadlock_abort_after);
+    }
+
+    #[test]
+    fn deadlock_tracker_resets_across_sleep_or_suspension_gaps() {
+        let cfg = WatchdogConfig::production();
+        let mut tracker = DeadlockTracker::new(
+            cfg.deadlock_abort_after,
+            cfg.poll_every,
+            cfg.stall_threshold,
+            cfg.max_probe_gap,
+            cfg.min_consecutive_deadlock_ticks,
+        );
+        let t0 = Instant::now();
+        let async_dead = ProbeResult {
+            async_latency: None,
+            blocking_latency: None,
+        };
+
+        // Case 1: 1 stalled probe, then 120s Windows sleep / SIGSTOP gap, then 2 slow wake probes.
+        assert_eq!(
+            tracker.observe(async_dead, t0, t0 + cfg.stall_threshold),
+            None
+        );
+        let after_sleep = t0 + cfg.stall_threshold + Duration::from_secs(120);
+        assert_eq!(
+            tracker.observe(async_dead, after_sleep, after_sleep + cfg.stall_threshold),
+            None
+        );
+        let wake2 = after_sleep + cfg.stall_threshold + cfg.poll_every;
+        assert_eq!(
+            tracker.observe(async_dead, wake2, wake2 + cfg.stall_threshold),
+            None
+        );
+        assert_eq!(tracker.consecutive_async_stalls, 2);
+
+        // Case 2: 16 continuous stalled probes (near threshold), then process is suspended for
+        // 60s *during* probe 17 -> must reset instead of aborting.
+        let mut cursor = wake2 + cfg.stall_threshold + cfg.poll_every;
+        for _ in 0..14 {
+            assert_eq!(
+                tracker.observe(async_dead, cursor, cursor + cfg.stall_threshold),
+                None
+            );
+            cursor += cfg.stall_threshold + cfg.poll_every;
+        }
+        assert_eq!(tracker.consecutive_async_stalls, 16);
+        assert_eq!(
+            tracker.observe(async_dead, cursor, cursor + Duration::from_secs(60)),
+            None
+        );
+        assert_eq!(tracker.consecutive_async_stalls, 0);
+        assert_eq!(tracker.accumulated_stall, Duration::ZERO);
+
+        // Case 3: Short 25s pause (< max_probe_gap=37s) between probes is capped to one cycle
+        // (poll_every + stall_threshold = 7s) so it cannot fast-forward elapsed stall time.
+        let s0 = cursor + Duration::from_secs(65);
+        assert_eq!(
+            tracker.observe(async_dead, s0, s0 + cfg.stall_threshold),
+            None
+        );
+        let s1 = s0 + cfg.stall_threshold + Duration::from_secs(25);
+        assert_eq!(
+            tracker.observe(async_dead, s1, s1 + cfg.stall_threshold),
+            None
+        );
+        assert_eq!(tracker.consecutive_async_stalls, 2);
+        assert_eq!(
+            tracker.accumulated_stall,
+            cfg.stall_threshold + cfg.poll_every + cfg.stall_threshold
+        );
     }
 
     #[test]
@@ -632,6 +768,7 @@ mod tests {
             stall_threshold: Duration::from_millis(20),
             log_cooldown: Duration::from_secs(60),
             deadlock_abort_after: Duration::from_millis(45),
+            max_probe_gap: Duration::from_secs(5),
             min_consecutive_deadlock_ticks: 3,
             abort_enabled: true,
         };
