@@ -998,7 +998,10 @@ pub async fn run<B: Backend>(
         let next = match woke {
             Woke::Command(Some(ChatCommand::SetPermissionMode { mut mode, reply })) => {
                 let mut replies = vec![reply];
-                while matches!(deferred.front(), Some(ChatCommand::SetPermissionMode { .. })) {
+                while matches!(
+                    deferred.front(),
+                    Some(ChatCommand::SetPermissionMode { .. })
+                ) {
                     if let Some(ChatCommand::SetPermissionMode {
                         mode: newer,
                         reply: newer_reply,
