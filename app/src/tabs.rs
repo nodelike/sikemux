@@ -1308,8 +1308,21 @@ impl Workbench {
             if known {
                 self.note_front_push(wanted.clone(), cx);
             }
-            self.target()
-                .call_typed::<call::ActivateTab>(TabParams::new(strip.at(), tab));
+            let reply = self
+                .target()
+                .try_request_typed::<call::ActivateTab>(TabParams::new(strip.at(), tab));
+            let expected = wanted.clone();
+            cx.spawn(async move |bench, cx| {
+                if let Err(error) = reply.await {
+                    let _ = bench.update(cx, |bench, cx| {
+                        bench.rollback_optimistic_front(&expected, cx);
+                        if !error.gone {
+                            bench.notify(toast::error(error.message).autohide(false), cx);
+                        }
+                    });
+                }
+            })
+            .detach();
         }
         let already_shown =
             self.strip().as_ref() == Some(strip) && self.tab().is_some_and(|open| open.id == tab);
@@ -1319,7 +1332,7 @@ impl Workbench {
                 self.optimistic_front = None;
             } else {
                 self.pin_strip(self.chosen_host(), strip.clone(), Some(tab.to_owned()));
-                self.optimistic_front = Some(wanted);
+                self.set_optimistic_front(wanted, cx);
             }
         }
         if known && !already_shown {
@@ -1657,9 +1670,15 @@ pub(crate) mod tests {
         settle(window);
 
         let mut rpc_methods = Vec::new();
+        let mut pending_replies = Vec::new();
         while let Ok(ask) = asked.try_recv() {
-            if let Ask::Call(method) = ask {
-                rpc_methods.push(method.name());
+            match ask {
+                Ask::Call(method) => rpc_methods.push(method.name()),
+                Ask::Request(method, reply) => {
+                    rpc_methods.push(method.name());
+                    pending_replies.push(reply);
+                }
+                _ => {}
             }
         }
         assert!(
@@ -1708,6 +1727,11 @@ pub(crate) mod tests {
             });
         });
         settle(window);
+        while let Ok(ask) = asked.try_recv() {
+            if let Ask::Request(_, reply) = ask {
+                pending_replies.push(reply);
+            }
+        }
         window.update(|_, cx| {
             let bench = bench.read(cx);
             assert_eq!(
@@ -1765,5 +1789,209 @@ pub(crate) mod tests {
                 "local_front should unpin once Core confirms the latest tab switch"
             );
         });
+        drop(pending_replies);
+    }
+
+    #[gpui::test]
+    fn optimistic_tab_switch_recovers_on_closed_tab_failed_rpc_and_coalesced_aba(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+        });
+        let (link, updates, mut asked) = link();
+        let mut made = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let bench = cx.new(|cx| Workbench::new(link, window, cx));
+            made = Some(bench.clone());
+            gpui_kit::base::Root::new(bench, window, cx)
+        });
+        let bench: Entity<Workbench> = made.expect("workbench made");
+        window.simulate_resize(size(px(1200.), px(800.)));
+        updates
+            .send(Update::View(
+                Place::This,
+                Box::new(view_with_two_projects_and_agents(
+                    "project-1",
+                    "agent:agent-1",
+                    "agent:agent-3",
+                )),
+            ))
+            .expect("initial view");
+        settle(window);
+        while asked.try_recv().is_ok() {}
+
+        // 1. Concurrently-closed target tab in another project: unpins back to Core's front
+        // BEFORE chat_in_empty_project() runs, so no unwanted chat is spawned in project-2.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.open_agent("agent-3", cx);
+            });
+        });
+        settle(window);
+        let mut pending_replies = Vec::new();
+        while let Ok(ask) = asked.try_recv() {
+            if let Ask::Request(_, reply) = ask {
+                pending_replies.push(reply);
+            }
+        }
+        window.update(|_, cx| {
+            assert_eq!(
+                bench.read(cx).tab().map(|t| t.id.as_str()),
+                Some("agent:agent-3")
+            );
+        });
+
+        let mut closed_view =
+            view_with_two_projects_and_agents("project-1", "agent:agent-1", "agent:agent-3");
+        closed_view.layout.projects.insert(
+            "project-2".into(),
+            ProjectLayout {
+                tabs: Vec::new(),
+                active: None,
+            },
+        );
+        updates
+            .send(Update::View(Place::This, Box::new(closed_view)))
+            .expect("closed tab view");
+        settle(window);
+        let mut spawned_chat = false;
+        while let Ok(ask) = asked.try_recv() {
+            if matches!(ask, Ask::StartChat(_)) {
+                spawned_chat = true;
+            }
+        }
+        assert!(
+            !spawned_chat,
+            "vanished optimistic tab must unpin before chat_in_empty_project can spawn a chat"
+        );
+        window.update(|_, cx| {
+            let bench = bench.read(cx);
+            assert_eq!(bench.strip(), Some(Strip::Project("project-1".into())));
+            assert_eq!(bench.tab().map(|t| t.id.as_str()), Some("agent:agent-1"));
+            assert!(!bench.is_front_pinned());
+            assert!(bench.optimistic_front.is_none());
+        });
+
+        // Restore project-2 tab for subsequent scenarios.
+        updates
+            .send(Update::View(
+                Place::This,
+                Box::new(view_with_two_projects_and_agents(
+                    "project-1",
+                    "agent:agent-1",
+                    "agent:agent-3",
+                )),
+            ))
+            .expect("restored view");
+        settle(window);
+        while asked.try_recv().is_ok() {}
+
+        // 2. Failed ActivateTab RPC rolls back optimistic_front & local_front even without a new
+        // DeviceView arriving.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.open_agent("agent-2", cx);
+            });
+        });
+        settle(window);
+        let mut activate_reply = None;
+        while let Ok(ask) = asked.try_recv() {
+            if let Ask::Request(method, reply) = ask {
+                if method.name() == "activateTab" {
+                    activate_reply = Some(reply);
+                }
+            }
+        }
+        window.update(|_, cx| {
+            assert_eq!(
+                bench.read(cx).tab().map(|t| t.id.as_str()),
+                Some("agent:agent-2")
+            );
+        });
+        let reply = activate_reply.expect("activateTab request");
+        let _ = reply.send(Err(crate::core::CallError::from("tab no longer exists")));
+        settle(window);
+        window.update(|_, cx| {
+            let bench = bench.read(cx);
+            assert_eq!(
+                bench.tab().map(|t| t.id.as_str()),
+                Some("agent:agent-1"),
+                "failed ActivateTab must roll back to Core's front"
+            );
+            assert!(!bench.is_front_pinned());
+            assert!(bench.optimistic_front.is_none());
+        });
+
+        // 3. Coalesced rapid A -> B -> A: Core emits a single DeviceView with front == A (same as
+        // pre-click front). Both optimistic_front and local_front must unpin cleanly.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.open_agent("agent-2", cx);
+                bench.open_agent("agent-1", cx);
+            });
+        });
+        settle(window);
+        while let Ok(ask) = asked.try_recv() {
+            if let Ask::Request(_, reply) = ask {
+                pending_replies.push(reply);
+            }
+        }
+        updates
+            .send(Update::View(
+                Place::This,
+                Box::new(view_with_two_projects_and_agents(
+                    "project-1",
+                    "agent:agent-1",
+                    "agent:agent-3",
+                )),
+            ))
+            .expect("coalesced A->B->A view");
+        settle(window);
+        window.update(|_, cx| {
+            let bench = bench.read(cx);
+            assert_eq!(bench.tab().map(|t| t.id.as_str()), Some("agent:agent-1"));
+            assert!(
+                !bench.is_front_pinned(),
+                "coalesced A->B->A must not leak a permanent local_front pin"
+            );
+            assert!(bench.optimistic_front.is_none());
+        });
+
+        // 4. fronts::follow fallback branch guard: an unrelated DeviceView moving Core's front to
+        // agent-3 (with no matching push) must not snap the UI away from an active optimistic
+        // click on agent-2.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.open_agent("agent-2", cx);
+            });
+        });
+        settle(window);
+        while let Ok(ask) = asked.try_recv() {
+            if let Ask::Request(_, reply) = ask {
+                pending_replies.push(reply);
+            }
+        }
+        updates
+            .send(Update::View(
+                Place::This,
+                Box::new(view_with_two_projects_and_agents(
+                    "project-2",
+                    "agent:agent-1",
+                    "agent:agent-3",
+                )),
+            ))
+            .expect("unrelated front move");
+        settle(window);
+        window.update(|_, cx| {
+            let bench = bench.read(cx);
+            assert_eq!(
+                bench.tab().map(|t| t.id.as_str()),
+                Some("agent:agent-2"),
+                "fallback fronts::follow branch must respect active optimistic_front"
+            );
+        });
+        drop(pending_replies);
     }
 }

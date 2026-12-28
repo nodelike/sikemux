@@ -18,7 +18,7 @@ use sikemux_view::browser_profiles::{
 };
 use sikemux_view::prefs::PreferenceChange;
 use sikemux_view::workspace::{ProjectInfo, SpaceInfo};
-use sikemux_workspace::server::followed_spaces::{resolve_path_uncached, Reaches};
+use sikemux_workspace::server::followed_spaces::{resolve_path_uncached, ManagedRoot, Reaches};
 
 use crate::server::changed::{ChangedCore, What};
 use crate::server::parts::Parts;
@@ -50,6 +50,7 @@ impl<'a> ProjectPinIndex<'a> {
         default_id: Option<&'a str>,
         project_pins: &BTreeMap<String, String>,
         projects: &[ProjectInfo],
+        managed: &ManagedRoot,
         resolve_path: &mut dyn FnMut(&Path) -> PathBuf,
     ) -> Self {
         let profiles = ensure_profiles(profiles);
@@ -61,12 +62,13 @@ impl<'a> ProjectPinIndex<'a> {
         }
         let mut pinned_projects = HashMap::new();
         for project in projects {
-            if project.space_home
-                || sikemux_workspace::server::workspace::is_managed_project(&project.path)
-            {
+            if project.space_home {
                 continue;
             }
             let normalized = resolve_path(&project.path);
+            if managed.contains(&project.path, &normalized) {
+                continue;
+            }
             if let Some(pinned_id) = pins.get(&normalized) {
                 pinned_projects.insert(normalized, (project.name.clone(), pinned_id.clone()));
             }
@@ -86,18 +88,16 @@ impl<'a> ProjectPinIndex<'a> {
             .cloned()
     }
 
-    fn resolve(
+    fn resolve_normalized(
         &self,
         spaces: &[SpaceInfo],
-        project_path: Option<&Path>,
+        normalized_path: Option<&Path>,
         project_name: Option<&str>,
         project_space_id: Option<&str>,
         project_is_space_home: bool,
-        resolve_path: &mut dyn FnMut(&Path) -> PathBuf,
     ) -> ResolvedBrowserProfile {
-        if let Some(folder) = project_path {
-            let normalized = resolve_path(folder);
-            if let Some(pinned_id) = self.pins.get(&normalized) {
+        if let Some(normalized) = normalized_path {
+            if let Some(pinned_id) = self.pins.get(normalized) {
                 if let Some(profile) = self.find(pinned_id) {
                     return ResolvedBrowserProfile {
                         profile,
@@ -155,18 +155,24 @@ pub fn apply_to_projects(
     reaches: &Reaches,
 ) {
     reaches.with_resolver(|resolve_path| {
-        let index =
-            ProjectPinIndex::new(profiles, default_id, project_pins, projects, resolve_path);
+        let managed = ManagedRoot::new(reaches.data_dir(), resolve_path);
+        let index = ProjectPinIndex::new(
+            profiles,
+            default_id,
+            project_pins,
+            projects,
+            &managed,
+            resolve_path,
+        );
         for project in projects.iter_mut() {
-            let skip_parent = project.space_home
-                || sikemux_workspace::server::workspace::is_managed_project(&project.path);
-            project.browser_profile = Some(index.resolve(
+            let normalized = resolve_path(&project.path);
+            let skip_parent = project.space_home || managed.contains(&project.path, &normalized);
+            project.browser_profile = Some(index.resolve_normalized(
                 spaces,
-                Some(project.path.as_path()),
+                Some(&normalized),
                 Some(project.name.as_str()),
                 project.space.as_deref(),
                 skip_parent,
-                resolve_path,
             ));
         }
     });
@@ -184,26 +190,34 @@ pub fn resolve_for_project(
     project_space_id: Option<&str>,
     reaches: Option<&Reaches>,
 ) -> ResolvedBrowserProfile {
+    let data_dir = reaches.and_then(Reaches::data_dir);
     let run = |resolve_path: &mut dyn FnMut(&Path) -> PathBuf| {
-        let index =
-            ProjectPinIndex::new(profiles, default_id, project_pins, projects, resolve_path);
+        let managed = ManagedRoot::new(data_dir, resolve_path);
+        let index = ProjectPinIndex::new(
+            profiles,
+            default_id,
+            project_pins,
+            projects,
+            &managed,
+            resolve_path,
+        );
         let path = project_path.map(Path::new);
-        let is_space_home = path.is_some_and(|folder| {
-            if sikemux_workspace::server::workspace::is_managed_project(folder) {
-                return true;
+        let normalized = path.map(&mut *resolve_path);
+        let is_space_home = match (path, normalized.as_deref()) {
+            (Some(folder), Some(target)) => {
+                managed.contains(folder, target)
+                    || projects
+                        .iter()
+                        .any(|project| project.space_home && resolve_path(&project.path) == target)
             }
-            let target = resolve_path(folder);
-            projects
-                .iter()
-                .any(|project| project.space_home && resolve_path(&project.path) == target)
-        });
-        index.resolve(
+            _ => false,
+        };
+        index.resolve_normalized(
             spaces,
-            path,
+            normalized.as_deref(),
             project_name,
             project_space_id,
             is_space_home,
-            resolve_path,
         )
     };
     match reaches {
@@ -1131,5 +1145,77 @@ mod tests {
         .unwrap();
         assert_eq!(restored.resolved.profile.id, acme_id);
         assert_eq!(restored.resolved.source, ProfileSource::ParentProject);
+    }
+
+    #[test]
+    fn apply_to_projects_caches_managed_root_without_holding_reaches_lock() {
+        let data = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let reaches = Reaches::with_data_dir(Some(data.path()));
+
+        let parent_dir = root.path().join("parent");
+        let child_dir = parent_dir.join("child");
+        let managed_dir = data.path().join("projects").join("proj-managed");
+        for dir in [&parent_dir, &child_dir, &managed_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let work = make_profile("work", "Work");
+        let profiles = vec![default_profile(), work.clone()];
+
+        // Pin both parent_dir and data.path() so a managed project under data/projects/ would
+        // inherit ParentProject if managed-root detection broke.
+        let mut project_pins = BTreeMap::new();
+        project_pins.insert(parent_dir.to_string_lossy().into_owned(), work.id.clone());
+        project_pins.insert(data.path().to_string_lossy().into_owned(), work.id.clone());
+
+        let mut projects = vec![
+            ProjectInfo {
+                id: "p-data".into(),
+                name: "Data".into(),
+                path: data.path().to_path_buf(),
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "p-parent".into(),
+                name: "Parent".into(),
+                path: parent_dir.clone(),
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "p-child".into(),
+                name: "Child".into(),
+                path: child_dir.clone(),
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "proj-managed".into(),
+                name: "Managed".into(),
+                path: managed_dir.clone(),
+                ..ProjectInfo::default()
+            },
+        ];
+
+        apply_to_projects(&profiles, None, &project_pins, &[], &mut projects, &reaches);
+
+        let by_id = |id: &str| {
+            projects
+                .iter()
+                .find(|p| p.id == id)
+                .and_then(|p| p.browser_profile.as_ref())
+                .expect("resolved profile")
+        };
+        assert_eq!(by_id("p-child").profile.id, work.id);
+        assert_eq!(by_id("p-child").source, ProfileSource::ParentProject);
+        assert_eq!(by_id("proj-managed").profile.id, DEFAULT_PROFILE_ID);
+        assert_eq!(by_id("proj-managed").source, ProfileSource::Global);
+
+        // Verify with_resolver never holds Reaches.cache across caller work (re-entry succeeds).
+        let direct = reaches.with_resolver(|resolve| {
+            let a = resolve(&child_dir);
+            let b = reaches.resolve_path(&child_dir);
+            (a, b)
+        });
+        assert_eq!(direct.0, direct.1);
     }
 }

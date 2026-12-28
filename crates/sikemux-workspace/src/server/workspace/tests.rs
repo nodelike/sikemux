@@ -2098,7 +2098,7 @@ fn shared_repo_project_ids_matches_refcounts_and_keeps_canonical_cache_across_ag
 
     // Warm cache size should be preserved across agent updates (which fire constantly while
     // agents stream) instead of wiping canonical_paths on every Workspaces::change().
-    let warm_before = workspaces.canonical_paths.locked().len();
+    let warm_before = workspaces.canonical_paths.locked().entries.len();
     assert!(warm_before > 0);
     let agent = new_agent(
         "agent-streaming".to_owned(),
@@ -2109,10 +2109,27 @@ fn shared_repo_project_ids_matches_refcounts_and_keeps_canonical_cache_across_ag
     );
     workspaces.put_agent(agent).unwrap();
     assert_eq!(
-        workspaces.canonical_paths.locked().len(),
+        workspaces.canonical_paths.locked().entries.len(),
         warm_before,
         "agent metadata updates must not clear canonical_paths cache"
     );
+
+    // Reaches::with_resolver must not hold its cache mutex across caller execution or disk I/O
+    // (re-entering resolve_path inside with_resolver would deadlock if the lock were held).
+    let reentrant = workspaces.reaches.with_resolver(|resolve| {
+        let first = resolve(&projects[0].path);
+        let second = workspaces.reaches.resolve_path(&projects[0].path);
+        (first, second)
+    });
+    assert_eq!(reentrant.0, reentrant.1);
+
+    // Path mutations bump canonical_paths generation and clear both canonical_paths and reaches.
+    let gen_before = workspaces.canonical_paths.locked().generation;
+    workspaces.invalidate_canonical_paths();
+    let cache = workspaces.canonical_paths.locked();
+    assert_eq!(cache.generation, gen_before.wrapping_add(1));
+    assert!(cache.entries.is_empty());
+    drop(cache);
 
     // Warm single-pass shared-repo computation must stay sub-millisecond per call.
     let started = std::time::Instant::now();

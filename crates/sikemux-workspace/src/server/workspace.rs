@@ -333,12 +333,20 @@ fn patched<T: Serialize + for<'de> Deserialize<'de>>(
         .map_err(|error| CoreError::from(format!("the change does not fit: {error}")))
 }
 
+/// TTL for caching canonicalized paths so external disk renames do not stay stale forever.
+const CANONICAL_PATH_TTL: Duration = Duration::from_secs(45);
 /// TTL for caching failed `real_path` lookups (e.g. an uncreated managed-projects root).
 const MISSING_PATH_CACHE_TTL: Duration = Duration::from_secs(5);
 
 struct CanonicalEntry {
     path: PathBuf,
-    expires_at: Option<Instant>,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct CanonicalCache {
+    generation: u64,
+    entries: HashMap<PathBuf, CanonicalEntry>,
 }
 
 pub struct Workspaces {
@@ -370,7 +378,7 @@ pub struct Workspaces {
     offers_asking: Mutex<HashSet<String>>,
     offers_read: Mutex<HashMap<String, OfferRead>>,
     /// Cached canonicalized paths for projects and repos, invalidated on project/repo mutations.
-    canonical_paths: Mutex<HashMap<PathBuf, CanonicalEntry>>,
+    canonical_paths: Mutex<CanonicalCache>,
 }
 
 fn prune_managed_host_mirrors(saved: &mut Saved) -> bool {
@@ -480,38 +488,46 @@ impl Workspaces {
         self.published.locked().saved.project(id).is_some()
     }
 
-    /// Canonical path for `path`, cached across view builds until project/repo paths mutate.
+    /// Canonical path for `path`, cached across view builds until TTL expiry or path mutations.
     pub fn canonical_path(&self, path: &Path) -> PathBuf {
         let now = Instant::now();
-        if let Some(cached) = self.canonical_paths.locked().get(path).and_then(|entry| {
-            entry
-                .expires_at
-                .is_none_or(|until| now < until)
-                .then(|| entry.path.clone())
-        }) {
-            return cached;
-        }
+        let generation = {
+            let cache = self.canonical_paths.locked();
+            if let Some(entry) = cache.entries.get(path) {
+                if now < entry.expires_at {
+                    return entry.path.clone();
+                }
+            }
+            cache.generation
+        };
         let entry = match sikemux_process::files::real_path(path) {
             Ok(real) => CanonicalEntry {
                 path: real,
-                expires_at: None,
+                expires_at: Instant::now() + CANONICAL_PATH_TTL,
             },
             Err(_) => CanonicalEntry {
                 path: path.to_path_buf(),
-                expires_at: Some(Instant::now() + MISSING_PATH_CACHE_TTL),
+                expires_at: Instant::now() + MISSING_PATH_CACHE_TTL,
             },
         };
         let resolved = entry.path.clone();
         let mut cache = self.canonical_paths.locked();
-        if cache.len() >= 4096 {
-            cache.clear();
+        if cache.generation == generation {
+            if cache.entries.len() >= 4096 {
+                cache.entries.clear();
+            }
+            cache.entries.insert(path.to_path_buf(), entry);
         }
-        cache.insert(path.to_path_buf(), entry);
         resolved
     }
 
     pub(super) fn invalidate_canonical_paths(&self) {
-        self.canonical_paths.locked().clear();
+        {
+            let mut cache = self.canonical_paths.locked();
+            cache.generation = cache.generation.wrapping_add(1);
+            cache.entries.clear();
+        }
+        self.reaches.invalidate();
     }
 
     /// Changes what is saved, keeps it, and tells the core when anything

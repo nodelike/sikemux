@@ -3,11 +3,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use sikemux_process::sync::Locked;
 use sikemux_view::workspace::ProjectInfo;
 
 use super::workspace::{is_managed_project_segment, managed_projects_root};
+
+const REACH_PATH_TTL: Duration = Duration::from_secs(45);
+const REACH_MISSING_TTL: Duration = Duration::from_secs(5);
+const MAX_REACH_CACHE_ENTRIES: usize = 4096;
 
 #[derive(Clone)]
 struct Placed {
@@ -15,68 +20,172 @@ struct Placed {
     space: Option<String>,
 }
 
+#[derive(Clone)]
+struct ReachEntry {
+    path: PathBuf,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct ReachCache {
+    generation: u64,
+    entries: HashMap<PathBuf, ReachEntry>,
+}
+
 /// Caches canonicalized project paths so repeated view builds do not hit the disk.
 #[derive(Default)]
 pub struct Reaches {
-    cache: Mutex<HashMap<PathBuf, PathBuf>>,
+    cache: Mutex<ReachCache>,
     data_dir: Option<PathBuf>,
 }
 
 impl Reaches {
     pub fn with_data_dir(data_dir: Option<&Path>) -> Self {
         Self {
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(ReachCache::default()),
             data_dir: data_dir.map(Path::to_path_buf),
         }
     }
 
-    /// Resolves `path` to its canonical (or lexically normalized) form using the shared cache.
-    pub fn resolve_path(&self, path: &Path) -> PathBuf {
-        if let Some(cached) = self.cache.locked().get(path).cloned() {
-            return cached;
-        }
-        let resolved = resolve_path_uncached(path);
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
+
+    pub fn invalidate(&self) {
         let mut cache = self.cache.locked();
-        if cache.len() >= 4096 {
-            cache.clear();
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.entries.clear();
+    }
+
+    /// Resolves `path` to its canonical (or lexically normalized) form using the shared cache,
+    /// without holding the cache mutex across filesystem I/O.
+    pub fn resolve_path(&self, path: &Path) -> PathBuf {
+        let now = Instant::now();
+        let generation = {
+            let cache = self.cache.locked();
+            if let Some(entry) = cache.entries.get(path) {
+                if now < entry.expires_at {
+                    return entry.path.clone();
+                }
+            }
+            cache.generation
+        };
+        let entry = resolve_path_uncached_entry(path);
+        let resolved = entry.path.clone();
+        let mut cache = self.cache.locked();
+        if cache.generation == generation {
+            if cache.entries.len() >= MAX_REACH_CACHE_ENTRIES {
+                cache.entries.clear();
+            }
+            cache.entries.insert(path.to_path_buf(), entry);
         }
-        cache.insert(path.to_path_buf(), resolved.clone());
         resolved
     }
 
-    /// Resolves a batch of paths under one lock acquisition so view builds stay fast.
+    /// Resolves a batch of paths using the shared cache plus a stack-local memo table so
+    /// repeated lookups avoid relocking and `self.cache` is never held across disk I/O.
     pub fn with_resolver<R>(&self, f: impl FnOnce(&mut dyn FnMut(&Path) -> PathBuf) -> R) -> R {
-        let mut cache = self.cache.locked();
-        let mut resolve = |path: &Path| resolve_path(path, &mut cache);
+        let mut local: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let mut resolve = |path: &Path| {
+            if let Some(cached) = local.get(path) {
+                return cached.clone();
+            }
+            let resolved = self.resolve_path(path);
+            local.insert(path.to_path_buf(), resolved.clone());
+            resolved
+        };
         f(&mut resolve)
+    }
+
+    fn resolve_batch(
+        &self,
+        projects: &[ProjectInfo],
+        extra: Option<&Path>,
+        prune: bool,
+    ) -> HashMap<PathBuf, PathBuf> {
+        let root = managed_projects_root(self.data_dir.as_deref());
+        let now = Instant::now();
+        let mut resolved = HashMap::with_capacity(projects.len() + 2);
+        let mut misses: Vec<PathBuf> = Vec::new();
+        let mut seen_misses: HashSet<PathBuf> = HashSet::new();
+
+        let generation = {
+            let mut cache = self.cache.locked();
+            if prune {
+                prune_cache(&mut cache.entries, projects, &root);
+            }
+            let mut probe = |path: &Path| {
+                if resolved.contains_key(path) {
+                    return;
+                }
+                if let Some(entry) = cache.entries.get(path) {
+                    if now < entry.expires_at {
+                        resolved.insert(path.to_path_buf(), entry.path.clone());
+                        return;
+                    }
+                }
+                let owned = path.to_path_buf();
+                if seen_misses.insert(owned.clone()) {
+                    misses.push(owned);
+                }
+            };
+            probe(&root);
+            if let Some(extra) = extra {
+                probe(extra);
+            }
+            for project in projects {
+                probe(&project.path);
+            }
+            cache.generation
+        };
+
+        if !misses.is_empty() {
+            let computed: Vec<(PathBuf, ReachEntry)> = misses
+                .into_iter()
+                .map(|raw| {
+                    let entry = resolve_path_uncached_entry(&raw);
+                    resolved.insert(raw.clone(), entry.path.clone());
+                    (raw, entry)
+                })
+                .collect();
+            let mut cache = self.cache.locked();
+            if cache.generation == generation {
+                if cache.entries.len() + computed.len() >= MAX_REACH_CACHE_ENTRIES {
+                    cache.entries.clear();
+                }
+                for (raw, entry) in computed {
+                    cache.entries.insert(raw, entry);
+                }
+            }
+        }
+
+        resolved
     }
 
     /// Resolves effective workspace membership on `projects` in place.
     pub fn follow(&self, projects: &mut [ProjectInfo]) {
-        let mut cache = self.cache.locked();
-        prune_cache(&mut cache, projects, self.data_dir.as_deref());
-        follow_with(projects, &mut cache, self.data_dir.as_deref());
+        let mut resolved = self.resolve_batch(projects, None, true);
+        follow_with(projects, &mut resolved, self.data_dir.as_deref());
     }
 
     /// The workspace `path` inherits from its nearest strict ancestor project in `projects`,
     /// or `None` when no ancestor has a workspace or the nearest explicit ancestor is unassigned.
     pub fn inherited_space(&self, path: &Path, projects: &[ProjectInfo]) -> Option<String> {
-        let mut cache = self.cache.locked();
-        let target = resolve_path(path, &mut cache);
-        let placed = explicit_placements(projects, &mut cache, self.data_dir.as_deref());
+        let mut resolved = self.resolve_batch(projects, Some(path), false);
+        let target = lookup_or_resolve(path, &mut resolved);
+        let placed = explicit_placements(projects, &mut resolved, self.data_dir.as_deref());
         nearest_placed(&target, &placed).and_then(|parent| parent.space.clone())
     }
 
     /// Clears `space_unassigned` on projects whose nearest explicit ancestor has no workspace,
     /// so stale unassigned overrides disappear once an ancestor leaves its workspace.
     pub fn prune_redundant_unassigned(&self, projects: &mut [ProjectInfo]) {
-        let mut cache = self.cache.locked();
-        prune_cache(&mut cache, projects, self.data_dir.as_deref());
-        let managed = ManagedRoot::new(self.data_dir.as_deref(), &mut cache);
+        let mut resolved = self.resolve_batch(projects, None, true);
+        let managed = ManagedRoot::from_map(self.data_dir.as_deref(), &mut resolved);
         let mut indexed: Vec<(usize, PathBuf)> = projects
             .iter()
             .enumerate()
-            .map(|(idx, project)| (idx, resolve_path(&project.path, &mut cache)))
+            .map(|(idx, project)| (idx, lookup_or_resolve(&project.path, &mut resolved)))
             .collect();
         indexed.sort_by_key(|(_, path)| path.components().count());
 
@@ -107,47 +216,61 @@ impl Reaches {
     }
 }
 
-struct ManagedRoot {
+pub struct ManagedRoot {
     raw: PathBuf,
     canonical: PathBuf,
 }
 
 impl ManagedRoot {
-    fn new(data_dir: Option<&Path>, cache: &mut HashMap<PathBuf, PathBuf>) -> Self {
+    pub fn new(data_dir: Option<&Path>, resolve_path: &mut dyn FnMut(&Path) -> PathBuf) -> Self {
         let raw = managed_projects_root(data_dir);
-        let canonical = resolve_path(&raw, cache);
+        let canonical = resolve_path(&raw);
         Self { raw, canonical }
     }
 
-    fn contains(&self, raw_path: &Path, canonical_path: &Path) -> bool {
+    fn from_map(data_dir: Option<&Path>, cache: &mut HashMap<PathBuf, PathBuf>) -> Self {
+        let raw = managed_projects_root(data_dir);
+        let canonical = lookup_or_resolve(&raw, cache);
+        Self { raw, canonical }
+    }
+
+    pub fn contains(&self, raw_path: &Path, canonical_path: &Path) -> bool {
         (raw_path != self.raw && raw_path.starts_with(&self.raw))
             || (canonical_path != self.canonical && canonical_path.starts_with(&self.canonical))
             || is_managed_project_segment(raw_path)
     }
 }
 
-fn prune_cache(
-    cache: &mut HashMap<PathBuf, PathBuf>,
-    projects: &[ProjectInfo],
-    data_dir: Option<&Path>,
-) {
+fn prune_cache(cache: &mut HashMap<PathBuf, ReachEntry>, projects: &[ProjectInfo], root: &Path) {
     if cache.len() <= projects.len() + 1 {
         return;
     }
-    let root = managed_projects_root(data_dir);
     let live: HashSet<&Path> = projects
         .iter()
         .map(|p| p.path.as_path())
-        .chain(std::iter::once(root.as_path()))
+        .chain(std::iter::once(root))
         .collect();
     cache.retain(|raw, _| live.contains(raw.as_path()));
+}
+
+fn resolve_path_uncached_entry(path: &Path) -> ReachEntry {
+    match sikemux_process::files::real_path(path) {
+        Ok(real) => ReachEntry {
+            path: real,
+            expires_at: Instant::now() + REACH_PATH_TTL,
+        },
+        Err(_) => ReachEntry {
+            path: normalize_lexical(path),
+            expires_at: Instant::now() + REACH_MISSING_TTL,
+        },
+    }
 }
 
 pub fn resolve_path_uncached(path: &Path) -> PathBuf {
     sikemux_process::files::real_path(path).unwrap_or_else(|_| normalize_lexical(path))
 }
 
-fn resolve_path(path: &Path, cache: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
+fn lookup_or_resolve(path: &Path, cache: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
     if let Some(cached) = cache.get(path) {
         return cached.clone();
     }
@@ -177,7 +300,7 @@ fn explicit_placements(
     cache: &mut HashMap<PathBuf, PathBuf>,
     data_dir: Option<&Path>,
 ) -> HashMap<PathBuf, Placed> {
-    let managed = ManagedRoot::new(data_dir, cache);
+    let managed = ManagedRoot::from_map(data_dir, cache);
     let mut placed = HashMap::new();
     for project in projects {
         if project.space_home {
@@ -187,7 +310,7 @@ fn explicit_placements(
         if explicit.is_none() && !project.space_unassigned {
             continue;
         }
-        let path = resolve_path(&project.path, cache);
+        let path = lookup_or_resolve(&project.path, cache);
         if managed.contains(&project.path, &path) {
             continue;
         }
@@ -223,7 +346,7 @@ fn follow_with(
     cache: &mut HashMap<PathBuf, PathBuf>,
     data_dir: Option<&Path>,
 ) {
-    let managed = ManagedRoot::new(data_dir, cache);
+    let managed = ManagedRoot::from_map(data_dir, cache);
     let placed = explicit_placements(projects, cache, data_dir);
     for project in projects.iter_mut() {
         if project.space_home {
@@ -231,7 +354,7 @@ fn follow_with(
             project.space_parent = None;
             continue;
         }
-        let path = resolve_path(&project.path, cache);
+        let path = lookup_or_resolve(&project.path, cache);
         if managed.contains(&project.path, &path) {
             project.space_followed = false;
             project.space_parent = None;
