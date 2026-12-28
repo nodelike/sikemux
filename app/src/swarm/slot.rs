@@ -5,8 +5,8 @@
 use gpui_kit::base::Popover;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    canvas, div, point, px, size, Anchor, AnyElement, App, Bounds, Context, FontWeight, Hsla,
-    IntoElement, ParentElement, SharedString, Styled, WeakEntity,
+    div, px, Anchor, AnyElement, App, Context, FontWeight, IntoElement, ParentElement,
+    SharedString, Styled, WeakEntity,
 };
 use sikemux_calls::swarm_safety::{SwarmSafetyConfigParams, UnfreezeAllParams};
 use sikemux_view::swarm_safety::{FreezeReason, MemoryPressureLevel, SwarmSafetyView};
@@ -137,7 +137,7 @@ pub fn slot(bench: &Workbench, view: &SwarmSafetyView, cx: &mut Context<Workbenc
     )
     .children(cap.map(|cap| {
         let share = (spend.breaker_spend_usd / cap).clamp(0., 1.) as f32;
-        ruler(share, ink, t.text_primary.opacity(0.12))
+        ui::ruler(share, 2., ink, t.text_primary.opacity(0.12))
             .flex_1()
             .max_w(px(230.))
             .h(px(8.))
@@ -244,31 +244,6 @@ fn stopped_words(view: &SwarmSafetyView) -> String {
     format!(
         "{stopped}{dropped} {}",
         t!("Nothing starts until you resume.")
-    )
-}
-
-/// Ticks across, lit in `ink` as far as `share` of the way.
-fn ruler(share: f32, ink: Hsla, faint: Hsla) -> gpui_kit::Canvas<()> {
-    canvas(
-        |_, _, _| (),
-        move |bounds, (), window, _| {
-            let ticks = (f32::from(bounds.size.width) / 4.).floor() as usize;
-            let lit = (ticks as f32 * share).ceil() as usize;
-            for at in 0..ticks {
-                let left = bounds.origin.x + px(at as f32 * 4.);
-                let tick = Bounds::new(
-                    point(left, bounds.origin.y),
-                    size(px(2.), bounds.size.height),
-                );
-                window.paint_quad(gpui_kit::fill(
-                    tick,
-                    match at < lit {
-                        true => ink,
-                        false => faint,
-                    },
-                ));
-            }
-        },
     )
 }
 
