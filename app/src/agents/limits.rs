@@ -815,7 +815,7 @@ fn account(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> AnyElement {
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(2.))
                 .child(name)
                 .child(
                     ui::icon(Icon::Chevron, 10.)
