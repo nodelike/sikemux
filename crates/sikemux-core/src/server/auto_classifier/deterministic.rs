@@ -546,6 +546,18 @@ fn shell_tokens_tamper_policy(command: &str, workspace_root: Option<&Path>) -> b
             }
         }
         if cleaned.starts_with('-') {
+            // Check POSIX attached short-flag arguments like `-o./cfg`, `-O./cfg`, `-t./link_dir`.
+            if !cleaned.starts_with("--") && cleaned.len() > 2 {
+                if let Some(attached) = cleaned.get(2..) {
+                    let attached_clean =
+                        attached.trim_matches(|c: char| matches!(c, '"' | '\'' | ','));
+                    if !attached_clean.is_empty()
+                        && resolves_to_policy_tamper_path(attached_clean, workspace_root)
+                    {
+                        return true;
+                    }
+                }
+            }
             continue;
         }
         if resolves_to_policy_tamper_path(cleaned, workspace_root) {
@@ -586,14 +598,23 @@ fn resolves_to_policy_tamper_path(raw: &str, workspace_root: Option<&Path>) -> b
         {
             return true;
         }
-    } else if let Some(parent) = expanded.parent() {
-        if let Ok(canon_parent) = sikemux_process::files::real_path(parent) {
-            let joined = match expanded.file_name() {
-                Some(name) => canon_parent.join(name),
-                None => canon_parent,
-            };
-            if is_policy_or_sandbox_tamper(&joined.to_string_lossy().to_ascii_lowercase()) {
-                return true;
+    } else {
+        for ancestor in expanded.ancestors().skip(1).take(8) {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            if let Ok(canon_ancestor) = sikemux_process::files::real_path(ancestor) {
+                if is_policy_data_dir(&canon_ancestor) {
+                    return true;
+                }
+                let joined = match expanded.file_name() {
+                    Some(name) => canon_ancestor.join(name),
+                    None => canon_ancestor,
+                };
+                if is_policy_or_sandbox_tamper(&joined.to_string_lossy().to_ascii_lowercase()) {
+                    return true;
+                }
+                break;
             }
         }
     }

@@ -645,7 +645,11 @@ fn strip_invisible_smuggling(text: &str) -> String {
         .filter(|&ch| {
             !matches!(
                 ch,
-                '\0'
+                '\x00'..='\x08'
+                    | '\x0B'
+                    | '\x0C'
+                    | '\x0E'..='\x1F'
+                    | '\x7F'
                     | '\u{00AD}'
                     | '\u{061C}'
                     | '\u{180E}'
@@ -1468,8 +1472,8 @@ fn enforce_html_unmodified_strict_inner(
     }
 
     let parts = extract_html_parts_for_gate(html)?;
-    for attr in &parts.attr_values_all {
-        if let Some(reason) = detect_forbidden_attr_uri(attr) {
+    for (attr_name, attr_val) in &parts.attr_values_all {
+        if let Some(reason) = detect_forbidden_attr_uri_for_attr(attr_name, attr_val) {
             return Err(format!("Blocked by SummaryOnlyEgressGate: {reason}"));
         }
     }
@@ -1502,7 +1506,7 @@ fn enforce_html_unmodified_strict_inner(
     }
 
     // 3. Enforce full summary-only policy + visible `Sources:` attribution on entity-decoded visible text.
-    let decoded_visible = decode_html_entities(&parts.visible);
+    let decoded_visible = decode_html_entities_strict(&parts.visible)?;
     let text_to_check = if decoded_visible.trim().is_empty() {
         html
     } else {
@@ -1524,7 +1528,7 @@ fn enforce_html_unmodified_strict_inner(
 struct HtmlGateParts {
     visible: String,
     attr_values_bounded: Vec<String>,
-    attr_values_all: Vec<String>,
+    attr_values_all: Vec<(String, String)>,
     style_and_class_texts: Vec<String>,
 }
 
@@ -1691,7 +1695,7 @@ fn detect_forbidden_html_uri(html: &str) -> Option<&'static str> {
             let boundary_ok = prev.is_none_or(|b| {
                 matches!(
                     b,
-                    b'=' | b'"' | b'\'' | b'(' | b' ' | b'\t' | b'\n' | b'\r'
+                    b'=' | b'"' | b'\'' | b'(' | b',' | b' ' | b'\t' | b'\n' | b'\r'
                 )
             });
             if boundary_ok {
@@ -1726,6 +1730,41 @@ fn looks_like_data_uri_body(rest: &str) -> bool {
     false
 }
 
+fn contains_css_url_prefix(collapsed: &str, prefix: &str) -> bool {
+    let mut pos = 0usize;
+    while let Some(rel) = collapsed.get(pos..).and_then(|s| s.find("url(")) {
+        let after = pos + rel + 4;
+        let rest = collapsed.get(after..).unwrap_or("");
+        let unquoted = rest.trim_start_matches(['\'', '"']);
+        if unquoted.starts_with(prefix) {
+            return true;
+        }
+        pos = after;
+    }
+    false
+}
+
+fn contains_meta_url_prefix(collapsed: &str, prefix: &str) -> bool {
+    let mut pos = 0usize;
+    while let Some(rel) = collapsed.get(pos..).and_then(|s| s.find("url=")) {
+        let start = pos + rel;
+        let prev = if start == 0 {
+            None
+        } else {
+            collapsed.as_bytes().get(start - 1).copied()
+        };
+        if prev.is_none_or(|b| matches!(b, b';' | b',' | b'\'' | b'"')) {
+            let rest = collapsed.get(start + 4..).unwrap_or("");
+            let unquoted = rest.trim_start_matches(['\'', '"']);
+            if unquoted.starts_with(prefix) {
+                return true;
+            }
+        }
+        pos = start + 4;
+    }
+    false
+}
+
 fn detect_forbidden_attr_uri(attr_value: &str) -> Option<&'static str> {
     // Strip ASCII control chars and whitespace to defeat `da\tta:...` / `fi\nle:...` obfuscation.
     let collapsed: String = attr_value
@@ -1733,22 +1772,195 @@ fn detect_forbidden_attr_uri(attr_value: &str) -> Option<&'static str> {
         .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    if collapsed.starts_with("data:") || collapsed.contains("url(data:") {
+    if collapsed.starts_with("data:")
+        || contains_css_url_prefix(&collapsed, "data:")
+        || contains_meta_url_prefix(&collapsed, "data:")
+    {
         return Some(
             "HTML artifact attribute embeds a `data:` URI that cannot be verified as summary-only.",
         );
     }
-    if collapsed.starts_with("file:") || collapsed.contains("url(file:") {
+    if collapsed.starts_with("file:")
+        || contains_css_url_prefix(&collapsed, "file:")
+        || contains_meta_url_prefix(&collapsed, "file:")
+    {
         return Some("HTML artifact attribute references a `file:` URI that cannot be verified as summary-only.");
     }
-    if collapsed.starts_with("javascript:") || collapsed.contains("url(javascript:") {
+    if collapsed.starts_with("javascript:")
+        || contains_css_url_prefix(&collapsed, "javascript:")
+        || contains_meta_url_prefix(&collapsed, "javascript:")
+    {
         return Some("HTML artifact attribute contains a `javascript:` URI, which is disallowed in summary-only external output.");
     }
-    if collapsed.contains("url(/") || collapsed.contains("url('/") || collapsed.contains("url(\"/")
+    if collapsed.starts_with("vbscript:")
+        || contains_css_url_prefix(&collapsed, "vbscript:")
+        || contains_meta_url_prefix(&collapsed, "vbscript:")
     {
+        return Some("HTML artifact attribute contains a `vbscript:` URI, which is disallowed in summary-only external output.");
+    }
+    if contains_css_url_prefix(&collapsed, "/") || contains_meta_url_prefix(&collapsed, "/") {
         return Some("HTML artifact references a local filesystem asset path that cannot be verified as summary-only.");
     }
+    detect_forbidden_html_uri(attr_value)
+}
+
+fn detect_forbidden_attr_uri_for_attr(attr_name: &str, attr_value: &str) -> Option<&'static str> {
+    if let Some(reason) = detect_forbidden_attr_uri(attr_value) {
+        return Some(reason);
+    }
+    if attr_name == "srcset" {
+        for entry in attr_value.split(',') {
+            let collapsed: String = entry
+                .chars()
+                .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if collapsed.starts_with("data:") {
+                return Some(
+                    "HTML `srcset` embeds a `data:` URI that cannot be verified as summary-only.",
+                );
+            }
+            if collapsed.starts_with("file:") {
+                return Some("HTML `srcset` references a `file:` URI that cannot be verified as summary-only.");
+            }
+            if collapsed.starts_with("javascript:") || collapsed.starts_with("vbscript:") {
+                return Some("HTML `srcset` contains a script URI, which is disallowed in summary-only external output.");
+            }
+        }
+    }
     None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HtmlTagScanState {
+    TagName,
+    BeforeAttrName,
+    AttrName,
+    AfterAttrName,
+    AfterEq,
+    QuotedVal(u8),
+    AfterQuotedVal,
+    UnquotedVal,
+}
+
+/// Scans an HTML tag starting at `tag_start` (which points to `<`) and returns the byte index of
+/// its closing `>`. Fails closed on quote-desync inside unquoted attribute values, stray quotes,
+/// or nested `<` outside quoted values so our scanner cannot diverge from HTML5 tokenization.
+fn scan_html_tag_end(bytes: &[u8], tag_start: usize) -> Result<usize, String> {
+    let first = bytes.get(tag_start + 1).copied().ok_or_else(|| {
+        "Blocked by SummaryOnlyEgressGate: HTML artifact contains an unclosed tag.".to_owned()
+    })?;
+    if first == b'!' || first == b'?' || first == b'/' {
+        let mut j = tag_start + 2;
+        while j < bytes.len() {
+            if bytes.get(j) == Some(&b'>') {
+                return Ok(j);
+            }
+            j += 1;
+        }
+        return Err(
+            "Blocked by SummaryOnlyEgressGate: HTML artifact contains an unclosed tag.".to_owned(),
+        );
+    }
+
+    let mut state = HtmlTagScanState::TagName;
+    let mut j = tag_start + 1;
+    while j < bytes.len() {
+        let b = bytes.get(j).copied().unwrap_or(0);
+        match state {
+            HtmlTagScanState::TagName => match b {
+                b'>' => return Ok(j),
+                b'/' => state = HtmlTagScanState::BeforeAttrName,
+                b if b.is_ascii_whitespace() => state = HtmlTagScanState::BeforeAttrName,
+                b'"' | b'\'' | b'<' | b'`' | b'=' => {
+                    return Err(
+                        "Blocked by SummaryOnlyEgressGate: HTML artifact contains a malformed tag syntax."
+                            .to_owned(),
+                    );
+                }
+                _ => {}
+            },
+            HtmlTagScanState::BeforeAttrName => match b {
+                b'>' => return Ok(j),
+                b'/' => {}
+                b if b.is_ascii_whitespace() => {}
+                b'"' | b'\'' | b'<' | b'`' | b'=' => {
+                    return Err(
+                        "Blocked by SummaryOnlyEgressGate: HTML artifact contains a malformed attribute delimiter."
+                            .to_owned(),
+                    );
+                }
+                _ => state = HtmlTagScanState::AttrName,
+            },
+            HtmlTagScanState::AttrName => match b {
+                b'>' => return Ok(j),
+                b'/' => state = HtmlTagScanState::BeforeAttrName,
+                b'=' => state = HtmlTagScanState::AfterEq,
+                b if b.is_ascii_whitespace() => state = HtmlTagScanState::AfterAttrName,
+                b'"' | b'\'' | b'<' | b'`' => {
+                    return Err(
+                        "Blocked by SummaryOnlyEgressGate: HTML artifact contains a forbidden character in an attribute name."
+                            .to_owned(),
+                    );
+                }
+                _ => {}
+            },
+            HtmlTagScanState::AfterAttrName => match b {
+                b'>' => return Ok(j),
+                b'/' => state = HtmlTagScanState::BeforeAttrName,
+                b'=' => state = HtmlTagScanState::AfterEq,
+                b if b.is_ascii_whitespace() => {}
+                b'"' | b'\'' | b'<' | b'`' => {
+                    return Err(
+                        "Blocked by SummaryOnlyEgressGate: HTML artifact contains a stray quote or delimiter inside a tag."
+                            .to_owned(),
+                    );
+                }
+                _ => state = HtmlTagScanState::AttrName,
+            },
+            HtmlTagScanState::AfterEq => match b {
+                b if b.is_ascii_whitespace() => {}
+                b'"' | b'\'' => state = HtmlTagScanState::QuotedVal(b),
+                b'>' | b'<' | b'`' | b'=' => {
+                    return Err(
+                        "Blocked by SummaryOnlyEgressGate: HTML artifact contains a missing or malformed attribute value."
+                            .to_owned(),
+                    );
+                }
+                _ => state = HtmlTagScanState::UnquotedVal,
+            },
+            HtmlTagScanState::QuotedVal(q) => {
+                if b == q {
+                    state = HtmlTagScanState::AfterQuotedVal;
+                }
+            }
+            HtmlTagScanState::AfterQuotedVal => match b {
+                b'>' => return Ok(j),
+                b'/' => state = HtmlTagScanState::BeforeAttrName,
+                b if b.is_ascii_whitespace() => state = HtmlTagScanState::BeforeAttrName,
+                b if b.is_ascii_alphabetic() => state = HtmlTagScanState::AttrName,
+                _ => {
+                    return Err(
+                        "Blocked by SummaryOnlyEgressGate: HTML artifact contains malformed syntax after a quoted attribute."
+                            .to_owned(),
+                    );
+                }
+            },
+            HtmlTagScanState::UnquotedVal => match b {
+                b'>' => return Ok(j),
+                b if b.is_ascii_whitespace() => state = HtmlTagScanState::BeforeAttrName,
+                b'"' | b'\'' | b'<' | b'`' | b'=' => {
+                    return Err(
+                        "Blocked by SummaryOnlyEgressGate: HTML artifact contains a forbidden character inside an unquoted attribute value."
+                            .to_owned(),
+                    );
+                }
+                _ => {}
+            },
+        }
+        j += 1;
+    }
+    Err("Blocked by SummaryOnlyEgressGate: HTML artifact contains an unclosed tag.".to_owned())
 }
 
 fn extract_html_parts_for_gate(html: &str) -> Result<HtmlGateParts, String> {
@@ -1762,41 +1974,21 @@ fn extract_html_parts_for_gate(html: &str) -> Result<HtmlGateParts, String> {
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes.get(i) == Some(&b'<') {
-            // Find end of opening/closing tag respecting quoted attribute values so `>` inside
-            // `data-x="a>b"` cannot prematurely close the tag.
             let tag_start = i;
-            let mut j = i + 1;
-            let mut quote: Option<u8> = None;
-            while j < bytes.len() {
-                let b = bytes.get(j).copied().unwrap_or(0);
-                if let Some(q) = quote {
-                    if b == q {
-                        quote = None;
-                    }
-                } else if b == b'"' || b == b'\'' {
-                    quote = Some(b);
-                } else if b == b'>' {
-                    break;
-                }
-                j += 1;
-            }
-            if j >= bytes.len() {
-                return Err(
-                    "Blocked by SummaryOnlyEgressGate: HTML artifact contains an unclosed tag."
-                        .to_owned(),
-                );
-            }
+            let j = scan_html_tag_end(bytes, tag_start)?;
             let tag_inner = html.get(tag_start + 1..j).unwrap_or("");
-            let tag_lower = lower.get(tag_start + 1..j).unwrap_or("").trim_start();
+            let tag_lower = lower.get(tag_start + 1..j).unwrap_or("").trim();
             let tag_name = tag_lower
                 .split(|c: char| c.is_ascii_whitespace() || c == '/')
                 .next()
                 .unwrap_or("");
-            if tag_name == "script" {
-                return Err(
-                    "Blocked by SummaryOnlyEgressGate: HTML artifact contains a `<script>` block."
-                        .to_owned(),
-                );
+            if matches!(
+                tag_name,
+                "script" | "iframe" | "xmp" | "noembed" | "noframes" | "noscript" | "plaintext"
+            ) {
+                return Err(format!(
+                    "Blocked by SummaryOnlyEgressGate: HTML artifact contains a disallowed `<{tag_name}>` element."
+                ));
             }
             parse_tag_attributes(
                 tag_inner,
@@ -1807,14 +1999,15 @@ fn extract_html_parts_for_gate(html: &str) -> Result<HtmlGateParts, String> {
             visible.push(' ');
             i = j + 1;
 
-            if tag_name == "style" && !tag_lower.ends_with('/') {
-                let style_start = i;
-                let Some((close_start, close_end)) = find_closing_tag_ci(&lower, i, "style") else {
+            if tag_name == "style" {
+                if tag_lower.ends_with('/') {
                     return Err(
-                        "Blocked by SummaryOnlyEgressGate: HTML artifact contains an unclosed `<style>` block."
+                        "Blocked by SummaryOnlyEgressGate: HTML artifact contains a malformed self-closing `<style/>` tag."
                             .to_owned(),
                     );
-                };
+                }
+                let style_start = i;
+                let (close_start, close_end) = find_closing_tag_ci_strict(&lower, i, "style")?;
                 if let Some(body) = html.get(style_start..close_start) {
                     let trimmed = body.trim();
                     if !trimmed.is_empty() {
@@ -1823,6 +2016,19 @@ fn extract_html_parts_for_gate(html: &str) -> Result<HtmlGateParts, String> {
                         }
                         style_and_class_texts.push(trimmed.to_owned());
                     }
+                }
+                i = close_end;
+            } else if matches!(tag_name, "title" | "textarea") {
+                if tag_lower.ends_with('/') {
+                    return Err(format!(
+                        "Blocked by SummaryOnlyEgressGate: HTML artifact contains a malformed self-closing `<{tag_name}/>` tag."
+                    ));
+                }
+                let rcdata_start = i;
+                let (close_start, close_end) = find_closing_tag_ci_strict(&lower, i, tag_name)?;
+                if let Some(body) = html.get(rcdata_start..close_start) {
+                    visible.push_str(body);
+                    visible.push(' ');
                 }
                 i = close_end;
             }
@@ -1843,30 +2049,46 @@ fn extract_html_parts_for_gate(html: &str) -> Result<HtmlGateParts, String> {
     })
 }
 
-/// Finds `</{tag_name}\s*>` (allowing arbitrary ASCII whitespace before `>`).
-/// Returns `(start_of_closing_tag, byte_index_after_closing_gt)`.
-fn find_closing_tag_ci(lower: &str, from: usize, tag_name: &str) -> Option<(usize, usize)> {
+/// Strictly locates the first HTML5 RAWTEXT/RCDATA end-tag candidate `</{tag_name}` (followed by
+/// whitespace, `/`, `>`, or EOF) and requires it to be a clean `</{tag_name}\s*>` close tag.
+/// Fails closed on parser-desync close tags like `</style x>` or `</style/>`.
+fn find_closing_tag_ci_strict(
+    lower: &str,
+    from: usize,
+    tag_name: &str,
+) -> Result<(usize, usize), String> {
     let prefix = format!("</{tag_name}");
     let bytes = lower.as_bytes();
     let mut pos = from;
     while let Some(rel) = lower.get(pos..).and_then(|s| s.find(&prefix)) {
         let start = pos + rel;
-        let mut cur = start + prefix.len();
-        while cur < bytes.len() && bytes.get(cur).is_some_and(u8::is_ascii_whitespace) {
-            cur += 1;
+        let after = start + prefix.len();
+        let next = bytes.get(after).copied();
+        // Per WHATWG HTML5 RAWTEXT/RCDATA end-tag rules, `</tag` followed by whitespace, `/`,
+        // `>`, or EOF terminates the RAWTEXT/RCDATA element.
+        if next.is_none_or(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/') {
+            let mut cur = after;
+            while cur < bytes.len() && bytes.get(cur).is_some_and(u8::is_ascii_whitespace) {
+                cur += 1;
+            }
+            if bytes.get(cur) == Some(&b'>') {
+                return Ok((start, cur + 1));
+            }
+            return Err(format!(
+                "Blocked by SummaryOnlyEgressGate: HTML artifact contains a malformed `</{tag_name}>` closing tag."
+            ));
         }
-        if bytes.get(cur) == Some(&b'>') {
-            return Some((start, cur + 1));
-        }
-        pos = start + prefix.len();
+        pos = after;
     }
-    None
+    Err(format!(
+        "Blocked by SummaryOnlyEgressGate: HTML artifact contains an unclosed `<{tag_name}>` block."
+    ))
 }
 
 fn parse_tag_attributes(
     tag_inner: &str,
     attr_values_bounded: &mut Vec<String>,
-    attr_values_all: &mut Vec<String>,
+    attr_values_all: &mut Vec<(String, String)>,
     style_and_class_texts: &mut Vec<String>,
 ) -> Result<(), String> {
     let trimmed = tag_inner.trim();
@@ -1912,6 +2134,7 @@ fn parse_tag_attributes(
                 .to_owned(),
         );
     }
+    let is_meta_tag = open_tag_name.eq_ignore_ascii_case("meta");
 
     let mut valueless_attrs: Vec<String> = Vec::new();
     let mut custom_attr_names: Vec<String> = Vec::new();
@@ -1958,7 +2181,10 @@ fn parse_tag_attributes(
             i += 1;
         }
         if i >= bytes.len() {
-            break;
+            return Err(
+                "Blocked by SummaryOnlyEgressGate: HTML artifact contains an empty attribute assignment."
+                    .to_owned(),
+            );
         }
         let value = match bytes.get(i).copied() {
             Some(q @ (b'"' | b'\'')) => {
@@ -1967,10 +2193,14 @@ fn parse_tag_attributes(
                 while i < bytes.len() && bytes.get(i) != Some(&q) {
                     i += 1;
                 }
-                let val = trimmed.get(val_start..i).unwrap_or("");
-                if i < bytes.len() {
-                    i += 1;
+                if i >= bytes.len() {
+                    return Err(
+                        "Blocked by SummaryOnlyEgressGate: HTML artifact contains an unclosed quoted attribute."
+                            .to_owned(),
+                    );
                 }
+                let val = trimmed.get(val_start..i).unwrap_or("");
+                i += 1;
                 val
             }
             _ => {
@@ -1978,13 +2208,36 @@ fn parse_tag_attributes(
                 while i < bytes.len() && bytes.get(i).is_some_and(|b| !b.is_ascii_whitespace()) {
                     i += 1;
                 }
-                trimmed.get(val_start..i).unwrap_or("")
+                let val = trimmed.get(val_start..i).unwrap_or("");
+                if val
+                    .bytes()
+                    .any(|b| matches!(b, b'"' | b'\'' | b'<' | b'>' | b'`' | b'='))
+                {
+                    return Err(
+                        "Blocked by SummaryOnlyEgressGate: HTML artifact contains a forbidden character inside an unquoted attribute value."
+                            .to_owned(),
+                    );
+                }
+                val
             }
         };
-        let decoded_val = decode_html_entities(value);
+        let decoded_val = decode_html_entities_strict(value)?;
         let clean_val = decoded_val.trim();
         if clean_val.is_empty() {
             continue;
+        }
+        if is_meta_tag && attr_name == "http-equiv" {
+            let normalized_equiv: String = clean_val
+                .chars()
+                .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if normalized_equiv == "refresh" || normalized_equiv.contains("refresh") {
+                return Err(
+                    "Blocked by SummaryOnlyEgressGate: HTML `<meta http-equiv=\"refresh\">` redirect is disallowed in summary-only external output."
+                        .to_owned(),
+                );
+            }
         }
         // Reject local absolute paths on resource/link attributes (`src`, `href`, `poster`, `data`,
         // `action`, `srcset`) after HTML entity decoding and whitespace/control-char normalization.
@@ -1998,7 +2251,7 @@ fn parse_tag_attributes(
                     .to_owned(),
             );
         }
-        attr_values_all.push(clean_val.to_owned());
+        attr_values_all.push((attr_name.clone(), clean_val.to_owned()));
         if matches!(attr_name.as_str(), "class" | "style") {
             style_and_class_texts.push(clean_val.to_owned());
         } else {
@@ -2143,20 +2396,20 @@ fn attr_references_local_path(attr_name: &str, decoded_val: &str) -> bool {
     }
 }
 
-/// Decodes HTML character references (named, decimal `&#...;`, and hex `&#x...;`) in a single
-/// $O(N)$ pass with bounded lookahead so entity-encoded URIs (`&#106;avascript:`, `&#100;ata:`,
-/// `&#102;ile:`, `&#47;etc/passwd`), PII (`alice&#64;corp.example`), and invisible smuggling
-/// (`&#x200B;`) cannot bypass HTML egress inspection.
-fn decode_html_entities(input: &str) -> String {
+/// Strictly decodes HTML character references (named, decimal `&#...;`, and hex `&#x...;`) in a
+/// single $O(N)$ pass, consuming ALL leading zeros before bounding significant digits and failing
+/// closed on excessive leading zeros, out-of-range/surrogate codepoints, or non-whitespace C0/C1/DEL
+/// control characters.
+fn decode_html_entities_strict(input: &str) -> Result<String, String> {
     if !input.contains('&') {
-        return input.to_owned();
+        return Ok(input.to_owned());
     }
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes.get(i) == Some(&b'&') {
-            if let Some((decoded, consumed)) = try_decode_html_entity(input, i) {
+            if let Some((decoded, consumed)) = try_decode_html_entity_strict(input, i)? {
                 out.push(decoded);
                 i += consumed;
                 continue;
@@ -2168,14 +2421,19 @@ fn decode_html_entities(input: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Ok(out)
 }
 
-fn try_decode_html_entity(input: &str, amp_idx: usize) -> Option<(char, usize)> {
-    let rest = input.get(amp_idx + 1..)?;
+fn try_decode_html_entity_strict(
+    input: &str,
+    amp_idx: usize,
+) -> Result<Option<(char, usize)>, String> {
+    let Some(rest) = input.get(amp_idx + 1..) else {
+        return Ok(None);
+    };
     let bytes = rest.as_bytes();
     if bytes.is_empty() {
-        return None;
+        return Ok(None);
     }
     if bytes.first() == Some(&b'#') {
         // Numeric character reference: `&#[xX]<hex>[;]` or `&#<dec>[;]`.
@@ -2183,40 +2441,76 @@ fn try_decode_html_entity(input: &str, amp_idx: usize) -> Option<(char, usize)> 
             Some(b'x' | b'X') => (true, 2usize),
             _ => (false, 1usize),
         };
-        let max_digits = 16usize;
-        let mut end = digits_start;
-        while end - digits_start < max_digits {
-            let Some(b) = bytes.get(end).copied() else {
-                break;
-            };
-            let valid = if is_hex {
+        let is_digit = |b: u8| {
+            if is_hex {
                 b.is_ascii_hexdigit()
             } else {
                 b.is_ascii_digit()
-            };
-            if !valid {
-                break;
             }
-            end += 1;
-        }
-        if end == digits_start {
-            return None;
-        }
-        let raw_digits = rest.get(digits_start..end)?;
-        let trimmed_digits = raw_digits.trim_start_matches('0');
-        let code = if trimmed_digits.is_empty() {
-            0u32
-        } else {
-            u32::from_str_radix(trimmed_digits, if is_hex { 16 } else { 10 }).ok()?
         };
-        let has_semi = bytes.get(end) == Some(&b';');
-        let consumed = 1 + end + usize::from(has_semi);
-        let ch = if code == 0 {
-            '\0'
-        } else {
-            char::from_u32(code)?
-        };
-        return Some((ch, consumed));
+        // Consume ALL leading zeros before bounding significant digits so zero-padded entities
+        // like `&#00000000000000064;` (`@`) cannot truncate past the scan window.
+        let mut cur = digits_start;
+        while bytes.get(cur) == Some(&b'0') {
+            cur += 1;
+        }
+        let leading_zeros = cur - digits_start;
+        let sig_start = cur;
+        while bytes.get(cur).is_some_and(|b| is_digit(*b)) {
+            cur += 1;
+        }
+        let digits_end = cur;
+        if digits_end == digits_start {
+            return Ok(None);
+        }
+        if leading_zeros > 4 {
+            return Err(
+                "Blocked by SummaryOnlyEgressGate: HTML artifact contains a numeric entity with excessive leading zeros."
+                    .to_owned(),
+            );
+        }
+        let sig_digits = rest.get(sig_start..digits_end).unwrap_or("");
+        let has_semi = bytes.get(digits_end) == Some(&b';');
+        let consumed = 1 + digits_end + usize::from(has_semi);
+        if sig_digits.is_empty() {
+            return Err(
+                "Blocked by SummaryOnlyEgressGate: HTML artifact contains a NUL numeric character reference."
+                    .to_owned(),
+            );
+        }
+        if sig_digits.len() > 8 {
+            return Err(
+                "Blocked by SummaryOnlyEgressGate: HTML artifact contains an out-of-range numeric character reference."
+                    .to_owned(),
+            );
+        }
+        let code = u32::from_str_radix(sig_digits, if is_hex { 16 } else { 10 }).map_err(|_| {
+            "Blocked by SummaryOnlyEgressGate: HTML artifact contains an invalid numeric character reference."
+                .to_owned()
+        })?;
+        if code > 0x10_FFFF || (0xD800..=0xDFFF).contains(&code) {
+            return Err(
+                "Blocked by SummaryOnlyEgressGate: HTML artifact contains an out-of-range or surrogate numeric character reference."
+                    .to_owned(),
+            );
+        }
+        if code <= 0x08
+            || code == 0x0B
+            || code == 0x0C
+            || (0x0E..=0x1F).contains(&code)
+            || code == 0x7F
+            || (0x80..=0x9F).contains(&code)
+        {
+            return Err(
+                "Blocked by SummaryOnlyEgressGate: HTML artifact contains a control-character numeric reference."
+                    .to_owned(),
+            );
+        }
+        let ch = char::from_u32(code).ok_or_else(|| {
+            "Blocked by SummaryOnlyEgressGate: HTML artifact contains an invalid Unicode character reference."
+                .to_owned()
+        })?;
+        return Ok(Some((ch, consumed)));
     }
 
     // Named character reference: `&<ascii-alnum>{1,16};`
@@ -2226,11 +2520,15 @@ fn try_decode_html_entity(input: &str, amp_idx: usize) -> Option<(char, usize)> 
         end += 1;
     }
     if end == 0 || bytes.get(end) != Some(&b';') {
-        return None;
+        return Ok(None);
     }
-    let name = rest.get(..end)?;
-    let ch = decode_named_html_entity(name)?;
-    Some((ch, 1 + end + 1))
+    let Some(name) = rest.get(..end) else {
+        return Ok(None);
+    };
+    let Some(ch) = decode_named_html_entity(name) else {
+        return Ok(None);
+    };
+    Ok(Some((ch, 1 + end + 1)))
 }
 
 fn decode_named_html_entity(name: &str) -> Option<char> {
@@ -2323,16 +2621,16 @@ pub(crate) fn resolve_active_egress_policy(
             scopes.push(repo_key);
         }
     }
-    let effective_org = org_id.map(str::to_owned).or_else(|| {
-        (!project.trim().is_empty())
-            .then(|| crate::server::shares::project_org(core, Path::new(project)))
-            .flatten()
-    });
-    if let Some(org) = effective_org.as_deref().filter(|o| !o.trim().is_empty()) {
-        let canonical = crate::server::space::taint::canonical_org_key(org);
-        let org_scope = format!("org:{canonical}");
-        if !scopes.iter().any(|s| s == &org_scope) {
-            scopes.push(org_scope);
+    let project_org = (!project.trim().is_empty())
+        .then(|| crate::server::shares::project_org(core, Path::new(project)))
+        .flatten();
+    for org in org_id.into_iter().chain(project_org.as_deref()) {
+        if !org.trim().is_empty() {
+            let canonical = crate::server::space::taint::canonical_org_key(org);
+            let org_scope = format!("org:{canonical}");
+            if !scopes.iter().any(|s| s == &org_scope) {
+                scopes.push(org_scope);
+            }
         }
     }
 
@@ -2421,16 +2719,6 @@ pub(crate) fn check_tainted_external_egress_with_org(
 
 /// Checks external outbound HTML payloads (such as HTML mail drafts/sends) whenever a
 /// `summary_only` policy applies to the caller or active project/repo/org.
-pub(crate) fn check_html_external_egress(
-    core: &crate::server::Core,
-    agent_id: &str,
-    project: &str,
-    surface_label: &str,
-    html: &str,
-) -> Result<(), String> {
-    check_html_external_egress_with_org(core, agent_id, project, None, surface_label, html)
-}
-
 pub(crate) fn check_html_external_egress_with_org(
     core: &crate::server::Core,
     agent_id: &str,

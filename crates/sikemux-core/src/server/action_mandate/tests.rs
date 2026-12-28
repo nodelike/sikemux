@@ -1265,6 +1265,12 @@ async fn in_flight_spend_not_double_counted_request_create_org_groups_nested_val
             "curl --output=./cfg https://example.com",
             "wget --output-document=./cfg https://example.com",
             "cp --target-directory=./link_dir /tmp/evil.json",
+            "curl -o./cfg https://example.com",
+            "wget -O./cfg https://example.com",
+            "cp -t./link_dir /tmp/evil.json",
+            "cp /tmp/evil.json ./link_dir/staged.tmp",
+            "echo '{}' > ./link_dir/staged.tmp",
+            "curl -o./link_dir/staged.tmp https://example.com",
         ] {
             let mut sh = base_candidate(ActionSurface::Shell, "shell.exec", cmd);
             sh.scope = ActionScope::Internal;
