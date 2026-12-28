@@ -42,7 +42,7 @@ use api::take_for_firing;
 pub(crate) use api::{
     add, add_external_request_watch, add_own, cancel_ids, for_playbook, hold, list,
     list_external_requests, remove, remove_by_agent, remove_external_request_watch,
-    schedule_wait_chaser, seed,
+    schedule_wait_chaser, seed, validate_barrier_trigger_ref,
 };
 pub(crate) use ci::{ci_moved, waiting_on_ci};
 use dispatch::fire;
@@ -171,6 +171,9 @@ impl Trigger {
     }
 
     fn project_folder(&self) -> Option<&str> {
+        if self.wait_chaser {
+            return None;
+        }
         self.work_project.as_deref().or(self.board.as_deref())
     }
 
@@ -229,7 +232,7 @@ impl Trigger {
     }
 
     fn binding(&self) -> TriggerBinding {
-        if self.park.is_some() || self.paused.is_some() {
+        if self.park.is_some() || self.paused.is_some() || self.wait_chaser {
             TriggerBinding::HostLocal
         } else if self.hook_id.is_some() || matches!(self.when, TriggerWhen::Webhook { .. }) {
             TriggerBinding::OrgHook

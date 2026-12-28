@@ -691,13 +691,14 @@ pub fn record_chaser_fired(
         return Err(format!("No board found for project `{project}`"));
     };
     let card = board.card_mut(card_id)?;
+    let card_closed = card.status == CardStatus::Done || card.dropped.is_some();
     let barrier = card
         .wait_barriers
         .iter_mut()
         .find(|b| b.id == barrier_id)
         .ok_or_else(|| format!("Wait barrier `{barrier_id}` not found on task #{card_id}"))?;
 
-    if barrier.is_settled() || barrier.is_impossible() {
+    if card_closed || barrier.is_settled() || barrier.is_impossible() {
         let cancelled = collect_all_chaser_triggers(barrier);
         boards.save(&mut state, project);
         return Ok(ChaserTickResult {
@@ -1000,26 +1001,4 @@ pub fn trigger_cards_waiting(core: &Core, project: &str) -> HashMap<u64, u64> {
         }
     }
     map
-}
-
-/// Returns the first open card ID on `project` whose pending wait barriers reference `trigger:<id>`.
-pub fn card_waiting_on_trigger(core: &Core, project: &str, trigger_id: u64) -> Option<u64> {
-    let target_ref = format!("trigger:{trigger_id}");
-    let state = core.boards().state.locked();
-    let board = state.of(project)?;
-    board
-        .cards
-        .iter()
-        .find(|card| {
-            card.status != CardStatus::Done
-                && card.dropped.is_none()
-                && card.wait_barriers.iter().any(|b| {
-                    !b.is_settled()
-                        && b.participants.iter().any(|p| {
-                            p.status == WaitParticipantStatus::Pending
-                                && p.participant_ref == target_ref
-                        })
-                })
-        })
-        .map(|card| card.id)
 }

@@ -4806,13 +4806,12 @@ async fn audit_work_wait_barriers_deadlock_free_integrity_pii_and_chaser_cleanup
     use sikemux_board::server::board::{change_card, Changes, Dropping};
     use sikemux_view::work::{WaitBarrierKind, WaitParticipantStatus};
     use sikemux_wire::protocol::PermissionMode;
-    use std::sync::Arc;
 
     let dir = tempfile::tempdir().unwrap();
     let proj_dir = dir.path().join("proj-audit");
     std::fs::create_dir_all(&proj_dir).unwrap();
 
-    let core = Arc::new(Core::new(Default::default(), None).unwrap());
+    let core = Core::new(Default::default(), None).unwrap();
     let project = add_project(&core, AddProjectParams::at(proj_dir))
         .await
         .unwrap();
@@ -5289,4 +5288,345 @@ async fn audit_work_wait_barriers_deadlock_free_integrity_pii_and_chaser_cleanup
         "21st wait chaser must be rejected by MAX_PER_AGENT"
     );
     crate::server::triggers::cancel_ids(&core, &created_ids);
+}
+
+#[tokio::test]
+async fn audit_delta_trigger_isolation_and_tidy_drop_untouched_chaser_cleanup() {
+    use crate::server::parts::Parts;
+    use crate::server::work::{
+        self, WorkWaitAddParams, WorkWaitDelegateParams, WorkWaitParticipantParam,
+    };
+    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_board::server::board::barriers::{self, AddWaitBarrierInput, WaitParticipantInput};
+    use sikemux_board::server::board_state::BoardParts;
+    use sikemux_view::work::WaitBarrierKind;
+    use sikemux_wire::protocol::PermissionMode;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_a = tmp.path().join("proj-a");
+    let dir_b = tmp.path().join("proj-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let proj_a = add_project(&core, AddProjectParams::at(dir_a))
+        .await
+        .unwrap();
+    let proj_b = add_project(&core, AddProjectParams::at(dir_b))
+        .await
+        .unwrap();
+    let folder_a = proj_a.path.to_string_lossy().into_owned();
+
+    core.workspaces()
+        .put_agent(new_agent(
+            "chief-a".into(),
+            "claude".into(),
+            proj_a.id.clone(),
+            proj_a.path.clone(),
+            PermissionMode::default(),
+        ))
+        .unwrap();
+    core.workspaces()
+        .set_chief(&proj_a.id, "chief-a", 1)
+        .unwrap();
+    core.workspaces()
+        .put_agent(new_agent(
+            "chief-b".into(),
+            "claude".into(),
+            proj_b.id.clone(),
+            proj_b.path.clone(),
+            PermissionMode::default(),
+        ))
+        .unwrap();
+    core.workspaces()
+        .set_chief(&proj_b.id, "chief-b", 1)
+        .unwrap();
+
+    // Seed a foreign trigger in Project B and an owned trigger in Project A.
+    crate::server::triggers::push_for_test(
+        &core,
+        serde_json::json!({
+            "id": 901,
+            "agentId": "chief-b",
+            "title": "Secret Org B compliance approval",
+            "prompt": "Secret B prompt",
+            "when": { "kind": "webhook", "url": "https://example.test/b" },
+            "nextAt": null
+        }),
+    );
+    crate::server::triggers::push_for_test(
+        &core,
+        serde_json::json!({
+            "id": 902,
+            "agentId": "chief-a",
+            "title": "Project A vendor webhook",
+            "prompt": "Webhook A",
+            "when": { "kind": "webhook", "url": "https://example.test/a" },
+            "nextAt": null
+        }),
+    );
+
+    let (card_a_id, _) = add_card(
+        &core,
+        &folder_a,
+        &By::Person,
+        Adding {
+            title: "Project A work".to_owned(),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    // Schedule an internal wait chaser in Project A to ensure it also cannot be attached.
+    let chaser_a_tid = crate::server::triggers::schedule_wait_chaser(
+        &core,
+        "chief-a",
+        &folder_a,
+        card_a_id,
+        "Internal chaser".to_owned(),
+        "Call `work_wait` with op `chase`".to_owned(),
+        300,
+        2,
+    )
+    .unwrap();
+
+    // 1. P1-2: `work::wait_add` rejects foreign project's trigger, internal wait_chaser, and unknown ID.
+    for bad_ref in [
+        "trigger:901".to_owned(),
+        format!("trigger:{chaser_a_tid}"),
+        "trigger:99999".to_owned(),
+    ] {
+        assert!(
+            work::wait_add(
+                &core,
+                WorkWaitAddParams {
+                    folder: folder_a.clone(),
+                    work_id: card_a_id,
+                    id: None,
+                    label: "Invalid trigger wait".to_owned(),
+                    kind: WaitBarrierKind::AllOf,
+                    participants: vec![WorkWaitParticipantParam {
+                        participant_ref: bad_ref.clone(),
+                        display_label: Some("Wait".to_owned()),
+                        external: Some(true),
+                        source_hint: None,
+                        remind_after_secs: None,
+                        max_reminders: None,
+                    }],
+                    remind_after_secs: None,
+                    max_reminders: None,
+                    chaser_agent_id: None,
+                },
+            )
+            .await
+            .is_err(),
+            "wait_add must reject `{bad_ref}`"
+        );
+    }
+
+    // Owned trigger in Project A is accepted.
+    work::wait_add(
+        &core,
+        WorkWaitAddParams {
+            folder: folder_a.clone(),
+            work_id: card_a_id,
+            id: Some("wb-owned".to_owned()),
+            label: "Owned webhook wait".to_owned(),
+            kind: WaitBarrierKind::AllOf,
+            participants: vec![
+                WorkWaitParticipantParam {
+                    participant_ref: "trigger:902".to_owned(),
+                    display_label: Some("Vendor webhook".to_owned()),
+                    external: Some(true),
+                    source_hint: Some("webhook".to_owned()),
+                    remind_after_secs: None,
+                    max_reminders: None,
+                },
+                WorkWaitParticipantParam {
+                    participant_ref: "member:usr_a".to_owned(),
+                    display_label: Some("Alice".to_owned()),
+                    external: Some(false),
+                    source_hint: None,
+                    remind_after_secs: None,
+                    max_reminders: None,
+                },
+            ],
+            remind_after_secs: None,
+            max_reminders: None,
+            chaser_agent_id: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // `work::wait_delegate` also rejects delegating onto Project B's trigger or a wait_chaser.
+    for bad_to in ["trigger:901".to_owned(), format!("trigger:{chaser_a_tid}")] {
+        assert!(
+            work::wait_delegate(
+                &core,
+                WorkWaitDelegateParams {
+                    folder: folder_a.clone(),
+                    work_id: card_a_id,
+                    barrier_id: "wb-owned".to_owned(),
+                    from_ref: "member:usr_a".to_owned(),
+                    to_ref: bad_to.clone(),
+                    to_label: None,
+                    to_external: None,
+                    delegated_by: Some("You".to_owned()),
+                    reason: None,
+                    chaser_agent_id: None,
+                },
+            )
+            .await
+            .is_err(),
+            "wait_delegate must reject `{bad_to}`"
+        );
+    }
+
+    // Defense-in-depth: even if a stale/persisted barrier directly contains foreign trigger:901
+    // or wait_chaser trigger, `triggers::external_waits` MUST NOT leak them to Project A.
+    barriers::add_wait_barrier(
+        &core,
+        &folder_a,
+        card_a_id,
+        AddWaitBarrierInput {
+            id: Some("wb-stale-foreign".to_owned()),
+            label: "Stale foreign".to_owned(),
+            kind: WaitBarrierKind::AllOf,
+            participants: vec![
+                WaitParticipantInput {
+                    participant_ref: "trigger:901".to_owned(),
+                    display_label: Some("Foreign".to_owned()),
+                    external: Some(true),
+                    source_hint: None,
+                    remind_after_secs: None,
+                    max_reminders: None,
+                },
+                WaitParticipantInput {
+                    participant_ref: format!("trigger:{chaser_a_tid}"),
+                    display_label: Some("Chaser".to_owned()),
+                    external: Some(true),
+                    source_hint: None,
+                    remind_after_secs: None,
+                    max_reminders: None,
+                },
+            ],
+            remind_after_secs: None,
+            max_reminders: None,
+        },
+    )
+    .unwrap();
+
+    let waits_a = crate::server::triggers::external_waits(&core, &folder_a);
+    let wait_ids_a: Vec<u64> = waits_a.iter().map(|w| w.id).collect();
+    assert!(
+        wait_ids_a.contains(&902),
+        "owned Project A barrier trigger 902 must be surfaced"
+    );
+    assert!(
+        !wait_ids_a.contains(&901),
+        "foreign Project B trigger 901 must NEVER leak into Project A external_waits"
+    );
+    assert!(
+        !wait_ids_a.contains(&chaser_a_tid),
+        "internal wait_chaser trigger must NEVER surface in external_waits"
+    );
+    crate::server::triggers::cancel_ids(&core, &[chaser_a_tid]);
+
+    // 2. P2-1: `tidy::drop_untouched` cancels barrier chaser triggers after dropping board state,
+    //    and `record_chaser_fired` refuses to fire on dropped cards.
+    let (stale_card_id, _) = add_card(
+        &core,
+        &folder_a,
+        &By::Person,
+        Adding {
+            title: "Untouched card with chaser".to_owned(),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    let stale_barrier = work::wait_add(
+        &core,
+        WorkWaitAddParams {
+            folder: folder_a.clone(),
+            work_id: stale_card_id,
+            id: Some("wb-untouched".to_owned()),
+            label: "Waiting on advisor".to_owned(),
+            kind: WaitBarrierKind::AllOf,
+            participants: vec![WorkWaitParticipantParam {
+                participant_ref: "contact:cnt_adv".to_owned(),
+                display_label: Some("Advisor".to_owned()),
+                external: Some(true),
+                source_hint: None,
+                remind_after_secs: Some(300),
+                max_reminders: Some(3),
+            }],
+            remind_after_secs: Some(600),
+            max_reminders: Some(3),
+            chaser_agent_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let untouched_tid1 = stale_barrier
+        .barrier
+        .chaser
+        .as_ref()
+        .unwrap()
+        .trigger_id
+        .unwrap();
+    let untouched_tid2 = stale_barrier.barrier.participants[0]
+        .chaser
+        .as_ref()
+        .unwrap()
+        .trigger_id
+        .unwrap();
+
+    // Age the unowned card past UNTOUCHED_MS (7 days) so `tidy::settle` auto-drops it.
+    {
+        let mut state = core.boards().state.locked();
+        let board = state.of_mut(&folder_a).unwrap();
+        let card = board.card_mut(stale_card_id).unwrap();
+        card.set_timestamps_for_test(1, 1);
+    }
+    sikemux_board::server::board::settle(&core);
+
+    // Card is dropped and BOTH chaser triggers are cancelled.
+    {
+        let state = core.boards().state.locked();
+        let card = state
+            .of(&folder_a)
+            .unwrap()
+            .cards
+            .iter()
+            .find(|c| c.id == stale_card_id)
+            .unwrap();
+        assert!(card.is_dropped(), "untouched card must be auto-dropped");
+    }
+    let active_after_tidy: Vec<u64> = core
+        .triggers()
+        .shown("chief-a")
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert!(!active_after_tidy.contains(&untouched_tid1));
+    assert!(!active_after_tidy.contains(&untouched_tid2));
+
+    // Calling `record_chaser_fired` on the dropped card must return fired=false, exhausted=true.
+    let tick = barriers::record_chaser_fired(
+        &core,
+        &folder_a,
+        stale_card_id,
+        "wb-untouched",
+        None,
+        DAY_100,
+    )
+    .unwrap();
+    assert!(!tick.fired);
+    assert!(tick.exhausted);
+    assert_eq!(tick.reminders_sent, 0);
 }

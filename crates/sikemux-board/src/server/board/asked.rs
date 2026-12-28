@@ -122,6 +122,12 @@ impl Card {
         self.dropped.is_some()
     }
 
+    #[doc(hidden)]
+    pub fn set_timestamps_for_test(&mut self, updated_at: u64, acted_at: u64) {
+        self.updated_at = updated_at;
+        self.acted_at = acted_at;
+    }
+
     /// Whether the card originated from a person request rather than an agent or automated source
     /// (triggers, CI failures, or drift audits).
     pub fn is_person_requested(&self, board: &Board) -> bool {

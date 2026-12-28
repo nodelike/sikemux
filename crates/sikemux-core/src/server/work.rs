@@ -989,6 +989,24 @@ pub(crate) struct WorkWaitDelegateResult {
     pub record: WaitDelegationRecord,
 }
 
+fn validate_participant_trigger_ownership(
+    core: &Core,
+    folder: &str,
+    participant_ref: &str,
+) -> Result<(), String> {
+    if let Ok((sikemux_view::work::WaitParticipantKind::Trigger, bare)) =
+        sikemux_view::work::WaitParticipantKind::parse_ref(participant_ref)
+    {
+        let trigger_id: u64 = bare.parse().map_err(|_| {
+            format!(
+                "Invalid trigger participant `{participant_ref}`; expected `trigger:<numeric-id>`"
+            )
+        })?;
+        super::triggers::validate_barrier_trigger_ref(core, folder, trigger_id)?;
+    }
+    Ok(())
+}
+
 /// Adds a multi-party `WorkWaitBarrier` to a Work card and arms any configured chaser triggers.
 pub(crate) async fn wait_add(
     core: &Arc<Core>,
@@ -996,6 +1014,9 @@ pub(crate) async fn wait_add(
 ) -> Result<WorkWaitAddResult, String> {
     let core_bg = core.clone();
     blocking(move || {
+        for p in &params.participants {
+            validate_participant_trigger_ownership(&core_bg, &params.folder, &p.participant_ref)?;
+        }
         let participants = params
             .participants
             .into_iter()
@@ -1078,6 +1099,7 @@ pub(crate) async fn wait_delegate(
 ) -> Result<WorkWaitDelegateResult, String> {
     let core_bg = core.clone();
     blocking(move || {
+        validate_participant_trigger_ownership(&core_bg, &params.folder, &params.to_ref)?;
         let to_label = params
             .to_label
             .filter(|s| !s.trim().is_empty())

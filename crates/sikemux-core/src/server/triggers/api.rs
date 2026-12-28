@@ -593,6 +593,45 @@ pub(crate) fn schedule_wait_chaser(
     Ok(added.id)
 }
 
+/// Validates that `trigger_id` exists, belongs to `folder`, and is not an internal wait chaser
+/// before attaching `trigger:<id>` to a `WorkWaitBarrier`.
+pub(crate) fn validate_barrier_trigger_ref(
+    core: &Core,
+    folder: &str,
+    trigger_id: u64,
+) -> Result<(), String> {
+    let project_ids: Vec<String> = (core.workspaces().projects().into_iter())
+        .filter(|project| project.path == std::path::Path::new(folder))
+        .map(|project| project.id)
+        .collect();
+    let project_agents: std::collections::HashSet<String> = core
+        .workspaces()
+        .agents()
+        .into_iter()
+        .filter(|agent| project_ids.contains(&agent.project))
+        .map(|agent| agent.id)
+        .collect();
+    let state = core.triggers().state.locked();
+    let Some(trigger) = state.triggers.iter().find(|t| t.id == trigger_id) else {
+        return Err(format!(
+            "Trigger #{trigger_id} was not found in this project"
+        ));
+    };
+    if trigger.wait_chaser {
+        return Err(format!(
+            "Trigger #{trigger_id} is an internal wait chaser and cannot be attached to a wait barrier"
+        ));
+    }
+    let belongs =
+        trigger.project_folder() == Some(folder) || project_agents.contains(&trigger.agent_id);
+    if !belongs {
+        return Err(format!(
+            "Trigger #{trigger_id} does not belong to this project"
+        ));
+    }
+    Ok(())
+}
+
 /// Cancels a list of trigger IDs (used when wait barriers settle, delegate, or exhaust reminders).
 pub(crate) fn cancel_ids(core: &Core, ids: &[u64]) {
     if ids.is_empty() {
@@ -736,6 +775,11 @@ fn yours(trigger: &Trigger, agent_id: &str, project: &str) -> bool {
         Some(folder) => folder == project,
         None => trigger.prompts(agent_id),
     }
+}
+
+#[cfg(test)]
+pub(super) fn yours_for_test(trigger: &Trigger, agent_id: &str, project: &str) -> bool {
+    yours(trigger, agent_id, project)
 }
 
 pub(crate) fn hold(core: &Arc<Core>, params: HoldTriggerParams) -> bool {
