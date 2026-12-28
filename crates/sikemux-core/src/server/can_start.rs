@@ -104,11 +104,13 @@ pub(crate) fn for_chief(core: &Core, project: &Path) -> ChiefCatalog {
         )
     });
     let project_key = core.workspaces().project_of(project);
-    let roles = Some(crate::sessions::for_agent::sikemux_context(
-        "role-routing",
-        "Capability routing for agent_spawn",
-        &super::role_routing::summary_text(core, &project_key),
-    ));
+    let roles = super::role_routing::summary_text(core, &project_key, project).map(|text| {
+        crate::sessions::for_agent::sikemux_context(
+            "role-routing",
+            "Capability routing for agent_spawn",
+            &text,
+        )
+    });
     let rooms = catalog
         .agents
         .into_iter()
@@ -213,7 +215,7 @@ pub(crate) fn for_tool(core: &Core, project: &Path, filter: &str) -> Result<Valu
         let project_key = core.workspaces().project_of(project);
         fields.insert(
             "roles".into(),
-            super::role_routing::summary_json(core, &project_key).into(),
+            super::role_routing::summary_json(core, &project_key, project).into(),
         );
         return Ok(Value::Object(fields));
     }
@@ -251,6 +253,22 @@ pub(crate) fn for_tool(core: &Core, project: &Path, filter: &str) -> Result<Valu
             .iter()
             .map(|provider| provider.id.as_str()),
     );
+    let has_free_plan = core
+        .workspaces()
+        .chat_launchers()
+        .into_iter()
+        .any(|launcher| launcher.agent.provider == wanted && launcher_free_plan(&launcher));
+    if has_free_plan {
+        return Err(match available.is_empty() {
+            true => format!(
+                "{wanted} is on a Free (no paid subscription) plan here and has no paid plan models available"
+            ),
+            false => format!(
+                "{wanted} is on a Free (no paid subscription) plan here and has no paid plan models available. Available: {}, or \"all\"",
+                available.join(", ")
+            ),
+        });
+    }
     match available.is_empty() {
         true => Err("No signed-in agents are ready on this host".into()),
         false => Err(format!(
@@ -349,11 +367,20 @@ fn collect(core: &Core, project: &Path, now: u64, order_by_recency: bool) -> Cat
     Catalog { agents, providers }
 }
 
+fn launcher_free_plan(launcher: &Launcher) -> bool {
+    crate::agent_accounts::is_unpaid_free_plan(
+        &launcher.agent.provider,
+        launcher.agent.config_path.as_deref(),
+        launcher.status.as_ref(),
+    )
+}
+
 fn launcher_subscription_inactive(launcher: &Launcher) -> bool {
     let config_path = launcher.agent.config_path.as_deref();
     unpaid::is_unpaid(&launcher.agent.provider, config_path)
         || usage::last_reading(&launcher.agent.provider, config_path)
             .is_some_and(|reading| reading.usage.is_subscription_inactive())
+        || launcher_free_plan(launcher)
 }
 
 fn is_signed_in(launcher: &Launcher) -> bool {
@@ -432,7 +459,7 @@ fn reading_levels(reading: Option<&Reading>, now: u64) -> Vec<Option<u32>> {
     let Some(reading) = reading else {
         return vec![None];
     };
-    if reading.usage.is_subscription_inactive() {
+    if reading.usage.is_subscription_inactive() || reading.usage.is_unpaid_free_plan() {
         return vec![None];
     }
     let windows = ordered_windows(&reading.usage.windows);
@@ -480,6 +507,9 @@ fn format_reading(reading: Option<&Reading>, now: u64) -> String {
             .unavailable_reason
             .clone()
             .unwrap_or_else(|| "subscription inactive".to_owned());
+    }
+    if reading.usage.is_unpaid_free_plan() {
+        return "Free (no paid subscription)".to_owned();
     }
     let tier = reading
         .usage

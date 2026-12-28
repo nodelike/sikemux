@@ -99,6 +99,42 @@ pub fn profile_signed_in(provider: &str, profile: &Profile) -> bool {
     }
 }
 
+/// Whether an account is signed into an unpaid Free tier (no paid subscription and no API key),
+/// such as a ChatGPT Free account on Codex.
+pub fn is_unpaid_free_plan(
+    provider: &str,
+    config_path: Option<&str>,
+    launcher_status: Option<&status::AgentStatus>,
+) -> bool {
+    if !matches!(provider, "codex" | "claude") {
+        return false;
+    }
+    if matches!(
+        launcher_status,
+        Some(status::AgentStatus::Ready { account: Some(kind) }) if kind == "apiKey"
+    ) {
+        return false;
+    }
+    let known = status::known(provider, config_path)
+        .and_then(|(checked, _)| checked.account.and_then(Result::ok));
+    if known.as_ref().and_then(|account| account.method.as_deref()) == Some("apiKey") {
+        return false;
+    }
+    if let Some(reading) = usage::last_reading(provider, config_path) {
+        let plan = reading
+            .usage
+            .plan
+            .as_deref()
+            .or(reading.usage.tier.as_deref());
+        if plan.is_some() {
+            return sikemux_view::agent_accounts::is_unpaid_free_plan_tier(provider, plan);
+        }
+    }
+    known
+        .as_ref()
+        .is_some_and(|account| account.is_unpaid_free_plan(provider))
+}
+
 /// Whether `id` is still a usable account of `provider` in `cwd`.
 pub fn can_keep(book: &Book, provider: &str, id: &str, cwd: &Path) -> bool {
     let book = book.clone().with_built_ins();
@@ -109,6 +145,7 @@ pub fn can_keep(book: &Book, provider: &str, id: &str, cwd: &Path) -> bool {
         return false;
     };
     if unpaid::is_unpaid(provider, profile.config_path.as_deref())
+        || is_unpaid_free_plan(provider, profile.config_path.as_deref(), None)
         || !book.allowed_in(cwd, &profile.id)
     {
         return false;
@@ -154,7 +191,10 @@ pub fn takers(book: &Book, provider: &str, current: Option<&str>, started: bool)
         .filter(|other| profile_signed_in(provider, other))
         .collect();
     let paid: Vec<&&Profile> = (signed_in.iter().copied())
-        .filter(|other| !unpaid::is_unpaid(provider, other.config_path.as_deref()))
+        .filter(|other| {
+            !unpaid::is_unpaid(provider, other.config_path.as_deref())
+                && !is_unpaid_free_plan(provider, other.config_path.as_deref(), None)
+        })
         .collect();
     let from = current.and_then(|current| current.config_path.as_deref());
     let taking: Vec<ChatAccount> = (paid.iter())

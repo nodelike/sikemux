@@ -23,6 +23,20 @@ pub const SUBSCRIPTION_EXPIRED: &str = "Subscription has ended";
 pub const ACCOUNT_NEEDS_VERIFICATION: &str = "Account needs Google verification";
 pub const LICENSE_REQUIRED: &str = "Account has no valid license";
 
+/// Whether `plan` names an unpaid Free tier for a subscription-gated provider (`codex`, `claude`).
+pub fn is_unpaid_free_plan_tier(provider: &str, plan: Option<&str>) -> bool {
+    if !matches!(provider, "codex" | "claude") {
+        return false;
+    }
+    let Some(plan) = plan.map(str::trim).filter(|plan| !plan.is_empty()) else {
+        return false;
+    };
+    matches!(
+        plan.to_ascii_lowercase().as_str(),
+        "free" | "free_workspace" | "claude_free"
+    )
+}
+
 /// Whether only the person ever moves `provider`'s running chats between its accounts.
 pub fn by_hand(provider: &str) -> bool {
     crate::agent_catalog::BUILT_IN_AGENTS
@@ -437,6 +451,12 @@ impl AccountStatus {
         let name = self.organization.as_deref()?.trim();
         (!name.is_empty() && !name.contains('@')).then_some(name)
     }
+
+    /// Whether this sign-in is on an unpaid Free tier rather than a paid subscription or API key.
+    pub fn is_unpaid_free_plan(&self, provider: &str) -> bool {
+        self.method.as_deref() != Some("apiKey")
+            && is_unpaid_free_plan_tier(provider, self.plan.as_deref())
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -664,6 +684,15 @@ impl Usage {
                         | LICENSE_REQUIRED
                 )
             )
+    }
+
+    /// Whether this reading is for a Free-tier subscription account with no paid plan
+    /// (such as ChatGPT Free on Codex).
+    pub fn is_unpaid_free_plan(&self) -> bool {
+        is_unpaid_free_plan_tier(
+            &self.provider,
+            self.plan.as_deref().or(self.tier.as_deref()),
+        )
     }
 
     /// Whether every deciding window in this reading has already passed its reset time.

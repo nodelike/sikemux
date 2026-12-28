@@ -1130,6 +1130,13 @@ fn account_here(core: &Core, cli: &str, model: Option<&str>) -> Result<Option<St
     if core.hosts().machines.is_local_auth_expired(cli) {
         return Err(format!("{cli} auth expired there"));
     }
+    let is_free_plan = |launcher: &crate::server::workspace::Launcher| {
+        crate::agent_accounts::is_unpaid_free_plan(
+            cli,
+            launcher.agent.config_path.as_deref(),
+            launcher.status.as_ref(),
+        )
+    };
     let is_unpaid = |launcher: &crate::server::workspace::Launcher| {
         let config_path = launcher.agent.config_path.as_deref();
         crate::agent_accounts::unpaid::is_unpaid(cli, config_path)
@@ -1139,6 +1146,7 @@ fn account_here(core: &Core, cli: &str, model: Option<&str>) -> Result<Option<St
     let startable: Vec<_> = (of_cli.iter())
         .filter(|launcher| {
             !is_unpaid(launcher)
+                && !is_free_plan(launcher)
                 && match &launcher.status {
                     None => true,
                     Some(status) => status.refusal(&launcher.label).is_none(),
@@ -1154,16 +1162,18 @@ fn account_here(core: &Core, cli: &str, model: Option<&str>) -> Result<Option<St
                     .and_then(|reading| reading.usage.unavailable_reason)
             })
         });
+        let free_plan = of_cli.iter().any(is_free_plan);
         let signed_out = (of_cli.iter())
             .any(|launcher| matches!(launcher.status, Some(AccountStatus::SignedOut { .. })));
-        return Err(match (block_reason.as_deref(), signed_out) {
-            (Some(usage::ACCOUNT_NEEDS_VERIFICATION), _) => {
+        return Err(match (block_reason.as_deref(), free_plan, signed_out) {
+            (Some(usage::ACCOUNT_NEEDS_VERIFICATION), _, _) => {
                 format!("{cli} needs Google verification there")
             }
-            (Some(usage::LICENSE_REQUIRED), _) => format!("{cli} has no valid license there"),
-            (Some(_), _) => format!("{cli}'s plan is unpaid there"),
-            (None, true) => format!("{cli} is signed out there"),
-            (None, false) => format!("{cli} does not start there"),
+            (Some(usage::LICENSE_REQUIRED), _, _) => format!("{cli} has no valid license there"),
+            (Some(_), _, _) => format!("{cli}'s plan is unpaid there"),
+            (None, true, _) => format!("{cli} is on a Free (no paid subscription) plan there"),
+            (None, false, true) => format!("{cli} is signed out there"),
+            (None, false, false) => format!("{cli} does not start there"),
         });
     }
     let book = core.workspaces().accounts().unwrap_or_default();
@@ -1292,6 +1302,18 @@ async fn maybe_emit_remote_auth_card(
 fn can_start_here(core: &Core, cli: &str) -> String {
     let mut others: Vec<String> = (core.workspaces().chat_launchers().into_iter())
         .filter(|launcher| launcher.agent.provider != cli.trim().to_lowercase())
+        .filter(|launcher| {
+            let config_path = launcher.agent.config_path.as_deref();
+            let provider = &launcher.agent.provider;
+            !crate::agent_accounts::unpaid::is_unpaid(provider, config_path)
+                && !usage::last_reading(provider, config_path)
+                    .is_some_and(|reading| reading.usage.is_subscription_inactive())
+                && !crate::agent_accounts::is_unpaid_free_plan(
+                    provider,
+                    config_path,
+                    launcher.status.as_ref(),
+                )
+        })
         .filter(|launcher| {
             (launcher.status.as_ref())
                 .is_none_or(|status| status.refusal(&launcher.label).is_none())
