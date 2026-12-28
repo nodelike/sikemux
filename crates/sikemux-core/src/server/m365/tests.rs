@@ -62,6 +62,7 @@ async fn external_chat_taint_hard_blocks_microsoft_365_tools() {
             peer_member: "peer-1".into(),
             marked_at: 1,
             permanent: false,
+            trust_level: None,
         },
     );
 

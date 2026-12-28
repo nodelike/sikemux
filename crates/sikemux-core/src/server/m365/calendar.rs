@@ -407,11 +407,12 @@ pub(crate) async fn execute_approved_create(
     arguments: &Value,
 ) -> Result<Value, String> {
     if let Some(aid) = agent_id {
-        core.space().taint().check_external_chat_tool(
+        core.space().taint().check_external_chat_tool_with_access(
             aid,
             "",
             "microsoft.calendar.create",
             arguments,
+            crate::server::space::taint::ExternalChatToolAccess::default(),
         )?;
     }
     check_graph_egress(core, agent_id, &hyper::Method::POST, "/v1.0/me/events")?;
