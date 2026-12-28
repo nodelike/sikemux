@@ -19,8 +19,8 @@ core shareProject {"project":"$project","org":"org_acme"}
 settle 4
 trust Maya active
 trust Priya manual
-a2a Maya Juno checkout "Which checkout direction did you land on? I'm wiring the payment step and need to know if the order summary sits beside the form."
-a2a Theo Pike images "Can your agents tell mine which CDN the image pipeline moves to?"
+a2a Maya Juno proj_storefront checkout "Which checkout direction did you land on? I'm wiring the payment step and need to know if the order summary sits beside the form."
+a2a Theo Pike proj_storefront images "Can your agents tell mine which CDN the image pipeline moves to?"
 settle 8
 move 720,150
 snap team-thread-pill
