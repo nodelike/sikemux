@@ -782,7 +782,7 @@ pub(super) fn composer(
         .text_scale(chat.scale)
         .strip(strip)
         .ready(settable(agent, head, fresh))
-        .running(chat.running())
+        .running(chat.works())
         .steers(bench.steers_mid_turn())
         .usage(
             head.and_then(|head| head.usage.clone()),
@@ -1028,7 +1028,11 @@ pub(super) fn strip(
         .map(|(switch, flip)| {
             crate::worktrees::switch::toggle(format!("worktree-{}", agent.id), &switch, flip, cx)
         });
-    let on = saved.profile_id.clone().or_else(|| {
+    let moving_to = (bench.chats.open.get(&agent.id))
+        .and_then(|chat| chat.switching.as_ref())
+        .map(|switching| switching.to.clone());
+    let moving = moving_to.is_some();
+    let on = moving_to.or_else(|| saved.profile_id.clone()).or_else(|| {
         bench
             .accounts
             .current(&agent.provider)
@@ -1049,6 +1053,8 @@ pub(super) fn strip(
             provider: &agent.provider,
             on: &on,
             started: started.then_some(agent.id.as_str()),
+            model: saved.model.as_deref(),
+            moving,
             pick,
         };
         let running = head.is_some_and(|head| head.running);

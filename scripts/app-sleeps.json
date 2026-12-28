@@ -13,6 +13,7 @@
   "app/src/chat/mermaid.rs": 1,
   "app/src/chat/model_picker.rs": 1,
   "app/src/chat/schema.rs": 1,
+  "app/src/chat/switching.rs": 1,
   "app/src/chat/workbench.rs": 1,
   "app/src/chat/working.rs": 1,
   "app/src/core.rs": 3,

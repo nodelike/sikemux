@@ -1,7 +1,7 @@
 //! Plan limits of agents whose CLI keeps them to itself: Grok's and OpenCode Go's are
 //! asked of the vendor's own usage endpoint with the sign-in their CLI saved. The token
 //! is read afresh for each lookup and goes nowhere else. Antigravity's are printed by agy
-//! itself, so its sign-in is never read. A sign-in that has no plan, such as an API key,
+//! itself, without its sign-in. A sign-in that has no plan, such as an API key,
 //! has no limits rather than a failure.
 
 use std::collections::BTreeMap;
@@ -162,16 +162,25 @@ fn grok_email_in(home: &Path) -> Option<String> {
         .then(|| email.to_owned())
 }
 
-/// The account email Grok recorded alongside its grok.com sign-in, if any.
-pub fn grok_email(config_path: Option<&str>) -> Option<String> {
+fn grok_name_in(home: &Path) -> Option<String> {
+    let sign_in = grok_sign_in(home)?;
+    let name = sign_in.get("first_name")?.as_str()?.trim();
+    (!name.is_empty() && name.len() <= 100 && !name.contains(char::is_control))
+        .then(|| name.to_owned())
+}
+
+/// The name and email Grok recorded alongside its grok.com sign-in, if any.
+pub fn grok_person(config_path: Option<&str>) -> (Option<String>, Option<String>) {
     if GROK_ELSEWHERE.iter().any(|name| shell_var(name).is_some()) {
-        return None;
+        return (None, None);
     }
     let home = match config_path {
-        Some(folder) => sikemux_process::paths::account_dir(folder),
-        None => AgentKind::Grok.home_root()?,
+        Some(folder) => Some(sikemux_process::paths::account_dir(folder)),
+        None => AgentKind::Grok.home_root(),
     };
-    grok_email_in(&home)
+    home.map_or((None, None), |home| {
+        (grok_name_in(&home), grok_email_in(&home))
+    })
 }
 
 const GROK_BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
@@ -403,6 +412,7 @@ mod tests {
                 "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
                     "auth_mode": "oidc",
                     "email": "builder@example.com",
+                    "first_name": "Sam",
                     "key": "synthetic-token"
                 }
             })
@@ -413,6 +423,7 @@ mod tests {
             grok_email_in(dir.path()).as_deref(),
             Some("builder@example.com")
         );
+        assert_eq!(grok_name_in(dir.path()).as_deref(), Some("Sam"));
 
         // API-key mode must not report subscription email.
         std::fs::write(

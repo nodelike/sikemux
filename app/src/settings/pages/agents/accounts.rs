@@ -11,7 +11,7 @@ use gpui_kit::{
     div, px, Anchor, AnyElement, App, ClickEvent, Context, Div, Entity, IntoElement, ParentElement,
     SharedString, Stateful, Styled, Window,
 };
-use sikemux_view::agent_accounts::{by_hand, Profile};
+use sikemux_view::agent_accounts::{by_hand, plan_words, Profile};
 
 use crate::accounts::{self, SignIn};
 use crate::hosts::Place;
@@ -43,20 +43,6 @@ pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] = &[
         "rotation rotate limit week move between accounts smart",
     ),
 ];
-
-fn plan(plan: &str) -> String {
-    plan.split(['_', '-'])
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let mut letters = part.chars();
-            letters
-                .next()
-                .map(|first| first.to_uppercase().chain(letters).collect::<String>())
-                .unwrap_or_default()
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
 
 type Run = Rc<dyn Fn(&mut Workbench, &mut Window, &mut Context<Workbench>)>;
 
@@ -204,12 +190,14 @@ fn account_row(
     let t = Tokens::get(cx).clone();
     let status = accounts::status_on(bench, place, profile);
     let known = status.and_then(|status| status.as_ref().ok());
-    let (name, detail) = accounts::who(bench, place, profile);
-    let said = accounts::who_said(&name, detail.as_deref());
+    let who = accounts::who(bench, place, profile);
+    let said = who.label();
     let signed_in = known.is_some_and(|status| status.signed_in);
-    let who: Option<SharedString> = match status {
+    let state: Option<SharedString> = match status {
         None => Some(t!("Checking…").into()),
-        Some(Ok(status)) if status.signed_in => status.plan.as_deref().map(|it| plan(it).into()),
+        Some(Ok(status)) if status.signed_in => {
+            status.plan.as_deref().map(|it| plan_words(it).into())
+        }
         Some(Ok(_)) => Some(t!("Signed out").into()),
         Some(Err(_)) => None,
     };
@@ -328,17 +316,14 @@ fn account_row(
         .flex()
         .items_center()
         .gap(SPACE_1H)
-        .child(accounts::who_line(&name, detail.as_deref(), TEXT_XS, cx))
+        .child(accounts::who_line(&who, TEXT_XS, cx))
         .when(in_use, |label| label.child(ui::Tag::new(t!("In use"))));
     div()
         .flex()
         .items_center()
         .gap(SPACE_2)
         .py(SPACE_1)
-        .child(accounts::avatar(
-            bench.accounts.avatar_on(place, profile),
-            18.,
-        ))
+        .child(ui::mark(&profile.provider, 16., cx))
         .child(
             div()
                 .flex_1()
@@ -347,7 +332,7 @@ fn account_row(
                 .items_baseline()
                 .gap(SPACE_2)
                 .child(div().min_w_0().text_color(t.text_primary).child(label))
-                .children(who.map(|who| {
+                .children(state.map(|state| {
                     div()
                         .truncate()
                         .text_size(crate::theme::ui_text(TEXT_2XS_H))
@@ -356,7 +341,7 @@ fn account_row(
                         } else {
                             t.text_tertiary
                         })
-                        .child(who)
+                        .child(state)
                 })),
         )
         .child(control)
@@ -528,8 +513,8 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
             let again = (!signed_out.is_empty()).then(|| {
                 sign_in::choices().children(signed_out.into_iter().map(|profile| {
                     let id = profile.id.clone();
-                    let (name, detail) = accounts::who(bench, place, profile);
-                    let said = accounts::who_said(&name, detail.as_deref());
+                    let who = accounts::who(bench, place, profile);
+                    let said = who.label();
                     let again = {
                         let id = id.clone();
                         on(this, move |bench, window, cx| {
@@ -543,8 +528,8 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
                         .child(
                             sign_in::choice(
                                 SharedString::from(format!("sign-in-again-{id}")),
-                                accounts::avatar(bench.accounts.avatar_on(place, profile), 18.),
-                                accounts::who_line(&name, detail.as_deref(), TEXT_SM, cx),
+                                ui::mark(&profile.provider, 18., cx),
+                                accounts::who_line(&who, TEXT_SM, cx),
                                 t!("Signed out"),
                                 cx,
                             )
@@ -865,14 +850,14 @@ fn signed_in(
     this: &Entity<Workbench>,
 ) -> sign_in::Screen {
     let status = accounts::status_on(bench, place, profile).and_then(|status| status.as_ref().ok());
-    let (name, detail) = accounts::who(bench, place, profile);
-    let named = accounts::who_said(&name, detail.as_deref());
+    let who = accounts::who(bench, place, profile);
+    let named = who.label();
     let lede = match status {
         None => t!("Checking who signed in…").to_owned(),
         Some(status) if !status.signed_in => t!("It is not signed in yet.").to_owned(),
         Some(status) => [
-            status.organization.clone(),
-            status.plan.as_deref().map(plan),
+            (status.organization.clone()).filter(|it| Some(it) != who.name.as_ref()),
+            status.plan.as_deref().map(plan_words),
         ]
         .into_iter()
         .flatten()
@@ -896,7 +881,7 @@ fn signed_in(
         .filter(|current| current.id != profile.id)
     {
         Some(current) => {
-            let (name, detail) = accounts::who(bench, place, current);
+            let who = accounts::who(bench, place, current);
             let (switch_to, place_owned) = (profile.clone(), place.clone());
             screen
                 .child(
@@ -914,10 +899,7 @@ fn signed_in(
                 .child(
                     ui::Button::new(
                         "account-dialog-keep",
-                        t!(
-                            "Keep using {name}",
-                            name = accounts::who_said(&name, detail.as_deref())
-                        ),
+                        t!("Keep using {name}", name = who.label()),
                         ui::Variant::Outline,
                     )
                     .wide()

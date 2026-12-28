@@ -52,65 +52,6 @@ const AGENTS_CAP: f64 = 90.0;
 /// How long before a week refills its last tenth opens to agents too, so it isn't lost.
 const RESERVE_LIFTS_MS: u64 = 6 * HOUR_MS;
 
-/// Whether a window's `scope` applies to `model`, matching both direct model scopes (such as
-/// `"Fable"` or `"GPT-5.3-Codex-Spark"`) and grouped scopes (such as `"Claude and GPT"`).
-fn scope_matches_model(scope: &str, model: &str) -> bool {
-    let model = model.trim().to_ascii_lowercase();
-    let scope = scope.trim().to_ascii_lowercase();
-    if model.is_empty() || scope.is_empty() {
-        return false;
-    }
-    if model.contains(&scope) || scope.contains(&model) {
-        return true;
-    }
-    scope
-        .split([',', '/', '&', '+'])
-        .flat_map(|part| part.split(" and "))
-        .flat_map(|part| part.split(" or "))
-        .map(|part| {
-            part.trim()
-                .trim_end_matches(" models")
-                .trim_end_matches(" model")
-                .trim()
-        })
-        .filter(|part| part.len() >= 2)
-        .any(|part| model.contains(part) || part.contains(&model))
-}
-
-/// The usage windows governing `model` on this account.
-/// Antigravity keeps independent quota pools per model group (Gemini unscoped vs third-party
-/// scoped), whereas other providers enforce plan-wide windows alongside model-scoped ones.
-pub fn governing<'a>(usage: &'a Usage, model: Option<&str>) -> Vec<&'a UsageWindow> {
-    let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) else {
-        return usage
-            .deciding()
-            .filter(|window| window.scope.is_none())
-            .collect();
-    };
-    let scoped: Vec<&UsageWindow> = usage
-        .deciding()
-        .filter(|window| {
-            window
-                .scope
-                .as_deref()
-                .is_some_and(|scope| scope_matches_model(scope, model))
-        })
-        .collect();
-    if usage.provider == "antigravity" && !scoped.is_empty() {
-        return scoped;
-    }
-    usage
-        .deciding()
-        .filter(|window| {
-            window.scope.is_none()
-                || window
-                    .scope
-                    .as_deref()
-                    .is_some_and(|scope| scope_matches_model(scope, model))
-        })
-        .collect()
-}
-
 fn weekly(window: &UsageWindow) -> bool {
     window.window_minutes.unwrap_or(0) >= WEEK_MINUTES
 }
@@ -134,34 +75,10 @@ fn cap(window: &UsageWindow, chat: Chat, now_ms: u64) -> f64 {
 
 /// Whether the account can take no more of `chat` before a window over its model refills.
 pub fn full(usage: &Usage, chat: Chat, now_ms: u64) -> bool {
-    governing(usage, chat.model)
+    usage
+        .governing(chat.model)
         .into_iter()
         .any(|window| window.used_at(now_ms) >= cap(window, chat, now_ms))
-}
-
-/// Whether `usage` still has headroom (< 100%) in every window relevant to `model`
-/// (or across every deciding window when `model` is unknown).
-pub fn has_room(usage: &Usage, model: Option<&str>, now_ms: u64) -> bool {
-    let windows: Vec<&UsageWindow> = match model.map(str::trim).filter(|model| !model.is_empty()) {
-        Some(model) => governing(usage, Some(model)),
-        None => usage.deciding().collect(),
-    };
-    !windows.is_empty()
-        && windows
-            .into_iter()
-            .all(|window| window.used_at(now_ms) < 100.0)
-}
-
-/// Highest percent used across windows governing `model` (or all deciding windows when unknown).
-pub fn nearest_used(usage: &Usage, model: Option<&str>, now_ms: u64) -> Option<f64> {
-    let windows: Vec<&UsageWindow> = match model.map(str::trim).filter(|model| !model.is_empty()) {
-        Some(model) => governing(usage, Some(model)),
-        None => usage.deciding().collect(),
-    };
-    windows
-        .into_iter()
-        .map(|window| window.used_at(now_ms))
-        .reduce(f64::max)
 }
 
 /// The account's resets that have not run out, each with the week over `model` it refills.
@@ -170,7 +87,7 @@ fn resets_over<'a>(
     model: Option<&'a str>,
     now_ms: u64,
 ) -> impl Iterator<Item = (&'a ResetKind, &'a UsageWindow)> {
-    let windows = governing(usage, model);
+    let windows = usage.governing(model);
     (usage.resets.iter().flat_map(|resets| &resets.kinds))
         .filter(move |kind| kind.left > 0 && kind.use_by.is_none_or(|by| by > now_ms))
         .filter_map(move |kind| {
@@ -213,7 +130,7 @@ fn standing<'a>(
     now_ms: u64,
 ) -> Option<Standing<'a>> {
     let usage = candidate.usage?;
-    let governing = governing(usage, chat.model);
+    let governing = usage.governing(chat.model);
     let expiring_for: Vec<&UsageWindow> = resets_over(usage, chat.model, now_ms)
         .filter(|(kind, _)| expiring(kind, now_ms))
         .map(|(_, window)| window)
@@ -338,7 +255,8 @@ fn worth_spending_after(candidates: &[Candidate]) -> u64 {
 
 /// When an account full for `chat` takes chats again: once every full window over it refills.
 pub fn back_at(usage: &Usage, chat: Chat, now_ms: u64) -> Option<u64> {
-    governing(usage, chat.model)
+    usage
+        .governing(chat.model)
         .into_iter()
         .filter(|window| window.used_at(now_ms) >= 100.0)
         .map(|window| refill_at(window, now_ms))
@@ -562,10 +480,10 @@ mod tests {
             };
             assert!(full(&acct_2, chat, NOW), "{model} must see acct-2 as full");
             assert!(!full(&acct_1, chat, NOW), "{model} must see acct-1 as open");
-            assert!(!has_room(&acct_2, Some(model), NOW));
-            assert!(has_room(&acct_1, Some(model), NOW));
-            assert_eq!(nearest_used(&acct_2, Some(model), NOW), Some(100.0));
-            assert_eq!(nearest_used(&acct_1, Some(model), NOW), Some(0.0));
+            assert!(!acct_2.has_room(Some(model), NOW));
+            assert!(acct_1.has_room(Some(model), NOW));
+            assert_eq!(acct_2.nearest_used(Some(model), NOW), Some(100.0));
+            assert_eq!(acct_1.nearest_used(Some(model), NOW), Some(0.0));
             assert_eq!(
                 place(&candidates, chat, NOW).map(|p| p.id).as_deref(),
                 Some("acct-1"),
@@ -579,7 +497,7 @@ mod tests {
             person: false,
         };
         assert!(!full(&acct_2, gemini, NOW));
-        assert!(has_room(&acct_2, Some("gemini-4-neon"), NOW));
+        assert!(acct_2.has_room(Some("gemini-4-neon"), NOW));
         assert_eq!(
             place(&candidates, gemini, NOW).map(|p| p.id).as_deref(),
             Some("acct-2")
@@ -606,21 +524,9 @@ mod tests {
             person: false,
         };
         assert!(!full(&acct_2, claude, NOW));
-        assert!(has_room(&acct_2, Some("claude-opus-5-5"), NOW));
+        assert!(acct_2.has_room(Some("claude-opus-5-5"), NOW));
         assert!(full(&acct_2, gemini, NOW));
-        assert!(!has_room(&acct_2, Some("gemini-4-neon"), NOW));
-    }
-
-    #[test]
-    fn composite_scope_matching_does_not_overmatch_hyphenated_model_scopes() {
-        assert!(scope_matches_model("Claude and GPT", "claude-opus-5-5"));
-        assert!(scope_matches_model("Claude and GPT", "gpt-5"));
-        assert!(!scope_matches_model("Claude and GPT", "gemini-4-neon"));
-        assert!(scope_matches_model(
-            "GPT-5.3-Codex-Spark",
-            "gpt-5.3-codex-spark"
-        ));
-        assert!(!scope_matches_model("GPT-5.3-Codex-Spark", "gpt-5.4"));
+        assert!(!acct_2.has_room(Some("gemini-4-neon"), NOW));
     }
 
     #[test]
