@@ -1411,7 +1411,100 @@ mod tests {
             );
         });
 
-        // 5. Disconnect (Update::Lost) clears any stuck in-flight optimistic override.
+        // 5. Multi-window coalescing: if another window supersedes our in-flight generation and
+        // settles with generation > opt_gen, clear our stale in-flight override instead of wedging.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.switch_mode("worker-1", PermissionMode::WorkspaceWrite, cx);
+                assert!(bench.chats.optimistic_modes.contains_key("worker-1"));
+            });
+        });
+        let gen_window_a = match asked.try_recv().expect("ask window a") {
+            Ask::Chat(ChatAsk::Mode { generation, .. }) => generation,
+            _ => panic!("expected ChatAsk::Mode"),
+        };
+        let gen_window_b = crate::chat::next_mode_generation();
+        assert!(gen_window_b > gen_window_a);
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::ModeSettled {
+                    generation: gen_window_b,
+                    mode: PermissionMode::Bypass,
+                    error: None,
+                },
+            ))
+            .expect("window b settled");
+        settle(window);
+        window.update(|_, cx| {
+            assert!(
+                !bench
+                    .read(cx)
+                    .chats
+                    .optimistic_modes
+                    .contains_key("worker-1"),
+                "newer generation settled from another window must clear superseded in-flight override"
+            );
+            assert_eq!(
+                bench.read(cx).effective_permission_mode("worker-1"),
+                Some(PermissionMode::Bypass)
+            );
+        });
+
+        // 5b. Same when Window A already settled (in_flight: false, <2s grace) and Window B settles newer gen.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.switch_mode("worker-1", PermissionMode::WorkspaceWrite, cx);
+            });
+        });
+        let gen_settled_a = match asked.try_recv().expect("ask settled a") {
+            Ask::Chat(ChatAsk::Mode { generation, .. }) => generation,
+            _ => panic!("expected ChatAsk::Mode"),
+        };
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::ModeSettled {
+                    generation: gen_settled_a,
+                    mode: PermissionMode::WorkspaceWrite,
+                    error: None,
+                },
+            ))
+            .expect("settled a");
+        settle(window);
+        window.update(|_, cx| {
+            let opt = bench
+                .read(cx)
+                .chats
+                .optimistic_modes
+                .get("worker-1")
+                .expect("still in <2s settled grace window while head is Bypass");
+            assert!(!opt.in_flight);
+        });
+        let gen_later_b = crate::chat::next_mode_generation();
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::ModeSettled {
+                    generation: gen_later_b,
+                    mode: PermissionMode::Bypass,
+                    error: Some("other window error".into()),
+                },
+            ))
+            .expect("later b");
+        settle(window);
+        window.update(|_, cx| {
+            assert!(
+                !bench
+                    .read(cx)
+                    .chats
+                    .optimistic_modes
+                    .contains_key("worker-1"),
+                "newer generation from another window must also clear settled <2s override"
+            );
+        });
+
+        // 6. Disconnect (Update::Lost) clears any stuck in-flight optimistic override.
         window.update(|_, cx| {
             bench.update(cx, |bench, cx| {
                 bench.switch_mode("worker-1", PermissionMode::WorkspaceWrite, cx);
@@ -1433,7 +1526,7 @@ mod tests {
             );
         });
 
-        // 6. Stopped-but-open chat (mark == None with frozen head=Bypass) prefers saved DeviceView mode (Auto).
+        // 7. Stopped-but-open chat (mark == None with frozen head=Bypass) prefers saved DeviceView mode (Auto).
         window.update(|_, cx| {
             assert_eq!(
                 bench.read(cx).authoritative_permission_mode("worker-1"),

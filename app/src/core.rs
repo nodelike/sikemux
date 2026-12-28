@@ -481,8 +481,14 @@ async fn run(
                                     });
                                 }
                                 Ask::Call(method) => {
+                                    let mode_barrier = method
+                                        .mode_barrier_agent()
+                                        .and_then(|agent| mode_queues.barrier(Some(&host), agent));
                                     let (linked, updates) = (linked.clone(), updates.clone());
                                     sikemux_base::runtime::spawn_task(async move {
+                                        if let Some(barrier) = mode_barrier {
+                                            barrier.wait_settled().await;
+                                        }
                                         if let Err(error) = call_linked(&linked, &host, method.name, method.params).await {
                                             let _ = updates.send(Update::Failed(error.into()));
                                         }
@@ -500,8 +506,14 @@ async fn run(
                                     });
                                 }
                                 Ask::Request(method, reply) => {
+                                    let mode_barrier = method
+                                        .mode_barrier_agent()
+                                        .and_then(|agent| mode_queues.barrier(Some(&host), agent));
                                     let linked = linked.clone();
                                     sikemux_base::runtime::spawn_task(async move {
+                                        if let Some(barrier) = mode_barrier {
+                                            barrier.wait_settled().await;
+                                        }
                                         let _ = reply.send(call_linked(&linked, &host, method.name, method.params).await);
                                     });
                                 }
@@ -593,8 +605,14 @@ async fn run(
                                 });
                             }
                             Some(Ask::Request(method, reply)) => {
+                                let mode_barrier = method
+                                    .mode_barrier_agent()
+                                    .and_then(|agent| mode_queues.barrier(None, agent));
                                 let client = client.clone();
                                 sikemux_base::runtime::spawn_task(async move {
+                                    if let Some(barrier) = mode_barrier {
+                                        barrier.wait_settled().await;
+                                    }
                                     let answer = client.call(method.name, method.params).await;
                                     let _ = reply.send(answer.map_err(CallError::from));
                                 });
@@ -637,6 +655,9 @@ async fn run(
                                 });
                             }
                             Some(Ask::Call(method)) => {
+                                let mode_barrier = method
+                                    .mode_barrier_agent()
+                                    .and_then(|agent| mode_queues.barrier(None, agent));
                                 let (client, updates, handing_over, stopping) = (
                                     client.clone(),
                                     updates.clone(),
@@ -644,6 +665,9 @@ async fn run(
                                     stopping.clone(),
                                 );
                                 sikemux_base::runtime::spawn_task(async move {
+                                    if let Some(barrier) = mode_barrier {
+                                        barrier.wait_settled().await;
+                                    }
                                     if let Err(error) = client.call(method.name, method.params).await {
                                         if should_report_call_error(
                                             &error,

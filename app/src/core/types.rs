@@ -561,7 +561,8 @@ impl ChatAsk {
             ChatAsk::Prompt { agent, .. }
             | ChatAsk::Edit { agent, .. }
             | ChatAsk::Steer { agent, .. }
-            | ChatAsk::Restart { agent, .. } => Some(agent.as_str()),
+            | ChatAsk::Restart { agent, .. }
+            | ChatAsk::Move { agent, .. } => Some(agent.as_str()),
             _ => None,
         }
     }
