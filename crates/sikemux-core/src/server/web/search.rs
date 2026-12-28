@@ -138,8 +138,13 @@ pub(crate) async fn tool_search(
         if !(200..300).contains(&fetched.status) {
             return Err(format!("web search returned HTTP {}", fetched.status));
         }
-        let html = String::from_utf8_lossy(&fetched.body);
-        let parsed = parse_duckduckgo_html(&html);
+        let body = fetched.body;
+        let parsed = tokio::task::spawn_blocking(move || {
+            let html = String::from_utf8_lossy(&body);
+            parse_duckduckgo_html(&html)
+        })
+        .await
+        .map_err(|err| format!("web search HTML parse failed: {err}"))?;
         ("duckduckgo", parsed, fetched.final_url)
     };
 
@@ -172,24 +177,13 @@ pub(crate) async fn tool_search(
             }
         })
         .collect();
+    let count = items.len();
     let envelope = wrap_untrusted_web("web_search", &source_url, &formatted_lines.join("\n"));
-
-    let json_items: Vec<Value> = items
-        .into_iter()
-        .map(|item| {
-            json!({
-                "title": item.title,
-                "url": item.url,
-                "snippet": item.snippet,
-            })
-        })
-        .collect();
 
     Ok(json!({
         "query": clean_query,
         "provider": provider,
-        "count": json_items.len(),
-        "results": json_items,
+        "count": count,
         "envelope": envelope,
     }))
 }
@@ -301,10 +295,10 @@ pub(crate) fn parse_duckduckgo_html(html: &str) -> Vec<SearchResultItem> {
 
     while let Some(rel) = html.get(cursor..).and_then(|s| s.find(marker)) {
         let marker_pos = cursor + rel;
-        // Find opening `<a` before `class="result__a"`
+        // Find opening `<a` within the unparsed window before `class="result__a"` (O(N) total).
         let a_start = html
-            .get(..marker_pos)
-            .and_then(|before| before.rfind("<a"))
+            .get(cursor..marker_pos)
+            .and_then(|before| before.rfind("<a").map(|offset| cursor + offset))
             .unwrap_or(marker_pos);
         let Some(tag_end_rel) = html.get(a_start..).and_then(|s| s.find('>')) else {
             break;

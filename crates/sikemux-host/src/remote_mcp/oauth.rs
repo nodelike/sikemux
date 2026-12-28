@@ -1199,10 +1199,31 @@ pub async fn poll_brokered_handoff(
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     attach_broker_auth(&mut headers, signer, &Method::POST, &poll_url, &body)?;
-    let (_, response) =
+    let (_, mut response) =
         send_pinned(http, Method::POST, &poll_url, &headers, &[], Some(body)).await?;
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    const MAX_POLL_BODY_BYTES: usize = 64 * 1024;
+    if let Some(cl) = response.content_length() {
+        if cl > MAX_POLL_BODY_BYTES as u64 {
+            return Err(format!(
+                "OAuth broker poll response exceeds maximum size ({cl} > {MAX_POLL_BODY_BYTES} bytes)"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("failed reading OAuth broker poll response: {error}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_POLL_BODY_BYTES {
+            return Err(format!(
+                "OAuth broker poll response exceeds maximum size (>{MAX_POLL_BODY_BYTES} bytes)"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
     if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(HandoffPollOutcome::Expired);
     }
@@ -1518,7 +1539,15 @@ pub async fn refresh_tokens_with_secret(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                payload.insert("scope".into(), json!(scope));
+                let has_offline = scope
+                    .split_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case("offline_access"));
+                let forwarded = if has_offline {
+                    scope.to_owned()
+                } else {
+                    format!("offline_access {scope}")
+                };
+                payload.insert("scope".into(), json!(forwarded));
             }
         }
         let body = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;

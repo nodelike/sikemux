@@ -1131,6 +1131,20 @@ export interface Tables {
     stored_as: string | null;
     created_at: CreatedAt;
   };
+  oauth_broker_handoffs: {
+    handoff_id: string;
+    provider: string;
+    mode: "mobile" | "web" | "poll";
+    poll_token_sha256: Buffer;
+    client_ip: string;
+    status: "pending" | "ready" | "error";
+    code: string | null;
+    iss: string | null;
+    error: string | null;
+    error_description: string | null;
+    expires_at: Date;
+    created_at: CreatedAt;
+  };
 }
 
 export interface Database {

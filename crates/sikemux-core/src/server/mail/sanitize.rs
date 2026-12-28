@@ -65,7 +65,7 @@ pub(crate) fn sanitize_html_to_text(html: &str) -> String {
     let len = bytes.len();
     let mut i = 0usize;
     let mut out = String::with_capacity(html.len().min(MAX_BODY_BYTES));
-    let mut skip_stack: Vec<String> = Vec::new();
+    let mut skip_hidden: Option<(String, usize)> = None;
 
     while i < len && out.len() < MAX_BODY_BYTES {
         let Some(&b) = bytes.get(i) else {
@@ -76,7 +76,7 @@ pub(crate) fn sanitize_html_to_text(html: &str) -> String {
             while bytes.get(i).is_some_and(|&c| c != b'<') {
                 i += 1;
             }
-            if skip_stack.is_empty() {
+            if skip_hidden.is_none() {
                 if let Some(chunk) = html.get(start..i) {
                     let decoded = decode_html_entities(chunk);
                     out.push_str(&strip_invisible_unicode(&decoded));
@@ -122,9 +122,14 @@ pub(crate) fn sanitize_html_to_text(html: &str) -> String {
         if let Some(closing) = trimmed.strip_prefix('/') {
             let name = parse_tag_name(closing);
             if !name.is_empty() {
-                if let Some(pos) = skip_stack.iter().rposition(|open| open == &name) {
-                    skip_stack.truncate(pos);
-                } else if skip_stack.is_empty() && is_block_tag(&name) {
+                if let Some((ref skip_name, ref mut depth)) = skip_hidden {
+                    if *skip_name == name {
+                        *depth = depth.saturating_sub(1);
+                        if *depth == 0 {
+                            skip_hidden = None;
+                        }
+                    }
+                } else if is_block_tag(&name) {
                     push_newline_if_needed(&mut out);
                 }
             }
@@ -151,12 +156,9 @@ pub(crate) fn sanitize_html_to_text(html: &str) -> String {
             continue;
         }
 
-        if !skip_stack.is_empty() {
-            if !self_closing && !is_void_tag(&name) {
-                // Track nested same-name tags inside skipped subtrees so inner closes don't pop early.
-                if skip_stack.last().is_some_and(|top| top == &name) {
-                    skip_stack.push(name);
-                }
+        if let Some((ref skip_name, ref mut depth)) = skip_hidden {
+            if !self_closing && !is_void_tag(&name) && *skip_name == name {
+                *depth = depth.saturating_add(1);
             }
             continue;
         }
@@ -165,7 +167,7 @@ pub(crate) fn sanitize_html_to_text(html: &str) -> String {
         let hidden = is_hidden_element(&name, &attrs);
         if hidden {
             if !self_closing && !is_void_tag(&name) {
-                skip_stack.push(name);
+                skip_hidden = Some((name, 1));
             }
             continue;
         }
@@ -723,7 +725,7 @@ fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(rest.get(..amp).unwrap_or(""));
         let after = rest.get(amp + 1..).unwrap_or("");
-        if let Some(semi) = after.find(';').filter(|&idx| idx <= 12) {
+        if let Some(semi) = after.as_bytes().iter().take(13).position(|&b| b == b';') {
             let entity = after.get(..semi).unwrap_or("");
             if let Some(decoded) = decode_entity(entity) {
                 out.push_str(&decoded);

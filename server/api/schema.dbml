@@ -1443,6 +1443,26 @@ Table external_request_uploads {
   }
 }
 
+Table oauth_broker_handoffs {
+  handoff_id text [pk]
+  provider text [not null]
+  mode text [not null, note: 'mode = ANY (ARRAY[\'mobile\', \'web\', \'poll\'])']
+  poll_token_sha256 bytea [not null]
+  client_ip text [not null, default: '']
+  status text [not null, default: 'pending', note: 'status = ANY (ARRAY[\'pending\', \'ready\', \'error\'])']
+  code text
+  iss text
+  error text
+  error_description text
+  expires_at timestamptz [not null]
+  created_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (client_ip, expires_at) [name: 'oauth_broker_handoffs_client_ip_expires_at']
+    expires_at [name: 'oauth_broker_handoffs_expires_at']
+  }
+}
+
 Ref: devices.user_id > users.id [delete: cascade]
 Ref: update_channels.update_id > updates.id [delete: cascade]
 Ref: events.user_id > users.id [delete: cascade]

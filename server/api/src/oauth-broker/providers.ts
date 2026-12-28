@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 
+import type { Kysely } from "kysely";
 import type {
   OauthBrokerConfig,
   OauthBrokerExchangeRequest,
@@ -14,6 +15,7 @@ import type {
   OauthParam,
 } from "@sikemux/protocol";
 
+import type { Tables } from "../db.ts";
 import { ApiFailure } from "../http.ts";
 import type { Logger } from "../log.ts";
 
@@ -23,7 +25,8 @@ const HANDOFF_STATE = /^smx2\.(mobile|web|poll)\.([A-Za-z0-9_-]{24,96})$/;
 const HANDOFF_ID = /^[A-Za-z0-9_-]{24,96}$/;
 const HANDOFF_TTL_SECONDS = 300;
 const HANDOFF_TTL_MS = HANDOFF_TTL_SECONDS * 1000;
-const MAX_PENDING_HANDOFFS = 2048;
+const DEFAULT_MAX_PENDING_HANDOFFS = 2048;
+const DEFAULT_MAX_PENDING_PER_IP = 16;
 
 type Fetch = (
   input: string | URL | Request,
@@ -247,17 +250,24 @@ export interface OauthBroker {
   createHandoff(
     providerId: string,
     request: OauthBrokerHandoffRequest,
-  ): OauthBrokerHandoff;
+    clientIp?: string,
+  ): Promise<OauthBrokerHandoff>;
   completeHandoff(
     providerId: string,
     handoffId: string,
+    expectedMode: OauthBrokerHandoffMode,
     callback: OauthBrokerHandoffCallbackInput,
-  ): { displayName: string; provider: BrokerProviderId; ok: boolean };
+  ): Promise<{
+    displayName: string;
+    provider: BrokerProviderId;
+    mode: OauthBrokerHandoffMode;
+    ok: boolean;
+  }>;
   pollHandoff(
     providerId: string,
     handoffId: string,
     request: OauthBrokerHandoffPollRequest,
-  ): OauthBrokerHandoffPollResponse;
+  ): Promise<OauthBrokerHandoffPollResponse>;
   exchange(
     providerId: string,
     request: OauthBrokerExchangeRequest,
@@ -275,10 +285,18 @@ export interface OauthBroker {
   ): Promise<void>;
 }
 
+export interface OauthBrokerOptions {
+  /** Shared Postgres store for multi-pod handoff state; omit only in stateless unit tests. */
+  db?: Kysely<Tables> | null;
+  maxPendingHandoffs?: number;
+  maxPendingPerIp?: number;
+}
+
 interface PendingHandoff {
   provider: BrokerProviderId;
   mode: OauthBrokerHandoffMode;
   pollTokenHash: Buffer;
+  clientIp: string;
   expiresAtMs: number;
   outcome:
     | { status: "pending" }
@@ -295,8 +313,13 @@ export function createOauthBroker(
   apiOrigin: string,
   fetcher: Fetch = fetch,
   now: () => number = () => Date.now(),
+  options: OauthBrokerOptions = {},
 ): OauthBroker {
   const baseOrigin = apiOrigin.replace(/\/+$/, "");
+  const db = options.db ?? null;
+  const maxPendingHandoffs =
+    options.maxPendingHandoffs ?? DEFAULT_MAX_PENDING_HANDOFFS;
+  const maxPendingPerIp = options.maxPendingPerIp ?? DEFAULT_MAX_PENDING_PER_IP;
   const pendingHandoffs = new Map<string, PendingHandoff>();
 
   const pruneExpiredHandoffs = (currentMs: number) => {
@@ -447,26 +470,105 @@ export function createOauthBroker(
       return callbackUrlFor(spec);
     },
 
-    createHandoff(providerId, request) {
+    async createHandoff(providerId, request, clientIp = "") {
       const { spec } = resolveConfigured(providerId);
       const currentMs = now();
-      pruneExpiredHandoffs(currentMs);
-      if (pendingHandoffs.size >= MAX_PENDING_HANDOFFS) {
-        const oldestKey = pendingHandoffs.keys().next().value;
-        if (oldestKey !== undefined) {
-          pendingHandoffs.delete(oldestKey);
-        }
-      }
+      const nowDate = new Date(currentMs);
+      const expiresAt = new Date(currentMs + HANDOFF_TTL_MS);
+      const normalizedIp = clientIp.trim().slice(0, 128);
       const mode: OauthBrokerHandoffMode = request.mode ?? "poll";
       const handoffId = randomBytes(24).toString("base64url");
       const pollToken = randomBytes(32).toString("base64url");
-      pendingHandoffs.set(handoffId, {
-        provider: spec.id,
-        mode,
-        pollTokenHash: hashPollToken(pollToken),
-        expiresAtMs: currentMs + HANDOFF_TTL_MS,
-        outcome: { status: "pending" },
-      });
+      const pollTokenHash = hashPollToken(pollToken);
+
+      if (db) {
+        await db
+          .deleteFrom("oauth_broker_handoffs")
+          .where("expires_at", "<=", nowDate)
+          .execute();
+        const totalRow = await db
+          .selectFrom("oauth_broker_handoffs")
+          .select((eb) => eb.fn.countAll<string>().as("count"))
+          .where("expires_at", ">", nowDate)
+          .executeTakeFirst();
+        if (Number(totalRow?.count ?? 0) >= maxPendingHandoffs) {
+          throw new ApiFailure(
+            503,
+            "unavailable",
+            "OAuth sign-in handoff capacity is temporarily full. Retry shortly.",
+            {},
+            15,
+          );
+        }
+        if (normalizedIp) {
+          const ipRow = await db
+            .selectFrom("oauth_broker_handoffs")
+            .select((eb) => eb.fn.countAll<string>().as("count"))
+            .where("client_ip", "=", normalizedIp)
+            .where("expires_at", ">", nowDate)
+            .executeTakeFirst();
+          if (Number(ipRow?.count ?? 0) >= maxPendingPerIp) {
+            throw new ApiFailure(
+              429,
+              "rate_limited",
+              "Too many active OAuth sign-in handoffs from this address. Finish or wait for an existing sign-in to expire.",
+              {},
+              30,
+            );
+          }
+        }
+        await db
+          .insertInto("oauth_broker_handoffs")
+          .values({
+            handoff_id: handoffId,
+            provider: spec.id,
+            mode,
+            poll_token_sha256: pollTokenHash,
+            client_ip: normalizedIp,
+            status: "pending",
+            code: null,
+            iss: null,
+            error: null,
+            error_description: null,
+            expires_at: expiresAt,
+          })
+          .execute();
+      } else {
+        pruneExpiredHandoffs(currentMs);
+        if (pendingHandoffs.size >= maxPendingHandoffs) {
+          throw new ApiFailure(
+            503,
+            "unavailable",
+            "OAuth sign-in handoff capacity is temporarily full. Retry shortly.",
+            {},
+            15,
+          );
+        }
+        if (normalizedIp) {
+          let activeForIp = 0;
+          for (const entry of pendingHandoffs.values()) {
+            if (entry.clientIp === normalizedIp) activeForIp += 1;
+          }
+          if (activeForIp >= maxPendingPerIp) {
+            throw new ApiFailure(
+              429,
+              "rate_limited",
+              "Too many active OAuth sign-in handoffs from this address. Finish or wait for an existing sign-in to expire.",
+              {},
+              30,
+            );
+          }
+        }
+        pendingHandoffs.set(handoffId, {
+          provider: spec.id,
+          mode,
+          pollTokenHash,
+          clientIp: normalizedIp,
+          expiresAtMs: currentMs + HANDOFF_TTL_MS,
+          outcome: { status: "pending" },
+        });
+      }
+
       return {
         handoffId,
         state: `smx2.${mode}.${handoffId}`,
@@ -475,7 +577,7 @@ export function createOauthBroker(
       };
     },
 
-    completeHandoff(providerId, handoffId, callback) {
+    async completeHandoff(providerId, handoffId, expectedMode, callback) {
       const spec = lookupProvider(providerId);
       if (!spec) {
         throw new ApiFailure(
@@ -492,6 +594,95 @@ export function createOauthBroker(
         );
       }
       const currentMs = now();
+      const nowDate = new Date(currentMs);
+
+      const error = readString(callback.error)?.slice(0, 256);
+      const errorDescription = readString(callback.errorDescription)?.slice(
+        0,
+        1024,
+      );
+      const code = readString(callback.code);
+      const iss = readString(callback.iss)?.slice(0, 512);
+
+      let nextStatus: "ready" | "error";
+      let nextCode: string | null = null;
+      let nextIss: string | null = null;
+      let nextError: string | null = null;
+      let nextErrorDescription: string | null = null;
+      let ok: boolean;
+
+      if (error) {
+        nextStatus = "error";
+        nextError = error;
+        nextErrorDescription = errorDescription ?? null;
+        ok = false;
+      } else if (!code || code.length > 4096) {
+        nextStatus = "error";
+        nextError = "missing_code";
+        nextErrorDescription = "Provider callback omitted authorization code.";
+        ok = false;
+      } else {
+        nextStatus = "ready";
+        nextCode = code;
+        nextIss = iss ?? null;
+        ok = true;
+      }
+
+      if (db) {
+        const updated = await db
+          .updateTable("oauth_broker_handoffs")
+          .set({
+            status: nextStatus,
+            code: nextCode,
+            iss: nextIss,
+            error: nextError,
+            error_description: nextErrorDescription,
+          })
+          .where("handoff_id", "=", handoffId)
+          .where("provider", "=", spec.id)
+          .where("mode", "=", expectedMode)
+          .where("status", "=", "pending")
+          .where("expires_at", ">", nowDate)
+          .returning(["mode"])
+          .executeTakeFirst();
+        if (!updated) {
+          const existing = await db
+            .selectFrom("oauth_broker_handoffs")
+            .select(["provider", "mode", "status", "expires_at"])
+            .where("handoff_id", "=", handoffId)
+            .executeTakeFirst();
+          if (
+            !existing ||
+            existing.provider !== spec.id ||
+            existing.expires_at <= nowDate
+          ) {
+            throw new ApiFailure(
+              400,
+              "bad_request",
+              "OAuth handoff session is unknown or expired. Start sign-in again.",
+            );
+          }
+          if (existing.mode !== expectedMode) {
+            throw new ApiFailure(
+              400,
+              "bad_request",
+              "OAuth handoff callback mode does not match the initiated session.",
+            );
+          }
+          throw new ApiFailure(
+            400,
+            "bad_request",
+            "This OAuth callback was already processed.",
+          );
+        }
+        return {
+          displayName: spec.displayName,
+          provider: spec.id,
+          mode: updated.mode,
+          ok,
+        };
+      }
+
       pruneExpiredHandoffs(currentMs);
       const entry = pendingHandoffs.get(handoffId);
       if (!entry || entry.provider !== spec.id) {
@@ -501,6 +692,13 @@ export function createOauthBroker(
           "OAuth handoff session is unknown or expired. Start sign-in again.",
         );
       }
+      if (entry.mode !== expectedMode) {
+        throw new ApiFailure(
+          400,
+          "bad_request",
+          "OAuth handoff callback mode does not match the initiated session.",
+        );
+      }
       if (entry.outcome.status !== "pending") {
         throw new ApiFailure(
           400,
@@ -508,38 +706,29 @@ export function createOauthBroker(
           "This OAuth callback was already processed.",
         );
       }
-      const error = readString(callback.error)?.slice(0, 256);
-      const errorDescription = readString(callback.errorDescription)?.slice(
-        0,
-        1024,
-      );
-      if (error) {
-        entry.outcome = {
-          status: "error",
-          error,
-          ...(errorDescription !== undefined ? { errorDescription } : {}),
-        };
-        return { displayName: spec.displayName, provider: spec.id, ok: false };
-      }
-      const code = readString(callback.code);
-      if (!code || code.length > 4096) {
-        entry.outcome = {
-          status: "error",
-          error: "missing_code",
-          errorDescription: "Provider callback omitted authorization code.",
-        };
-        return { displayName: spec.displayName, provider: spec.id, ok: false };
-      }
-      const iss = readString(callback.iss)?.slice(0, 512);
-      entry.outcome = {
-        status: "ready",
-        code,
-        ...(iss !== undefined ? { iss } : {}),
+      entry.outcome =
+        nextStatus === "ready" && nextCode !== null
+          ? {
+              status: "ready",
+              code: nextCode,
+              ...(nextIss !== null ? { iss: nextIss } : {}),
+            }
+          : {
+              status: "error",
+              error: nextError ?? "oauth_failed",
+              ...(nextErrorDescription !== null
+                ? { errorDescription: nextErrorDescription }
+                : {}),
+            };
+      return {
+        displayName: spec.displayName,
+        provider: spec.id,
+        mode: entry.mode,
+        ok,
       };
-      return { displayName: spec.displayName, provider: spec.id, ok: true };
     },
 
-    pollHandoff(providerId, handoffId, request) {
+    async pollHandoff(providerId, handoffId, request) {
       const spec = lookupProvider(providerId);
       if (!spec) {
         throw new ApiFailure(
@@ -552,6 +741,67 @@ export function createOauthBroker(
         throw new ApiFailure(404, "not_found", "OAuth handoff not found.");
       }
       const currentMs = now();
+      const nowDate = new Date(currentMs);
+      const providedHash = hashPollToken(request.pollToken);
+
+      if (db) {
+        const row = await db
+          .selectFrom("oauth_broker_handoffs")
+          .select(["provider", "poll_token_sha256", "status", "expires_at"])
+          .where("handoff_id", "=", handoffId)
+          .executeTakeFirst();
+        if (!row || row.provider !== spec.id || row.expires_at <= nowDate) {
+          throw new ApiFailure(
+            404,
+            "not_found",
+            "OAuth handoff session expired or was already consumed.",
+          );
+        }
+        const storedHash = Buffer.from(row.poll_token_sha256);
+        if (
+          providedHash.length !== storedHash.length ||
+          !timingSafeEqual(providedHash, storedHash)
+        ) {
+          throw new ApiFailure(
+            401,
+            "unauthorized",
+            "Invalid OAuth handoff poll token.",
+          );
+        }
+        if (row.status === "pending") {
+          return { status: "pending" };
+        }
+        const consumed = await db
+          .deleteFrom("oauth_broker_handoffs")
+          .where("handoff_id", "=", handoffId)
+          .where("provider", "=", spec.id)
+          .where("status", "!=", "pending")
+          .where("expires_at", ">", nowDate)
+          .returning(["status", "code", "iss", "error", "error_description"])
+          .executeTakeFirst();
+        if (!consumed) {
+          throw new ApiFailure(
+            404,
+            "not_found",
+            "OAuth handoff session expired or was already consumed.",
+          );
+        }
+        if (consumed.status === "ready" && consumed.code) {
+          return {
+            status: "ready",
+            code: consumed.code,
+            ...(consumed.iss ? { iss: consumed.iss } : {}),
+          };
+        }
+        return {
+          status: "error",
+          error: consumed.error ?? "oauth_failed",
+          ...(consumed.error_description
+            ? { errorDescription: consumed.error_description }
+            : {}),
+        };
+      }
+
       pruneExpiredHandoffs(currentMs);
       const entry = pendingHandoffs.get(handoffId);
       if (!entry || entry.provider !== spec.id) {
@@ -561,7 +811,6 @@ export function createOauthBroker(
           "OAuth handoff session expired or was already consumed.",
         );
       }
-      const providedHash = hashPollToken(request.pollToken);
       if (
         providedHash.length !== entry.pollTokenHash.length ||
         !timingSafeEqual(providedHash, entry.pollTokenHash)

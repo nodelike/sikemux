@@ -203,6 +203,8 @@ impl Mail {
         self.http.get_or_init(|| {
             let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
             reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(20))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
@@ -295,8 +297,81 @@ fn tool_accounts(core: &Core) -> Result<Value, String> {
     Ok(json!({ "accounts": accounts }))
 }
 
+fn check_mail_egress(
+    core: &Core,
+    agent_id: Option<&str>,
+    backend: &MailBackend,
+    is_smtp_send: bool,
+    method: &hyper::Method,
+    path_and_query: &str,
+) -> Result<(), String> {
+    let taint = agent_id
+        .map(|id| core.space().taint().state(id))
+        .unwrap_or_default();
+    let org_policy = agent_id
+        .and_then(|id| crate::server::yolo_policy::resolve_for_agent(core, id))
+        .unwrap_or_default();
+    check_mail_egress_with_policy(
+        backend,
+        is_smtp_send,
+        method,
+        path_and_query,
+        &taint,
+        &org_policy,
+    )
+}
+
+fn check_mail_egress_with_policy(
+    backend: &MailBackend,
+    is_smtp_send: bool,
+    method: &hyper::Method,
+    path_and_query: &str,
+    taint: &crate::server::space::taint::TaintState,
+    org_policy: &sikemux_drivers::policy::OrgAutonomyPolicy,
+) -> Result<(), String> {
+    let (host, port) = match backend {
+        MailBackend::Gmail { .. } => ("gmail.googleapis.com", 443u16),
+        MailBackend::MicrosoftGraph { .. } => ("graph.microsoft.com", 443u16),
+        MailBackend::ImapSmtp {
+            imap_host,
+            imap_port,
+            smtp_host,
+            smtp_port,
+            ..
+        } => {
+            if is_smtp_send {
+                (smtp_host.as_deref().unwrap_or(imap_host), *smtp_port)
+            } else {
+                (imap_host.as_str(), *imap_port)
+            }
+        }
+    };
+    let approved_hosts = std::collections::HashSet::new();
+    let empty = hyper::HeaderMap::new();
+    crate::server::egress_proxy::evaluate_egress_policy(
+        &crate::server::egress_proxy::EgressCheckInput {
+            host,
+            port,
+            method,
+            path_and_query,
+            headers: &empty,
+            taint,
+            org_policy,
+            approved_hosts: &approved_hosts,
+        },
+    )
+}
+
 async fn tool_search(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let account = resolve_account(core, str_param(&request.params, "account"))?;
+    check_mail_egress(
+        core,
+        request.agent_id.as_deref(),
+        &account.backend,
+        false,
+        &hyper::Method::GET,
+        "/messages",
+    )?;
     let query = str_param(&request.params, "query").unwrap_or("in:inbox");
     let limit = request
         .params
@@ -431,6 +506,14 @@ async fn tool_search(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
 
 async fn tool_message(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let account = resolve_account(core, str_param(&request.params, "account"))?;
+    check_mail_egress(
+        core,
+        request.agent_id.as_deref(),
+        &account.backend,
+        false,
+        &hyper::Method::GET,
+        "/messages/get",
+    )?;
     let id = required_message_id_param(&request.params)?;
     let auth = resolve_auth(core, &account).await?;
 
@@ -559,6 +642,14 @@ async fn tool_message(core: &Arc<Core>, request: &HarnessRequest) -> Result<Valu
 
 async fn tool_attachment(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let account = resolve_account(core, str_param(&request.params, "account"))?;
+    check_mail_egress(
+        core,
+        request.agent_id.as_deref(),
+        &account.backend,
+        false,
+        &hyper::Method::GET,
+        "/messages/attachments",
+    )?;
     let message_id = required_message_id_param(&request.params)?;
     let attachment_id = required_str_param(&request.params, "attachmentId")?;
     let filename_override = str_param(&request.params, "filename");
@@ -758,6 +849,14 @@ async fn tool_attachment(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
 
 async fn tool_thread(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let account = resolve_account(core, str_param(&request.params, "account"))?;
+    check_mail_egress(
+        core,
+        request.agent_id.as_deref(),
+        &account.backend,
+        false,
+        &hyper::Method::GET,
+        "/threads/get",
+    )?;
     let thread_id = required_str_param(&request.params, "threadId")?;
     let auth = resolve_auth(core, &account).await?;
 
@@ -920,6 +1019,14 @@ async fn tool_draft(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
             .taint()
             .check_egress(agent_id, &format!("mail_draft ({})", account.alias))?;
     }
+    check_mail_egress(
+        core,
+        request.agent_id.as_deref(),
+        &account.backend,
+        false,
+        &hyper::Method::POST,
+        "/drafts",
+    )?;
     let to = string_list_param(&request.params, "to")?;
     let cc = string_list_param(&request.params, "cc")?;
     let bcc = string_list_param(&request.params, "bcc")?;
@@ -1091,6 +1198,14 @@ async fn tool_draft(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
 async fn tool_label(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let account = resolve_account(core, str_param(&request.params, "account"))?;
     check_account_space_boundary(core, request.agent_id.as_deref(), &account)?;
+    check_mail_egress(
+        core,
+        request.agent_id.as_deref(),
+        &account.backend,
+        false,
+        &hyper::Method::POST,
+        "/messages/modify",
+    )?;
     let id = required_message_id_param(&request.params)?;
     let add = string_list_param(&request.params, "add")?;
     let remove = string_list_param(&request.params, "remove")?;
@@ -1418,6 +1533,14 @@ pub(crate) async fn execute_approved_send(
             true,
         )?;
     }
+    check_mail_egress(
+        core,
+        agent_id,
+        &account.backend,
+        true,
+        &hyper::Method::POST,
+        "/messages/send",
+    )?;
 
     let draft_id = str_param(arguments, "draftId");
     let thread_id = str_param(arguments, "threadId");

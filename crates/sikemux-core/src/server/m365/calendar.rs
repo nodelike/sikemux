@@ -7,20 +7,26 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::cli::protocol::HarnessRequest;
+use crate::server::changed::ChangedCore;
+use crate::server::egress_proxy;
 use crate::server::mail::mime::extract_email_address;
-use crate::server::mail::outlook::{escape_odata_string, validate_graph_id};
+use crate::server::mail::outlook::{
+    encode_graph_id_segment, escape_odata_string, validate_graph_id,
+};
 use crate::server::mail::sanitize::{
     sanitize_html_to_text, sanitize_plain_text, strip_invisible_unicode,
 };
 use crate::server::parts::Parts;
-use crate::server::Core;
+use crate::server::{Core, What};
+use sikemux_repo::server::repo_state::RepoParts;
 
 use super::auth::{
     force_refresh_token, is_unauthorized, resolve_account, resolve_bearer_token, M365Service,
+    M365SpaceScope,
 };
 use super::{
-    check_m365_space_boundary, mark_m365_read_taint, required_str_param, str_param,
-    string_list_param, wrap_untrusted_m365,
+    check_graph_egress, check_m365_space_boundary, mark_m365_read_taint, required_str_param,
+    str_param, string_list_param, wrap_untrusted_m365,
 };
 
 const GRAPH_CALENDAR_BASE: &str = "https://graph.microsoft.com/v1.0/me";
@@ -141,13 +147,18 @@ pub(crate) async fn tool_events(
         .map(|id| validate_graph_id(id, "calendarId"))
         .transpose()?;
     let start_dt = str_param(&request.params, "startDateTime")
-        .map(|v| validate_iso_datetime(v, "startDateTime"))
+        .or_else(|| str_param(&request.params, "start"))
+        .map(|v| validate_iso_datetime(v, "start"))
         .transpose()?;
     let end_dt = str_param(&request.params, "endDateTime")
-        .map(|v| validate_iso_datetime(v, "endDateTime"))
+        .or_else(|| str_param(&request.params, "end"))
+        .map(|v| validate_iso_datetime(v, "end"))
         .transpose()?;
     if start_dt.is_some() != end_dt.is_some() {
-        return Err("provide both `startDateTime` and `endDateTime`, or neither".to_owned());
+        return Err(
+            "provide both `start` and `end` (or `startDateTime` and `endDateTime`), or neither"
+                .to_owned(),
+        );
     }
     let query_filter = str_param(&request.params, "query");
     let limit = request
@@ -208,45 +219,40 @@ pub(crate) async fn tool_events(
     }))
 }
 
-pub(crate) async fn tool_create(
-    core: &Arc<Core>,
-    request: &HarnessRequest,
-) -> Result<Value, String> {
-    let agent_id = crate::server::caller::agent_of(request, "m365_calendar_create")?;
-    let account = resolve_account(
-        core,
-        M365Service::Calendar,
-        str_param(&request.params, "account"),
-    )?;
+struct ValidatedCalendarEvent {
+    calendar_id: Option<String>,
+    payload: Value,
+}
 
-    // Lethal-Trifecta egress taint gate & Home/Org Space boundary guard.
-    core.space().taint().check_egress(
-        &agent_id,
-        &format!("m365_calendar_create ({})", account.alias),
-    )?;
-    check_m365_space_boundary(core, Some(&agent_id), &account)?;
-
-    let calendar_id = str_param(&request.params, "calendarId")
+fn validate_and_build_event(params: &Value) -> Result<ValidatedCalendarEvent, String> {
+    let calendar_id = str_param(params, "calendarId")
         .map(|id| validate_graph_id(id, "calendarId"))
         .transpose()?;
-    let subject = strip_invisible_unicode(required_str_param(&request.params, "subject")?);
+    let subject = strip_invisible_unicode(required_str_param(params, "subject")?);
     if subject.contains(['\r', '\n', '\0']) {
         return Err("subject must not contain control characters".to_owned());
     }
-    let start = validate_iso_datetime(required_str_param(&request.params, "start")?, "start")?;
-    let end = validate_iso_datetime(required_str_param(&request.params, "end")?, "end")?;
-    let time_zone = str_param(&request.params, "timeZone").unwrap_or("UTC");
+    egress_proxy::scan_text_for_secrets(&subject, "subject")?;
+
+    let start = validate_iso_datetime(required_str_param(params, "start")?, "start")?;
+    let end = validate_iso_datetime(required_str_param(params, "end")?, "end")?;
+    let time_zone = str_param(params, "timeZone").unwrap_or("UTC");
     if time_zone.len() > 64 || time_zone.chars().any(char::is_control) {
         return Err("invalid timeZone".to_owned());
     }
-    let location = str_param(&request.params, "location").map(strip_invisible_unicode);
-    let body = str_param(&request.params, "body");
-    let is_online = request
-        .params
+    let location = str_param(params, "location").map(strip_invisible_unicode);
+    if let Some(loc) = location.as_deref() {
+        egress_proxy::scan_text_for_secrets(loc, "location")?;
+    }
+    let body = str_param(params, "body");
+    if let Some(text) = body {
+        egress_proxy::scan_text_for_secrets(text, "body")?;
+    }
+    let is_online = params
         .get("isOnlineMeeting")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let attendee_emails = string_list_param(&request.params, "attendees")?;
+    let attendee_emails = string_list_param(params, "attendees")?;
 
     let mut attendees = Vec::with_capacity(attendee_emails.len());
     for raw in &attendee_emails {
@@ -287,14 +293,145 @@ pub(crate) async fn tool_create(
     if is_online {
         payload.insert("isOnlineMeeting".into(), Value::Bool(true));
     }
-    let payload_val = Value::Object(payload);
+    Ok(ValidatedCalendarEvent {
+        calendar_id,
+        payload: Value::Object(payload),
+    })
+}
 
+/// Validates egress taint, Space boundaries, secrets, OutboundBudget, and ALWAYS holds
+/// `microsoft_calendar_create` behind non-bypassable person confirmation (even in YOLO mode)
+/// because Exchange immediately emails external invites to attendees.
+pub(crate) async fn tool_create(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+) -> Result<Value, String> {
+    let agent_id = crate::server::caller::agent_of(request, "microsoft_calendar_create")?;
+    let account = resolve_account(
+        core,
+        M365Service::Calendar,
+        str_param(&request.params, "account"),
+    )?;
+
+    // 1. Lethal-Trifecta egress taint gate & Home/Org Space boundary guard.
+    core.space().taint().check_egress(
+        &agent_id,
+        &format!("microsoft_calendar_create ({})", account.alias),
+    )?;
+    check_m365_space_boundary(core, Some(&agent_id), &account)?;
+
+    // 2. Validate payload and scan subject/location/body for credential sentinels & secrets.
+    let _validated = validate_and_build_event(&request.params)?;
+
+    // 3. OutboundBudget rate/digest check.
+    let caller = crate::server::plugins::caller_of(core, request);
+    let candidate = crate::server::outbound_budget::classify_tool_call(
+        core,
+        "microsoft_calendar_create",
+        &request.params,
+        &agent_id,
+        &request.project,
+    );
+    if let Some(cand) = &candidate {
+        match core
+            .attention()
+            .check_outbound(cand, sikemux_process::clock::epoch_ms())
+        {
+            sikemux_repo::server::attention::OutboundDecision::Reject {
+                reason,
+                retry_after_secs,
+            } => {
+                core.attention().note_outbound_rejected();
+                return Err(format!(
+                    "{reason}. Retry after {retry_after_secs}s or ask the person to adjust OutboundBudget."
+                ));
+            }
+            sikemux_repo::server::attention::OutboundDecision::Bundle { release_at, reason } => {
+                let bundle =
+                    core.attention()
+                        .queue_bundle(sikemux_repo::server::attention::StoredBundle {
+                            shown: sikemux_view::attention::BundledOutbound {
+                                id: uuid::Uuid::new_v4().simple().to_string(),
+                                plugin: cand.plugin.clone(),
+                                tool: cand.tool.clone(),
+                                scope: cand.scope,
+                                target: cand.target.clone(),
+                                summary: cand.summary.clone(),
+                                agent_id: cand.agent_id.clone(),
+                                project: cand.project.clone(),
+                                at: sikemux_process::clock::epoch_ms(),
+                                release_at,
+                            },
+                            arguments: request.params.clone(),
+                            caller_agent: caller.agent.clone(),
+                        });
+                crate::server::attention_calls::schedule_bundle_flush(core, release_at);
+                core.changed(What::View);
+                return Ok(json!({
+                    "bundled": true,
+                    "bundleId": bundle.id,
+                    "releaseAt": bundle.release_at,
+                    "note": format!("{reason}. Queued in digest bundle until released."),
+                }));
+            }
+            sikemux_repo::server::attention::OutboundDecision::Allow
+            | sikemux_repo::server::attention::OutboundDecision::Hold { .. } => {}
+        }
+    }
+
+    // 4. Non-bypassable person confirmation (even in YOLO mode).
+    let mut normalized_args = request.params.clone();
+    if let Some(map) = normalized_args.as_object_mut() {
+        map.insert("account".to_owned(), Value::String(account.id.clone()));
+    }
+    let space_badge = match &account.space_scope {
+        M365SpaceScope::Home => "Home".to_owned(),
+        M365SpaceScope::Org { org_id } => format!("Org:{org_id}"),
+    };
+    crate::server::approvals::propose_microsoft_calendar_create(
+        core,
+        request,
+        &account.alias,
+        &space_badge,
+        normalized_args,
+        caller,
+        candidate.as_ref(),
+    )
+}
+
+/// Executes a `microsoft_calendar_create` call strictly after the person clicks **Create event**
+/// on the approval card.
+pub(crate) async fn execute_approved_create(
+    core: &Arc<Core>,
+    agent_id: Option<&str>,
+    arguments: &Value,
+) -> Result<Value, String> {
+    if let Some(aid) = agent_id {
+        core.space().taint().check_external_chat_tool(
+            aid,
+            "",
+            "microsoft.calendar.create",
+            arguments,
+        )?;
+    }
+    check_graph_egress(core, agent_id, &hyper::Method::POST, "/v1.0/me/events")?;
+
+    let account = resolve_account(core, M365Service::Calendar, str_param(arguments, "account"))?;
+    check_m365_space_boundary(core, agent_id, &account)?;
+    if let Some(aid) = agent_id {
+        core.space().taint().check_egress(
+            aid,
+            &format!("microsoft_calendar_create ({})", account.alias),
+        )?;
+    }
+
+    let validated = validate_and_build_event(arguments)?;
     let token = resolve_bearer_token(core, &account).await?;
     let created = match post_event(
         core.m365().http(),
         &token,
-        calendar_id.as_deref(),
-        &payload_val,
+        validated.calendar_id.as_deref(),
+        &validated.payload,
     )
     .await
     {
@@ -304,8 +441,8 @@ pub(crate) async fn tool_create(
                 post_event(
                     core.m365().http(),
                     &refreshed,
-                    calendar_id.as_deref(),
-                    &payload_val,
+                    validated.calendar_id.as_deref(),
+                    &validated.payload,
                 )
                 .await?
             } else {
@@ -336,7 +473,10 @@ async fn fetch_events(
     let top = limit.clamp(1, 50).to_string();
     let select = "id,subject,start,end,isAllDay,isCancelled,location,organizer,attendees,bodyPreview,body,onlineMeetingUrl,webLink";
     let base = match calendar_id {
-        Some(cid) => format!("{GRAPH_CALENDAR_BASE}/calendars/{cid}"),
+        Some(cid) => format!(
+            "{GRAPH_CALENDAR_BASE}/calendars/{}",
+            encode_graph_id_segment(cid)
+        ),
         None => GRAPH_CALENDAR_BASE.to_owned(),
     };
     let (url, mut query_pairs): (String, Vec<(&str, String)>) = match (start_dt, end_dt) {
@@ -389,7 +529,10 @@ async fn post_event(
     payload: &Value,
 ) -> Result<Value, String> {
     let url = match calendar_id {
-        Some(cid) => format!("{GRAPH_CALENDAR_BASE}/calendars/{cid}/events"),
+        Some(cid) => format!(
+            "{GRAPH_CALENDAR_BASE}/calendars/{}/events",
+            encode_graph_id_segment(cid)
+        ),
         None => format!("{GRAPH_CALENDAR_BASE}/events"),
     };
     let resp = client
@@ -413,7 +556,8 @@ fn format_event(account_alias: &str, ev: RawEvent) -> Value {
     let location = ev
         .location
         .and_then(|l| l.display_name)
-        .map(|s| strip_invisible_unicode(&s));
+        .map(|s| strip_invisible_unicode(&s))
+        .filter(|s| !s.is_empty());
     let body_text = match ev.body {
         Some(body) if body.content_type.eq_ignore_ascii_case("html") => {
             sanitize_html_to_text(&body.content)
@@ -421,37 +565,105 @@ fn format_event(account_alias: &str, ev: RawEvent) -> Value {
         Some(body) => sanitize_plain_text(&body.content),
         None => sanitize_plain_text(ev.body_preview.as_deref().unwrap_or_default()),
     };
-    let organizer = ev.organizer.and_then(|o| o.email_address).map(|e| {
-        json!({
-            "name": e.name.map(|n| strip_invisible_unicode(&n)),
-            "address": e.address.map(|a| strip_invisible_unicode(&a)),
-        })
+    let organizer_line = ev.organizer.and_then(|o| o.email_address).map(|e| {
+        let name = e
+            .name
+            .map(|n| strip_invisible_unicode(&n))
+            .unwrap_or_default();
+        let addr = e
+            .address
+            .map(|a| strip_invisible_unicode(&a))
+            .unwrap_or_default();
+        if name.is_empty() {
+            addr
+        } else if addr.is_empty() {
+            name
+        } else {
+            format!("{name} <{addr}>")
+        }
     });
-    let attendees: Vec<Value> = ev
+    let attendee_lines: Vec<String> = ev
         .attendees
         .into_iter()
         .filter_map(|a| {
             let email = a.email_address?;
-            Some(json!({
-                "name": email.name.map(|n| strip_invisible_unicode(&n)),
-                "address": email.address.map(|addr| strip_invisible_unicode(&addr)),
-                "response": a.status.and_then(|s| s.response),
-            }))
+            let name = email
+                .name
+                .map(|n| strip_invisible_unicode(&n))
+                .unwrap_or_default();
+            let addr = email
+                .address
+                .map(|addr| strip_invisible_unicode(&addr))
+                .unwrap_or_default();
+            let status = a
+                .status
+                .and_then(|s| s.response)
+                .map(|r| strip_invisible_unicode(&r))
+                .unwrap_or_default();
+            let who = if name.is_empty() {
+                addr
+            } else if addr.is_empty() {
+                name
+            } else {
+                format!("{name} <{addr}>")
+            };
+            if who.is_empty() {
+                return None;
+            }
+            if status.is_empty() {
+                Some(who)
+            } else {
+                Some(format!("{who} ({status})"))
+            }
         })
         .collect();
-    let envelope = wrap_untrusted_m365("calendar_event", account_alias, &ev.id, &body_text);
+
+    let mut content_lines = Vec::new();
+    if !subject.is_empty() {
+        content_lines.push(format!("Subject: {subject}"));
+    }
+    if let Some(loc) = location {
+        content_lines.push(format!("Location: {loc}"));
+    }
+    if let Some(org) = organizer_line.filter(|s| !s.is_empty()) {
+        content_lines.push(format!("Organizer: {org}"));
+    }
+    if !attendee_lines.is_empty() {
+        content_lines.push(format!("Attendees: {}", attendee_lines.join(", ")));
+    }
+    if let Some(url) = ev
+        .online_meeting_url
+        .as_deref()
+        .map(strip_invisible_unicode)
+        .filter(|s| !s.is_empty())
+    {
+        content_lines.push(format!("Online meeting: {url}"));
+    }
+    if let Some(link) = ev
+        .web_link
+        .as_deref()
+        .map(strip_invisible_unicode)
+        .filter(|s| !s.is_empty())
+    {
+        content_lines.push(format!("Web link: {link}"));
+    }
+    if !body_text.is_empty() {
+        content_lines.push(String::new());
+        content_lines.push(body_text);
+    }
+
+    let envelope = wrap_untrusted_m365(
+        "calendar_event",
+        account_alias,
+        &ev.id,
+        &content_lines.join("\n"),
+    );
     json!({
         "id": ev.id,
-        "subject": subject,
         "start": ev.start.map(|d| json!({ "dateTime": d.date_time, "timeZone": d.time_zone })),
         "end": ev.end.map(|d| json!({ "dateTime": d.date_time, "timeZone": d.time_zone })),
         "isAllDay": ev.is_all_day.unwrap_or(false),
         "isCancelled": ev.is_cancelled.unwrap_or(false),
-        "location": location,
-        "organizer": organizer,
-        "attendees": attendees,
-        "onlineMeetingUrl": ev.online_meeting_url,
-        "webLink": ev.web_link,
         "envelope": envelope,
     })
 }

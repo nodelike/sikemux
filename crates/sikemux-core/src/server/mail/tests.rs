@@ -2154,3 +2154,98 @@ async fn tainted_mail_send_routes_to_approval_card_with_taint_badge_while_secret
         "hard-blocked mail.send calls must never create approval cards"
     );
 }
+
+#[test]
+fn outlook_mail_egress_respects_offline_and_allowlist_org_policy() {
+    use sikemux_drivers::policy::{EgressMode, OrgAutonomyPolicy};
+
+    let backend = MailBackend::MicrosoftGraph {
+        remote_mcp_server_id: None,
+        vault_entry_id: None,
+    };
+    let taint = crate::server::space::taint::TaintState::default();
+
+    // Offline mode must block Microsoft Graph egress.
+    let offline = OrgAutonomyPolicy {
+        egress_mode: EgressMode::Offline,
+        ..Default::default()
+    };
+    let offline_err = super::check_mail_egress_with_policy(
+        &backend,
+        false,
+        &hyper::Method::GET,
+        "/v1.0/me/messages",
+        &taint,
+        &offline,
+    )
+    .expect_err("Offline egress policy must block Outlook Graph calls");
+    assert!(
+        offline_err.to_ascii_lowercase().contains("offline")
+            || offline_err.to_ascii_lowercase().contains("blocked"),
+        "unexpected error: {offline_err}"
+    );
+
+    // AllowlistOnly without graph.microsoft.com must block Outlook Graph calls.
+    let allowlist_without = OrgAutonomyPolicy {
+        egress_mode: EgressMode::AllowlistOnly,
+        allowed_egress_domains: vec!["api.example.com".to_owned()],
+        ..Default::default()
+    };
+    let allowlist_err = super::check_mail_egress_with_policy(
+        &backend,
+        false,
+        &hyper::Method::GET,
+        "/v1.0/me/messages",
+        &taint,
+        &allowlist_without,
+    )
+    .expect_err("AllowlistOnly without graph.microsoft.com must block Outlook Graph calls");
+    assert!(
+        allowlist_err
+            .to_ascii_lowercase()
+            .contains("allowedegressdomains")
+            || allowlist_err.to_ascii_lowercase().contains("allowlist")
+            || allowlist_err.to_ascii_lowercase().contains("blocked"),
+        "unexpected error: {allowlist_err}"
+    );
+
+    // AllowlistOnly with graph.microsoft.com must allow the call.
+    let allowlist_with = OrgAutonomyPolicy {
+        egress_mode: EgressMode::AllowlistOnly,
+        allowed_egress_domains: vec!["graph.microsoft.com".to_owned()],
+        ..Default::default()
+    };
+    super::check_mail_egress_with_policy(
+        &backend,
+        false,
+        &hyper::Method::GET,
+        "/v1.0/me/messages",
+        &taint,
+        &allowlist_with,
+    )
+    .expect("AllowlistOnly including graph.microsoft.com should allow Outlook Graph calls");
+
+    // Lethal trifecta blocks check_mail_egress via Core taint state as well.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = Core::new(Default::default(), Some(dir.path())).expect("core");
+    core.space()
+        .taint()
+        .mark_private("agent-mail-egress", "vault");
+    core.space()
+        .taint()
+        .mark_untrusted("agent-mail-egress", "web.fetch");
+    let taint_err = super::check_mail_egress(
+        &core,
+        Some("agent-mail-egress"),
+        &backend,
+        false,
+        &hyper::Method::GET,
+        "/v1.0/me/messages",
+    )
+    .expect_err("Lethal trifecta must block Outlook Graph egress");
+    assert!(
+        taint_err.to_ascii_lowercase().contains("trifecta")
+            || taint_err.to_ascii_lowercase().contains("taint"),
+        "unexpected error: {taint_err}"
+    );
+}

@@ -218,7 +218,13 @@ export async function startServer(
       { providers: configuredBrokerProviders },
       "stateless Remote MCP OAuth broker configured",
     );
-  const oauthBroker = createOauthBroker(config.oauthBroker, config.apiOrigin);
+  const oauthBroker = createOauthBroker(
+    config.oauthBroker,
+    config.apiOrigin,
+    fetch,
+    Date.now,
+    { db: database.db },
+  );
   const bugBot = config.bugBot ? new GitHubBugBot(config.bugBot) : null;
   if (bugBot && config.bugBot)
     log.info(

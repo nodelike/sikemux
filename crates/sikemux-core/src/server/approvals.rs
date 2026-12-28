@@ -998,6 +998,165 @@ pub(crate) fn propose_mail_send(
     ))
 }
 
+/// Non-bypassable confirmation for `microsoft_calendar_create` (always asked even in YOLO mode).
+/// Exchange automatically emails invites to external attendees, so calendar creation requires
+/// explicit human confirmation with exact-call token binding.
+pub(crate) fn propose_microsoft_calendar_create(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    account_alias: &str,
+    space_badge: &str,
+    arguments: Value,
+    caller: Caller,
+    candidate: Option<&OutboundCandidate>,
+) -> Result<Value, String> {
+    let agent_id = request
+        .agent_id
+        .clone()
+        .ok_or("this tool needs the calling agent's id")?;
+    let args_hash = hash_arguments(&arguments);
+    let dedup_key = ApprovalDedupKey {
+        agent_id: agent_id.clone(),
+        plugin: "microsoft".to_owned(),
+        method: "microsoft.calendar.create".to_owned(),
+        args_hash: args_hash.clone(),
+    };
+    if has_duplicate_open_approval(core, &dedup_key) {
+        return Ok(json!(
+            "An identical microsoft_calendar_create request already requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
+        ));
+    }
+
+    let subject = arguments
+        .get("subject")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let start = arguments
+        .get("start")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let end = arguments
+        .get("end")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let time_zone = arguments
+        .get("timeZone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("UTC");
+    let location = arguments
+        .get("location")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let body = arguments
+        .get("body")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_online = arguments
+        .get("isOnlineMeeting")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let attendees = match arguments.get("attendees") {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Some(Value::Array(arr)) => {
+            let items: Vec<&str> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!items.is_empty()).then(|| items.join(", "))
+        }
+        _ => None,
+    };
+
+    let mut lines = vec![format!("Account: {account_alias} [{space_badge}]")];
+    if let Some(subj) = subject {
+        lines.push(format!(
+            "Subject: {}",
+            crate::text::clipped(&crate::text::one_line(subj), 160)
+        ));
+    }
+    if let (Some(s), Some(e)) = (start, end) {
+        lines.push(format!("When: {s} -> {e} ({time_zone})"));
+    }
+    if let Some(loc) = location {
+        lines.push(format!(
+            "Location: {}",
+            crate::text::clipped(&crate::text::one_line(loc), 160)
+        ));
+    }
+    if let Some(att) = attendees {
+        lines.push(format!("Attendees: {}", crate::text::clipped(&att, 200)));
+    }
+    if is_online {
+        lines.push("Online meeting: yes".to_owned());
+    }
+    if let Some(text) = body {
+        lines.push(format!(
+            "\n{}",
+            crate::text::clipped(&crate::text::one_line(text), 260)
+        ));
+    }
+
+    let header = format!("Confirm calendar event ({account_alias})");
+    let text = lines.join("\n");
+    let choices = vec![
+        QuestionChoice {
+            label: "Create event".into(),
+            detail: Some("Create this calendar event and send any invites".into()),
+            picture: None,
+            recommended: false,
+        },
+        QuestionChoice {
+            label: "Cancel".into(),
+            detail: Some("Do not create this event".into()),
+            picture: None,
+            recommended: false,
+        },
+    ];
+    let budget = candidate.map(|cand| budget_record_for(cand, None, &agent_id, &request.project));
+    let exact_call_token = issue_exact_call_token(
+        core,
+        &agent_id,
+        "microsoft",
+        "microsoft.calendar.create",
+        Some("microsoft_calendar_create"),
+        &arguments,
+    )?;
+    let approval = Approval {
+        plugin: "microsoft".to_owned(),
+        method: "microsoft.calendar.create".to_owned(),
+        direct: false,
+        agent_tool: Some("microsoft_calendar_create".to_owned()),
+        agent_id: Some(agent_id.clone()),
+        args_hash: Some(args_hash),
+        budget,
+        exact_call_token: Some(exact_call_token),
+        does: vec![Does::Approve, Does::Decline],
+        held: Some(Arc::new(Held { arguments, caller })),
+    };
+    questions::put_to_person(
+        core,
+        &agent_id,
+        &request.project,
+        header,
+        text,
+        choices,
+        approval,
+    )?;
+    core.changed(What::View);
+    Ok(json!(
+        "Creating a Microsoft Calendar event requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
+    ))
+}
+
 fn format_attachment_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -1912,6 +2071,16 @@ pub(crate) async fn settle(
                 as_caller(
                     held.caller.clone(),
                     super::mail::execute_approved_send(
+                        core,
+                        approval.agent_id.as_deref(),
+                        &held.arguments,
+                    ),
+                )
+                .await?
+            } else if plugin == "microsoft" && method == "microsoft.calendar.create" {
+                as_caller(
+                    held.caller.clone(),
+                    super::m365::calendar::execute_approved_create(
                         core,
                         approval.agent_id.as_deref(),
                         &held.arguments,
