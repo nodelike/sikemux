@@ -2082,11 +2082,18 @@ pub(crate) async fn tool_read_source(
                         } else {
                             win.store_key.clone()
                         };
-                        core.space().taint().mark_summary_only(&agent, &taint_key);
-                        let crosses_scope = caller_primary_store
-                            .as_deref()
-                            .is_some_and(|primary| !win.store_key.is_empty() && primary != win.store_key)
-                            || expected_org.is_some();
+                        core.space().taint().mark_summary_only_with_excerpt(
+                            &agent,
+                            &taint_key,
+                            Some(&win.text),
+                        );
+                        // Fail closed when caller's primary store cannot be resolved (neither
+                        // caller_primary_store nor expected_org known -> treat as cross-scope).
+                        let crosses_scope = match (caller_primary_store.as_deref(), expected_org.as_deref()) {
+                            (Some(primary), _) => !win.store_key.is_empty() && primary != win.store_key,
+                            (None, Some(_)) => true,
+                            (None, None) => true,
+                        } || expected_org.is_some();
                         if crosses_scope {
                             let project_root_path = std::path::Path::new(&project);
                             let report = crate::server::space::summary_egress::enforce_strict(

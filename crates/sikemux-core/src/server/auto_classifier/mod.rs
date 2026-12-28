@@ -373,19 +373,113 @@ pub(crate) fn evaluate_driver_permission(
     handle.spawn(async move {
         let mode = chat.feed.permission_mode();
         if mode != PermissionMode::Auto {
-            if core.space().taint().external_chat(&agent_id).is_some() {
-                let policy = yolo_policy::resolve_for_agent(&core, &agent_id);
-                let taint = core.space().taint().state(&agent_id);
-                let auth_snapshot = capture_auth_snapshot(&core, &agent_id, mode, policy.as_ref());
-                let workspace_root = Some(chat.launch.cwd.clone());
-                let candidate = ActionCandidate::from_driver_permission(
-                    &agent_id,
-                    None,
-                    workspace_root.as_deref(),
-                    &request,
-                    &taint,
-                    auth_snapshot,
-                );
+            let has_ext_chat = core.space().taint().external_chat(&agent_id).is_some();
+            let has_mandates = core.action_mandates().has_any_rules();
+            let policy = yolo_policy::resolve_for_agent(&core, &agent_id);
+            let taint = core.space().taint().state(&agent_id);
+            let auth_snapshot = capture_auth_snapshot(&core, &agent_id, mode, policy.as_ref());
+            let workspace_root = Some(chat.launch.cwd.clone());
+            let candidate = ActionCandidate::from_driver_permission(
+                &agent_id,
+                None,
+                workspace_root.as_deref(),
+                &request,
+                &taint,
+                auth_snapshot,
+            );
+
+            // Policy/mandate/ledger/egress file tamper protection is non-bypassable in ALL modes
+            // (including PermissionMode::Bypass / YOLO).
+            if deterministic::is_policy_tamper_candidate(&candidate) {
+                let reject_id = permission::rejection(&request);
+                respond(reject_id);
+                return;
+            }
+
+            // ActionMandate Deny and RequireApproval enforce across ALL permission modes
+            // (including Bypass/YOLO so YOLO can never bypass an org/project mandate or spend cap).
+            if has_mandates {
+                let project_str = chat.launch.cwd.to_string_lossy().to_string();
+                let org_id = shares::project_org(&core, &chat.launch.cwd);
+                let (scope, groups, groups_unresolved) =
+                    crate::server::action_mandate::resolve_scope_and_groups(
+                        &core,
+                        &project_str,
+                        org_id.as_deref(),
+                    );
+                if let Some(ctx) = context_from_candidate(
+                    &candidate,
+                    org_id,
+                    &project_str,
+                    scope,
+                    groups,
+                    groups_unresolved,
+                ) {
+                    let eval = core
+                        .action_mandates()
+                        .evaluate(&ctx, SecurityInvariants::from_taint(&taint));
+                    let matched_rule_ids: Vec<String> = eval
+                        .matched_rules
+                        .iter()
+                        .map(|m| m.rule_id.clone())
+                        .collect();
+                    match eval.effect {
+                        Some(crate::server::action_mandate::MandateEffect::Deny) => {
+                            core.action_mandates().ledger().record(
+                                crate::server::action_mandate::ledger::NewLedgerEntry {
+                                    org_id: ctx.org_id.clone(),
+                                    project: ctx.project.clone(),
+                                    agent_id: Some(agent_id.clone()),
+                                    surface: ctx.surface,
+                                    trust_boundary: ctx.trust_boundary,
+                                    action: ctx.action.clone(),
+                                    target: ctx.target.clone(),
+                                    amount: ctx.amount.as_ref().map(|a| a.value),
+                                    currency: ctx.amount.as_ref().and_then(|a| a.currency.clone()),
+                                    mandate_rule_id: eval.primary_rule_id.clone(),
+                                    matched_rule_ids,
+                                    effect: crate::server::action_mandate::MandateEffect::Deny,
+                                    disposition:
+                                        crate::server::action_mandate::ledger::MandateDisposition::Denied,
+                                    actor: "policy".to_owned(),
+                                    reason: Some(eval.reason.clone()),
+                                },
+                            );
+                            let reject_id = permission::rejection(&request);
+                            respond(reject_id);
+                            return;
+                        }
+                        Some(crate::server::action_mandate::MandateEffect::RequireApproval) => {
+                            core.action_mandates().ledger().record(
+                                crate::server::action_mandate::ledger::NewLedgerEntry {
+                                    org_id: ctx.org_id.clone(),
+                                    project: ctx.project.clone(),
+                                    agent_id: Some(agent_id.clone()),
+                                    surface: ctx.surface,
+                                    trust_boundary: ctx.trust_boundary,
+                                    action: ctx.action.clone(),
+                                    target: ctx.target.clone(),
+                                    amount: ctx.amount.as_ref().map(|a| a.value),
+                                    currency: ctx.amount.as_ref().and_then(|a| a.currency.clone()),
+                                    mandate_rule_id: eval.primary_rule_id.clone(),
+                                    matched_rule_ids,
+                                    effect:
+                                        crate::server::action_mandate::MandateEffect::RequireApproval,
+                                    disposition:
+                                        crate::server::action_mandate::ledger::MandateDisposition::EscalatedForApproval,
+                                    actor: "policy".to_owned(),
+                                    reason: Some(eval.reason.clone()),
+                                },
+                            );
+                            hold_for_human(&chat, request, kept, respond);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if has_ext_chat {
                 match evaluate_deterministic(&candidate, policy.as_ref(), workspace_root.as_deref())
                 {
                     DeterministicOutcome::HardDeny { .. } => {
@@ -432,7 +526,21 @@ pub(crate) fn evaluate_driver_permission(
         let mandate = if core.action_mandates().has_any_rules() {
             let project_str = chat.launch.cwd.to_string_lossy().to_string();
             let org_id = shares::project_org(&core, &chat.launch.cwd);
-            context_from_candidate(&candidate, org_id, &project_str).map(|ctx| {
+            let (scope, groups, groups_unresolved) =
+                crate::server::action_mandate::resolve_scope_and_groups(
+                    &core,
+                    &project_str,
+                    org_id.as_deref(),
+                );
+            context_from_candidate(
+                &candidate,
+                org_id,
+                &project_str,
+                scope,
+                groups,
+                groups_unresolved,
+            )
+            .map(|ctx| {
                 core.action_mandates()
                     .evaluate(&ctx, SecurityInvariants::from_taint(&taint))
             })
@@ -663,7 +771,22 @@ pub(crate) fn has_builtin_human_approval(core: &Core, request: &HarnessRequest) 
             .and_then(Value::as_str)
         {
             if let Some(Provided(plugins)) = core.config().plugins {
-                return plugins.gated(tool).is_some();
+                if let Some(gated) = plugins.gated(tool) {
+                    let args = request
+                        .params
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let scope = if super::plugins::is_external_publish_tool(core, tool, &args) {
+                        sikemux_drivers::policy::ActionScope::ExternalOrProduction
+                    } else {
+                        sikemux_drivers::policy::ActionScope::Internal
+                    };
+                    let yolo =
+                        super::plugins::agent_bypasses(core, request.agent_id.as_deref(), scope);
+                    // Only treat as a built-in human approval gate if YOLO will NOT bypass it.
+                    return !(gated.bypass_in_yolo && yolo);
+                }
             }
         }
     }

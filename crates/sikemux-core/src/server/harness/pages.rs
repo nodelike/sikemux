@@ -1489,7 +1489,7 @@ pub(super) async fn share_page_tool(
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(str::to_owned);
-        enforce_deliverable_share_summary_egress(core, request, &sources)?;
+        enforce_deliverable_share_summary_egress(core, request, &sources).await?;
         let result = super::deliverables::share_deliverable(
             core,
             sikemux_calls::harness::ShareDeliverableParams {
@@ -1522,7 +1522,7 @@ pub(super) async fn share_page_tool(
             .map_err(|error| error.to_string())?;
         return Ok(json!({ "id": id, "stopped": true }));
     }
-    enforce_page_share_summary_egress(core, request, &id)?;
+    enforce_page_share_summary_egress(core, request, &id).await?;
     let share = share_page(
         core,
         SharePageParams {
@@ -1542,122 +1542,213 @@ pub(super) async fn share_page_tool(
     }))
 }
 
+const MAX_SHARE_GATE_BYTES: u64 = 12 * 1024 * 1024;
+
 fn resolve_page_share_summary_policy(
     core: &Core,
     request: &HarnessRequest,
-) -> Option<(
-    crate::server::space::summary_egress::ScopeEgressPolicy,
+) -> Result<
+    Option<(
+        crate::server::space::summary_egress::ScopeEgressPolicy,
+        Vec<String>,
+        String,
+    )>,
     String,
-)> {
-    let tainted_scopes = request
-        .agent_id
-        .as_deref()
-        .map(|id| core.space().taint().state(id).read_summary_only_scopes)
-        .unwrap_or_default();
-    if !core.space().summary_egress().has_any_summary_only() && tainted_scopes.is_empty() {
-        return None;
-    }
-
-    let mut scopes = tainted_scopes.clone();
+> {
     let project = crate::server::caller::project_of(core, request);
-    if !project.is_empty() && !scopes.iter().any(|s| s == &project) {
-        scopes.push(project.clone());
-    }
-    let repo_key = crate::server::space::repo_key_for_project(core, &project);
-    if !repo_key.is_empty() && !scopes.iter().any(|s| s == &repo_key) {
-        scopes.push(repo_key);
-    }
-    if let Some(org_id) = crate::server::shares::project_org(core, std::path::Path::new(&project)) {
-        let canonical = crate::server::space::taint::canonical_org_key(&org_id);
-        let org_scope = format!("org:{canonical}");
-        if !scopes.iter().any(|s| s == &org_scope) {
-            scopes.push(org_scope);
-        }
-    }
-
-    let policy = match core.space().summary_egress().effective_for_scopes(&scopes) {
-        Some(policy) => policy,
-        None if !tainted_scopes.is_empty() => {
-            crate::server::space::summary_egress::ScopeEgressPolicy::summary_only_default(
-                tainted_scopes
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "tainted".to_owned()),
-            )
-        }
-        None => return None,
+    let Some((policy, excerpts)) =
+        crate::server::space::summary_egress::resolve_active_egress_policy(
+            core,
+            request.agent_id.as_deref(),
+            &project,
+            None,
+        )?
+    else {
+        return Ok(None);
     };
-    Some((policy, project))
+    Ok(Some((policy, excerpts, project)))
 }
 
-fn enforce_page_share_summary_egress(
+pub(crate) async fn enforce_page_share_summary_egress(
     core: &Core,
     request: &HarnessRequest,
     page_id: &str,
 ) -> Result<(), String> {
-    let Some((policy, project)) = resolve_page_share_summary_policy(core, request) else {
+    let Some((policy, excerpts, project)) = resolve_page_share_summary_policy(core, request)?
+    else {
         return Ok(());
     };
     let (_, dir) = pages_dir(core).map_err(|error| error.to_string())?;
+    if crate::pages::page_file(&dir, page_id).is_none() {
+        if let Some(arc) = core.arc() {
+            let _ = crate::server::hosts::pages::fetch_from_linked_hosts(&arc, page_id).await;
+        }
+    }
     let Some(file_path) = crate::pages::page_file(&dir, page_id) else {
-        return Ok(());
+        return Err(format!(
+            "External page share blocked fail-closed by SummaryOnlyEgressGate: page `{page_id}` could not be located locally or from linked hosts for verification."
+        ));
     };
-    let content = std::fs::read_to_string(&file_path).map_err(|error| {
-        format!("SummaryOnlyEgressGate could not read page `{page_id}`: {error}")
-    })?;
-    let project_root = (!project.is_empty()).then_some(std::path::Path::new(&project));
-    crate::server::space::summary_egress::enforce_strict(
-        &crate::server::space::summary_egress::SummaryEgressRequest {
-            text: &content,
-            mode: crate::server::space::summary_egress::SummaryEgressMode::StrictBlock,
-            policy,
-            source_refs: vec![format!("page:{page_id}")],
-            raw_source_excerpts: Vec::new(),
-            project_root,
-        },
-    )
-    .map(|_| ())
-    .map_err(|reason| format!("External page share blocked by SummaryOnlyEgressGate: {reason}"))
+    let page_id_owned = page_id.to_owned();
+    let dir_clone = dir.clone();
+    blocking(move || {
+        let meta = std::fs::metadata(&file_path).map_err(|error| {
+            CoreError::from(format!(
+                "SummaryOnlyEgressGate could not stat page `{page_id_owned}`: {error}"
+            ))
+        })?;
+        if meta.len() > MAX_SHARE_GATE_BYTES {
+            return Err(CoreError::from(format!(
+                "External page share blocked by SummaryOnlyEgressGate: page `{page_id_owned}` exceeds max verification size."
+            )));
+        }
+        let content = std::fs::read_to_string(&file_path).map_err(|error| {
+            CoreError::from(format!(
+                "SummaryOnlyEgressGate could not read page `{page_id_owned}`: {error}"
+            ))
+        })?;
+        let is_html = file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm"));
+        let project_root = (!project.is_empty()).then_some(std::path::Path::new(&project));
+        let excerpt_refs: Vec<&str> = excerpts.iter().map(String::as_str).collect();
+        if is_html {
+            // Check both the raw HTML and the fully inlined share output so local assets cannot
+            // bypass verification.
+            let inlined = crate::pages::for_share(
+                &dir_clone,
+                &page_id_owned,
+                &content,
+                MAX_SHARE_GATE_BYTES as usize,
+            )
+            .unwrap_or_else(|_| content.clone());
+            crate::server::space::summary_egress::enforce_html_unmodified_strict(
+                &inlined,
+                policy,
+                vec![format!("page:{page_id_owned}")],
+                excerpt_refs,
+                project_root,
+            )
+            .map(|_| ())
+            .map_err(|reason| {
+                CoreError::from(format!(
+                    "External page share blocked by SummaryOnlyEgressGate: {reason}"
+                ))
+            })
+        } else {
+            crate::server::space::summary_egress::enforce_unmodified_strict(
+                &crate::server::space::summary_egress::SummaryEgressRequest {
+                    text: &content,
+                    mode: crate::server::space::summary_egress::SummaryEgressMode::StrictBlock,
+                    policy,
+                    source_refs: vec![format!("page:{page_id_owned}")],
+                    raw_source_excerpts: excerpt_refs,
+                    project_root,
+                },
+                true,
+            )
+            .map(|_| ())
+            .map_err(|reason| {
+                CoreError::from(format!(
+                    "External page share blocked by SummaryOnlyEgressGate: {reason}"
+                ))
+            })
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
-fn enforce_deliverable_share_summary_egress(
+async fn enforce_deliverable_share_summary_egress(
     core: &Core,
     request: &HarnessRequest,
     sources: &[sikemux_calls::harness::ShareSource],
 ) -> Result<(), String> {
-    let Some((policy, project)) = resolve_page_share_summary_policy(core, request) else {
+    let Some((policy, excerpts, project)) = resolve_page_share_summary_policy(core, request)?
+    else {
         return Ok(());
     };
-    let project_root = (!project.is_empty()).then_some(std::path::Path::new(&project));
     for source in sources {
         match source {
             sikemux_calls::harness::ShareSource::Page { id, .. } => {
-                enforce_page_share_summary_egress(core, request, id)?;
+                enforce_page_share_summary_egress(core, request, id).await?;
             }
             sikemux_calls::harness::ShareSource::File { path, .. } => {
-                let bytes = std::fs::read(path).map_err(|error| {
-                    format!("SummaryOnlyEgressGate could not read deliverable `{path}`: {error}")
-                })?;
-                let Ok(text) = std::str::from_utf8(&bytes) else {
-                    return Err(format!(
-                        "External deliverable share blocked by SummaryOnlyEgressGate: binary file `{path}` cannot be verified as summary-only."
-                    ));
-                };
-                crate::server::space::summary_egress::enforce_strict(
-                    &crate::server::space::summary_egress::SummaryEgressRequest {
-                        text,
-                        mode: crate::server::space::summary_egress::SummaryEgressMode::StrictBlock,
-                        policy: policy.clone(),
-                        source_refs: vec![crate::server::space::summary_egress::format_scope_ref(
-                            &policy.scope_key,
-                        )],
-                        raw_source_excerpts: Vec::new(),
-                        project_root,
-                    },
-                )
-                .map_err(|reason| {
-                    format!("External deliverable share blocked by SummaryOnlyEgressGate: {reason}")
-                })?;
+                let path_owned = path.clone();
+                let policy_clone = policy.clone();
+                let excerpts_clone = excerpts.clone();
+                let project_clone = project.clone();
+                blocking(move || {
+                    let meta = std::fs::metadata(&path_owned).map_err(|error| {
+                        CoreError::from(format!(
+                            "SummaryOnlyEgressGate could not stat deliverable `{path_owned}`: {error}"
+                        ))
+                    })?;
+                    if meta.len() > MAX_SHARE_GATE_BYTES {
+                        return Err(CoreError::from(format!(
+                            "External deliverable share blocked by SummaryOnlyEgressGate: file `{path_owned}` exceeds max verification size."
+                        )));
+                    }
+                    let bytes = std::fs::read(&path_owned).map_err(|error| {
+                        CoreError::from(format!(
+                            "SummaryOnlyEgressGate could not read deliverable `{path_owned}`: {error}"
+                        ))
+                    })?;
+                    let Ok(text) = std::str::from_utf8(&bytes) else {
+                        return Err(CoreError::from(format!(
+                            "External deliverable share blocked by SummaryOnlyEgressGate: binary file `{path_owned}` cannot be verified as summary-only."
+                        )));
+                    };
+                    let project_root =
+                        (!project_clone.is_empty()).then_some(std::path::Path::new(&project_clone));
+                    let excerpt_refs: Vec<&str> =
+                        excerpts_clone.iter().map(String::as_str).collect();
+                    let is_html = std::path::Path::new(&path_owned)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            matches!(e.to_ascii_lowercase().as_str(), "html" | "htm")
+                        });
+                    let source_ref = crate::server::space::summary_egress::format_scope_ref(
+                        &policy_clone.scope_key,
+                    );
+                    if is_html {
+                        crate::server::space::summary_egress::enforce_html_unmodified_strict(
+                            text,
+                            policy_clone,
+                            vec![source_ref],
+                            excerpt_refs,
+                            project_root,
+                        )
+                        .map(|_| ())
+                        .map_err(|reason| {
+                            CoreError::from(format!(
+                                "External deliverable share blocked by SummaryOnlyEgressGate: {reason}"
+                            ))
+                        })
+                    } else {
+                        crate::server::space::summary_egress::enforce_unmodified_strict(
+                            &crate::server::space::summary_egress::SummaryEgressRequest {
+                                text,
+                                mode: crate::server::space::summary_egress::SummaryEgressMode::StrictBlock,
+                                policy: policy_clone,
+                                source_refs: vec![source_ref],
+                                raw_source_excerpts: excerpt_refs,
+                                project_root,
+                            },
+                            true,
+                        )
+                        .map(|_| ())
+                        .map_err(|reason| {
+                            CoreError::from(format!(
+                                "External deliverable share blocked by SummaryOnlyEgressGate: {reason}"
+                            ))
+                        })
+                    }
+                })
+                .await
+                .map_err(|error| error.to_string())?;
             }
         }
     }

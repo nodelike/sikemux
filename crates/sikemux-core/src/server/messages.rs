@@ -817,16 +817,6 @@ pub(crate) async fn try_send_peer_a2a(
         .file_name()
         .and_then(|name| name.to_str())
         .map(str::to_owned);
-    let text = match super::peer_a2a::enforce_a2a_summary_egress(
-        core,
-        Some(from),
-        Some(Path::new(&resolved.bound_folder)),
-        &resolved.target.org,
-        &text,
-    ) {
-        Ok(checked) => checked,
-        Err(err) => return Some(Err(err)),
-    };
     let message = sikemux_accounts::peer::PeerAgentMessage {
         message_id: format!("a2a-msg-{}", uuid::Uuid::now_v7()),
         thread_id: ctx.thread_id.clone(),
@@ -854,6 +844,7 @@ pub(crate) async fn try_send_peer_a2a(
         &resolved.target,
         message.clone(),
         Some(Path::new(&resolved.bound_folder)),
+        Some(from),
         true,
     )
     .await

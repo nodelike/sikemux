@@ -568,12 +568,13 @@ pub(crate) async fn send_a2a_message(
     target: &A2ATarget,
     mut message: PeerAgentMessage,
     project_root: Option<&Path>,
+    caller_agent_id: Option<&str>,
     enqueue_on_offline: bool,
 ) -> Result<A2ASendResult, String> {
     message.body = crate::server::peer_a2a::scrub_outbound_a2a_body(&message.body, project_root)?;
     message.body = crate::server::peer_a2a::enforce_a2a_summary_egress(
         core,
-        None,
+        caller_agent_id,
         project_root,
         &target.org,
         &message.body,
@@ -582,13 +583,20 @@ pub(crate) async fn send_a2a_message(
         if !work.title.trim().is_empty() {
             work.title =
                 crate::server::peer_a2a::scrub_outbound_a2a_body(&work.title, project_root)?;
+            work.title = crate::server::peer_a2a::enforce_a2a_field_summary_egress(
+                core,
+                caller_agent_id,
+                project_root,
+                &target.org,
+                &work.title,
+            )?;
         }
         if !work.details.trim().is_empty() {
             work.details =
                 crate::server::peer_a2a::scrub_outbound_a2a_body(&work.details, project_root)?;
             work.details = crate::server::peer_a2a::enforce_a2a_summary_egress(
                 core,
-                None,
+                caller_agent_id,
                 project_root,
                 &target.org,
                 &work.details,
@@ -598,11 +606,41 @@ pub(crate) async fn send_a2a_message(
             let scrubbed = crate::server::peer_a2a::scrub_outbound_a2a_body(note, project_root)?;
             work.note = Some(crate::server::peer_a2a::enforce_a2a_summary_egress(
                 core,
-                None,
+                caller_agent_id,
                 project_root,
                 &target.org,
                 &scrubbed,
             )?);
+        }
+        if !work.pages.is_empty() {
+            let project_str = project_root
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if let Some((policy, excerpts)) =
+                crate::server::space::summary_egress::resolve_active_egress_policy(
+                    core,
+                    caller_agent_id,
+                    &project_str,
+                    Some(&target.org),
+                )?
+            {
+                let excerpt_refs: Vec<&str> = excerpts.iter().map(String::as_str).collect();
+                for page in &work.pages {
+                    crate::server::space::summary_egress::enforce_html_unmodified_strict(
+                        &page.html,
+                        policy.clone(),
+                        vec![format!("page:{}", page.id)],
+                        excerpt_refs.clone(),
+                        project_root,
+                    )
+                    .map_err(|reason| {
+                        format!(
+                            "Outbound A2A work page `{}` blocked by SummaryOnlyEgressGate: {reason}",
+                            page.id
+                        )
+                    })?;
+                }
+            }
         }
     }
 
@@ -984,7 +1022,7 @@ pub(crate) async fn flush_outbox(core: &Arc<Core>, org: Option<&str>, member: Op
                     hosts: entry.hosts.clone(),
                     server_id: None,
                 };
-                match send_a2a_message(core, &target, msg, None, false).await {
+                match send_a2a_message(core, &target, msg, None, None, false).await {
                     Ok(res) if res.delivery != A2ADeliveryMethod::PendingTrust => {
                         core.peer().outbox.remove_by_id(&entry.id);
                     }
@@ -1258,7 +1296,7 @@ pub(crate) async fn forward_ask(
     params: ForwardAskParams,
 ) -> CoreResult<SendDeliveryResult> {
     let call = person_calls::check_forwardable(core, access_peer, &params.id)?;
-    forward_ask_call(core, call, params.org, params.member, params.note).await
+    forward_ask_call(core, call, params.org, params.member, params.note, None).await
 }
 
 /// Forwards an already-opened ask directly to a connected teammate (used by targeted agent `ask(to: ...)`).
@@ -1268,8 +1306,9 @@ pub(crate) async fn forward_ask_for_agent(
     org: String,
     member: String,
     note: Option<String>,
+    caller_agent_id: Option<&str>,
 ) -> CoreResult<SendDeliveryResult> {
-    forward_ask_call(core, call, org, member, note).await
+    forward_ask_call(core, call, org, member, note, caller_agent_id).await
 }
 
 async fn forward_ask_call(
@@ -1278,6 +1317,7 @@ async fn forward_ask_call(
     org: String,
     member: String,
     note: Option<String>,
+    caller_agent_id: Option<&str>,
 ) -> CoreResult<SendDeliveryResult> {
     let (teammate, hosts) = require_connected_teammate(core, &org, &member)?;
     let sender_host = core
@@ -1298,6 +1338,39 @@ async fn forward_ask_call(
         })
         .await?
     };
+
+    if let Some((policy, excerpts)) =
+        crate::server::space::summary_egress::resolve_active_egress_policy(
+            core,
+            caller_agent_id,
+            &call.project,
+            Some(&org),
+        )
+        .map_err(CoreError::from)?
+    {
+        if !pictures.is_empty() {
+            return Err(CoreError::from(
+                "Teammate ask blocked by SummaryOnlyEgressGate: binary image attachments cannot be verified as summary-only.",
+            ));
+        }
+        let project_root = (!call.project.is_empty()).then_some(Path::new(&call.project));
+        let excerpt_refs: Vec<&str> = excerpts.iter().map(String::as_str).collect();
+        for page in &pages {
+            crate::server::space::summary_egress::enforce_html_unmodified_strict(
+                &page.html,
+                policy.clone(),
+                vec![format!("page:{}", page.id)],
+                excerpt_refs.clone(),
+                project_root,
+            )
+            .map_err(|reason| {
+                CoreError::from(format!(
+                    "Teammate ask page `{}` blocked by SummaryOnlyEgressGate: {reason}",
+                    page.id
+                ))
+            })?;
+        }
+    }
 
     let mut sanitized = call.clone();
     sanitized.tab = None;
@@ -1447,20 +1520,24 @@ pub(crate) async fn send_artifact(
     params: SendArtifactParams,
 ) -> CoreResult<SendDeliveryResult> {
     person_calls::check_reclaim_client(access_peer)?;
-    send_artifact_inner(core, params).await
+    send_artifact_inner(core, params, None, None).await
 }
 
 /// Sends a standalone copy of an artifact for a trusted, rate-limited agent.
 pub(crate) async fn send_artifact_for_agent(
     core: &Arc<Core>,
     params: SendArtifactParams,
+    caller_agent_id: Option<&str>,
+    caller_project: Option<&Path>,
 ) -> CoreResult<SendDeliveryResult> {
-    send_artifact_inner(core, params).await
+    send_artifact_inner(core, params, caller_agent_id, caller_project).await
 }
 
 async fn send_artifact_inner(
     core: &Arc<Core>,
     params: SendArtifactParams,
+    caller_agent_id: Option<&str>,
+    caller_project: Option<&Path>,
 ) -> CoreResult<SendDeliveryResult> {
     if !crate::pages::is_page_id(&params.page_id) {
         return Err("that is not a valid artifact id".into());
@@ -1474,7 +1551,7 @@ async fn send_artifact_inner(
     let pages_dir = data_dir.join(crate::pages::FOLDER);
     let index = core.harness().page_index.clone();
     let page_id = params.page_id.clone();
-    let (title, project_folder, html) = blocking(move || {
+    let (mut title, project_folder, html) = blocking(move || {
         let raw = crate::pages::read_html(&pages_dir, &page_id)
             .map_err(|_| CoreError::from("that artifact is gone"))?;
         let inlined = crate::pages::for_share(&pages_dir, &page_id, &raw, MAX_ARTIFACT_BYTES)
@@ -1492,6 +1569,58 @@ async fn send_artifact_inner(
     })
     .await?;
 
+    let mut note = clean_note(params.note);
+    let effective_project = if !project_folder.is_empty() {
+        project_folder.as_str()
+    } else {
+        caller_project.and_then(|p| p.to_str()).unwrap_or_default()
+    };
+    let project_root = (!effective_project.is_empty()).then_some(Path::new(effective_project));
+    if let Some((policy, excerpts)) =
+        crate::server::space::summary_egress::resolve_active_egress_policy(
+            core,
+            caller_agent_id,
+            effective_project,
+            Some(&params.org),
+        )
+        .map_err(CoreError::from)?
+    {
+        let excerpt_refs: Vec<&str> = excerpts.iter().map(String::as_str).collect();
+        crate::server::space::summary_egress::enforce_html_unmodified_strict(
+            &html,
+            policy,
+            vec![format!("page:{}", params.page_id)],
+            excerpt_refs,
+            project_root,
+        )
+        .map_err(|reason| {
+            CoreError::from(format!(
+                "Teammate artifact `{}` blocked by SummaryOnlyEgressGate: {reason}",
+                params.page_id
+            ))
+        })?;
+        title = crate::server::peer_a2a::enforce_a2a_field_summary_egress(
+            core,
+            caller_agent_id,
+            project_root,
+            &params.org,
+            &title,
+        )
+        .map_err(CoreError::from)?;
+        if let Some(n) = note.as_deref() {
+            note = Some(
+                crate::server::peer_a2a::enforce_a2a_summary_egress(
+                    core,
+                    caller_agent_id,
+                    project_root,
+                    &params.org,
+                    n,
+                )
+                .map_err(CoreError::from)?,
+            );
+        }
+    }
+
     let (project_key, project_name) = if project_folder.is_empty() {
         (String::new(), String::new())
     } else {
@@ -1504,7 +1633,7 @@ async fn send_artifact_inner(
         project_name,
         kind: GiveItemKind::Artifact,
         title,
-        note: clean_note(params.note),
+        note,
         html,
         image_b64: None,
         image_name: None,

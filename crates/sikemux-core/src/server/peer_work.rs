@@ -239,6 +239,7 @@ async fn send_work_request_inner(
         created_at_ms: now,
     };
 
+    let from_agent_id_for_gate = from_agent_id.clone();
     core.peer().outbox.note_outbound_work(OutboundWorkRequest {
         request_id: request_id.clone(),
         org: params.org.clone(),
@@ -264,7 +265,16 @@ async fn send_work_request_inner(
         server_id: None,
     };
     let project_root = (!project_folder.is_empty()).then(|| std::path::Path::new(&project_folder));
-    match peer_send::send_a2a_message(core, &target, message, project_root, true).await {
+    match peer_send::send_a2a_message(
+        core,
+        &target,
+        message,
+        project_root,
+        from_agent_id_for_gate.as_deref(),
+        true,
+    )
+    .await
+    {
         Ok(res) if res.delivery == A2ADeliveryMethod::Direct => Ok(SendDeliveryResult {
             delivered: true,
             queued: false,
@@ -290,6 +300,8 @@ pub(crate) struct WorkStatusOutbound {
     pub(crate) status: WorkRequestStatus,
     pub(crate) note: Option<String>,
     pub(crate) project_name: String,
+    pub(crate) project: Option<String>,
+    pub(crate) caller_agent_id: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -392,7 +404,21 @@ pub(crate) async fn send_work_status(
         hosts: fallback_hosts,
         server_id: None,
     };
-    match peer_send::send_a2a_message(core, &target, message, None, true).await {
+    let project_root = outbound
+        .project
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .map(std::path::Path::new);
+    match peer_send::send_a2a_message(
+        core,
+        &target,
+        message,
+        project_root,
+        outbound.caller_agent_id.as_deref(),
+        true,
+    )
+    .await
+    {
         Ok(res) => match res.delivery {
             A2ADeliveryMethod::Direct => SendOutcome::Delivered,
             A2ADeliveryMethod::PendingTrust => SendOutcome::Refused(format!(
@@ -790,6 +816,8 @@ pub(crate) async fn work_request_call_answered(
                 status: WorkRequestStatus::Declined,
                 note,
                 project_name: String::new(),
+                project: None,
+                caller_agent_id: None,
             },
         )
         .await;
@@ -827,6 +855,8 @@ pub(crate) async fn work_request_call_answered(
             status: WorkRequestStatus::Accepted { task_id: None },
             note: note.clone(),
             project_name,
+            project: (!target_folder.is_empty()).then_some(target_folder.clone()),
+            caller_agent_id: None,
         },
     )
     .await;
@@ -1028,6 +1058,8 @@ pub(crate) fn on_task_done(core: &Core, project: &str, task_id: u64, result: Opt
                     },
                     note,
                     project_name,
+                    project: (!project.is_empty()).then_some(project.clone()),
+                    caller_agent_id: None,
                 },
             )
             .await;
@@ -1504,6 +1536,8 @@ pub(crate) async fn agent_teammate_tool(
                     member: target.person.member,
                     note: text.or(title),
                 },
+                Some(&agent_id),
+                (!project.is_empty()).then_some(std::path::Path::new(&project)),
             )
             .await
             .map_err(|e| e.message)?;
@@ -1600,6 +1634,8 @@ pub(crate) async fn agent_teammate_tool(
                     status: work_status,
                     note: text,
                     project_name,
+                    project: (!project.is_empty()).then_some(project.clone()),
+                    caller_agent_id: Some(agent_id.clone()),
                 },
             )
             .await;

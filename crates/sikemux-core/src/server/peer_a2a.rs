@@ -1619,9 +1619,39 @@ pub(crate) fn enforce_a2a_summary_egress(
     org_id: &str,
     body: &str,
 ) -> Result<String, String> {
-    let tainted_scopes = caller_agent_id
-        .map(|id| core.space().taint().state(id).read_summary_only_scopes)
+    enforce_a2a_summary_egress_inner(core, caller_agent_id, project_root, org_id, body, true)
+}
+
+/// Same as `enforce_a2a_summary_egress` for short metadata fields (e.g. `work.title`, choice
+/// labels) where secrets/PII/dumps/source copies must be blocked without appending a `Sources:`
+/// footer.
+pub(crate) fn enforce_a2a_field_summary_egress(
+    core: &Core,
+    caller_agent_id: Option<&str>,
+    project_root: Option<&Path>,
+    org_id: &str,
+    text: &str,
+) -> Result<String, String> {
+    enforce_a2a_summary_egress_inner(core, caller_agent_id, project_root, org_id, text, false)
+}
+
+fn enforce_a2a_summary_egress_inner(
+    core: &Core,
+    caller_agent_id: Option<&str>,
+    project_root: Option<&Path>,
+    org_id: &str,
+    body: &str,
+    append_attribution: bool,
+) -> Result<String, String> {
+    if let Some(reason) = core.space().summary_egress().fail_closed_reason() {
+        return Err(format!(
+            "Outbound A2A blocked by SummaryOnlyEgressGate: {reason}"
+        ));
+    }
+    let taint = caller_agent_id
+        .map(|id| core.space().taint().state(id))
         .unwrap_or_default();
+    let tainted_scopes = taint.read_summary_only_scopes;
     if !core.space().summary_egress().has_any_summary_only() && tainted_scopes.is_empty() {
         return Ok(body.to_owned());
     }
@@ -1657,7 +1687,7 @@ pub(crate) fn enforce_a2a_summary_egress(
         }
     }
 
-    let policy = match core.space().summary_egress().effective_for_scopes(&scopes) {
+    let mut policy = match core.space().summary_egress().effective_for_scopes(&scopes) {
         Some(policy) => policy,
         None if !tainted_scopes.is_empty() => {
             crate::server::space::summary_egress::ScopeEgressPolicy::summary_only_default(
@@ -1669,14 +1699,22 @@ pub(crate) fn enforce_a2a_summary_egress(
         }
         None => return Ok(body.to_owned()),
     };
+    if !append_attribution {
+        policy.require_attribution = false;
+    }
 
     let source_ref = crate::server::space::summary_egress::format_scope_ref(&policy.scope_key);
+    let excerpt_refs: Vec<&str> = taint
+        .summary_only_excerpts
+        .iter()
+        .map(String::as_str)
+        .collect();
     let req = crate::server::space::summary_egress::SummaryEgressRequest {
         text: body,
         mode: crate::server::space::summary_egress::SummaryEgressMode::StrictBlock,
         policy,
         source_refs: vec![source_ref],
-        raw_source_excerpts: Vec::new(),
+        raw_source_excerpts: excerpt_refs,
         project_root,
     };
     let report = crate::server::space::summary_egress::enforce_strict(&req)

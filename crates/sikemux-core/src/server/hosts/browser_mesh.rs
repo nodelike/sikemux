@@ -73,6 +73,8 @@ struct BrowserRoutesInner {
     tab_targets: HashMap<String, BrowserTarget>,
     agent_targets: HashMap<String, BrowserTarget>,
     agent_tabs: HashMap<String, HashSet<String>>,
+    tab_urls: HashMap<String, String>,
+    agent_last_url: HashMap<String, String>,
 }
 
 /// Sticky tab and agent browser target pins.
@@ -102,6 +104,44 @@ impl BrowserRoutes {
             }
         }
         None
+    }
+
+    pub(crate) fn url_for(&self, agent_id: Option<&str>, tab_id: Option<&str>) -> Option<String> {
+        let inner = self.inner.locked();
+        if let Some(tab) = tab_id.filter(|id| !id.is_empty()) {
+            if let Some(url) = inner.tab_urls.get(tab) {
+                return Some(url.clone());
+            }
+        }
+        if let Some(agent) = agent_id.filter(|id| !id.is_empty()) {
+            if let Some(url) = inner.agent_last_url.get(agent) {
+                return Some(url.clone());
+            }
+            if let Some(tabs) = inner.agent_tabs.get(agent) {
+                for tab in tabs {
+                    if let Some(url) = inner.tab_urls.get(tab) {
+                        return Some(url.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn record_tab_url(&self, agent_id: Option<&str>, tab_id: Option<&str>, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.locked();
+        if let Some(tab) = tab_id.filter(|id| !id.is_empty()) {
+            inner.tab_urls.insert(tab.to_owned(), trimmed.to_owned());
+        }
+        if let Some(agent) = agent_id.filter(|id| !id.is_empty()) {
+            inner
+                .agent_last_url
+                .insert(agent.to_owned(), trimmed.to_owned());
+        }
     }
 
     pub(crate) fn target_for_tab(&self, tab_id: &str) -> Option<BrowserTarget> {
@@ -145,6 +185,7 @@ impl BrowserRoutes {
         if method == "browser.tab.close" {
             if let Some(closed) = req_tab_id.filter(|id| !id.is_empty()) {
                 inner.tab_targets.remove(closed);
+                inner.tab_urls.remove(closed);
                 if let Some(agent_id) = agent {
                     if let Some(tabs) = inner.agent_tabs.get_mut(agent_id) {
                         tabs.remove(closed);
@@ -204,6 +245,50 @@ impl BrowserRoutes {
         for tab in &seen_tabs {
             inner.tab_targets.insert(tab.clone(), target.clone());
         }
+        if let Some(url) = response
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            if let Some(tab) = response
+                .get("tabId")
+                .and_then(Value::as_str)
+                .or(req_tab_id)
+                .filter(|id| !id.is_empty())
+            {
+                inner.tab_urls.insert(tab.to_owned(), url.to_owned());
+            }
+            if let Some(agent_id) = agent {
+                inner
+                    .agent_last_url
+                    .insert(agent_id.to_owned(), url.to_owned());
+            }
+        }
+        if let Some(tabs_arr) = response.get("tabs").and_then(Value::as_array) {
+            for item in tabs_arr {
+                let tid = item
+                    .get("tabId")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty());
+                let turl = item
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty());
+                if let (Some(tid), Some(turl)) = (tid, turl) {
+                    inner.tab_urls.insert(tid.to_owned(), turl.to_owned());
+                    if item.get("active").and_then(Value::as_bool) == Some(true) {
+                        if let Some(agent_id) = agent {
+                            inner
+                                .agent_last_url
+                                .insert(agent_id.to_owned(), turl.to_owned());
+                        }
+                    }
+                }
+            }
+        }
         if let Some(agent_id) = agent {
             if !seen_tabs.is_empty() {
                 inner
@@ -227,6 +312,7 @@ impl BrowserRoutes {
     pub(crate) fn forget_tab(&self, tab_id: &str) {
         let mut inner = self.inner.locked();
         inner.tab_targets.remove(tab_id);
+        inner.tab_urls.remove(tab_id);
         let mut emptied = Vec::new();
         for (agent, tabs) in &mut inner.agent_tabs {
             if tabs.remove(tab_id) && tabs.is_empty() {
@@ -242,8 +328,10 @@ impl BrowserRoutes {
     pub(crate) fn forget_agent(&self, agent_id: &str) {
         let mut inner = self.inner.locked();
         inner.agent_targets.remove(agent_id);
+        inner.agent_last_url.remove(agent_id);
         if let Some(tabs) = inner.agent_tabs.remove(agent_id) {
             for tab in tabs {
+                inner.tab_urls.remove(&tab);
                 inner.tab_targets.remove(&tab);
             }
         }
@@ -273,6 +361,8 @@ impl BrowserRoutes {
             tab_targets,
             agent_targets,
             agent_tabs,
+            tab_urls,
+            agent_last_url,
         } = &mut *inner;
         let mut dropped_tabs = HashSet::new();
         tab_targets.retain(|tab, target| {
@@ -282,6 +372,7 @@ impl BrowserRoutes {
             }
             !drop
         });
+        tab_urls.retain(|tab, _| !dropped_tabs.contains(tab));
         agent_targets.retain(|_, target| !predicate(target));
         let mut emptied = Vec::new();
         for (agent, tabs) in agent_tabs.iter_mut() {
@@ -289,6 +380,9 @@ impl BrowserRoutes {
             if tabs.is_empty() && !agent_targets.contains_key(agent) {
                 emptied.push(agent.clone());
             }
+        }
+        for agent in &emptied {
+            agent_last_url.remove(agent);
         }
         for agent in emptied {
             agent_tabs.remove(&agent);
