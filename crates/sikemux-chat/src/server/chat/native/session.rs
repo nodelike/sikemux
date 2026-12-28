@@ -730,7 +730,10 @@ pub async fn run<B: Backend>(
                 )
                 .await
             }
-            None => sikemux_corekit::cli::manifest::instructions(false),
+            None => sikemux_corekit::cli::manifest::instructions_for_project(
+                false,
+                launch.cwd.ancestors().any(|dir| dir.join(".git").exists()),
+            ),
         };
         Some(instructions)
     } else {

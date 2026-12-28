@@ -372,9 +372,15 @@ pub(crate) fn task_with_tail(
 ) -> String {
     let lead = called(lead_name, lead_id);
     let lead_shown = at_name(lead_name);
+    let has_git = crate::server::launching::agent_has_git(core, agent_id, Some(lead_id));
     let answer = if reports {
+        let waiting_clause = if has_git {
+            "a trigger, land, or worker"
+        } else {
+            "a trigger or worker"
+        };
         format!(
-            "Your final answer auto-sends to {lead} when your turn ends (unless you are waiting on a trigger, land, or worker). Use `agent` (`send`) to {lead} only mid-turn for questions or milestones, not for your final report."
+            "Your final answer auto-sends to {lead} when your turn ends (unless you are waiting on {waiting_clause}). Use `agent` (`send`) to {lead} only mid-turn for questions or milestones, not for your final report."
         )
     } else {
         format!("Your answers do not go to {lead} by themselves: send it what it needs with `agent` (`send`) when you are done.")

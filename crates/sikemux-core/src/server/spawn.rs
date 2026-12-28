@@ -65,6 +65,7 @@ const MAX_TITLE_CHARS: usize = 80;
 
 const UNPROVED_SETUP: &str = " This project's setup is not proved on a fresh checkout, so checkouts may share ports and miss steps: load the project-setup skill and follow it.";
 const REPORTS: &str = " When its turn fails, stops or asks something, or its land is sent back, you hear at once. A turn that finished calmly with its work landed, or a land that went in, comes as one line and wakes you promptly once that worker is idle (or rides on your next turn if you are busy). A turn that ends on something set to wake it sends nothing.";
+const REPORTS_NON_GIT: &str = " When its turn fails, stops or asks something, you hear at once. A turn that finished calmly comes as one line and wakes you promptly once that worker is idle (or rides on your next turn if you are busy). A turn that ends on something set to wake it sends nothing.";
 
 #[derive(Default)]
 pub(crate) struct Spawning {
@@ -691,6 +692,14 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         let project = core.workspaces().project_of(Path::new(&request.project));
         !super::setup_check::proved(core, &project)
     };
+    let has_git = super::launching::project_has_git(core, Path::new(&request.project));
+    let reports_note = if !reports {
+        ""
+    } else if has_git {
+        REPORTS
+    } else {
+        REPORTS_NON_GIT
+    };
     let answer = json!({
         "name": shown,
         "agentId": started.agent_id,
@@ -700,8 +709,7 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         "resumed": saved.as_ref().map(|saved| &saved.session_id),
         "reportsBack": reports,
         "note": format!(
-            "{starting} and gets your prompt once it is ready.{}{}",
-            if reports { REPORTS } else { "" },
+            "{starting} and gets your prompt once it is ready.{reports_note}{}",
             if unproved { UNPROVED_SETUP } else { "" },
         ),
     });
@@ -1803,5 +1811,226 @@ mod tests {
         );
         assert_eq!(board_mode, PermissionMode::WorkspaceWrite);
         assert!(board_notice.is_some());
+    }
+
+    #[tokio::test]
+    async fn repo_free_project_creation_and_startup_succeeds_without_folder_or_git() {
+        use crate::server::device_view::DeviceViewCore;
+        use crate::server::ServerCore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+
+        let project = crate::server::new_project::create(
+            &core,
+            sikemux_calls::new_project::NewProjectParams {
+                name: "Quarterly Planning".into(),
+                space: None,
+                folder: None,
+                init_git: false,
+                repos: Vec::new(),
+            },
+        )
+        .await
+        .expect("repo-free project creation must succeed without folder or git");
+
+        assert!(project.path.is_dir());
+        assert!(core.workspaces().is_managed_project(&project.path));
+        assert!(!project.path.join(".git").exists());
+        assert!(!project.has_repos());
+        assert!(!crate::server::launching::project_has_git(
+            &core,
+            &project.path
+        ));
+        assert!(
+            !core
+                .workspaces()
+                .tracked_paths()
+                .iter()
+                .any(|tracked| tracked == &project.path),
+            "managed repo-free project must not register for git polling"
+        );
+
+        let view = core.workspace_view();
+        assert!(view.projects.iter().any(|p| p.id == project.id));
+
+        let mut launch = sikemux_wire::protocol::ChatLaunch {
+            agent_id: "agent-repo-free".into(),
+            provider: "claude".into(),
+            cwd: project.path.clone(),
+            program: PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: sikemux_wire::protocol::PermissionMode::WorkspaceWrite,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        crate::server::launching::own_tools(&core, &mut launch);
+        assert_eq!(
+            launch
+                .env
+                .get(sikemux_process::vars::PROJECT_GIT)
+                .map(String::as_str),
+            Some("0")
+        );
+
+        // Attaching a real git repo flips the structural git signal without changing project identity.
+        let ext_repo = dir.path().join("attached-repo");
+        init_git_repo(&ext_repo);
+        let attached = crate::server::workspace::attach_project_repo(
+            &core,
+            sikemux_calls::workspace::AttachProjectRepoParams {
+                project_id: project.id.clone(),
+                path: ext_repo,
+                name: Some("attached".into()),
+                primary: true,
+            },
+        )
+        .await
+        .expect("attach git repo to managed project");
+        assert!(attached.has_repos());
+        assert!(crate::server::launching::project_has_git(
+            &core,
+            &attached.path
+        ));
+        let mut git_launch = launch.clone();
+        crate::server::launching::own_tools(&core, &mut git_launch);
+        assert_eq!(
+            git_launch
+                .env
+                .get(sikemux_process::vars::PROJECT_GIT)
+                .map(String::as_str),
+            Some("1")
+        );
+    }
+
+    #[tokio::test]
+    async fn repo_free_prompts_omit_git_bias_while_git_projects_retain_them() {
+        use crate::server::ServerCore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+
+        let repo_free = crate::server::new_project::create(
+            &core,
+            sikemux_calls::new_project::NewProjectParams {
+                name: "Vendor Renewals".into(),
+                space: None,
+                folder: None,
+                init_git: false,
+                repos: Vec::new(),
+            },
+        )
+        .await
+        .expect("create repo-free project");
+
+        let git_dir = dir.path().join("code-service");
+        let git_backed = crate::server::new_project::create(
+            &core,
+            sikemux_calls::new_project::NewProjectParams {
+                name: "Code Service".into(),
+                space: None,
+                folder: Some(git_dir),
+                init_git: true,
+                repos: Vec::new(),
+            },
+        )
+        .await
+        .expect("create git-backed project");
+
+        // 1. @Chief brief scrubs git/build/landing bias on repo-free projects and retains it on git projects.
+        let free_chief = crate::server::chief::brief(&core, &repo_free.path);
+        for forbidden in [
+            "landing",
+            "builds",
+            "tests",
+            "docker",
+            "gpu",
+            "git_commit",
+            "worktree",
+        ] {
+            assert!(
+                !free_chief.contains(forbidden),
+                "repo-free @Chief brief must omit '{forbidden}': {free_chief}"
+            );
+        }
+        let git_chief = crate::server::chief::brief(&core, &git_backed.path);
+        for required in ["landing", "builds", "tests", "docker"] {
+            assert!(
+                git_chief.contains(required),
+                "git-backed @Chief brief must retain '{required}': {git_chief}"
+            );
+        }
+
+        // 2. Tool instructions omit git_commit/build wording on repo-free and retain them on git-backed.
+        let free_tools = crate::server::launching::tool_instructions(
+            &core,
+            "antigravity",
+            "agent-free",
+            &repo_free.path,
+        )
+        .await;
+        assert!(!free_tools.contains("git_commit"));
+        assert!(!free_tools.contains("Agents & Git"));
+        assert!(!free_tools.contains("servers/builds/watchers"));
+
+        let git_tools = crate::server::launching::tool_instructions(
+            &core,
+            "antigravity",
+            "agent-git",
+            &git_backed.path,
+        )
+        .await;
+        assert!(git_tools.contains("git_commit"));
+        assert!(git_tools.contains("Agents & Git"));
+
+        // 3. Worker task envelope omits `land` on repo-free and keeps `land` on git-backed.
+        core.names().give(
+            crate::server::names::Starting {
+                agent_id: "worker-free",
+                project: repo_free.path.to_string_lossy().into_owned(),
+                provider: Some("claude"),
+                resume_id: None,
+            },
+            std::collections::HashSet::new(),
+        );
+        let free_task = crate::server::messages::task_with_tail(
+            &core,
+            "worker-free",
+            "chief-free",
+            "Chief",
+            "claude",
+            true,
+            "Draft the vendor renewal memo.".into(),
+            None,
+        );
+        assert!(free_task.contains("waiting on a trigger or worker"));
+        assert!(!free_task.contains("trigger, land, or worker"));
+
+        core.names().give(
+            crate::server::names::Starting {
+                agent_id: "worker-git",
+                project: git_backed.path.to_string_lossy().into_owned(),
+                provider: Some("claude"),
+                resume_id: None,
+            },
+            std::collections::HashSet::new(),
+        );
+        let git_task = crate::server::messages::task_with_tail(
+            &core,
+            "worker-git",
+            "chief-git",
+            "Chief",
+            "claude",
+            true,
+            "Fix the build script.".into(),
+            None,
+        );
+        assert!(git_task.contains("waiting on a trigger, land, or worker"));
     }
 }

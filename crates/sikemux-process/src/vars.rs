@@ -37,6 +37,8 @@ pub const PERSON_GITHUB_TOKENS: [&str; 4] = [
 /// Set on the git the core starts to forward a push, naming the credential that push may have.
 pub const PUSH_GRANT: &str = "SIKEMUX_PUSH_GRANT";
 pub const PROJECT: &str = "SIKEMUX_PROJECT";
+/// Whether the agent's project has a Git repository attached (`"1"` or `"0"`).
+pub const PROJECT_GIT: &str = "SIKEMUX_PROJECT_GIT";
 pub const SHELL: &str = "SIKEMUX_SHELL";
 pub const TOOLS_MCP_COMMAND: &str = "SIKEMUX_TOOLS_MCP_COMMAND";
 pub const PI_EXTENSION: &str = "SIKEMUX_PI_EXTENSION";
@@ -77,7 +79,7 @@ pub const CLAUDE_ENTRYPOINT: (&str, &str) = ("CLAUDE_CODE_ENTRYPOINT", "sikemux"
 /// agent's transcript saving off and hand it the session's messaging socket, its Claude home, and
 /// Sikemux's names for that session's agent, which Sikemux sets afresh for each program. Claude
 /// Code's own settings, such as `CLAUDE_CODE_USE_BEDROCK`, are the person's and go through.
-pub const LAUNCHING_SESSION: [&str; 22] = [
+pub const LAUNCHING_SESSION: [&str; 23] = [
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_ENTRYPOINT",
@@ -100,6 +102,7 @@ pub const LAUNCHING_SESSION: [&str; 22] = [
     BUILD_TURN,
     GITHUB_TOKENS_WITHHELD,
     PUSH_GRANT,
+    PROJECT_GIT,
 ];
 
 /// What the Linux AppImage sets so its own copies of GTK, GLib and GStreamer find their parts.

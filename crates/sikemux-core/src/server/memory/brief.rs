@@ -863,7 +863,7 @@ fn git_provider_label(provider: GitProvider) -> &'static str {
     }
 }
 
-fn org_role_label(link: &OrgProjectLink) -> String {
+fn org_role_label(link: &OrgProjectLink, has_repos: bool) -> String {
     let base = match link.role {
         ProjectRole::Lead => "lead",
         ProjectRole::Contributor => "contributor",
@@ -871,7 +871,7 @@ fn org_role_label(link: &OrgProjectLink) -> String {
     };
     if link.role == ProjectRole::Viewer || !link.can_write {
         format!("{base} (read-only)")
-    } else if link.git_permission == GitPermission::Read {
+    } else if has_repos && link.git_permission == GitPermission::Read {
         format!("{base} (git: read-only)")
     } else {
         base.to_owned()
@@ -1012,7 +1012,8 @@ fn collect_org_project_context(core: &Core, project: &str) -> Option<StaticSecti
         crate::text::one_line(&info.id)
     };
     let slug = crate::text::one_line(link.slug.trim());
-    let role = org_role_label(link);
+    let has_any_repo = !local_repos.is_empty() || has_missing;
+    let role = org_role_label(link, has_any_repo);
 
     let mut lines = Vec::with_capacity(4);
     if !slug.is_empty() {
@@ -1052,11 +1053,12 @@ fn collect_org_project_context(core: &Core, project: &str) -> Option<StaticSecti
         ));
     }
 
-    let guidance = match (has_missing, is_viewer) {
-        (true, true) => "- Guidance: Do not search the empty stub folder or run blind git clone for missing repos. Your role is read-only — work from shared project memory, Library, and connectors, check whether another online host/shed has the repo, or route repo/write requests to an authorized project teammate instead of trying to bypass permissions.",
-        (true, false) => "- Guidance: Do not search the empty stub folder or run blind git clone for missing repos. Check whether another online host/shed has the repo, guide the user to click Clone or Link folder… if they have access, or if they lack repo/write access work from shared project memory, Library, and connectors and escalate to an authorized project teammate instead of trying to bypass permissions.",
-        (false, true) => "- Guidance: Your project role is read-only. Work from local read-only files, shared project memory, Library, and connectors, and route write or code-change requests to an authorized project teammate instead of trying to bypass permissions.",
-        (false, false) => "- Guidance: Multiple catalog repos are attached locally; target the matching local repo path above for each change.",
+    let guidance = match (has_missing, is_viewer, has_any_repo) {
+        (true, true, _) => "- Guidance: Do not search the empty stub folder or run blind git clone for missing repos. Your role is read-only — work from shared project memory, Library, and connectors, check whether another online host/shed has the repo, or route repo/write requests to an authorized project teammate instead of trying to bypass permissions.",
+        (true, false, _) => "- Guidance: Do not search the empty stub folder or run blind git clone for missing repos. Check whether another online host/shed has the repo, guide the user to click Clone or Link folder… if they have access, or if they lack repo/write access work from shared project memory, Library, and connectors and escalate to an authorized project teammate instead of trying to bypass permissions.",
+        (false, true, true) => "- Guidance: Your project role is read-only. Work from local read-only files, shared project memory, Library, and connectors, and route write or code-change requests to an authorized project teammate instead of trying to bypass permissions.",
+        (false, true, false) => "- Guidance: Your project role is read-only. Work from shared project memory, Library, and connectors, and route write requests to an authorized project teammate instead of trying to bypass permissions.",
+        (false, false, _) => "- Guidance: Multiple catalog repos are attached locally; target the matching local repo path above for each change.",
     };
     lines.push(guidance.to_owned());
 

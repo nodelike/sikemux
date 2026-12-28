@@ -120,13 +120,27 @@ pub fn built_in_tool_names() -> &'static [String] {
 }
 
 pub fn instructions_for(guide: &str, simulator: bool) -> String {
+    instructions_for_workspace(guide, simulator, true)
+}
+
+pub fn instructions_for_workspace(guide: &str, simulator: bool, git: bool) -> String {
+    let processes_line = if git {
+        "- Processes & waits: `process` (`start`) for servers/builds/watchers (workspace-only); `trigger` (`add`) + end turn for waits >1 min (never sleep/poll)."
+    } else {
+        "- Background work & waits: `trigger` (`add`) + end turn for waits >1 min (never sleep/poll); `process` (`start`) for local scripts or background tasks."
+    };
+    let agents_line = if git {
+        "- Agents & Git: reach agents via `agent` (`@` prefix, never CLI SendMessage). Commit only via `git_commit` (never raw `git commit`/hand staging; on refusal, follow its error or report)."
+    } else {
+        "- Agents: reach agents via `agent` (`@` prefix, never CLI SendMessage)."
+    };
     let mut instructions = format!(
         "Sikemux runs the workspace and desk browser. Use `{guide}` for topics/schemas and `{GATEWAY_CALL}` for unlisted tools; habits live in `sikemux-workflows`.\n\
-         - Processes & waits: `process` (`start`) for servers/builds/watchers (workspace-only); `trigger` (`add`) + end turn for waits >1 min (never sleep/poll).\n\
+         {processes_line}\n\
          - Browser & auth: `browser` (`navigate`/`drive`, WebKit signed in; never headless Chromium/curl). Check desk profiles + `vault` (`list`/`fill`, passwords/TOTP) first; open CLI auth URLs via `browser` (`navigate`; `desktop_drive` only for external-only sessions).\n\
          - Visuals: `page` (`show` `.md`, `preview`->`show` `.html`) Artifacts + 2-3 line summary (`[title](sikemux://artifact/<id>)`) for plans/specs/reports/mockups; inline `![caption](/abs/path.png)` (never raw paths or `page` `show`), `mermaid`/`dbml`, tables, `$math$`, `<details>`.\n\
          - Connectors & skills: plugin tools use the person's sign-in (`sign_in`, never prose/substitute). Manage skills via `skills`.\n\
-         - Agents & Git: reach agents via `agent` (`@` prefix, never CLI SendMessage). Commit only via `git_commit` (never raw `git commit`/hand staging; on refusal, follow its error or report).\n\
+         {agents_line}\n\
          - Human & secret gates (never prose): missing secrets -> `vault` (`request` after `list`); CAPTCHA (never bypass), passkey/Touch ID, non-Vault 2FA, payment, unexpected OAuth scope, or choice -> `ask` (lead else person; end turn). Pass `tabId` on `ask` for live takeover after pre-filling known fields/checkboxes; for disruptive local actions, offer a choice to run it yourself."
     );
     if simulator {
@@ -138,11 +152,24 @@ pub fn instructions_for(guide: &str, simulator: bool) -> String {
 }
 
 pub fn instructions(simulator: bool) -> String {
-    instructions_for(guide_name(), simulator)
+    instructions_for_workspace(guide_name(), simulator, true)
+}
+
+pub fn instructions_for_project(simulator: bool, git: bool) -> String {
+    instructions_for_workspace(guide_name(), simulator, git)
 }
 
 pub fn gateway_instructions_with_list(guide: &str, simulator: bool, tool_list: &str) -> String {
-    let mut text = instructions_for(guide, simulator);
+    gateway_instructions_for_workspace(guide, simulator, true, tool_list)
+}
+
+pub fn gateway_instructions_for_workspace(
+    guide: &str,
+    simulator: bool,
+    git: bool,
+    tool_list: &str,
+) -> String {
+    let mut text = instructions_for_workspace(guide, simulator, git);
     text.push_str(&format!(
         "\n\nSikemux exposes all tools below through two MCP tools: `{guide}` and `{GATEWAY_CALL}`.\n\
          - Call `{GATEWAY_CALL}` with `name` (exact tool name below) and `arguments` (object). For a family tool with actions in parentheses, pass `action` inside `arguments`. Inline `{{a*, b?}}` lists required (`*`) and optional (`?`) arguments.\n\
@@ -156,12 +183,21 @@ pub fn gateway_instructions_with_list(guide: &str, simulator: bool, tool_list: &
 }
 
 pub fn gateway_instructions(simulator: bool, resources: bool, plugins: &[Value]) -> String {
+    gateway_instructions_for_project(simulator, resources, true, plugins)
+}
+
+pub fn gateway_instructions_for_project(
+    simulator: bool,
+    resources: bool,
+    git: bool,
+    plugins: &[Value],
+) -> String {
     let guide = guide_name();
     let list = PARSED
         .as_ref()
-        .map(|manifest| gateway_tool_list(manifest, simulator, resources, false, plugins))
+        .map(|manifest| gateway_tool_list_for(manifest, simulator, resources, false, git, plugins))
         .unwrap_or_default();
-    gateway_instructions_with_list(guide, simulator, &list)
+    gateway_instructions_for_workspace(guide, simulator, git, &list)
 }
 
 fn guide_name() -> &'static str {
@@ -260,6 +296,16 @@ pub fn is_tool_offered_with_org(
         Some(flag) if flag == ORG_SPACE_CHIEF_OFFER => org_space_chief,
         Some(flag) if flag == ORG_PROJECT_CHIEF_OFFER => org_project_chief,
         Some(_) => false,
+    }
+}
+
+/// Properties stripped from multi-purpose tools when a workspace has no Git repository attached.
+pub fn git_only_properties(tool_name: &str) -> &'static [&'static str] {
+    match tool_name {
+        "agent_spawn" => &["checkout", "branch", "repo", "uncommitted"],
+        "trigger_add" => &["ci"],
+        "task_update" => &["commit"],
+        _ => &[],
     }
 }
 
@@ -440,7 +486,8 @@ pub fn gateway_tool_list_for(
                     offered_built_in
                         .iter()
                         .filter_map(|other| {
-                            let action = family_action(family, other.get("name")?.as_str()?)?;
+                            let other_name = other.get("name")?.as_str()?;
+                            let action = family_action(family, other_name)?;
                             let required: Vec<&str> = other
                                 .get("required")
                                 .and_then(Value::as_array)
@@ -450,9 +497,33 @@ pub fn gateway_tool_list_for(
                                 .collect();
                             let sig = other.get("properties").and_then(Value::as_object).and_then(
                                 |props| {
-                                    compact_family_action_signature(
-                                        family, action, props, &required,
-                                    )
+                                    let drop_keys = if git {
+                                        &[][..]
+                                    } else {
+                                        git_only_properties(other_name)
+                                    };
+                                    if drop_keys.is_empty() {
+                                        compact_family_action_signature(
+                                            family, action, props, &required,
+                                        )
+                                    } else {
+                                        let filtered: serde_json::Map<String, Value> = props
+                                            .iter()
+                                            .filter(|(k, _)| !drop_keys.contains(&k.as_str()))
+                                            .map(|(k, v)| (k.clone(), v.clone()))
+                                            .collect();
+                                        let filtered_req: Vec<&str> = required
+                                            .iter()
+                                            .copied()
+                                            .filter(|k| !drop_keys.contains(k))
+                                            .collect();
+                                        compact_family_action_signature(
+                                            family,
+                                            action,
+                                            &filtered,
+                                            &filtered_req,
+                                        )
+                                    }
                                 },
                             );
                             Some(match sig {
@@ -462,7 +533,12 @@ pub fn gateway_tool_list_for(
                         })
                         .collect();
                 let actions: Vec<&str> = action_labels.iter().map(String::as_str).collect();
-                lines.push(format_tool_line(family, &actions, description));
+                let description = if !git && *family == "trigger" {
+                    description.replace("CI, ", "")
+                } else {
+                    (*description).to_owned()
+                };
+                lines.push(format_tool_line(family, &actions, &description));
             }
         } else {
             let description = tool
@@ -538,7 +614,12 @@ pub fn gateway_tool_list_for(
                     .iter()
                     .filter_map(|other| family_action(family, other.get("name")?.as_str()?))
                     .collect();
-                lines.push(format_tool_line(family, &actions, description));
+                let description = if !git && *family == "trigger" {
+                    description.replace("CI, ", "")
+                } else {
+                    (*description).to_owned()
+                };
+                lines.push(format_tool_line(family, &actions, &description));
             }
         } else {
             let description = tool
