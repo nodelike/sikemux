@@ -249,6 +249,12 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         "Agent list",
         "rail density compact comfortable regular sidebar",
     ),
+    row(
+        Appearance,
+        "Text and layout",
+        "Tabs in the top bar",
+        "tab strip chats terminals files open across show hide",
+    ),
     section(Appearance, "Accessibility", ""),
     row(
         Appearance,
@@ -915,6 +921,7 @@ fn reset(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>
         PreferenceChange::UiTextScale(defaults.ui_text_scale),
         PreferenceChange::ChatWidth(defaults.chat_width),
         PreferenceChange::ChatDetail(defaults.chat_detail),
+        PreferenceChange::TopBarTabs(defaults.top_bar_tabs),
         PreferenceChange::Contrast(defaults.contrast),
         PreferenceChange::Motion(defaults.motion),
         PreferenceChange::PaneStrength(defaults.pane_strength),
@@ -1263,6 +1270,17 @@ pub fn render(
             t!("Agent list"),
             Some(t!("Compact fits more agents in the sidebar.")),
             agent_list,
+            cx,
+        ))
+        .child(rows::row(
+            t!("Tabs in the top bar"),
+            Some(t!("Show open chats, terminals and files across the top.")),
+            rows::switch(
+                "top-bar-tabs",
+                PreferenceChange::TopBarTabs,
+                preferences.top_bar_tabs,
+                this,
+            ),
             cx,
         ));
 

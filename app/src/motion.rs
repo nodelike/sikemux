@@ -649,7 +649,7 @@ pub fn folded(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    fold_along(id.into(), shown, false, body, window, cx)
+    fold_along(id.into(), Along::Down, shown, false, body, window, cx)
 }
 
 /// `body` folded as `folded` does, but drawn whole until its height is known, for what was
@@ -661,13 +661,21 @@ pub fn folding_away(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    fold_along(id.into(), shown, true, body, window, cx)
+    fold_along(id.into(), Along::Down, shown, true, body, window, cx)
 }
 
-/// `body` in a slot `shown` of its own height, faded as much. Before its height is
+/// Which way a slot opens and closes: in height, as a list's row, or in width, as a tab.
+#[derive(Clone, Copy)]
+pub enum Along {
+    Down,
+    Across,
+}
+
+/// `body` in a slot `shown` of its own size along `along`, faded as much. Before its size is
 /// known it draws whole when `whole_first`, else shut.
 fn fold_along(
     id: ElementId,
+    along: Along,
     shown: f32,
     whole_first: bool,
     body: impl IntoElement,
@@ -681,16 +689,28 @@ fn fold_along(
     let size = measured.get();
     let open = shown >= 1. || (whole_first && size == 0.);
     let slot = div().flex().opacity(shown);
-    let slot = slot
-        .flex_col()
-        .min_w_0()
-        .w_full()
-        .min_h_0()
-        .when(!open, |slot| slot.overflow_hidden().h(px(size * shown)));
-    slot.child(div().flex_none().min_w_0().w_full().child(body))
+    let slot = match along {
+        Along::Down => slot
+            .flex_col()
+            .min_w_0()
+            .w_full()
+            .min_h_0()
+            .when(!open, |slot| slot.overflow_hidden().h(px(size * shown))),
+        Along::Across => slot
+            .overflow_hidden()
+            .when(!open, |slot| slot.w(px(size * shown)).min_w_0()),
+    };
+    let body = match along {
+        Along::Down => div().flex_none().min_w_0().w_full().child(body),
+        Along::Across => div().flex_none().child(body),
+    };
+    slot.child(body)
         .on_children_prepainted(move |bounds, _, _| {
             if let Some(body) = bounds.first() {
-                measured.set(body.size.height.into());
+                measured.set(match along {
+                    Along::Down => body.size.height.into(),
+                    Along::Across => body.size.width.into(),
+                });
             }
         })
         .into_any_element()
@@ -700,6 +720,7 @@ fn fold_along(
 /// points to the left on its own ease.
 #[derive(Clone, Copy)]
 pub struct Arrival {
+    pub along: Along,
     pub grow: Ease,
     pub slide: Option<(Ease, f32)>,
 }
@@ -708,6 +729,7 @@ pub struct Arrival {
 /// while its slot closes on `close`.
 #[derive(Clone, Copy)]
 pub struct Departure {
+    pub along: Along,
     pub fade: Ease,
     pub slide: f32,
     pub close: Ease,
@@ -717,24 +739,41 @@ pub struct Departure {
 /// closing front-loaded, so the row answers the click at once. A tool call joining a chat
 /// comes in the same way.
 pub const ROW_ARRIVAL: Arrival = Arrival {
+    along: Along::Down,
     grow: ARRIVE,
     slide: Some((ARRIVE_SLIDE, 6.)),
 };
 pub const ROW_DEPARTURE: Departure = Departure {
+    along: Along::Down,
     fade: Ease::new(50, Curve::Linear),
     slide: 6.,
     close: Ease::new(120, Curve::Bezier(0.25, 0.8, 0.25, 1.)),
 };
 /// A card the agent waits on coming up over the composer, and leaving once answered.
 pub const CARD_ARRIVAL: Arrival = Arrival {
+    along: Along::Down,
     grow: Ease::new(180, Curve::OUT),
     slide: None,
 };
 pub const CARD_DEPARTURE: Departure = Departure {
+    along: Along::Down,
     fade: Ease::new(90, Curve::Linear),
     slide: 0.,
     close: Ease::new(140, Curve::Bezier(0.25, 0.8, 0.25, 1.)),
 };
+/// A tab opening in its strip by widening, and closing by narrowing away.
+pub const TAB_ARRIVAL: Arrival = Arrival {
+    along: Along::Across,
+    grow: Ease::new(160, Curve::OUT),
+    slide: None,
+};
+pub const TAB_DEPARTURE: Departure = Departure {
+    along: Along::Across,
+    fade: Ease::new(50, Curve::Linear),
+    slide: 0.,
+    close: Ease::new(120, Curve::Bezier(0.25, 0.8, 0.25, 1.)),
+};
+
 impl Arrival {
     pub fn lasts(&self) -> Duration {
         self.grow
@@ -770,7 +809,15 @@ pub fn arriving(
             None => body.into_any_element(),
         };
         let slot = ElementId::NamedChild(Arc::new(id), "slot".into());
-        fold_along(slot, share(arrival.grow), false, body, window, cx)
+        fold_along(
+            slot,
+            arrival.along,
+            share(arrival.grow),
+            false,
+            body,
+            window,
+            cx,
+        )
     })
 }
 
@@ -797,9 +844,15 @@ pub fn departing(
             .opacity(1. - faded)
             .child(body);
         let left = 1. - through(departure.close);
-        let slot = div()
-            .occlude()
-            .child(fold_along(id, left, true, body, window, cx));
+        let slot = div().occlude().child(fold_along(
+            id,
+            departure.along,
+            left,
+            true,
+            body,
+            window,
+            cx,
+        ));
         slot.into_any_element()
     })
 }

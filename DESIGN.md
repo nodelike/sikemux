@@ -33,8 +33,13 @@ made for other apps.
   ask open, and a filled `Answer`, and the buttons over it fold away.
 - One dimmer, `theme::scrim()`, lies over the window. A dialog opened over another takes its
   place, and closing it brings the first one back; the window never darkens twice.
-- There are no tabs over the workbench. The top bar is 36 tall: the window buttons, back and
-  forward, open space that drags the window, and the status chips. The rail says what is open.
+- The top bar is 36 tall: the window buttons, back and forward, open space that drags the window,
+  and the status chips. The rail says what is open, so there are no tabs over the workbench until
+  the person turns on Tabs in the top bar in Settings.
+- Turned on, the open space holds the project's open chats, terminals and files in one line. Tabs
+  narrow to 140 before the line scrolls, then fade at the edge. `×` ends an agent as End does, and
+  `@Chief`'s tab has none. A chat's tab drags as its rail row does, and along the line to reorder.
+  Settings, Swarm and Devices show no tabs.
 - A tab is live in one window at a time. The others show a quiet card in its place: a window icon,
   "Open in another window", the tab's name, then Bring here and Focus window. A chat or project
   live in another window wears a small grey window icon on its rail row.
