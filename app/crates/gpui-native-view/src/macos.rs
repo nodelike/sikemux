@@ -33,7 +33,12 @@ impl OwnedView {
     /// Adds `view` to the window, out of sight until an element places it.
     pub fn new(view: Retained<NSView>, window: &Window) -> Option<Self> {
         let parent = window_view(window)?;
-        let clip = NSView::initWithFrame(MainThreadMarker::from(&*parent).alloc(), NSRect::ZERO);
+        Self::in_view(view, &parent)
+    }
+
+    /// Adds `view` to `parent`, out of sight until an element places it.
+    pub fn in_view(view: Retained<NSView>, parent: &NSView) -> Option<Self> {
+        let clip = NSView::initWithFrame(MainThreadMarker::from(parent).alloc(), NSRect::ZERO);
         clip.setWantsLayer(true);
         clip.layer()?.setMasksToBounds(true);
         clip.setHidden(true);
@@ -44,6 +49,10 @@ impl OwnedView {
 
     pub fn view(&self) -> &NSView {
         &self.view
+    }
+
+    pub(crate) fn is_visible(&self) -> bool {
+        !self.clip.isHidden()
     }
 }
 
