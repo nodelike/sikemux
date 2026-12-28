@@ -126,7 +126,7 @@ impl Workbench {
                     .map(|(tab, _)| tab.clone())
                     .chain(
                         (logins.linked.iter())
-                            .filter(|(_, linked)| linked.open)
+                            .filter(|(_, linked)| linked.open && !linked.logins.is_empty())
                             .map(|(tab, _)| tab.clone()),
                     );
                 engine.set_login_cards(open.collect());
@@ -178,7 +178,7 @@ impl Workbench {
                         logins.linked.insert(
                             tab,
                             Linked {
-                                site: found.site,
+                                site: meta.site,
                                 logins: found.matches,
                                 ..Linked::default()
                             },
@@ -347,8 +347,8 @@ impl Workbench {
             };
             let _ = bench.update(cx, |bench, cx| {
                 bench.change_logins(cx, |logins| {
-                    let still_there = (logins.linked.get_mut(&tab))
-                        .filter(|linked| linked.site == site && found.site == site);
+                    let still_there =
+                        (logins.linked.get_mut(&tab)).filter(|linked| linked.site == site);
                     if let Some(linked) = still_there {
                         linked.logins = found.matches;
                     }
@@ -551,16 +551,19 @@ impl Workbench {
                         engine.complete_pending_login_offer(&tab, &offer_id);
                     }
                     bench.change_logins(cx, |logins| {
-                        logins.offers.remove(&tab);
-                        let linked = logins.linked.entry(tab.clone()).or_default();
-                        linked.site.clone_from(&site);
+                        let saved = |offer: &Offer| offer.meta.id == offer_id;
+                        if logins.offers.get(&tab).is_some_and(saved) {
+                            logins.offers.remove(&tab);
+                        }
                     });
                     bench.notify(toast::success(done), cx);
                     bench.read_linked_logins(tab, site, cx);
                 }
                 Err(error) => bench.change_offer(&tab, cx, |offer| {
-                    offer.saving = false;
-                    offer.error = Some(error.into());
+                    if offer.meta.id == offer_id {
+                        offer.saving = false;
+                        offer.error = Some(error.into());
+                    }
                 }),
             });
         })
