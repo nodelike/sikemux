@@ -1137,6 +1137,7 @@ fn same_decision(one: &PersonCall, other: &PersonCall) -> bool {
         && one.more_pages == other.more_pages
         && one.link == other.link
         && one.context.as_deref().map(plain) == other.context.as_deref().map(plain)
+        && one.against.as_deref().map(plain) == other.against.as_deref().map(plain)
 }
 
 fn settled_at(call: &PersonCall) -> u64 {
@@ -2509,6 +2510,10 @@ mod tests {
         let mut diff_context = base.clone();
         diff_context.context = Some("Different context".into());
         assert!(!same_decision(&base, &diff_context));
+
+        let mut diff_against = base.clone();
+        diff_against.against = Some("Clashes with the brand".into());
+        assert!(!same_decision(&base, &diff_against));
 
         let mut diff_detail = base.clone();
         diff_detail.options[0].detail = Some("Warm tone".into());
