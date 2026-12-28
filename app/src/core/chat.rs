@@ -62,7 +62,8 @@ impl ModeBarrier {
 
 /// Serializes and coalesces permission-mode switches per `(host, agent)` with a single-flight
 /// worker so rapid toggles never reorder or run concurrently, and dependent RPCs (`Prompt`,
-/// `Edit`, `Steer`, `Restart`) can barrier on settlement before hitting the wire.
+/// `Edit`, `Steer`, `Restart`, `Move`, `RetryFailed`, `SendGuestMessage`) can barrier on
+/// settlement before hitting the wire.
 #[derive(Default)]
 pub(super) struct ModeQueues {
     slots: HashMap<ModeQueueKey, Arc<ModeBarrier>>,
@@ -150,7 +151,8 @@ impl ModeQueues {
         mode: PermissionMode,
         generation: u64,
         run: F,
-    ) where
+    ) -> Option<tokio::task::JoinHandle<()>>
+    where
         F: Fn(PermissionMode, u64) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
@@ -173,7 +175,7 @@ impl ModeQueues {
             }
         };
         if !should_spawn {
-            return;
+            return None;
         }
         struct ActiveGuard {
             slot: Arc<ModeBarrier>,
@@ -184,11 +186,12 @@ impl ModeQueues {
                 if !self.disarmed {
                     let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
                     state.active = false;
+                    state.pending = None;
                     self.slot.settled.notify_waiters();
                 }
             }
         }
-        sikemux_base::runtime::spawn_task(async move {
+        Some(sikemux_base::runtime::spawn_task(async move {
             let mut guard = ActiveGuard {
                 slot,
                 disarmed: false,
@@ -211,7 +214,7 @@ impl ModeQueues {
                 };
                 run(mode, generation).await;
             }
-        });
+        }))
     }
 }
 
@@ -873,5 +876,117 @@ mod tests {
             queues.barrier(None, "agent-1").is_none(),
             "settled slot must not impose a barrier on subsequent prompts"
         );
+    }
+
+    #[tokio::test]
+    async fn mode_queues_cancelled_worker_clears_pending_and_unblocks_barrier() {
+        let mut queues = ModeQueues::default();
+        let first_entered = Arc::new(Notify::new());
+        let hold_forever = Arc::new(Notify::new());
+
+        let first_entered_task = Arc::clone(&first_entered);
+        let hold_forever_task = Arc::clone(&hold_forever);
+        let handle = queues
+            .enqueue_with(
+                None,
+                "agent-1".into(),
+                PermissionMode::Bypass,
+                1,
+                move |_, _| {
+                    let first_entered = Arc::clone(&first_entered_task);
+                    let hold_forever = Arc::clone(&hold_forever_task);
+                    async move {
+                        first_entered.notify_one();
+                        hold_forever.notified().await;
+                    }
+                },
+            )
+            .expect("first enqueue spawns worker");
+        first_entered.notified().await;
+
+        // Queue a coalesced follow-up while the first worker is active so state.pending is Some(_).
+        assert!(queues
+            .enqueue_with(
+                None,
+                "agent-1".into(),
+                PermissionMode::WorkspaceWrite,
+                2,
+                |_, _| async {},
+            )
+            .is_none());
+
+        let barrier = queues
+            .barrier(None, "agent-1")
+            .expect("barrier must be active while worker is running");
+        let waiter_barrier = Arc::clone(&barrier);
+        let waiter = tokio::spawn(async move {
+            waiter_barrier.wait_settled().await;
+        });
+        tokio::task::yield_now().await;
+
+        // Cancelling the worker runs ActiveGuard::drop while pending is Some(_); it must clear
+        // pending as well as active so wait_settled() never deadlocks.
+        handle.abort();
+        let _ = handle.await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("wait_settled must not deadlock after worker cancellation")
+            .expect("waiter task");
+        assert!(!barrier.is_busy());
+        assert!(queues.barrier(None, "agent-1").is_none());
+
+        // Subsequent switches on the same key must still spawn a fresh worker cleanly.
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_task = Arc::clone(&ran);
+        let next_handle = queues
+            .enqueue_with(
+                None,
+                "agent-1".into(),
+                PermissionMode::Auto,
+                3,
+                move |_, _| {
+                    let ran = Arc::clone(&ran_task);
+                    async move {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            )
+            .expect("fresh worker should spawn after cancelled worker cleaned up");
+        next_handle.await.expect("fresh worker");
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn mode_barrier_agent_covers_move_retry_and_guest_message() {
+        use sikemux_calls::agent_accounts::ChatAccountsParams;
+        use sikemux_calls::call;
+        use sikemux_calls::share::GuestMessageParams;
+        use sikemux_calls::workspace::AgentPatch;
+
+        use super::super::target::Method;
+        use super::super::types::ChatAsk;
+
+        let move_ask = ChatAsk::Move {
+            agent: "worker-1".into(),
+            patch: AgentPatch::default(),
+        };
+        assert_eq!(move_ask.mode_barrier_agent(), Some("worker-1"));
+
+        let retry = Method::of::<call::RetryFailed>(ChatAccountsParams {
+            agent_id: "worker-1".into(),
+        });
+        assert_eq!(retry.mode_barrier_agent(), Some("worker-1"));
+
+        let guest = Method::of::<call::SendGuestMessage>(GuestMessageParams {
+            agent_id: "worker-2".into(),
+            id: "msg-1".into(),
+        });
+        assert_eq!(guest.mode_barrier_agent(), Some("worker-2"));
+
+        let unrelated = Method::of::<call::Composing>(sikemux_calls::params::AgentParams {
+            agent_id: "worker-1".into(),
+        });
+        assert_eq!(unrelated.mode_barrier_agent(), None);
     }
 }

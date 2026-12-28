@@ -222,13 +222,23 @@ impl Workbench {
                         mode,
                         error,
                     } => {
-                        let current_gen = self
+                        let Some(opt_gen) = self
                             .chats
                             .optimistic_modes
                             .get(&agent)
-                            .map(|opt| opt.generation);
-                        if current_gen != Some(generation) {
+                            .map(|opt| opt.generation)
+                        else {
                             return;
+                        };
+                        match generation.cmp(&opt_gen) {
+                            std::cmp::Ordering::Less => return,
+                            std::cmp::Ordering::Greater => {
+                                self.chats.optimistic_modes.remove(&agent);
+                                self.redraw_composer(&agent, cx);
+                                self.parts.redraw_set(PartSet::AGENTS, cx);
+                                return;
+                            }
+                            std::cmp::Ordering::Equal => {}
                         }
                         if let Some(error) = error {
                             self.chats.optimistic_modes.remove(&agent);

@@ -113,6 +113,16 @@ impl Method {
         }
     }
 
+    /// Agent id whose pending permission-mode switch must settle before this call hits the wire.
+    pub(super) fn mode_barrier_agent(&self) -> Option<&str> {
+        match self.name {
+            call::RetryFailed::METHOD | call::SendGuestMessage::METHOD => {
+                self.params.get("agentId").and_then(Value::as_str)
+            }
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn params_of<C: Call>(&self) -> Option<C::Params>
     where
