@@ -645,7 +645,7 @@ fn rail_rows(
     let rows = accounts.into_iter().map(|(agent, shown, state, email)| {
         let row = rail_line(agent, shown, email, bench.rail_compact(), cx);
         match state {
-            Some(state) => rail_other(row, &view, agent, shown, state, cx),
+            Some(state) => rail_other(row, &view, agent, shown, state),
             None => rail_metered(row, &view, agent, shown, &columns, cx),
         }
     });
@@ -701,7 +701,6 @@ fn rail_line(
             "rail-limits-{}",
             shown.key(agent.provider)
         )))
-        .test_support()
         .flex_none()
         .h(px(scaled(if compact { 26. } else { 29. }, cx)))
         .px(SPACE_2)
@@ -803,6 +802,7 @@ fn rail_metered(
                 .child(dot)
                 .children(figures),
         )
+        .test_support()
         .into_any_element()
 }
 
@@ -850,7 +850,6 @@ fn rail_other(
     agent: &Agent,
     shown: &Shown,
     state: RailState,
-    cx: &App,
 ) -> AnyElement {
     let why = match shown.signed_out {
         true => t!("Signed out").to_owned(),
@@ -869,6 +868,7 @@ fn rail_other(
             row.role(Role::Button)
                 .clicks(sign_in(view, agent.provider, shown))
         })
+        .test_support()
         .into_any_element()
 }
 
