@@ -19,6 +19,8 @@ pub struct WindowsSandboxPlan {
     pub restricted_token: bool,
     pub read_only_workspace: bool,
     pub writable_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub runtime_readonly_dirs: Vec<PathBuf>,
     pub deny_read_paths: Vec<PathBuf>,
     pub deny_write_paths: Vec<PathBuf>,
     pub deny_all_network: bool,
@@ -43,6 +45,7 @@ impl WindowsSandboxPlan {
             restricted_token: policy.mode != SandboxMode::Off,
             read_only_workspace: policy.mode == SandboxMode::ReadOnly,
             writable_roots,
+            runtime_readonly_dirs: policy.runtime_readonly_dirs.clone(),
             deny_read_paths: policy.deny_read_paths.clone(),
             deny_write_paths: policy.deny_write_paths.clone(),
             deny_all_network,

@@ -197,12 +197,24 @@ fn linux_bwrap_args_enforce_workspace_and_masks() {
     assert!(rendered
         .windows(3)
         .any(|w| w == ["--ro-bind-try", "/dev/null", "/home/alex/.netrc"]));
-    assert!(rendered.windows(3).any(|w| w
-        == [
-            "--ro-bind-try",
-            "/home/alex/.sikemux/accounts/default/agent-bin",
-            "/home/alex/.sikemux/accounts/default/agent-bin",
-        ]));
+    let tmpfs_idx = rendered
+        .windows(2)
+        .position(|w| w == ["--tmpfs", "/home/alex/.sikemux/accounts/default"])
+        .expect("missing account dir tmpfs mask");
+    let ro_bind_idx = rendered
+        .windows(3)
+        .position(|w| {
+            w == [
+                "--ro-bind-try",
+                "/home/alex/.sikemux/accounts/default/agent-bin",
+                "/home/alex/.sikemux/accounts/default/agent-bin",
+            ]
+        })
+        .expect("missing agent-bin read-only re-bind");
+    assert!(
+        ro_bind_idx > tmpfs_idx,
+        "agent-bin --ro-bind-try ({ro_bind_idx}) must appear after account-dir --tmpfs mask ({tmpfs_idx}): {rendered:?}"
+    );
     assert!(rendered.windows(3).any(|w| w == ["--", "/bin/sh", "-c"]));
 }
 
@@ -214,6 +226,9 @@ fn windows_plan_and_fail_closed_behavior() {
             allowed_ports: vec![9999],
         },
     )
+    .with_runtime_readonly_dir(
+        "/Users/alex/Library/Application Support/com.nodelike.sikemux/agent-bin",
+    )
     .with_require_enforced(true);
 
     let plan = WindowsSandboxPlan::from_policy(&strict);
@@ -221,6 +236,12 @@ fn windows_plan_and_fail_closed_behavior() {
     assert!(plan.restricted_token);
     assert!(plan.read_only_workspace);
     assert!(plan.writable_roots.is_empty());
+    assert_eq!(
+        plan.runtime_readonly_dirs,
+        vec![PathBuf::from(
+            "/Users/alex/Library/Application Support/com.nodelike.sikemux/agent-bin"
+        )]
+    );
     assert_eq!(plan.loopback_proxy_ports, vec![9999]);
 
     let cmd = CommandSpec::new("cmd.exe").args(["/C", "dir"]);
@@ -824,43 +845,51 @@ fn macos_seatbelt_loopback_proxy_only_allows_loopback_listen_and_blocks_external
 fn sbpl_runtime_readonly_dirs_override_data_dir_read_deny_without_granting_writes() {
     let data_dir = PathBuf::from("/Users/alex/Library/Application Support/com.nodelike.sikemux");
     let agent_bin = data_dir.join("agent-bin");
-    let shots_cache = PathBuf::from("/Users/alex/Library/Caches/com.nodelike.sikemux/shots");
+    let agent_hook = data_dir.join("agent-hook");
     let policy = sample_policy(SandboxMode::WorkspaceWrite, NetworkPolicy::Unrestricted)
         .with_sikemux_account_dir(&data_dir)
         .with_runtime_readonly_dir(&agent_bin)
-        .with_extra_writable_root(&shots_cache);
+        .with_runtime_readonly_dir(&agent_hook);
 
     let sbpl = generate_sbpl_profile(&policy).expect("SBPL generation failed");
 
     let data_read_deny = sbpl
         .find("(deny file-read* (subpath \"/Users/alex/Library/Application Support/com.nodelike.sikemux\")")
         .expect("missing data_dir read deny");
-    let agent_bin_read_allow = sbpl
-        .find("(allow file-read* (subpath \"/Users/alex/Library/Application Support/com.nodelike.sikemux/agent-bin\"))")
-        .expect("missing agent-bin read allow");
+    for subdir in ["agent-bin", "agent-hook"] {
+        let allow_rule = format!(
+            "(allow file-read* (subpath \"/Users/alex/Library/Application Support/com.nodelike.sikemux/{subdir}\"))"
+        );
+        let allow_idx = sbpl
+            .find(&allow_rule)
+            .unwrap_or_else(|| panic!("missing {subdir} read allow:\n{sbpl}"));
+        assert!(
+            allow_idx > data_read_deny,
+            "{subdir} read allow must appear after data_dir read deny:\n{sbpl}"
+        );
+        let write_rule = format!(
+            "(allow file-write* (subpath \"/Users/alex/Library/Application Support/com.nodelike.sikemux/{subdir}\"))"
+        );
+        assert!(
+            !sbpl.contains(&write_rule),
+            "{subdir} must never be writable:\n{sbpl}"
+        );
+    }
     assert!(
-        agent_bin_read_allow > data_read_deny,
-        "agent-bin read allow must appear after data_dir read deny:\n{sbpl}"
-    );
-    assert!(
-        !sbpl.contains("(allow file-write* (subpath \"/Users/alex/Library/Application Support/com.nodelike.sikemux/agent-bin\"))"),
-        "agent-bin must never be writable:\n{sbpl}"
-    );
-    assert!(
-        sbpl.contains("(allow file-write* (subpath \"/Users/alex/Library/Caches/com.nodelike.sikemux/shots\"))"),
-        "shots cache must be writable in WorkspaceWrite mode:\n{sbpl}"
+        !sbpl.contains("Caches/com.nodelike.sikemux/shots"),
+        "global host shots cache must not be granted as a writable root:\n{sbpl}"
     );
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 #[allow(clippy::disallowed_methods)]
-fn macos_seatbelt_allows_agent_bin_exec_and_shots_locks_while_blocking_data_dir_secrets() {
+fn macos_seatbelt_allows_agent_bin_exec_and_isolated_shots_while_blocking_host_cache_and_secrets() {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     // Place the fixture outside `/tmp` and `/var/folders` (which WorkspaceWrite always allows)
-    // so the test proves writes outside `shots/` in the cache root remain denied by Seatbelt.
+    // so the test proves writes to the host `<cache>/shots` binary cache remain denied by Seatbelt.
     let base = std::env::current_exe()
         .expect("current test executable")
         .parent()
@@ -874,10 +903,10 @@ fn macos_seatbelt_allows_agent_bin_exec_and_shots_locks_while_blocking_data_dir_
     let data_dir = base.join("app-data");
     let agent_bin = data_dir.join("agent-bin");
     let cache_dir = base.join("caches");
-    let shots_dir = cache_dir.join("shots");
+    let host_shots_dir = cache_dir.join("shots");
     std::fs::create_dir_all(&workspace).expect("create workspace");
     std::fs::create_dir_all(&agent_bin).expect("create agent-bin");
-    std::fs::create_dir_all(&cache_dir).expect("create caches");
+    std::fs::create_dir_all(&host_shots_dir).expect("create host shots cache");
     std::fs::write(data_dir.join("vault.json"), "{\"secret\":\"top\"}\n").expect("write vault");
 
     let fake_git = agent_bin.join("git");
@@ -885,13 +914,9 @@ fn macos_seatbelt_allows_agent_bin_exec_and_shots_locks_while_blocking_data_dir_
     std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755))
         .expect("chmod fake git shim");
 
-    // Seatbelt allows writing inside `shots_dir` even when `shots_dir` does not exist yet.
-    assert!(!shots_dir.exists());
-
     let policy = SandboxPolicy::workspace_write(&workspace)
         .with_sikemux_account_dir(&data_dir)
         .with_runtime_readonly_dir(&agent_bin)
-        .with_extra_writable_root(&shots_dir)
         .with_require_enforced(true);
 
     // 1. Bare `git` resolved from `<data_dir>/agent-bin` on PATH executes cleanly.
@@ -943,8 +968,31 @@ fn macos_seatbelt_allows_agent_bin_exec_and_shots_locks_while_blocking_data_dir_
     );
     assert!(!agent_bin.join("pwn").exists());
 
-    // 4. Creating and writing `<cache>/shots/bins/.locks/*.lock` succeeds.
-    let lock_file = shots_dir.join("bins/.locks/mac-abc.lock");
+    // 4. Writing into the host-trusted `<cache>/shots` directory remains denied (prevents
+    //    cross-project binary poisoning).
+    let poisoned_bin = host_shots_dir.join("pwn.lock");
+    let write_host_shots = wrap_command(
+        &policy,
+        CommandSpec::new("/bin/sh")
+            .args(["-c", &format!("echo pwn > '{}'", poisoned_bin.display())]),
+    )
+    .expect("wrap host shots write");
+    let host_shots_out = Command::new(&write_host_shots.program)
+        .args(&write_host_shots.args)
+        .output()
+        .expect("run host shots write");
+    assert!(
+        !host_shots_out.status.success(),
+        "writing to host <cache>/shots must remain denied"
+    );
+    assert!(!poisoned_bin.exists());
+
+    // 5. Creating and writing `<temp>/sikemux-shots-.../bins/.locks/*.lock` succeeds inside
+    //    WorkspaceWrite temp roots without weakening host cache isolation.
+    let isolated_shots_dir =
+        std::env::temp_dir().join(format!("sikemux-shots-sandbox-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&isolated_shots_dir);
+    let lock_file = isolated_shots_dir.join("bins/.locks/mac-abc.lock");
     let write_lock = wrap_command(
         &policy,
         CommandSpec::new("/bin/sh").args([
@@ -963,7 +1011,7 @@ fn macos_seatbelt_allows_agent_bin_exec_and_shots_locks_while_blocking_data_dir_
         .expect("run lock write");
     assert!(
         lock_out.status.success(),
-        "writing shots lock file must succeed: {}",
+        "writing isolated shots lock file must succeed: {}",
         String::from_utf8_lossy(&lock_out.stderr)
     );
     assert_eq!(
@@ -971,23 +1019,6 @@ fn macos_seatbelt_allows_agent_bin_exec_and_shots_locks_while_blocking_data_dir_
         "ok\n"
     );
 
-    // 5. Writing to a sibling path in `<cache>` outside `shots/` remains denied.
-    let sibling_cache = cache_dir.join("sibling.txt");
-    let write_sibling = wrap_command(
-        &policy,
-        CommandSpec::new("/bin/sh")
-            .args(["-c", &format!("echo pwn > '{}'", sibling_cache.display())]),
-    )
-    .expect("wrap sibling cache write");
-    let sibling_out = Command::new(&write_sibling.program)
-        .args(&write_sibling.args)
-        .output()
-        .expect("run sibling cache write");
-    assert!(
-        !sibling_out.status.success(),
-        "writing outside shots/ in cache dir must remain denied"
-    );
-    assert!(!sibling_cache.exists());
-
+    let _ = std::fs::remove_dir_all(&isolated_shots_dir);
     let _ = std::fs::remove_dir_all(&base);
 }
