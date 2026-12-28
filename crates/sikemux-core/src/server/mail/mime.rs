@@ -156,27 +156,119 @@ pub(crate) fn normalize_message_id(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Extracts the bare lowercase email address from a header like `"Alice <alice@example.com>"`.
-pub(crate) fn extract_email_address(header_value: &str) -> Option<String> {
-    if let Some(open) = header_value.find('<') {
-        if let Some(tail) = header_value.get(open + 1..) {
-            if let Some(close) = tail.find('>') {
-                let inner = tail.get(..close)?.trim();
-                if inner.contains('@') {
-                    return Some(inner.to_ascii_lowercase());
-                }
+/// Returns the byte offset of the single unquoted `<...>` angle-addr pair outside RFC 5322
+/// quoted strings and comments. Returns `Err(())` if malformed (unclosed quote, multiple `<...>`
+/// pairs, nested `<`, or unclosed `<`).
+fn find_unquoted_angle_addr(header_value: &str) -> Result<Option<(usize, usize)>, ()> {
+    let bytes = header_value.as_bytes();
+    let mut in_quotes = false;
+    let mut escape = false;
+    let mut comment_depth = 0usize;
+    let mut open_idx: Option<usize> = None;
+    let mut found: Option<(usize, usize)> = None;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_quotes {
+            match b {
+                b'\\' => escape = true,
+                b'"' => in_quotes = false,
+                _ => {}
             }
+            continue;
+        }
+        if comment_depth > 0 {
+            match b {
+                b'\\' => escape = true,
+                b'(' => comment_depth += 1,
+                b')' => comment_depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_quotes = true,
+            b'(' => comment_depth += 1,
+            b'<' => {
+                if open_idx.is_some() || found.is_some() {
+                    return Err(());
+                }
+                open_idx = Some(idx);
+            }
+            b'>' => {
+                let Some(start) = open_idx.take() else {
+                    return Err(());
+                };
+                found = Some((start, idx));
+            }
+            _ => {}
         }
     }
-    for token in header_value
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')'))
+    if in_quotes || comment_depth > 0 || open_idx.is_some() {
+        return Err(());
+    }
+    Ok(found)
+}
+
+fn is_valid_addr_spec(candidate: &str) -> bool {
+    if candidate.is_empty()
+        || candidate.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'<' | b'>' | b'"' | b',' | b';' | b'(' | b')')
+        })
     {
-        let trimmed = token.trim();
-        if trimmed.contains('@') && trimmed.contains('.') {
-            return Some(trimmed.to_ascii_lowercase());
-        }
+        return false;
     }
-    None
+    let Some((local, domain)) = candidate.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+}
+
+/// Extracts the bare lowercase email address from a header like `"Alice <alice@example.com>"`.
+/// Ignores `<...>` inside quoted display names and rejects malformed/spoofed multi-address headers.
+pub(crate) fn extract_email_address(header_value: &str) -> Option<String> {
+    let trimmed = header_value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match find_unquoted_angle_addr(trimmed) {
+        Err(()) => return None,
+        Ok(Some((open, close))) => {
+            let inner = trimmed.get(open + 1..close)?.trim();
+            return is_valid_addr_spec(inner).then(|| inner.to_ascii_lowercase());
+        }
+        Ok(None) => {}
+    }
+
+    // No angle-bracket address: accept only a single valid bare addr-spec token.
+    let mut matches = trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')'))
+        .map(str::trim)
+        .filter(|tok| tok.contains('@'));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    is_valid_addr_spec(first).then(|| first.to_ascii_lowercase())
+}
+
+/// Extracts the optional display name preceding an unquoted `<addr>` in an RFC 5322 mailbox.
+pub(crate) fn extract_display_name(header_value: &str) -> Option<String> {
+    let trimmed = header_value.trim();
+    let (open, _) = find_unquoted_angle_addr(trimmed).ok()??;
+    let before = trimmed.get(..open)?.trim();
+    let name = before.trim_matches('"').trim_matches('\'').trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// Splits a comma-separated RFC 5322 address list while ignoring commas inside quoted display names.

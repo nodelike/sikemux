@@ -49,8 +49,8 @@ use dispatch::fire;
 #[cfg(test)]
 pub(crate) use dispatch::push_for_test;
 pub(crate) use dispatch::{
-    check_now, external_waits, kept_here, mirror, next_after, pause, record, resume, settle,
-    stood_down,
+    check_now, external_waits, kept_here, mirror, next_after, pause, record, resume,
+    sanitize_external_wait_text, settle, stood_down,
 };
 pub(crate) use hooks::{
     delivered, in_use_freed, line_left, line_turn_came, mod_removed, park_for_thing, park_in_line,

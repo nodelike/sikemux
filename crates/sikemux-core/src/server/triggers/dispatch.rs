@@ -670,7 +670,7 @@ fn brand_label_for_icon(icon: &str) -> Option<&'static str> {
 }
 
 fn domain_display_name(domain: &str) -> String {
-    if let Some(icon) = sikemux_view::work::canonical_external_icon_key(domain) {
+    if let Some(icon) = sikemux_view::work::canonical_external_icon_key_for_domain(domain) {
         if let Some(brand) = brand_label_for_icon(icon) {
             return brand.to_owned();
         }
@@ -678,17 +678,129 @@ fn domain_display_name(domain: &str) -> String {
     domain.to_owned()
 }
 
-fn strip_email_pii(text: &str) -> String {
-    text.split_whitespace()
-        .map(|token| {
-            if token.contains('@') {
-                clean_domain_from_raw(token).unwrap_or_else(|| "mail".to_owned())
-            } else {
-                token.to_owned()
+fn looks_like_secret_token(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':' | '.'
+        )
+    });
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("whsec_")
+        || lower.starts_with("hook_")
+        || lower.starts_with("sig_")
+        || lower.starts_with("sk_")
+        || lower.starts_with("sk-")
+        || lower.starts_with("pk_")
+        || lower.starts_with("rk_")
+        || lower.starts_with("ghp_")
+        || lower.starts_with("gho_")
+        || lower.starts_with("ghu_")
+        || lower.starts_with("ghs_")
+        || lower.starts_with("ghr_")
+        || lower.starts_with("github_pat_")
+        || lower.starts_with("glpat-")
+        || lower.starts_with("xox")
+        || lower.starts_with("aiza")
+        || lower.starts_with("vault:")
+    {
+        return trimmed.len() >= 12;
+    }
+    // Redact high-entropy opaque secret strings (>= 24 chars of mixed alphanumeric/hex with digits).
+    if trimmed.len() >= 24
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'/' | b'='))
+    {
+        let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+        let has_alpha = trimmed.bytes().any(|b| b.is_ascii_alphabetic());
+        if has_digit && has_alpha {
+            return true;
+        }
+    }
+    false
+}
+
+/// Removes raw email PII (Rule #15), full URLs/query strings, auth headers, and secret tokens
+/// from text before projecting into Work `With` or `ExternalBlocker` labels.
+pub(crate) fn sanitize_external_wait_text(text: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for raw_token in text.split_whitespace() {
+        let trimmed = raw_token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'
+            )
+        });
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("ws://")
+            || lower.starts_with("wss://")
+        {
+            // Keep only a clean non-secret hostname if present, stripping userinfo/path/query/fragment.
+            let after_scheme = trimmed
+                .split_once("://")
+                .map(|(_, rest)| rest)
+                .unwrap_or("");
+            let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+            let host_only = authority.rsplit('@').next().unwrap_or("");
+            let host_only = host_only.split(':').next().unwrap_or("");
+            if let Some(domain) = clean_domain_from_raw(host_only) {
+                parts.push(domain_display_name(&domain));
             }
-        })
+            continue;
+        }
+        if trimmed.contains('@') {
+            if let Some(domain) = clean_domain_from_raw(trimmed) {
+                parts.push(domain_display_name(&domain));
+            }
+            continue;
+        }
+        if looks_like_secret_token(trimmed) {
+            continue;
+        }
+        // Strip inline key=value secret query/parameter fragments (e.g. token=abc, secret=xyz).
+        if let Some((k, _)) = trimmed.split_once('=').or_else(|| trimmed.split_once(':')) {
+            let kl = k.trim_start_matches(['?', '&']).to_ascii_lowercase();
+            if matches!(
+                kl.as_str(),
+                "token"
+                    | "secret"
+                    | "api_key"
+                    | "apikey"
+                    | "api-key"
+                    | "password"
+                    | "passwd"
+                    | "passcode"
+                    | "authorization"
+                    | "auth"
+                    | "key"
+                    | "sig"
+                    | "signature"
+                    | "access_token"
+                    | "refresh_token"
+                    | "webhook_secret"
+            ) {
+                continue;
+            }
+        }
+        parts.push(raw_token.to_owned());
+    }
+    let joined = parts.join(" ");
+    let scrubbed = crate::server::pii_scrub::scrub_pii(&joined).text;
+    scrubbed
+        .split_whitespace()
+        .filter(|tok| !matches!(*tok, "<email>" | "<secret>" | "<private-key>" | "<home>"))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn strip_email_pii(text: &str) -> String {
+    sanitize_external_wait_text(text)
 }
 
 fn mail_wait_identity(
@@ -965,12 +1077,7 @@ pub(crate) fn external_waits(
 
             let (label, can_check_now, source_hint, external_party, domain, icon_key) =
                 if let Some(watch) = trigger.external_request.as_ref() {
-                    let party = watch
-                        .recipient_label
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
+                    let party = watch.sanitized_party();
                     (
                         watch.wait_label(),
                         false,

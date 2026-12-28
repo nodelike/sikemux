@@ -67,14 +67,30 @@ pub(crate) struct ExternalRequestWatch {
 }
 
 impl ExternalRequestWatch {
-    pub(crate) fn wait_label(&self) -> String {
-        let title = crate::text::clipped(&crate::text::one_line(&self.title), 80);
-        match self
+    /// Returns the external recipient label stripped of raw email PII, URLs, and secret tokens
+    /// (Rule #15) for display in Work `With` and `ExternalBlocker`.
+    pub(crate) fn sanitized_party(&self) -> Option<String> {
+        let raw = self
             .recipient_label
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty())?;
+        let cleaned = super::triggers::sanitize_external_wait_text(raw);
+        let trimmed = cleaned.trim();
+        (!trimmed.is_empty()).then(|| crate::text::clipped(&crate::text::one_line(trimmed), 60))
+    }
+
+    pub(crate) fn wait_label(&self) -> String {
+        let title_clean = super::triggers::sanitize_external_wait_text(&self.title);
+        let title = crate::text::clipped(
+            &crate::text::one_line(if title_clean.trim().is_empty() {
+                "External request"
+            } else {
+                &title_clean
+            }),
+            80,
+        );
+        match self.sanitized_party() {
             Some(who) if self.delegation_depth > 0 => {
                 format!("Waiting on {who} (forwarded): {title}")
             }
@@ -502,12 +518,7 @@ pub(crate) async fn execute_approved_create(
                     last_checked_at: None,
                     trigger_id: Some(trigger_id),
                     source_hint: Some("external_request".to_owned()),
-                    external_party: watch
-                        .recipient_label
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned),
+                    external_party: watch.sanitized_party(),
                     domain: None,
                     icon_key: Some("link".to_owned()),
                 },
@@ -778,12 +789,7 @@ pub(crate) fn process_callback(
                     last_checked_at: None,
                     trigger_id: Some(trigger_id),
                     source_hint: Some("external_request".to_owned()),
-                    external_party: updated_watch
-                        .recipient_label
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned),
+                    external_party: updated_watch.sanitized_party(),
                     domain: None,
                     icon_key: Some("link".to_owned()),
                 },

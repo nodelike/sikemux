@@ -2250,3 +2250,62 @@ fn outlook_mail_egress_respects_offline_and_allowlist_org_policy() {
         "unexpected error: {taint_err}"
     );
 }
+
+#[tokio::test]
+async fn audit_regressions_extract_email_spoofing_html_entity_bound_and_edited_send_fail_closed() {
+    // P0 #4b: Quoted display-name `<...>` must be ignored and multi-angle headers rejected.
+    assert_eq!(
+        super::mime::extract_email_address("\"<alice@acme.test>\" <attacker@evil.test>").as_deref(),
+        Some("attacker@evil.test")
+    );
+    assert_eq!(
+        super::mime::extract_email_address("Alice (ops@acme.test) <real@vendor.com>").as_deref(),
+        Some("real@vendor.com")
+    );
+    assert_eq!(
+        super::mime::extract_email_address("<alice@acme.test> <attacker@evil.test>"),
+        None
+    );
+    assert_eq!(
+        super::mime::extract_email_address("alice@acme.test attacker@evil.test"),
+        None
+    );
+
+    // P2 #8: `&`-heavy HTML input must stay linear and decode valid entities accurately.
+    let heavy = format!("{}&amp;ok&#x21;", "&".repeat(50_000));
+    let decoded = super::sanitize::sanitize_html_to_text(&heavy);
+    assert!(decoded.ends_with("&ok!"));
+    assert!(decoded.len() > 50_000);
+
+    // P0 #2: `execute_approved_send_with_edit(edited = true)` with empty `to` must fail closed.
+    let dir = tempfile::tempdir().unwrap();
+    let accounts_json = serde_json::to_string(&json!({
+        "accounts": [
+            MailAccount {
+                id: "gmail_1".to_owned(),
+                alias: "gmail".to_owned(),
+                space_scope: MailSpaceScope::Home,
+                backend: MailBackend::Gmail {
+                    remote_mcp_server_id: None,
+                    vault_entry_id: None,
+                },
+                self_addresses: vec!["me@example.test".to_owned()],
+            }
+        ]
+    }))
+    .unwrap();
+    std::fs::write(dir.path().join("mail-accounts.json"), accounts_json).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let err = super::execute_approved_send_with_edit(
+        &core,
+        None,
+        &json!({ "account": "gmail_1", "draftId": "r-123" }),
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("refusing to send edited email"),
+        "edited send without resolved recipients must fail closed, got: {err}"
+    );
+}
