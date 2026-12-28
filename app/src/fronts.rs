@@ -403,24 +403,8 @@ impl Workbench {
         self.note_pushes(vec![Pushed::Front(front)], cx);
     }
 
-    pub(crate) fn set_optimistic_front(&mut self, front: Front, cx: &mut Context<Self>) {
-        let optimistic = OptimisticFront::new(front);
-        let set_at = optimistic.set_at;
-        let expected = optimistic.front.clone();
-        self.optimistic_front = Some(optimistic);
-        cx.spawn(async move |bench, cx| {
-            cx.background_executor().timer(PUSH_ARRIVES).await;
-            let _ = bench.update(cx, |bench, cx| {
-                if bench
-                    .optimistic_front
-                    .as_ref()
-                    .is_some_and(|opt| opt.set_at == set_at && opt.front == expected)
-                {
-                    bench.rollback_optimistic_front(&expected, cx);
-                }
-            });
-        })
-        .detach();
+    pub(crate) fn set_optimistic_front(&mut self, front: Front) {
+        self.optimistic_front = Some(OptimisticFront::new(front));
     }
 
     pub(crate) fn rollback_optimistic_front(&mut self, expected: &Front, cx: &mut Context<Self>) {
