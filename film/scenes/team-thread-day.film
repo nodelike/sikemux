@@ -7,9 +7,12 @@ prefer keptRunningNoticeShown true
 replies team-thread.json
 team acme https://acme.invalid/storefront.git
 project storefront shop-site
-core setSpaces teammate-work-spaces.json
-core openSpaceChief {"space":"acme"}
-settle 6
+chat Rimuru
+title "Checkout layout"
+say "Build the new checkout form."
+settle 3
+core shareProject {"project":"$project","org":"org_acme"}
+settle 4
 trust Maya active
 trust Priya manual
 a2a Maya Juno checkout "Which checkout direction did you land on? I'm wiring the payment step and need to know if the order summary sits beside the form."
