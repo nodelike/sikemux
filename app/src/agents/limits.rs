@@ -951,7 +951,6 @@ fn header(columns: Columns, cx: &App) -> Div {
         .px(px(SIDE))
         .flex()
         .items_center()
-        .gap(SPACE_2)
         .child(
             ui::text(t!("Plan limits"), TEXT_XS_H, FontWeight::SEMIBOLD)
                 .flex_1()

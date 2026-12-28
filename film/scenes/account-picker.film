@@ -1,4 +1,4 @@
-# The composer's account picker over a chat, with two Claude accounts to choose from.
+# The composer's account picker over a chat, with two Claude accounts to choose from and the second one chosen.
 stage 1760 900
 window 1760 900
 prefer themeId aura-noir
@@ -8,6 +8,12 @@ account "edon Studio" 46 2 lena.fischer@acme.dev "Lena Fischer"
 chat Mira
 title "Order emails"
 settle 6
-click 1223,548
+click 1235,548
+settle 3
+click 1050,518
+settle 5
+click 1235,548
+settle 3
+move 800,700
 settle 3
 snap account-picker
