@@ -91,6 +91,11 @@ pub struct Method {
 }
 
 impl Method {
+    #[cfg(test)]
+    pub(crate) fn name(&self) -> &'static str {
+        self.name
+    }
+
     pub(super) fn of<C: Call>(params: C::Params) -> Self
     where
         C::Params: Serialize,

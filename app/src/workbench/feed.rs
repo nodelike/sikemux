@@ -26,12 +26,24 @@ use crate::workbench::PartSet;
 use crate::workbench::{Strip, Workbench};
 use sikemux_calls::layout::HostParams;
 
+fn strips_only_active_changed(
+    prev: &sikemux_view::layout::ProjectLayout,
+    next: &sikemux_view::layout::ProjectLayout,
+) -> bool {
+    prev.tabs == next.tabs
+}
+
 fn layout_only_front_changed(
     prev: &sikemux_view::layout::Layout,
     next: &sikemux_view::layout::Layout,
 ) -> bool {
-    prev.projects == next.projects
-        && prev.terminals == next.terminals
+    prev.projects.len() == next.projects.len()
+        && prev.projects.iter().all(|(id, strip)| {
+            next.projects
+                .get(id)
+                .is_some_and(|other| strips_only_active_changed(strip, other))
+        })
+        && strips_only_active_changed(&prev.terminals, &next.terminals)
         && prev.chosen_host == next.chosen_host
         && prev.mods == next.mods
         && prev.desk_terminals == next.desk_terminals

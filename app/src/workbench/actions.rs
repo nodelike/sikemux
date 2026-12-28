@@ -207,12 +207,12 @@ commands! {
     };
     PreviousTab = "window.previous" acts |bench, window, cx| {
         if !bench.step_desk_page(-1, window, cx) {
-            bench.step_tab(-1);
+            bench.step_tab(-1, cx);
         }
     };
     NextTab = "window.next" acts |bench, window, cx| {
         if !bench.step_desk_page(1, window, cx) {
-            bench.step_tab(1);
+            bench.step_tab(1, cx);
         }
     };
     /// The chat in front before this one, through a list while ⌃ is held.

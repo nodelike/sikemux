@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use sikemux_process::sync::Locked;
 use sikemux_view::workspace::ProjectInfo;
 
-use super::workspace::is_managed_project_in;
+use super::workspace::{is_managed_project_segment, managed_projects_root};
 
 #[derive(Clone)]
 struct Placed {
@@ -32,8 +32,16 @@ impl Reaches {
 
     /// Resolves `path` to its canonical (or lexically normalized) form using the shared cache.
     pub fn resolve_path(&self, path: &Path) -> PathBuf {
+        if let Some(cached) = self.cache.locked().get(path).cloned() {
+            return cached;
+        }
+        let resolved = resolve_path_uncached(path);
         let mut cache = self.cache.locked();
-        resolve_path(path, &mut cache)
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), resolved.clone());
+        resolved
     }
 
     /// Resolves a batch of paths under one lock acquisition so view builds stay fast.
@@ -46,7 +54,7 @@ impl Reaches {
     /// Resolves effective workspace membership on `projects` in place.
     pub fn follow(&self, projects: &mut [ProjectInfo]) {
         let mut cache = self.cache.locked();
-        prune_cache(&mut cache, projects);
+        prune_cache(&mut cache, projects, self.data_dir.as_deref());
         follow_with(projects, &mut cache, self.data_dir.as_deref());
     }
 
@@ -63,7 +71,8 @@ impl Reaches {
     /// so stale unassigned overrides disappear once an ancestor leaves its workspace.
     pub fn prune_redundant_unassigned(&self, projects: &mut [ProjectInfo]) {
         let mut cache = self.cache.locked();
-        prune_cache(&mut cache, projects);
+        prune_cache(&mut cache, projects, self.data_dir.as_deref());
+        let managed = ManagedRoot::new(self.data_dir.as_deref(), &mut cache);
         let mut indexed: Vec<(usize, PathBuf)> = projects
             .iter()
             .enumerate()
@@ -76,8 +85,7 @@ impl Reaches {
             let Some(project) = projects.get_mut(idx) else {
                 continue;
             };
-            if project.space_home || is_managed_project_in(self.data_dir.as_deref(), &project.path)
-            {
+            if project.space_home || managed.contains(&project.path, &path) {
                 continue;
             }
             if project.space.is_some() && !project.space_followed {
@@ -99,11 +107,39 @@ impl Reaches {
     }
 }
 
-fn prune_cache(cache: &mut HashMap<PathBuf, PathBuf>, projects: &[ProjectInfo]) {
-    if cache.len() <= projects.len() {
+struct ManagedRoot {
+    raw: PathBuf,
+    canonical: PathBuf,
+}
+
+impl ManagedRoot {
+    fn new(data_dir: Option<&Path>, cache: &mut HashMap<PathBuf, PathBuf>) -> Self {
+        let raw = managed_projects_root(data_dir);
+        let canonical = resolve_path(&raw, cache);
+        Self { raw, canonical }
+    }
+
+    fn contains(&self, raw_path: &Path, canonical_path: &Path) -> bool {
+        (raw_path != self.raw && raw_path.starts_with(&self.raw))
+            || (canonical_path != self.canonical && canonical_path.starts_with(&self.canonical))
+            || is_managed_project_segment(raw_path)
+    }
+}
+
+fn prune_cache(
+    cache: &mut HashMap<PathBuf, PathBuf>,
+    projects: &[ProjectInfo],
+    data_dir: Option<&Path>,
+) {
+    if cache.len() <= projects.len() + 1 {
         return;
     }
-    let live: HashSet<&Path> = projects.iter().map(|p| p.path.as_path()).collect();
+    let root = managed_projects_root(data_dir);
+    let live: HashSet<&Path> = projects
+        .iter()
+        .map(|p| p.path.as_path())
+        .chain(std::iter::once(root.as_path()))
+        .collect();
     cache.retain(|raw, _| live.contains(raw.as_path()));
 }
 
@@ -141,13 +177,21 @@ fn explicit_placements(
     cache: &mut HashMap<PathBuf, PathBuf>,
     data_dir: Option<&Path>,
 ) -> HashMap<PathBuf, Placed> {
+    let managed = ManagedRoot::new(data_dir, cache);
     let mut placed = HashMap::new();
     for project in projects {
-        if project.space_home || is_managed_project_in(data_dir, &project.path) {
+        if project.space_home {
             continue;
         }
-        if let Some(space) = project.space.as_ref().filter(|_| !project.space_followed) {
-            let path = resolve_path(&project.path, cache);
+        let explicit = project.space.as_ref().filter(|_| !project.space_followed);
+        if explicit.is_none() && !project.space_unassigned {
+            continue;
+        }
+        let path = resolve_path(&project.path, cache);
+        if managed.contains(&project.path, &path) {
+            continue;
+        }
+        if let Some(space) = explicit {
             placed.insert(
                 path,
                 Placed {
@@ -155,8 +199,7 @@ fn explicit_placements(
                     space: Some(space.clone()),
                 },
             );
-        } else if project.space_unassigned {
-            let path = resolve_path(&project.path, cache);
+        } else {
             placed.insert(
                 path,
                 Placed {
@@ -180,14 +223,20 @@ fn follow_with(
     cache: &mut HashMap<PathBuf, PathBuf>,
     data_dir: Option<&Path>,
 ) {
+    let managed = ManagedRoot::new(data_dir, cache);
     let placed = explicit_placements(projects, cache, data_dir);
     for project in projects.iter_mut() {
-        if project.space_home || is_managed_project_in(data_dir, &project.path) {
+        if project.space_home {
             project.space_followed = false;
             project.space_parent = None;
             continue;
         }
         let path = resolve_path(&project.path, cache);
+        if managed.contains(&project.path, &path) {
+            project.space_followed = false;
+            project.space_parent = None;
+            continue;
+        }
         let nearest = nearest_placed(&path, &placed);
         let explicit_space = project.space.is_some() && !project.space_followed;
         if explicit_space {

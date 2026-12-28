@@ -154,7 +154,15 @@ pub(crate) fn follow(
         _ => bench.read(cx).place(),
     };
     if let Some((_, _, bench)) = latest.iter().find(|(id, ..)| Some(*id) == pushed) {
-        bench.update(cx, |bench, _| bench.follow_core());
+        bench.update(cx, |bench, _| {
+            if bench
+                .optimistic_front
+                .as_ref()
+                .is_none_or(|opt| opt == &front)
+            {
+                bench.follow_core();
+            }
+        });
         return;
     }
     let Some((recent, _, recent_bench)) = latest.first() else {
@@ -194,7 +202,7 @@ pub(crate) fn follow(
 
 impl Workbench {
     /// Goes by the core's own front on the host this window is on.
-    fn follow_core(&mut self) {
+    pub(crate) fn follow_core(&mut self) {
         self.local_front = LocalFront {
             chosen_host: self.local_front.chosen_host.take(),
             ..LocalFront::default()

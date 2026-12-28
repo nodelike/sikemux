@@ -281,6 +281,7 @@ impl Workspaces {
             }
             Ok(())
         })?;
+        self.invalidate_canonical_paths();
         self.home_merged_chats();
         Ok(())
     }
@@ -362,6 +363,7 @@ impl Workspaces {
             }
             Ok(())
         })?;
+        self.invalidate_canonical_paths();
         self.recent_stale();
         Ok(())
     }

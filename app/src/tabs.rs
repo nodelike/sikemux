@@ -1154,7 +1154,7 @@ impl Workbench {
     }
 
     /// Brings forward the tab `by` places from the one in front, going round its project's tabs.
-    pub(crate) fn step_tab(&self, by: isize) {
+    pub(crate) fn step_tab(&mut self, by: isize, cx: &mut Context<Self>) {
         let (Some(strip), Some(front)) = (self.strip(), self.tab()) else {
             return;
         };
@@ -1163,8 +1163,8 @@ impl Workbench {
             return;
         };
         let to = (at as isize + by).rem_euclid(tabs.len() as isize) as usize;
-        if let Some(tab) = tabs.get(to) {
-            self.activate_tab(&strip, &tab.id);
+        if let Some(tab) = tabs.get(to).map(|tab| tab.id.clone()) {
+            self.activate_tab(&strip, &tab, cx);
         }
     }
 
@@ -1179,7 +1179,7 @@ impl Workbench {
             Some((strip.clone(), tab.id.clone()))
         });
         match terminal {
-            Some((strip, tab)) => self.activate_tab(&strip, &tab),
+            Some((strip, tab)) => self.activate_tab(&strip, &tab, cx),
             None => self.new_terminal(cx),
         }
     }
@@ -1291,10 +1291,47 @@ impl Workbench {
             .retain(|id, asked| asked.elapsed() < CLOSE_SETTLES && listed(id));
     }
 
-    pub fn activate_tab(&self, strip: &Strip, tab: &str) {
-        if !self.closing(tab) {
+    pub fn activate_tab(&mut self, strip: &Strip, tab: &str, cx: &mut Context<Self>) {
+        if self.closing(tab) {
+            return;
+        }
+        let place = self.place();
+        let known = self.tabs(strip).iter().any(|open| open.id == tab);
+        let wanted = crate::fronts::Front::new(place.clone(), strip.clone(), Some(tab.to_owned()));
+        let same_as_core = self
+            .shown()
+            .and_then(|view| crate::fronts::front_of(&place, view))
+            .as_ref()
+            == Some(&wanted);
+        let pending_front = self.has_pending_front_push(&place, cx);
+        if !same_as_core || pending_front {
+            if known {
+                self.note_front_push(wanted.clone(), cx);
+            }
             self.target()
                 .call_typed::<call::ActivateTab>(TabParams::new(strip.at(), tab));
+        }
+        let already_shown =
+            self.strip().as_ref() == Some(strip) && self.tab().is_some_and(|open| open.id == tab);
+        if known {
+            if same_as_core && !pending_front && self.store.read(cx).windows.len() <= 1 {
+                self.follow_core();
+                self.optimistic_front = None;
+            } else {
+                self.pin_strip(self.chosen_host(), strip.clone(), Some(tab.to_owned()));
+                self.optimistic_front = Some(wanted);
+            }
+        }
+        if known && !already_shown {
+            self.view_rev = self.view_rev.wrapping_add(1);
+            self.show_front(cx);
+            self.redraw(
+                crate::workbench::PartSet::SIDE
+                    | crate::workbench::PartSet::BAR
+                    | crate::workbench::PartSet::AGENTS
+                    | crate::workbench::PartSet::STAGE,
+                cx,
+            );
         }
     }
 
@@ -1497,6 +1534,236 @@ pub(crate) mod tests {
         window.update(|_, cx| {
             let bench = bench.read(cx);
             assert!(bench.overlays.palette.is_none(), "no palette opens first");
+        });
+    }
+
+    fn view_with_two_projects_and_agents(
+        active_project: &str,
+        p1_active: &str,
+        p2_active: &str,
+    ) -> DeviceView {
+        let mut view = view_with_project();
+        view.workspace.projects.push(
+            serde_json::from_value(json!({
+                "id": "project-2",
+                "name": "studio",
+                "path": "/tmp/studio",
+                "createdAt": 2,
+            }))
+            .expect("project 2"),
+        );
+        for (id, project) in [
+            ("agent-1", "project-1"),
+            ("agent-2", "project-1"),
+            ("agent-3", "project-2"),
+        ] {
+            view.workspace.agents.push(
+                serde_json::from_value(json!({
+                    "id": id,
+                    "title": id,
+                    "provider": "antigravity",
+                    "project": project,
+                    "cwd": format!("/tmp/{project}"),
+                    "permissionMode": "auto",
+                    "createdAt": 1,
+                }))
+                .expect("agent"),
+            );
+        }
+        view.layout.active_project = Some(active_project.to_owned());
+        view.layout.projects.insert(
+            "project-1".to_owned(),
+            sikemux_view::layout::ProjectLayout {
+                active: Some(p1_active.to_owned()),
+                tabs: vec![
+                    sikemux_view::layout::Tab {
+                        id: "agent:agent-1".to_owned(),
+                        title: None,
+                        pane: sikemux_view::layout::Pane::View {
+                            id: "pane-1".to_owned(),
+                            kind: PaneKind::Agent,
+                            target: "agent-1".to_owned(),
+                        },
+                        preview: false,
+                    },
+                    sikemux_view::layout::Tab {
+                        id: "agent:agent-2".to_owned(),
+                        title: None,
+                        pane: sikemux_view::layout::Pane::View {
+                            id: "pane-2".to_owned(),
+                            kind: PaneKind::Agent,
+                            target: "agent-2".to_owned(),
+                        },
+                        preview: false,
+                    },
+                ],
+            },
+        );
+        view.layout.projects.insert(
+            "project-2".to_owned(),
+            sikemux_view::layout::ProjectLayout {
+                active: Some(p2_active.to_owned()),
+                tabs: vec![sikemux_view::layout::Tab {
+                    id: "agent:agent-3".to_owned(),
+                    title: None,
+                    pane: sikemux_view::layout::Pane::View {
+                        id: "pane-3".to_owned(),
+                        kind: PaneKind::Agent,
+                        target: "agent-3".to_owned(),
+                    },
+                    preview: false,
+                }],
+            },
+        );
+        view
+    }
+
+    #[gpui::test]
+    fn clicking_agent_tab_switches_optimistically_without_waiting_for_core(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+        });
+        let (link, updates, mut asked) = link();
+        let mut made = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let bench = cx.new(|cx| Workbench::new(link, window, cx));
+            made = Some(bench.clone());
+            gpui_kit::base::Root::new(bench, window, cx)
+        });
+        let bench: Entity<Workbench> = made.expect("workbench made");
+        window.simulate_resize(size(px(1200.), px(800.)));
+        updates
+            .send(Update::View(
+                Place::This,
+                Box::new(view_with_two_projects_and_agents(
+                    "project-1",
+                    "agent:agent-1",
+                    "agent:agent-3",
+                )),
+            ))
+            .expect("initial view");
+        settle(window);
+        while asked.try_recv().is_ok() {}
+
+        // Clicking an agent tab in the same project switches locally BEFORE Core responds.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.open_agent("agent-2", cx);
+            });
+        });
+        settle(window);
+
+        let mut rpc_methods = Vec::new();
+        while let Ok(ask) = asked.try_recv() {
+            if let Ask::Call(method) = ask {
+                rpc_methods.push(method.name());
+            }
+        }
+        assert!(
+            rpc_methods.iter().any(|m| *m == "activateTab"),
+            "expected activateTab RPC, got {rpc_methods:?}"
+        );
+        assert!(
+            !rpc_methods.iter().any(|m| *m == "activateProject"),
+            "must not send redundant activateProject RPC before activateTab: {rpc_methods:?}"
+        );
+        window.update(|_, cx| {
+            let bench = bench.read(cx);
+            assert_eq!(
+                bench.tab().map(|tab| tab.id.as_str()),
+                Some("agent:agent-2"),
+                "tab must switch immediately before Core acknowledges"
+            );
+        });
+
+        // A stale pre-switch DeviceView (still showing agent-1 active) must NOT revert the UI.
+        updates
+            .send(Update::View(
+                Place::This,
+                Box::new(view_with_two_projects_and_agents(
+                    "project-1",
+                    "agent:agent-1",
+                    "agent:agent-3",
+                )),
+            ))
+            .expect("stale view");
+        settle(window);
+        window.update(|_, cx| {
+            let bench = bench.read(cx);
+            assert_eq!(
+                bench.tab().map(|tab| tab.id.as_str()),
+                Some("agent:agent-2"),
+                "stale DeviceView must not snap back to the old tab"
+            );
+        });
+
+        // Rapidly switching across projects to agent-3 before Core catches up to agent-2 must
+        // show agent-3 immediately and ignore the intermediate agent-2 confirmation.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.open_agent("agent-3", cx);
+            });
+        });
+        settle(window);
+        window.update(|_, cx| {
+            let bench = bench.read(cx);
+            assert_eq!(
+                bench.strip(),
+                Some(Strip::Project("project-2".into())),
+                "cross-project tab switch must move strip immediately"
+            );
+            assert_eq!(
+                bench.tab().map(|tab| tab.id.as_str()),
+                Some("agent:agent-3")
+            );
+        });
+
+        // Core catches up with the intermediate agent-2 switch: must NOT snap back from agent-3.
+        updates
+            .send(Update::View(
+                Place::This,
+                Box::new(view_with_two_projects_and_agents(
+                    "project-1",
+                    "agent:agent-2",
+                    "agent:agent-3",
+                )),
+            ))
+            .expect("intermediate view");
+        settle(window);
+        window.update(|_, cx| {
+            let bench = bench.read(cx);
+            assert_eq!(
+                bench.tab().map(|tab| tab.id.as_str()),
+                Some("agent:agent-3"),
+                "intermediate Core confirmation must not revert a newer optimistic tab switch"
+            );
+        });
+
+        // Finally Core confirms agent-3 and unpins local_front cleanly.
+        updates
+            .send(Update::View(
+                Place::This,
+                Box::new(view_with_two_projects_and_agents(
+                    "project-2",
+                    "agent:agent-2",
+                    "agent:agent-3",
+                )),
+            ))
+            .expect("final view");
+        settle(window);
+        window.update(|_, cx| {
+            let bench = bench.read(cx);
+            assert_eq!(
+                bench.tab().map(|tab| tab.id.as_str()),
+                Some("agent:agent-3")
+            );
+            assert!(
+                !bench.is_front_pinned(),
+                "local_front should unpin once Core confirms the latest tab switch"
+            );
         });
     }
 }

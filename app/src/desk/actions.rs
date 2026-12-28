@@ -1519,7 +1519,10 @@ impl Workbench {
 
     /// The agent in front, else the project's agent that worked last, brought to the front;
     /// with neither, the person hears that a desk belongs to an agent.
-    pub(crate) fn nearest_agent(&self, cx: &mut Context<Self>) -> Option<(String, String, String)> {
+    pub(crate) fn nearest_agent(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, String, String)> {
         if let Some(front) = self.front_agent() {
             return Some(front);
         }
@@ -1527,7 +1530,10 @@ impl Workbench {
     }
 
     /// The nearest agent, or with none in the project, the one of any project that worked last.
-    fn nearest_agent_anywhere(&self, cx: &mut Context<Self>) -> Option<(String, String, String)> {
+    fn nearest_agent_anywhere(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, String, String)> {
         if let Some(front) = self.front_agent() {
             return Some(front);
         }
@@ -1555,7 +1561,7 @@ impl Workbench {
 
     /// Brings `agent` to the front, or says a desk belongs to one when there is none.
     pub(super) fn bring_latest(
-        &self,
+        &mut self,
         agent: Option<PlacedAgent>,
         cx: &mut Context<Self>,
     ) -> Option<(String, String, String)> {
@@ -1568,7 +1574,7 @@ impl Workbench {
             );
             return None;
         };
-        self.activate_tab(&strip, &tab);
+        self.activate_tab(&strip, &tab, cx);
         Some((tab, view, agent))
     }
 
